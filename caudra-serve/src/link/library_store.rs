@@ -27,8 +27,8 @@ use caudra_storage::private_file::{PrivateFile, PrivateFileError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::hub_credentials::StoreError;
 use super::hub_library::{SKILL_COMMAND_CLASH, SKILL_COMMAND_CLASH_KIND};
+use super::hub_provider_accounts::StoreError;
 use crate::manage::library::mirror::{Manifest, ManifestEntry, ManifestFile};
 use crate::manage::library::store::{
     self, EntryFile, Kind, LibraryError, OwnId, Stamp, is_digest, private_dir, remove_quietly,

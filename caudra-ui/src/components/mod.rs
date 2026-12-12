@@ -12,7 +12,6 @@ pub mod commission_watch;
 pub(crate) mod commit_popup;
 pub(crate) mod completion;
 pub(crate) mod context_modal;
-pub(crate) mod credentials_modal;
 pub(crate) mod decision_view;
 pub(crate) mod decisions_modal;
 pub mod docs_link;
@@ -65,6 +64,7 @@ pub(crate) mod progress_bar;
 pub(crate) mod projection_modal;
 pub(crate) mod prompt_profile_picker;
 pub(crate) mod prompt_progress;
+pub(crate) mod providers_modal;
 pub(crate) mod question_form;
 pub(crate) mod queue_actions;
 pub mod queue_panel;
@@ -123,15 +123,15 @@ use caudra_agent::{
 };
 use caudra_config::{FeatureMode, InboundPolicy};
 use caudra_providers::copilot_auth::CopilotIdentity;
-use caudra_providers::credentials::Reroute;
 use caudra_providers::model_registry::Binding;
+use caudra_providers::provider_accounts::Reroute;
 use caudra_providers::{
     COUNT_SUFFIXES, HistoryItem, HookEventOrigin, ItemId, ModelPurpose, PeerMessageOrigin,
     TaskEventOrigin, compact_count,
 };
 use caudra_storage::active_endpoint::EndpointSelection;
-use caudra_storage::credentials::CredentialName;
 use caudra_storage::id::SessionId;
+use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::SessionRelocation;
 use caudra_storage::version::UpdateChannel;
 use caudra_workbench::PointerShape;
@@ -1228,7 +1228,7 @@ pub enum Action {
     AuthenticateProvider {
         provider: SubscriptionProvider,
         model_spec: String,
-        credential: Option<CredentialName>,
+        provider_account: Option<ProviderAccountName>,
     },
     Bind(ModelPurpose, Binding),
     Unbind(ModelPurpose),

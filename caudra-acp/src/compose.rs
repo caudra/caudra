@@ -312,7 +312,7 @@ fn bill(control: &dyn SessionControl, outcome: &ComposeOutcome) {
     let model = &outcome.model;
     let spend = ClientSpend {
         provider: model.provider.to_string(),
-        credential: None,
+        provider_account: None,
         model: model.id.clone(),
         purpose: LedgerPurpose::ChangeRequest,
         usage: outcome.usage,

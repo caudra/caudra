@@ -1229,7 +1229,7 @@ data: [DONE]\n";
                     ProviderEvent::ThinkingBoundary => {}
                     ProviderEvent::ToolAliases { .. }
                     | ProviderEvent::ToolInputReady { .. }
-                    | ProviderEvent::CredentialRouted { .. }
+                    | ProviderEvent::ProviderAccountRouted { .. }
                     | ProviderEvent::ResponseHead => {}
                 }
             }

@@ -75,7 +75,7 @@ import { followInboxRequests, openedForInbox } from "#web/push/open-inbox"
 
 const WorkbenchPicker = lazy(() => import("#web/workbench/picker"))
 const Palette = lazy(() => import("#web/palette/palette"))
-const CredentialsPanel = lazy(() => import("#web/credentials/panel"))
+const ProviderAccountsPanel = lazy(() => import("#web/provider-accounts/panel"))
 const IssuesDialog = lazy(() => import("#web/integrations/issues/dialog"))
 const NEW_TAB_LABEL = `${NEW_PICKER_TITLE}…`
 /** Bindings the palette leaves out: itself, and the other keys of one action. */
@@ -229,7 +229,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"credentials" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
+  const [sheet, setSheet] = useState<"provider-accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(sheet !== null)
   const shell = useMemo<Shell>(() => {
@@ -246,7 +246,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       },
       openHelp: () => setHelp(true),
       openDevices: () => show("/hub/devices"),
-      openCredentials: () => setSheet("credentials"),
+      openProviderAccounts: () => setSheet("provider-accounts"),
       openNodes: () => show("/nodes"),
       openSettings: () => {
         setSheet(null)
@@ -489,7 +489,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       <PageTitle />
       <SeenSessions />
       {sheet === "issues" && <Suspense fallback={null}><IssuesDialog close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} /></Suspense>}
-      {sheet === "credentials" && <Suspense fallback={null}><CredentialsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} openNodes={shell.openNodes} openNode={(node) => { setSheet(null); void router.navigate({ to: "/nodes/$node/credentials", params: { node } }) }} /></Suspense>}
+      {sheet === "provider-accounts" && <Suspense fallback={null}><ProviderAccountsPanel close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} openNodes={shell.openNodes} openNode={(node) => { setSheet(null); void router.navigate({ to: "/nodes/$node/providers", params: { node } }) }} /></Suspense>}
       <Dialog open={help} onOpenChange={setHelp}>
         <DialogContent
           className="sm:max-w-lg"

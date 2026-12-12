@@ -5,13 +5,14 @@ mod browser_profiles;
 mod commissions;
 mod config;
 mod connect;
-mod credentials;
 mod decisions;
 mod embeddings;
 mod endpoints;
 #[cfg(unix)]
 mod held_terminals;
 mod images;
+#[cfg(unix)]
+mod keys;
 mod link;
 mod logs;
 mod memory;
@@ -23,6 +24,7 @@ mod permissions;
 mod project;
 #[cfg(unix)]
 mod prompt;
+mod provider_accounts;
 mod restart;
 mod serve;
 #[cfg(unix)]
@@ -58,23 +60,26 @@ use caudra_config::config_file::{
 use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
-use caudra_providers::credentials::{parse_credential_overrides, set_process_selection};
+use caudra_providers::provider_accounts::{
+    parse_provider_account_overrides, set_process_selection,
+};
 use caudra_serve::install_hub_choices;
-use caudra_storage::credentials::{CredentialSelection, ensure_legacy_auth_migrated};
 use caudra_storage::paths;
+use caudra_storage::provider_accounts::{ProviderAccountSelection, ensure_legacy_auth_migrated};
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
 use crate::cli::{
-    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, ServeAction,
-    normalize_tool_name,
+    AuthAction, Cli, Command, McpAction, MessageAction, MobileAction, ModelsAction, NodeAction,
+    ServeAction, normalize_tool_name,
 };
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
 
 pub use restart::{Finish, restart};
+use service::Program;
 
 /// The three names Workcell's shell forwards from this process into every
 /// command it runs. Windows reads the last two, Unix the first.
@@ -85,11 +90,7 @@ const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact 
 const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
-const CREDENTIAL_ENV: &str = "CAUDRA_CREDENTIAL";
-/// What builds before the credentials rename read instead of [`CREDENTIAL_ENV`].
-const RETIRED_CREDENTIAL_ENV: &str = "CAUDRA_ACCOUNT";
-const RETIRED_CREDENTIAL_ENV_IGNORED: &str =
-    "CAUDRA_ACCOUNT is ignored; set CAUDRA_CREDENTIAL instead";
+const PROVIDER_ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
 
 /// Guards a command hands back because work they guard may outlive it:
 /// `main` drops them last, after the final telemetry and log flushes.
@@ -102,22 +103,13 @@ impl HeldToExit {
     }
 }
 
-/// `CAUDRA_CREDENTIAL` first, so a `--credential` for the same provider wins. Both
+/// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
-fn apply_credential_overrides(flags: &[(String, CredentialSelection)]) -> Result<()> {
-    let from_env = match env::var(CREDENTIAL_ENV) {
-        Ok(specs) => parse_credential_overrides(&specs)
-            .with_context(|| format!("invalid {CREDENTIAL_ENV}"))?,
-        Err(_) => {
-            if env::var_os(RETIRED_CREDENTIAL_ENV).is_some() {
-                tracing::warn!(
-                    variable = RETIRED_CREDENTIAL_ENV,
-                    "{RETIRED_CREDENTIAL_ENV_IGNORED}"
-                );
-                eprintln!("warning: {RETIRED_CREDENTIAL_ENV_IGNORED}");
-            }
-            Vec::new()
-        }
+fn apply_provider_account_overrides(flags: &[(String, ProviderAccountSelection)]) -> Result<()> {
+    let from_env = match env::var(PROVIDER_ACCOUNT_ENV) {
+        Ok(specs) => parse_provider_account_overrides(&specs)
+            .with_context(|| format!("invalid {PROVIDER_ACCOUNT_ENV}"))?,
+        Err(_) => Vec::new(),
     };
     for (provider, selection) in from_env.into_iter().chain(flags.iter().cloned()) {
         set_process_selection(&provider, Some(selection));
@@ -695,7 +687,7 @@ pub fn dispatch(
             install_measurements(&cli.startup, storage);
         }
     }
-    apply_credential_overrides(&cli.credentials)?;
+    apply_provider_account_overrides(&cli.provider_accounts)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {
@@ -768,10 +760,14 @@ pub fn dispatch(
                 AuthAction::Status { refresh } => subcmd::auth_status(&storage, refresh)?,
                 AuthAction::Use {
                     provider,
-                    credential,
-                } => credentials::use_credential(&storage, &slugify(&provider), &credential)?,
+                    provider_account,
+                } => provider_accounts::use_provider_account(
+                    &storage,
+                    &slugify(&provider),
+                    &provider_account,
+                )?,
                 AuthAction::Rename { provider, from, to } => {
-                    credentials::rename(&storage, &slugify(&provider), &from, &to)?
+                    provider_accounts::rename(&storage, &slugify(&provider), &from, &to)?
                 }
             }
         }
@@ -827,7 +823,7 @@ pub fn dispatch(
         Some(Command::Serve {
             action: Some(ServeAction::Uninstall),
             ..
-        }) => service::uninstall()?,
+        }) => service::uninstall(Program::Serve)?,
         Some(Command::Serve {
             action:
                 Some(ServeAction::Pair {
@@ -857,12 +853,31 @@ pub fn dispatch(
             no_open,
         }) => return serve::run(port, bind, replace, no_startup_link, no_open, &cli, held),
         Some(Command::Node {
+            action:
+                Some(NodeAction::Install {
+                    yes,
+                    roots,
+                    hubs,
+                    name,
+                }),
+            ..
+        }) => node::install(roots, hubs, name, yes)?,
+        Some(Command::Node {
+            action: Some(NodeAction::Uninstall),
+            ..
+        }) => service::uninstall(Program::Node)?,
+        Some(Command::Node {
+            action: Some(NodeAction::Restart),
+            ..
+        }) => return node::restart().map(Finish::Exit),
+        Some(Command::Node {
+            action: None,
             roots,
             hubs,
             name,
             invitation_file,
         }) => {
-            return node::run(roots, hubs, name, invitation_file, &cli, held).map(Finish::Exit);
+            return node::run(roots, hubs, name, invitation_file, &cli, held);
         }
         Some(Command::Link {
             action,
@@ -872,7 +887,7 @@ pub fn dispatch(
             pair_only,
         }) => {
             let serve = (!pair_only).then_some((&cli, held));
-            return link::run(action, url, label.as_deref(), !no_manage, serve).map(Finish::Exit);
+            return link::run(action, url, label.as_deref(), !no_manage, serve);
         }
         Some(Command::Connect {
             action,

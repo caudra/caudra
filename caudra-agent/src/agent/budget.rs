@@ -289,7 +289,7 @@ pub fn spend_event(turn: &TurnCompleteEvent, purpose: LedgerPurpose) -> AgentEve
         provider: turn.provider.clone(),
         model: turn.model.clone(),
         purpose,
-        credential: turn.credential.clone(),
+        provider_account: turn.provider_account.clone(),
     }
 }
 
@@ -309,7 +309,7 @@ async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
         provider,
         model,
         purpose,
-        credential,
+        provider_account,
     } = spent
     else {
         return;
@@ -317,7 +317,7 @@ async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
     let state = ledger.state.clone();
     let row = TurnUsage {
         provider: provider.clone(),
-        credential: credential.clone().unwrap_or_default(),
+        provider_account: provider_account.clone().unwrap_or_default(),
         model: model.clone(),
         cwd: ledger.cwd.clone(),
         purpose: *purpose,
@@ -394,7 +394,7 @@ mod tests {
             interrupted: false,
             cost: None,
             billing: Billing::Api,
-            credential: None,
+            provider_account: None,
             context_size: None,
             context_window: 0,
         }))

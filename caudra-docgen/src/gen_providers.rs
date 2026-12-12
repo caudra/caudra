@@ -109,7 +109,7 @@ const AUTH_RELOADING: &str = r#"## Auth Reloading
 
 Caudra re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `caudra auth login` in another terminal or change an env var, the next session picks it up without a restart.
 
-A provider can have several credentials, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one credential per key. A login, a logout, or a credential choice made in another process reaches a running conversation at its next [cold point](/docs/credentials/#how-auto-switches). See [Credentials](/docs/credentials/) for how Caudra chooses between them."#;
+A provider can have several accounts, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one account per key. A login, a logout, or a provider account choice made in another process reaches a running conversation at its next [cold point](/docs/accounts/#how-auto-switches). See [Provider accounts](/docs/accounts/) for how Caudra chooses between them."#;
 
 const BASE_URL_OVERRIDES: &str = r#"## Base URL Overrides
 
@@ -269,7 +269,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let model_fields = keys_table(&document, &[example::providers::MODELS]);
     let override_fields = keys_table(&document, &[example::providers::UPSTREAM]);
     let switching_fields = keys_table(&document, &[example::providers::SWITCHING]);
-    let credential_fields = keys_table(&document, &[example::providers::CREDENTIALS]);
+    let provider_account_fields = keys_table(&document, &[example::providers::ACCOUNTS]);
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
     let decision_prices = decision_prices_table();
     let image_fields = keys_table(&document, &[example::providers::IMAGE_ENDPOINT]);
@@ -399,19 +399,19 @@ Provider-level fields apply to every model from that upstream. Per-model entries
 {override_fields}
 Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment. Point the upstream base url at the full API root, such as `https://api.z.ai/api/paas/v4`.
 
-### Credentials
+### Accounts
 
-`[[SLUG.credentials]]` entries list a provider's [credentials](/docs/credentials/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
+`[[SLUG.accounts]]` entries list a provider's [accounts](/docs/accounts/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
 
 ```toml
 [anthropic.switching]
 strategy = "paced"
 prefer_below = 25
 
-[[anthropic.credentials]]
+[[anthropic.accounts]]
 name = "personal"
 
-[[anthropic.credentials]]
+[[anthropic.accounts]]
 name = "api"
 fallback = true
 ```
@@ -419,10 +419,10 @@ fallback = true
 A `[SLUG.switching]` table takes these keys:
 
 {switching_fields}
-Each `[[SLUG.credentials]]` entry takes these keys:
+Each `[[SLUG.accounts]]` entry takes these keys:
 
-{credential_fields}
-See [How Auto switches](/docs/credentials/#how-auto-switches) for what the thresholds do.
+{provider_account_fields}
+See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
 
 A top-level `[switching]` table lets Auto move a conversation to another provider's subscription once its own provider's subscriptions run low. It is off until the table lists at least two providers:
 
@@ -432,7 +432,7 @@ providers = ["anthropic", "openai"]
 ```
 
 {provider_order_fields}
-See [Across providers](/docs/credentials/#across-providers) for which model the conversation moves to and when it comes back.
+See [Across providers](/docs/accounts/#across-providers) for which model the conversation moves to and when it comes back.
 
 ### Editing in the web UI
 
@@ -443,8 +443,25 @@ With the [web server](/docs/serve/), a machine's **Providers** tab edits this fi
 - `api_key` goes one way. The form keeps the saved key while its field stays empty, and the text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{{env:}}` or `{{file:}}` reference shows as written.
 - The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable goes to the new origin only once you allow it.
 - On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
-- `credentials` and `switching` stay as written. Change them with [`/credentials`](/docs/credentials/) or a machine's **Credentials** tab.
+- `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
 - A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
+
+### Renaming a provider
+
+**Rename** beside a custom provider on a machine's **Providers** tab gives the provider a new slug. Its model IDs change from `old-slug/model` to `new-slug/model`. The machine moves everything that names the old slug:
+
+- its tables in this file, in place with their comments, and its entry in the top-level `[switching]` order
+- its saved accounts and their usage history
+- the models chosen, recent, and marked as favorites, thinking levels, and pstack roles
+- `[provider] default_model` and the keys of `[agent.steering.models]` in the global `caudra.toml`
+
+The old model IDs keep working, so a session or a project's `.caudra/` file that names one still finds the model, and a running session moves to the new slug at its next turn. A rename never rewrites a project's files or an `allowed_models` or `excluded_models` pattern, and lists each pattern that names the old slug so you can edit it.
+
+A custom provider that sets neither `api_key` nor `api_key_env` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes the old variable's name as the provider's `api_key_env`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
+
+A hub can rename a custom provider it lends to nodes, and lends it to the same nodes under the new slug. Each node moves what it stores of the provider, as the list above describes, and writes none of the hub's definition to this file. The node keeps its leases, and its running sessions move to the new slug at their next turn. A node that was offline during the rename moves its state the next time it connects to the hub.
+
+The machine refuses a built-in provider and a provider the managing hub defines or lends accounts for. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
 
 ### Decision endpoints
 

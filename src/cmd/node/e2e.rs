@@ -5,7 +5,7 @@
 //! fresh, because a session's store resolves from the process's own.
 
 mod commissions;
-mod hub_credentials;
+mod hub_provider_accounts;
 mod messaging;
 mod tui;
 mod tui_stack;
@@ -769,7 +769,7 @@ fn a_hub_drives_a_real_host_on_its_node_and_a_dropped_link_replays_nothing() {
         .unwrap()
         .unwrap();
         let claim = NodeClaim::take(&parts.state_dir).unwrap();
-        let node = HeadlessNode::start(store, parts, claim).unwrap();
+        let node = HeadlessNode::start(store, parts, claim, None).unwrap();
         let id = hub.until_linked();
 
         let mut acp = hub.acp(&runtime, &id);

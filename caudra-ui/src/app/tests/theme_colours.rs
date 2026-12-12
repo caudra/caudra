@@ -37,7 +37,7 @@ use crate::components::messages::ASSISTANT_LABEL;
 use crate::components::permission_prompt::{MCP_NOTE, mcp_request};
 use crate::components::worktree_picker::{WorktreeOverview, WorktreeView};
 use crate::components::{Overlay, key};
-use crate::components::{credentials_modal, link_modal};
+use crate::components::{link_modal, providers_modal};
 use crate::theme::{self, Theme};
 
 const WIDTH: u16 = 160;
@@ -213,9 +213,9 @@ const SURFACES: &[Surface] = &[
         shown: |app| app.decisions_modal.is_open(),
     },
     Surface {
-        name: "credentials_modal",
-        open: |app, _| app.credentials_modal.open(credentials_modal::tests::pool()),
-        shown: |app| app.credentials_modal.is_open(),
+        name: "providers_modal",
+        open: |app, _| app.providers_modal.open(providers_modal::tests::pool()),
+        shown: |app| app.providers_modal.is_open(),
     },
     Surface {
         name: "skills_modal",

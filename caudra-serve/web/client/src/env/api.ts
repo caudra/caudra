@@ -1,6 +1,6 @@
 import { z } from "zod"
 
-import { outcomeSchema, type NodeOutcome } from "@/hub-credentials/api"
+import { outcomeSchema, type NodeOutcome } from "@/hub-provider-accounts/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import type { Fetch, TokenStorage } from "@/store/shell"

@@ -56,7 +56,7 @@ export const usageSearchSchema = z.object({
   /** The breakdown shown. */
   tab: optional(z.enum(BREAKDOWNS)),
   provider: optional(text),
-  credential: optional(text),
+  provider_account: optional(text),
   model: optional(text),
   project: optional(text),
   worktree: optional(text),
@@ -135,7 +135,7 @@ export function available(dimension: ChartSplit, aggregate: boolean, project?: s
 
 /** The change of the address that filters by a breakdown row or a series key of `dimension`: its label, and on the
  * server page a project's own node too. Null where nothing filters by it, as a key with no label, which usage with
- * no recorded credential has. */
+ * no recorded account has. */
 export function pickFilter(dimension: ChartSplit, key: { label: string; node: NodeId | null; project?: string }, aggregate: boolean): Partial<UsageSearch> | null {
   if (dimension === "token_type" || !available(dimension, aggregate, key.project)) return null
   if (dimension === "node") return key.node === null ? null : { node: [key.node] }

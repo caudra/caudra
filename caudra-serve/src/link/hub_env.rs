@@ -34,11 +34,11 @@ use workcell_tool_contract::shell_env::MAX_SET_VALUE_BYTES;
 use super::hub_assignments::{
     NodeOutcome, Outcome, Resource, change_variable, give_variable_in_turn,
 };
-use super::hub_credentials::{
+use super::hub_leases::LEASE_TERM;
+use super::hub_provider_accounts::{
     Failure, Granted, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING,
     LEASE_TOO_LARGE, StoreError, managed_in, tenures, unreadable,
 };
-use super::hub_leases::LEASE_TERM;
 use super::lent_env::{
     Entry, EntryKind, INVALID_VALUE_KIND, LentEnv, LentEnvError, MAX_ENTRIES, Stored, StoredEntry,
     is_config_id,
@@ -464,7 +464,7 @@ fn add_entry(links: &LinkHub, expected: u64, new: &NewEntry) -> Result<(String, 
     });
     match saved {
         Ok(revision) => {
-            links.hub_credentials.lending_changed();
+            links.hub_provider_accounts.lending_changed();
             Ok((id, revision))
         }
         Err(failure) => {
@@ -506,7 +506,7 @@ fn replace_secret(
     if let Some(old_file) = &old_file {
         links.lent_env.drop_secret(old_file);
     }
-    links.hub_credentials.lending_changed();
+    links.hub_provider_accounts.lending_changed();
     Ok(revision)
 }
 
@@ -623,7 +623,7 @@ fn forget_entry(links: &LinkHub, id: &str) {
             if let Some(removed_file) = &removed_file {
                 links.lent_env.drop_secret(removed_file);
             }
-            links.hub_credentials.lending_changed();
+            links.hub_provider_accounts.lending_changed();
         }
         Err(_) => tracing::warn!(%id, "kept an entry no node was given, which a delete removes"),
     }
@@ -715,7 +715,7 @@ async fn change(
         if let Some(old_file) = &old_file {
             links.lent_env.drop_secret(old_file);
         }
-        links.hub_credentials.lending_changed();
+        links.hub_provider_accounts.lending_changed();
         tracing::info!(acting = ?principal.acting(), %id, %name, renamed = renamed.is_some(), replaced = edit.value.is_some(), "changed a shell variable the hub lends");
         let reply = EntryReply {
             revision: revision.to_string(),
@@ -760,7 +760,7 @@ async fn remove(
         if let Some(removed_file) = &removed_file {
             links.lent_env.drop_secret(removed_file);
         }
-        links.hub_credentials.lending_changed();
+        links.hub_provider_accounts.lending_changed();
         tracing::info!(acting = ?principal.acting(), %id, "removed a shell variable the hub lends");
         let holders = holders_of(links)?.remove(&id).unwrap_or_default();
         let withdrawn = change_variable(links, &principal, &id, &[], &holders)?;
@@ -893,7 +893,7 @@ fn label_free(
 
 /// The ids of the entries each node holds, by node.
 fn held_by_node(links: &LinkHub) -> Result<BTreeMap<String, Vec<String>>, EnvFailure> {
-    let (_, held) = links.hub_credentials.held(&tenures(links)?)?;
+    let (_, held) = links.hub_provider_accounts.held(&tenures(links)?)?;
     Ok(held
         .into_iter()
         .map(|(node, held)| (node, held.variables))
@@ -971,7 +971,7 @@ fn listing(links: &LinkHub) -> Result<HubEnvReply, EnvFailure> {
 fn refusals_of(links: &LinkHub) -> Result<BTreeMap<String, Vec<NodeRefusal>>, EnvFailure> {
     let mut refusals: BTreeMap<String, Vec<NodeRefusal>> = BTreeMap::new();
     for node in links.pairing.registry.list()? {
-        for refused in links.hub_credentials.refused(&node.id).variables {
+        for refused in links.hub_provider_accounts.refused(&node.id).variables {
             refusals.entry(refused.id).or_default().push(NodeRefusal {
                 node: node.id.clone(),
                 code: refused.code,
@@ -1034,7 +1034,7 @@ pub(super) fn lend(
             code: code.to_owned(),
         }
     };
-    let mut generation = links.hub_credentials.generation(id);
+    let mut generation = links.hub_provider_accounts.generation(id);
     let (tenure, value) = match may_lend(links, id, entry, definition) {
         Ok(lending) => lending,
         Err(code) => return refused(code),
@@ -1052,7 +1052,7 @@ pub(super) fn lend(
             Ok(_) => {}
             Err(code) => return refused(code),
         }
-        if links.hub_credentials.note_grant(
+        if links.hub_provider_accounts.note_grant(
             id,
             generation,
             Granted::Variable(entry.to_owned()),
@@ -1061,7 +1061,7 @@ pub(super) fn lend(
         ) {
             return LeaseOutcome::Granted { grant, tenure };
         }
-        generation = links.hub_credentials.generation(id);
+        generation = links.hub_provider_accounts.generation(id);
     }
 }
 
@@ -1077,7 +1077,10 @@ fn may_lend(
         .ok()
         .flatten()
         .ok_or(LEASE_NOT_MANAGING)?;
-    if !links.hub_credentials.allows_variable(id, &tenure, entry) {
+    if !links
+        .hub_provider_accounts
+        .allows_variable(id, &tenure, entry)
+    {
         return Err(LEASE_NOT_ASSIGNED);
     }
     let env = links.lent_env.read().map_err(|_| LEASE_FAILED)?;

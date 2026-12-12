@@ -51,7 +51,7 @@ export const nodeSchema = z.object({
   sessions: z.object({ total: z.number().int().nonnegative(), offline: z.number().int().nonnegative() }),
   /** What the hub grants the node; every scope for a process of its own machine. */
   scopes: z.array(z.string()),
-  /** The node names this hub its managing hub, so the hub reads its credentials. */
+  /** The node names this hub its managing hub, so the hub reads its accounts. */
   managed: z.boolean().optional(),
   /** The node lets no hub manage it until its owner hands one management. */
   no_manage: z.boolean().optional(),

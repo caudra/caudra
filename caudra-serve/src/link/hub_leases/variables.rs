@@ -23,7 +23,7 @@ use caudra_link::identity::{Locator, random_id};
 use caudra_storage::auth::now_millis;
 
 use super::{HubLeases, LEASE_TERM, Leasing, RENEW_BEFORE, millis};
-use crate::link::hub_credentials::{LEASE_BUSY, LEASE_NOT_LEASABLE};
+use crate::link::hub_provider_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE};
 
 /// How long the node waits to ask again for an entry the hub refused, the
 /// first time and at most, as the hub may lend it once a reference it reads
@@ -331,7 +331,7 @@ impl HubLeases {
             request,
             resource: LeaseResource::ShellVariable,
             provider: String::new(),
-            credential: id,
+            name: id,
             rejected: None,
             definition: Some(digest),
         });

@@ -5,8 +5,8 @@ import { createServer, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { promisify } from "node:util"
 
-import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-credentials"
-import { endpointRefusedBecause, hubModelWords, NEVER_LENT, usedBy } from "../client/src/hub-credentials/text"
+import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-provider-accounts"
+import { endpointRefusedBecause, hubModelWords, NEVER_LENT, usedBy } from "../client/src/hub-provider-accounts/text"
 import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
 import { testNodeId } from "../client/src/test/ids"
 
@@ -168,7 +168,7 @@ test("This hub's row of Manage nodes switches the hub's own decisions to a model
     await chooseActive(page, "decisions", first)
     await expect(page.getByTestId("models-notice")).toContainText(NOW_IN_USE)
 
-    await page.goto("/hub/credentials")
+    await page.goto("/hub/providers")
     await expect(card(first).getByTestId("hub-model-used-here")).toHaveText(usedBy(true, []))
     await manage(second, true, hubModelWords("decisions", first).review.on, "on")
     await expect(card(second).getByTestId("hub-model-used-here")).toHaveText(usedBy(true, []))

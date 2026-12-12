@@ -64,7 +64,9 @@ use crate::session::{LiveMode, SessionState};
 use crate::structured;
 use crate::translate::META_NAMESPACE;
 use crate::turn::{Delivery, META_PROMPT_ID, Prompt, PromptDirective, PromptIdentity};
-use crate::{AcpCredentials, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
+use crate::{
+    AcpParams, AcpProviderAccounts, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked,
+};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
 pub(crate) const UNKNOWN_ID: i64 = 1002;
@@ -599,17 +601,17 @@ pub(crate) fn project_dir() -> &'static str {
         .expect("a temporary directory with a UTF-8 path")
 }
 
-/// Credentials that are signed in or out as the test says, never the machine's.
-pub(crate) struct TestCredentials {
+/// Provider accounts that are signed in or out as the test says, never the machine's.
+pub(crate) struct TestProviderAccounts {
     signed_in: AtomicBool,
-    /// A model with a credential even while signed out, which resolution names
+    /// A model with a provider account even while signed out, which resolution names
     /// once set, as a keyless custom provider's listing does.
     found: Mutex<Option<&'static str>>,
     /// Holds the next read of the models until the test lets it go.
     held: Mutex<Option<Receiver<()>>>,
 }
 
-impl TestCredentials {
+impl TestProviderAccounts {
     pub(crate) fn new(signed_in: bool) -> Arc<Self> {
         Arc::new(Self {
             signed_in: AtomicBool::new(signed_in),
@@ -634,7 +636,7 @@ impl TestCredentials {
     }
 }
 
-impl AcpCredentials for TestCredentials {
+impl AcpProviderAccounts for TestProviderAccounts {
     fn check(&self, model: &Model) -> Result<(), String> {
         if self.signed_in.load(Ordering::SeqCst) || *locked(&self.found) == Some(&*model.spec()) {
             Ok(())
@@ -657,7 +659,7 @@ impl AcpCredentials for TestCredentials {
     }
 }
 
-pub(crate) fn test_params(credentials: Arc<TestCredentials>) -> AcpParams {
+pub(crate) fn test_params(provider_accounts: Arc<TestProviderAccounts>) -> AcpParams {
     let resolver: AcpRuntimeResolver = Arc::new(|_| Ok(AcpRuntime::default()));
     AcpParams {
         model: Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -667,7 +669,7 @@ pub(crate) fn test_params(credentials: Arc<TestCredentials>) -> AcpParams {
         permission_mode: None,
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
-        credentials,
+        provider_accounts,
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
@@ -741,7 +743,7 @@ pub(crate) struct TestServer {
     pub(crate) answers: PendingAnswer,
     pub(crate) sid: SessionId,
     pub(crate) permissions: Arc<PermissionManager>,
-    pub(crate) credentials: Arc<TestCredentials>,
+    pub(crate) provider_accounts: Arc<TestProviderAccounts>,
     inbox: Receiver<Incoming>,
     /// Keeps the server's weak sender alive, as the reader task does.
     _events: Sender<Incoming>,
@@ -749,18 +751,18 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub(crate) fn initialized() -> Self {
-        Self::with_credentials(TestCredentials::new(true))
+        Self::with_provider_accounts(TestProviderAccounts::new(true))
     }
 
     /// A server whose every provider lacks credentials.
     pub(crate) fn signed_out() -> Self {
-        Self::with_credentials(TestCredentials::new(false))
+        Self::with_provider_accounts(TestProviderAccounts::new(false))
     }
 
-    fn with_credentials(credentials: Arc<TestCredentials>) -> Self {
+    fn with_provider_accounts(provider_accounts: Arc<TestProviderAccounts>) -> Self {
         let (outbound, frames) = Outbound::channel();
         let (events, inbox) = flume::unbounded();
-        let params = test_params(Arc::clone(&credentials));
+        let params = test_params(Arc::clone(&provider_accounts));
         let connection = Connection {
             outbound: outbound.clone(),
             client: Some(ClientProfile::default()),
@@ -800,7 +802,7 @@ impl TestServer {
             answers: pending_answer(&AnswerBroker::default()),
             sid: SessionId::from(String::new()),
             permissions: permission_manager(),
-            credentials,
+            provider_accounts,
             inbox,
             _events: events,
         }

@@ -37,9 +37,9 @@ import {
   type StrategyItem,
   type Written,
 } from "@/bulk/apply"
-import type { Credentials } from "@/credentials/api"
-import { PROVIDER } from "@/credentials/fixture"
-import { READ_ONLY_CREDENTIALS } from "@/credentials/pool"
+import type { ProviderAccounts } from "@/provider-accounts/api"
+import { PROVIDER } from "@/provider-accounts/fixture"
+import { READ_ONLY_PROVIDER_ACCOUNTS } from "@/provider-accounts/pool"
 import { NOT_SENT_DETAIL, receiptText, type ItemResult } from "@/bulk/outcomes"
 import { Refused } from "@/lib/api"
 import { nodeIdSchema } from "@/lib/node"
@@ -48,7 +48,7 @@ import type { Envelope, SettingField, Stored } from "@/settings/api"
 
 const GPU = testNodeId("gpu")
 const ROW = { id: GPU, label: "gpu" }
-const BUSY = new Refused("busy", 503, { error: "busy", kind: "credentials_busy" })
+const BUSY = new Refused("busy", 503, { error: "busy", kind: "provider_accounts_busy" })
 const OFFLINE = new Refused("This node is paired but not linked now", 503)
 const NO_ANSWER = new TypeError("Failed to fetch")
 const DRAINING = new Refused("The server is shutting down", 503, { error: "draining", kind: "shutting_down" })
@@ -187,12 +187,12 @@ test("a receipt cut off by a reload counts a write never sent apart from one sen
   expect(receiptText(receipt)).toBe("ui.theme: 1 saved, 1 not sent, 1 outcome unknown.")
 })
 
-/** Clients of one node that answers `operations`, stores `envelope` for the theme, and lists `credentials`. */
-function clients(operations: string[], envelope: Envelope, credentials: Credentials = { revision: "3", providers: [PROVIDER] }): BulkClients {
+/** Clients of one node that answers `operations`, stores `envelope` for the theme, and lists `providerAccounts`. */
+function clients(operations: string[], envelope: Envelope, providerAccounts: ProviderAccounts = { revision: "3", providers: [PROVIDER] }): BulkClients {
   const refuse = () => Promise.reject(new Error("not read here"))
   return {
     settings: { operations: async () => operations, schema: refuse, read: async () => ({ revision: "1", project: null, settings: { [SET_LIGHT.key]: envelope } }), write: refuse },
-    credentials: { list: async () => credentials, refresh: refuse },
+    providerAccounts: { list: async () => providerAccounts, refresh: refuse },
     writer: {} as BulkClients["writer"],
   }
 }
@@ -221,10 +221,10 @@ test("a reset says it removes the key, and names a default only where the node s
   expect(view(overridden)?.before).toBe(notSetText(null))
 })
 
-test("a strategy goes only to a node that says it takes credential changes", async () => {
+test("a strategy goes only to a node that says it takes account changes", async () => {
   const strategy = strategyOperation(SOURCE, PROVIDER)
-  expect(await bulkPort(strategy, clients(["credentials.read"], themed(null)), instantly).read(GPU)).toEqual({ state: "not_attempted", reason: READ_ONLY_CREDENTIALS })
-  expect((await bulkPort(strategy, clients(["credentials.read", "credentials.write"], themed(null)), instantly).read(GPU)).state).toBe("ready")
+  expect(await bulkPort(strategy, clients(["provider_accounts.read"], themed(null)), instantly).read(GPU)).toEqual({ state: "not_attempted", reason: READ_ONLY_PROVIDER_ACCOUNTS })
+  expect((await bulkPort(strategy, clients(["provider_accounts.read", "provider_accounts.write"], themed(null)), instantly).read(GPU)).state).toBe("ready")
 })
 
 const providerRead = (key: string): ReadyItem => ({ key, label: key, state: "ready", fit: "change", view: { before: "", after: "", effective: null, applies: null }, patch: { strategy: "ordered" } })

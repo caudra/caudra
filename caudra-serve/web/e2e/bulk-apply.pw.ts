@@ -5,7 +5,7 @@ import { promisify } from "node:util"
 
 import { CHANGED_ON_NODE, DIFFERENT_KEPT, OFFLINE_NOT_ATTEMPTED } from "../client/src/bulk/apply"
 import { OUTCOME_LABELS } from "../client/src/bulk/outcomes"
-import { STRATEGY_LABELS } from "../client/src/credentials/pool"
+import { STRATEGY_LABELS } from "../client/src/provider-accounts/pool"
 import { applyKeyLabel, chosenCount, SHOW_NODES } from "../client/src/bulk/words"
 import { selectNode } from "../client/src/nodes/fleet"
 import { testNodeId } from "../client/src/test/ids"
@@ -14,13 +14,13 @@ import { stepBackUnderHeaders } from "./sticky"
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
 const SELF_SETTINGS = "/api/n/self/manage/settings"
-const SELF_CREDENTIALS = "/api/n/self/manage/credentials"
+const SELF_PROVIDER_ACCOUNTS = "/api/n/self/manage/provider-accounts"
 const THEME = "ui.theme"
 const LIGHT = "light"
 const INPUT_LINES = "ui.max_input_lines"
 const LINES = 12
 const STALE = 412
-const OPERATIONS = ["settings.read", "settings.write", "credentials.read", "credentials.write"]
+const OPERATIONS = ["settings.read", "settings.write", "provider_accounts.read", "provider_accounts.write"]
 const STALE_READ_CHECK = "agent.stale_read_check"
 
 /** A paired node behind the hub, holding a theme and a strategy, refusing its first `stale` writes as changed, and
@@ -57,10 +57,10 @@ const envelope = (value: string | number) => ({
 
 const provider = (slug: string, name: string, strategy: Strategy) => ({
   provider: slug, name, auto: true, overridden: false, locked_by: null, strategy, switch_below: 5, prefer_below: 20,
-  windows: null, next: null, selection: "auto", effective_selection: "auto", credentials: [],
+  windows: null, next: null, selection: "auto", effective_selection: "auto", accounts: [],
 })
 
-function credentials(node: FakeNode) {
+function providerAccounts(node: FakeNode) {
   return {
     revision: String(node.revision),
     across: [],
@@ -87,7 +87,7 @@ async function fleet(page: Page, nodes: FakeNode[]) {
     defaults = real.settings
     return route.fulfill({ json: { ...real, settings: { ...real.settings, [THEME]: envelope(LIGHT), [INPUT_LINES]: envelope(LINES) } } })
   })
-  await page.route((url) => url.pathname === SELF_CREDENTIALS, (route) => route.fulfill({ json: credentials({ ...GPU, strategy: "ordered", openai: "paced" }) }))
+  await page.route((url) => url.pathname === SELF_PROVIDER_ACCOUNTS, (route) => route.fulfill({ json: providerAccounts({ ...GPU, strategy: "ordered", openai: "paced" }) }))
   for (const node of nodes) {
     await page.route((url) => url.pathname.startsWith(`/api/n/${node.id}/manage/`), async (route: Route) => {
       const request = route.request()
@@ -98,7 +98,7 @@ async function fleet(page: Page, nodes: FakeNode[]) {
         const settings = node.theme === null ? defaults : { ...defaults, [THEME]: envelope(node.theme) }
         return route.fulfill({ json: { revision: String(node.revision), project: null, settings } })
       }
-      if (request.method() === "GET") return route.fulfill({ json: credentials(node) })
+      if (request.method() === "GET") return route.fulfill({ json: providerAccounts(node) })
       const body = request.postDataJSON()
       writes.push({ node: node.label, ifMatch: request.headers()["if-match"], body })
       if (node.hold) return
@@ -181,7 +181,7 @@ test("a key on a node's Settings page goes to the nodes chosen, replacing a diff
 test("a provider's strategy goes to other nodes without their pins or order", async ({ page }) => {
   const writes = await fleet(page, [{ ...GPU }])
   await signIn(page)
-  await page.goto("/nodes/self/credentials")
+  await page.goto("/nodes/self/providers")
   await page.getByRole("region", { name: "Anthropic" }).getByTestId("strategy-apply-others").click()
   const dialog = page.getByTestId("bulk-apply-dialog")
   await dialog.getByRole("checkbox", { name: GPU.label, exact: true }).click()

@@ -17,7 +17,7 @@ const KEY_GENERATION: StateKey = StateKey {
     name: "endpoints.key_generation",
     class: StateClass::Persistent,
 };
-/// How a selection of a credential or endpoint a hub lends is spelled:
+/// How a selection of a provider account or endpoint a hub lends is spelled:
 /// `hub:<hub>/<name>`.
 pub(crate) const HUB_SELECTION_PREFIX: &str = "hub:";
 pub(crate) const HUB_SELECTION_SEPARATOR: char = '/';

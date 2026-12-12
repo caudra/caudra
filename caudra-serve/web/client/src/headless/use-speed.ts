@@ -1,6 +1,6 @@
 import { ZodError } from "zod"
 
-import { managementRefusal, type CredentialsSource } from "@/credentials/fleet"
+import { managementRefusal, type ProviderAccountsSource } from "@/provider-accounts/fleet"
 import { OFFLINE, useNodeReads } from "@/headless/use-node-reads"
 import { Refused } from "@/lib/api"
 import { errorMessage } from "@/lib/error-message"
@@ -18,7 +18,7 @@ export interface NodeSpeed {
   canReset: boolean
 }
 
-async function readNode(state: AppState, { node, label, skipped }: CredentialsSource, _: null, signal: AbortSignal): Promise<NodeSpeed> {
+async function readNode(state: AppState, { node, label, skipped }: ProviderAccountsSource, _: null, signal: AbortSignal): Promise<NodeSpeed> {
   const unavailable = (problem: string) => ({ node, label, problem, endpoints: [], canReset: false })
   if (skipped) return unavailable(skipped)
   try {

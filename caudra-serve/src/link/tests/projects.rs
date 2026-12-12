@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::hub_credentials::{manage, tell_hub_management};
+use super::hub_provider_accounts::{manage, tell_hub_management};
 use super::{Linked, Rig, TestNode, eventually};
 use crate::agents::REVISION_CONFLICT;
 use crate::link::LinkHub;

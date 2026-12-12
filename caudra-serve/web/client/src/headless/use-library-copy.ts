@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
 import { targetRows, type TargetRow } from "@/bulk/apply"
-import { eachAtMost, NODES_AT_ONCE } from "@/credentials/fleet"
+import { eachAtMost, NODES_AT_ONCE } from "@/provider-accounts/fleet"
 import { LIBRARY_WRITE_OPERATION, type LibraryClient, type LibraryKind, type SentFile } from "@/library/api"
 import { COPY_STOPPED, NO_LIBRARY_WRITE } from "@/library/text"
 import { libraryRefusal } from "@/headless/use-node-library"

@@ -15,7 +15,7 @@ const NOW = Date.UTC(2026, 2, 25, 15, 30) / 1000
 test.each<[string, UsageSearch]>([
   ["the defaults", {}],
   ["the speed view", { view: "speed" }],
-  ["every field", { view: "efficiency", range: "7d", measure: "tokens", payer: "covered", split: "node", scale: "share", provider: "anthropic", credential: "anthropic/work", model: "anthropic/opus", project: "/home/me/repo", purpose: "chat", node: [GPU], session: "ses_1", sessionNode: GPU }],
+  ["every field", { view: "efficiency", range: "7d", measure: "tokens", payer: "covered", split: "node", scale: "share", provider: "anthropic", provider_account: "anthropic/work", model: "anthropic/opus", project: "/home/me/repo", purpose: "chat", node: [GPU], session: "ses_1", sessionNode: GPU }],
 ])("a search with %s reads back as written", (_, search) => {
   expect(validateUsageSearch(JSON.parse(JSON.stringify(search)))).toEqual(search)
 })
@@ -93,7 +93,7 @@ test.each<[string, Parameters<typeof pickFilter>, Partial<UsageSearch> | null]>(
   ["a node filters by itself", ["node", { label: "gpu", node: GPU }, true], { node: [GPU] }],
   ["a node on a node's page filters by nothing", ["node", { label: "gpu", node: GPU }, false], null],
   ["a token type filters by nothing", ["token_type", { label: "input", node: null }, true], null],
-  ["a key with no label filters by nothing", ["credential", { label: "", node: null }, true], null],
+  ["a key with no label filters by nothing", ["provider_account", { label: "", node: null }, true], null],
 ])("%s", (_, args, filter) => {
   expect(pickFilter(...args)).toEqual(filter)
 })

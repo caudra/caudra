@@ -543,7 +543,7 @@ impl Shared {
                     provider,
                     model,
                     purpose: LedgerPurpose::Decision,
-                    credential: None,
+                    provider_account: None,
                 })
                 .await;
         }

@@ -24,9 +24,6 @@ pub mod columns;
 #[path = "sessions/commission_spans.rs"]
 pub mod commission_spans;
 pub mod commit_origins;
-#[path = "sessions/credential_switches.rs"]
-pub mod credential_switches;
-pub mod credentials;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;
@@ -79,6 +76,10 @@ pub mod project_identity;
 pub mod project_registry;
 pub mod projects;
 pub mod prompt_stash;
+#[path = "sessions/provider_account_switches.rs"]
+pub mod provider_account_switches;
+pub mod provider_accounts;
+pub mod provider_rename;
 pub mod remote_content;
 pub mod retention;
 #[path = "sessions/script_runs.rs"]
@@ -358,13 +359,13 @@ pub enum StorageError {
     #[error(transparent)]
     InvalidName(#[from] auth::NameError),
     #[error(transparent)]
-    InvalidCredentialName(#[from] credentials::CredentialNameError),
+    InvalidProviderAccountName(#[from] provider_accounts::ProviderAccountNameError),
     #[error(transparent)]
-    InvalidProviderSlug(#[from] credentials::ProviderSlugError),
-    #[error("invalid credential record: {0}")]
-    InvalidCredentialRecord(String),
-    #[error("credential {0} already exists; choose another name or log it out first")]
-    CredentialExists(String),
+    InvalidProviderSlug(#[from] provider_accounts::ProviderSlugError),
+    #[error("invalid provider account record: {0}")]
+    InvalidProviderAccountRecord(String),
+    #[error("provider account {0} already exists; choose another name or log it out first")]
+    ProviderAccountExists(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("slug collision after max attempts")]
@@ -373,8 +374,8 @@ pub enum StorageError {
     EphemeralAlreadyActive,
     #[error("state database: {0}")]
     Database(Box<sessions::SessionError>),
-    #[error("another Caudra process is changing the credentials. Try again")]
-    CredentialsBusy,
+    #[error("another Caudra process is changing the provider accounts. Try again")]
+    ProviderAccountsBusy,
     #[error("another Caudra process is still renewing this MCP server's sign-in. Try again")]
     McpAuthBusy,
 }

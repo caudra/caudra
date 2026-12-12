@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::hub_credentials::{manage as allow_management, managed};
+use super::hub_provider_accounts::{manage as allow_management, managed};
 use super::memory::{
     BODY, DESCRIPTION, FIRST_EDIT, FRESH, FULL, NAME, NEVER_MIRRORED, NEVER_REMOVED, Node, OTHER,
     OTHER_DESCRIPTION, REMOVE_FIELD, SETTLED, TEAM, TRAIL, asked, collection, holds, hub_row,

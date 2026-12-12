@@ -10,9 +10,9 @@ export const USAGE_VERSION = 2
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
-export const SPLITS = ["provider", "credential", "model", "project", "worktree", "purpose", "token_type"] as const
+export const SPLITS = ["provider", "provider_account", "model", "project", "worktree", "purpose", "token_type"] as const
 /** The ledger's breakdowns, each a filter of the same name. */
-export const DIMENSIONS = ["provider", "credential", "model", "project", "worktree", "purpose"] as const
+export const DIMENSIONS = ["provider", "provider_account", "model", "project", "worktree", "purpose"] as const
 export type Step = (typeof STEPS)[number]
 export type Split = (typeof SPLITS)[number]
 export type Dimension = (typeof DIMENSIONS)[number]
@@ -84,7 +84,7 @@ export const usageReportSchema = z.object({
   totals: totalsSchema,
   /** The equally long period before `from`, null for all time. */
   previous: totalsSchema.nullable(),
-  breakdowns: z.object({ provider: breakdownSchema, credential: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
+  breakdowns: z.object({ provider: breakdownSchema, provider_account: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
   series: z.object({
     step: z.enum(STEPS),
     split: z.enum(SPLITS),
@@ -93,6 +93,8 @@ export const usageReportSchema = z.object({
   warming: z.array(warmingSchema),
   /** Every project and worktree with usage in the range under the other filters. */
   places: z.array(z.object({ project: z.string(), worktree: z.string() })),
+  /** The name the node shows each provider its rows name by, keyed by slug. Absent from an older node. */
+  provider_names: z.record(z.string(), z.string()).optional(),
 })
 
 const sessionRowSchema = z.object({
@@ -145,6 +147,8 @@ export type Breakdown = z.infer<typeof breakdownSchema>
 export type Part = z.infer<typeof partSchema>
 export type Warming = z.infer<typeof warmingSchema>
 export type UsageReport = z.infer<typeof usageReportSchema>
+/** Provider names keyed by slug. */
+export type ProviderNames = Record<string, string>
 export type SessionRow = z.infer<typeof sessionRowSchema>
 export type SessionsReply = z.infer<typeof sessionsReplySchema>
 export type SessionSlice = z.infer<typeof sessionSliceSchema>

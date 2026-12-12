@@ -7,7 +7,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubLibraryPage } from "#web/library/hub-page"
 import { NodeLibraryPage } from "#web/library/node-library-page"
 import { appRouter } from "#web/router"
-import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-credentials/api"
+import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-provider-accounts/api"
 import {
   HUB_LIBRARY_BULK_PATH,
   HUB_LIBRARY_ENTRIES_PATH,
@@ -95,8 +95,8 @@ const ASSIGNMENTS: AssignmentsReply = {
   revision: "9",
   hub_library: ["lib_review"],
   nodes: [
-    { node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], library: ["lib_review"] },
-    { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] },
+    { node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], library: ["lib_review"] },
+    { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] },
   ],
 }
 

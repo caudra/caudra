@@ -16,13 +16,13 @@ use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
-use crate::credentials::{
-    Failover, ResolvedCredential, RoutedCredential, RoutedProvider, lend_only_here,
-    require_credential,
-};
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
 use crate::model_data::Current;
+use crate::provider_accounts::{
+    Failover, ResolvedProviderAccount, RoutedProvider, RoutedProviderAccount, lend_only_here,
+    require_provider_account,
+};
 use crate::providers::Timeouts;
 use crate::providers::anthropic::Anthropic;
 use crate::providers::anthropic::bedrock;
@@ -68,10 +68,10 @@ pub const PROVIDER_PRIORITY: &[&str] = &[
     "deepseek",
 ];
 
-/// Where the credentials of a provider may come from besides `caudra auth login`.
+/// Where the provider accounts of a provider may come from besides `caudra auth login`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialSpec {
-    /// The environment variables an implicit credential may come from, the
+    /// The environment variables an implicit provider account may come from, the
     /// first set one winning.
     pub env_vars: Vec<String>,
     /// The provider runs with no credential at all.
@@ -276,10 +276,10 @@ impl ProviderKind {
     }
 
     /// Bedrock and the cloud SDKs bring their own credentials, so a provider
-    /// built on them ignores `credential`.
+    /// built on them ignores `provider_account`.
     pub fn create(
         self,
-        credential: &ResolvedCredential,
+        provider_account: &ResolvedProviderAccount,
         timeouts: Timeouts,
     ) -> Result<Box<dyn Provider>, AgentError> {
         match self {
@@ -287,34 +287,40 @@ impl ProviderKind {
                 if bedrock::is_enabled() {
                     Ok(Box::new(bedrock::Bedrock::new(timeouts)?))
                 } else {
-                    Ok(Box::new(Anthropic::new(credential, timeouts)?))
+                    Ok(Box::new(Anthropic::new(provider_account, timeouts)?))
                 }
             }
-            Self::OpenAi => Ok(Box::new(OpenAi::new(credential, timeouts)?)),
-            Self::Google => Ok(Box::new(Google::new(credential, timeouts)?)),
+            Self::OpenAi => Ok(Box::new(OpenAi::new(provider_account, timeouts)?)),
+            Self::Google => Ok(Box::new(Google::new(provider_account, timeouts)?)),
             Self::Copilot => Ok(Box::new(Copilot::new(
-                credential,
+                provider_account,
                 CopilotIdentity::Public,
                 timeouts,
             )?)),
             Self::CopilotEnterprise => Ok(Box::new(Copilot::new(
-                credential,
+                provider_account,
                 CopilotIdentity::Enterprise,
                 timeouts,
             )?)),
-            Self::Ollama => Ok(Box::new(LocalEndpoint::new(&OLLAMA, credential, timeouts)?)),
-            Self::LlamaCpp => Ok(Box::new(LocalEndpoint::new(
-                &LLAMACPP, credential, timeouts,
+            Self::Ollama => Ok(Box::new(LocalEndpoint::new(
+                &OLLAMA,
+                provider_account,
+                timeouts,
             )?)),
-            Self::Mistral => Ok(Box::new(Mistral::new(credential, timeouts)?)),
-            Self::Zai => Ok(Box::new(Zai::new(credential, timeouts)?)),
-            Self::DeepSeek => Ok(Box::new(DeepSeek::new(credential, timeouts)?)),
-            Self::OpenRouter => Ok(Box::new(OpenRouter::new(credential, timeouts)?)),
-            Self::Synthetic => Ok(Box::new(Synthetic::new(credential, timeouts)?)),
-            Self::TensorX => Ok(Box::new(TensorX::new(credential, timeouts)?)),
-            Self::Opencode => Ok(Box::new(Opencode::new(credential, timeouts)?)),
-            Self::Xai => Ok(Box::new(Xai::new(credential, timeouts)?)),
-            Self::Aperture => Ok(Box::new(Aperture::new(credential, timeouts)?)),
+            Self::LlamaCpp => Ok(Box::new(LocalEndpoint::new(
+                &LLAMACPP,
+                provider_account,
+                timeouts,
+            )?)),
+            Self::Mistral => Ok(Box::new(Mistral::new(provider_account, timeouts)?)),
+            Self::Zai => Ok(Box::new(Zai::new(provider_account, timeouts)?)),
+            Self::DeepSeek => Ok(Box::new(DeepSeek::new(provider_account, timeouts)?)),
+            Self::OpenRouter => Ok(Box::new(OpenRouter::new(provider_account, timeouts)?)),
+            Self::Synthetic => Ok(Box::new(Synthetic::new(provider_account, timeouts)?)),
+            Self::TensorX => Ok(Box::new(TensorX::new(provider_account, timeouts)?)),
+            Self::Opencode => Ok(Box::new(Opencode::new(provider_account, timeouts)?)),
+            Self::Xai => Ok(Box::new(Xai::new(provider_account, timeouts)?)),
+            Self::Aperture => Ok(Box::new(Aperture::new(provider_account, timeouts)?)),
         }
     }
 
@@ -350,7 +356,7 @@ impl ProviderKind {
     }
 }
 
-/// How the credentials of `slug` may be supplied. Fails for a slug no provider
+/// How the provider accounts of `slug` may be supplied. Fails for a slug no provider
 /// answers to, with the message building one would give.
 pub fn credential_spec(slug: &str) -> Result<CredentialSpec, AgentError> {
     credential_spec_in(slug, &crate::model_data::current())
@@ -410,30 +416,30 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
     }
 }
 
-/// The provider for `slug` signing in as `credential`.
-pub(crate) fn create_for_credential(
+/// The provider for `slug` signing in as `provider_account`.
+pub(crate) fn create_for_provider_account(
     slug: &str,
-    credential: &ResolvedCredential,
+    provider_account: &ResolvedProviderAccount,
     timeouts: Timeouts,
     data: &Arc<Current>,
 ) -> Result<Box<dyn Provider>, AgentError> {
     if slug == "opencode" {
         return Ok(Box::new(Opencode::with_catalog(
-            credential,
+            provider_account,
             timeouts,
             Arc::clone(data),
         )?));
     }
     if let Ok(kind) = ProviderKind::from_str(slug) {
-        return kind.create(credential, timeouts);
+        return kind.create(provider_account, timeouts);
     }
     if dynamic::display_name(slug).is_some() {
         return dynamic::create(slug, timeouts, data);
     }
     if custom::base_kind(slug).is_some() {
-        return custom::create(slug, credential, timeouts);
+        return custom::create(slug, provider_account, timeouts);
     }
-    if let Some(provider) = catalog::try_create(&data.catalog, slug, credential, timeouts) {
+    if let Some(provider) = catalog::try_create(&data.catalog, slug, provider_account, timeouts) {
         return provider;
     }
     Err(AgentError::Config {
@@ -469,8 +475,8 @@ pub trait CacheWarm: Send + Sync {
     /// How long the entry lives after a send refreshes it.
     fn ttl(&self) -> Duration;
 
-    /// The credential every warm goes to, when a router chose it.
-    fn credential(&self) -> Option<&RoutedCredential> {
+    /// The provider account every warm goes to, when a router chose it.
+    fn provider_account(&self) -> Option<&RoutedProviderAccount> {
         None
     }
 
@@ -551,7 +557,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// The usage limits alone, with nothing [`Self::fetch_usage`] asks
-    /// beside them, such as the credential's profile.
+    /// beside them, such as the provider account's profile.
     fn fetch_quota(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         self.fetch_usage()
     }
@@ -575,7 +581,7 @@ pub trait Provider: Send + Sync {
     }
 
     /// Called with a failed request's error before the agent waits to retry
-    /// it. A provider with several credentials may move the conversation `key`
+    /// it. A provider with several provider accounts may move the conversation `key`
     /// names to another one, so the retry should go out at once.
     fn failover<'a>(
         &'a self,
@@ -631,6 +637,24 @@ pub fn provider_available(slug: &str) -> bool {
     provider_for_slug(slug, Timeouts::default()).is_ok()
 }
 
+/// The name the user knows `slug` by: the `display_name` that `config`
+/// gives it, which a hub-defined provider takes from the hub, else the
+/// built-in, dynamic or catalog provider's own name, else the slug.
+pub fn provider_display_name(slug: &str, config: &ProvidersConfig) -> String {
+    if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
+        return name.clone();
+    }
+    if let Ok(kind) = ProviderKind::from_str(slug) {
+        return kind.display_name().to_owned();
+    }
+    if let Some(name) = dynamic::display_name(slug) {
+        return name.to_owned();
+    }
+    catalog::catalog_display_name(slug)
+        .or_else(|| builtin_provider(slug).map(|builtin| builtin.display_name.to_owned()))
+        .unwrap_or_else(|| slug.to_owned())
+}
+
 /// The curated default for `purpose` of each signed-in provider in [`PROVIDER_PRIORITY`] that
 /// `policy` allows, in that order. Only a table's declared default qualifies, so a premium model
 /// beside it, such as Fable, is never picked for a user who did not name it.
@@ -646,14 +670,14 @@ pub fn signed_in_defaults(
 }
 
 /// The model a run opens on when [`signed_in_defaults`] has none, taken from
-/// the `providers.toml` custom providers with a credential in the order
+/// the `providers.toml` custom providers with a provider account in the order
 /// `custom::fallback_spec` gives. Models a server listed count only once this
 /// process ran discovery, since listings are not kept on disk.
 pub fn custom_default(policy: &ModelPolicy) -> Option<Model> {
     let spec = custom::fallback_spec(
         &ProvidersConfig::load(),
         crate::model_registry::known_ids,
-        |slug| require_credential(slug).is_ok(),
+        |slug| require_provider_account(slug).is_ok(),
         |spec| policy.allows(spec),
     )?;
     Model::from_spec(&spec).ok()
@@ -1035,7 +1059,7 @@ pub async fn fetch_all_models(
 mod tests {
     use std::future::pending;
 
-    use caudra_config::providers::ModelPurpose;
+    use caudra_config::providers::{ModelPurpose, Protocol, ProviderDef};
     use caudra_storage::StateClass;
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use tempfile::TempDir;
@@ -1102,6 +1126,33 @@ mod tests {
         assert_eq!(model.spec(), spec);
         assert_eq!(model.supports_vision(), vision);
         assert_eq!(model.supports_thinking(), thinking);
+    }
+
+    const CUSTOM_SLUG: &str = "ninfer-4090";
+    const CUSTOM_NAME: &str = "Ninfer 4090";
+    const CUSTOM_URL: &str = "http://localhost:9000/v1";
+    const BUILTIN_SLUG: &str = "anthropic";
+    const BUILTIN_NAME: &str = ProviderKind::Anthropic.display_name();
+    const RENAMED_BUILTIN: &str = "Work Anthropic";
+
+    fn named(display_name: Option<&str>) -> ProviderDef {
+        ProviderDef {
+            display_name: display_name.map(str::to_owned),
+            protocol: Some(Protocol::Openai),
+            base_url: Some(CUSTOM_URL.to_owned()),
+            ..ProviderDef::default()
+        }
+    }
+
+    #[test_case(CUSTOM_SLUG, Some(CUSTOM_NAME), CUSTOM_NAME ; "custom_over_an_openai_base")]
+    #[test_case(CUSTOM_SLUG, None, CUSTOM_SLUG ; "unnamed_custom_shows_its_slug")]
+    #[test_case(BUILTIN_SLUG, Some(RENAMED_BUILTIN), RENAMED_BUILTIN ; "builtin_override")]
+    #[test_case(BUILTIN_SLUG, None, BUILTIN_NAME ; "builtin_own_name")]
+    fn a_provider_shows_its_display_name(slug: &str, display_name: Option<&str>, expected: &str) {
+        let mut config = ProvidersConfig::default();
+        config.upsert(slug.to_owned(), named(display_name));
+
+        assert_eq!(provider_display_name(slug, &config), expected);
     }
 
     #[test_case("openai/gpt-6.1-sol", Some("medium") ; "setup_model_gets_medium")]

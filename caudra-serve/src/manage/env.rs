@@ -40,7 +40,7 @@ use super::settings::{
     NO_CONFIG_DIRECTORY_KIND, WRITE_FAILED_KIND, etag, unloaded,
 };
 use super::{ManageGuard, ManageRefusal};
-use crate::link::{HubCredentialsStore, config_id};
+use crate::link::{HubProviderAccountsStore, config_id};
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
@@ -616,7 +616,7 @@ fn foreign(replace: bool) -> ForeignEntry {
 
 /// Takes the hub's own config entry of each of `names`, gone from its config, off every node it
 /// lent it to, so a value set under the name later never reaches them unasked.
-fn withdraw(lending: Option<&HubCredentialsStore>, names: &[String]) {
+fn withdraw(lending: Option<&HubProviderAccountsStore>, names: &[String]) {
     let Some(lending) = lending else {
         return;
     };

@@ -1,5 +1,5 @@
 //! Providers that the hub managing this node defines and sends with the
-//! credentials it lends. They live in this process only: [`ProvidersConfig::load`]
+//! accounts it lends. They live in this process only: [`ProvidersConfig::load`]
 //! adds them under a slug `providers.toml` leaves free, and no edit of the
 //! file ever writes one.
 //!

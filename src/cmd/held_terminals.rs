@@ -12,8 +12,8 @@
 use std::path::Path;
 use std::time::Duration;
 
-use caudra_serve::{Instance, StopSignal, TerminalHolders};
-use caudra_storage::StateDir;
+use caudra_serve::{Instance, StopCause, StopSignal, TerminalHolders};
+use caudra_storage::{StateDir, node_lock_held};
 use caudra_terminal_holder::{Identity, close_these, holders as listed, lock_dir};
 use color_eyre::Result;
 use futures_lite::future;
@@ -21,6 +21,7 @@ use tokio::runtime::Builder;
 use tokio::signal::unix::{SignalKind, signal};
 
 use super::prompt::{self, interactive, says_no};
+use super::service::Program;
 
 const PROBE_BUDGET: Duration = Duration::from_secs(5);
 const TERMINAL: &str = "terminal";
@@ -32,13 +33,23 @@ pub(super) enum Stop {
     /// By this signal, `None` for a stop asked for another way, such as
     /// `--replace`.
     Signal(Option<StopSignal>),
-    /// `caudra serve uninstall`, which stopped the login service.
+    /// `caudra serve uninstall` or `caudra node uninstall`, which stopped
+    /// the login service.
     Uninstall,
     /// A stop for a restart in place, whose server adopts the terminals.
     Restart,
 }
 
 impl Stop {
+    /// How a server or node stopped, as `cause` tells once it did.
+    pub(super) fn of(cause: &StopCause) -> Self {
+        if cause.restarts() {
+            Self::Restart
+        } else {
+            Self::Signal(cause.signal())
+        }
+    }
+
     /// Ctrl+C and uninstalling stop on purpose. A service manager restarts
     /// with SIGTERM or SIGHUP, and `--replace` and a restart in place
     /// restart too, so the next server adopts the terminals.
@@ -118,15 +129,25 @@ fn running(holders: &Path) -> Option<Vec<Identity>> {
     }
 }
 
-/// [`settle`] for the server of this state directory once its login
-/// service was uninstalled, unless another server runs on it and still
-/// uses the terminals.
-pub(super) fn settle_uninstalled() -> Result<()> {
+/// [`settle`] for the server or node of this state directory, as `program`
+/// says, once its login service was uninstalled, unless another one runs on
+/// it and still uses the terminals.
+pub(super) fn settle_uninstalled(program: Program) -> Result<()> {
     let storage = StateDir::resolve()?;
-    if Instance::probe(&storage, PROBE_BUDGET)?.is_some() {
+    let (running, holders) = match program {
+        Program::Serve => (
+            Instance::probe(&storage, PROBE_BUDGET)?.is_some(),
+            TerminalHolders::of_server(&storage),
+        ),
+        Program::Node => (
+            node_lock_held(&storage)?,
+            TerminalHolders::of_node(&storage),
+        ),
+    };
+    if running {
         return Ok(());
     }
-    if let Some(holders) = TerminalHolders::of_server(&storage) {
+    if let Some(holders) = holders {
         settle(holders.dir(), Stop::Uninstall);
     }
     Ok(())

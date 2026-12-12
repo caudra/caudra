@@ -4,7 +4,7 @@
 //! memory only: the key stays in the hub's store. `GET /api/hub-models`
 //! lists every endpoint with the nodes it is lent to, and `GET` and `PUT
 //! /api/nodes/{id}/hub-models` read and replace one node's, in the file
-//! [`super::hub_credentials`] keeps.
+//! [`super::hub_provider_accounts`] keeps.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -23,13 +23,13 @@ use caudra_link::control::{
     REFUSED_DEFINITION, REFUSED_STALE_DEFINITION, RefusedEndpoint,
 };
 use caudra_link::identity::Locator;
-use caudra_providers::credentials::hub::key_digest;
+use caudra_providers::provider_accounts::hub::key_digest;
 use caudra_storage::StateDir;
 use caudra_storage::id::{Node, canonical_id};
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use super::hub_credentials::{
+use super::hub_provider_accounts::{
     Failure, LEASE_FAILED, LEASE_NOT_ASSIGNED, LEASE_NOT_LEASABLE, LEASE_NOT_MANAGING, fits,
     known_node, lent_mcp, lent_variables, managed_in, tenures, unreadable,
 };
@@ -293,9 +293,9 @@ pub(super) fn lend(
     name: &str,
     definition: Option<&str>,
 ) -> LeaseOutcome {
-    let generation = links.hub_credentials.generation(id);
+    let generation = links.hub_provider_accounts.generation(id);
     let mut lent = may_lend(links, id, class, name, definition);
-    if links.hub_credentials.generation(id) != generation
+    if links.hub_provider_accounts.generation(id) != generation
         && let Ok((_, tenure)) = &lent
     {
         lent = match may_lend(links, id, class, name, definition) {
@@ -342,7 +342,7 @@ fn may_lend(
         return Err(LEASE_NOT_MANAGING);
     };
     if !links
-        .hub_credentials
+        .hub_provider_accounts
         .allows_endpoint(id, &tenure, class, name)
     {
         return Err(LEASE_NOT_ASSIGNED);
@@ -468,7 +468,9 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
         Err(refusal) => return *refusal,
     };
     let answered = blocking(move || -> Result<FleetModelsReply, Failure> {
-        let lent = links.hub_credentials.current_endpoints(&tenures(&links)?)?;
+        let lent = links
+            .hub_provider_accounts
+            .current_endpoints(&tenures(&links)?)?;
         let exports = EndpointExports::read(&links.store)?;
         let endpoints = exports
             .0
@@ -536,7 +538,7 @@ async fn replace(
             if !assigned.is_empty() && tenure.is_none() {
                 return Err(Failure::NotManaging);
             }
-            let (_, before) = links.hub_credentials.endpoints(&id, tenure.as_ref())?;
+            let (_, before) = links.hub_provider_accounts.endpoints(&id, tenure.as_ref())?;
             let exports = EndpointExports::read(&links.store)?;
             for wanted in assigned.iter().filter(|wanted| !before.contains(wanted)) {
                 let exported = exports
@@ -551,11 +553,11 @@ async fn replace(
                     Ok(_) => {}
                 }
             }
-            let (_, credentials) = links.hub_credentials.assigned(&id, tenure.as_ref())?;
+            let (_, provider_accounts) = links.hub_provider_accounts.assigned(&id, tenure.as_ref())?;
             let mcp = lent_mcp(&links, &id, tenure.as_ref())?;
             let variables = lent_variables(&links, &id, tenure.as_ref())?;
             if !fits(
-                &credentials,
+                &provider_accounts,
                 &Exports::read()?,
                 exports.lendable_all(&assigned),
                 mcp,
@@ -566,7 +568,7 @@ async fn replace(
             let (before, after): (BTreeSet<_>, BTreeSet<_>) =
                 (before.into_iter().collect(), assigned.iter().cloned().collect());
             links
-                .hub_credentials
+                .hub_provider_accounts
                 .replace_endpoints(&id, expected, tenure.as_ref(), assigned)?
                 .ok_or(Failure::Stale)?;
             for held in after.difference(&before) {
@@ -592,7 +594,7 @@ fn answer(answered: Result<Result<NodeModelsReply, Failure>, LinkError>) -> Resp
 fn listing(links: &LinkHub, id: &str) -> Result<NodeModelsReply, Failure> {
     known_node(links, id)?;
     let tenures = tenures(links)?;
-    let (revision, assigned) = links.hub_credentials.endpoints(id, tenures.get(id))?;
+    let (revision, assigned) = links.hub_provider_accounts.endpoints(id, tenures.get(id))?;
     let exports = EndpointExports::read(&links.store)?;
     let mut endpoints: Vec<NodeEndpoint> = exports
         .0
@@ -632,7 +634,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<NodeModelsReply, Failure> {
         revision: revision.to_string(),
         managed: tenures.contains_key(id),
         endpoints,
-        refused: links.hub_credentials.refused(id).endpoints,
+        refused: links.hub_provider_accounts.refused(id).endpoints,
     })
 }
 

@@ -7,10 +7,10 @@ use flume::Sender;
 use serde_json::Value;
 use tracing::warn;
 
-use crate::credentials::ResolvedCredential;
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelInfo, ModelPricing, ThinkingSupport, lookup_entry};
 use crate::provider::{BoxFuture, Provider, ProviderKind, WireRequest, adjust_model_metadata};
+use crate::provider_accounts::ResolvedProviderAccount;
 use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 use super::anthropic::Anthropic;
@@ -270,11 +270,14 @@ pub struct Aperture {
 impl Aperture {
     /// The gateway authenticates by tailnet identity, so a key is sent only
     /// when one is configured.
-    pub fn new(credential: &ResolvedCredential, timeouts: Timeouts) -> Result<Self, AgentError> {
+    pub fn new(
+        provider_account: &ResolvedProviderAccount,
+        timeouts: Timeouts,
+    ) -> Result<Self, AgentError> {
         let base_url = resolve_base_url()?;
         let auth = Arc::new(Mutex::new(ResolvedAuth {
             base_url: Some(base_url),
-            headers: credential
+            headers: provider_account
                 .optional_api_key()
                 .map(|key| ResolvedAuth::bearer(key).headers)
                 .unwrap_or_default(),

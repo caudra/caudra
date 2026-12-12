@@ -3,8 +3,8 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { outcomeCounts, type RunResult } from "@/library/clashes"
 import type { BulkRow } from "@/headless/use-library-bulk"
 import type { ClashChoice } from "@/headless/use-library-import"
-import { OUTCOME_LABELS } from "@/hub-credentials/text"
-import type { NodeOutcome } from "@/hub-credentials/api"
+import { OUTCOME_LABELS } from "@/hub-provider-accounts/text"
+import type { NodeOutcome } from "@/hub-provider-accounts/api"
 import { ASSIGNMENTS, BULK_OUTCOMES, bulkSummary, CLASH_CHOICES, FILE_DELETED, RUN_OUTCOMES, RUN_WAIT, RUNNING, runSummary, type RunOutcome } from "@/library/text"
 
 const CLASH_ORDER: readonly ClashChoice[] = ["skip", "replace", "rename"]

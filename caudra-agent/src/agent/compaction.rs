@@ -199,7 +199,7 @@ impl Drop for PreparedCompaction {
                 provider: completed.provider,
                 model: completed.model,
                 purpose: LedgerPurpose::Compaction,
-                credential: completed.credential,
+                provider_account: completed.provider_account,
             });
         }
     }
@@ -459,7 +459,7 @@ pub async fn prepare_compaction(
                 provider: extractor.model.provider.to_string(),
                 model: extractor.model.id.clone(),
                 purpose: LedgerPurpose::Extract,
-                credential: None,
+                provider_account: None,
             });
             Some((outcome.text, spend))
         }
@@ -711,7 +711,7 @@ async fn summarize_from_cache(
         provider: model.provider.to_string(),
         model: model.id.clone(),
         purpose: LedgerPurpose::Compaction,
-        credential: response.credential_name(),
+        provider_account: response.provider_account_name(),
     });
     if streamed {
         event_tx.send(AgentEvent::StreamReset)?;
@@ -794,7 +794,7 @@ fn finish_compact(
         interrupted: false,
         cost: model.billed_cost(&response.usage, fast),
         billing: response.billing(model),
-        credential: response.credential_name(),
+        provider_account: response.provider_account_name(),
         context_size: Some(u32::try_from(response.usage.output).unwrap_or(u32::MAX)),
         context_window: model.context_window,
     };

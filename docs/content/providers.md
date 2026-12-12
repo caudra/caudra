@@ -97,7 +97,7 @@ The list is maintained in [github.com/caudra/models](https://github.com/caudra/m
 
 Caudra re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `caudra auth login` in another terminal or change an env var, the next session picks it up without a restart.
 
-A provider can have several credentials, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one credential per key. A login, a logout, or a credential choice made in another process reaches a running conversation at its next [cold point](/docs/credentials/#how-auto-switches). See [Credentials](/docs/credentials/) for how Caudra chooses between them.
+A provider can have several accounts, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one account per key. A login, a logout, or a provider account choice made in another process reaches a running conversation at its next [cold point](/docs/accounts/#how-auto-switches). See [Provider accounts](/docs/accounts/) for how Caudra chooses between them.
 
 ## Base URL Overrides
 
@@ -503,7 +503,7 @@ supports_thinking = true
 supports_vision = false
 ```
 
-The file starts with `version = 4`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
+The file starts with `version = 5`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
 
 `caudra config example providers` prints every `providers.toml` key with its default, all commented out. [Reference configs](/docs/reference-configs/#providers-toml) shows the same text.
 
@@ -511,7 +511,7 @@ The file starts with `version = 4`. A file without it counts as version 1, and C
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
-| `display_name` | string | the built-in name, or the slug | - | The name pickers and auth status show |
+| `display_name` | string | the built-in name, or the slug | - | The provider's name in model pickers, usage, quotas, accounts and sign-in |
 | `protocol` | string | required | - | The wire format: `openai`, `openai-responses`, `anthropic`, or `google` |
 | `base_url` | string | the plan URL, or the built-in URL | `<SLUG>_BASE_URL` | The API origin. Caudra appends the protocol paths |
 | `plan` | string | unset | - | A built-in plan key, which sets the base URL and the default model |
@@ -524,8 +524,8 @@ The file starts with `version = 4`. A file without it counts as version 1, and C
 | `model_defaults` | table | unset | - | Model keys for every model of the provider |
 | `purposes` | table | unset | - | Model id prefixes for the `fast` and `best` purposes |
 | `models` | table[] | unset | - | The models the provider serves |
-| `switching` | table | unset | - | When Auto moves a session to another of the provider's credentials |
-| `credentials` | table[] | unset | - | The credentials to sign in with, highest priority first |
+| `switching` | table | unset | - | When Auto moves a session to another of the provider's accounts |
+| `accounts` | table[] | unset | - | The accounts to sign in with, highest priority first |
 
 A built-in slug keeps its compiled protocol and auth setup, and its models from the [model list](#model-list), so it ignores `protocol`, `api_key_env`, `discover_models` and `enable_free_models`. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
 
@@ -627,19 +627,19 @@ Provider-level fields apply to every model from that upstream. Per-model entries
 
 Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment. Point the upstream base url at the full API root, such as `https://api.z.ai/api/paas/v4`.
 
-### Credentials
+### Accounts
 
-`[[SLUG.credentials]]` entries list a provider's [credentials](/docs/credentials/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
+`[[SLUG.accounts]]` entries list a provider's [accounts](/docs/accounts/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
 
 ```toml
 [anthropic.switching]
 strategy = "paced"
 prefer_below = 25
 
-[[anthropic.credentials]]
+[[anthropic.accounts]]
 name = "personal"
 
-[[anthropic.credentials]]
+[[anthropic.accounts]]
 name = "api"
 fallback = true
 ```
@@ -648,21 +648,21 @@ A `[SLUG.switching]` table takes these keys:
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
-| `strategy` | string | `drain` | - | - | How Auto picks a credential. `drain` takes the credential whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable credential in `credentials` order and returns to it after its quota resets. `paced` takes the credential furthest ahead of its quota schedule |
-| `switch_below` | integer | `5` | 0 | 99 | The quota left in a watched window, in percent, below which a session moves to another credential at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below` |
-| `prefer_below` | integer | `20` | 1 | 100 | The quota left in a watched window, in percent, below which a session moves to another credential once its prompt cache is cold anyway, such as in a new session or after compaction |
+| `strategy` | string | `drain` | - | - | How Auto picks an account. `drain` takes the account whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule |
+| `switch_below` | integer | `5` | 0 | 99 | The quota left in a watched window, in percent, below which a session moves to another account at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below` |
+| `prefer_below` | integer | `20` | 1 | 100 | The quota left in a watched window, in percent, below which a session moves to another account once its prompt cache is cold anyway, such as in a new session or after compaction |
 | `windows` | string[] | every window the provider reports for the model | - | - | The quota windows the thresholds watch: `5h`, `weekly`, and `monthly` |
 
-Each `[[SLUG.credentials]]` entry takes these keys:
+Each `[[SLUG.accounts]]` entry takes these keys:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `name` | string | required | The credential name, which `caudra auth login --name` saves a credential under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved |
-| `api_key_env` | string | unset | The environment variable that holds this credential's API key. Leave it out to use the credential `caudra auth login` saved |
-| `fallback` | bool | `false` | Let Auto move a subscription session onto this pay-per-token credential, which it does only when every subscription is spent. A subscription credential ignores it |
-| `lend_only` | bool | `false` | Keep this credential out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned |
+| `name` | string | required | The account name, which `caudra auth login --name` saves an account under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved |
+| `api_key_env` | string | unset | The environment variable that holds this account's API key. Leave it out to use the key `caudra auth login` saved |
+| `fallback` | bool | `false` | Let Auto move a subscription session onto this pay-per-token account, which it does only when every subscription is spent. A subscription account ignores it |
+| `lend_only` | bool | `false` | Keep this account out of this machine's own sessions. Caudra still stores it, keeps its sign-in fresh, reads its quota, and lends it to the nodes a hub assigns it to. It cannot be pinned |
 
-See [How Auto switches](/docs/credentials/#how-auto-switches) for what the thresholds do.
+See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
 
 A top-level `[switching]` table lets Auto move a conversation to another provider's subscription once its own provider's subscriptions run low. It is off until the table lists at least two providers:
 
@@ -673,9 +673,9 @@ providers = ["anthropic", "openai"]
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `providers` | string[] | required | The provider slugs Auto may move a conversation across, in the order it tries them, when every subscription of the conversation's provider is spent or running low. The conversation moves to a subscription credential of the next provider with quota left, on a model of the same size, and comes back once its own provider has quota again. Leave the table out to keep every conversation on its provider |
+| `providers` | string[] | required | The provider slugs Auto may move a conversation across, in the order it tries them, when every subscription of the conversation's provider is spent or running low. The conversation moves to a subscription account of the next provider with quota left, on a model of the same size, and comes back once its own provider has quota again. Leave the table out to keep every conversation on its provider |
 
-See [Across providers](/docs/credentials/#across-providers) for which model the conversation moves to and when it comes back.
+See [Across providers](/docs/accounts/#across-providers) for which model the conversation moves to and when it comes back.
 
 ### Editing in the web UI
 
@@ -686,8 +686,25 @@ With the [web server](/docs/serve/), a machine's **Providers** tab edits this fi
 - `api_key` goes one way. The form keeps the saved key while its field stays empty, and the text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{env:}` or `{file:}` reference shows as written.
 - The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable goes to the new origin only once you allow it.
 - On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
-- `credentials` and `switching` stay as written. Change them with [`/credentials`](/docs/credentials/) or a machine's **Credentials** tab.
+- `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
 - A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
+
+### Renaming a provider
+
+**Rename** beside a custom provider on a machine's **Providers** tab gives the provider a new slug. Its model IDs change from `old-slug/model` to `new-slug/model`. The machine moves everything that names the old slug:
+
+- its tables in this file, in place with their comments, and its entry in the top-level `[switching]` order
+- its saved accounts and their usage history
+- the models chosen, recent, and marked as favorites, thinking levels, and pstack roles
+- `[provider] default_model` and the keys of `[agent.steering.models]` in the global `caudra.toml`
+
+The old model IDs keep working, so a session or a project's `.caudra/` file that names one still finds the model, and a running session moves to the new slug at its next turn. A rename never rewrites a project's files or an `allowed_models` or `excluded_models` pattern, and lists each pattern that names the old slug so you can edit it.
+
+A custom provider that sets neither `api_key` nor `api_key_env` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes the old variable's name as the provider's `api_key_env`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
+
+A hub can rename a custom provider it lends to nodes, and lends it to the same nodes under the new slug. Each node moves what it stores of the provider, as the list above describes, and writes none of the hub's definition to this file. The node keeps its leases, and its running sessions move to the new slug at their next turn. A node that was offline during the rename moves its state the next time it connects to the hub.
+
+The machine refuses a built-in provider and a provider the managing hub defines or lends accounts for. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
 
 ### Decision endpoints
 

@@ -791,8 +791,8 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::ToolResultsSubmitted { .. }
         | AgentEvent::Done { .. }
         | AgentEvent::SessionTitle { .. }
-        | AgentEvent::CredentialRouted { .. }
-        | AgentEvent::CredentialExhausted(_)
+        | AgentEvent::ProviderAccountRouted { .. }
+        | AgentEvent::ProviderAccountExhausted(_)
         | AgentEvent::Error { .. }
         | AgentEvent::PermissionRequest(_)
         | AgentEvent::PermissionRequestUpdated(_)

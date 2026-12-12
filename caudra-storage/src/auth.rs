@@ -88,7 +88,7 @@ pub enum NameError {
     InvalidCharacter,
 }
 
-/// Decision endpoint and credential names key both a `providers.toml` entry and
+/// Decision endpoint and provider account names key both a `providers.toml` entry and
 /// a credential file, so they stay safe as a file stem and a bare TOML key.
 pub fn validate_name(name: &str) -> Result<(), NameError> {
     let first = name.bytes().next().ok_or(NameError::Empty)?;

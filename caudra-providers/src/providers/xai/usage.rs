@@ -1,4 +1,4 @@
-use crate::{AgentError, ProviderUsage, UsageLimit, credentials::WindowKind};
+use crate::{AgentError, ProviderUsage, UsageLimit, provider_accounts::WindowKind};
 use jiff::Timestamp;
 use serde::Deserialize;
 use std::time::Duration;
@@ -173,7 +173,7 @@ pub(super) fn parse_usage(response: &str) -> Result<ProviderUsage, AgentError> {
 #[cfg(test)]
 mod tests {
     use super::{INVALID_TIMESTAMP, UNREPORTED_QUOTA, parse_usage};
-    use crate::credentials::WindowKind;
+    use crate::provider_accounts::WindowKind;
     use serde_json::{Value, json};
     use test_case::test_case;
 

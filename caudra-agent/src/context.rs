@@ -219,7 +219,7 @@ impl From<&Model> for ContextModel {
     fn from(model: &Model) -> Self {
         Self {
             spec: model.spec(),
-            provider_display_name: model.provider_display_name().to_owned(),
+            provider_display_name: model.provider_display_name(),
         }
     }
 }

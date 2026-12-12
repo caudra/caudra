@@ -51,7 +51,7 @@ pub(crate) struct Selection {
     pub new_session: bool,
     #[serde(skip)]
     pub service: Option<LinkService>,
-    /// It manages the node: reaches its settings or credentials, which one
+    /// It manages the node: reaches its settings or provider accounts, which one
     /// process of the node serves for the whole machine.
     #[serde(skip)]
     pub manage: bool,
@@ -512,7 +512,7 @@ mod tests {
     #[test_case("/projects", Some(None); "projects")]
     #[test_case("/worktrees/tree/sessions", Some(None); "worktree_sessions")]
     #[test_case("/media/hash/frame-ticket", Some(None); "media")]
-    #[test_case("/manage/credentials", Some(None); "manage")]
+    #[test_case("/manage/provider-accounts", Some(None); "manage")]
     #[test_case("/sheet/convert", Some(None); "sheet_convert")]
     #[test_case("/pdf/diff", Some(None); "pdf_diff")]
     #[test_case("/terminals/1", Some(Some(LinkService::Terminal)); "terminal")]
@@ -532,7 +532,7 @@ mod tests {
         );
     }
 
-    #[test_case("/manage/credentials/refresh", true; "management")]
+    #[test_case("/manage/provider-accounts/refresh", true; "management")]
     #[test_case("/projects/manage", false; "projects")]
     fn only_management_routes_manage(path: &str, manage: bool) {
         let selection = Selection::default().for_http(path, false).unwrap();

@@ -5,8 +5,8 @@ import { EXPIRED, heldConflict, timeLeft } from "@/env/text"
 import { changesOf, planOf, rowsOf, switchesOf } from "@/headless/use-hub-assignments"
 import { entryGroups, inUse, siblingsOf, usesByDefault } from "@/headless/use-hub-env"
 import { envRefusal, hostGroups, setOps } from "@/headless/use-node-env"
-import type { AssignmentsReply, NodeOutcome } from "@/hub-credentials/api"
-import { keptSibling, NEW_ENTRY_REFUSED, outcomeReason, switchedFrom, switchOutcome } from "@/hub-credentials/text"
+import type { AssignmentsReply, NodeOutcome } from "@/hub-provider-accounts/api"
+import { keptSibling, NEW_ENTRY_REFUSED, outcomeReason, switchedFrom, switchOutcome } from "@/hub-provider-accounts/text"
 import { Refused } from "@/lib/api"
 import { testNodeId } from "@/test/ids"
 
@@ -47,8 +47,8 @@ test("a new entry is used on this hub by default only while the hub uses none of
 const ASSIGNMENTS: AssignmentsReply = {
   revision: "9",
   nodes: [
-    { node: GPU, label: "gpu", managed: true, credentials: [], endpoints: [], variables: [PROD.id] },
-    { node: NAS, label: "nas", managed: true, credentials: [], endpoints: [] },
+    { node: GPU, label: "gpu", managed: true, provider_accounts: [], endpoints: [], variables: [PROD.id] },
+    { node: NAS, label: "nas", managed: true, provider_accounts: [], endpoints: [] },
   ],
 }
 const STAGING_RESOURCE = { kind: "variable", id: STAGING.id } as const

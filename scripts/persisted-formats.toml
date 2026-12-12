@@ -37,16 +37,19 @@ const = "HUBS_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "serve-hub-credentials"
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "HUB_CREDENTIALS_VERSION"
-# v1 lists which of the hub's credentials each node may lease, with no secrets.
+name = "serve-hub-provider-accounts"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "HUB_PROVIDER_ACCOUNTS_VERSION"
+# v1 lists which of the hub's provider accounts each node may lease, with no secrets.
 # v2 adds the ids of the hub's shell variable entries each node holds. Loading
 # a v1 file gives every node none. An older build refuses a v2 file. v3 keys
 # nodes by `node_` id. Loading a v1 or v2 file reads each fingerprint id as
 # that node id. An older build refuses a v3 file. v4 adds the ids of the hub
 # library entries each node and the hub itself hold. Loading a v3 file gives
-# every holder none. An older build refuses a v4 file.
+# every holder none. An older build refuses a v4 file. v5 adds a random id for
+# each provider any node holds, which stays with the provider when the hub
+# renames it. Loading a v4 file gives each held provider a new one. A file
+# with no ids is still written as v4 or v3. An older build refuses a v5 file.
 kind = "record"
 
 [[tracked]]
@@ -83,13 +86,15 @@ const = "LENT_ENV_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "link-hub-credentials"
+name = "link-hub-leases"
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "HUB_LEASES_VERSION"
-# v1 is the node's copy of the hub credentials each paired hub lets it use,
+# v1 is the node's copy of the hub provider accounts each paired hub lets it use,
 # names only, so they stay listed while the hub is unreachable. v2 keys hubs
 # by `node_` id. Loading a v1 file reads each fingerprint id as that node id.
-# An older build drops a v2 file's list until the hub tells it again.
+# An older build drops a v2 file's list until the hub tells it again. A v2
+# file may also name the origin of each provider the hub defined, by slug,
+# which an older build reads as unknown and drops the same way.
 kind = "record"
 
 [[tracked]]
@@ -129,6 +134,12 @@ const = "WIRE_VERSION"
 # `value` grant), which a node that predates it refuses as unknown. v10 names
 # nodes and hubs by `node_` TypeIDs instead of their key's fingerprint,
 # including the ids the `mail` channel's frames carry, so MAIL_VERSION stays.
+# v11 calls lent credentials provider accounts: `hub_lending`'s
+# `provider_accounts` with each one's `provider_account` and the `origin` a
+# node follows a hub's rename by, and the lease messages' `name`, which a v10
+# peer cannot read. v12 gives each custom provider `hub_lending` defines the
+# `origin` a node follows a hub's rename of the provider by, which a v11 node
+# refuses as an unknown field.
 kind = "protocol"
 
 [[tracked]]
@@ -178,7 +189,7 @@ name = "serve-manage-capabilities"
 path = "caudra-serve/src/manage/mod.rs"
 const = "CAPABILITIES_VERSION"
 # v1 lists the management operations a node answers under `manage/`:
-# `credentials.read`, `credentials.write`, `credentials.refresh`,
+# `provider_accounts.read`, `provider_accounts.write`, `provider_accounts.refresh`,
 # `settings.read` and `settings.write`.
 kind = "protocol"
 
@@ -320,8 +331,8 @@ const = "LOG_FORMAT_VERSION"
 kind = "record"
 
 [[tracked]]
-name = "credential-records"
-path = "caudra-storage/src/credentials/store.rs"
+name = "provider-account-records"
+path = "caudra-storage/src/provider_accounts/store.rs"
 const = "RECORD_VERSION"
 kind = "record"
 
@@ -470,14 +481,14 @@ const = "PRE_NODE_ID_NODES_VERSION"
 reason = "The nodes.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_NODE_ID_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-serve/src/link/hub_leases.rs"
 const = "PRE_NODE_ID_HUB_LEASES_VERSION"
-reason = "The node's hub-credentials.json version before node_ ids, which loading upgrades, fixed history and never written"
+reason = "The node's hub-provider-accounts.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
 path = "caudra-link/src/trust.rs"
@@ -490,14 +501,19 @@ const = "PRE_NODE_ID_LIMITS_VERSION"
 reason = "The link-limits.json version before node_ ids, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_LIBRARY_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before library entries, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before library entries, which loading upgrades, fixed history and never written"
 
 [[exempt]]
-path = "caudra-serve/src/link/hub_credentials.rs"
-const = "PRE_VARIABLES_HUB_CREDENTIALS_VERSION"
-reason = "The hub-credentials.json version before lent shell variables, which loading upgrades, fixed history and never written"
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before lent shell variables, which loading upgrades, fixed history and never written"
+
+[[exempt]]
+path = "caudra-serve/src/link/hub_provider_accounts.rs"
+const = "PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION"
+reason = "The hub-provider-accounts.json version before provider origins, which loading upgrades and a file with no origins keeps, fixed history"
 
 [[exempt]]
 path = "caudra-serve/src/link/library_store.rs"
@@ -525,9 +541,24 @@ const = "PRE_NODE_ID_WIRE_VERSION"
 reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
 
 [[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PROVIDER_ACCOUNTS_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
+path = "caudra-link/src/conformance.rs"
+const = "PRE_PROVIDER_ORIGIN_WIRE_VERSION"
+reason = "Old protocol fixture for the version rejection test, compiled only under cfg(test)"
+
+[[exempt]]
 path = "caudra-storage/src/sessions/node_ids.rs"
 const = "VERSION"
 reason = "The caudra.db schema version whose migration step this module runs, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "PROVIDER_ACCOUNTS_VERSION"
+reason = "The caudra.db schema version whose step renames the provider account tables, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

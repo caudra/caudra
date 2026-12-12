@@ -222,7 +222,7 @@ The rest of a modern coding agent ships in the same binary, designed and release
 - **[Herdr and Orca](https://caudra.ai/features/hosts/).** Every session reports its state to the host and opens forks and worktrees in tabs of their own.
 - **[Tools](https://caudra.ai/features/tools/).** File, shell, and web tools whose results say what they left out.
 - **[Models and setup](https://caudra.ai/features/models/).** 17 providers, local models, and the instruction files, skills, and MCP servers you already have.
-- **[Credentials and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider, and a conversation that moves before the quota runs out.
+- **[Provider accounts and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider, and a conversation that moves before the quota runs out.
 - **[Privacy](https://caudra.ai/features/privacy/).** Your history stays on your machine, and telemetry is off unless you run a collector.
 - **[Experimental lab](https://caudra.ai/features/experimental/).** Try agent messaging and other features that are off by default.
 
@@ -256,8 +256,8 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Task cards that list every subagent step](https://caudra.ai/docs/code/#in-the-transcript)
 - [A model for each job](https://caudra.ai/docs/providers/#model-jobs)
 - [New models and prices from a signed list, without an update](https://caudra.ai/docs/providers/#model-list)
-- [Several credentials per provider, switched by quota](https://caudra.ai/docs/credentials/)
-- [Another provider when every subscription runs out](https://caudra.ai/docs/credentials/#across-providers)
+- [Several accounts per provider, switched by quota](https://caudra.ai/docs/accounts/)
+- [Another provider when every subscription runs out](https://caudra.ai/docs/accounts/#across-providers)
 - [Tasks on the model you name](https://caudra.ai/docs/commands/#models-and-reasoning)
 - [Favorite models in `/model`](https://caudra.ai/docs/providers/#model-jobs)
 - [Automatic steering, tuned per model](https://caudra.ai/docs/configuration/#agent-steering)
@@ -434,7 +434,7 @@ Anthropic · OpenAI · Google · GitHub Copilot · xAI · Mistral · DeepSeek ·
 
 Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. Every provider also accepts an API key. See [Providers and sign-in](https://caudra.ai/docs/providers/).
 
-The instruction files, skills, and MCP servers you already have, and a model for each job: [Models and setup](https://caudra.ai/features/models/). Several subscriptions and keys per provider, with a conversation that moves before the quota runs out: [Credentials and quota](https://caudra.ai/features/accounts/).
+The instruction files, skills, and MCP servers you already have, and a model for each job: [Models and setup](https://caudra.ai/features/models/). Several subscriptions and keys per provider, with a conversation that moves before the quota runs out: [Provider accounts and quota](https://caudra.ai/features/accounts/).
 
 ## Before you install
 

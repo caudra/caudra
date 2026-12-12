@@ -36,7 +36,7 @@ pub const MAX_SERIES_POINTS: i64 = 1_000;
 #[derive(Debug, Default, Clone)]
 pub struct UsageFilters {
     pub provider: Option<String>,
-    pub credential: Option<(String, String)>,
+    pub provider_account: Option<(String, String)>,
     pub model: Option<(String, String)>,
     /// A project root, as [`crate::usage_place::Place`] names it.
     pub project: Option<String>,
@@ -78,7 +78,7 @@ pub enum Step {
 #[serde(rename_all = "snake_case")]
 pub enum Split {
     Provider,
-    Credential,
+    ProviderAccount,
     #[default]
     Model,
     Project,
@@ -91,14 +91,14 @@ impl Split {
     fn label(&self, bucket: &UsageBucket) -> Option<String> {
         Some(match self {
             Self::Provider => bucket.provider.clone(),
-            Self::Credential if !bucket.credential.is_empty() => {
-                format!("{}/{}", bucket.provider, bucket.credential)
+            Self::ProviderAccount if !bucket.provider_account.is_empty() => {
+                format!("{}/{}", bucket.provider, bucket.provider_account)
             }
             Self::Model => format!("{}/{}", bucket.provider, bucket.model),
             Self::Project => bucket.project.clone(),
             Self::Worktree => bucket.worktree.clone(),
             Self::Purpose => bucket.purpose.clone(),
-            Self::TokenType | Self::Credential => return None,
+            Self::TokenType | Self::ProviderAccount => return None,
         })
     }
 }
@@ -204,7 +204,7 @@ impl Breakdown {
 #[derive(Debug, Serialize)]
 pub struct Breakdowns {
     pub provider: Breakdown,
-    pub credential: Breakdown,
+    pub provider_account: Breakdown,
     pub model: Breakdown,
     pub project: Breakdown,
     /// Each row names its project too.
@@ -224,7 +224,7 @@ impl Breakdowns {
     fn kept_keys(&self, split: &Split) -> BTreeSet<&str> {
         let rows = match split {
             Split::Provider => &self.provider.rows,
-            Split::Credential => &self.credential.rows,
+            Split::ProviderAccount => &self.provider_account.rows,
             Split::Model => &self.model.rows,
             Split::Project => &self.project.rows,
             Split::Worktree => &self.worktree.rows,
@@ -412,8 +412,8 @@ impl LedgerPurpose {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnUsage {
     pub provider: String,
-    /// The provider credential that answered, empty when unknown.
-    pub credential: String,
+    /// The provider account that answered, empty when unknown.
+    pub provider_account: String,
     pub model: String,
     pub cwd: String,
     pub purpose: LedgerPurpose,
@@ -435,7 +435,7 @@ impl TurnUsage {
         LedgerEntry {
             bucket_start: bucket_for(now),
             provider: &self.provider,
-            credential: &self.credential,
+            provider_account: &self.provider_account,
             model: &self.model,
             cwd: &self.cwd,
             purpose: self.purpose,
@@ -572,7 +572,7 @@ impl UsageReport {
         let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
         let breakdowns = Breakdowns {
             provider: capped(Split::Provider),
-            credential: capped(Split::Credential),
+            provider_account: capped(Split::ProviderAccount),
             model: capped(Split::Model),
             project: capped(Split::Project),
             worktree: capped(Split::Worktree),
@@ -655,8 +655,8 @@ pub struct LifetimeUsage {
     /// back it reaches.
     pub since: Option<i64>,
     pub by_provider: Vec<UsageSlice>,
-    /// `provider/credential`, for the turns that know which credential answered.
-    pub by_credential: Vec<UsageSlice>,
+    /// `provider/account`, for the turns that know which provider account answered.
+    pub by_provider_account: Vec<UsageSlice>,
     pub by_model: Vec<UsageSlice>,
     pub by_project: Vec<ProjectUsage>,
     pub by_purpose: Vec<UsageSlice>,
@@ -716,7 +716,7 @@ fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
         unpriced_turns: totals.unpriced_turns,
         since: buckets.iter().map(|bucket| bucket.bucket_start).min(),
         by_provider: dimension(buckets, Split::Provider),
-        by_credential: dimension(buckets, Split::Credential),
+        by_provider_account: dimension(buckets, Split::ProviderAccount),
         by_model: dimension(buckets, Split::Model),
         by_project: projects(buckets),
         by_purpose: dimension(buckets, Split::Purpose),
@@ -929,9 +929,9 @@ mod tests {
     const UNPRICED_COUNTED: &str = "an unpriced turn must be counted, not dropped";
     const PURPOSE_SEPARATES: &str =
         "spend Caudra makes on its own must stay tellable from the chat";
-    const PERSONAL_CREDENTIAL: &str = "personal";
-    const WORK_CREDENTIAL: &str = "work";
-    const CREDENTIAL_SEPARATES: &str = "two credentials of one provider must keep separate rows";
+    const PERSONAL_PROVIDER_ACCOUNT: &str = "personal";
+    const WORK_PROVIDER_ACCOUNT: &str = "work";
+    const PROVIDER_ACCOUNT_SEPARATES: &str = "two accounts of one provider must keep separate rows";
     const REPORT_COST: f64 = 0.25;
     const BERLIN: &str = "Europe/Berlin";
     const SLASH_MODEL: &str = "vendor/model";
@@ -965,7 +965,7 @@ mod tests {
     }
 
     #[test_case(Split::Provider ; "provider")]
-    #[test_case(Split::Credential ; "credential")]
+    #[test_case(Split::ProviderAccount ; "provider_account")]
     #[test_case(Split::Model ; "model")]
     #[test_case(Split::Project ; "project")]
     #[test_case(Split::Worktree ; "worktree")]
@@ -974,7 +974,7 @@ mod tests {
         let (_temp, dir) = state_dir();
         let ledger = ledger(&dir);
         let kept = TurnUsage {
-            credential: WORK_CREDENTIAL.into(),
+            provider_account: WORK_PROVIDER_ACCOUNT.into(),
             ..turn(SLASH_MODEL, Some(REPORT_COST))
         };
         let mut excluded = kept.clone();
@@ -984,11 +984,11 @@ mod tests {
                 filters.provider = Some(PROVIDER.into());
                 excluded.provider = OTHER_PROVIDER.into();
             }
-            Split::Credential => {
-                filters.credential = Some((PROVIDER.into(), WORK_CREDENTIAL.into()));
+            Split::ProviderAccount => {
+                filters.provider_account = Some((PROVIDER.into(), WORK_PROVIDER_ACCOUNT.into()));
                 ledger.record_at(
                     &TurnUsage {
-                        credential: PERSONAL_CREDENTIAL.into(),
+                        provider_account: PERSONAL_PROVIDER_ACCOUNT.into(),
                         ..kept.clone()
                     },
                     0,
@@ -1158,7 +1158,7 @@ mod tests {
 
     #[test_case(1 ; "below_cap")]
     #[test_case(MAX_KEYS + 1 ; "above_cap")]
-    fn unnamed_credentials_keep_a_separate_series_part(
+    fn unnamed_provider_accounts_keep_a_separate_series_part(
         named: usize,
     ) -> Result<(), UsageReportError> {
         let (_temp, dir) = state_dir();
@@ -1168,7 +1168,7 @@ mod tests {
         for index in 0..named {
             ledger.record_at(
                 &TurnUsage {
-                    credential: index.to_string(),
+                    provider_account: index.to_string(),
                     ..unnamed.clone()
                 },
                 0,
@@ -1183,7 +1183,7 @@ mod tests {
             },
             &TimeZone::UTC,
             Step::Hour,
-            Split::Credential,
+            Split::ProviderAccount,
         )?;
         let point = &report.series.points[0];
         assert_eq!(point.parts[""].cost, REPORT_COST);
@@ -1191,10 +1191,15 @@ mod tests {
             point.other.as_ref().map(|part| part.cost),
             (named > MAX_KEYS).then_some(REPORT_COST)
         );
-        let credentials = report.breakdowns.credential;
-        assert!(credentials.rows.iter().all(|row| !row.label.is_empty()));
+        let provider_accounts = report.breakdowns.provider_account;
+        assert!(
+            provider_accounts
+                .rows
+                .iter()
+                .all(|row| !row.label.is_empty())
+        );
         assert_eq!(
-            credentials.other.map(|row| row.cost),
+            provider_accounts.other.map(|row| row.cost),
             (named > MAX_KEYS).then_some(REPORT_COST)
         );
         Ok(())
@@ -1256,7 +1261,7 @@ mod tests {
     fn subscription_turn(model: &str, cost: Option<f64>, subscription: bool) -> TurnUsage {
         TurnUsage {
             provider: PROVIDER.into(),
-            credential: String::new(),
+            provider_account: String::new(),
             model: model.into(),
             cwd: CWD.into(),
             purpose: LedgerPurpose::Chat,
@@ -1322,13 +1327,16 @@ mod tests {
     }
 
     #[test]
-    fn each_credential_keeps_its_own_row() {
+    fn each_provider_account_keeps_its_own_row() {
         let (_temp, dir) = state_dir();
-        for (credential, cost) in [(PERSONAL_CREDENTIAL, 1.0), (WORK_CREDENTIAL, 2.0)] {
+        for (provider_account, cost) in [
+            (PERSONAL_PROVIDER_ACCOUNT, 1.0),
+            (WORK_PROVIDER_ACCOUNT, 2.0),
+        ] {
             ledger(&dir)
                 .record_at(
                     &TurnUsage {
-                        credential: credential.into(),
+                        provider_account: provider_account.into(),
                         ..turn(MODEL, Some(cost))
                     },
                     0,
@@ -1340,31 +1348,31 @@ mod tests {
             .buckets(None)
             .unwrap()
             .into_iter()
-            .map(|row| (row.credential, row.cost))
+            .map(|row| (row.provider_account, row.cost))
             .collect();
 
         assert_eq!(
             rows,
             [
-                (PERSONAL_CREDENTIAL.to_owned(), 1.0),
-                (WORK_CREDENTIAL.to_owned(), 2.0)
+                (PERSONAL_PROVIDER_ACCOUNT.to_owned(), 1.0),
+                (WORK_PROVIDER_ACCOUNT.to_owned(), 2.0)
             ],
-            "{CREDENTIAL_SEPARATES}"
+            "{PROVIDER_ACCOUNT_SEPARATES}"
         );
     }
 
     #[test]
-    fn the_lifetime_splits_spend_by_credential_and_skips_unknown_ones() {
+    fn the_lifetime_splits_spend_by_provider_account_and_skips_unknown_ones() {
         let (_temp, dir) = state_dir();
-        for (credential, cost) in [
-            (PERSONAL_CREDENTIAL, 1.0),
-            (WORK_CREDENTIAL, 2.0),
+        for (provider_account, cost) in [
+            (PERSONAL_PROVIDER_ACCOUNT, 1.0),
+            (WORK_PROVIDER_ACCOUNT, 2.0),
             ("", 4.0),
         ] {
             ledger(&dir)
                 .record_at(
                     &TurnUsage {
-                        credential: credential.into(),
+                        provider_account: provider_account.into(),
                         ..turn(MODEL, Some(cost))
                     },
                     0,
@@ -1372,21 +1380,21 @@ mod tests {
                 .unwrap();
         }
 
-        let credentials: Vec<(String, f64)> = ledger(&dir)
+        let provider_accounts: Vec<(String, f64)> = ledger(&dir)
             .lifetime()
             .unwrap()
-            .by_credential
+            .by_provider_account
             .into_iter()
             .map(|slice| (slice.label, slice.cost))
             .collect();
 
         assert_eq!(
-            credentials,
+            provider_accounts,
             [
-                (format!("{PROVIDER}/{WORK_CREDENTIAL}"), 2.0),
-                (format!("{PROVIDER}/{PERSONAL_CREDENTIAL}"), 1.0)
+                (format!("{PROVIDER}/{WORK_PROVIDER_ACCOUNT}"), 2.0),
+                (format!("{PROVIDER}/{PERSONAL_PROVIDER_ACCOUNT}"), 1.0)
             ],
-            "{CREDENTIAL_SEPARATES}"
+            "{PROVIDER_ACCOUNT_SEPARATES}"
         );
     }
 

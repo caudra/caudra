@@ -39,7 +39,7 @@ use super::hub_assignments::{
     ASSIGNED, REFUSED, REMOVED, assignments, body, change, change_now, holding, nodes, outcome,
     outcomes,
 };
-use super::hub_credentials::{etag, manage, managed, tell_management};
+use super::hub_provider_accounts::{etag, manage, managed, tell_management};
 use super::relay::{Process, ended, refusal};
 use super::{HUB_LABEL, KIND_FIELD, Linked, Rig, TestNode, WAIT, eventually, link_hub, now_ms};
 use crate::link::LinkHub;
@@ -83,7 +83,7 @@ const STALE_REVISION: &str = "\"0000\"";
 const CURRENT: &str = "current";
 const UNKNOWN_NODE: &str = "unknown_node";
 const WORK_PROVIDER: &str = "anthropic";
-const WORK_CREDENTIAL: &str = "work";
+const WORK_PROVIDER_ACCOUNT: &str = "work";
 const NOTES_FILE: &str = "notes.md";
 const NOTES_TEXT: &str = "Check the tests too.\n";
 const OFFLINE: &str = "offline";
@@ -577,15 +577,14 @@ fn only_a_library_entry_of_its_kind_is_given() {
     let linked: Linked = managed(TestNode::local(Arc::default()));
     let rig = &linked.rig;
     let (skill, _) = create(rig, SKILL, SKILL_NAME, files(SKILL_FILE, SKILL_TEXT));
-    let credential =
-        json!({ "kind": "credential", "provider": WORK_PROVIDER, "credential": WORK_CREDENTIAL });
+    let provider_account = json!({ "kind": "provider_account", "provider": WORK_PROVIDER, "provider_account": WORK_PROVIDER_ACCOUNT });
 
     let given = change(
         rig,
         Some(&etag(&assignments(rig))),
         json!([
             { "resource": library_entry(PROFILE, &skill), "add": nodes(&[&linked.id]) },
-            { "resource": credential, "add": nodes(&[SELF_NODE]) },
+            { "resource": provider_account, "add": nodes(&[SELF_NODE]) },
         ]),
     );
 

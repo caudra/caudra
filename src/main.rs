@@ -155,6 +155,7 @@ fn run() -> Finish {
     }
     .record();
     progress::install();
+    caudra_serve::follow_provider_account_renames();
     let mut held = HeldToExit::default();
     let result = cmd::dispatch(cli, startup, &mut held);
     caudra_storage::deferred::flush_all(DEFERRED_FLUSH_TIMEOUT);

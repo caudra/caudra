@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from "react"
 
-import { credentialsSources } from "@/credentials/fleet"
+import { providerAccountsSources } from "@/provider-accounts/fleet"
 import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import { hubName, listedNodes, StoreContext, useApp } from "@/store"
@@ -49,7 +49,7 @@ export function useUsage(search: UsageSearch, only: NodeId | undefined, active: 
         const state = store.getState()
         const unlisted = listing && state.nodesError !== null ? nodesUnlisted(state.nodesError) : null
         const search = searchNow.current
-        const sources = chosenNodes(credentialsSources(hubName(state), listedNodes(state), USAGE_OFFLINE), only === undefined ? search : { node: [only] })
+        const sources = chosenNodes(providerAccountsSources(hubName(state), listedNodes(state), USAGE_OFFLINE), only === undefined ? search : { node: [only] })
         const params = usageParams(search, Date.now(), browserZone())
         const { read, coverage } = await readUsage(client, sources, params, cancel.signal)
         if (cancel.signal.aborted) return

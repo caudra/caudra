@@ -1550,7 +1550,7 @@ pub(super) fn answered(cost: f64) -> AgentEvent {
         interrupted: false,
         cost: Some(cost),
         billing: Billing::Api,
-        credential: None,
+        provider_account: None,
         context_size: None,
         context_window: 0,
     }))

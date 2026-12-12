@@ -1,9 +1,9 @@
-//! `/api/hub-assignments`: which of the hub's credentials, model endpoints,
+//! `/api/hub-assignments`: which of the hub's provider accounts, model endpoints,
 //! MCP servers, shell variables and library entries every paired node may
 //! use, read and changed for many nodes at once. The hub itself holds library
 //! entries too, as the node [`SELF_NODE`]. A
 //! change adds one resource to some nodes and takes it off others, all in
-//! one save of [`super::hub_credentials::HubCredentialsStore`] at the revision the
+//! one save of [`super::hub_provider_accounts::HubProviderAccountsStore`] at the revision the
 //! client read, and answers what it did for each node. A node the hub
 //! manages but cannot reach now gets what it was given when it links again.
 
@@ -21,23 +21,23 @@ use caudra_link::control::{
     RefusedProvider, RefusedVariable,
 };
 use caudra_link::{Acting, LinkError};
-use caudra_providers::credentials::hub::vault;
+use caudra_providers::provider_accounts::hub::vault;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use super::hub_credentials::Pause;
-use super::hub_credentials::{
-    Assignment, Failure, Held, NO_NODE_KIND, NOT_LEASABLE_KIND, NOT_MANAGING_KIND, Refusals,
-    TOO_MANY_KIND, UNKNOWN_CREDENTIAL_KIND, UNKNOWN_ENDPOINT_KIND, fits, tenures, unlendable,
-    unreadable,
-};
 use super::hub_endpoints::{EndpointAssignment, EndpointExports};
 use super::hub_env::{
     CONFLICT_KIND, INVALID_NAME_KIND, TOO_MANY_KIND as TOO_MANY_ENTRIES_KIND, UNKNOWN_VARIABLE_KIND,
 };
 use super::hub_library::{OWN_ENTRY_KIND, UNKNOWN_ENTRY_KIND, same_names};
 use super::hub_mcp::{McpAssignment, McpExports, McpHeld, UNKNOWN_MCP_KIND};
+#[cfg(test)]
+use super::hub_provider_accounts::Pause;
+use super::hub_provider_accounts::{
+    Assignment, Failure, Held, NO_NODE_KIND, NOT_LEASABLE_KIND, NOT_MANAGING_KIND, Refusals,
+    TOO_MANY_KIND, UNKNOWN_ENDPOINT_KIND, UNKNOWN_PROVIDER_ACCOUNT_KIND, fits, tenures, unlendable,
+    unreadable,
+};
 use super::hub_providers::Exports;
 use super::lent_env::LentEnv;
 use super::library_store::MAX_ENTRIES;
@@ -63,13 +63,13 @@ pub(crate) const MAX_NAME_BYTES: usize = 128;
 const REVISION_REQUIRED: &str = "Send the ETag the assignments were read with in If-Match";
 const STALE: &str =
     "The hub's assignments changed since they were read, so nothing was saved. Read them again";
-const INVALID_BODY: &str = "Send {\"changes\": [{\"resource\": {\"kind\": \"credential\", ...}, \"add\": [{\"node\": ...}], \"remove\": [...]}]}, each resource once, each node once per change, at most 64 changes";
+const INVALID_BODY: &str = "Send {\"changes\": [{\"resource\": {\"kind\": \"provider_account\", ...}, \"add\": [{\"node\": ...}], \"remove\": [...]}]}, each resource once, each node once per change, at most 64 changes";
 pub(crate) const TOO_MANY_TARGETS: &str = "One save names at most 4,096 nodes across its changes";
 pub(crate) const TOO_LONG: &str =
     "A node id, provider, model endpoint, or MCP server name in a change is at most 128 bytes";
 const INVALID_BODY_KIND: &str = "invalid_body";
 
-/// One of the hub's resources a node may be given: a credential, or a
+/// One of the hub's resources a node may be given: a provider account, or a
 /// custom provider's keyless definition, by the same name a node's list
 /// gives it, a model endpoint, or a remote MCP server. `keyless` is
 /// explicit in each, so adding a resource never turns a keyless assignment
@@ -77,7 +77,7 @@ const INVALID_BODY_KIND: &str = "invalid_body";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Resource {
-    Credential(Assignment),
+    ProviderAccount(Assignment),
     Endpoint(EndpointAssignment),
     Mcp(McpAssignment),
     Variable(VariableAssignment),
@@ -121,13 +121,13 @@ impl Resource {
     }
 
     /// Whether `held` holds it without its key, `None` when it does not
-    /// hold it: a credential as named, an endpoint with or without its key.
+    /// hold it: a provider account as named, an endpoint with or without its key.
     fn held_by(&self, held: &Held) -> Option<bool> {
         match self {
-            Self::Credential(credential) => held
-                .credentials
-                .contains(credential)
-                .then_some(credential.keyless),
+            Self::ProviderAccount(provider_account) => held
+                .provider_accounts
+                .contains(provider_account)
+                .then_some(provider_account.keyless),
             Self::Endpoint(endpoint) => held
                 .endpoints
                 .iter()
@@ -149,7 +149,9 @@ impl Resource {
     /// or not with its key.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Credential(credential), Self::Credential(other)) => credential == other,
+            (Self::ProviderAccount(provider_account), Self::ProviderAccount(other)) => {
+                provider_account == other
+            }
             (Self::Endpoint(endpoint), Self::Endpoint(other)) => same_endpoint(endpoint, other),
             (Self::Mcp(server), Self::Mcp(other)) => server.name == other.name,
             (Self::Variable(variable), Self::Variable(other)) => variable == other,
@@ -161,7 +163,9 @@ impl Resource {
 
     fn name_too_long(&self) -> bool {
         match self {
-            Self::Credential(credential) => credential.provider.len() > MAX_NAME_BYTES,
+            Self::ProviderAccount(provider_account) => {
+                provider_account.provider.len() > MAX_NAME_BYTES
+            }
             Self::Endpoint(endpoint) => endpoint.name.len() > MAX_NAME_BYTES,
             Self::Mcp(server) => server.name.len() > MAX_NAME_BYTES,
             Self::Variable(variable) => variable.id.len() > MAX_HUB_VARIABLE_ID_CHARS,
@@ -174,7 +178,9 @@ impl Resource {
     /// Gives it to `held`, as `by` asked.
     fn give(&self, held: &mut Held, by: Option<&Acting>) {
         match self {
-            Self::Credential(credential) => held.credentials.push(credential.clone()),
+            Self::ProviderAccount(provider_account) => {
+                held.provider_accounts.push(provider_account.clone())
+            }
             Self::Endpoint(endpoint) => held.endpoints.push(endpoint.clone()),
             Self::Mcp(server) => held.mcp.push(McpHeld {
                 name: server.name.clone(),
@@ -193,7 +199,9 @@ impl Resource {
     fn take(&self, held: &mut Held) -> Option<bool> {
         let keyless = self.held_by(held)?;
         match self {
-            Self::Credential(credential) => held.credentials.retain(|given| given != credential),
+            Self::ProviderAccount(provider_account) => held
+                .provider_accounts
+                .retain(|given| given != provider_account),
             Self::Endpoint(endpoint) => held
                 .endpoints
                 .retain(|given| !same_endpoint(given, endpoint)),
@@ -209,10 +217,10 @@ impl Resource {
     /// The code a node last refused it with.
     fn refused_in<'a>(&self, refusals: &'a Refusals) -> Option<&'a str> {
         match self {
-            Self::Credential(credential) => refusals
+            Self::ProviderAccount(provider_account) => refusals
                 .providers
                 .iter()
-                .find(|refusal| refusal.slug == credential.provider)
+                .find(|refusal| refusal.slug == provider_account.provider)
                 .map(|refusal| refusal.code.as_str()),
             Self::Endpoint(endpoint) => refusals
                 .endpoints
@@ -375,7 +383,7 @@ pub(crate) struct NodeHolding {
     /// Whether this hub manages the node, without which it may be given
     /// nothing.
     pub managed: bool,
-    pub credentials: Vec<Assignment>,
+    pub provider_accounts: Vec<Assignment>,
     pub endpoints: Vec<EndpointAssignment>,
     /// The hub's MCP servers it holds, with who gave each.
     pub mcp: Vec<McpHeld>,
@@ -579,16 +587,18 @@ fn applied_in_turn(
         principal.acting(),
     )?;
     #[cfg(test)]
-    links.hub_credentials.paused(Pause::Checked);
+    links.hub_provider_accounts.paused(Pause::Checked);
     let mut results = Vec::new();
     loop {
         let at = match expected {
             Some(expected) => expected,
-            None => links.hub_credentials.held(&tenures)?.0,
+            None => links.hub_provider_accounts.held(&tenures)?.0,
         };
-        let saved = links.hub_credentials.change_held(at, &tenures, |held| {
-            results = apply(&request.changes, held, &known);
-        })?;
+        let saved = links
+            .hub_provider_accounts
+            .change_held(at, &tenures, |held| {
+                results = apply(&request.changes, held, &known);
+            })?;
         match saved {
             Some(_) => break,
             None if expected.is_none() => continue,
@@ -698,7 +708,7 @@ fn answer(answered: Result<Result<AssignmentsReply, Failure>, LinkError>) -> Res
 
 fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsReply, Failure> {
     let tenures = tenures(links)?;
-    let (revision, mut held) = links.hub_credentials.held(&tenures)?;
+    let (revision, mut held) = links.hub_provider_accounts.held(&tenures)?;
     let hub_library = held.remove(SELF_NODE).unwrap_or_default().library;
     let nodes = links
         .pairing
@@ -708,17 +718,17 @@ fn listing(links: &LinkHub, results: Vec<NodeOutcome>) -> Result<AssignmentsRepl
         .filter(|node| node.revoked_at.is_none())
         .map(|node| {
             let Held {
-                credentials,
+                provider_accounts,
                 endpoints,
                 mcp,
                 variables,
                 library,
             } = held.remove(&node.id).unwrap_or_default();
-            let refusals = links.hub_credentials.refused(&node.id);
+            let refusals = links.hub_provider_accounts.refused(&node.id);
             NodeHolding {
                 label: node.label().to_owned(),
                 managed: tenures.contains_key(&node.id),
-                credentials,
+                provider_accounts,
                 endpoints,
                 mcp,
                 refused: refusals.providers,
@@ -771,13 +781,13 @@ fn known<'a>(
         .filter(|change| !change.add.is_empty())
         .filter_map(|change| {
             let refusal = match &change.resource {
-                Resource::Credential(wanted) => {
+                Resource::ProviderAccount(wanted) => {
                     match stored
                         .iter()
-                        .find(|credential| Assignment::of(credential) == *wanted)
+                        .find(|provider_account| Assignment::of(provider_account) == *wanted)
                     {
-                        None => Some(Refusal::of(UNKNOWN_CREDENTIAL_KIND)),
-                        Some(credential) => unlendable(credential, exports)
+                        None => Some(Refusal::of(UNKNOWN_PROVIDER_ACCOUNT_KIND)),
+                        Some(provider_account) => unlendable(provider_account, exports)
                             .map(|reason| Refusal::because(NOT_LEASABLE_KIND, reason)),
                     }
                 }
@@ -868,7 +878,7 @@ fn known<'a>(
         unoffered,
         refusals: named
             .into_iter()
-            .map(|node| (node.to_owned(), links.hub_credentials.refused(node)))
+            .map(|node| (node.to_owned(), links.hub_provider_accounts.refused(node)))
             .collect(),
         exports,
         endpoints,
@@ -1026,7 +1036,7 @@ fn add(
         .unwrap_or_default();
     if holding.mcp.len() > MAX_HUB_MCP_SERVERS
         || !fits(
-            &holding.credentials,
+            &holding.provider_accounts,
             known.exports,
             known.endpoints.lendable_all(&holding.endpoints),
             known.mcp.lendable_all(&holding.mcp),
@@ -1093,14 +1103,14 @@ fn audit(principal: &Principal, results: &[NodeOutcome]) {
             | Outcome::Conflict => continue,
         };
         match &result.resource {
-            Resource::Credential(credential) => tracing::info!(
+            Resource::ProviderAccount(provider_account) => tracing::info!(
                 ?acting,
                 node = %result.node,
-                provider = %credential.provider,
-                credential = %credential.credential,
+                provider = %provider_account.provider,
+                provider_account = %provider_account.provider_account,
                 keyless = result.keyless,
                 change,
-                "changed which hub credentials a node may use"
+                "changed which hub provider accounts a node may use"
             ),
             Resource::Endpoint(endpoint) => tracing::info!(
                 ?acting,

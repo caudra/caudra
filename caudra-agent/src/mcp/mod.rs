@@ -53,7 +53,7 @@ use caudra_config::{
     AgentConfig, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource, global_config_dir,
     proxy_route,
 };
-use caudra_providers::credentials::hub::{LentMcpAuth, lent_mcp};
+use caudra_providers::provider_accounts::hub::{LentMcpAuth, lent_mcp};
 use caudra_storage::StateDir;
 use caudra_storage::mcp_trust::{is_project_trusted, revoke_project_trust, trust_project};
 use event_listener::{Event, EventListener};

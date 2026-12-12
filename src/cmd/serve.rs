@@ -1,9 +1,8 @@
 use std::any::Any;
 use std::env;
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -25,8 +24,8 @@ use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, Claim,
     Holders, HostClaim, HostSessions, IdleClose, Instance, LOGIN_CODE_LIFETIME, LiveNodePolicy,
     Look, Messaging, NO_HUB_LINE, NO_SERVER_LINE, NativeJoin, NativeServing, PLAIN_HTTP,
-    PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Restarts,
-    Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, StatusFeed,
+    PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE, ReadyScreen, Running,
+    SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility, Starting, StatusFeed,
     VERSION, colour, erase, find_interface, grant_node, invite_node, no_interface_line,
     no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line, print_warning,
     remove_node, revoke_node, sessions_may_run, settled_pairing, show_starting,
@@ -42,9 +41,9 @@ use smol::{Timer, future};
 use super::acp::{self, HostForks, Served, ServedGuards};
 #[cfg(unix)]
 use super::held_terminals::{self, Stop};
-use super::restart::{Restart, binary_runs, invoked_binary};
+use super::restart::Relaunch;
 #[cfg(unix)]
-use super::serve_keys::Keys;
+use super::serve_keys;
 use super::{Finish, HeldToExit, browser_open};
 use crate::cli::{Cli, NodesAction};
 use crate::docs;
@@ -472,7 +471,7 @@ pub fn run(
     let terminal = io::stdout().is_terminal();
     let colour = colour(|name| env::var_os(name));
     if terminal {
-        show_starting(colour);
+        show_starting(colour, Starting::Server);
     }
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let Served {
@@ -495,7 +494,7 @@ pub fn run(
         peer_host,
         messaging,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let credentials = Arc::clone(&params.credentials);
+    let provider_accounts = Arc::clone(&params.provider_accounts);
     let status = StatusFeed::default();
     let host = host_running_forks(params, storage.clone(), Some(told_to(&status)), &forks);
     let host = Arc::new(SharedHost::new(host));
@@ -519,7 +518,7 @@ pub fn run(
         .and_then(|folder| projects.adopt_first(&folder));
 
     let access = Access {
-        default_model: Some(Arc::new(move || credentials.default_model())),
+        default_model: Some(Arc::new(move || provider_accounts.default_model())),
         allowed_hosts: serve.allowed_hosts,
         allowed_origins: serve.allowed_origins,
         connect,
@@ -550,7 +549,7 @@ pub fn run(
     }
     #[cfg(unix)]
     let keys = (terminal && !no_startup_link)
-        .then(|| Keys::read(server.controls()))
+        .then(|| serve_keys::read(server.controls()))
         .flatten();
     #[cfg(unix)]
     let reads_keys = keys.is_some();
@@ -576,12 +575,7 @@ pub fn run(
     drop(keys);
     #[cfg(unix)]
     if let Some(holders) = terminal_holders {
-        let stop = if cause.restarts() {
-            Stop::Restart
-        } else {
-            Stop::Signal(cause.signal())
-        };
-        held_terminals::settle(holders.dir(), stop);
+        held_terminals::settle(holders.dir(), Stop::of(&cause));
     }
     if let Some(relaunch) = relaunch.filter(|_| cause.restarts()) {
         if let Err(error) = &served {
@@ -589,40 +583,11 @@ pub fn run(
             eprintln!("{error}");
         }
         print_line(RESTARTING_LINE);
-        return Ok(Finish::Restart(relaunch.into_restart()));
+        return Ok(Finish::Restart(relaunch.serving()));
     }
     served?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS.into())
-}
-
-/// How this `caudra serve` started, to start it again for a restart in
-/// place: the program as it was invoked, so a binary rebuilt or updated at
-/// that path, or found first on `PATH`, runs, and its arguments.
-struct Relaunch {
-    binary: PathBuf,
-    args: Vec<OsString>,
-}
-
-impl Relaunch {
-    fn of_this_process() -> Option<Self> {
-        Some(Self {
-            binary: invoked_binary()?,
-            args: env::args_os().skip(1).collect(),
-        })
-    }
-
-    /// Checks the binary before each restart.
-    fn restarts(&self) -> Restarts {
-        let binary = self.binary.clone();
-        Restarts {
-            check: Arc::new(move || binary_runs(&binary)),
-        }
-    }
-
-    fn into_restart(self) -> Restart {
-        Restart::serving(&self.binary, &self.args)
-    }
 }
 
 /// Restarts the running server in place and waits for it to answer again.
@@ -1002,7 +967,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use caudra_acp::{AcpCredentials, AcpRuntime, AcpRuntimeResolver};
+    use caudra_acp::{AcpProviderAccounts, AcpRuntime, AcpRuntimeResolver};
     use caudra_providers::Timeouts;
     use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
@@ -1101,10 +1066,10 @@ mod tests {
         );
     }
 
-    /// Credentials that are signed in, never the machine's.
+    /// Provider accounts that are signed in, never the machine's.
     struct SignedIn;
 
-    impl AcpCredentials for SignedIn {
+    impl AcpProviderAccounts for SignedIn {
         fn check(&self, _model: &Model) -> Result<(), String> {
             Ok(())
         }
@@ -1134,7 +1099,7 @@ mod tests {
             permission_mode: None,
             model_policy: Arc::default(),
             runtime_resolver,
-            credentials: Arc::new(SignedIn),
+            provider_accounts: Arc::new(SignedIn),
             stored_tools: Arc::default(),
         }
     }

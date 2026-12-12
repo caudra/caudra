@@ -29,14 +29,25 @@ const definition = z.looseObject({
 export const formBody = definition.partial().extend({ api_key: z.string().nullable().optional(), keep_credentials_for_new_origin: z.literal(true).optional() })
 const entry = z.object({
   slug: z.string(), kind: z.enum(["custom", "builtin", "hub_defined"]), hub: z.string().nullable(), display_name: z.string(), written: z.boolean(),
-  definition: definition.nullable(), references: strings, api_key: z.enum(["set", "unset", "reference"]), toml: z.string().nullable(), problems: strings, saved_credentials: z.boolean(),
+  definition: definition.nullable(), references: strings, api_key: z.enum(["set", "unset", "reference"]), toml: z.string().nullable(), problems: strings, saved_provider_accounts: z.boolean(),
+  lent_to: strings.optional(),
 })
 const list = z.object({ revision: z.string(), providers: z.array(entry) })
 const field = z.object({ name: z.string(), type: z.string(), default: z.string(), min: bound.nullable(), max: bound.nullable(), choices: strings, description: z.string(), secret: z.boolean(), applies_to: z.enum(["custom", "builtin", "both"]) })
 const fields = z.array(field)
 const schema = z.object({ provider: fields, purposes: fields, model: fields, model_entry: fields })
 const saved = z.object({ revision: z.string(), created: z.boolean() })
-const deleted = z.object({ revision: z.string(), credentials_deleted: bound })
+const deleted = z.object({ revision: z.string(), provider_accounts_deleted: bound })
+const renameWarning = z.union([
+  z.object({ kind: z.literal("env_name"), from: z.string(), to: z.string(), set: z.boolean() }),
+  z.object({ kind: z.literal("key_env_written"), name: z.string() }),
+  z.object({ kind: z.literal("model_filter"), key: z.string(), pattern: z.string() }),
+  z.object({ kind: z.literal("history_kept"), rows: bound }),
+  z.looseObject({ kind: z.string() }),
+])
+const renamed = z.object({ revision: z.string(), slug: z.string(), warnings: z.array(renameWarning) })
+export type RenameWarning = z.infer<typeof renameWarning>
+export type Renamed = z.infer<typeof renamed>
 export const KEY_FOR_OLD_ORIGIN = "key_for_old_origin"
 export const refusal = z.object({ error: z.string(), kind: z.string(), code: z.string().optional(), nodes: strings.optional(), keys_elsewhere: z.boolean().optional() })
 export type Provider = z.infer<typeof entry>
@@ -57,6 +68,7 @@ export function providersClient(fetch: Fetch, storage: TokenStorage) {
     schema: async (node: NodeId, signal?: AbortSignal) => schema.parse(await (await send(`${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`, { signal })).json()),
     save: async (node: NodeId, slug: string, revision: string, body: FormBody) => saved.parse(await write(target(node, slug), "PUT", revision, formBody.parse(body))),
     toml: async (node: NodeId, slug: string, revision: string, toml: string, keepCredentials: boolean) => saved.parse(await write(`${target(node, slug)}/toml`, "PUT", revision, { toml, ...(keepCredentials ? { keep_credentials_for_new_origin: true } : {}) })),
-    remove: async (node: NodeId, slug: string, revision: string, deleteCredentials: boolean) => deleted.parse(await write(target(node, slug), "DELETE", revision, { delete_credentials: deleteCredentials })),
+    remove: async (node: NodeId, slug: string, revision: string, deleteProviderAccounts: boolean) => deleted.parse(await write(target(node, slug), "DELETE", revision, { delete_provider_accounts: deleteProviderAccounts })),
+    rename: async (node: NodeId, slug: string, revision: string, to: string) => renamed.parse(await write(`${target(node, slug)}/rename`, "POST", revision, { to })),
   }
 }

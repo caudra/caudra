@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use caudra_providers::credentials::{Failover, Reroute};
 use caudra_providers::provider::Provider;
+use caudra_providers::provider_accounts::{Failover, Reroute};
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, MAX_TOOL_INPUT_BYTES, Message, Model, ProviderEvent,
@@ -355,11 +355,18 @@ async fn forward_provider_events(
             aliases = current;
             continue;
         }
-        if let ProviderEvent::CredentialRouted { credential, switch } = pe {
+        if let ProviderEvent::ProviderAccountRouted {
+            provider_account,
+            switch,
+        } = pe
+        {
             if !progress_only
                 && let Some(tx) = event_tx
                 && tx
-                    .send(AgentEvent::CredentialRouted { credential, switch })
+                    .send(AgentEvent::ProviderAccountRouted {
+                        provider_account,
+                        switch,
+                    })
                     .is_err()
             {
                 break;
@@ -405,7 +412,7 @@ async fn forward_provider_events(
         let mut top_ready = None;
         let ae = match pe {
             ProviderEvent::ToolAliases { .. }
-            | ProviderEvent::CredentialRouted { .. }
+            | ProviderEvent::ProviderAccountRouted { .. }
             | ProviderEvent::ResponseHead => continue,
             ProviderEvent::ToolInputReady {
                 id,
@@ -651,16 +658,16 @@ impl From<StreamError> for AgentError {
 
 /// What a failed request leads to once its provider had its say.
 enum Recovery {
-    /// Another credential takes the retry at once.
+    /// Another provider account takes the retry at once.
     Switched,
     /// Another provider's model takes it, which the agent switches to.
     Rerouted(Box<Reroute>),
-    /// The same credential, after the usual wait if the error is retryable.
+    /// The same provider account, after the usual wait if the error is retryable.
     Stay,
 }
 
-/// Lets a provider with several credentials move the conversation off one that
-/// refused it. A spent credential nothing took over from is reported so the
+/// Lets a provider with several provider accounts move the conversation off one that
+/// refused it. A spent provider account nothing took over from is reported so the
 /// user can choose.
 async fn fail_over(
     provider: &dyn Provider,
@@ -673,7 +680,7 @@ async fn fail_over(
         Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
         Failover::Stay { exhausted } => {
             if let (Some(exhaustion), Some(event_tx)) = (exhausted, event_tx) {
-                let _ = event_tx.send(AgentEvent::CredentialExhausted(Box::new(exhaustion)));
+                let _ = event_tx.send(AgentEvent::ProviderAccountExhausted(Box::new(exhaustion)));
             }
             Recovery::Stay
         }

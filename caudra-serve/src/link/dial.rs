@@ -8,7 +8,7 @@
 #[cfg(unix)]
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -114,7 +114,7 @@ pub struct LinkStore {
     /// Told each time a pin is saved, as when a hub tells its addresses.
     pins_saved: watch::Sender<()>,
     direct_offers: DirectOffers,
-    /// The hub credentials this node may use, and what its hubs lend it.
+    /// The hub provider accounts this node may use, and what its hubs lend it.
     hub_leases: Arc<HubLeases>,
     /// Moves each time this process sees which hub manages the node change.
     management: watch::Sender<u64>,
@@ -233,7 +233,7 @@ impl LinkStore {
         &self.direct_offers
     }
 
-    /// The hub credentials this node may use, and what its hubs lend it.
+    /// The hub provider accounts this node may use, and what its hubs lend it.
     pub(crate) fn hub_leases(&self) -> &Arc<HubLeases> {
         &self.hub_leases
     }
@@ -767,7 +767,7 @@ impl Dialer {
                     let linked_at = Instant::now();
                     told = None;
                     epoch += 1;
-                    self.tell(format_args!("{LINKED_LINE} {hub}"));
+                    self.tell_link(format_args!("{LINKED_LINE} {hub}"));
                     let (standing, paired_at) = self.standing(&hub).await;
                     let mut live = self.start(&hub, *linked, epoch, standing, paired_at);
                     let mut end = None;
@@ -788,7 +788,7 @@ impl Dialer {
                     if !self.policy.snapshot().enabled {
                         continue;
                     }
-                    self.tell(format_args!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
+                    self.tell_link(format_args!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
                 Tried::Unreachable(error) => {
                     if let LinkError::Refused { status, said } = &error
@@ -837,6 +837,16 @@ impl Dialer {
             }
         }
         end
+    }
+
+    /// Tells that a link came up or dropped, which the hub rows of a node's
+    /// block on a terminal show instead.
+    fn tell_link(&self, line: fmt::Arguments<'_>) {
+        if io::stdout().is_terminal() {
+            tracing::info!(message = %line, "link state changed");
+        } else {
+            self.tell(line);
+        }
     }
 
     fn tell(&self, line: fmt::Arguments<'_>) {

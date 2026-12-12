@@ -47,7 +47,8 @@ use suggest::{Arguments, Suggestion, list_paths};
 const TICK_TIMEOUT_MS: u64 = 10;
 /// Abbreviations that keep opening the command they opened before a newer,
 /// shorter name tied them: nucleo breaks a score tie towards the shorter name.
-const HELD_ABBREVIATIONS: &[(&str, &str)] = &[("p", "/permissions"), ("f", "/fast")];
+const HELD_ABBREVIATIONS: &[(&str, &str)] =
+    &[("p", "/permissions"), ("f", "/fast"), ("pr", "/projection")];
 pub(crate) const SECTION_BUILTIN: &str = "Built-in";
 const SECTION_CUSTOM: &str = "Project & User";
 const SECTION_MCP: &str = "MCP Prompts";

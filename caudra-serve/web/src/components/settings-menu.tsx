@@ -83,7 +83,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
     ...(online
       ? [
           { id: "devices", label: "Open Devices", run: shell.openDevices },
-          { id: "credentials", label: "Open Credentials", run: shell.openCredentials },
+          { id: "provider-accounts", label: "Open Provider accounts", run: shell.openProviderAccounts },
           { id: "nodes", label: "Open Nodes", run: shell.openNodes },
           { id: "server-settings", label: `Open ${SERVER_SETTINGS}`, run: shell.openSettings },
           { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
@@ -104,7 +104,7 @@ export function settingsActions(shell: Shell, online: boolean, webhooks: boolean
 /** The page's settings and the server's administration, behind one button. `iconOnly` is the
  * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openCredentials, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openMessaging, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openDevices, openProviderAccounts, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openMessaging, openWebhooks, openInbox, askRestart } = useShell()
   const online = useApp((state) => state.connection === "online")
   const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
@@ -206,9 +206,9 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
               <BellIcon />
               {NOTIFICATIONS}
             </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openCredentials)} data-testid="open-credentials">
+            <DropdownMenuItem disabled={!online} onSelect={opens(openProviderAccounts)} data-testid="open-provider-accounts">
               <GaugeIcon />
-              Credentials…
+              Provider accounts…
             </DropdownMenuItem>
             {webhooks && (
               <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">

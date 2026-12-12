@@ -1111,7 +1111,7 @@ mod tests {
         ledger
             .record(&TurnUsage {
                 provider: PROVIDER.into(),
-                credential: String::new(),
+                provider_account: String::new(),
                 model: MODEL.into(),
                 cwd: cwd.to_string_lossy().into_owned(),
                 purpose: LedgerPurpose::Chat,

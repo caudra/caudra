@@ -78,8 +78,8 @@ pub struct ImageEndpoint {
     pub base_url: String,
     pub headers: Vec<(String, String)>,
     pub billing: Billing,
-    /// The credential the call signs with, for the usage ledger.
-    pub credential: String,
+    /// The provider account the call signs with, for the usage ledger.
+    pub provider_account: String,
 }
 
 /// Generates one image on `endpoint`. `accepted` turns true once the backend

@@ -1826,7 +1826,7 @@ fn extract_answer(text: &str, usage: TokenUsage, cost: Option<f64>) -> [AgentEve
             provider: TEST_PROVIDER.into(),
             model: EXTRACT_MODEL.into(),
             purpose: LedgerPurpose::Extract,
-            credential: None,
+            provider_account: None,
         },
         AgentEvent::Done {
             usage,

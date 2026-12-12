@@ -3,8 +3,9 @@
 //! managing hub defines, and each built-in the file leaves alone, `GET
 //! manage/provider-schema` the keys the form edits, `PUT
 //! manage/providers/{slug}` saves one from the form, `PUT
-//! manage/providers/{slug}/toml` from its text, and `DELETE
-//! manage/providers/{slug}` removes a custom one. Each write names the
+//! manage/providers/{slug}/toml` from its text, `DELETE
+//! manage/providers/{slug}` removes a custom one, and `POST
+//! manage/providers/{slug}/rename` gives one a new slug. Each write names the
 //! revision it read in `If-Match`. A key goes one way: a write takes it, and
 //! no answer or log carries it back.
 
@@ -14,7 +15,7 @@ use std::sync::{Arc, Weak};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::interpolation::holds_reference;
@@ -26,10 +27,13 @@ use caudra_config::providers::{
     moves_origin, provider_schema, resolve_api_key_env, resolve_display_name,
 };
 use caudra_link::control::{MAX_HUB_PROVIDER_URL_CHARS, base_url_takes};
-use caudra_providers::credentials::hub::{built_in, hub_assignments, rescreen_lent};
-use caudra_providers::credentials::{invalidate, sign_out};
+use caudra_providers::provider_accounts::hub::{built_in, hub_assignments, rescreen_lent};
+use caudra_providers::provider_accounts::{invalidate, sign_out};
+use caudra_providers::provider_rename::{
+    ProviderRenameError, ProviderRenameWarning, rename_provider,
+};
 use caudra_storage::StateDir;
-use caudra_storage::credentials::list_credentials;
+use caudra_storage::provider_accounts::list_provider_accounts;
 use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -48,6 +52,7 @@ pub(crate) const PROVIDERS_PATH: &str = "/manage/providers";
 pub(crate) const SCHEMA_PATH: &str = "/manage/provider-schema";
 pub(crate) const PROVIDER_PATH: &str = "/manage/providers/{slug}";
 pub(crate) const TEXT_PATH: &str = "/manage/providers/{slug}/toml";
+pub(crate) const RENAME_PATH: &str = "/manage/providers/{slug}/rename";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "providers.read";
 pub(super) const WRITE_OPERATION: &str = "providers.write";
@@ -96,7 +101,7 @@ const BROKEN: &str =
 const BROKEN_KIND: &str = "broken";
 const UNREADABLE_KIND: &str = "providers_unreadable";
 const SLUG_KIND: &str = "invalid_slug";
-const SHADOWS_HUB: &str = "The managing hub defines this provider too, so neither its definition nor its credentials are used here";
+const SHADOWS_HUB: &str = "The managing hub defines this provider too, so neither its definition nor its accounts are used here";
 const INCOMPLETE: &str = "A custom provider needs a protocol and a base URL";
 const INCOMPLETE_KIND: &str = "incomplete";
 const BASE_URL: &str =
@@ -106,7 +111,7 @@ const REFERENCE_KIND: &str = "reference";
 const SYNTAX_KIND: &str = "syntax";
 const MISSING_TABLE_KIND: &str = "missing_table";
 const FOREIGN_TABLE_KIND: &str = "foreign_table";
-const ELSEWHERE_KIND: &str = "credentials_elsewhere";
+const ELSEWHERE_KIND: &str = "accounts_elsewhere";
 const UNKNOWN_KEY_KIND: &str = "unknown_key";
 const HIDDEN_KEY_KIND: &str = "hidden_key";
 const HIDDEN_KEY: &str = "The form kept the hidden API key, but this provider has no API key written. Enter the key or leave it out";
@@ -119,8 +124,8 @@ const TOO_LARGE_KIND: &str = "too_large";
 const UNLENT: &str =
     "Nodes hold this provider, but the hub does not lend it, as they refuse its definition";
 const WITHHELD: &str = "What the hub lends these nodes does not fit in one link message, so it withholds its largest providers from them";
-const CREDENTIALS_KEPT: &str = "The provider was removed, but not every credential saved for it was deleted. Try again to delete them";
-const CREDENTIALS_KEPT_KIND: &str = "credentials_not_deleted";
+const PROVIDER_ACCOUNTS_KEPT: &str = "The provider was removed, but not every account saved for it was deleted. Try again to delete them";
+const PROVIDER_ACCOUNTS_KEPT_KIND: &str = "provider_accounts_not_deleted";
 const UNREADABLE: &str = "This node's providers.toml does not load, so its providers cannot be changed here. Fix it on the node";
 const PENDING: &str = "This node's providers.toml waits for a format upgrade. Run caudra once on the node, then try again";
 const PENDING_KIND: &str = "migration_pending";
@@ -129,6 +134,11 @@ const LOCK_UNAVAILABLE: &str =
 const WRITE_FAILED: &str = "The node could not save the change";
 const WRITE_FAILED_KIND: &str = "write_failed";
 const NOT_SAVED: &str = "provider change not saved";
+const BUILTIN_PROVIDER_KIND: &str = "builtin_provider";
+const HUB_PROVIDER_KIND: &str = "hub_provider";
+const PROVIDER_EXISTS_KIND: &str = "provider_exists";
+const LENT_PROVIDER_KIND: &str = "lent_provider";
+const PARTLY_RENAMED_KIND: &str = "partly_renamed";
 
 /// Which providers read a provider table, and who may change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -164,7 +174,10 @@ struct Listed {
     /// The table as written, comments included, its key hidden.
     toml: Option<String>,
     problems: Vec<String>,
-    saved_credentials: bool,
+    saved_provider_accounts: bool,
+    /// On a hub, the nodes given the provider or an account of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lent_to: Vec<String>,
 }
 
 impl Listed {
@@ -180,7 +193,8 @@ impl Listed {
             api_key: ApiKeyState::of(def.and_then(|def| def.api_key.as_deref())),
             toml: None,
             problems: Vec::new(),
-            saved_credentials: false,
+            saved_provider_accounts: false,
+            lent_to: Vec::new(),
         }
     }
 }
@@ -194,7 +208,7 @@ struct Saved {
 #[derive(Serialize)]
 struct Removed {
     revision: String,
-    credentials_deleted: usize,
+    provider_accounts_deleted: usize,
 }
 
 /// A save from the form: the form's keys, and whether the keys saved on the
@@ -216,11 +230,24 @@ struct Text {
     keep_credentials_for_new_origin: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    to: String,
+}
+
+#[derive(Serialize)]
+struct Renamed {
+    revision: String,
+    slug: String,
+    warnings: Vec<ProviderRenameWarning>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Removal {
     #[serde(default)]
-    delete_credentials: bool,
+    delete_provider_accounts: bool,
 }
 
 /// Why a provider change was refused or not saved.
@@ -272,10 +299,10 @@ pub(crate) enum Refusal {
     Unlendable(&'static str),
     #[error("What the hub lends these nodes would no longer fit in one link message: {}. Make the provider smaller, or take it off them first", .0.join(", "))]
     TooLarge(Vec<String>),
-    /// The provider was removed at this revision, but a credential saved
+    /// The provider was removed at this revision, but a provider account saved
     /// for it was not deleted.
-    #[error("{CREDENTIALS_KEPT}")]
-    CredentialsKept(String),
+    #[error("{PROVIDER_ACCOUNTS_KEPT}")]
+    ProviderAccountsKept(String),
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
@@ -288,6 +315,8 @@ pub(crate) enum Refusal {
     Failed(String),
     #[error(transparent)]
     Managing(Box<ManageRefusal>),
+    #[error(transparent)]
+    Rename(ProviderRenameError),
 }
 
 impl Refusal {
@@ -302,6 +331,7 @@ impl Refusal {
             | Self::Lent(_)
             | Self::Broken
             | Self::OthersBroken(_) => StatusCode::CONFLICT,
+            Self::Rename(error) => rename_status(error),
             Self::Slug(_)
             | Self::Incomplete
             | Self::BuiltinKey(_)
@@ -313,7 +343,7 @@ impl Refusal {
             | Self::Invalid(_)
             | Self::Text(_)
             | Self::Check(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::CredentialsKept(_) | Self::File(_) | Self::Failed(_) | Self::Managing(_) => {
+            Self::ProviderAccountsKept(_) | Self::File(_) | Self::Failed(_) | Self::Managing(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         }
@@ -322,7 +352,9 @@ impl Refusal {
     /// The fields the answer adds beside the error and its kind.
     fn details(&self) -> Vec<(&'static str, Value)> {
         match self {
-            Self::Lent(nodes) | Self::TooLarge(nodes) => vec![(NODES_FIELD, json!(nodes))],
+            Self::Lent(nodes) | Self::TooLarge(nodes) => {
+                vec![(NODES_FIELD, json!(nodes))]
+            }
             Self::Unlendable(code) => vec![(CODE_FIELD, json!(code))],
             Self::KeyForOldOrigin {
                 written_key,
@@ -331,7 +363,7 @@ impl Refusal {
                 (WRITTEN_KEY_FIELD, json!(written_key)),
                 (KEYS_ELSEWHERE_FIELD, json!(keys_elsewhere)),
             ],
-            Self::CredentialsKept(revision) => vec![(REVISION_FIELD, json!(revision))],
+            Self::ProviderAccountsKept(revision) => vec![(REVISION_FIELD, json!(revision))],
             _ => Vec::new(),
         }
     }
@@ -355,12 +387,52 @@ impl Refusal {
             Self::KeyForOldOrigin { .. } => KEY_FOR_OLD_ORIGIN_KIND,
             Self::Unlendable(_) => UNLENDABLE_KIND,
             Self::TooLarge(_) => TOO_LARGE_KIND,
-            Self::CredentialsKept(_) => CREDENTIALS_KEPT_KIND,
+            Self::ProviderAccountsKept(_) => PROVIDER_ACCOUNTS_KEPT_KIND,
             Self::Invalid(_) | Self::Check(ProvidersCheckError::Invalid(_)) => INVALID_KIND,
             Self::Check(ProvidersCheckError::Reference) => REFERENCE_KIND,
             Self::Text(error) => text_kind(error),
             Self::File(_) | Self::Failed(_) | Self::Managing(_) => WRITE_FAILED_KIND,
+            Self::Rename(error) => rename_kind(error),
         }
+    }
+}
+
+fn rename_status(error: &ProviderRenameError) -> StatusCode {
+    match error {
+        ProviderRenameError::Invalid(..) => StatusCode::UNPROCESSABLE_ENTITY,
+        ProviderRenameError::UnknownProvider(_) => StatusCode::NOT_FOUND,
+        ProviderRenameError::Stale => StatusCode::PRECONDITION_FAILED,
+        ProviderRenameError::BuiltinProvider(_)
+        | ProviderRenameError::HubProvider(_)
+        | ProviderRenameError::ProviderExists(_)
+        | ProviderRenameError::NameInUse(_)
+        | ProviderRenameError::Lent(_)
+        | ProviderRenameError::Busy(_) => StatusCode::CONFLICT,
+        ProviderRenameError::PartlyRenamed { .. }
+        | ProviderRenameError::Lending(_)
+        | ProviderRenameError::File(_)
+        | ProviderRenameError::GlobalConfig(_)
+        | ProviderRenameError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn rename_kind(error: &ProviderRenameError) -> &'static str {
+    match error {
+        ProviderRenameError::Invalid(..) => INVALID_KIND,
+        ProviderRenameError::UnknownProvider(_) => UNKNOWN_KIND,
+        ProviderRenameError::BuiltinProvider(_) => BUILTIN_PROVIDER_KIND,
+        ProviderRenameError::HubProvider(_) => HUB_PROVIDER_KIND,
+        ProviderRenameError::ProviderExists(_) | ProviderRenameError::NameInUse(_) => {
+            PROVIDER_EXISTS_KIND
+        }
+        ProviderRenameError::Lent(_) => LENT_PROVIDER_KIND,
+        ProviderRenameError::Stale => STALE_KIND,
+        ProviderRenameError::Busy(_) => BUSY_KIND,
+        ProviderRenameError::PartlyRenamed { .. } => PARTLY_RENAMED_KIND,
+        ProviderRenameError::Lending(_)
+        | ProviderRenameError::File(_)
+        | ProviderRenameError::GlobalConfig(_)
+        | ProviderRenameError::Storage(_) => WRITE_FAILED_KIND,
     }
 }
 
@@ -370,6 +442,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(SCHEMA_PATH, get(schema))
         .route(PROVIDER_PATH, put(save_form).delete(remove))
         .route(TEXT_PATH, put(save_text))
+        .route(RENAME_PATH, post(rename))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
@@ -437,9 +510,16 @@ fn listed(
         if defined.contains_key(slug) {
             problems.push(SHADOWS_HUB.to_owned());
         }
+        let mut lent_to = Vec::new();
         if kind == Kind::Custom
             && let Some(links) = links
         {
+            match links.hub_provider_accounts().holders_of(slug) {
+                Ok(holders) => lent_to = holders,
+                Err(error) => {
+                    tracing::warn!(provider = %slug, %error, "could not tell which nodes the hub lends a provider to");
+                }
+            }
             match lending_break(links, slug, file) {
                 Ok(Some(LendingBreak::Refused(code))) => problems.push(format!("{UNLENT} ({code})")),
                 Ok(Some(LendingBreak::TooLarge(nodes))) => {
@@ -456,6 +536,7 @@ fn listed(
             api_key: file.api_key_state(slug),
             toml: file.provider_text(slug),
             problems,
+            lent_to,
             ..Listed::of(slug, kind, def)
         }
     });
@@ -478,7 +559,7 @@ fn listed(
     own.chain(lent)
         .chain(builtins)
         .map(|listed| Listed {
-            saved_credentials: list_credentials(state_dir, &listed.slug)
+            saved_provider_accounts: list_provider_accounts(state_dir, &listed.slug)
                 .is_ok_and(|saved| !saved.is_empty()),
             ..listed
         })
@@ -705,7 +786,7 @@ async fn save_text(
 /// Refuses moving `slug`'s base URL from `previous`'s to another origin
 /// while a key meant for the old one would follow it: the key written,
 /// which the save kept, or, unless `keep_elsewhere` lets them follow, a
-/// credential saved for `slug` or the variable it reads a key from, which
+/// provider account saved for `slug` or the variable it reads a key from, which
 /// a built-in always has and a custom provider kept.
 fn keys_stay(
     slug: &str,
@@ -739,7 +820,7 @@ fn keys_stay(
 }
 
 fn has_saved(state_dir: &StateDir, slug: &str) -> Result<bool, Refusal> {
-    list_credentials(state_dir, slug)
+    list_provider_accounts(state_dir, slug)
         .map(|saved| !saved.is_empty())
         .map_err(|error| Refusal::Failed(error.to_string()))
 }
@@ -785,7 +866,7 @@ async fn remove(
         let _turn = links.as_deref().map(LinkHub::granting);
         if let Some(links) = &links {
             let holders = links
-                .hub_credentials()
+                .hub_provider_accounts()
                 .holders_of(&slug)
                 .map_err(|error| Refusal::Failed(error.to_string()))?;
             if !holders.is_empty() {
@@ -810,7 +891,7 @@ async fn remove(
                 revision
             }
             Err(Refusal::Unknown)
-                if removal.delete_credentials && has_saved(&state_dir, &slug)? =>
+                if removal.delete_provider_accounts && has_saved(&state_dir, &slug)? =>
             {
                 ProvidersFile::load_for_editing()
                     .map(|(file, _)| revision_of(&file))
@@ -818,31 +899,76 @@ async fn remove(
             }
             Err(refusal) => return Err(refusal),
         };
-        let credentials_deleted = if removal.delete_credentials {
+        let provider_accounts_deleted = if removal.delete_provider_accounts {
             guarded(&guard, || sign_out_all(&state_dir, &slug)).map_err(|refusal| {
-                tracing::error!(provider = %slug, error = %refusal, "removed a provider but not every credential saved for it");
-                Refusal::CredentialsKept(revision.clone())
+                tracing::error!(provider = %slug, error = %refusal, "removed a provider but not every account saved for it");
+                Refusal::ProviderAccountsKept(revision.clone())
             })?
         } else {
             0
         };
-        tracing::info!(provider = %slug, credentials_deleted, "removed a provider");
+        tracing::info!(provider = %slug, provider_accounts_deleted, "removed a provider");
         Ok(with_etag(
             &revision.clone(),
             Json(Removed {
                 revision,
-                credentials_deleted,
+                provider_accounts_deleted,
             }),
         ))
     })
     .await
 }
 
-/// Signs out of every credential saved for `slug`, as `caudra auth logout
+/// Renames the custom provider `slug` everywhere the node names it, as
+/// [`rename_provider`] does, at the revision `If-Match` names. On a hub, the
+/// nodes it lends the provider to follow. A rename that stopped finishes at
+/// any revision when asked for again.
+async fn rename(
+    State(state): State<Arc<NodeState>>,
+    Extension(guard): Extension<ManageGuard>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let expected = match if_match(&headers) {
+        Ok(expected) => expected.to_owned(),
+        Err(unmet) => return unmet.refusal(REVISION_REQUIRED, STALE),
+    };
+    let Ok(Rename { to }) = serde_json::from_slice(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
+    };
+    let links = hub_links(&state);
+    let state_dir = state.state_dir.clone();
+    blocking(move || {
+        let _turn = links.as_deref().map(LinkHub::granting);
+        let renamed = guarded(&guard, || {
+            rename_provider(&state_dir, &slug, &to, Locking::Required, |file| {
+                revision_of(file) == expected
+            })
+            .map_err(Refusal::Rename)
+        })?;
+        let revision = ProvidersFile::load()
+            .map(|file| revision_of(&file))
+            .map_err(Refusal::File)?;
+        rescreen_lent();
+        told(links.as_deref());
+        Ok(with_etag(
+            &revision.clone(),
+            Json(Renamed {
+                revision,
+                slug: to,
+                warnings: renamed.warnings,
+            }),
+        ))
+    })
+    .await
+}
+
+/// Signs out of every provider account saved for `slug`, as `caudra auth logout
 /// --all` does, answering how many there were.
 fn sign_out_all(state_dir: &StateDir, slug: &str) -> Result<usize, Refusal> {
-    let saved =
-        list_credentials(state_dir, slug).map_err(|error| Refusal::Failed(error.to_string()))?;
+    let saved = list_provider_accounts(state_dir, slug)
+        .map_err(|error| Refusal::Failed(error.to_string()))?;
     for (name, _) in &saved {
         sign_out(state_dir, slug, name).map_err(|error| Refusal::Failed(error.to_string()))?;
     }
@@ -921,7 +1047,7 @@ fn screen(slug: &str, previous: Option<&ProviderDef>, def: &ProviderDef) -> Resu
 
 /// Makes `change` to `providers.toml` as loaded for editing, checks that the
 /// file still loads, and saves it under the file lock while `guard` holds,
-/// then has `slug`'s credentials read again. With `expected`, only at that
+/// then has `slug`'s provider accounts read again. With `expected`, only at that
 /// revision. Without, it reads the file again up to [`SAVE_ATTEMPTS`] times
 /// while other edits change it. Answers what `change` answered and the
 /// revision saved.
@@ -963,7 +1089,7 @@ fn revision_of(file: &ProvidersFile) -> String {
 /// the hub lends may have changed.
 fn told(links: Option<&LinkHub>) {
     if let Some(links) = links {
-        links.hub_credentials().lending_changed();
+        links.hub_provider_accounts().lending_changed();
     }
 }
 
@@ -1004,8 +1130,13 @@ async fn blocking(answer: impl FnOnce() -> Result<Response, Refusal> + Send + 's
 impl From<Refusal> for Response {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::File(error) => file_refusal(&error),
+            Refusal::File(error) | Refusal::Rename(ProviderRenameError::File(error)) => {
+                file_refusal(&error)
+            }
             Refusal::Managing(refusal) => refusal.into_response(),
+            Refusal::Rename(
+                error @ (ProviderRenameError::GlobalConfig(_) | ProviderRenameError::Storage(_)),
+            ) => Refusal::Failed(error.to_string()).into(),
             Refusal::Failed(error) => {
                 tracing::error!(%error, "{NOT_SAVED}");
                 refused(
@@ -1030,7 +1161,7 @@ impl From<Refusal> for Response {
                 );
                 let answer = (refusal.status(), Json(body));
                 match &refusal {
-                    Refusal::CredentialsKept(revision) => with_etag(revision, answer),
+                    Refusal::ProviderAccountsKept(revision) => with_etag(revision, answer),
                     _ => answer.into_response(),
                 }
             }
@@ -1077,7 +1208,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
         ProvidersFileError::Read { .. }
         | ProvidersFileError::File(_)
         | ProvidersFileError::Render(_)
-        | ProvidersFileError::Credentials(_)
+        | ProvidersFileError::ProviderAccounts(_)
         | ProvidersFileError::Reference { .. } => {
             tracing::error!(error = %error.redacted(), "{NOT_SAVED}");
             refused(
@@ -1094,25 +1225,27 @@ mod tests {
     use std::path::PathBuf;
     use std::{env, fs, thread};
 
+    use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::providers::{HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT};
     use caudra_link::control::{
         MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES, MAX_HUB_MODEL_ID_CHARS,
         MAX_HUB_PROVIDER_MODELS, REFUSED_DEFAULT_MODEL,
     };
     use caudra_link::identity::{Encoded, Locator};
-    use caudra_providers::credentials::hub::{CustomProvider, define_hub_providers};
+    use caudra_providers::provider_accounts::hub::{CustomProvider, define_hub_providers};
     use caudra_storage::auth::ProviderCredentials;
-    use caudra_storage::credentials::{
-        AccountIdentity, CredentialId, CredentialName, StoredCredential, StoredSecret,
-        save_credential,
-    };
     use caudra_storage::paths::config_dir_path;
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+        StoredSecret, save_provider_account,
+    };
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use reqwest::RequestBuilder;
     use test_case::test_case;
 
     use super::*;
+    use crate::follow_provider_account_renames;
     use crate::link::Assignment;
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::test_server::{
@@ -1143,7 +1276,7 @@ supports_cache_breakpoints = true
 type = "effort"
 values = ["none", "low", "medium", "xhigh"]
 
-[[ninfer-4090.credentials]]
+[[ninfer-4090.accounts]]
 name = "work"
 
 [ninfer-4090.switching]
@@ -1160,7 +1293,7 @@ strategy = "drain"
     const UNTOUCHED_BUILTIN: &str = "openai";
     const PROTOCOL_KEY: &str = "protocol";
     const NODE: &str = "node-a";
-    const CREDENTIAL: &str = "work";
+    const PROVIDER_ACCOUNT: &str = "work";
     const TENURE: Locator = Encoded([1; 16]);
     const STALE_REVISION: &str = "0000";
     const NINFER_OUTPUT: u64 = 32_768;
@@ -1180,6 +1313,11 @@ strategy = "drain"
     const BUILTIN_THINKING: &str = "supports_thinking = true";
     const BUILTIN_CHANGED_WINDOW: &str = "context_window = 200000";
     const EFFORT_TYPE: &str = "effort";
+    const TO_FIELD: &str = "to";
+    const RENAMED_SLUG: &str = "ninfer";
+    const LENT_TO_FIELD: &str = "lent_to";
+    const HUB_SLUG: &str = "hubbed";
+    const BROKEN_TOML: &str = "[[[";
 
     /// Whether this run is the one in a config of its own, else runs `test`
     /// there.
@@ -1275,6 +1413,20 @@ strategy = "drain"
         PROVIDER_PATH.replace("{slug}", slug)
     }
 
+    fn rename_path(slug: &str) -> String {
+        RENAME_PATH.replace("{slug}", slug)
+    }
+
+    fn rename_to(node: &Node, from: &str, to: &str) -> (Reply, Value) {
+        let revision = node.revision();
+        node.write(
+            Method::POST,
+            &rename_path(from),
+            Some(&revision),
+            Some(json!({ (TO_FIELD): to })),
+        )
+    }
+
     fn listed<'a>(list: &'a Value, slug: &str) -> &'a Value {
         list["providers"]
             .as_array()
@@ -1316,13 +1468,13 @@ strategy = "drain"
         form
     }
 
-    /// Lends `provider`'s credential [`CREDENTIAL`] to [`NODE`].
+    /// Lends `provider`'s provider account [`PROVIDER_ACCOUNT`] to [`NODE`].
     fn lend(node: &Node, provider: &str) {
         let links = node.server.server.links().unwrap();
-        let lending = links.hub_credentials();
+        let lending = links.hub_provider_accounts();
         let held = Assignment {
             provider: provider.to_owned(),
-            credential: CredentialName::new(CREDENTIAL).unwrap(),
+            provider_account: ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap(),
             keyless: false,
         };
         lending
@@ -1342,7 +1494,7 @@ strategy = "drain"
     }
 
     fn save_key(state_dir: &StateDir) {
-        let credential = StoredCredential {
+        let provider_account = StoredProviderAccount {
             secret: StoredSecret::ApiKey(ProviderCredentials {
                 api_key: KEY.to_owned(),
                 host: None,
@@ -1351,8 +1503,13 @@ strategy = "drain"
             identity: AccountIdentity::default(),
             created_at: 0,
         };
-        let name = CredentialName::new(CREDENTIAL).unwrap();
-        save_credential(state_dir, &CredentialId::new(SLUG, name), &credential).unwrap();
+        let name = ProviderAccountName::new(PROVIDER_ACCOUNT).unwrap();
+        save_provider_account(
+            state_dir,
+            &ProviderAccountId::new(SLUG, name),
+            &provider_account,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -1371,7 +1528,7 @@ strategy = "drain"
         assert_eq!(ninfer["kind"], "custom");
         assert_eq!(ninfer["written"], true);
         assert_eq!(ninfer["api_key"], "set");
-        assert_eq!(ninfer["saved_credentials"], true);
+        assert_eq!(ninfer["saved_provider_accounts"], true);
         assert_eq!(
             ninfer["definition"]["model_defaults"]["max_output_tokens"],
             32768
@@ -1381,7 +1538,7 @@ strategy = "drain"
             "{text}"
         );
         assert!(text.contains(OUTPUT), "{text}");
-        assert!(!text.contains(CREDENTIAL), "{text}");
+        assert!(!text.contains(PROVIDER_ACCOUNT), "{text}");
         let untouched = listed(&list, UNTOUCHED_BUILTIN);
         assert_eq!(untouched["kind"], "builtin");
         assert_eq!(untouched["written"], false);
@@ -1391,7 +1548,7 @@ strategy = "drain"
     }
 
     #[test]
-    fn a_form_edit_keeps_every_comment_and_the_credentials() {
+    fn a_form_edit_keeps_every_comment_and_the_provider_accounts() {
         if !own_config() {
             return;
         }
@@ -1435,7 +1592,7 @@ strategy = "drain"
 
     #[test_case("[other]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:9000/v1\"\n", FOREIGN_TABLE_KIND ; "another_table")]
     #[test_case("[ninfer-4090]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n[[ninfer-4090.model_defaults.reasoning_options]]\ntype = \"loud\"\n", INVALID_KIND ; "invalid_reasoning_options")]
-    #[test_case("[[ninfer-4090.credentials]]\nname = \"home\"\n", ELSEWHERE_KIND ; "credentials")]
+    #[test_case("[[ninfer-4090.accounts]]\nname = \"home\"\n", ELSEWHERE_KIND ; "accounts")]
     #[test_case("[ninfer-4090]\napi_key = \"sk-canary-providers-5e1b\" stray\n", SYNTAX_KIND ; "a_syntax_error_on_the_key_line")]
     #[test_case("[ninfer-4090]\nprotocol = \"openai\"\nbase_url = \"<hidden>\"\n", HIDDEN_KEY_KIND ; "the_hidden_key_as_the_base_url")]
     #[test_case("[ninfer-4090]\napi_key = \"<hidden>\"\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n", HIDDEN_KEY_KIND ; "the_hidden_key_without_one_written")]
@@ -1547,8 +1704,18 @@ strategy = "drain"
             node.write(Method::PUT, &provider_path(SLUG), revision, Some(form));
         let (removed, removed_body) =
             node.write(Method::DELETE, &provider_path(SLUG), revision, None);
+        let (renamed, renamed_body) = node.write(
+            Method::POST,
+            &rename_path(SLUG),
+            revision,
+            Some(json!({ (TO_FIELD): RENAMED_SLUG })),
+        );
 
-        for (reply, body) in [(saved, saved_body), (removed, removed_body)] {
+        for (reply, body) in [
+            (saved, saved_body),
+            (removed, removed_body),
+            (renamed, renamed_body),
+        ] {
             assert_eq!(reply.status, status, "{}", reply.body);
             assert_eq!(body[KIND_FIELD], kind);
         }
@@ -1566,7 +1733,7 @@ strategy = "drain"
         let node = Node::start();
         save_key(&node.server.state_dir);
         lend(&node, SLUG);
-        let lending = node.server.server.links().unwrap().hub_credentials();
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
 
         let (lent, lent_body) = node.write(
             Method::DELETE,
@@ -1583,7 +1750,7 @@ strategy = "drain"
             Method::DELETE,
             &provider_path(SLUG),
             Some(&node.revision()),
-            Some(json!({ "delete_credentials": true })),
+            Some(json!({ "delete_provider_accounts": true })),
         );
 
         assert_eq!(lent.status, StatusCode::CONFLICT, "{}", lent.body);
@@ -1591,13 +1758,124 @@ strategy = "drain"
         assert_eq!(lent_body[NODES_FIELD], json!([NODE]));
         assert_eq!(unchanged, before);
         assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
-        assert_eq!(removed_body["credentials_deleted"], 1);
+        assert_eq!(removed_body["provider_accounts_deleted"], 1);
         assert!(ProvidersFile::load().unwrap().get(SLUG).is_none());
         assert!(
-            list_credentials(&node.server.state_dir, SLUG)
+            list_provider_accounts(&node.server.state_dir, SLUG)
                 .unwrap()
                 .is_empty()
         );
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_rename_lists_the_provider_and_its_accounts_by_the_new_slug() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let node = Node::start();
+        save_key(&node.server.state_dir);
+
+        let (reply, body) = rename_to(&node, SLUG, RENAMED_SLUG);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(body["slug"], RENAMED_SLUG);
+        assert_eq!(body["warnings"], json!([]));
+        assert_eq!(
+            reply.headers[ETAG],
+            format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
+        );
+        let list = node.list();
+        assert!(listed(&list, SLUG).is_null());
+        let renamed = listed(&list, RENAMED_SLUG);
+        assert_eq!(renamed["kind"], "custom");
+        assert_eq!(renamed["saved_provider_accounts"], true);
+        assert!(written().contains(&format!("[[{RENAMED_SLUG}.accounts]]")));
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test_case(SLUG, "Ninfer", StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND ; "invalid")]
+    #[test_case("absent", RENAMED_SLUG, StatusCode::NOT_FOUND, UNKNOWN_KIND ; "unknown")]
+    #[test_case(BUILTIN_SLUG, RENAMED_SLUG, StatusCode::CONFLICT, BUILTIN_PROVIDER_KIND ; "builtin")]
+    #[test_case(SLUG, UNTOUCHED_BUILTIN, StatusCode::CONFLICT, PROVIDER_EXISTS_KIND ; "onto_a_builtin")]
+    #[test_case(HUB_SLUG, RENAMED_SLUG, StatusCode::CONFLICT, HUB_PROVIDER_KIND ; "hub_defined")]
+    fn a_refused_rename_changes_nothing(from: &str, to: &str, status: StatusCode, kind: &str) {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let hubbed = ProvidersFile::load().unwrap().get(SLUG).cloned().unwrap();
+        define_hub_providers(vec![CustomProvider::of(HUB_SLUG, &hubbed).unwrap()]);
+        let before = written();
+        let node = Node::start();
+
+        let (reply, body) = rename_to(&node, from, to);
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        assert_eq!(body[KIND_FIELD], kind);
+        assert_eq!(written(), before);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_provider_the_hub_lends_is_renamed_with_what_nodes_hold() {
+        if !own_config() {
+            return;
+        }
+        follow_provider_account_renames();
+        write_providers(NINFER);
+        let node = Node::start();
+        save_key(&node.server.state_dir);
+        lend(&node, SLUG);
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+        let lent = listed(&node.list(), SLUG)[LENT_TO_FIELD].clone();
+
+        let (reply, _) = rename_to(&node, SLUG, RENAMED_SLUG);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert_eq!(lent, json!([NODE]));
+        assert_eq!(
+            listed(&node.list(), RENAMED_SLUG)[LENT_TO_FIELD],
+            json!([NODE])
+        );
+        assert!(lending.holders_of(SLUG).unwrap().is_empty());
+        assert_eq!(lending.holders_of(RENAMED_SLUG).unwrap(), [NODE]);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A global `caudra.toml` that does not load stops the rename after
+    /// `providers.toml` took it, and the same rename finishes it once the
+    /// file loads, whatever revision it names.
+    #[test]
+    fn a_rename_that_stopped_finishes_when_asked_again() {
+        if !own_config() {
+            return;
+        }
+        write_providers(NINFER);
+        let node = Node::start();
+        let global = config_dir_path().unwrap().join(CONFIG_FILE);
+        fs::write(&global, BROKEN_TOML).unwrap();
+
+        let (stopped, stopped_body) = rename_to(&node, SLUG, RENAMED_SLUG);
+        fs::remove_file(&global).unwrap();
+        let (finished, finished_body) = node.write(
+            Method::POST,
+            &rename_path(SLUG),
+            Some(STALE_REVISION),
+            Some(json!({ (TO_FIELD): RENAMED_SLUG })),
+        );
+
+        assert_eq!(
+            stopped.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            stopped.body
+        );
+        assert_eq!(stopped_body[KIND_FIELD], PARTLY_RENAMED_KIND);
+        assert_eq!(finished.status, StatusCode::OK, "{}", finished.body);
+        assert_eq!(finished_body["slug"], RENAMED_SLUG);
+        assert!(ProvidersFile::load().unwrap().get(RENAMED_SLUG).is_some());
         println!("{OWN_CONFIG_DONE}");
     }
 
@@ -1696,7 +1974,7 @@ strategy = "drain"
             .collect();
         assert_eq!(protocol["applies_to"], "custom");
         assert_eq!(secret, [API_KEY_FIELD]);
-        assert!(!reply.body.contains("\"credentials\""), "{}", reply.body);
+        assert!(!reply.body.contains("\"accounts\""), "{}", reply.body);
     }
 
     #[test]
@@ -1897,17 +2175,17 @@ strategy = "drain"
         println!("{OWN_CONFIG_DONE}");
     }
 
-    /// A removal whose credentials were left behind deletes them when sent
+    /// A removal whose provider accounts were left behind deletes them when sent
     /// again, though the provider is gone.
     #[test]
-    fn removing_again_deletes_the_credentials_left_behind() {
+    fn removing_again_deletes_the_provider_accounts_left_behind() {
         if !own_config() {
             return;
         }
         write_providers(NINFER);
         let node = Node::start();
         save_key(&node.server.state_dir);
-        let delete_credentials = json!({ "delete_credentials": true });
+        let delete_provider_accounts = json!({ "delete_provider_accounts": true });
 
         let (removed, _) = node.write(
             Method::DELETE,
@@ -1919,18 +2197,18 @@ strategy = "drain"
             Method::DELETE,
             &provider_path(SLUG),
             Some(&node.revision()),
-            Some(delete_credentials.clone()),
+            Some(delete_provider_accounts.clone()),
         );
         let (gone, gone_body) = node.write(
             Method::DELETE,
             &provider_path(SLUG),
             Some(&node.revision()),
-            Some(delete_credentials),
+            Some(delete_provider_accounts),
         );
 
         assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
         assert_eq!(again.status, StatusCode::OK, "{}", again.body);
-        assert_eq!(again_body["credentials_deleted"], 1);
+        assert_eq!(again_body["provider_accounts_deleted"], 1);
         assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.body);
         assert_eq!(gone_body[KIND_FIELD], UNKNOWN_KIND);
         println!("{OWN_CONFIG_DONE}");
