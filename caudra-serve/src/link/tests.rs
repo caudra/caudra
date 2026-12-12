@@ -876,7 +876,7 @@ fn git(root: &Path, args: &[&str]) {
 
 /// Asks `probe` again until it holds, failing the test with `what` once
 /// [`WAIT`] has passed.
-fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
+pub(super) fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
     let deadline = Instant::now() + WAIT;
     while !probe() {
         assert!(Instant::now() < deadline, "{what}");

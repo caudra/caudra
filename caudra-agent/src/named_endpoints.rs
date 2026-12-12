@@ -86,18 +86,8 @@ pub enum EndpointsError {
     LentName { class: &'static str, name: String },
     #[error("the hub lends the {class} endpoint `{name}`, so only the hub can rename it")]
     LentRename { class: &'static str, name: String },
-    #[error(
-        "this hub lends its {class} endpoint `{name}` to nodes; take it off them under Hub models, then rename it"
-    )]
-    Lending { class: &'static str, name: String },
-    #[error(
-        "could not tell whether this hub lends the {class} endpoint `{name}` to nodes ({reason}), so nothing was renamed"
-    )]
-    LendingUnknown {
-        class: &'static str,
-        name: String,
-        reason: String,
-    },
+    #[error("what this hub lends nodes did not follow the rename: {0}")]
+    Lending(String),
     #[error("the record of a model endpoint rename under way: {0}")]
     Pending(#[source] StorageError),
     #[error(
@@ -342,19 +332,22 @@ pub struct Renamed {
 /// What a hub on this machine lends of its own endpoints to the nodes it
 /// manages, which hold them by name.
 pub trait EndpointLending: Send + Sync {
-    /// How many nodes this hub lends `class`'s endpoint `name` to.
-    fn lent_to(
+    /// Moves whatever this hub lends of `class`'s endpoint `from`, renamed
+    /// to `to`, so the nodes given it hold it under the new name. A second
+    /// call for the same rename moves nothing.
+    fn follow_endpoint(
         &self,
         dir: &StateDir,
         class: ModelClass,
-        name: &str,
-    ) -> Result<usize, Box<dyn Error + Send + Sync>>;
+        from: &str,
+        to: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 static ENDPOINT_LENDING: RwLock<Option<Arc<dyn EndpointLending>>> = RwLock::new(None);
 
-/// Makes every rename this process makes ask `lending` first, in place of
-/// any before.
+/// Makes every rename this process makes move what `lending` lends, in
+/// place of any before.
 pub fn install_endpoint_lending(lending: Arc<dyn EndpointLending>) {
     *ENDPOINT_LENDING
         .write()
@@ -568,6 +561,39 @@ pub fn activate_lent<C: EndpointClass>(
     })
 }
 
+/// Follows the hub `hub`'s rename of the endpoint it lends from `from` to
+/// `to`: a choice of the hub's `from` becomes a choice of its `to`, which
+/// is used as any choice of the hub's is, and lapses the same way while
+/// this machine has one of its own named `to`. Answers whether the choice
+/// moved. A second call moves nothing.
+pub fn follow_hub_endpoint_rename<C: EndpointClass>(
+    state_dir: &StateDir,
+    hub: &str,
+    from: &str,
+    to: &str,
+) -> Result<bool, EndpointsError> {
+    let _locked = lock(state_dir, Locking::BestEffort)?;
+    let chosen = EndpointSelection::Hub {
+        hub: hub.to_owned(),
+        name: from.to_owned(),
+    };
+    if C::ACTIVE.selection(state_dir) != Some(chosen) {
+        return Ok(false);
+    }
+    let selection = EndpointSelection::Hub {
+        hub: hub.to_owned(),
+        name: to.to_owned(),
+    };
+    C::ACTIVE
+        .persist_selection(state_dir, Some(&selection))
+        .map_err(|source| EndpointsError::ActiveRow {
+            class: C::CLASS,
+            source,
+        })?;
+    info!(class = C::CLASS, %hub, %from, %to, "followed the hub's rename of the endpoint in use");
+    Ok(true)
+}
+
 /// The endpoint the hub `hub` lends as `name`, as a selection of it is
 /// used now: only from that hub, never while this machine defines `name`
 /// itself (`defined_here`), and only while its key, if it has one, is
@@ -702,10 +728,10 @@ fn committed<T>(state_dir: &StateDir, file: &ProvidersFile, value: T) -> Committ
 
 /// Renames this machine's own endpoint `from` to `to`: its table, where it
 /// stands in `providers.toml`, its saved key, and the active row while it
-/// names `from`. With `expected`, refuses unless the endpoints are still at
-/// that revision. `to` is refused while this machine or the hub has an
-/// endpoint of the class by that name, as `from` is while the hub lends it
-/// or this hub lends it to nodes.
+/// names `from`. On a hub, what it lends nodes of `from` moves too, so they
+/// follow. With `expected`, refuses unless the endpoints are still at that
+/// revision. `to` is refused while this machine or the hub has an endpoint
+/// of the class by that name, as `from` is while the hub lends it.
 ///
 /// A record of the rename on disk comes first and goes last, and each step
 /// between does nothing a second time, so the next edit or read of the
@@ -735,7 +761,7 @@ pub fn rename<C: EndpointClass>(
             return Ok(committed(state_dir, &file, Renamed { active }));
         }
     }
-    refuse_rename::<C>(state_dir, &file, from, to)?;
+    refuse_rename::<C>(&file, from, to)?;
     begin_endpoint_rename(state_dir, &requested).map_err(EndpointsError::Pending)?;
     let active = finish_rename_of::<C>(state_dir, &mut file, locking, from, to)?;
     Ok(committed(state_dir, &file, Renamed { active }))
@@ -743,7 +769,6 @@ pub fn rename<C: EndpointClass>(
 
 /// Why `from` may not become `to`, checked before anything changes.
 fn refuse_rename<C: EndpointClass>(
-    state_dir: &StateDir,
     file: &ProvidersFile,
     from: &str,
     to: &str,
@@ -767,19 +792,7 @@ fn refuse_rename<C: EndpointClass>(
     if lent::<C>(to).is_some() {
         return Err(EndpointsError::LentName { class, name });
     }
-    let name = from.to_owned();
-    match endpoint_lending().map(|lending| lending.lent_to(state_dir, C::MODEL_CLASS, from)) {
-        None | Some(Ok(0)) => Ok(()),
-        Some(Ok(nodes)) => {
-            warn!(class, endpoint = %from, nodes, "refused to rename a model endpoint this hub lends to nodes");
-            Err(EndpointsError::Lending { class, name })
-        }
-        Some(Err(reason)) => Err(EndpointsError::LendingUnknown {
-            class,
-            name,
-            reason: reason.to_string(),
-        }),
-    }
+    Ok(())
 }
 
 /// Finishes a rename a crash stopped, unless another process holds the
@@ -842,8 +855,9 @@ fn finish_rename(
 }
 
 /// Runs each step of renaming `from` to `to` that is not done yet: the key
-/// saved under `to`, the table moved and saved, the active row moved, the
-/// key under `from` deleted, and the record last. The table moves only once
+/// saved under `to`, the table moved and saved, the active row moved, what
+/// a hub on this machine lends nodes of it moved, the key under `from`
+/// deleted, and the record last. The table moves only once
 /// `to` holds the key, so whatever reads `to` finds it. A failure before
 /// the table moved takes the rename back as if it never began; one after
 /// keeps the record and answers [`EndpointsError::PartlyRenamed`]. A record
@@ -891,6 +905,11 @@ fn finish_rename_of<C: EndpointClass>(
         Some(EndpointSelection::Own(name)) => name == to,
         _ => false,
     };
+    if let Some(lending) = endpoint_lending() {
+        lending
+            .follow_endpoint(state_dir, C::MODEL_CLASS, from, to)
+            .map_err(|error| partly(EndpointsError::Lending(error.to_string())))?;
+    }
     if keyed {
         C::delete_key(state_dir, from).map_err(|error| partly(credential::<C>(error)))?;
     }
@@ -1200,6 +1219,8 @@ fn credential<C: EndpointClass>(source: StorageError) -> EndpointsError {
 mod tests {
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::{env, fs, thread};
 
     use caudra_config::decisions::{COPILOT_PRESET, DECISION_PRESETS, DecisionPreset};
@@ -1217,6 +1238,8 @@ mod tests {
     const RAN_ONE: &str = "1 passed";
     const STALE_REVISION: &str = "0000";
     const LENDING_UNREADABLE: &str = "the lending store is unreadable";
+    const HUB: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const OTHER_HUB: &str = "node_7kq2m4n8p1r5t9v3x6z0b2c4d6";
     const OPENAI: &str = "openai";
     const TUNNEL: &str = "tunnel";
     const RENAMED: &str = "tunnel-renamed";
@@ -1848,48 +1871,123 @@ mod tests {
         });
     }
 
-    /// A hub that lends every endpoint of its own to `nodes` nodes, or
-    /// cannot tell.
-    struct Lending(Option<usize>);
+    /// A hub on this machine that hears each rename it is told to follow,
+    /// and fails to follow while `failing` holds.
+    #[derive(Default)]
+    struct Lending {
+        failing: AtomicBool,
+        heard: Mutex<Vec<(ModelClass, String, String)>>,
+    }
 
-    impl EndpointLending for Lending {
-        fn lent_to(
-            &self,
-            _: &StateDir,
-            _: ModelClass,
-            _: &str,
-        ) -> Result<usize, Box<dyn Error + Send + Sync>> {
-            self.0.ok_or_else(|| LENDING_UNREADABLE.into())
+    impl Lending {
+        fn heard(&self) -> Vec<(ModelClass, String, String)> {
+            self.heard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
     }
 
-    #[test_case(Some(2), |error| matches!(error, EndpointsError::Lending { .. }) ; "lent_to_nodes")]
-    #[test_case(None, |error| matches!(error, EndpointsError::LendingUnknown { .. }) ; "lending_unreadable")]
-    fn a_rename_of_an_endpoint_this_hub_lends_is_refused(
-        nodes: Option<usize>,
-        refused: fn(&EndpointsError) -> bool,
-    ) {
-        in_own_config(|dir| {
-            two_endpoints(dir, true);
-            install_endpoint_lending(Arc::new(Lending(nodes)));
+    impl EndpointLending for Lending {
+        fn follow_endpoint(
+            &self,
+            _: &StateDir,
+            class: ModelClass,
+            from: &str,
+            to: &str,
+        ) -> Result<(), Box<dyn Error + Send + Sync>> {
+            self.heard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((class, from.to_owned(), to.to_owned()));
+            if self.failing.load(Ordering::SeqCst) {
+                return Err(LENDING_UNREADABLE.into());
+            }
+            Ok(())
+        }
+    }
 
-            let error = renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
-
-            assert!(refused(&error), "{error}");
-            assert_eq!(names(), [OPENAI, TUNNEL]);
-        });
+    fn followed() -> (ModelClass, String, String) {
+        (
+            EmbeddingEndpoints::MODEL_CLASS,
+            TUNNEL.to_owned(),
+            RENAMED.to_owned(),
+        )
     }
 
     #[test]
-    fn an_endpoint_no_node_borrows_renames_on_a_hub() {
+    fn a_rename_on_a_hub_moves_what_it_lends_nodes() {
         in_own_config(|dir| {
             two_endpoints(dir, true);
-            install_endpoint_lending(Arc::new(Lending(Some(0))));
+            let lending = Arc::new(Lending::default());
+            install_endpoint_lending(Arc::clone(&lending) as Arc<dyn EndpointLending>);
 
             renamed(dir, None, TUNNEL, RENAMED).unwrap();
 
             assert_renamed(dir, true);
+            assert_eq!(lending.heard(), [followed()]);
         });
+    }
+
+    /// A hub that could not move what it lends leaves the rename on
+    /// record, the old key kept, and the same rename again moves it.
+    #[test]
+    fn a_rename_the_hub_could_not_follow_finishes_when_sent_again() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            let lending = Arc::new(Lending {
+                failing: AtomicBool::new(true),
+                ..Lending::default()
+            });
+            install_endpoint_lending(Arc::clone(&lending) as Arc<dyn EndpointLending>);
+
+            let error = renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
+            let stopped = (
+                names(),
+                stored(dir, TUNNEL),
+                pending_endpoint_rename(dir).unwrap(),
+            );
+            lending.failing.store(false, Ordering::SeqCst);
+            renamed(dir, Some(STALE_REVISION), TUNNEL, RENAMED).unwrap();
+
+            assert!(
+                matches!(&error, EndpointsError::PartlyRenamed { source, .. } if matches!(**source, EndpointsError::Lending(_))),
+                "{error}"
+            );
+            assert_eq!(
+                stopped,
+                (
+                    vec![OPENAI.to_owned(), RENAMED.to_owned()],
+                    Some(STORED_KEY.to_owned()),
+                    Some(pending())
+                )
+            );
+            assert_renamed(dir, true);
+            assert_eq!(lending.heard(), [followed(), followed()]);
+        });
+    }
+
+    #[test_case(Some(EndpointSelection::Hub { hub: HUB.into(), name: TUNNEL.into() }), Some(EndpointSelection::Hub { hub: HUB.into(), name: RENAMED.into() }) ; "the_hubs_in_use")]
+    #[test_case(Some(EndpointSelection::Hub { hub: OTHER_HUB.into(), name: TUNNEL.into() }), Some(EndpointSelection::Hub { hub: OTHER_HUB.into(), name: TUNNEL.into() }) ; "another_hubs")]
+    #[test_case(Some(EndpointSelection::Own(TUNNEL.into())), Some(EndpointSelection::Own(TUNNEL.into())) ; "the_nodes_own")]
+    #[test_case(None, None ; "none_in_use")]
+    fn a_hubs_rename_moves_only_the_choice_of_its_endpoint(
+        chosen: Option<EndpointSelection>,
+        expected: Option<EndpointSelection>,
+    ) {
+        let (_tmp, dir) = state_dir();
+        ACTIVE_EMBEDDING_ENDPOINT
+            .persist_selection(&dir, chosen.as_ref())
+            .unwrap();
+
+        let moved =
+            follow_hub_endpoint_rename::<EmbeddingEndpoints>(&dir, HUB, TUNNEL, RENAMED).unwrap();
+        let again =
+            follow_hub_endpoint_rename::<EmbeddingEndpoints>(&dir, HUB, TUNNEL, RENAMED).unwrap();
+
+        assert_eq!(moved, chosen != expected);
+        assert!(!again);
+        assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.selection(&dir), expected);
     }
 
     #[test]

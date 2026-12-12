@@ -123,6 +123,7 @@ const IDLE_STATE: &str = "idle";
 const LEASED_PROVIDER: &str = "anthropic";
 const LEASED_PROVIDER_ACCOUNT: &str = "work";
 const LEASED_ORIGIN: &str = "0f3a";
+const ORIGIN_FIELD: &str = "origin";
 const LEASED_ACCESS: &str = "sk-ant-oat-leased-canary";
 const LEASED_KEY: &str = "sk-leased-key-canary";
 const LEASED_WINDOW: &str = "5h";
@@ -1724,7 +1725,23 @@ fn lent_endpoint() -> HubEndpoint {
         images: None,
         allow_http: false,
         keyed: true,
+        origin: Some(LEASED_ORIGIN.into()),
     }
+}
+
+/// A node that reads no origin, as one from before origins does, names
+/// the same digest in its key's lease, and an endpoint's origin reads back
+/// as the hub sent it.
+#[test]
+fn an_endpoints_origin_stays_out_of_its_digest() {
+    let mut wire = serde_json::to_value(lent_endpoint()).unwrap();
+    let read: HubEndpoint = serde_json::from_value(wire.clone()).unwrap();
+    wire.as_object_mut().unwrap().remove(ORIGIN_FIELD);
+    let without: HubEndpoint = serde_json::from_value(wire).unwrap();
+
+    assert_eq!(read, lent_endpoint());
+    assert_eq!(without.origin, None);
+    assert_eq!(without.digest(), lent_endpoint().digest());
 }
 
 /// A model endpoint's class names its key's lease, and the wire spells it

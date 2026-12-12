@@ -80,13 +80,17 @@ pub(crate) const FLEET_REFRESH_PATH: &str = "/api/hub-provider-accounts/refresh"
 /// hub itself hold, which a file of version 3 holds none of: a file that holds
 /// none is still written as 3, so a build before the library reads it. 5
 /// adds the origin of each provider a node holds, which a file of version 4
-/// holds none of: each gets one when the file is next opened.
-pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 5;
+/// holds none of: each gets one when the file is next opened. 6 adds the
+/// origin of each model endpoint a node holds, likewise: a file that holds
+/// none is still written as 5.
+pub(crate) const HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 6;
 const PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 1;
 const PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 2;
 const PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 3;
 const PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 4;
+const PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION: u32 = 5;
 const ORIGIN_DOMAIN: &[u8] = b"caudra hub provider origin\0";
+const ENDPOINT_ORIGIN_DOMAIN: &[u8] = b"caudra hub endpoint origin\0";
 const HUB_PROVIDER_ACCOUNTS_FILE: &str = "hub-provider-accounts.json";
 const HUB_PROVIDER_ACCOUNTS_FILE_NAME: &str = "serve/hub-provider-accounts.json";
 /// What development builds called [`HUB_PROVIDER_ACCOUNTS_FILE`] while provider
@@ -183,6 +187,10 @@ struct Stored {
     /// when the hub renames it, by slug.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     origins: BTreeMap<String, Locator>,
+    /// A random id for each model endpoint any node holds, which stays with
+    /// it when the hub renames it, by class and name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    endpoint_origins: BTreeMap<ModelClass, BTreeMap<String, Locator>>,
 }
 
 impl Stored {
@@ -194,20 +202,51 @@ impl Stored {
             .collect()
     }
 
-    /// Whether each provider a node holds has an origin, and no other does.
+    fn held_endpoints(&self) -> BTreeSet<(ModelClass, String)> {
+        self.nodes
+            .values()
+            .flat_map(|given| &given.endpoints)
+            .map(|held| (held.class, held.name.clone()))
+            .collect()
+    }
+
+    fn endpoints_with_origins(&self) -> impl Iterator<Item = (ModelClass, String)> + '_ {
+        self.endpoint_origins
+            .iter()
+            .flat_map(|(class, names)| names.keys().map(|name| (*class, name.clone())))
+    }
+
+    /// Whether each provider and model endpoint a node holds has an origin,
+    /// and no other does.
     fn origins_settled(&self) -> bool {
         self.held_providers()
             .into_iter()
             .eq(self.origins.keys().cloned())
+            && self
+                .held_endpoints()
+                .into_iter()
+                .eq(self.endpoints_with_origins())
     }
 
-    /// Gives each provider a node holds an origin, and drops the origin of
-    /// each one none holds.
+    /// Gives each provider and model endpoint a node holds an origin, and
+    /// drops the origin of each one none holds.
     fn settle_origins(&mut self) -> Result<(), StoreError> {
         let held = self.held_providers();
         self.origins.retain(|slug, _| held.contains(slug));
         for slug in held {
             if let Entry::Vacant(vacant) = self.origins.entry(slug) {
+                vacant.insert(random_id().map_err(|_| StoreError::Random)?);
+            }
+        }
+        let held = self.held_endpoints();
+        for (class, names) in &mut self.endpoint_origins {
+            names.retain(|name, _| held.contains(&(*class, name.clone())));
+        }
+        self.endpoint_origins.retain(|_, names| !names.is_empty());
+        for (class, name) in held {
+            if let Entry::Vacant(vacant) =
+                self.endpoint_origins.entry(class).or_default().entry(name)
+            {
                 vacant.insert(random_id().map_err(|_| StoreError::Random)?);
             }
         }
@@ -831,7 +870,7 @@ impl HubProviderAccountsStore {
             .read()?
             .origins
             .iter()
-            .map(|(slug, id)| (slug.clone(), wire_origin(id)))
+            .map(|(slug, id)| (slug.clone(), wire_origin(ORIGIN_DOMAIN, id)))
             .collect())
     }
 
@@ -903,24 +942,106 @@ impl HubProviderAccountsStore {
             .collect())
     }
 
-    /// How many nodes were given `class`'s endpoint `name`, whatever their
-    /// tenure.
+    /// The nodes given `class`'s endpoint `name`, whatever their tenure.
     pub(crate) fn endpoint_holders(
         &self,
         class: ModelClass,
         name: &str,
-    ) -> Result<usize, StoreError> {
+    ) -> Result<Vec<String>, StoreError> {
         Ok(self
             .read()?
             .nodes
-            .values()
-            .filter(|given| {
+            .into_iter()
+            .filter(|(_, given)| {
                 given
                     .endpoints
                     .iter()
                     .any(|held| held.class == class && held.name == name)
             })
-            .count())
+            .map(|(node, _)| node)
+            .collect())
+    }
+
+    /// Gives node `id` `class`'s endpoint `name`, with its key, in `tenure`.
+    #[cfg(test)]
+    pub(crate) fn give_endpoint(&self, id: &str, tenure: &Locator, class: ModelClass, name: &str) {
+        let held = EndpointAssignment {
+            class,
+            name: name.to_owned(),
+            keyless: false,
+        };
+        let (revision, mut endpoints) = self.endpoints(id, Some(tenure)).unwrap();
+        endpoints.push(held);
+        self.replace_endpoints(id, revision, Some(tenure), endpoints)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Moves what every node was given of `class`'s endpoint `from`, renamed
+    /// to `to`, whatever its tenure, with its origin, answering those nodes.
+    /// A second call moves nothing.
+    pub(crate) fn move_endpoint(
+        &self,
+        class: ModelClass,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut moved = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            moved.clear();
+            for (node, given) in &mut stored.nodes {
+                let mut held_it = false;
+                for held in given
+                    .endpoints
+                    .iter_mut()
+                    .filter(|held| held.class == class && held.name == from)
+                {
+                    to.clone_into(&mut held.name);
+                    held_it = true;
+                }
+                if held_it {
+                    given.endpoints.sort();
+                    given.endpoints.dedup();
+                    moved.push(node.clone());
+                }
+            }
+            let origin_moved = stored
+                .endpoint_origins
+                .get_mut(&class)
+                .and_then(|names| {
+                    let origin = names.remove(from)?;
+                    names.insert(to.to_owned(), origin);
+                    Some(())
+                })
+                .is_some();
+            (!moved.is_empty() || origin_moved).then_some(())
+        })?;
+        for node in &moved {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(moved)
+    }
+
+    /// The origin each model endpoint a node holds is lent with, by class
+    /// and name: a digest of its random id.
+    pub(super) fn endpoint_origins(
+        &self,
+    ) -> Result<BTreeMap<(ModelClass, String), String>, StoreError> {
+        Ok(self
+            .read()?
+            .endpoint_origins
+            .iter()
+            .flat_map(|(class, names)| {
+                names.iter().map(|(name, id)| {
+                    (
+                        (*class, name.clone()),
+                        wire_origin(ENDPOINT_ORIGIN_DOMAIN, id),
+                    )
+                })
+            })
+            .collect())
     }
 
     /// The store's revision, which moves with each change of who holds what.
@@ -1417,8 +1538,10 @@ impl HubProviderAccountsStore {
 fn encode(stored: &mut Stored) -> Result<Vec<u8>, StoreError> {
     let holds_library = !stored.hub_library.is_empty()
         || stored.nodes.values().any(|given| !given.library.is_empty());
-    stored.version = if !stored.origins.is_empty() {
+    stored.version = if !stored.endpoint_origins.is_empty() {
         HUB_PROVIDER_ACCOUNTS_VERSION
+    } else if !stored.origins.is_empty() {
+        PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
     } else if holds_library {
         PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
     } else {
@@ -1437,7 +1560,9 @@ fn decode(data: Option<&[u8]>) -> Result<Stored, StoreError> {
     let mut stored: Stored = serde_json::from_slice(data).map_err(|_| StoreError::Corrupt)?;
     match stored.version {
         HUB_PROVIDER_ACCOUNTS_VERSION => Ok(stored),
-        PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION | PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
+        PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
+        | PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION
+        | PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION => {
             stored.version = HUB_PROVIDER_ACCOUNTS_VERSION;
             Ok(stored)
         }
@@ -1630,15 +1755,19 @@ pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
         origins.get(slug).cloned()
     });
     let endpoint_exports = EndpointExports::read(&links.store)?;
-    for held in &endpoints {
-        if let Some((endpoint, digest)) = endpoint_exports.lendable(held) {
+    let mut endpoint_origins = links.hub_provider_accounts.endpoint_origins()?;
+    for held in endpoints {
+        if let Some((endpoint, digest)) = endpoint_exports.lendable(&held) {
             if let Some(digest) = digest {
                 lending.keys.insert(
                     (held.class.as_str().to_owned(), held.name.clone()),
                     digest.to_owned(),
                 );
             }
-            lending.endpoints.push(endpoint.clone());
+            lending.endpoints.push(HubEndpoint {
+                origin: endpoint_origins.remove(&(held.class, held.name)),
+                ..endpoint.clone()
+            });
         }
     }
     Ok(lending.within_one_message(id))
@@ -1755,10 +1884,10 @@ fn definitions(
         .collect()
 }
 
-/// A digest of `id` that tells a node nothing more of it.
-fn wire_origin(id: &Locator) -> String {
+/// A digest of `id`, under `domain`, that tells a node nothing more of it.
+fn wire_origin(domain: &[u8], id: &Locator) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(ORIGIN_DOMAIN);
+    hasher.update(domain);
     hasher.update(id.0);
     hasher
         .finalize()
@@ -1807,6 +1936,13 @@ pub(super) fn fits(
     let providers = definitions(&provider_accounts, exports, |_| {
         Some(MEASURED_ORIGIN.repeat(ORIGIN_LENGTH))
     });
+    let endpoints: Vec<HubEndpoint> = endpoints
+        .into_iter()
+        .map(|endpoint| HubEndpoint {
+            origin: Some(MEASURED_ORIGIN.repeat(ORIGIN_LENGTH)),
+            ..endpoint
+        })
+        .collect();
     providers.len() <= MAX_HUB_PROVIDERS
         && endpoints.len() <= MAX_HUB_ENDPOINTS
         && mcp.len() <= MAX_HUB_MCP_SERVERS
@@ -2109,22 +2245,32 @@ impl RenameFollower for LendingFollower {
 }
 
 impl EndpointLending for LendingFollower {
-    fn lent_to(
+    fn follow_endpoint(
         &self,
         dir: &StateDir,
         class: EndpointClass,
-        name: &str,
-    ) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        from: &str,
+        to: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let Some(store) = lending_store(dir)? else {
-            return Ok(0);
+            return Ok(());
         };
-        Ok(store.endpoint_holders(wire_class(class), name)?)
+        let nodes = store.move_endpoint(wire_class(class), from, to)?;
+        if !nodes.is_empty() {
+            tracing::info!(
+                class = wire_class(class).as_str(),
+                %from,
+                %to,
+                nodes = nodes.len(),
+                "moved what the hub lends to a renamed model endpoint"
+            );
+        }
+        Ok(())
     }
 }
 
-/// Makes every provider account and custom provider rename this process
-/// makes move what a hub on this machine lends of it, and every model
-/// endpoint rename ask whether the hub lends the endpoint.
+/// Makes every provider account, custom provider, and model endpoint
+/// rename this process makes move what a hub on this machine lends of it.
 pub fn follow_provider_account_renames() {
     install_rename_follower(Arc::new(LendingFollower));
     install_endpoint_lending(Arc::new(LendingFollower));
@@ -2725,14 +2871,16 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Assignment, EndpointAssignment, EndpointClass, Given, Granted, HUB_PROVIDER_ACCOUNTS_FILE,
+        Assignment, EndpointClass, Given, Granted, HUB_PROVIDER_ACCOUNTS_FILE,
         HUB_PROVIDER_ACCOUNTS_VERSION, HubProvider, HubProviderAccount, HubProviderAccountsStore,
         Lending, LendingFollower, MAX_CONTROL_MESSAGE, MEASURED_TENURE, ModelClass, NodeReading,
+        PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION,
         PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_NODE_ID_HUB_PROVIDER_ACCOUNTS_VERSION,
         PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION, PRE_VARIABLES_HUB_PROVIDER_ACCOUNTS_VERSION,
         RETIRED_HUB_PROVIDER_ACCOUNTS_FILE, SERVE_DIRECTORY, Stored, WireKind, decode, encode,
     };
 
+    const ENDPOINT_ORIGINS_FIELD: &str = "endpoint_origins";
     const LEGACY_NODE: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const NODE: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const OTHER_NODE: &str = "node_48phrs88j1p40fz73ewyzqpehv";
@@ -3021,42 +3169,92 @@ mod tests {
         );
     }
 
-    /// A model endpoint rename learns how many nodes the hub on its state
-    /// directory gives the endpoint to, of its class and by its name only,
-    /// and none while the hub has lent nothing.
+    /// A model endpoint renamed on the hub moves what each node was given
+    /// of it, of its class only, with its origin, and the same rename sent
+    /// again moves nothing, whether a server runs or not.
     #[test]
-    fn a_rename_counts_the_nodes_given_the_endpoint() {
+    fn a_rename_moves_the_endpoint_each_node_holds_with_its_origin_once() {
         let state = TempDir::new().unwrap();
         let dir = StateDir::from_path(state.path().to_path_buf());
-        let lent_to = |class, name| LendingFollower.lent_to(&dir, class, name).unwrap();
-        assert_eq!(lent_to(EndpointClass::Embeddings, SMALL), 0);
+        LendingFollower
+            .follow_endpoint(&dir, EndpointClass::Embeddings, SMALL, RENAMED)
+            .unwrap();
         let serve_directory = dir
             .for_class(StateClass::Persistent)
             .path()
             .join(SERVE_DIRECTORY);
         fs::create_dir_all(&serve_directory).unwrap();
         let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
-        for node in [NODE, OTHER_NODE] {
-            let endpoint = EndpointAssignment {
-                class: ModelClass::Embeddings,
-                name: SMALL.to_owned(),
-                keyless: false,
-            };
-            store
-                .replace_endpoints(
-                    node,
-                    store.revision().unwrap(),
-                    Some(&MEASURED_TENURE),
-                    vec![endpoint],
-                )
-                .unwrap()
-                .unwrap();
+        for (node, class) in [
+            (NODE, ModelClass::Decisions),
+            (NODE, ModelClass::Embeddings),
+            (OTHER_NODE, ModelClass::Embeddings),
+        ] {
+            store.give_endpoint(node, &MEASURED_TENURE, class, SMALL);
         }
+        let origins = store.endpoint_origins().unwrap();
+        let origin = |class, name: &str| origins[&(class, name.to_owned())].clone();
+        let (lent, other_class) = (
+            origin(ModelClass::Embeddings, SMALL),
+            origin(ModelClass::Decisions, SMALL),
+        );
         drop(store);
 
-        assert_eq!(lent_to(EndpointClass::Embeddings, SMALL), 2);
-        assert_eq!(lent_to(EndpointClass::Decisions, SMALL), 0);
-        assert_eq!(lent_to(EndpointClass::Embeddings, LARGE), 0);
+        LendingFollower
+            .follow_endpoint(&dir, EndpointClass::Embeddings, SMALL, RENAMED)
+            .unwrap();
+        let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+        let revision = store.revision().unwrap();
+        let again = store
+            .move_endpoint(ModelClass::Embeddings, SMALL, RENAMED)
+            .unwrap();
+
+        let holders = |class, name| store.endpoint_holders(class, name).unwrap();
+        assert!(holders(ModelClass::Embeddings, SMALL).is_empty());
+        assert_eq!(holders(ModelClass::Embeddings, RENAMED), [NODE, OTHER_NODE]);
+        assert_eq!(holders(ModelClass::Decisions, SMALL), [NODE]);
+        let origins = store.endpoint_origins().unwrap();
+        assert_eq!(
+            origins.get(&(ModelClass::Embeddings, RENAMED.to_owned())),
+            Some(&lent)
+        );
+        assert_eq!(
+            origins.get(&(ModelClass::Decisions, SMALL.to_owned())),
+            Some(&other_class)
+        );
+        assert_ne!(lent, other_class);
+        assert!(again.is_empty());
+        assert_eq!(store.revision().unwrap(), revision);
+    }
+
+    /// A store a build from before endpoint origins wrote gives each model
+    /// endpoint a node holds an origin once, which it keeps.
+    #[test]
+    fn a_store_from_before_endpoint_origins_gives_each_held_endpoint_one() {
+        let dir = TempDir::new().unwrap();
+        HubProviderAccountsStore::open(dir.path())
+            .unwrap()
+            .give_endpoint(NODE, &MEASURED_TENURE, ModelClass::Embeddings, SMALL);
+        let path = dir.path().join(HUB_PROVIDER_ACCOUNTS_FILE);
+        let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        old["version"] = json!(PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION);
+        old.as_object_mut().unwrap().remove(ENDPOINT_ORIGINS_FIELD);
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let origins = HubProviderAccountsStore::open(dir.path())
+            .unwrap()
+            .endpoint_origins()
+            .unwrap();
+        let kept = HubProviderAccountsStore::open(dir.path())
+            .unwrap()
+            .endpoint_origins()
+            .unwrap();
+
+        assert_eq!(
+            origins.keys().collect::<Vec<_>>(),
+            [&(ModelClass::Embeddings, SMALL.to_owned())]
+        );
+        assert_eq!(origins, kept);
     }
 
     /// A definition edited on disk past one control message is withheld
@@ -3126,14 +3324,16 @@ mod tests {
     }
 
     /// A file stays readable by the oldest build that knows all it holds.
-    #[test_case(false, false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
-    #[test_case(true, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
-    #[test_case(false, true, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
-    #[test_case(false, false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "a_provider_has_an_origin")]
+    #[test_case(false, false, false, false, PRE_LIBRARY_HUB_PROVIDER_ACCOUNTS_VERSION ; "no_entries")]
+    #[test_case(true, false, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_node_holds_one")]
+    #[test_case(false, true, false, false, PRE_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "the_hub_holds_one")]
+    #[test_case(false, false, true, false, PRE_ENDPOINT_ORIGIN_HUB_PROVIDER_ACCOUNTS_VERSION ; "a_provider_has_an_origin")]
+    #[test_case(false, false, false, true, HUB_PROVIDER_ACCOUNTS_VERSION ; "an_endpoint_has_an_origin")]
     fn a_file_is_written_at_the_oldest_version_that_holds_it(
         node_holds: bool,
         hub_holds: bool,
         has_origin: bool,
+        has_endpoint_origin: bool,
         written: u32,
     ) {
         let mut given = Given::new(MEASURED_TENURE);
@@ -3147,6 +3347,15 @@ mod tests {
             hub_library: hub_holds.then(|| ENTRY.to_owned()).into_iter().collect(),
             origins: has_origin
                 .then(|| (SMALL.to_owned(), MEASURED_TENURE))
+                .into_iter()
+                .collect(),
+            endpoint_origins: has_endpoint_origin
+                .then(|| {
+                    (
+                        ModelClass::Embeddings,
+                        BTreeMap::from([(SMALL.to_owned(), MEASURED_TENURE)]),
+                    )
+                })
                 .into_iter()
                 .collect(),
         };

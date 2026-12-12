@@ -35,11 +35,25 @@ impl LentEngine {
         }
     }
 
+    /// Whether the hub still lends the endpoint as it was built, with the
+    /// same key, under its name or, once the hub renamed it, another.
     fn still_lent(&self) -> Result<(), DecisionError> {
         let name = &self.endpoint.name;
-        let same = named_endpoints::lent_api_key::<DecisionEndpoints>(&self.endpoint)
-            .is_ok_and(|key| key.map(|key| key.value) == self.key);
-        if same {
+        let lent_as = |endpoint: &DecisionEndpoint| {
+            named_endpoints::lent_api_key::<DecisionEndpoints>(endpoint)
+                .is_ok_and(|key| key.map(|key| key.value) == self.key)
+        };
+        let renamed = || {
+            named_endpoints::lent_names::<DecisionEndpoints>()
+                .into_iter()
+                .any(|(_, name)| {
+                    lent_as(&DecisionEndpoint {
+                        name,
+                        ..self.endpoint.clone()
+                    })
+                })
+        };
+        if lent_as(&self.endpoint) || renamed() {
             Ok(())
         } else {
             tracing::warn!(endpoint = %name, "skipped a decision: the hub no longer lends its endpoint or key");
@@ -76,6 +90,7 @@ impl DecisionEngine for LentEngine {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::Receiver;
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -101,6 +116,7 @@ mod tests {
     use crate::decisions::{Decisions, resolve_active_decisions};
 
     const NAME: &str = "tunnel";
+    const RENAMED: &str = "bore";
     const HUB: &str = "hub-fingerprint";
     const MODEL: &str = "jev-lent";
     const HUB_KEY: &str = "hub-key-canary";
@@ -113,8 +129,17 @@ mod tests {
     /// A hub that lends this node one decision endpoint, keyed, while
     /// `key` holds its lease.
     struct LendingHub {
-        endpoint: DecisionEndpoint,
+        endpoint: Mutex<DecisionEndpoint>,
         key: Mutex<Option<String>>,
+    }
+
+    impl LendingHub {
+        fn endpoint(&self) -> DecisionEndpoint {
+            self.endpoint
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl HubLeases for LendingHub {
@@ -151,7 +176,7 @@ mod tests {
             LentEndpoints {
                 hub: HUB.to_owned(),
                 decisions: vec![Lent {
-                    endpoint: self.endpoint.clone(),
+                    endpoint: self.endpoint(),
                     keyed: true,
                     definition: DEFINITION.to_owned(),
                 }],
@@ -160,7 +185,9 @@ mod tests {
         }
 
         fn lent_key(&self, class: ModelClass, name: &str, definition: &str) -> Option<String> {
-            (class == ModelClass::Decisions && name == NAME && definition == DEFINITION)
+            (class == ModelClass::Decisions
+                && name == self.endpoint().name
+                && definition == DEFINITION)
                 .then(|| {
                     self.key
                         .lock()
@@ -171,12 +198,18 @@ mod tests {
         }
     }
 
-    /// The active lent endpoint calls the hub's address with the hub's key
-    /// alone, though this node saved a key of its own under the same name,
-    /// and once the lease ends it calls nothing and the next session finds
-    /// decisions off.
-    #[test]
-    fn a_lent_endpoint_sends_only_the_hubs_key_to_the_hubs_address_until_its_lease_ends() {
+    struct Lending {
+        hub: Arc<LendingHub>,
+        decisions: Decisions,
+        requests: Receiver<String>,
+        dir: StateDir,
+        _root: TempDir,
+    }
+
+    /// A session whose active decision endpoint is `NAME`, which the hub
+    /// lends with `HUB_KEY` leased though this node saved `LOCAL_KEY` under
+    /// the same name.
+    fn lending() -> Lending {
         let reply = json!({
             "model": MODEL,
             "answers": {TEST_QUESTION: {"type": "noul", "noul": 0.9}},
@@ -188,7 +221,7 @@ mod tests {
         endpoint.model = MODEL.to_owned();
         endpoint.lent = true;
         let hub = Arc::new(LendingHub {
-            endpoint,
+            endpoint: Mutex::new(endpoint),
             key: Mutex::new(Some(HUB_KEY.to_owned())),
         });
         install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
@@ -202,21 +235,45 @@ mod tests {
         ACTIVE_DECISION_ENDPOINT
             .persist_selection(&dir, Some(&chosen))
             .unwrap();
-
         let config =
             resolve_active_decisions(&DecisionsConfig::default(), &dir, ProvidersConfig::default)
                 .unwrap();
-        let decisions = Decisions::new(config, &dir).unwrap();
-        let engine = decisions.0.engine.clone().unwrap();
-        smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT)).unwrap();
-        let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+        Lending {
+            hub,
+            decisions: Decisions::new(config, &dir).unwrap(),
+            requests,
+            dir,
+            _root: root,
+        }
+    }
 
-        assert_eq!(decisions.key_source(), Some(KeySource::Hub));
+    fn assert_sent_only_the_hubs_key(sent: &str) {
         assert!(
             sent.contains(&format!("authorization: bearer {HUB_KEY}")),
             "{sent}"
         );
         assert!(!sent.contains(LOCAL_KEY), "{sent}");
+    }
+
+    /// The active lent endpoint calls the hub's address with the hub's key
+    /// alone, and once the lease ends it calls nothing and the next session
+    /// finds decisions off.
+    #[test]
+    fn a_lent_endpoint_sends_only_the_hubs_key_to_the_hubs_address_until_its_lease_ends() {
+        let Lending {
+            hub,
+            decisions,
+            requests,
+            dir,
+            _root,
+        } = lending();
+
+        let engine = decisions.0.engine.clone().unwrap();
+        smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT)).unwrap();
+        let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+
+        assert_eq!(decisions.key_source(), Some(KeySource::Hub));
+        assert_sent_only_the_hubs_key(&sent);
         *hub.key.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let ended = smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT));
         assert!(
@@ -227,5 +284,28 @@ mod tests {
             resolve_active_decisions(&DecisionsConfig::default(), &dir, ProvidersConfig::default)
                 .unwrap();
         assert!(off.endpoint.is_none());
+    }
+
+    /// A session that started with the endpoint keeps deciding once the hub
+    /// renames it, since the hub still lends it as it was built, with the
+    /// same key.
+    #[test]
+    fn a_running_session_keeps_deciding_once_the_hub_renames_its_endpoint() {
+        let Lending {
+            hub,
+            decisions,
+            requests,
+            ..
+        } = lending();
+        let engine = decisions.0.engine.clone().unwrap();
+
+        hub.endpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .name = RENAMED.to_owned();
+        smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT)).unwrap();
+
+        let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+        assert_sent_only_the_hubs_key(&sent);
     }
 }

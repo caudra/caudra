@@ -34,6 +34,7 @@ use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
 use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
 use caudra_config::settings::Applies;
+use caudra_link::control::ModelClass;
 use caudra_providers::provider_accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
@@ -45,7 +46,9 @@ use serde_json::Value;
 use tokio::task;
 use url::Url;
 
+use super::providers::hub_links;
 use super::{LOCK_UNAVAILABLE_KIND, ManageGuard, ManageRefusal};
+use crate::link::LinkHub;
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
@@ -107,8 +110,6 @@ const NAME_IN_USE: &str =
     "This node has an endpoint of this kind by that name. Choose another name";
 const NAME_IN_USE_KIND: &str = "name_in_use";
 const LENT_RENAME: &str = "The hub lends this endpoint, so only the hub can rename it";
-const LENDING: &str = "This hub lends this endpoint to nodes. Uncheck it under Hub models on each of them, then rename it";
-const LENDING_KIND: &str = "lent_to_nodes";
 const PARTLY_RENAMED: &str =
     "The node stopped partway through the rename. Rename it again to finish";
 const PARTLY_RENAMED_KIND: &str = "partly_renamed";
@@ -136,6 +137,13 @@ impl Class {
         match self {
             Self::Decisions => DECISIONS_CLASS,
             Self::Embeddings => EMBEDDINGS_CLASS,
+        }
+    }
+
+    const fn wire(self) -> ModelClass {
+        match self {
+            Self::Decisions => ModelClass::Decisions,
+            Self::Embeddings => ModelClass::Embeddings,
         }
     }
 
@@ -227,6 +235,9 @@ struct Listed {
     source: EndpointSource,
     /// Why the table does not resolve, so nothing can use it.
     problem: Option<String>,
+    /// On a hub, the nodes it lends one of its own endpoints to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    lent_to: Vec<String>,
 }
 
 /// An active endpoint nothing can call now: where it was chosen from no
@@ -400,7 +411,6 @@ enum Refusal {
     LentEndpoint,
     NameInUse,
     LentRename,
-    Lending,
     PartlyRenamed,
     LockUnavailable,
     File(Box<ProvidersFileError>),
@@ -426,7 +436,6 @@ impl From<EndpointsError> for Refusal {
             EndpointsError::Exists { .. } => Self::NameInUse,
             EndpointsError::LentName { .. } => Self::Invalid(LENT_NAME.to_owned()),
             EndpointsError::LentRename { .. } => Self::LentRename,
-            EndpointsError::Lending { .. } => Self::Lending,
             error @ EndpointsError::PartlyRenamed { .. } => {
                 tracing::error!(%error, "a model endpoint rename stopped partway");
                 Self::PartlyRenamed
@@ -439,7 +448,7 @@ impl From<EndpointsError> for Refusal {
             }
             error @ (EndpointsError::Credential { .. }
             | EndpointsError::ActiveRow { .. }
-            | EndpointsError::LendingUnknown { .. }
+            | EndpointsError::Lending(_)
             | EndpointsError::Pending(_)) => Self::Failed(error.to_string()),
         }
     }
@@ -456,24 +465,41 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
     let state_dir = state.state_dir.clone();
+    let links = hub_links(&state);
     blocking(move || {
-        let reply = models_reply(&state_dir)?;
+        let reply = models_reply(&state_dir, links.as_deref())?;
         Ok(with_etag(&reply.revision.clone(), Json(reply)))
     })
     .await
 }
 
-fn models_reply(state_dir: &StateDir) -> Result<ModelsReply, Refusal> {
+fn models_reply(state_dir: &StateDir, links: Option<&LinkHub>) -> Result<ModelsReply, Refusal> {
     let snapshot = named_endpoints::snapshot(state_dir)?;
     Ok(ModelsReply {
-        decisions: class_reply(Class::Decisions, &snapshot, state_dir),
-        embeddings: class_reply(Class::Embeddings, &snapshot, state_dir),
+        decisions: class_reply(Class::Decisions, &snapshot, state_dir, links),
+        embeddings: class_reply(Class::Embeddings, &snapshot, state_dir, links),
         revision: snapshot.revision,
     })
 }
 
+/// The nodes the hub this node is, when it is one, lends its own endpoint
+/// `name` of `class` to.
+fn lent_to(links: Option<&LinkHub>, class: Class, name: &str) -> Vec<String> {
+    let Some(links) = links else {
+        return Vec::new();
+    };
+    links
+        .hub_provider_accounts()
+        .endpoint_holders(class.wire(), name)
+        .unwrap_or_else(|error| {
+            tracing::warn!(class = class.as_str(), endpoint = %name, %error, "could not tell which nodes the hub lends a model endpoint to");
+            Vec::new()
+        })
+}
+
 /// Renames the node's own endpoint `name` to the body's `to`, with its key
-/// and its choice in use, and answers the models after.
+/// and its choice in use, and what a hub lends of it to the nodes it
+/// manages, and answers the models after.
 async fn rename(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
@@ -492,8 +518,10 @@ async fn rename(
         return refused(StatusCode::BAD_REQUEST, INVALID_RENAME, INVALID_BODY_KIND);
     };
     let state_dir = state.state_dir.clone();
+    let links = hub_links(&state);
     blocking(move || {
         let to = to.trim();
+        let _turn = links.as_deref().map(LinkHub::granting);
         let Committed { value, .. } = guarded(&guard, || {
             let expected = Some(expected.as_str());
             Ok(match class {
@@ -514,7 +542,7 @@ async fn rename(
             }?)
         })?;
         tracing::info!(class = class.as_str(), from = %name, %to, active = value.active, "renamed a model endpoint for the hub");
-        let models = models_reply(&state_dir)?;
+        let models = models_reply(&state_dir, links.as_deref())?;
         Ok(with_etag(
             &models.revision.clone(),
             Json(Renamed {
@@ -527,7 +555,12 @@ async fn rename(
     .await
 }
 
-fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> ClassReply {
+fn class_reply(
+    class: Class,
+    snapshot: &Snapshot,
+    state_dir: &StateDir,
+    links: Option<&LinkHub>,
+) -> ClassReply {
     let file = &snapshot.file;
     match class {
         Class::Decisions => ClassReply {
@@ -568,6 +601,7 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        lent_to: lent_to(links, class, name),
                     }
                 })
                 .chain(lent_endpoints().decisions.into_iter().map(|lent| {
@@ -625,6 +659,7 @@ fn class_reply(class: Class, snapshot: &Snapshot, state_dir: &StateDir) -> Class
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        lent_to: lent_to(links, class, name),
                     }
                 })
                 .chain(lent_endpoints().embeddings.into_iter().map(|lent| {
@@ -703,6 +738,7 @@ fn lent_row<C: EndpointClass>(
         preset: None,
         source: EndpointSource::Hub,
         problem: (!leased).then(|| LEASE_ENDED.to_owned()),
+        lent_to: Vec::new(),
         name,
     }
 }
@@ -1227,7 +1263,6 @@ impl From<Refusal> for Response {
             }
             Refusal::NameInUse => refused(StatusCode::CONFLICT, NAME_IN_USE, NAME_IN_USE_KIND),
             Refusal::LentRename => refused(StatusCode::CONFLICT, LENT_RENAME, LENT_ENDPOINT_KIND),
-            Refusal::Lending => refused(StatusCode::CONFLICT, LENDING, LENDING_KIND),
             Refusal::PartlyRenamed => refused(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 PARTLY_RENAMED,
@@ -1306,6 +1341,7 @@ mod tests {
 
     use caudra_config::embeddings::EmbeddingEndpoint;
     use caudra_config::named_endpoint::ModelClass;
+    use caudra_link::identity::{Encoded, Locator};
     use caudra_providers::AgentError;
     use caudra_providers::provider_accounts::hub::{
         HubAssignment, HubLeases, Lease, Lent, LentEndpoints, install_hub_leases,
@@ -1313,6 +1349,7 @@ mod tests {
     use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
 
     use super::*;
+    use crate::follow_provider_account_renames;
     use crate::precondition::REVISION_REQUIRED_KIND;
     use crate::test_server::{
         OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config, self_path,
@@ -1348,6 +1385,9 @@ mod tests {
     const RENAMED: &str = "renamed";
     const ABSENT: &str = "absent";
     const INVALID_NAME: &str = "Not a name";
+    const BORROWER: &str = "node-a";
+    const BORROWED_IN: Locator = Encoded([1; 16]);
+    const LENT_TO_FIELD: &str = "lent_to";
 
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
@@ -2387,6 +2427,32 @@ mod tests {
             assert_eq!(refusal[KIND_FIELD], kind, "{}", reply.body);
         }
         assert_eq!(node.list(), before);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// On a hub, a rename of an endpoint it lends moves what its nodes
+    /// hold, and the list names those nodes under the new name.
+    #[test]
+    fn a_rename_on_a_hub_moves_what_its_nodes_hold() {
+        if !own_config("a_rename_on_a_hub_moves_what_its_nodes_hold") {
+            return;
+        }
+        follow_provider_account_renames();
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&base_url, Some(CANARY)));
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+        let class = Class::Embeddings.wire();
+        lending.give_endpoint(BORROWER, &BORROWED_IN, class, LOCAL);
+        let lent = listed(&node.list(), LOCAL)[LENT_TO_FIELD].clone();
+
+        let (renamed, models) = node.rename(LOCAL, OTHER);
+
+        assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+        assert_eq!(lent, json!([BORROWER]));
+        assert_eq!(listed(&models, OTHER)[LENT_TO_FIELD], json!([BORROWER]));
+        assert!(lending.endpoint_holders(class, LOCAL).unwrap().is_empty());
+        assert_eq!(lending.endpoint_holders(class, OTHER).unwrap(), [BORROWER]);
         println!("{OWN_CONFIG_DONE}");
     }
 

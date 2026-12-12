@@ -447,7 +447,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
 }
 
 /// The links of the hub this node is, which lends its custom providers.
-fn hub_links(state: &NodeState) -> Option<Arc<LinkHub>> {
+pub(super) fn hub_links(state: &NodeState) -> Option<Arc<LinkHub>> {
     state.hub_links.as_ref().and_then(Weak::upgrade)
 }
 

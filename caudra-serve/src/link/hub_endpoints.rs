@@ -244,6 +244,7 @@ fn lent<C: EndpointClass>(
         images: shape.images,
         allow_http: shape.allow_http,
         keyed: false,
+        origin: None,
     };
     if let Some(code) = endpoint.problem() {
         return Err(code);

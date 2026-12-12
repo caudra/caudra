@@ -21,6 +21,7 @@ use caudra_storage::paths::config_dir_path;
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
+use test_case::test_case;
 
 use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
 use crate::link::hub_endpoints::{KEY_UNSET_KIND, SIGNS_IN_KIND};
@@ -37,6 +38,9 @@ const LENT_TEST: &str =
     "link::tests::hub_endpoints::a_hub_lends_its_model_endpoints_by_name_and_never_a_secret";
 const FLEET_PATH: &str = "/api/hub-models";
 const KEYED: &str = "tunnel";
+const RENAMED_KEYED: &str = "bore";
+const ENDPOINT_ORIGIN: &str = "endpoint-origin";
+const OTHER_ENDPOINT_ORIGIN: &str = "other-endpoint-origin";
 const KEYED_URL: &str = "https://models.example.com/v1";
 const KEYLESS: &str = "local";
 const KEYLESS_URL: &str = "https://embed.example.com/v1";
@@ -498,44 +502,64 @@ fn a_malformed_providers_file_is_logged_by_path_and_kind_alone() {
     println!("{OWN_CONFIG_DONE}");
 }
 
-/// A key the hub replaced revokes the node's lease of it, so the node
-/// drops its copy and asks again for the definition it holds.
-#[test]
-fn a_replaced_endpoint_key_revokes_the_nodes_lease() {
-    let endpoint = HubEndpoint {
-        version: HUB_ENDPOINT_VERSION,
-        class: ModelClass::Decisions,
-        name: KEYED.to_owned(),
-        protocol: DecisionProtocol::OpenAI.as_str().to_owned(),
-        base_url: KEYED_URL.to_owned(),
-        model: MODEL.to_owned(),
-        dimensions: None,
-        images: None,
-        allow_http: false,
-        keyed: true,
-    };
-    let lending = |key: &str| Lending {
+fn lending_of(name: &str, origin: &str, key: &str) -> Lending {
+    Lending {
         keys: [(
-            (ModelClass::Decisions.as_str().to_owned(), KEYED.to_owned()),
+            (ModelClass::Decisions.as_str().to_owned(), name.to_owned()),
             key_digest(key, None),
         )]
         .into(),
-        endpoints: vec![endpoint.clone()],
+        endpoints: vec![HubEndpoint {
+            version: HUB_ENDPOINT_VERSION,
+            class: ModelClass::Decisions,
+            name: name.to_owned(),
+            protocol: DecisionProtocol::OpenAI.as_str().to_owned(),
+            base_url: KEYED_URL.to_owned(),
+            model: MODEL.to_owned(),
+            dimensions: None,
+            images: None,
+            allow_http: false,
+            keyed: true,
+            origin: Some(origin.to_owned()),
+        }],
         ..Lending::default()
-    };
+    }
+}
 
-    let unchanged = lending_changes(&lending(KEY), &lending(KEY));
-    let replaced = lending_changes(&lending(KEY), &lending(MOVED_KEY));
-
-    assert!(unchanged.is_empty());
-    assert_eq!(
-        replaced,
-        [ControlMessage::LeaseRevoked {
-            resource: LeaseResource::ProviderAccount,
-            provider: ModelClass::Decisions.as_str().to_owned(),
-            name: KEYED.to_owned(),
-        }]
+/// A key the hub replaced revokes the node's lease of it, so the node
+/// drops its copy and asks again for the definition it holds. An endpoint
+/// the hub renamed with its key kept stays leased, as the node takes the
+/// lease over to the new name.
+#[test_case(KEYED, ENDPOINT_ORIGIN, KEY, false ; "unchanged")]
+#[test_case(KEYED, ENDPOINT_ORIGIN, MOVED_KEY, true ; "key_replaced")]
+#[test_case(RENAMED_KEYED, ENDPOINT_ORIGIN, KEY, false ; "renamed")]
+#[test_case(RENAMED_KEYED, ENDPOINT_ORIGIN, MOVED_KEY, true ; "renamed_with_another_key")]
+#[test_case(RENAMED_KEYED, OTHER_ENDPOINT_ORIGIN, KEY, true ; "another_origin")]
+fn an_endpoint_lease_ends_unless_its_key_stays_under_its_name_or_a_rename(
+    name: &str,
+    origin: &str,
+    key: &str,
+    revoked: bool,
+) {
+    let changes = lending_changes(
+        &lending_of(KEYED, ENDPOINT_ORIGIN, KEY),
+        &lending_of(name, origin, key),
     );
+
+    let revocations: Vec<&ControlMessage> = changes
+        .iter()
+        .filter(|message| matches!(message, ControlMessage::LeaseRevoked { .. }))
+        .collect();
+    let expected = ControlMessage::LeaseRevoked {
+        resource: LeaseResource::ProviderAccount,
+        provider: ModelClass::Decisions.as_str().to_owned(),
+        name: KEYED.to_owned(),
+    };
+    assert_eq!(
+        revocations,
+        revoked.then_some(&expected).into_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(changes.is_empty(), !revoked && name == KEYED);
 }
 
 /// A node given an endpoint without its key keeps it so when the hub
