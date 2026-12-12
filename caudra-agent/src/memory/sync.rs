@@ -132,8 +132,6 @@ pub enum SyncError {
     Accepted(String),
     #[error("no free name for a conflict sibling of {0}")]
     NoSibling(String),
-    #[error("memory sync runs on Linux and macOS only")]
-    Unsupported,
 }
 
 impl From<CollectionStoreError> for SyncError {
@@ -416,7 +414,7 @@ fn synced_store(
     collection: &Collection,
 ) -> Result<Option<Arc<MemoryStore>>, MemoryError> {
     let store = MemoryStore::global(state, collection)?;
-    let usable = cfg!(unix) && matches!(store.source(), Source::Anchored(_)) && store.available();
+    let usable = matches!(store.source(), Source::Anchored(_)) && store.available();
     if !usable {
         debug!(%collection, "a memory collection whose folder is missing or reached through a link does not sync now");
     }
@@ -731,9 +729,6 @@ impl HubSync {
         node: &str,
         asked: &SharedMeta,
     ) -> Result<Result<u64, CreateRefusal>, SyncError> {
-        if !cfg!(unix) {
-            return Err(SyncError::Unsupported);
-        }
         let Ok(collection) = Collection::new(&asked.name) else {
             return Ok(Err(CreateRefusal::Invalid));
         };
@@ -824,9 +819,6 @@ impl HubSync {
     /// False when it was already. Refused for a collection this machine
     /// mirrors from a hub.
     pub fn share(&self, collection: &Collection, node: &str) -> Result<bool, SyncError> {
-        if !cfg!(unix) {
-            return Err(SyncError::Unsupported);
-        }
         let added = match self.journal().add_sync_member(collection.as_str(), node)? {
             Membership::OtherRole => return Err(SyncError::Accepted(collection.to_string())),
             membership => membership == Membership::Changed,
@@ -2097,10 +2089,11 @@ impl NodeSync {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::sync::Arc;
@@ -2213,7 +2206,7 @@ mod tests {
     }
 
     struct Hub {
-        root: TempDir,
+        _root: TempDir,
         state: StateDir,
         sync: HubSync,
     }
@@ -2224,7 +2217,11 @@ mod tests {
             let state = StateDir::from_path(root.path().to_path_buf());
             let sync = HubSync::open(state.clone()).unwrap();
             sync.share(&collection(), NODE).unwrap();
-            Self { root, state, sync }
+            Self {
+                _root: root,
+                state,
+                sync,
+            }
         }
 
         fn store(&self) -> Arc<MemoryStore> {
@@ -3092,6 +3089,7 @@ mod tests {
 
     #[derive(Debug, Clone, Copy)]
     enum Occupant {
+        #[cfg(unix)]
         Link,
         Folder,
     }
@@ -3100,27 +3098,27 @@ mod tests {
     /// a folder.
     fn occupy(path: &Path, occupant: Occupant, outside: &Path) {
         fs::remove_file(path).unwrap();
+        fs::write(outside, OTHER_EDIT).unwrap();
         match occupant {
-            Occupant::Link => {
-                fs::write(outside, OTHER_EDIT).unwrap();
-                symlink(outside, path).unwrap();
-            }
+            #[cfg(unix)]
+            Occupant::Link => symlink(outside, path).unwrap(),
             Occupant::Folder => fs::create_dir(path).unwrap(),
         }
     }
 
-    /// Whether `occupant` is still at `path` as [`occupy`] left it.
+    /// Whether `occupant` is still at `path` as [`occupy`] left it, and
+    /// `outside` untouched.
     fn still_occupied(path: &Path, occupant: Occupant, outside: &Path) -> bool {
         let kind = fs::symlink_metadata(path).unwrap().file_type();
-        match occupant {
-            Occupant::Link => {
-                kind.is_symlink() && fs::read_to_string(outside).unwrap() == OTHER_EDIT
+        fs::read_to_string(outside).unwrap() == OTHER_EDIT
+            && match occupant {
+                #[cfg(unix)]
+                Occupant::Link => kind.is_symlink(),
+                Occupant::Folder => kind.is_dir(),
             }
-            Occupant::Folder => kind.is_dir(),
-        }
     }
 
-    #[test_case(Occupant::Link ; "a_link")]
+    #[cfg_attr(unix, test_case(Occupant::Link ; "a_link"))]
     #[test_case(Occupant::Folder ; "a_folder")]
     fn a_hub_leaves_a_note_name_holding_what_it_cannot_read_and_syncs_the_rest(occupant: Occupant) {
         let hub = Hub::new();
@@ -3151,7 +3149,7 @@ mod tests {
         assert_eq!(other.body.as_deref(), Some(EDIT));
     }
 
-    #[test_case(Occupant::Link ; "a_link")]
+    #[cfg_attr(unix, test_case(Occupant::Link ; "a_link"))]
     #[test_case(Occupant::Folder ; "a_folder")]
     fn a_node_never_counts_a_note_name_holding_what_it_cannot_read_as_missing(occupant: Occupant) {
         let node = Node::new();
@@ -3304,7 +3302,7 @@ mod tests {
 
     /// What a debug build's fault points show: steps another writer races,
     /// a step that fails, and processes that die.
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, unix))]
     mod faults {
         use std::env;
         use std::fs;
@@ -3413,7 +3411,7 @@ mod tests {
             let hub = Hub::new();
             let base = hub.written(FRONTED_BODY);
 
-            died_in(DIED_WRITING, hub.root.path());
+            died_in(DIED_WRITING, hub.state.path());
             let read_meanwhile = hub.sync.note(&collection(), NAME).unwrap();
             let store = hub.store();
             store.journal().lapse_pending(store.scope()).unwrap();
@@ -3443,7 +3441,7 @@ mod tests {
             let hub = Hub::new();
             hub.written(BODY);
 
-            died_in(DIED_FORGETTING, hub.root.path());
+            died_in(DIED_FORGETTING, hub.state.path());
             if left {
                 hub.sync.unshare(&collection(), NODE).unwrap();
             }
@@ -3459,7 +3457,7 @@ mod tests {
             }
             let hub = Hub::new();
             hub.written(BODY);
-            died_in(DIED_FORGETTING, hub.root.path());
+            died_in(DIED_FORGETTING, hub.state.path());
             let store = hub.store();
             let late = store.journal().forget_intents(store.scope()).unwrap();
 

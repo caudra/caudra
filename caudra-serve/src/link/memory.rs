@@ -42,7 +42,6 @@ use crate::access::{Action, Requester, Resource, Target, authorize};
 pub(crate) const RESCAN: Duration = Duration::from_secs(30);
 const FRAME_BACKLOG: usize = 64;
 const MEMORY_OFF: &str = "this server shares no memory collections";
-const MEMORY_UNSUPPORTED: &str = "memory sync runs on Linux and macOS only";
 const SHARES_STATE: &str = "a process sharing the server's state has no memory to sync";
 const MEMORY_UNLINKED: &str = "the process is not linked";
 const MEMORY_OPEN_ALREADY: &str = "another process of the node syncs its memory";
@@ -108,7 +107,7 @@ impl LinkHub {
     }
 
     /// Whether node `id` has its memory channel open.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn syncs_memory(&self, id: &str) -> bool {
         self.memory.get().is_some_and(|memory| {
             memory
@@ -131,7 +130,7 @@ impl LinkHub {
     }
 
     /// Serves a `memory` channel node `id` opened, unless the server shares
-    /// no memory or runs on neither Linux nor macOS, the node is this machine, the hub does not grant it the
+    /// no memory, the node is this machine, the hub does not grant it the
     /// `memory` scope, or another of its processes syncs already. The node
     /// opens none while its link limits leave `memory` out.
     pub(super) async fn open_memory(
@@ -158,9 +157,6 @@ impl LinkHub {
 
     fn admit_memory(&self, id: &str, kind: NodeKind) -> Result<Syncing, String> {
         let memory = self.memory.get().ok_or(MEMORY_OFF)?;
-        if !cfg!(unix) {
-            return Err(MEMORY_UNSUPPORTED.to_owned());
-        }
         if kind == NodeKind::Local {
             return Err(SHARES_STATE.to_owned());
         }
@@ -721,7 +717,7 @@ async fn unlisted(policies: &mut watch::Receiver<Arc<PolicySnapshot>>) {
 
 /// Syncs over `link` to hub `hub` while the hub offers memory sync and the
 /// node's policy lists the service, opening the channel again a while
-/// after it ends or the hub refuses it. Nothing syncs off Linux and macOS.
+/// after it ends or the hub refuses it.
 async fn keep_in_step(
     state: StateDir,
     hub: String,
@@ -729,9 +725,6 @@ async fn keep_in_step(
     controller: String,
     mut policies: watch::Receiver<Arc<PolicySnapshot>>,
 ) {
-    if !cfg!(unix) {
-        return;
-    }
     match link.ready().await {
         Ok(negotiated) if negotiated.peer.features.contains(MEMORY_FEATURE) => {}
         _ => return,

@@ -810,7 +810,7 @@ test("Manage nodes saves in one step, says what the save adds and syncs, and clo
 
 test("Manage nodes lists each node the hub refused, and warns inline on default", async () => {
   await mount(<HubMemoryPage />, {
-    write: () => Response.json({ revision: "cat-2", results: [{ collection: "default", node: GPU, outcome: "refused", reason: "unsupported" }] }),
+    write: () => Response.json({ revision: "cat-2", results: [{ collection: "default", node: GPU, outcome: "refused", reason: "no_memory_grant" }] }),
   })
   await menu(actionsFor("default"), "memory-manage-nodes")
   expect(testId("memory-share-default")!.textContent).toBe(SHARE_DEFAULT_DETAIL)
