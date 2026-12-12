@@ -34,8 +34,8 @@ pub use caudra_storage::messages::{
     WorkState,
 };
 use caudra_storage::messages::{
-    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, REQUEST_RETENTION_MS,
-    StoredMessage, check_request_key,
+    MessageAudience, MessageRef, MessageSender, MessageThread, NewMessage, OWNER_SESSION,
+    REQUEST_RETENTION_MS, StoredMessage, check_request_key,
 };
 use caudra_storage::projects::project_label;
 use caudra_storage::sessions::{
@@ -142,6 +142,9 @@ const MAX_TARGET_BYTES: usize = 128;
 const MAX_GROUP_BYTES: usize = 32;
 const HANDLE_PREFIX: char = '@';
 const ROUTE_SCHEME: &str = "p1";
+/// Not a host token: no endpoint can register this host in Hello. Each
+/// post has a fresh generation so its return route addresses only that post.
+const OWNER_HOST: &str = "owner";
 /// Sets a retry key's entry in the retry tables apart from a call's.
 const KEY_ENTRY_PREFIX: &str = "key:";
 /// Sets a hook's retry keys apart from its session's.
@@ -823,6 +826,9 @@ struct SessionState {
     screener: Option<ScreenerSource>,
     /// Where the commission markers this registration writes are published.
     span_sink: Option<SpanSink>,
+    /// Saves the memberships the hub's owner changes through the session's
+    /// own persistence; none keeps them only while the registration lives.
+    control_saver: Option<hub::ControlSaver>,
 }
 
 struct Arrival {
@@ -1370,7 +1376,7 @@ impl Route {
         let parts: Vec<_> = target.split(':').collect();
         if parts.len() != 4
             || parts[0] != ROUTE_SCHEME
-            || !valid_token(parts[1])
+            || !(valid_token(parts[1]) || parts[1] == OWNER_HOST)
             || !valid_token(parts[3])
         {
             return Err(INVALID_TARGET.into());
@@ -1560,10 +1566,18 @@ impl ThreadStamp {
 }
 
 impl Sender {
+    fn is_owner(&self) -> bool {
+        self.external && self.route.host == OWNER_HOST
+    }
+
     fn history_entry(&self) -> MessageSender {
         MessageSender {
             route: self.route.target(),
-            session: self.route.session.to_string(),
+            session: if self.is_owner() {
+                OWNER_SESSION.to_owned()
+            } else {
+                self.route.session.to_string()
+            },
             name: self.name.clone(),
             handle: self.handle.clone(),
             cwd: self
@@ -1671,7 +1685,8 @@ impl Delivery {
     /// Whether nothing can reply to the sender: a script outside every
     /// session, or the hub relaying commission mail.
     fn unanswerable(&self) -> bool {
-        self.sender.external || self.commission.as_ref().is_some_and(CommissionTag::relayed)
+        (self.sender.external && !self.sender.is_owner())
+            || self.commission.as_ref().is_some_and(CommissionTag::relayed)
     }
 
     /// A stored topic message as `target` would have received it live.
@@ -1699,7 +1714,7 @@ impl Delivery {
 
     fn has_valid_metadata(&self) -> bool {
         (message_id(&self.message_id).is_some() || valid_token(&self.message_id))
-            && valid_token(&self.sender.route.host)
+            && (valid_token(&self.sender.route.host) || self.sender.is_owner())
             && valid_token(&self.sender.route.generation)
             && !self.text.is_empty()
             && self.text.len() <= MAX_BODY_BYTES
@@ -2549,6 +2564,7 @@ impl PeerHost {
                 node: Arc::clone(&self.0.node),
                 screener,
                 span_sink: None,
+                control_saver: None,
             }),
             route,
         });
@@ -3383,7 +3399,12 @@ impl PeerSession {
     ) -> Result<SendReceipt, SendFailure> {
         let target = destination.address.as_str();
         if let Some(route) = &destination.route {
-            Route::parse(route).map_err(SendFailure::invalid)?;
+            let parsed = Route::parse(route).map_err(SendFailure::invalid)?;
+            if parsed.host == OWNER_HOST
+                && (reply_sender != Some(route.as_str()) || reply_to.is_none())
+            {
+                return Err(SendFailure::invalid(UNKNOWN_REPLY));
+            }
         }
         check_text(text).map_err(SendFailure::invalid)?;
         let entry = request.entry(origin)?;

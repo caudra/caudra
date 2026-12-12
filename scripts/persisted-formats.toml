@@ -104,7 +104,8 @@ const = "NODES_VERSION"
 # back what it lent one and when the hub revoked one during its removal.
 # Loading a v3 file removes none. v5 names nodes, removed ones too, by
 # `node_` id. Loading an older file reads each fingerprint id as that node id.
-# An older build refuses a v5 file.
+# v6 may grant `mail:control`, which loading an older file grants no node.
+# An older build refuses a v6 file.
 kind = "record"
 
 [[tracked]]
@@ -222,6 +223,9 @@ const = "MAIL_VERSION"
 # storage failed, which an older node cannot decode.
 # v6 marks a roster entry whose name Caudra derived, which the hub pins as
 # generated and a node moves off when another machine holds it.
+# v7 adds the `control` and `controlled` frames, by which the hub's owner
+# changes one membership of a live registration at the revision read, and the
+# welcome's `control`, which says whether the hub grants `mail:control`.
 kind = "protocol"
 
 [[tracked]]

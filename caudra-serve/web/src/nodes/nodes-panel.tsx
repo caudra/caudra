@@ -49,6 +49,7 @@ export const SCOPE_TEXT: Record<NodeScope, { label: string; detail: string }> = 
   mail: { label: "Messaging", detail: "Its agents send and receive mail here" },
   "mail:wake": { label: "Agent wake", detail: "Start its persistent agents when mail waits for them" },
   memory: { label: "Memory", detail: "Sync the global memory collections shared with it" },
+  "mail:control": { label: "Membership control", detail: "Change its sessions' topic subscriptions, consumer groups and broadcasts. Pairing never grants it" },
 }
 
 /** How the instance's Caudra differs from the hub's, or null when it runs the same. */

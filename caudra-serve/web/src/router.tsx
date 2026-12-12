@@ -12,6 +12,7 @@ import { NodeCredentialsPage, NodeEnvPage, NodeLibraryPage, NodeMcpPage, NodeMem
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { memorySearch } from "#web/memory/links"
+import { MESSAGING_PATH, messagingSearch } from "#web/messaging/search"
 import { randomId } from "@/lib/random-id"
 import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
@@ -75,6 +76,13 @@ const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
+const messagingRoute = createRoute({
+  getParentRoute: () => fleetRoute,
+  path: MESSAGING_PATH,
+  validateSearch: messagingSearch,
+  staticData: { wide: true },
+  component: lazyRouteComponent(() => import("#web/messaging/page"), "MessagingPage"),
+})
 const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
 const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
@@ -98,6 +106,7 @@ const routeTree = rootRoute.addChildren([
     integrationsRoute,
     connectRoute,
     pushRoute,
+    messagingRoute,
     appsRoute,
     appRoute,
   ]),

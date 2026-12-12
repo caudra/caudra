@@ -1,0 +1,199 @@
+import { useState, type SubmitEvent } from "react"
+import { ArchiveIcon, HashIcon, MailIcon, NetworkIcon, RadioIcon } from "lucide-react"
+
+import type { Snapshot, Topic } from "@/store/messaging"
+import { Button } from "#web/components/ui/button"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Input } from "#web/components/ui/input"
+import { Textarea } from "#web/components/ui/textarea"
+import { matchingGroups, matches, MembershipEditor, recipients, SELECT, validTopic, type Selection } from "./memberships"
+import { useMailRequest, type MessagingProps } from "./model"
+import { Directory, Recent, ROW, stateOf } from "./participants"
+
+function category(topic: Topic) {
+  return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
+}
+
+function subscriptions(data: Snapshot, topic: string) {
+  return recipients(data).map(target => {
+    const active = target.live?.topics.filter(p => matches(p, topic)) ?? []
+    const saved = target.agent?.revision?.definition.topics?.filter(p => matches(p, topic)) ?? []
+    return { target, active, saved, patterns: [...new Set([...active, ...saved])] }
+  })
+}
+
+function ArchivePreview({ topic, data, go }: MessagingProps & { topic: Topic }) {
+  const subscribers = subscriptions(data, topic.name).filter(s => s.patterns.length)
+  const groups = matchingGroups(data.groups, topic.name)
+  return <section className="space-y-3 wrap-anywhere">
+    <p>Archiving <strong>{topic.name}</strong> blocks new posts and thread replies on every machine. History, subscriptions, accepted deliveries and queued work stay intact.</p>
+    <div><h3 className="font-medium">Matching subscriptions · {subscribers.length}</h3>
+      {subscribers.map(({ target, patterns }) => <p key={target.id} className="text-muted-foreground">{target.name} · {target.machine} · {patterns.join(", ")}</p>)}
+    </div>
+    <div><h3 className="font-medium">Consumer groups · {groups.length}</h3>
+      {groups.map(g => <p key={g.name} className="text-muted-foreground">{g.name} · {g.patterns.filter(p => matches(p, topic.name)).join(", ")}</p>)}
+    </div>
+    <Recent go={go} topic={topic.name} activity={data.activity} />
+  </section>
+}
+
+type CatalogEdit = { original: Topic; toggle: boolean }
+
+export function TopicEditor(props: MessagingProps & { close: () => void; edit?: CatalogEdit }) {
+  const { close, data, refresh, go, edit } = props
+  const request = useMailRequest()
+  const original = edit?.original
+  const [name, setName] = useState(original?.name ?? "")
+  const [description, setDescription] = useState(original?.description ?? "")
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const current = data.topics.find(t => t.name === name)
+  const archived = edit?.toggle ? !original?.archived : !!original?.archived
+  const action = edit?.toggle ? (archived ? "Archive topic" : "Restore topic") : original?.revision ? "Save description" : current ? "Adopt topic" : "Create topic"
+  const issue = original && original.revision !== current?.revision ? "This topic changed. Close and review its latest settings."
+    : !original && current?.revision ? "This name is already managed. Edit the existing topic instead."
+    : name && !validTopic(name) ? "Use 1 to 8 lowercase segments separated by dots. Each must start with a letter or digit. Wildcards are only for subscriptions." : ""
+
+  async function submit(event: SubmitEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!name || busy || issue) return
+    setBusy(true)
+    setError("")
+    try {
+      await request("/api/messaging/topics", { name, description: description.trim(), archived, revision: original?.revision ?? 0 })
+      refresh()
+      close()
+      go({ view: "topics", topic: name, status: undefined })
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason))
+      refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
+    <DialogContent className="sm:max-w-lg" showCloseButton={!busy}>
+      <DialogHeader>
+        <DialogTitle>{!edit ? "New topic" : edit.toggle ? action : original?.revision ? "Edit topic" : "Adopt topic"}</DialogTitle>
+        <DialogDescription>{edit?.toggle ? name : "Topic names are permanent. Managing a topic does not change who subscribes."}</DialogDescription>
+      </DialogHeader>
+      <DialogBody>
+        {edit?.toggle && (archived ? <ArchivePreview {...props} topic={edit.original} /> : <p>Restoring this topic allows new posts and replies. The hub won’t replay old messages.</p>)}
+        <form id="topic-editor" className="space-y-3" onSubmit={submit}>
+          {!edit?.toggle && <>
+            <label className="grid gap-1">Topic name<Input required value={name} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} /></label>
+            <label className="grid gap-1">Description<Textarea value={description} onChange={event => setDescription(event.target.value)} disabled={busy} /></label>
+          </>}
+        </form>
+      </DialogBody>
+      {(issue || error) && <p role="alert" className="text-sm wrap-anywhere text-destructive">{issue || error}</p>}
+      <DialogFooter>
+        <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
+        <Button form="topic-editor" type="submit" variant={edit?.toggle && archived ? "destructive" : "default"} disabled={busy || !name || !!issue}>{busy ? "Saving…" : action}</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
+}
+
+function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic: Topic; edit: (selection: Selection) => void }) {
+  const [adding, setAdding] = useState(false)
+  const [query, setQuery] = useState("")
+  const [checked, setChecked] = useState<string[]>([])
+  const scoped = subscriptions(data, topic.name).filter(({ target }) => !search.node || target.node === search.node)
+  const matches = scoped.filter(row => row.patterns.length)
+  const rows = adding ? scoped.filter(({ target }) => `${target.name} ${target.machine} ${target.live?.handle ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())) : matches
+  const editable = rows.map(row => row.target).filter(t => t.live?.control || t.agent?.revision)
+  const targets = editable.filter(t => checked.includes(t.id))
+  const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
+  const value = adding || selectedPatterns.includes(topic.name) ? topic.name : selectedPatterns[0]
+  return <section className="space-y-2 border-t pt-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
+      <Button size="sm" variant="outline" onClick={() => { setAdding(!adding); setChecked([]) }}>{adding ? "Show subscribers" : "Attach participants"}</Button>
+    </div>
+    {adding && <Input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Name or machine" aria-label="Find participants" />}
+    {rows.length ? <div className="divide-y rounded-lg border">
+      <div className="flex min-h-10 items-center gap-2 px-2 text-xs text-muted-foreground">
+        <label className="flex items-center gap-2"><input type="checkbox" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} /> Select all editable</label>
+        <Button size="sm" className="ml-auto" disabled={!targets.length} onClick={() => edit({ targets, topic: topic.name, action: adding ? "subscribe" : "unsubscribe", value })}>
+          {adding ? "Attach" : "Detach"} ({targets.length})
+        </Button>
+      </div>
+      {rows.map(({ target, active, saved, patterns }) => {
+        const allowed = !!(target.live?.control || target.agent?.revision)
+        return <div key={target.id} className="flex items-center gap-2 p-2">
+          <input type="checkbox" disabled={!allowed} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
+          <div className="min-w-0 text-xs text-muted-foreground">
+            <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {target.machine} · {stateOf(target, data)}
+            {patterns.map(pattern => <p key={pattern}>{pattern === topic.name ? "Exact" : `Wildcard ${pattern}`} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
+            {!allowed && <p>Read-only · requires mail:control</p>}
+          </div>
+        </div>
+      })}
+    </div> : <p className="text-muted-foreground">{adding ? "No participants match." : "No known subscriptions in this scope."}</p>}
+  </section>
+}
+
+function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { topic: Topic; edit: (edit: CatalogEdit) => void; membership: (selection: Selection) => void }) {
+  const { data, go, compose } = props
+  const groups = matchingGroups(data.groups, topic.name)
+  return <>
+    <header className="space-y-1">
+      <h2 className="text-base font-semibold">{topic.name}</h2>
+      <p className="text-muted-foreground">{category(topic)} · {topic.count} messages{topic.latest_ms !== null && ` · ${new Date(topic.latest_ms).toLocaleString()}`}</p>
+      {topic.description && <p className="whitespace-pre-wrap">{topic.description}</p>}
+      {topic.archived && <p>Restore this topic to allow new posts and replies.</p>}
+    </header>
+    <div className="flex flex-wrap gap-2">
+      <Button size="sm" disabled={topic.archived} onClick={() => compose("topic", topic.name)}><MailIcon /> Compose</Button>
+      <Button size="sm" variant="outline" onClick={() => go({ view: "map", topic: topic.name })}><NetworkIcon /> Map</Button>
+      <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: false })}>{topic.revision ? "Edit description" : "Adopt"}</Button>
+      <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: true })}><ArchiveIcon /> {topic.archived ? "Restore" : "Archive"}</Button>
+    </div>
+    <Subscribers {...props} topic={topic} edit={membership} />
+    {!!groups.length && <section className="space-y-2 border-t pt-3">
+      <h3 className="font-medium">Consumer groups · {groups.length}</h3>
+      <p className="text-xs text-muted-foreground">Each group queues one job per new post, separate from notifications. Replies don’t queue work.</p>
+      {groups.map(group => <button key={group.name} className="block text-left hover:underline" onClick={() => go({ view: "work", group: group.name })}>
+        {group.name}{group.paused && " (paused)"} · {group.patterns.filter(p => matches(p, topic.name)).join(", ")}
+      </button>)}
+    </section>}
+    <Recent activity={data.activity} go={go} topic={topic.name} />
+  </>
+}
+
+export function Topics(props: MessagingProps) {
+  const { data, search, go, compose, newTopic } = props
+  const [query, setQuery] = useState("")
+  const [edit, setEdit] = useState<CatalogEdit>()
+  const [selection, setSelection] = useState<Selection>()
+  const selected = data.topics.find(t => t.name === search.topic)
+  const shown = data.topics.filter(t => (!search.status || category(t).toLowerCase() === search.status) && `${t.name} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase()))
+  return <>
+    <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?
+      <TopicDetail key={selected.name} {...props} topic={selected} edit={setEdit} membership={setSelection} /> : <p role="status">This topic is no longer in the catalog or retained history.</p>}>
+      <div className="flex flex-wrap gap-2">
+        <Input type="search" className="min-w-32 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search topics" placeholder="Name or description" />
+        <select className={SELECT} value={search.status ?? ""} aria-label="Topic status" onChange={event => go({ status: event.target.value || undefined })}>
+          <option value="">All topics</option>
+          {["Managed", "Observed", "Archived"].map(status => <option key={status} value={status.toLowerCase()}>{status}</option>)}
+        </select>
+      </div>
+      {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
+      <div className="divide-y rounded-xl border">
+        {shown.map(topic => <button key={topic.name} aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
+          <HashIcon className="size-4 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1"><span className="block truncate font-medium">{topic.name}</span>
+            <span className="block truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+          </span>
+          <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
+        </button>)}
+        {!shown.length && <div className="space-y-2 p-4 text-center text-muted-foreground"><p>{data.topics.length ? "No matching topics." : "No topics yet."}</p><Button variant="outline" onClick={newTopic}>New topic</Button></div>}
+      </div>
+      <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>
+    </Directory>
+    {selection && <MembershipEditor {...props} selection={selection} close={() => setSelection(undefined)} />}
+    {edit && <TopicEditor {...props} edit={edit} close={() => setEdit(undefined)} />}
+  </>
+}

@@ -75,7 +75,7 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
   })
   expect(sent.status).toBe(OK)
 
-  const held = sheet.getByTestId("inbox-item").filter({ hasText: `@${alias}` })
+  const held = sheet.getByTestId("inbox-item").filter({ hasText: `@peer_${alias}` })
   await expect(held).toHaveAttribute("data-kind", "held", { timeout: 30_000 })
   await expect(held.getByTestId("inbox-sender")).toContainText("Webhook")
   await held.getByTestId("review-held").click()

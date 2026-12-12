@@ -25,6 +25,7 @@ use tracing::warn;
 use crate::AgentMode;
 use crate::headless::{Live, peer_name};
 use crate::hooks::handle::HookHandle;
+use crate::peers::hub::ControlSaver;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, ScreenerSource, SpanSink};
 use crate::permissions::PermissionManager;
 
@@ -256,6 +257,9 @@ pub(crate) struct PeerRegistrar {
     pub(crate) stop: PeerStop,
     /// Publishes the commission markers the registration writes.
     pub(crate) spans: SpanSink,
+    /// Saves the memberships the hub's owner changes, as the session saves
+    /// its own.
+    pub(crate) control_saver: ControlSaver,
 }
 
 impl PeerRegistrar {
@@ -300,6 +304,7 @@ impl PeerRegistrar {
             .detach();
         }
         peer.set_span_sink(Arc::clone(&self.spans));
+        peer.set_control_saver(Arc::clone(&self.control_saver));
         if let Err(error) = peer.claim_handle() {
             warn!(%error, session = %session_id, "agent messaging name unavailable");
             notices.push(PeerNotice::Unnamed(error));

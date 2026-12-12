@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 use std::task::Poll;
 use std::time::Instant;
 
@@ -65,6 +65,7 @@ use crate::hooks::frontend::{run_end as run_outcome, wake_origin};
 use crate::hooks::outbox::claim_message;
 use crate::memory::compactor::Ledger;
 use crate::native::TabReportChannels;
+use crate::peers::hub::{ControlSave, ControlSaver, ControlSaving};
 use crate::peers::{PeerDescriptor, PeerSession, WORK_POLL};
 use crate::permissions::PermissionManager;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -756,6 +757,7 @@ pub(super) async fn spawn_prepared_session(
                         let events = events.clone();
                         Arc::new(move |span| events.mark_commission(span))
                     },
+                    control_saver: control_saver(Arc::downgrade(&store)),
                     stop: Arc::new(move |peer: &PeerSession, why: RunStop| {
                         if why == RunStop::Guided {
                             cancel_session_run(&cancels, None, CancelTarget::Current);
@@ -3769,6 +3771,33 @@ impl RunLoop {
             handle.shutdown().await;
         }
     }
+}
+
+/// Saves the session as it stands, as the memberships the hub's owner
+/// changed, which every save reads from the live registration, need. A
+/// session that writes no record keeps them only while it runs.
+fn control_saver(store: Weak<Mutex<Option<SessionStore>>>) -> ControlSaver {
+    Arc::new(move || -> ControlSaving {
+        let store = store.upgrade();
+        Box::pin(async move {
+            let Some(store) = store else {
+                return Ok(ControlSave::Pending);
+            };
+            let mut store = store.lock().await;
+            let Some(store) = store.as_mut() else {
+                return Ok(ControlSave::Ephemeral);
+            };
+            store
+                .record_kept()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(if store.wrote {
+                ControlSave::Saved
+            } else {
+                ControlSave::Ephemeral
+            })
+        })
+    })
 }
 
 #[cfg(test)]

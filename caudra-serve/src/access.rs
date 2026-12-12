@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 use crate::auth::Principal;
 
 /// What the hub lets a paired node serve, or do with it. A node pairs with
-/// every scope, and the hub's owner narrows them.
+/// every scope but [`Scope::MailControl`], which only the hub's owner grants,
+/// and the owner narrows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub(crate) enum Scope {
     /// Its sessions and projects, over ACP, native attach and HTTP.
@@ -44,6 +45,10 @@ pub(crate) enum Scope {
     /// Global memory collections the hub shares with the node.
     #[serde(rename = "memory")]
     Memory,
+    /// The hub's owner changes the topic subscriptions, consumer groups and
+    /// broadcast opt-in of the node's sessions. The node checks it too.
+    #[serde(rename = "mail:control")]
+    MailControl,
     /// Its settings and credentials. No owner grants it: a node holds it while
     /// it names this hub its managing hub, and the hub's own node always.
     #[serde(rename = "manage", skip_deserializing)]
@@ -52,7 +57,7 @@ pub(crate) enum Scope {
 
 impl Scope {
     /// Every scope the hub's owner grants.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Sessions,
         Self::Workbench,
         Self::Terminal,
@@ -60,12 +65,22 @@ impl Scope {
         Self::Mail,
         Self::MailWake,
         Self::Memory,
+        Self::MailControl,
     ];
 
     /// Every scope, as the hub grants its own node and the processes that
     /// share its state.
     pub(crate) fn all() -> BTreeSet<Self> {
         Self::ALL.into()
+    }
+
+    /// What pairing grants a node unless its invitation names scopes: every
+    /// scope but [`Scope::MailControl`], which the owner grants explicitly.
+    pub(crate) fn paired() -> BTreeSet<Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|scope| *scope != Self::MailControl)
+            .collect()
     }
 
     /// `granted`, with [`Scope::Manage`] when the node lets this hub manage
@@ -89,6 +104,7 @@ impl Scope {
             Self::Browser => "browser",
             Self::Mail => "mail",
             Self::MailWake => "mail:wake",
+            Self::MailControl => "mail:control",
             Self::Memory => "memory",
             Self::Manage => "manage",
         }
@@ -375,9 +391,16 @@ mod tests {
     #[test_case(Scope::Browser, "browser" ; "browser")]
     #[test_case(Scope::Mail, "mail" ; "mail")]
     #[test_case(Scope::MailWake, "mail:wake" ; "mail_wake")]
+    #[test_case(Scope::MailControl, "mail:control" ; "mail_control")]
     fn a_scope_keeps_its_name_on_the_wire_and_the_command_line(scope: Scope, name: &str) {
         assert_eq!(serde_json::to_value(scope).unwrap(), name);
         assert_eq!(Scope::named(name), Some(scope));
+    }
+
+    #[test]
+    fn pairing_never_grants_mail_control() {
+        assert!(!Scope::paired().contains(&Scope::MailControl));
+        assert_eq!(Scope::paired().len(), Scope::ALL.len() - 1);
     }
 
     #[test]
