@@ -36,6 +36,7 @@ mod memory;
 mod memory_api;
 mod memory_command;
 mod moves;
+mod node_controls;
 mod policy;
 mod probe;
 mod projects;
@@ -163,6 +164,7 @@ pub use mail_client::{
     mail_subscriptions, mail_tokens, pause_mail, remove_mail_subscription, revoke_mail_token,
 };
 pub use memory_command::{CollectionsError, collection_lines};
+pub use node_controls::NodeControls;
 pub(crate) use policy::PAUSED;
 #[cfg(test)]
 pub(crate) use policy::POLICY_CHANGED;

@@ -48,6 +48,8 @@ use super::{
 };
 #[cfg(unix)]
 use super::{PID_FIELD, told_status};
+#[cfg(unix)]
+use crate::ServeError;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 #[cfg(unix)]
 use crate::browser::{NODE_UNREACHABLE, NOT_A_PROJECT, NOT_SERVING, browser_reach};
@@ -63,6 +65,7 @@ use crate::link::headless::{
     NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status, manage_hub,
     own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key, reset_key_preview,
 };
+use crate::link::node_controls::NODE_PAGE_PATH;
 use crate::link::{LINK_PATH, LiveNodePolicy, NodeLabel, POLICY_CHANGED, RoutingRefusal};
 #[cfg(unix)]
 use crate::manage::CAPABILITIES_PATH;
@@ -73,11 +76,14 @@ use crate::node::{NODES_PREFIX, NOT_SERVED};
 use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::node_instance::NodeClaim;
 #[cfg(unix)]
-use crate::node_instance::{NODE_RECORD_FILE, read_node_record};
+use crate::node_instance::{NODE_RECORD_FILE, read_node_record, restart_node, stop_node};
 #[cfg(unix)]
 use crate::projects::path_id;
 use crate::projects::{PROJECTS_PATH, ProjectError, Projects};
 use crate::removals::HostClaim;
+#[cfg(unix)]
+use crate::restart::CANNOT_RESTART;
+use crate::restart::Restarts;
 use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{
@@ -108,6 +114,12 @@ const ROOTS_FIELD: &str = "roots";
 const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
+const SILENT_HUB: &str = "ws://127.0.0.1:1/link";
+const SILENT_HUB_PAGE: &str = "http://127.0.0.1:1";
+const BINARY_FAILS: &str = "Not restarting: the binary failed.";
+const STOPPED_ON_REFUSAL: &str = "a refused restart stopped the node";
+#[cfg(unix)]
+const NOT_BACK: &str = "the restart did not wait for the node that took its place";
 #[cfg(unix)]
 const PROCESS_KIND_FIELD: &str = "process_kind";
 #[cfg(unix)]
@@ -577,7 +589,7 @@ pub(super) fn run_claimed(
     parts: NodeParts,
     claim: NodeClaim,
 ) -> (StopOnDrop, String, Receiver<Result<(), NodeError>>) {
-    let node = HeadlessNode::start(store, parts, claim).unwrap();
+    let node = HeadlessNode::start(store, parts, claim, None).unwrap();
     let ready = node.ready_lines();
     let (stop, ended) = waited(node);
     (stop, ready, ended)
@@ -1161,6 +1173,7 @@ fn a_hub_removed_with_link_remove_goes_offline_and_is_never_dialed_again() {
             false,
         ),
         NodeClaim::take(&state_dir).unwrap(),
+        None,
     );
     assert!(matches!(again, Err(NodeError::NoHubs)), "{STILL_LINKS}");
 }
@@ -1874,7 +1887,7 @@ fn empty_hub_selection_depends_on_session_ownership(headless: bool) {
         let claim = NodeClaim::take(&state_dir).unwrap();
         assert!(
             matches!(
-                HeadlessNode::start(store, parts, claim),
+                HeadlessNode::start(store, parts, claim, None),
                 Err(NodeError::NoHubs)
             ),
             "{STILL_LINKS}"
@@ -1911,4 +1924,156 @@ fn stopping_a_headless_node_still_stops_its_host() {
 
     ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
     assert!(host.stopped.load(Ordering::Relaxed), "{RUNNING_HEADLESS}");
+}
+
+/// A node started as `caudra node` does, paired with a hub at an address
+/// nothing answers, so it dials until stopped, restarting as `restarts`
+/// says.
+fn dialing(state: &TempDir, restarts: Option<Restarts>) -> HeadlessNode {
+    let store = LinkStore::open(state.path()).unwrap();
+    let hub = NodeIdentity::generate().unwrap();
+    HubTrust::open(&state.path().canonicalize().unwrap())
+        .unwrap()
+        .save(&HubPin {
+            id: hub.public().node_id().to_string(),
+            url: SILENT_HUB.to_owned(),
+            url_kind: AddressKind::Direct,
+            addresses: Vec::new(),
+            label: HUB_LABEL.to_owned(),
+            identity: hub.public().clone(),
+            state: TrustState::Active,
+            created_at: 0,
+            expires_at: None,
+            revoked_at: None,
+            removed_at: None,
+            management: Management::Operational,
+        })
+        .unwrap();
+    let state_dir = state_dir(state);
+    let parts = parts(&state_dir, state.path(), LinkService::ALL.into(), false);
+    HeadlessNode::start(store, parts, NodeClaim::take(&state_dir).unwrap(), restarts).unwrap()
+}
+
+/// Restarts once `check`, standing in for the binary's, passes.
+fn restarting(check: Result<(), &'static str>) -> Restarts {
+    Restarts {
+        check: Arc::new(move || check.map_err(str::to_owned)),
+    }
+}
+
+/// `r` at a node's terminal stops it for a restart once its binary runs,
+/// and otherwise says why and leaves it running.
+#[test_case(Ok(()) ; "binary_runs")]
+#[test_case(Err(BINARY_FAILS) ; "binary_fails")]
+fn a_node_restarts_from_its_terminal_only_on_a_binary_that_runs(check: Result<(), &'static str>) {
+    let state = private_dir();
+    let node = dialing(&state, Some(restarting(check)));
+    let controls = node.controls();
+    let cause = node.stop_cause();
+    let (_stop, ended) = waited(node);
+
+    let restarted = controls.restart();
+
+    assert_eq!(restarted, check.map_err(str::to_owned));
+    assert_eq!(
+        (controls.stopping(), cause.restarts()),
+        (check.is_ok(), check.is_ok())
+    );
+    match check {
+        Ok(()) => ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap(),
+        Err(_) => assert!(ended.try_recv().is_err(), "{STOPPED_ON_REFUSAL}"),
+    }
+}
+
+#[test]
+fn a_node_opens_its_page_on_the_web_ui_of_the_hub_it_dials() {
+    let state = private_dir();
+    let node = dialing(&state, None);
+    let controls = node.controls();
+    let _running = waited(node);
+    let id = own_node_id(&state_dir(&state)).unwrap();
+
+    let page = controls.node_page().unwrap();
+
+    assert_eq!(page, Some(format!("{SILENT_HUB_PAGE}{NODE_PAGE_PATH}{id}")));
+}
+
+/// `caudra node restart` stops a node for a restart once its binary runs,
+/// and otherwise hears why and leaves it running.
+#[cfg(unix)]
+#[test_case(Some(Ok(())), None ; "binary_runs")]
+#[test_case(Some(Err(BINARY_FAILS)), Some(BINARY_FAILS) ; "binary_fails")]
+#[test_case(None, Some(CANNOT_RESTART) ; "node_cannot_restart")]
+fn a_node_restarts_when_another_process_asks_only_if_it_can(
+    check: Option<Result<(), &'static str>>,
+    refusal: Option<&str>,
+) {
+    let state = private_dir();
+    let node = dialing(&state, check.map(restarting));
+    let cause = node.stop_cause();
+    let record = read_node_record(&state_dir(&state)).unwrap().unwrap();
+    let (_stop, ended) = waited(node);
+
+    let asked = Client::new().unwrap().restart(&record, WAIT);
+
+    let said = match asked {
+        Ok(()) => None,
+        Err(ServeError::Refused { status, said, .. }) => {
+            assert_eq!(status, StatusCode::CONFLICT);
+            Some(said)
+        }
+        Err(error) => panic!("{error}"),
+    };
+    assert_eq!(said.as_deref(), refusal);
+    assert_eq!(cause.restarts(), refusal.is_none());
+    match refusal {
+        None => ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap(),
+        Some(_) => assert!(ended.try_recv().is_err(), "{STOPPED_ON_REFUSAL}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_node_restart_waits_for_the_node_that_starts_in_its_place() {
+    let state = private_dir();
+    let (_stop, ended) = waited(dialing(&state, Some(restarting(Ok(())))));
+
+    let (restarted, again) = thread::scope(|scope| {
+        let state = &state;
+        let again = scope.spawn(move || {
+            ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
+            dialing(state, None)
+        });
+        let restarted = restart_node(&state_dir(state), WAIT).unwrap();
+        (restarted, again.join().unwrap())
+    });
+    let _again = waited(again);
+
+    let published = read_node_record(&state_dir(&state)).unwrap().unwrap();
+    let restarted = restarted.expect(NOT_BACK);
+    assert!(restarted.secret.is(&published.secret), "{NOT_BACK}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_node_stops_when_another_process_asks() {
+    let state = private_dir();
+    let node = dialing(&state, Some(restarting(Ok(()))));
+    let cause = node.stop_cause();
+    let (_stop, ended) = waited(node);
+
+    stop_node(&state_dir(&state), WAIT).unwrap();
+
+    ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
+    assert!(!cause.restarts());
+    assert!(read_node_record(&state_dir(&state)).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn with_no_node_running_a_restart_finds_none_and_a_stop_returns() {
+    let state = state_dir(&private_dir());
+
+    assert!(restart_node(&state, WAIT).unwrap().is_none());
+    stop_node(&state, WAIT).unwrap();
 }

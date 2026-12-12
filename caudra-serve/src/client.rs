@@ -1,7 +1,8 @@
 //! Calls the command line makes on the server a [`ServeRecord`] names: one
 //! HTTP/1 request over the server's socket on Unix, or over its port on
 //! Windows. No proxy applies and no redirect is followed. Agent browser
-//! calls also reach the `caudra node` a `NodeRecord` names.
+//! calls, restarts, and stops also reach the `caudra node` a `NodeRecord`
+//! names.
 
 use std::error::Error;
 use std::io;
@@ -259,11 +260,11 @@ impl Client {
         parse(record, &reply)
     }
 
-    /// Asks the server to stop. It answers before it winds down, so wait for
-    /// the serve lock to learn when it is gone.
+    /// Asks the server or node to stop. It answers before it winds down, so
+    /// wait for its lock to learn when it is gone.
     pub(crate) fn shutdown(
         &self,
-        record: &ServeRecord,
+        record: &impl Endpoint,
         timeout: Duration,
     ) -> Result<(), ServeError> {
         self.post(
@@ -276,11 +277,11 @@ impl Client {
         .map(drop)
     }
 
-    /// Asks the server to restart in place. It answers before it winds down,
-    /// or refuses when the binary it would start does not run.
+    /// Asks the server or node to restart in place. It answers before it
+    /// winds down, or refuses when the binary it would start does not run.
     pub(crate) fn restart(
         &self,
-        record: &ServeRecord,
+        record: &impl Endpoint,
         timeout: Duration,
     ) -> Result<(), ServeError> {
         self.post(
@@ -455,7 +456,7 @@ impl Client {
 
     fn post(
         &self,
-        record: &ServeRecord,
+        record: &impl Endpoint,
         path: &str,
         body: Body,
         max_reply: usize,
@@ -466,7 +467,7 @@ impl Client {
 
     fn send(
         &self,
-        record: &ServeRecord,
+        record: &impl Endpoint,
         method: Method,
         path: &str,
         body: Body,

@@ -191,7 +191,7 @@ pub use connect::{
     connect_rotation_preview, connect_status,
 };
 pub use console::{
-    Look, PLAIN_HTTP, ReadyScreen, colour, erase, pair_block, print_line, print_warning,
+    Look, PLAIN_HTTP, ReadyScreen, Starting, colour, erase, pair_block, print_line, print_warning,
     show_starting,
 };
 pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
@@ -204,17 +204,17 @@ pub use link::{
     LinkStore, LinkTransport, LinkWatch, LinkedControl, LinkedHubStatus, LinkedProcess,
     LiveNodePolicy, MAIL_OFF, MailHubError, MailLink, NO_HUB_LINE, NO_NODES_LINE,
     NO_PAIRED_HUB_LINE, NO_SUCH_TOKEN, NODE_PAIR_LINE, NODE_READY_LINE, NOT_A_SUBSCRIBE_TOKEN,
-    NOT_ON_HUB, NOT_THE_HUB, NodeError, NodeLabel, NodeParts, NodePolicy, PolicySnapshot,
-    ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token, collection_lines,
-    create_mail_subscription, create_mail_token, grant_node, hub_lines, hub_reach, hub_status,
-    install_hub_choices, invite_node, limit_lines, mail_command, mail_subscriptions, mail_tokens,
-    manage_hub, node_lines, own_node_id, pair_hub, pair_unless_paired, pause_mail, remove_hub,
-    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
-    revoke_node, services_in_force,
+    NOT_ON_HUB, NOT_THE_HUB, NodeControls, NodeError, NodeLabel, NodeParts, NodePolicy,
+    PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token,
+    collection_lines, create_mail_subscription, create_mail_token, grant_node, hub_lines,
+    hub_reach, hub_status, install_hub_choices, invite_node, limit_lines, mail_command,
+    mail_subscriptions, mail_tokens, manage_hub, node_lines, own_node_id, pair_hub,
+    pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription, remove_node, reset_key,
+    reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
 };
-pub use node_instance::NodeClaim;
 #[cfg(unix)]
-pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record};
+pub use node_instance::{NODE_RECORD_FILE, NodeRecord, read_node_record, restart_node};
+pub use node_instance::{NodeClaim, stop_node};
 pub use pairing::settled_pairing;
 pub use projects::Projects;
 pub use push::MobileSession;
@@ -1232,14 +1232,20 @@ impl Controls {
 
     /// Stops the server as `signal` would.
     pub fn stop(&self, signal: StopSignal) {
-        self.cause.stopped_by(signal);
-        tracing::info!(%signal, source = TERMINAL_SOURCE, "stop requested");
-        self.stop.cancel();
+        stop_from_terminal(&self.stop, &self.cause, signal);
     }
 
     pub fn stopping(&self) -> bool {
         self.stop.is_cancelled()
     }
+}
+
+/// Stops a server or node as `signal` would, asked for from the terminal
+/// it runs in.
+fn stop_from_terminal(stop: &CancellationToken, cause: &StopCause, signal: StopSignal) {
+    cause.stopped_by(signal);
+    tracing::info!(%signal, source = TERMINAL_SOURCE, "stop requested");
+    stop.cancel();
 }
 
 /// Refuses new worktree changes, then waits for those already let in, up

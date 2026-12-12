@@ -11,6 +11,7 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::peers::PeerHost;
@@ -49,6 +50,7 @@ use super::limits::{LimitDefaults, NodeLimits};
 use super::mail::NodeMail;
 use super::memory::NodeMemory;
 use super::moves::{Moves, Releases};
+use super::node_controls::{NodeControls, follow_hubs, hub_rows};
 use super::policy::LiveNodePolicy;
 use super::registry::NodeRegistry;
 #[cfg(unix)]
@@ -57,7 +59,7 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
-use crate::console::aligned;
+use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
 #[cfg(unix)]
@@ -68,6 +70,7 @@ use crate::manage::mcp::McpSignIns;
 use crate::node::{FRAMES_PREFIX, LocalNode, Node, NodeState};
 use crate::node_instance::NodeClaim;
 use crate::projects::Changing;
+use crate::restart::Restarts;
 use crate::roots::Roots;
 use crate::take_over::TakeOvers;
 use crate::terminal::Terminals;
@@ -83,8 +86,6 @@ pub const NODE_READY_LINE: &str = "Caudra node ready";
 pub const NO_PAIRED_HUB_LINE: &str = "No hub is paired with this machine. On the hub, run caudra serve pair --node, then run the caudra link command it prints here.";
 const THREAD_NAME: &str = "caudra-node";
 const WORKER_THREADS: usize = 2;
-const HUBS_LABEL: &str = "Hubs";
-const REACHES_LABEL: &str = "Reaches";
 const REVOKED_LINE: &str = "revoked this machine, so caudra node no longer dials it";
 const REMOVED_LINE: &str = "removed this machine, so caudra node no longer dials it. A new invitation from it pairs it again";
 const FORGOTTEN_LINE: &str = "was removed with caudra link remove, so its link closed";
@@ -165,6 +166,12 @@ pub enum NodeError {
     ManagedLimits(String),
     #[error("{NODE_RUNNING}{}", holder(.0))]
     NodeRunning(Option<u32>),
+    #[error("the Caudra node{} was asked to stop but still runs after {budget:?}", holder(.pid))]
+    StillRunning { pid: Option<u32>, budget: Duration },
+    #[error(
+        "the Caudra node (PID {pid}) stopped to restart but did not answer again within {budget:?}; check its terminal or log, or start it with caudra node"
+    )]
+    NotBack { pid: u32, budget: Duration },
     #[error(transparent)]
     Limits(#[from] LimitsError),
     #[error(transparent)]
@@ -191,7 +198,8 @@ impl NodeError {
     }
 }
 
-/// How [`NodeError::NodeRunning`] names the node, when its lock says.
+/// How [`NodeError::NodeRunning`] and [`NodeError::StillRunning`] name the
+/// node, when its lock says.
 fn holder(pid: &Option<u32>) -> String {
     pid.map(|pid| format!(" (PID {pid})")).unwrap_or_default()
 }
@@ -909,21 +917,34 @@ impl LinkedProcess {
 pub struct HeadlessNode {
     process: LinkedProcess,
     claim: NodeClaim,
+    controls: NodeControls,
     #[cfg(all(unix, test))]
     tui_links: Arc<TuiLinks>,
 }
 
 impl HeadlessNode {
     /// Dials the selected hubs and serves them within `parts.policy`, and on
-    /// Unix serves this user's agent browser calls and the links of the TUIs
-    /// of its state on the socket of `claim`. Fails before dialing if a
-    /// named hub is unknown or revoked, or none is selected.
-    pub fn start(store: LinkStore, parts: NodeParts, claim: NodeClaim) -> Result<Self, NodeError> {
+    /// Unix serves this user's agent browser calls, restart and stop
+    /// requests, and the links of the TUIs of its state on the socket of
+    /// `claim`. It restarts in place as `restarts` says. Fails before
+    /// dialing if a named hub is unknown or revoked, or none is selected.
+    pub fn start(
+        store: LinkStore,
+        parts: NodeParts,
+        claim: NodeClaim,
+        restarts: Option<Restarts>,
+    ) -> Result<Self, NodeError> {
         #[cfg(unix)]
         let mut claim = claim;
         #[cfg(unix)]
         let listener = claim.local.listen()?;
         let (process, node_state) = LinkedProcess::start(store, parts, ProcessKind::Headless)?;
+        let controls = NodeControls::new(
+            process.control.clone(),
+            process.stop.clone(),
+            process.cause.clone(),
+            restarts,
+        );
         #[cfg(unix)]
         let served = match process.tui_links.clone() {
             Some(tui_links) => claim
@@ -932,6 +953,7 @@ impl HeadlessNode {
                     listener,
                     node_state,
                     Arc::clone(&tui_links),
+                    controls.clone(),
                     process.runtime.handle(),
                     process.stop.clone(),
                 )
@@ -956,6 +978,7 @@ impl HeadlessNode {
         Ok(Self {
             process,
             claim,
+            controls,
             #[cfg(all(unix, test))]
             tui_links,
         })
@@ -970,13 +993,27 @@ impl HeadlessNode {
     /// What a started node prints: [`NODE_READY_LINE`], then the hubs it
     /// links to and the directories those hubs reach, aligned.
     pub fn ready_lines(&self) -> String {
-        let hubs = self
-            .process
-            .control
-            .hubs()
-            .iter()
-            .map(|hub| hub.name().to_owned())
-            .collect();
+        self.ready_screen(Look::Plain).render()
+    }
+
+    /// Prints the started node's block in `look`. A styled block redraws
+    /// its hub rows as each link comes up, drops, or pauses, until the stop.
+    pub fn show_ready(&self, look: Look) {
+        let control = &self.process.control;
+        let changes = control.watch();
+        console::show_node(self.ready_screen(look));
+        if look != Look::Plain {
+            self.process.runtime.spawn(follow_hubs(
+                control.clone(),
+                control.hubs(),
+                changes,
+                self.process.stop.clone(),
+            ));
+        }
+    }
+
+    fn ready_screen(&self, look: Look) -> NodeScreen {
+        let control = &self.process.control;
         let roots = self
             .process
             .roots
@@ -984,12 +1021,22 @@ impl HeadlessNode {
             .iter()
             .map(|root| root.display().to_string())
             .collect();
-        let rows = aligned(&[(HUBS_LABEL, hubs), (REACHES_LABEL, roots)]);
-        [NODE_READY_LINE.to_owned()]
-            .into_iter()
-            .chain(rows)
-            .collect::<Vec<_>>()
-            .join("\n")
+        NodeScreen::new(
+            control
+                .dialer
+                .hello
+                .label
+                .as_ref()
+                .map(|label| label.as_str().to_owned()),
+            hub_rows(control, &control.hubs()),
+            roots,
+            look,
+        )
+    }
+
+    /// What the node's own terminal drives it with.
+    pub fn controls(&self) -> NodeControls {
+        self.controls.clone()
     }
 
     /// Blocks until a stop is requested, every hub it paired with revoked
