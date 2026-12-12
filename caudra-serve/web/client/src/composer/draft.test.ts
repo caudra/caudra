@@ -61,6 +61,7 @@ import {
   triggerAt,
   type KnownTokens
 } from "@/composer/suggestions"
+import { modelDetail } from "@/controls/model"
 import { Refused } from "@/lib/api"
 import { MESSAGE_ID } from "@/test/ids"
 
@@ -208,6 +209,13 @@ test("favourites lead the filtered model picker without duplicate models", () =>
     { name: "All models", models: [model] }
   ])
   expect(modelGroups(catalog, "one")).toEqual([{ name: "All models", models: [model] }])
+})
+
+test("the model picker finds and names a model by its provider's display name", () => {
+  const model = { id: "ninfer-4090/served", name: "served", provider: "ninfer-4090", providerName: "Ninfer 4090", contextWindow: 128000, efforts: [], fast: false }
+  const catalog = { defaultModel: model.id, models: [model] }
+  expect(modelGroups(catalog, "Ninfer 4090")).toEqual([{ name: "All models", models: [model] }])
+  expect(modelDetail(model)).toStartWith("Ninfer 4090 · ")
 })
 
 test.each(["../secret", "/outside", "src/../secret", "a\\b", "", "a\0b"])(

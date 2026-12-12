@@ -1,3 +1,4 @@
+import type { ProviderNames } from "@/usage/api"
 import type { BreakdownKey, ChartSplit, Measure, Payer, Range, Scale } from "@/usage/query"
 
 export const USAGE = "Usage"
@@ -32,6 +33,16 @@ export const VIEW_AS_CHART = "View as chart"
 export const SHOW_FEWER = "Show fewer"
 export const showAll = (count: number) => `Show all ${count}`
 export const removeFilter = (name: string, value: string) => `Remove filter ${name} ${value}`
+
+/** A provider key by the provider's name, and a provider account key as the name and the account. Every other key,
+ * and a provider `names` does not know, stays as the ledger keyed it. */
+export function providerKeyLabel(label: string, dimension: BreakdownKey | ChartSplit, names: ProviderNames): string {
+  if (dimension === "provider") return names[label] ?? label
+  if (dimension !== "provider_account") return label
+  const at = label.indexOf("/")
+  const name = names[label.slice(0, at)]
+  return at < 0 || name === undefined ? label : `${name} · ${label.slice(at + 1)}`
+}
 
 export const RANGE_LABELS: Record<Range, string> = { "24h": "24h", "7d": "7d", "30d": "30d", "90d": "90d", "12m": "12m", all: "All" }
 export const RANGE_NAMES: Record<Range, string> = { "24h": "24 hours", "7d": "7 days", "30d": "30 days", "90d": "90 days", "12m": "12 months", all: "all time" }

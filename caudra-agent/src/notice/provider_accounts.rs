@@ -1,6 +1,7 @@
 //! The rows a move between provider accounts or providers draws, and the one a spent provider account raises.
 
-use caudra_config::providers::{ProvidersConfig, resolve_display_name};
+use caudra_config::providers::ProvidersConfig;
+use caudra_providers::provider;
 use caudra_providers::provider_accounts::{
     ProviderAccountAlternative, ProviderAccountExhaustion, ProviderAccountSwitch, Reroute,
     RerouteReason, SelectionMode, SwitchReason, WindowKind,
@@ -18,7 +19,7 @@ const SPEC_SEPARATOR: char = '/';
 
 /// The name the user knows the provider by, as `/login` lists it.
 pub fn provider_display_name(provider: &str) -> String {
-    resolve_display_name(provider, ProvidersConfig::load().get(provider))
+    provider::provider_display_name(provider, &ProvidersConfig::load())
 }
 
 /// `provider` is the display name of the provider account's provider.

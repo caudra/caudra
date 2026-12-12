@@ -19,6 +19,7 @@ use caudra_link::control::{
     LeaseResource, Message as ControlMessage, REFUSED_BASE_URL, REFUSED_TAKEN,
 };
 use caudra_link::{HubTrust, Management};
+use caudra_providers::provider::ProviderKind;
 use caudra_providers::provider_accounts::hub::{HubLeases as _, Lease};
 use caudra_providers::provider_accounts::{
     CredentialSource, PoolChange, PoolChangeError, PoolChanged, ProviderAccountSecret,
@@ -372,6 +373,14 @@ fn a_node_is_given_hub_provider_accounts_by_name_and_never_their_secrets() {
         assigned(&changed),
         [(SUBSCRIPTION_PROVIDER.to_owned(), WORK.to_owned())]
     );
+    let fleet_page = fleet(&linked.rig);
+    let node_page: Value = serde_json::from_str(&changed.body).unwrap();
+    for page in [&node_page, &fleet_page] {
+        assert_eq!(
+            provider_account_in(page, SUBSCRIPTION_PROVIDER)["provider_name"],
+            ProviderKind::Anthropic.display_name()
+        );
+    }
     for reply in [&listed, &changed] {
         for secret in [ACCESS, REFRESH, KEY] {
             assert!(!reply.body.contains(secret), "{secret} in {}", reply.body);

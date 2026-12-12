@@ -7,9 +7,11 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { USAGE_VERSION, type UsageClient, type UsageParams, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
+import { providerKeyLabel } from "@/usage/text"
 import {
   emptyChart,
   foldSeries,
+  mergeProviderNames,
   mergeSeries,
   mergeUsage,
   OLDER_NODE,
@@ -200,4 +202,34 @@ test.each([
   ["tokens of no turn", { ...TOTALS }, "tokens", "billed", "nothing"],
 ] as const)("an empty chart of %s says so", (_, totals, measure, payer, reason) => {
   expect(emptyChart(totals, measure, payer)).toBe(reason)
+})
+
+test("a provider takes this server's name for it, else the name most nodes give it", () => {
+  const OWN = "ninfer"
+  const SHARED = "gateway"
+  const named = (names: Record<string, string>) => report({ provider_names: names })
+  const read = [
+    usage(GPU, "gpu", named({ [OWN]: "GPU box", [SHARED]: "Gateway" })),
+    usage(OLD, "old", named({ [OWN]: "Old box", [SHARED]: "Gateway" })),
+    usage(testNodeId("nas"), "nas", named({ [SHARED]: "Shared gateway" })),
+    usage(SELF_NODE, HUB, named({ [OWN]: "Ninfer 4090" })),
+    usage(testNodeId("legacy"), "legacy", report()),
+  ]
+
+  expect(mergeProviderNames(read)).toEqual({ [OWN]: "Ninfer 4090", [SHARED]: "Gateway" })
+})
+
+test("on a tie between nodes, a provider takes the alphabetically first name", () => {
+  const read = [usage(GPU, "gpu", report({ provider_names: { ninfer: "Zeta" } })), usage(OLD, "old", report({ provider_names: { ninfer: "Alpha" } }))]
+
+  expect(mergeProviderNames(read)).toEqual({ ninfer: "Alpha" })
+})
+
+test.each([
+  ["provider", "ninfer", "Ninfer 4090"],
+  ["provider_account", "ninfer/work", "Ninfer 4090 · work"],
+  ["provider_account", "groq/work", "groq/work"],
+  ["model", "ninfer/served", "ninfer/served"],
+] as const)("a %s key %s reads as %s", (dimension, label, expected) => {
+  expect(providerKeyLabel(label, dimension, { ninfer: "Ninfer 4090" })).toBe(expected)
 })

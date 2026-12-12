@@ -7,6 +7,8 @@ export const modelCatalogSchema = z.object({
       id: z.string(),
       name: z.string(),
       provider: z.string(),
+      /** Absent from a node older than display names. */
+      providerName: z.string().optional(),
       contextWindow: z.number(),
       efforts: z.array(z.string()),
       fast: z.boolean(),
@@ -18,7 +20,7 @@ export type ModelCatalog = z.infer<typeof modelCatalogSchema>
 
 export function modelGroups(catalog: ModelCatalog, query: string) {
   const models = catalog.models.filter((model) =>
-    `${model.name} ${model.provider}`.toLowerCase().includes(query.toLowerCase())
+    `${model.name} ${model.provider} ${model.providerName ?? ""}`.toLowerCase().includes(query.toLowerCase())
   )
   return [
     { name: "Favorites", models: models.filter((model) => model.favorite) },

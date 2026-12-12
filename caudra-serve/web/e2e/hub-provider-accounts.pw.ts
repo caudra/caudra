@@ -107,8 +107,8 @@ test("a node's Providers page chooses the hub accounts it may borrow, against th
     revision: String(revision),
     managed: true,
     provider_accounts: [
-      { provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.provider_account === "work"), shared_with: 1, ...THRESHOLDS, ...(assigned.some((held) => held.provider_account === "work") ? { warning: WARNING } : {}) },
-      { provider: "openai", provider_account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.provider_account === "key"), shared_with: 0, ...THRESHOLDS },
+      { provider: "anthropic", provider_name: "Anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: assigned.some((held) => held.provider_account === "work"), shared_with: 1, ...THRESHOLDS, ...(assigned.some((held) => held.provider_account === "work") ? { warning: WARNING } : {}) },
+      { provider: "openai", provider_name: "OpenAI", provider_account: "key", kind: "api_key", leasable: true, assigned: assigned.some((held) => held.provider_account === "key"), shared_with: 0, ...THRESHOLDS },
     ],
   })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({
@@ -156,6 +156,7 @@ const linkedNode = (id: string, label: string, online: boolean) => ({
 })
 const WORK = { provider: "openai", provider_account: "key" }
 const COPILOT = { provider: "copilot", provider_account: "work" }
+const PROVIDER_NAMES: Record<string, string> = { openai: "OpenAI", copilot: "Copilot" }
 
 /** Serves the hub's accounts page with one account, `listed` beside who holds it, and answers each Manage nodes save
  * as the hub would, keeping what each save sent. */
@@ -166,7 +167,7 @@ async function serveAssignments(page: Page, providerAccount: { provider: string;
   const listing = () => ({ revision: String(revision), nodes: [holding(GPU, "gpu"), holding(NAS, "nas"), holding(LAB, "lab", false)] })
   await page.route((url) => url.pathname === NODES, (route) => route.fulfill({ json: [linkedNode(GPU, "gpu", true), linkedNode(NAS, "nas", false), linkedNode(LAB, "lab", true)] }))
   await page.route((url) => url.pathname === "/api/hub-provider-accounts", (route) => route.fulfill({
-    json: { provider_accounts: [{ ...providerAccount, ...listed, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
+    json: { provider_accounts: [{ ...providerAccount, provider_name: PROVIDER_NAMES[providerAccount.provider], ...listed, nodes: [...holders], readings: [], ...THRESHOLDS }], refreshing: false },
   }))
   await page.route((url) => url.pathname === "/api/hub-assignments", (route) => {
     const request = route.request()

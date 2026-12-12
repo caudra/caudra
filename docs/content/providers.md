@@ -511,7 +511,7 @@ The file starts with `version = 5`. A file without it counts as version 1, and C
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
-| `display_name` | string | the built-in name, or the slug | - | The name pickers and auth status show |
+| `display_name` | string | the built-in name, or the slug | - | The provider's name in model pickers, usage, quotas, accounts and sign-in |
 | `protocol` | string | required | - | The wire format: `openai`, `openai-responses`, `anthropic`, or `google` |
 | `base_url` | string | the plan URL, or the built-in URL | `<SLUG>_BASE_URL` | The API origin. Caudra appends the protocol paths |
 | `plan` | string | unset | - | A built-in plan key, which sets the base URL and the default model |

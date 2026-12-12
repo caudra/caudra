@@ -287,6 +287,7 @@ impl App {
         self.usage_provider_accounts = pool_status(&model.provider, Some(&model.id))
             .map(|pool| current_first(pool, current))
             .unwrap_or_default();
+        self.usage_providers = ProvidersConfig::load();
         self.sync_routed_quota();
     }
 

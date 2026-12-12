@@ -755,6 +755,7 @@ impl App {
                 lifetime: self.lifetime_usage.as_ref(),
                 project: self.project_usage.as_ref(),
                 provider_accounts: &self.usage_provider_accounts,
+                providers: &self.usage_providers,
                 warming: self
                     .warming_summary
                     .as_ref()

@@ -33,6 +33,7 @@ use caudra_link::control::{
 };
 use caudra_link::identity::{Encoded, Locator};
 use caudra_providers::copilot_auth::CopilotIdentity;
+use caudra_providers::provider::provider_display_name;
 use caudra_providers::provider_accounts::hub::{
     HubProviderAccountKind, Lease, VaultProviderAccount, lend as lend_from_vault, stored_leasable,
     vault,
@@ -1759,6 +1760,8 @@ pub(super) fn lend(
 #[cfg_attr(test, derive(Deserialize, PartialEq))]
 pub(crate) struct ListedProviderAccount {
     pub provider: String,
+    /// The name the hub shows the provider by.
+    pub provider_name: String,
     pub provider_account: String,
     pub kind: HubProviderAccountKind,
     /// Whether the hub may lend it at all: a Copilot account only once
@@ -1948,6 +1951,7 @@ fn thresholds(config: &ProvidersConfig, provider: &str) -> Thresholds {
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct FleetProviderAccount {
     pub provider: String,
+    pub provider_name: String,
     pub provider_account: String,
     pub kind: HubProviderAccountKind,
     pub leasable: bool,
@@ -2000,6 +2004,7 @@ async fn fleet(State(state): State<Arc<AppState>>) -> Response {
                 let key = Assignment::of(&provider_account);
                 let unlendable = unlendable(&provider_account, &exports);
                 FleetProviderAccount {
+                    provider_name: provider_display_name(&provider_account.provider, &config),
                     lend_only: lend_only(&config, &provider_account),
                     nodes: assigned
                         .iter()
@@ -2403,6 +2408,7 @@ fn listing(links: &LinkHub, id: &str) -> Result<HubProviderAccountsReply, Failur
             })
             .map(|held| ListedProviderAccount {
                 provider: held.provider.clone(),
+                provider_name: provider_display_name(&held.provider, &config),
                 provider_account: held.provider_account.to_string(),
                 kind: if held.keyless {
                     HubProviderAccountKind::Keyless
@@ -2449,6 +2455,7 @@ fn listed(
         .map(str::to_owned);
     ListedProviderAccount {
         provider: provider_account.provider.clone(),
+        provider_name: provider_display_name(&provider_account.provider, config),
         provider_account: provider_account.provider_account.to_string(),
         kind: provider_account.kind,
         leasable: unlendable.is_none(),

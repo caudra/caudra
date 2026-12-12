@@ -70,6 +70,7 @@ import {
   PAYER_DETAILS,
   PAYER_LABELS,
   PREVIOUS_PERIOD,
+  providerKeyLabel,
   QUOTA,
   quotaOf,
   RANGE,
@@ -148,6 +149,7 @@ export function UsageView({ only }: { only?: NodeId }) {
                 aggregate={aggregate} filtered={filtered} onPick={(key) => pickOf(data.series.split, key)} />
               <Breakdowns
                 breakdowns={data.breakdowns}
+                providerNames={data.providerNames}
                 measure={measure}
                 payer={payer}
                 aggregate={aggregate}
@@ -237,7 +239,7 @@ function Toolbar({ search, change, aggregate, data, busy, stale, refresh, source
     change({ node: next.length === sources.length || next.length === 0 ? undefined : next })
   }
   const chips = [
-    ...DIMENSIONS.flatMap((dimension) => (search[dimension] === undefined ? [] : [{ key: dimension, name: BREAKDOWN_LABELS[dimension], value: search[dimension]!, remove: () => change({ [dimension]: undefined }) }])),
+    ...DIMENSIONS.flatMap((dimension) => (search[dimension] === undefined ? [] : [{ key: dimension, name: BREAKDOWN_LABELS[dimension], value: providerKeyLabel(search[dimension]!, dimension, data?.providerNames ?? {}), remove: () => change({ [dimension]: undefined }) }])),
     ...(aggregate ? (search.node ?? []).map((node) => ({ key: node, name: BREAKDOWN_LABELS.node, value: nodeLabel(node), remove: () => chooseNode(node, false) })) : []),
   ]
   return (

@@ -582,6 +582,8 @@ pub struct App {
     /// What `/usage` lists per provider account, read when it opens and after each
     /// quota fetch.
     pub(super) usage_provider_accounts: Vec<ProviderAccountStatus>,
+    /// What names the providers `/usage` lists, read with its provider accounts.
+    pub(super) usage_providers: ProvidersConfig,
     pub(super) prompt_profile_picker: PromptProfilePicker,
     pub(super) attach_picker: AttachPicker,
     pub(super) model_picker: ModelPicker,
@@ -1059,6 +1061,7 @@ impl App {
             provider_accounts_refresh: Arc::new(ArcSwapOption::empty()),
             last_footer_quota: None,
             usage_provider_accounts: Vec::new(),
+            usage_providers: ProvidersConfig::default(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
             attach_picker: AttachPicker::new(),
             model_picker: ModelPicker::new(available_models)

@@ -9,7 +9,7 @@ import { Input } from "#web/components/ui/input"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { useHubLogin, useLoginChoices } from "@/headless/use-hub-provider-accounts"
 import type { Login, LoginChoice, LoginMethod } from "@/hub-provider-accounts/api"
-import { enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, providerName, SOURCE_LABELS } from "@/hub-provider-accounts/text"
+import { enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SOURCE_LABELS } from "@/hub-provider-accounts/text"
 
 export const SIGN_IN = "Sign in"
 export const SIGN_IN_TITLE = "Add account"
@@ -178,7 +178,12 @@ function HostForm({ begin }: { begin: (host: string) => void }) {
 export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
   const [open, setOpen] = useState(false)
   const { shown, answering, begin, askHost, answer, restart } = useHubLogin()
-  const choose = (choice: LoginChoice, method: LoginMethod) => (choice.needs_host ? askHost(choice.provider, method) : void begin(choice.provider, method))
+  const [chosen, setChosen] = useState<LoginChoice | null>(null)
+  const choose = (choice: LoginChoice, method: LoginMethod) => {
+    setChosen(choice)
+    if (choice.needs_host) askHost(choice.provider, method)
+    else void begin(choice.provider, method)
+  }
   const done = shown.step === "login" && shown.login.state === "done"
   useEffect(() => {
     if (done) onSigned()
@@ -215,7 +220,7 @@ export function HubLoginDialog({ onSigned }: { onSigned: () => void }) {
           {shown.step === "refused" && <Notice tone="danger" role="alert" data-testid="login-refused">{shown.message}</Notice>}
           {shown.step === "login" && (
             <>
-              <p className="font-medium">{providerName(shown.login.provider)}</p>
+              <p className="font-medium">{chosen?.provider === shown.login.provider ? chosen.name : shown.login.provider}</p>
               {done && <p role="status" data-testid="login-done">{signedInAs(shown.login.provider_account ?? shown.login.provider)}</p>}
               {(shown.login.state === "pending" || shown.login.state === "in_progress") && <AnswerForm login={shown.login} answering={answering} answer={(given) => void answer(given)} />}
               {shown.login.state !== "done" && shown.login.state !== "pending" && shown.login.state !== "in_progress" && (

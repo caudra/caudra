@@ -93,6 +93,8 @@ export const usageReportSchema = z.object({
   warming: z.array(warmingSchema),
   /** Every project and worktree with usage in the range under the other filters. */
   places: z.array(z.object({ project: z.string(), worktree: z.string() })),
+  /** The name the node shows each provider its rows name by, keyed by slug. Absent from an older node. */
+  provider_names: z.record(z.string(), z.string()).optional(),
 })
 
 const sessionRowSchema = z.object({
@@ -145,6 +147,8 @@ export type Breakdown = z.infer<typeof breakdownSchema>
 export type Part = z.infer<typeof partSchema>
 export type Warming = z.infer<typeof warmingSchema>
 export type UsageReport = z.infer<typeof usageReportSchema>
+/** Provider names keyed by slug. */
+export type ProviderNames = Record<string, string>
 export type SessionRow = z.infer<typeof sessionRowSchema>
 export type SessionsReply = z.infer<typeof sessionsReplySchema>
 export type SessionSlice = z.infer<typeof sessionSliceSchema>

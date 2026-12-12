@@ -2090,7 +2090,7 @@ version = 5
 # these model keys: `context_window`, `max_output_tokens`. In an environment
 # variable name, `<SLUG>` is the slug in capitals with `_` for `-`.
 
-# The name pickers and auth status show.
+# The provider's name in model pickers, usage, quotas, accounts and sign-in.
 # Type: string. Default: the built-in name, or the slug.
 # display_name = <string>
 

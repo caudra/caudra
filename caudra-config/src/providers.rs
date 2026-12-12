@@ -984,7 +984,7 @@ impl ProviderDef {
             max: None,
             env: None,
             choices: &[],
-            description: "The name pickers and auth status show",
+            description: "The provider's name in model pickers, usage, quotas, accounts and sign-in",
             ..ConfigField::GLOBAL
         },
         ConfigField {

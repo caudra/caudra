@@ -23,9 +23,10 @@ use axum::{Extension, Json, Router};
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::migration::MigrationError;
 use caudra_config::providers::{
-    ProvidersConfig, ProvidersFileError, QuotaWindowName, SwitchStrategy, resolve_display_name,
+    ProvidersConfig, ProvidersFileError, QuotaWindowName, SwitchStrategy,
 };
 use caudra_config::settings::Applies;
+use caudra_providers::provider::provider_display_name;
 use caudra_providers::provider_accounts::{
     EditableProviderAccounts, NextUp, PoolChange, PoolChangeError, PoolChanged, PoolStatus,
     ProviderAccountKind, ProviderAccountStatus, ProviderAccountTier, QuotaWindow,
@@ -212,7 +213,7 @@ impl PoolSource for Registry {
             .into_iter()
             .filter_map(|provider| match pool_status(&provider, None) {
                 Ok(pool) => Some(ProviderPool {
-                    display: resolve_display_name(&provider, config.get(&provider)),
+                    display: provider_display_name(&provider, &config),
                     pool,
                 }),
                 Err(error) => {
@@ -241,7 +242,7 @@ impl PoolSource for Registry {
             pools: pools
                 .into_iter()
                 .map(|pool| ProviderPool {
-                    display: resolve_display_name(&pool.provider, config.get(&pool.provider)),
+                    display: provider_display_name(&pool.provider, &config),
                     pool,
                 })
                 .collect(),

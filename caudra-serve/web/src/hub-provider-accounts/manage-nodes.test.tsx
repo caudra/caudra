@@ -29,7 +29,7 @@ const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
 const NODES = [linked(GPU, "gpu", true), linked(NAS, "nas", false), linked(LAB, "lab", true)]
 const WORK = { provider: "anthropic", provider_account: "work" }
 const RESOURCE: HubResource = { kind: "provider_account", ...WORK, keyless: false }
-const FLEET: FleetHubProviderAccount[] = [{ ...WORK, kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
+const FLEET: FleetHubProviderAccount[] = [{ ...WORK, provider_name: "Anthropic", kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
 const holding = (node: string, label: string, held: boolean, managed = true) => ({ node, label, managed, provider_accounts: held ? [WORK] : [], endpoints: [] })
 const ASSIGNMENTS: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu", true), holding(NAS, "nas", false), holding(LAB, "lab", false, false)] }
 const VECTORS = { class: "embeddings", name: "vectors" } as const

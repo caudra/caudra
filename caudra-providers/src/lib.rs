@@ -44,7 +44,9 @@ pub use provider::WireRequest;
 pub use providers::Timeouts;
 pub use providers::anthropic::auth as anthropic_auth;
 pub use providers::catalog::ProviderData;
-pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, model_meta};
+pub use providers::catalog::{
+    catalog_display_name, catalog_provider, catalog_providers, model_ids, model_meta,
+};
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::copilot::decisions as copilot_decisions;
 pub use providers::dynamic;

@@ -6,14 +6,6 @@ import type { ModelClass } from "@/models/api"
 
 const MS_PER_SECOND = 1000
 
-/** Names for the providers whose slug reads poorly on its own. Every other provider shows its slug. */
-const PROVIDER_NAMES: Record<string, string> = {
-  anthropic: "Anthropic",
-  openai: "OpenAI",
-  xai: "xAI",
-  copilot: "GitHub Copilot",
-  "copilot-enterprise": "GitHub Enterprise",
-}
 export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
 export const KEY_OPTIONAL = "Key optional"
 export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
@@ -203,15 +195,11 @@ export function parsedModels(text: string): string[] {
 
 export const tooManyModels = (models: readonly string[]) => (models.length > MAX_MODEL_COUNT ? `Declare at most ${MAX_MODEL_COUNT} models, or none to ask the endpoint.` : null)
 
-export function providerName(provider: string): string {
-  return PROVIDER_NAMES[provider] ?? provider
-}
-
 /** The choices whose name or slug holds every word of `query`, in the order the hub listed them. */
 export function matchingChoices(choices: readonly LoginChoice[], query: string): LoginChoice[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean)
   return choices.filter((choice) => {
-    const named = `${choice.name} ${choice.provider} ${providerName(choice.provider)}`.toLowerCase()
+    const named = `${choice.name} ${choice.provider}`.toLowerCase()
     return words.every((word) => named.includes(word))
   })
 }

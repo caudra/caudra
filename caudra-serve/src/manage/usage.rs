@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
@@ -5,6 +6,8 @@ use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use caudra_config::providers::ProvidersConfig;
+use caudra_providers::provider::provider_display_name;
 use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -103,6 +106,9 @@ struct Report {
     #[serde(flatten)]
     usage: UsageReport,
     warming: Vec<Warming>,
+    /// The name this node shows each provider by, keyed by the slug its rows
+    /// and filters name it by.
+    provider_names: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -221,11 +227,33 @@ async fn report(
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
             from: query.from,
             to,
+            provider_names: provider_names(&usage),
             usage,
             warming: warming(summary),
         })
     })
     .await
+}
+
+/// The slug of every provider a provider, provider account, or model row
+/// names, which a series key is one of, with its display name.
+fn provider_names(usage: &UsageReport) -> BTreeMap<String, String> {
+    let breakdowns = &usage.breakdowns;
+    let slugs: BTreeSet<&str> = [
+        &breakdowns.provider,
+        &breakdowns.provider_account,
+        &breakdowns.model,
+    ]
+    .into_iter()
+    .flat_map(|breakdown| &breakdown.rows)
+    .filter_map(|row| row.label.split('/').next())
+    .filter(|slug| !slug.is_empty())
+    .collect();
+    let providers = ProvidersConfig::load();
+    slugs
+        .into_iter()
+        .map(|slug| (slug.to_owned(), provider_display_name(slug, &providers)))
+        .collect()
 }
 
 async fn sessions(
@@ -280,6 +308,7 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use caudra_agent::StoredSession;
+    use caudra_providers::provider::ProviderKind;
     use caudra_storage::cache_warming::{
         EpisodeKind, EpisodeOutcome, WarmingSummary, WarmingTotals,
     };
@@ -441,6 +470,10 @@ mod tests {
         assert_eq!(
             body["series"]["points"][0]["parts"][&label],
             json!({"cost":0.0,"subscription_cost":COVERED,"tokens":INPUT+OUTPUT,"turns":1})
+        );
+        assert_eq!(
+            body["provider_names"],
+            json!({PROVIDER: ProviderKind::Anthropic.display_name()})
         );
         Ok(())
     }

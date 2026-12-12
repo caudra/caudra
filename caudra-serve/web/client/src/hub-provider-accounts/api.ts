@@ -55,6 +55,8 @@ const hubReadingSchema = z.discriminatedUnion("state", [
 
 const listedSchema = z.object({
   provider: z.string(),
+  /** The name the hub shows the provider by. */
+  provider_name: z.string(),
   provider_account: z.string(),
   kind: kindSchema,
   /** Whether the hub may lend it at all: a Copilot account only once the hub signed in with GitHub itself. */
@@ -87,6 +89,7 @@ export const hubProviderAccountsReplySchema = z.object({
 
 const fleetProviderAccountSchema = z.object({
   provider: z.string(),
+  provider_name: z.string(),
   provider_account: z.string(),
   kind: kindSchema,
   leasable: z.boolean(),

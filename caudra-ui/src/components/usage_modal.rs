@@ -8,7 +8,9 @@ use std::path::Path;
 use arc_swap::ArcSwapOption;
 
 use caudra_config::ClockFormat;
+use caudra_config::providers::ProvidersConfig;
 use caudra_grab::grab_scope;
+use caudra_providers::provider::provider_display_name;
 use caudra_providers::provider_accounts::ProviderAccountStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
@@ -314,6 +316,8 @@ pub struct UsageModalContext<'a> {
     /// Cache-warming episodes for the scope on screen. `None` until read, or
     /// when the table could not be.
     pub warming: Option<&'a WarmingSummary>,
+    /// What names each provider, read when the modal opens.
+    pub providers: &'a ProvidersConfig,
 }
 
 pub struct UsageModal {
@@ -706,11 +710,13 @@ impl UsageModal {
                 (content, refresh_row, Vec::new())
             }
             UsageScope::Project => {
-                let (content, toggles) = build_project_lines(ctx.project, &self.expanded, &theme);
+                let (content, toggles) =
+                    build_project_lines(ctx.project, ctx.providers, &self.expanded, &theme);
                 (content, None, toggles)
             }
             UsageScope::Lifetime => {
-                let (content, toggles) = build_lifetime_lines(ctx.lifetime, &self.expanded, &theme);
+                let (content, toggles) =
+                    build_lifetime_lines(ctx.lifetime, ctx.providers, &self.expanded, &theme);
                 (content, None, toggles)
             }
         };
@@ -829,7 +835,10 @@ fn build_lines(
     if let Some(state) = quota {
         lines.push(Line::default());
         lines.push_tipped(section_heading(
-            format!("{} quota", ctx.model.provider_display_name()),
+            format!(
+                "{} quota",
+                provider_display_name(&ctx.model.provider, ctx.providers)
+            ),
             Some(TIP_QUOTA),
             theme,
         ));
@@ -856,7 +865,10 @@ fn build_lines(
     }
 
     let mut models = model_rows(ctx);
-    let providers = provider_rows(&models, &ctx.model.provider);
+    let mut providers = provider_rows(&models, &ctx.model.provider);
+    for row in &mut providers {
+        row.label = provider_display_name(&row.label, ctx.providers);
+    }
     // One provider row would only restate the session total, which already
     // carries its own rate. The fold earns its lines once there are two.
     if providers.len() > 1 {
@@ -1054,7 +1066,7 @@ struct SliceSection<'a> {
 /// One row of a breakdown: an entry, or a worktree nested under the project
 /// entry above it.
 struct SliceRow<'a> {
-    label: &'a str,
+    label: Cow<'a, str>,
     slice: &'a UsageSlice,
     nested: bool,
     /// Nested rows left out after this one, counted on a line of their own.
@@ -1064,7 +1076,7 @@ struct SliceRow<'a> {
 impl<'a> SliceRow<'a> {
     fn entry(slice: &'a UsageSlice) -> Self {
         Self {
-            label: &slice.label,
+            label: Cow::Borrowed(&slice.label),
             slice,
             nested: false,
             more: 0,
@@ -1083,6 +1095,29 @@ impl<'a> SliceRow<'a> {
 
 fn entries(slices: &[UsageSlice]) -> Vec<SliceRow<'_>> {
     slices.iter().map(SliceRow::entry).collect()
+}
+
+/// [`entries`] of provider rows, or of `provider/account` rows, each by its
+/// provider's name.
+fn provider_entries<'a>(
+    slices: &'a [UsageSlice],
+    providers: &ProvidersConfig,
+) -> Vec<SliceRow<'a>> {
+    slices
+        .iter()
+        .map(|slice| {
+            let label = match slice.label.split_once('/') {
+                Some((slug, account)) => {
+                    format!("{} · {account}", provider_display_name(slug, providers))
+                }
+                None => provider_display_name(&slice.label, providers),
+            };
+            SliceRow {
+                label: Cow::Owned(label),
+                ..SliceRow::entry(slice)
+            }
+        })
+        .collect()
 }
 
 /// Whether a project's spend reaches past its main checkout.
@@ -1128,7 +1163,7 @@ fn project_rows(projects: &[ProjectUsage]) -> Vec<SliceRow<'_>> {
                 .iter()
                 .enumerate()
                 .map(|(index, worktree)| SliceRow {
-                    label: worktree_label(worktree, &project.usage.label),
+                    label: Cow::Borrowed(worktree_label(worktree, &project.usage.label)),
                     slice: worktree,
                     nested: true,
                     more: if index + 1 == shown {
@@ -1147,7 +1182,7 @@ fn worktree_rows(project: &ProjectUsage) -> Vec<SliceRow<'_>> {
         .worktrees
         .iter()
         .map(|worktree| SliceRow {
-            label: worktree_label(worktree, &project.usage.label),
+            label: Cow::Borrowed(worktree_label(worktree, &project.usage.label)),
             ..SliceRow::entry(worktree)
         })
         .collect()
@@ -1158,6 +1193,7 @@ fn worktree_rows(project: &ProjectUsage) -> Vec<SliceRow<'_>> {
 fn ledger_sections<'a>(
     usage: &'a LifetimeUsage,
     places: SliceSection<'a>,
+    providers: &ProvidersConfig,
 ) -> [SliceSection<'a>; 6] {
     // A lone provider row only restates the totals line above it, rate and
     // all, so that fold alone has to earn its heading with a second row.
@@ -1166,14 +1202,14 @@ fn ledger_sections<'a>(
         SliceSection {
             heading: "Per provider",
             tip: None,
-            rows: entries(&usage.by_provider),
+            rows: provider_entries(&usage.by_provider, providers),
             min_entries: 2,
             section: Some(LifetimeSection::Provider),
         },
         SliceSection {
             heading: "Per provider account",
             tip: Some(TIP_PER_PROVIDER_ACCOUNT),
-            rows: entries(&usage.by_provider_account),
+            rows: provider_entries(&usage.by_provider_account, providers),
             min_entries: 2,
             section: Some(LifetimeSection::ProviderAccount),
         },
@@ -1209,6 +1245,7 @@ fn dim_note(text: &str, theme: &Theme) -> Line<'static> {
 /// The lines, and the rows that expand or collapse a capped section.
 fn build_lifetime_lines(
     lifetime: Option<&LifetimeUsage>,
+    providers: &ProvidersConfig,
     expanded: &HashSet<LifetimeSection>,
     theme: &Theme,
 ) -> (Content, Vec<(usize, LifetimeSection)>) {
@@ -1231,7 +1268,7 @@ fn build_lifetime_lines(
     ledger_lines(
         title.into(),
         lifetime,
-        ledger_sections(lifetime, projects),
+        ledger_sections(lifetime, projects, providers),
         expanded,
         theme,
     )
@@ -1241,6 +1278,7 @@ fn build_lifetime_lines(
 /// directory, with its worktrees in place of the projects.
 fn build_project_lines(
     project: Option<&ProjectSpend>,
+    providers: &ProvidersConfig,
     expanded: &HashSet<LifetimeSection>,
     theme: &Theme,
 ) -> (Content, Vec<(usize, LifetimeSection)>) {
@@ -1279,7 +1317,7 @@ fn build_project_lines(
     ledger_lines(
         title,
         usage,
-        ledger_sections(usage, worktrees),
+        ledger_sections(usage, worktrees, providers),
         expanded,
         theme,
     )
@@ -2397,8 +2435,12 @@ mod tests {
             ..lifetime()
         };
 
-        let (Content { lines, .. }, toggles) =
-            build_lifetime_lines(Some(&usage), &HashSet::new(), &theme);
+        let (Content { lines, .. }, toggles) = build_lifetime_lines(
+            Some(&usage),
+            &ProvidersConfig::default(),
+            &HashSet::new(),
+            &theme,
+        );
 
         let [(toggle, LifetimeSection::Model)] = toggles[..] else {
             panic!("only the model breakdown is long enough to cap: {toggles:?}");
@@ -2422,6 +2464,10 @@ mod tests {
             .position(|symbol| symbol == arrow)
             .expect("the pan bar painted its arrow");
         (cell % NARROW_TERMINAL as usize) as u16
+    }
+
+    fn named(slug: &str) -> String {
+        provider_display_name(slug, &ProvidersConfig::default())
     }
 
     fn slice(label: &str, cost: f64) -> UsageSlice {
@@ -2449,9 +2495,14 @@ mod tests {
 
     fn lifetime_texts(lifetime: Option<&LifetimeUsage>) -> Vec<String> {
         line_texts(
-            &build_lifetime_lines(lifetime, &HashSet::new(), &crate::theme::current())
-                .0
-                .lines,
+            &build_lifetime_lines(
+                lifetime,
+                &ProvidersConfig::default(),
+                &HashSet::new(),
+                &crate::theme::current(),
+            )
+            .0
+            .lines,
         )
     }
 
@@ -2464,9 +2515,14 @@ mod tests {
 
     fn project_texts(project: Option<&ProjectSpend>) -> Vec<String> {
         line_texts(
-            &build_project_lines(project, &HashSet::new(), &crate::theme::current())
-                .0
-                .lines,
+            &build_project_lines(
+                project,
+                &ProvidersConfig::default(),
+                &HashSet::new(),
+                &crate::theme::current(),
+            )
+            .0
+            .lines,
         )
     }
 
@@ -2687,13 +2743,13 @@ mod tests {
         let shared = LifetimeUsage {
             by_provider: vec![
                 slice(FOREIGN_PROVIDER, RECORDED_COST),
-                slice(LIFETIME_MODEL, RECORDED_COST),
+                slice(&test_model().provider, RECORDED_COST),
             ],
             ..lifetime()
         };
         let texts = lifetime_texts(Some(&shared)).join("\n");
         assert!(texts.contains(PROVIDER_HEADING), "{texts}");
-        assert!(texts.contains(FOREIGN_PROVIDER), "{texts}");
+        assert!(texts.contains(&named(FOREIGN_PROVIDER)), "{texts}");
     }
 
     /// Every slice carries its own counters now, so a breakdown row scores its
@@ -2754,8 +2810,12 @@ mod tests {
             by_model: numbered(LIFETIME_MODEL, COLLAPSE_ABOVE),
             ..lifetime()
         };
-        let (Content { lines, .. }, toggles) =
-            build_lifetime_lines(Some(&usage), &HashSet::new(), &crate::theme::current());
+        let (Content { lines, .. }, toggles) = build_lifetime_lines(
+            Some(&usage),
+            &ProvidersConfig::default(),
+            &HashSet::new(),
+            &crate::theme::current(),
+        );
         let texts = line_texts(&lines).join("\n");
         assert!(toggles.is_empty(), "{NONE_HIDDEN}: {texts}");
         for index in 0..COLLAPSE_ABOVE {
@@ -2773,8 +2833,12 @@ mod tests {
             by_purpose: numbered(GOAL_PURPOSE, purposes),
             ..lifetime()
         };
-        let (Content { lines, .. }, toggles) =
-            build_lifetime_lines(Some(&usage), &HashSet::new(), &crate::theme::current());
+        let (Content { lines, .. }, toggles) = build_lifetime_lines(
+            Some(&usage),
+            &ProvidersConfig::default(),
+            &HashSet::new(),
+            &crate::theme::current(),
+        );
         let texts = line_texts(&lines).join("\n");
         assert!(toggles.is_empty(), "{PURPOSES_WHOLE}: {texts}");
         assert!(texts.contains(PURPOSE_HEADING), "{texts}");
@@ -2846,8 +2910,12 @@ mod tests {
         shown_models(&mut modal, &usage);
 
         modal.handle_key(EXPAND_KEY.to_key_event());
-        let (Content { lines, .. }, toggles) =
-            build_lifetime_lines(Some(&usage), &modal.expanded, &theme);
+        let (Content { lines, .. }, toggles) = build_lifetime_lines(
+            Some(&usage),
+            &ProvidersConfig::default(),
+            &modal.expanded,
+            &theme,
+        );
         assert_eq!(toggles.len(), 2);
         assert!(
             toggles
@@ -2988,6 +3056,7 @@ mod tests {
             project: None,
             provider_accounts: &[],
             warming: None,
+            providers: &ProvidersConfig::default(),
         };
         let rows = line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines);
 
@@ -3054,6 +3123,7 @@ mod tests {
             project: None,
             provider_accounts: &[],
             warming: None,
+            providers: &ProvidersConfig::default(),
         };
 
         let models = model_rows(&ctx);
@@ -3453,6 +3523,7 @@ mod tests {
             project: None,
             provider_accounts: &[],
             warming: None,
+            providers: &ProvidersConfig::default(),
         };
         line_texts(&build_lines(&ctx, None, &crate::theme::current()).0.lines)
     }
@@ -3495,10 +3566,12 @@ mod tests {
         if include_foreign {
             let own_provider = format!(
                 "{PREFIX}{:<MODEL_COL_MIN$}  {FOLDED_BUCKET_VALUES}",
-                model.provider,
+                named(&model.provider),
             );
-            let foreign_provider =
-                format!("{PREFIX}{FOREIGN_PROVIDER:<MODEL_COL_MIN$}  {BUCKET_VALUES}");
+            let foreign_provider = format!(
+                "{PREFIX}{:<MODEL_COL_MIN$}  {BUCKET_VALUES}",
+                named(FOREIGN_PROVIDER)
+            );
             assert!(rows.contains(&own_provider), "{rows:?}");
             assert!(rows.contains(&foreign_provider), "{rows:?}");
         }
@@ -3666,7 +3739,7 @@ mod tests {
         // row it happened to see first.
         let own = shared[heading..]
             .iter()
-            .find(|text| text.contains(&*model.provider))
+            .find(|text| text.contains(&named(&model.provider)))
             .unwrap_or_else(|| panic!("no row for the session's provider: {shared:?}"));
         assert!(own.contains(FOLDED_TOKENS), "{own}");
         assert!(own.contains(FOLDED_RATE), "{own}");
@@ -3882,6 +3955,7 @@ mod tests {
             project,
             provider_accounts: &[],
             warming: None,
+            providers: &ProvidersConfig::default(),
         };
         terminal
             .draw(|f| {

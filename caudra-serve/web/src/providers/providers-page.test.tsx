@@ -67,7 +67,7 @@ const openEditor = async (kind: string) => {
 
 test.each(["own", "lend-only", "keyless", "signed_out", "hub_unreachable", "spent"])("this hub's provider tab counts %s accounts and distinct borrowers", async (kind) => {
   const cred = { ...PROVIDER.accounts[0]!, lend_only: kind === "lend-only", state: kind === "own" || kind === "lend-only" ? "low" : kind === "keyless" ? "signed_out" : kind }
-  const fleet = { provider: "custom", provider_account: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
+  const fleet = { provider: "custom", provider_name: "custom", provider_account: "work", kind: kind === "keyless" ? "keyless" : "subscription", lend_only: true, leasable: true, nodes: [NODE], readings: [], switch_below: 5, prefer_below: 20 }
   await mount(<ProvidersPage node={SELF_NODE} />, undefined, SELF_NODE, (path) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json({ provider_accounts: [fleet, { ...fleet, provider_account: "home" }], refreshing: false })
     if (path === providerAccountsPath(SELF_NODE)) return Response.json({ providers: [{ ...PROVIDER, provider: "custom", accounts: [cred, { ...cred, lend_only: false, hub_provider_account: "borrowed" }] }] })

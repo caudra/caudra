@@ -8,9 +8,10 @@ use agent_client_protocol_schema::v1::{
     SessionResumeCapabilities,
 };
 use caudra_agent::session::control::{ControlCapabilities, UnsupportedControl};
+use caudra_config::providers::ProvidersConfig;
 use caudra_providers::ThinkingConfig;
-use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::Model;
+use caudra_providers::provider::provider_display_name;
 use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
@@ -353,7 +354,11 @@ pub struct SessionSettings<'a> {
 /// that diffs the list sees only what changed.
 pub fn config_options(settings: &SessionSettings<'_>) -> Vec<SessionConfigOption> {
     let model = settings.model;
-    let mut options = vec![model_config_option(&model.spec(), settings.model_specs)];
+    let mut options = vec![model_config_option(
+        &model.spec(),
+        settings.model_specs,
+        &ProvidersConfig::load(),
+    )];
     options.extend(effort_config_option(model, settings.thinking));
     options.push(mode_config_option(settings.mode_id));
     options.push(permissions_config_option(settings.permission_mode));
@@ -369,7 +374,11 @@ pub fn config_options(settings: &SessionSettings<'_>) -> Vec<SessionConfigOption
 
 /// Grouped by provider, each value a `provider/model` spec. The current model
 /// is listed even when discovery has not reached it yet.
-pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOption {
+pub fn model_config_option(
+    current: &str,
+    specs: &[String],
+    providers: &ProvidersConfig,
+) -> SessionConfigOption {
     let listed = specs.iter().any(|spec| spec == current);
     let current_first = (!listed).then_some(current);
     let mut groups: Vec<SessionConfigSelectGroup> = Vec::new();
@@ -386,7 +395,7 @@ pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOpti
             Some(group) => group.options.push(option),
             None => groups.push(SessionConfigSelectGroup::new(
                 provider.to_owned(),
-                provider_name(provider),
+                provider_display_name(provider, providers),
                 vec![option],
             )),
         }
@@ -398,10 +407,6 @@ pub fn model_config_option(current: &str, specs: &[String]) -> SessionConfigOpti
 /// A `provider/model` spec's provider slug and model id.
 pub fn split_spec(spec: &str) -> (&str, &str) {
     spec.split_once(PROVIDER_SEPARATOR).unwrap_or(("", spec))
-}
-
-fn provider_name(slug: &str) -> &str {
-    ManifestRegistry::for_slug(slug).map_or(slug, |manifest| manifest.display_name)
 }
 
 /// The levels the TUI's thinking picker offers on `model`, on the one that
@@ -482,6 +487,7 @@ pub fn permission_mode(value: &str) -> Option<PermissionMode> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::providers::{Protocol, ProviderDef};
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -855,7 +861,44 @@ mod tests {
     ]) ; "unlisted_model_leads_its_provider")]
     fn models_are_grouped_by_provider(current: &str, expected: Value) {
         let specs = [OFFLINE_SPEC, FAST_SPEC, SELECTED_SPEC].map(str::to_owned);
-        let option = model_config_option(current, &specs);
+        let option = model_config_option(current, &specs, &ProvidersConfig::default());
         assert_eq!(groups(&option), expected);
+    }
+
+    #[test]
+    fn a_group_shows_the_providers_display_name() {
+        const CUSTOM: &str = "ninfer-4090";
+        const CUSTOM_SPEC: &str = "ninfer-4090/served";
+        const CUSTOM_NAME: &str = "Ninfer 4090";
+        const CUSTOM_URL: &str = "http://localhost:9000/v1";
+        const RENAMED_BUILTIN: &str = "Work Anthropic";
+        let mut providers = ProvidersConfig::default();
+        providers.upsert(
+            CUSTOM.to_owned(),
+            ProviderDef {
+                display_name: Some(CUSTOM_NAME.to_owned()),
+                protocol: Some(Protocol::Openai),
+                base_url: Some(CUSTOM_URL.to_owned()),
+                ..ProviderDef::default()
+            },
+        );
+        providers.upsert(
+            split_spec(FAST_SPEC).0.to_owned(),
+            ProviderDef {
+                display_name: Some(RENAMED_BUILTIN.to_owned()),
+                ..ProviderDef::default()
+            },
+        );
+        let specs = [CUSTOM_SPEC, FAST_SPEC].map(str::to_owned);
+
+        let option = model_config_option(FAST_SPEC, &specs, &providers);
+
+        let names: Vec<String> = serde_json::to_value(&option).unwrap()["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, [CUSTOM_NAME, RENAMED_BUILTIN]);
     }
 }

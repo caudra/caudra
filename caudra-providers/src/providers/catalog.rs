@@ -459,6 +459,15 @@ pub fn catalog_provider(provider_id: &str) -> Option<ProviderData> {
     current().catalog.providers.get(provider_id).cloned()
 }
 
+/// [`catalog_provider`]'s name alone, without copying its models.
+pub fn catalog_display_name(provider_id: &str) -> Option<String> {
+    current()
+        .catalog
+        .providers
+        .get(provider_id)
+        .map(|provider| provider.display_name.clone())
+}
+
 pub fn available(slug: &str) -> bool {
     let Some(data) = catalog_provider(slug) else {
         return false;

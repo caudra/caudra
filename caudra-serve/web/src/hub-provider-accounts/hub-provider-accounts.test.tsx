@@ -35,7 +35,7 @@ const NOTICE_STATUS = 409
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
 const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 const FLEET: FleetHubProviderAccount[] = [{
-  provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
+  provider: "anthropic", provider_name: "Anthropic", provider_account: "work", kind: "subscription", leasable: true, nodes: [GPU, NAS], ...THRESHOLDS,
   readings: [{ node: GPU, ...READING }, { node: NAS, ...READING, windows: [{ label: "5h", used_percent: 70 }] }],
 }]
 const fleetReply = (providerAccounts: FleetHubProviderAccount[], refreshing = false) => ({ provider_accounts: providerAccounts, refreshing })
@@ -43,9 +43,9 @@ const LISTING: HubProviderAccountsReply = {
   revision: "3",
   managed: true,
   provider_accounts: [
-    { provider: "anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
-    { provider: "openai", provider_account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
-    { provider: "copilot", provider_account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
+    { provider: "anthropic", provider_name: "Anthropic", provider_account: "work", kind: "subscription", leasable: true, assigned: false, shared_with: 1, ...THRESHOLDS },
+    { provider: "openai", provider_name: "OpenAI", provider_account: "key", kind: "api_key", leasable: true, assigned: true, shared_with: 0, usage: { node: GPU, ...READING }, ...THRESHOLDS },
+    { provider: "copilot", provider_name: "GitHub Copilot", provider_account: "github", kind: "subscription", leasable: false, assigned: false, shared_with: 0, ...THRESHOLDS },
   ],
 }
 const CHOICES: LoginChoice[] = [
@@ -150,6 +150,15 @@ test("the vault lists each node's quota reading on its own line, never added up"
   expect(readings[0]).toContain("40% used")
   expect(readings[1]).toContain("70% used")
   expect(testId("hub-provider-account")?.textContent).toContain(usedBy(null, ["gpu"]))
+})
+
+test("the vault names a provider as the hub does, not by its slug", async () => {
+  const custom = { ...FLEET[0]!, provider: "ninfer-4090", provider_name: "Ninfer 4090", kind: "api_key" as const }
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([custom])) : undefined))
+
+  const section = document.querySelector(`section[aria-label="${custom.provider_name}"]`)
+  expect(section?.querySelector("h2")?.textContent).toBe(custom.provider_name)
+  expect(document.querySelector(`section[aria-label="${custom.provider}"]`)).toBeNull()
 })
 
 test("the vault marks an account the hub only lends, and leaves the rest unmarked", async () => {
@@ -407,8 +416,8 @@ test("a keyless account saves as keyless, apart from a key stored under the same
   const listing: HubProviderAccountsReply = {
     ...LISTING,
     provider_accounts: [
-      { provider: "ninfer", provider_account: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
-      { provider: "ninfer", provider_account: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
+      { provider: "ninfer", provider_name: "Ninfer", provider_account: "default", kind: "keyless", leasable: true, assigned: true, shared_with: 0, ...THRESHOLDS },
+      { provider: "ninfer", provider_name: "Ninfer", provider_account: "default", kind: "api_key", leasable: true, assigned: false, shared_with: 0, ...THRESHOLDS },
     ],
   }
   const { sent } = await mount(<NodeHubProviderAccounts node={GPU} />, ({ path }) => (path === hubProviderAccountsPath(GPU) ? Response.json(listing) : undefined))
@@ -494,14 +503,14 @@ test.each([
   { leasable: false, shown: NEVER_LENT_DETAIL },
   { leasable: true, shown: COPILOT_REVOKE_NOTE },
 ])("the vault says whether it lends a Copilot account (lendable: $leasable)", async ({ leasable, shown }) => {
-  const copilot: FleetHubProviderAccount = { provider: "copilot", provider_account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
+  const copilot: FleetHubProviderAccount = { provider: "copilot", provider_name: "GitHub Copilot", provider_account: "github", kind: "subscription", leasable, nodes: [], readings: [], ...THRESHOLDS }
   await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([copilot])) : undefined))
 
   expect(testId("hub-provider-account")?.textContent).toContain(shown)
 })
 
 test("the vault says why it keeps a custom provider's definition to itself", async () => {
-  const gateway: FleetHubProviderAccount = { provider: "gateway", provider_account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [GPU], readings: [], ...THRESHOLDS }
+  const gateway: FleetHubProviderAccount = { provider: "gateway", provider_name: "Gateway", provider_account: "work", kind: "api_key", leasable: false, unlendable: "reference", nodes: [GPU], readings: [], ...THRESHOLDS }
   await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([gateway])) : undefined))
 
   expect(testId("hub-provider-account")?.textContent).toContain(unlendableDetail("reference"))
@@ -580,7 +589,7 @@ test("a custom provider is added with its key saved as an account, after the for
 })
 
 test("an account of a custom provider shows where it sends, and the node's page says why the node refused it", async () => {
-  const custom = { provider: "ninfer", provider_account: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
+  const custom = { provider: "ninfer", provider_name: "Ninfer", provider_account: "default", kind: "keyless", leasable: true, ...THRESHOLDS, base_url: CUSTOM_URL } as const
   await mount(<NodeHubProviderAccounts node={GPU} />, ({ path }) => (path === hubProviderAccountsPath(GPU)
     ? Response.json({ ...LISTING, provider_accounts: [{ ...custom, assigned: true, shared_with: 0 }], refused: [{ slug: "ninfer", code: "slug_taken" }] })
     : undefined))

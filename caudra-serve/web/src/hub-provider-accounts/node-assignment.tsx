@@ -12,7 +12,7 @@ import { ReadingLines } from "#web/hub-provider-accounts/providers-page"
 import { DISCARD, unsaved } from "#web/settings/save-words"
 import { useNodeHubProviderAccounts, type LendingForm } from "@/headless/use-hub-provider-accounts"
 import type { ListedHubProviderAccount } from "@/hub-provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, isCopilot, KIND_LABELS, NEVER_LENT, providerName, refusedBecause, sendsTo, sharedWith, unlendableDetail } from "@/hub-provider-accounts/text"
+import { COPILOT_REVOKE_NOTE, isCopilot, KIND_LABELS, NEVER_LENT, refusedBecause, sendsTo, sharedWith, unlendableDetail } from "@/hub-provider-accounts/text"
 import type { NodeId } from "@/lib/node"
 
 export const HUB_PROVIDER_ACCOUNTS_SECTION = "Hub accounts"
@@ -83,7 +83,7 @@ function AssignmentRow({ providerAccount, chosen, offered, toggle }: { providerA
       <Checkbox id={id} checked={chosen} disabled={!chosen && !offered} onCheckedChange={(checked) => toggle(checked === true)} className="mt-0.5 pointer-coarse:mt-0" data-provider-account={`${providerAccount.provider}/${providerAccount.provider_account}`} />
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <Label htmlFor={id} className="font-medium break-words">{providerName(providerAccount.provider)} · {providerAccount.provider_account}</Label>
+          <Label htmlFor={id} className="font-medium break-words">{providerAccount.provider_name} · {providerAccount.provider_account}</Label>
           <StatusPill size="sm" label={KIND_LABELS[providerAccount.kind]} />
           {!providerAccount.leasable && <StatusPill size="sm" tone="warn" label={NEVER_LENT} />}
         </div>

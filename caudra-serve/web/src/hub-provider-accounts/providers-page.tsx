@@ -17,7 +17,7 @@ import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-account
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubProviderAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, providerName, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -138,7 +138,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
   const manage = (providerAccount.leasable || providerAccount.nodes.length > 0 || managed || hubSide?.changeable) && (
     <ManageNodes
       resource={{ kind: "provider_account", provider: providerAccount.provider, provider_account: providerAccount.provider_account, keyless: providerAccount.kind === "keyless" }}
-      name={`${providerName(providerAccount.provider)} · ${providerAccount.provider_account}`}
+      name={`${providerAccount.provider_name} · ${providerAccount.provider_account}`}
       lendable={providerAccount.leasable}
       unlendable={refusal}
       hub={hubSide && { ...hubSide, ...HUB_PROVIDER_ACCOUNT_WORDS }}
@@ -228,7 +228,7 @@ export function HubProvidersPage() {
     reloadOwn()
   }, [reload, reloadOwn])
   const label = useNodeLabel()
-  const providers = [...new Set(providerAccounts?.map((providerAccount) => providerAccount.provider))]
+  const providers = new Map(providerAccounts?.map((providerAccount) => [providerAccount.provider, providerAccount.provider_name]))
   return (
     <>
       <PageHeader
@@ -251,9 +251,9 @@ export function HubProvidersPage() {
       {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
       {providerAccounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_PROVIDER_ACCOUNTS}</p>}
       {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
-      {providers.map((provider) => (
-        <section key={provider} aria-label={providerName(provider)} className="flex flex-col gap-2">
-          <h2 className="font-medium">{providerName(provider)}</h2>
+      {[...providers].map(([provider, name]) => (
+        <section key={provider} aria-label={name} className="flex flex-col gap-2">
+          <h2 className="font-medium">{name}</h2>
           <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
           <ul className="flex flex-col gap-2">
             {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} />)}

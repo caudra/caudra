@@ -637,6 +637,24 @@ pub fn provider_available(slug: &str) -> bool {
     provider_for_slug(slug, Timeouts::default()).is_ok()
 }
 
+/// The name the user knows `slug` by: the `display_name` that `config`
+/// gives it, which a hub-defined provider takes from the hub, else the
+/// built-in, dynamic or catalog provider's own name, else the slug.
+pub fn provider_display_name(slug: &str, config: &ProvidersConfig) -> String {
+    if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
+        return name.clone();
+    }
+    if let Ok(kind) = ProviderKind::from_str(slug) {
+        return kind.display_name().to_owned();
+    }
+    if let Some(name) = dynamic::display_name(slug) {
+        return name.to_owned();
+    }
+    catalog::catalog_display_name(slug)
+        .or_else(|| builtin_provider(slug).map(|builtin| builtin.display_name.to_owned()))
+        .unwrap_or_else(|| slug.to_owned())
+}
+
 /// The curated default for `purpose` of each signed-in provider in [`PROVIDER_PRIORITY`] that
 /// `policy` allows, in that order. Only a table's declared default qualifies, so a premium model
 /// beside it, such as Fable, is never picked for a user who did not name it.
@@ -1041,7 +1059,7 @@ pub async fn fetch_all_models(
 mod tests {
     use std::future::pending;
 
-    use caudra_config::providers::ModelPurpose;
+    use caudra_config::providers::{ModelPurpose, Protocol, ProviderDef};
     use caudra_storage::StateClass;
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use tempfile::TempDir;
@@ -1108,6 +1126,33 @@ mod tests {
         assert_eq!(model.spec(), spec);
         assert_eq!(model.supports_vision(), vision);
         assert_eq!(model.supports_thinking(), thinking);
+    }
+
+    const CUSTOM_SLUG: &str = "ninfer-4090";
+    const CUSTOM_NAME: &str = "Ninfer 4090";
+    const CUSTOM_URL: &str = "http://localhost:9000/v1";
+    const BUILTIN_SLUG: &str = "anthropic";
+    const BUILTIN_NAME: &str = ProviderKind::Anthropic.display_name();
+    const RENAMED_BUILTIN: &str = "Work Anthropic";
+
+    fn named(display_name: Option<&str>) -> ProviderDef {
+        ProviderDef {
+            display_name: display_name.map(str::to_owned),
+            protocol: Some(Protocol::Openai),
+            base_url: Some(CUSTOM_URL.to_owned()),
+            ..ProviderDef::default()
+        }
+    }
+
+    #[test_case(CUSTOM_SLUG, Some(CUSTOM_NAME), CUSTOM_NAME ; "custom_over_an_openai_base")]
+    #[test_case(CUSTOM_SLUG, None, CUSTOM_SLUG ; "unnamed_custom_shows_its_slug")]
+    #[test_case(BUILTIN_SLUG, Some(RENAMED_BUILTIN), RENAMED_BUILTIN ; "builtin_override")]
+    #[test_case(BUILTIN_SLUG, None, BUILTIN_NAME ; "builtin_own_name")]
+    fn a_provider_shows_its_display_name(slug: &str, display_name: Option<&str>, expected: &str) {
+        let mut config = ProvidersConfig::default();
+        config.upsert(slug.to_owned(), named(display_name));
+
+        assert_eq!(provider_display_name(slug, &config), expected);
     }
 
     #[test_case("openai/gpt-6.1-sol", Some("medium") ; "setup_model_gets_medium")]
