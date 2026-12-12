@@ -45,6 +45,7 @@ test("a renamed account keeps its pin, usage and lending under the new name", as
   const hub = await runtime()
   const machine = await nodeMachine(hub, `rename-${info.project.name}`)
   const label = `rename box ${info.project.name}`
+  const name = `E2E rename ${info.project.name}`
   const file = join(hub.env.XDG_CONFIG_HOME!, hub.env.CAUDRA_NAMESPACE!, "providers.toml")
   const original = await readFile(file, "utf8")
   let box: ChildProcess | undefined
@@ -57,7 +58,7 @@ test("a renamed account keeps its pin, usage and lending under the new name", as
 
     await page.goto("/hub/providers")
     await page.getByTestId("hub-add-provider").click()
-    await page.getByTestId("provider-name").fill(`E2E rename ${info.project.name}`)
+    await page.getByTestId("provider-name").fill(name)
     await page.getByTestId("provider-base-url").fill("https://gateway.example.com/v1")
     await page.getByTestId("provider-models").fill("example-model")
     await page.getByTestId("provider-key").fill("e2e-rename-test-key")
@@ -90,8 +91,8 @@ test("a renamed account keeps its pin, usage and lending under the new name", as
 
     await page.goto(USAGE)
     const legend = page.getByRole("main").getByTestId("usage-time-chart").getByTestId("usage-chart-legend").getByRole("button")
-    await expect(legend.filter({ hasText: `${slug}/${TEAM}` })).toHaveCount(1)
-    await expect(legend.filter({ hasText: `${slug}/${from}` })).toHaveCount(0)
+    await expect(legend.filter({ hasText: `${name} · ${TEAM}` })).toHaveCount(1)
+    await expect(legend.filter({ hasText: `${name} · ${from}` })).toHaveCount(0)
 
     await page.goto(`/nodes/${linked.id}/providers`)
     await expect(page.locator(`[data-provider-account="${slug}/${TEAM}"]`)).toBeChecked()
