@@ -297,6 +297,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
                 api_key_env: None,
                 allow_http: Some(true),
                 images: None,
+                usage_provider: None,
             },
         );
         providers

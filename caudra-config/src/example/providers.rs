@@ -298,6 +298,7 @@ mod tests {
             api_key_env: Some(TEXT.into()),
             allow_http: Some(true),
             images: Some(true),
+            usage_provider: Some(TEXT.into()),
         };
         let embedding_endpoint = EmbeddingEndpointDef {
             protocol: EmbeddingProtocol::OpenAI,
@@ -306,6 +307,7 @@ mod tests {
             dimensions: Some(NUMBER),
             api_key_env: Some(TEXT.into()),
             allow_http: Some(true),
+            usage_provider: Some(TEXT.into()),
         };
         let image_endpoint = ImageEndpointDef {
             wire: ImageWire::Openai,
@@ -313,6 +315,7 @@ mod tests {
             api_key_env: Some(TEXT.into()),
             allow_http: Some(true),
             models: vec![TEXT.into()],
+            usage_provider: Some(TEXT.into()),
         };
         let classes = ModelPurpose::CLASSES.map(|purpose| purpose.to_string());
         assert_eq!(names(PROVIDER), keys(provider));

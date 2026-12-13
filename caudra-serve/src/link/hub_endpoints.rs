@@ -673,6 +673,7 @@ mod tests {
             api_key_env: None,
             allow_http: None,
             images: None,
+            usage_provider: None,
         };
         let shape = Shape {
             model: MODEL.to_owned(),

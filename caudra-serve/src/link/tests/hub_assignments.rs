@@ -621,6 +621,7 @@ fn an_endpoint_lent_without_its_key_stays_keyless() {
         dimensions: None,
         api_key_env: None,
         allow_http: None,
+        usage_provider: None,
     };
     file.upsert_endpoint(EMBEDDING, &definition).unwrap();
     file.save().unwrap();

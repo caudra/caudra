@@ -149,6 +149,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
     }
 

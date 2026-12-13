@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::named_endpoint::{self, BaseUrlError, INVALID_BASE_URL_MESSAGE, is_env_name};
+use crate::named_endpoint::{
+    self, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
+};
 use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 /// The `providers.toml` table holding named image endpoints.
@@ -143,6 +145,32 @@ impl ImageBackendPreset {
     pub fn find(name: &str) -> Option<&'static Self> {
         IMAGE_BACKENDS.iter().find(|preset| preset.name == name)
     }
+
+    /// The built-in backend an endpoint speaking `wire` at `base_url`
+    /// reaches.
+    pub fn serving(wire: ImageWire, base_url: &str) -> Option<&'static Self> {
+        let destination = Destination {
+            protocol: wire.as_str(),
+            base_url,
+        };
+        IMAGE_BACKENDS.iter().find(|preset| {
+            Destination {
+                protocol: preset.wire.as_str(),
+                base_url: preset.base_url,
+            }
+            .same_as(&destination)
+        })
+    }
+
+    /// The chat provider whose credential the backend signs in with, which
+    /// its spend counts under.
+    pub const fn usage_provider(&self) -> Option<&'static str> {
+        match self.credential {
+            ImageCredential::Subscription { provider }
+            | ImageCredential::ProviderKey { provider } => Some(provider),
+            ImageCredential::OwnKey { .. } => None,
+        }
+    }
 }
 
 /// An image model as `<backend>/<model>`. The model id may itself hold
@@ -252,6 +280,8 @@ pub struct ImageEndpointDef {
     /// Model ids the Images page offers for this endpoint, its default first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_provider: Option<String>,
 }
 
 /// A resolved, validated `[images.<name>]` endpoint.
@@ -353,6 +383,7 @@ impl ImageEndpoint {
             description: "Model ids the Images page of `/model` offers for this endpoint, its default first.",
             ..ConfigField::GLOBAL
         },
+        USAGE_PROVIDER_FIELD,
     ];
 }
 
@@ -368,8 +399,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        API_KEY_ENV_MESSAGE, IMAGE_BACKENDS, ImageEndpointDef, ImageEndpointError, ImageSpec,
-        ImageWire, PLAIN_HTTP_MESSAGE,
+        API_KEY_ENV_MESSAGE, IMAGE_BACKENDS, ImageBackendPreset, ImageEndpointDef,
+        ImageEndpointError, ImageSpec, ImageWire, PLAIN_HTTP_MESSAGE,
     };
 
     const TOGETHER: &str = "https://api.together.xyz/v1";
@@ -381,6 +412,7 @@ mod tests {
             api_key_env: None,
             allow_http: None,
             models: Vec::new(),
+            usage_provider: None,
         }
     }
 
@@ -441,5 +473,27 @@ mod tests {
         endpoint.api_key_env = Some("sk-live-123".into());
         let error = endpoint.resolve("together").unwrap_err();
         assert!(error.to_string().contains(API_KEY_ENV_MESSAGE), "{error}");
+    }
+
+    #[test_case("chatgpt", Some("openai") ; "subscription")]
+    #[test_case("google", Some("google") ; "provider_key")]
+    #[test_case("bfl", None ; "own_key")]
+    fn a_backend_counts_under_the_provider_it_signs_in_with(name: &str, provider: Option<&str>) {
+        let backend = ImageBackendPreset::find(name).unwrap();
+        assert_eq!(backend.usage_provider(), provider);
+    }
+
+    #[test_case(ImageWire::Openai, "https://api.openai.com/v1/", Some("openai") ; "openai")]
+    #[test_case(ImageWire::Openai, TOGETHER, None ; "unknown_server")]
+    #[test_case(ImageWire::Gemini, "https://api.openai.com/v1", None ; "other_wire")]
+    fn an_endpoint_at_a_backend_address_is_that_backend(
+        wire: ImageWire,
+        base_url: &str,
+        backend: Option<&str>,
+    ) {
+        assert_eq!(
+            ImageBackendPreset::serving(wire, base_url).map(|preset| preset.name),
+            backend
+        );
     }
 }

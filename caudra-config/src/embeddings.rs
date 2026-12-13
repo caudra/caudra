@@ -7,7 +7,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::named_endpoint::{
-    self, ApiKey, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key,
+    self, ApiKey, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD,
+    is_env_name, resolve_api_key,
 };
 use crate::{ConfigField, ConfigValue};
 
@@ -70,6 +71,8 @@ pub struct EmbeddingPreset {
     pub key_url: Option<&'static str>,
     /// Whether the server takes `dimensions`, so a form offers a width.
     pub takes_dimensions: bool,
+    /// The provider whose usage the endpoint's spend counts under.
+    pub usage_provider: Option<&'static str>,
 }
 
 pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
@@ -82,6 +85,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: Some(OPENAI_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
         takes_dimensions: true,
+        usage_provider: Some("openai"),
     },
     EmbeddingPreset {
         name: "gemini",
@@ -92,6 +96,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: Some("GEMINI_API_KEY"),
         key_url: Some("https://aistudio.google.com/apikey"),
         takes_dimensions: true,
+        usage_provider: Some("google"),
     },
     EmbeddingPreset {
         name: "mistral",
@@ -102,6 +107,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: Some("MISTRAL_API_KEY"),
         key_url: Some("https://console.mistral.ai"),
         takes_dimensions: true,
+        usage_provider: Some("mistral"),
     },
     EmbeddingPreset {
         name: "voyage",
@@ -112,6 +118,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: Some("VOYAGE_API_KEY"),
         key_url: Some("https://docs.voyageai.com/docs/api-key-and-installation"),
         takes_dimensions: false,
+        usage_provider: None,
     },
     EmbeddingPreset {
         name: "jina",
@@ -122,6 +129,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: Some("JINA_API_KEY"),
         key_url: Some("https://jina.ai/api-dashboard/key-manager"),
         takes_dimensions: true,
+        usage_provider: None,
     },
     EmbeddingPreset {
         name: "ollama",
@@ -132,12 +140,29 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         api_key_env: None,
         key_url: None,
         takes_dimensions: true,
+        usage_provider: Some("ollama"),
     },
 ];
 
 impl EmbeddingPreset {
     pub fn find(name: &str) -> Option<&'static Self> {
         EMBEDDING_PRESETS.iter().find(|preset| preset.name == name)
+    }
+
+    /// The preset whose server an endpoint speaking `protocol` at
+    /// `base_url` reaches.
+    pub fn serving(protocol: EmbeddingProtocol, base_url: &str) -> Option<&'static Self> {
+        let destination = Destination {
+            protocol: protocol.as_str(),
+            base_url,
+        };
+        EMBEDDING_PRESETS.iter().find(|preset| {
+            Destination {
+                protocol: preset.protocol.as_str(),
+                base_url: preset.base_url,
+            }
+            .same_as(&destination)
+        })
     }
 
     pub fn def(&self) -> EmbeddingEndpointDef {
@@ -148,6 +173,7 @@ impl EmbeddingPreset {
             dimensions: None,
             api_key_env: self.api_key_env.map(Into::into),
             allow_http: None,
+            usage_provider: None,
         }
     }
 }
@@ -182,6 +208,8 @@ pub struct EmbeddingEndpointDef {
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_provider: Option<String>,
 }
 
 /// A resolved, validated embedding endpoint.
@@ -349,6 +377,7 @@ impl EmbeddingEndpoint {
             description: "Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel.",
             ..ConfigField::GLOBAL
         },
+        USAGE_PROVIDER_FIELD,
     ];
 
     /// The URL requests go to: `base_url` with the protocol's path appended.
@@ -422,6 +451,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
     }
 
@@ -525,5 +555,17 @@ mod tests {
         let endpoint = def(OPENAI_BASE).resolve(NAME).unwrap();
         let error = endpoint.api_key(Some(String::new())).unwrap_err();
         assert_eq!(message(error), INVALID_CREDENTIAL_MESSAGE);
+    }
+
+    #[test_case("https://generativelanguage.googleapis.com/v1beta/openai", Some("google") ; "gemini")]
+    #[test_case(OPENAI_BASE, Some("openai") ; "openai")]
+    #[test_case("https://api.voyageai.com/v1", None ; "voyage_has_no_provider")]
+    #[test_case("http://127.0.0.1:9000/v1", None ; "own_server")]
+    fn a_preset_names_the_provider_its_spend_counts_under(base_url: &str, provider: Option<&str>) {
+        assert_eq!(
+            EmbeddingPreset::serving(EmbeddingProtocol::OpenAI, base_url)
+                .and_then(|preset| preset.usage_provider),
+            provider
+        );
     }
 }

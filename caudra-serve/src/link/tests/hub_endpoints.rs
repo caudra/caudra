@@ -147,6 +147,7 @@ fn move_keyed(rig: &Rig) {
         api_key_env: None,
         allow_http: None,
         images: None,
+        usage_provider: None,
     };
     file.upsert_endpoint(KEYED, &moved).unwrap();
     file.save().unwrap();
@@ -175,6 +176,7 @@ fn write_endpoints(rig: &Rig) {
         api_key_env: None,
         allow_http: None,
         images: None,
+        usage_provider: None,
     };
     let keyless = EmbeddingEndpointDef {
         protocol: EmbeddingProtocol::OpenAI,
@@ -183,6 +185,7 @@ fn write_endpoints(rig: &Rig) {
         dimensions: None,
         api_key_env: None,
         allow_http: None,
+        usage_provider: None,
     };
     file.upsert_endpoint(KEYED, &keyed).unwrap();
     file.upsert_endpoint(KEYLESS, &keyless).unwrap();
@@ -405,6 +408,7 @@ fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
             api_key_env: Some(variable.to_owned()),
             allow_http: None,
             images: None,
+            usage_provider: None,
         };
         file.upsert_endpoint(name, &def).unwrap();
     }
@@ -671,6 +675,7 @@ fn write_keyless(names: &[&str]) {
             api_key_env: None,
             allow_http: None,
             images: None,
+            usage_provider: None,
         };
         file.upsert_endpoint(name, &def).unwrap();
     }

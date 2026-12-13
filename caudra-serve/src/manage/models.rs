@@ -1158,6 +1158,7 @@ fn decision_def(
         ),
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
+        usage_provider: None,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
@@ -1186,6 +1187,7 @@ fn embedding_def(
             |existing| existing.api_key_env.clone(),
         ),
         allow_http: None,
+        usage_provider: None,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
@@ -2138,6 +2140,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         };
         let mut endpoint = def.resolve(LENT).unwrap();
         endpoint.lent = true;
@@ -2195,6 +2198,7 @@ mod tests {
                 dimensions: None,
                 api_key_env: None,
                 allow_http: None,
+                usage_provider: None,
             }
             .resolve(LENT)
             .unwrap();
@@ -2235,6 +2239,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2278,6 +2283,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: Some(true),
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2324,6 +2330,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: Some(true),
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2515,6 +2522,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
