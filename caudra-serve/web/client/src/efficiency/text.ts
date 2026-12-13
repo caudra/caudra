@@ -74,6 +74,8 @@ export const OUTCOME_LABELS = { confirmed: "Succeeded", silent: "Succeeded (sile
 const plural = (n: number, one: string, many: string) => `${formatCount(n)} ${n === 1 ? one : many}`
 
 export const unpricedTasks = (n: number) => `${plural(n, "task has", "tasks have")} a request with no known price and ${n === 1 ? "is" : "are"} left out of cost.`
+export const reasoningEstimated = (n: number) => `For ${plural(n, "task", "tasks")}, the provider counted reasoning as output, so reasoning is estimated as the output beyond the visible text and tool calls.`
+export const reasoningUnknown = (n: number) => `${plural(n, "task", "tasks")} recorded before reasoning was estimated ${n === 1 ? "is" : "are"} left out of reasoning.`
 export const mixedLeftOut = (n: number) => `${plural(n, "task", "tasks")} used several models and ${n === 1 ? "is" : "are"} left out.`
 export const truncated = (label: string) => `${label} had more than ${MAX_TASK_ROWS.toLocaleString("en")} tasks in this range. Only the newest count.`
 export const succeededSplit = (confirmed: number, silent: number) => `${formatCount(confirmed)} confirmed, ${formatCount(silent)} silent`

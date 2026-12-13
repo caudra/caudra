@@ -12,14 +12,14 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use caudra_config::FILE_WRITE_TOOLS;
-use caudra_providers::Billing;
+use caudra_providers::{Billing, ContentBlock, Message};
 use caudra_storage::StateDir;
 use caudra_storage::deferred::{self, DeferredRow};
 use caudra_storage::efficiency::{ModelUse, TurnEnd, TurnOrigin, TurnRecord, UsagePurpose};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::usage_ledger::LedgerPurpose;
 
-use crate::speed::now_ms;
+use crate::speed::{DEFAULT_BYTES_PER_TOKEN, SpeedModels, hidden_tokens, now_ms};
 use crate::types::{AgentEvent, DoneReason, SubagentEnd, TurnCompleteEvent};
 
 static RECORDER: OnceLock<StateDir> = OnceLock::new();
@@ -52,6 +52,44 @@ pub fn recording() -> bool {
 #[cfg(test)]
 pub(crate) fn take_recorded() -> Vec<TurnRecord> {
     RECORDED.with(|recorded| recorded.take())
+}
+
+/// The reasoning `turn` reported, or, when it reasoned yet counted that only
+/// as output, as Anthropic's models do, its output past the visible text and
+/// tool calls; and whether it was estimated.
+fn reasoning_of(turn: &TurnCompleteEvent) -> (u64, bool) {
+    let reasoned = turn.message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+        )
+    });
+    if turn.usage.reasoning > 0 || !reasoned {
+        return (turn.usage.reasoning, false);
+    }
+    let bytes_per_token = SpeedModels::installed().map_or(DEFAULT_BYTES_PER_TOKEN, |models| {
+        models.bytes_per_token(&turn.provider, &turn.model)
+    });
+    let hidden = hidden_tokens(
+        turn.usage.output,
+        visible_bytes(&turn.message),
+        bytes_per_token,
+    );
+    (hidden, true)
+}
+
+/// Bytes of the text and tool calls `message` shows, counted as the speed
+/// models count those a response streams.
+fn visible_bytes(message: &Message) -> u64 {
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.len(),
+            ContentBlock::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
+            _ => 0,
+        } as u64)
+        .sum()
 }
 
 /// Counts what one open turn spends, request by request.
@@ -136,6 +174,7 @@ impl TurnMeter {
                 cache_write: 0,
                 output: 0,
                 reasoning: 0,
+                reasoning_estimated: Some(false),
                 cost: 0.0,
                 unpriced: 0,
             });
@@ -147,7 +186,9 @@ impl TurnMeter {
         used.cache_read += turn.usage.cache_read;
         used.cache_write += turn.usage.cache_creation;
         used.output += turn.usage.output;
-        used.reasoning += turn.usage.reasoning;
+        let (reasoning, estimated) = reasoning_of(turn);
+        used.reasoning += reasoning;
+        used.reasoning_estimated = used.reasoning_estimated.map(|before| before || estimated);
         match turn.cost {
             Some(cost) => used.cost += cost,
             None => used.unpriced += 1,
@@ -195,5 +236,93 @@ pub fn subagent_end(end: &SubagentEnd) -> TurnEnd {
         SubagentEnd::Completed { .. } => TurnEnd::Finished,
         SubagentEnd::Failed { .. } => TurnEnd::Failed,
         SubagentEnd::Cancelled { .. } => TurnEnd::Cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_providers::TokenUsage;
+    use test_case::test_case;
+
+    use super::*;
+
+    const OUTPUT: u64 = 1_000;
+    const REPORTED: u64 = 300;
+    const ANSWER: &str = "The fix moves the lock out of the loop, so each pass takes it once.";
+    const TOOL: &str = "edit";
+    const TOOL_INPUT: &str = r#"{"path":"src/lib.rs"}"#;
+    const THOUGHT: &str = "Weighing where the lock belongs.";
+    const MODEL: &str = "claude-opus-5-5";
+    const PROVIDER: &str = "anthropic";
+    const CONTEXT_WINDOW: u32 = 200_000;
+
+    fn thought() -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: THOUGHT.to_owned(),
+            signature: None,
+            duration_ms: None,
+            interrupted: false,
+            responses: None,
+        }
+    }
+
+    fn answer() -> ContentBlock {
+        ContentBlock::Text {
+            text: ANSWER.to_owned(),
+        }
+    }
+
+    fn call() -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: TOOL.to_owned(),
+            name: TOOL.to_owned(),
+            input: serde_json::from_str(TOOL_INPUT).unwrap(),
+            thought_signature: None,
+        }
+    }
+
+    fn redacted() -> ContentBlock {
+        ContentBlock::RedactedThinking {
+            data: THOUGHT.to_owned(),
+        }
+    }
+
+    fn completed(content: Vec<ContentBlock>, reasoning: u64) -> TurnCompleteEvent {
+        TurnCompleteEvent {
+            message: Message {
+                content,
+                ..Message::default()
+            },
+            usage: TokenUsage {
+                output: OUTPUT,
+                reasoning,
+                ..TokenUsage::default()
+            },
+            model: MODEL.to_owned(),
+            provider: PROVIDER.to_owned(),
+            purpose: LedgerPurpose::Chat,
+            interrupted: false,
+            cost: None,
+            billing: Billing::Api,
+            provider_account: None,
+            context_size: None,
+            context_window: CONTEXT_WINDOW,
+        }
+    }
+
+    fn hidden_past(visible_bytes: usize) -> u64 {
+        OUTPUT - (visible_bytes as f64 / DEFAULT_BYTES_PER_TOKEN).round() as u64
+    }
+
+    #[test_case(vec![thought(), answer()], REPORTED, (REPORTED, false) ; "reported_reasoning_stands")]
+    #[test_case(vec![answer()], 0, (0, false) ; "a_reply_without_reasoning_reasoned_nothing")]
+    #[test_case(vec![thought(), answer()], 0, (hidden_past(ANSWER.len()), true) ; "unreported_reasoning_is_the_output_past_the_answer")]
+    #[test_case(vec![redacted(), call()], 0, (hidden_past(TOOL.len() + TOOL_INPUT.len()), true) ; "redacted_reasoning_before_a_tool_call")]
+    fn reasoning_is_reported_or_estimated_from_the_visible_output(
+        content: Vec<ContentBlock>,
+        reported: u64,
+        expected: (u64, bool),
+    ) {
+        assert_eq!(reasoning_of(&completed(content, reported)), expected);
     }
 }

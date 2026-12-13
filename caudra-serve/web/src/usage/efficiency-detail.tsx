@@ -8,7 +8,7 @@ import { capabilityTable, distributions, METRICS, sizeBucket, strataTable, type 
 import type { Capability } from "@/efficiency/api"
 import {
   API_PRICES, BY_CAPABILITY, BY_CAPABILITY_NOTE, BY_TYPE_AND_SIZE, CAPABILITY, CAPABILITY_LABELS, MEASURED_CAPABILITY, UNKNOWN, CORRECTIONS, COST_PER_SUCCESS, COST_PER_TASK, DISTRIBUTIONS, FIRST_TRY, groupLabel, INTERVAL, MEDIAN, METRIC, METRIC_LABELS,
-  OUTCOME_LABELS, P90, RECENT_TASKS, SIZE_LABELS, SUCCESS, succeededSplit, TASKS, TYPE, TYPE_LABELS, UNCERTAIN, UNCERTAIN_DETAIL, unpricedTasks,
+  OUTCOME_LABELS, P90, reasoningEstimated, reasoningUnknown, RECENT_TASKS, SIZE_LABELS, SUCCESS, succeededSplit, TASKS, TYPE, TYPE_LABELS, UNCERTAIN, UNCERTAIN_DETAIL, unpricedTasks,
 } from "@/efficiency/text"
 import type { FleetTask } from "@/headless/use-efficiency"
 import { formatCount, formatShare } from "@/usage/format"
@@ -70,6 +70,8 @@ export function EfficiencyDetail({ group, summary, aggregate, capabilities, clos
               </tr>
             })}</tbody>
           </table>
+          {summary.reasoningEstimated > 0 && <p className="text-xs text-muted-foreground">{reasoningEstimated(summary.reasoningEstimated)}</p>}
+          {summary.reasoningUnknown > 0 && <p className="text-xs text-muted-foreground">{reasoningUnknown(summary.reasoningUnknown)}</p>}
         </Section>
         {strata.length > 0 && <Section title={BY_TYPE_AND_SIZE}>
           <table aria-label={BY_TYPE_AND_SIZE} className="w-full text-sm tabular-nums">

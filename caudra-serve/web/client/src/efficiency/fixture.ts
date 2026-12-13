@@ -5,7 +5,7 @@ export const efficiencyTask: EfficiencyTask = {
   close_reason: "new_request", outcome: "succeeded", outcome_source: "judge", confirmed: true, uncertain: false,
   turns: 2, corrections: 0, provider: "anthropic", model: "opus", effort: "high", mixed: false, task_type: "feature", size: 3,
   cwd: "/home/me/repo", project: "/home/me/repo", steps: 6, tool_calls: 8, tool_errors: 1,
-  input: 1_000, cache_read: 20_000, cache_write: 2_000, output: 800, reasoning: 200,
+  input: 1_000, cache_read: 20_000, cache_write: 2_000, output: 800, reasoning: 200, reasoning_estimated: false,
   cost: 0.4, unpriced: 0, subscription: false, subagent_cost: 0, compaction_cost: 0, duration_ms: 60_000,
   capabilities: { long_context: false, recall: null, multi_step: true, tool_use: false, writing: false, code_changes: true }, wrote_files: true,
 }

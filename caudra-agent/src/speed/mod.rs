@@ -35,8 +35,9 @@ use caudra_storage::speed_samples::{
 use flume::{Selector, Sender};
 
 pub use fit::{
-    Bands, Covariance, EndpointSpeed, Interval, MAX_FIT_SAMPLES, Prediction, Request, SamplePoint,
-    SpeedEstimate, SpeedStatus, Spread, Theta, prior_for, summarize,
+    Bands, Covariance, DEFAULT_BYTES_PER_TOKEN, EndpointSpeed, Interval, MAX_FIT_SAMPLES,
+    Prediction, Request, SamplePoint, SpeedEstimate, SpeedStatus, Spread, Theta, hidden_tokens,
+    prior_for, summarize,
 };
 
 const THREAD_NAME: &str = "speed-models";
@@ -228,6 +229,28 @@ impl SpeedModels {
     /// `None` while nothing is known of the endpoint.
     pub fn predict(&self, key: &SpeedEndpoint, request: &Request) -> Option<Prediction> {
         self.speed(key).predict(request)
+    }
+
+    /// Bytes per visible output token of `model` at `provider`, from the
+    /// endpoint of theirs this process timed the most responses of.
+    pub fn bytes_per_token(&self, provider: &str, model: &str) -> f64 {
+        let tracked: Vec<Arc<Mutex<Tracked>>> = lock(&self.0.endpoints)
+            .iter()
+            .filter(|(key, _)| {
+                key.kind == EndpointKind::Chat && key.provider == provider && key.model == model
+            })
+            .map(|(_, tracked)| Arc::clone(tracked))
+            .collect();
+        tracked
+            .iter()
+            .map(|tracked| {
+                let tracked = lock(tracked);
+                (tracked.samples.len(), tracked.speed.bytes_per_token)
+            })
+            .max_by_key(|(samples, _)| *samples)
+            .map_or(DEFAULT_BYTES_PER_TOKEN, |(_, bytes_per_token)| {
+                bytes_per_token
+            })
     }
 
     fn speed_at(&self, key: &SpeedEndpoint, now_ms: u64) -> EndpointSpeed {

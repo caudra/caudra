@@ -183,6 +183,15 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 86.
+#[cfg(test)]
+macro_rules! reasoning_estimated_downgrade {
+    () => {
+        "ALTER TABLE efficiency_turn_models DROP COLUMN reasoning_estimated;\n\
+         ALTER TABLE efficiency_tasks DROP COLUMN reasoning_estimated;\n"
+    };
+}
+
 /// Undoes schema 85.
 #[cfg(test)]
 macro_rules! provider_account_tables_downgrade {
@@ -271,11 +280,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 85 to 79, including the collection generation triggers.
+/// Undoes schemas 86 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            reasoning_estimated_downgrade!(),
             provider_account_tables_downgrade!(),
             efficiency_downgrade!(),
             peer_names_downgrade!(),
@@ -290,7 +300,7 @@ macro_rules! collection_generations_downgrade {
 #[cfg(test)]
 pub(crate) const COLLECTION_GENERATIONS_DOWNGRADE: &str = collection_generations_downgrade!();
 
-/// Undoes schemas 85 to 78 in a migration fixture.
+/// Undoes schemas 86 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
     () => {
@@ -303,7 +313,7 @@ macro_rules! memory_placement_downgrade {
     };
 }
 
-/// Undoes schemas 85 to 77.
+/// Undoes schemas 86 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -760,8 +770,9 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = PROVIDER_ACCOUNTS_VERSION;
+const SCHEMA_VERSION: i64 = REASONING_ESTIMATED_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
+const REASONING_ESTIMATED_VERSION: i64 = 86;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1809,6 +1820,11 @@ const MIGRATIONS: &[Migration] = &[
         to: PROVIDER_ACCOUNTS_VERSION,
         sql: PROVIDER_ACCOUNT_RENAMES,
     },
+    Migration {
+        from: PROVIDER_ACCOUNTS_VERSION,
+        to: REASONING_ESTIMATED_VERSION,
+        sql: crate::efficiency::REASONING_ESTIMATED,
+    },
 ];
 
 /// Schema 85: credentials are provider accounts again. Only names change, so
@@ -2284,6 +2300,7 @@ fn full_schema() -> String {
             crate::memory_collections::USED_HERE,
             crate::efficiency::TABLES,
             crate::messages::CONTROL_SCHEMA,
+            crate::efficiency::REASONING_ESTIMATED,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -17502,6 +17519,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 message_control_downgrade!()
             ))
@@ -17534,6 +17552,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
                 peer_names_downgrade!(),
@@ -17567,12 +17586,31 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn reasoning_estimated_migration_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(reasoning_estimated_downgrade!())
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", PROVIDER_ACCOUNTS_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(schema_objects(&migrated), fresh);
+    }
+
+    #[test]
     fn efficiency_migration_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!()
             ))
@@ -19579,6 +19617,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
                     .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
@@ -19740,6 +19779,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
                     .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
@@ -20813,7 +20853,10 @@ CREATE TABLE subagents (
         let before = PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&database.connection, table));
         database
             .connection
-            .execute_batch(provider_account_tables_downgrade!())
+            .execute_batch(concat!(
+                reasoning_estimated_downgrade!(),
+                provider_account_tables_downgrade!()
+            ))
             .unwrap();
         assert_eq!(
             CREDENTIAL_TABLES.map(|table| table_rows(&database.connection, table)),

@@ -10,7 +10,7 @@ import { efficiencyPath, type Capability, type EfficiencyTask, type JudgeSpend }
 import { efficiencyReport, efficiencyTask } from "@/efficiency/fixture"
 import {
   API_PRICE, awaitingJudge, BY_CAPABILITY, BY_MODEL, CAPABILITY_LABELS, COVERAGE, MEASURED_CAPABILITY, INCLUDE_MIXED, mixedLeftOut, NO_MATCHING_TASKS, NO_TASKS, OPEN_SESSION, RECENT_TASKS, SIGNAL_ONLY, SIMILAR_WORK,
-  UNCERTAIN,
+  METRIC_LABELS, reasoningEstimated, reasoningUnknown, UNCERTAIN,
 } from "@/efficiency/text"
 import { EFFICIENCY_UNSUPPORTED } from "@/headless/use-efficiency"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -144,6 +144,17 @@ test("a model's sheet shows its distributions and recent tasks, marks uncertain 
   expect(sheet.textContent).toContain("ses_other")
   await click(OPEN_SESSION)
   expect(router.state.location.pathname).toBe(`/sessions/${listed}`)
+})
+
+test("a model's sheet leaves reasoning out of tasks stored before it was estimated and says which it estimated", async () => {
+  const older = { ...efficiencyTask, id: 2, reasoning: 0, reasoning_estimated: null }
+  await mount(`/nodes/${GPU}/usage?view=efficiency`, { tasks: { [GPU]: [{ ...efficiencyTask, reasoning_estimated: true }, older] } })
+  await click(OPUS)
+  const sheet = document.querySelector('[role="dialog"]')!
+  const row = [...sheet.querySelectorAll('table[aria-label="Per task"] tbody tr')].find((tr) => tr.querySelector("th")?.textContent === METRIC_LABELS.reasoning)!
+  expect(row.querySelector("td")?.textContent).toBe("200")
+  expect(sheet.textContent).toContain(reasoningEstimated(1))
+  expect(sheet.textContent).toContain(reasoningUnknown(1))
 })
 
 test("a model's sheet shows success and cost per success by capability, and says when a capability comes from measurements", async () => {
