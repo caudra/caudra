@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 use caudra_config::ModelPolicy;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_storage::StateDir;
+use caudra_storage::endpoint_usage::endpoint_label;
 use caudra_storage::thinking::{self, StoredThinking};
 
 use crate::manifest::{ManifestRegistry, ProviderManifest};
@@ -653,6 +654,12 @@ pub fn provider_display_name(slug: &str, config: &ProvidersConfig) -> String {
     catalog::catalog_display_name(slug)
         .or_else(|| builtin_provider(slug).map(|builtin| builtin.display_name.to_owned()))
         .unwrap_or_else(|| slug.to_owned())
+}
+
+/// The name usage views show spend filed under `provider` by: a named
+/// endpoint's by its name and class, a provider's by [`provider_display_name`].
+pub fn usage_provider_name(provider: &str, config: &ProvidersConfig) -> String {
+    endpoint_label(provider).unwrap_or_else(|| provider_display_name(provider, config))
 }
 
 /// The curated default for `purpose` of each signed-in provider in [`PROVIDER_PRIORITY`] that

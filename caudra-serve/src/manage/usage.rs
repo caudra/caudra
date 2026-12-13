@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use caudra_config::providers::ProvidersConfig;
-use caudra_providers::provider::provider_display_name;
+use caudra_providers::provider::usage_provider_name;
 use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -252,7 +252,7 @@ fn provider_names(usage: &UsageReport) -> BTreeMap<String, String> {
     let providers = ProvidersConfig::load();
     slugs
         .into_iter()
-        .map(|slug| (slug.to_owned(), provider_display_name(slug, &providers)))
+        .map(|slug| (slug.to_owned(), usage_provider_name(slug, &providers)))
         .collect()
 }
 
@@ -312,6 +312,7 @@ mod tests {
     use caudra_storage::cache_warming::{
         EpisodeKind, EpisodeOutcome, WarmingSummary, WarmingTotals,
     };
+    use caudra_storage::endpoint_usage::{UsageClass, endpoint_label};
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::{SESSIONS_DB_FILE, StoredTokenUsage};
     use caudra_storage::usage_ledger::{
@@ -478,6 +479,29 @@ mod tests {
         assert_eq!(
             body["provider_names"],
             json!({PROVIDER: ProviderKind::Anthropic.display_name()})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_report_names_an_endpoint_by_its_name_and_class() -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let endpoint = UsageClass::Decisions.usage_provider(PROVIDER);
+        UsageLedger::open(&server.state_dir)?.record_at(
+            &TurnUsage {
+                provider: endpoint.clone(),
+                purpose: LedgerPurpose::Decision,
+                ..covered_turn()
+            },
+            0,
+        )?;
+        let response = get(&server, &format!("{USAGE_PATH}?provider={endpoint}&to=1"));
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["breakdowns"]["provider"]["rows"][0]["label"], endpoint);
+        assert_eq!(
+            body["provider_names"],
+            json!({&endpoint: endpoint_label(&endpoint)})
         );
         Ok(())
     }

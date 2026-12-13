@@ -10,7 +10,7 @@ use arc_swap::ArcSwapOption;
 use caudra_config::ClockFormat;
 use caudra_config::providers::ProvidersConfig;
 use caudra_grab::grab_scope;
-use caudra_providers::provider::provider_display_name;
+use caudra_providers::provider::{provider_display_name, usage_provider_name};
 use caudra_providers::provider_accounts::ProviderAccountStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
@@ -867,7 +867,7 @@ fn build_lines(
     let mut models = model_rows(ctx);
     let mut providers = provider_rows(&models, &ctx.model.provider);
     for row in &mut providers {
-        row.label = provider_display_name(&row.label, ctx.providers);
+        row.label = usage_provider_name(&row.label, ctx.providers);
     }
     // One provider row would only restate the session total, which already
     // carries its own rate. The fold earns its lines once there are two.
@@ -1108,9 +1108,9 @@ fn provider_entries<'a>(
         .map(|slice| {
             let label = match slice.label.split_once('/') {
                 Some((slug, account)) => {
-                    format!("{} · {account}", provider_display_name(slug, providers))
+                    format!("{} · {account}", usage_provider_name(slug, providers))
                 }
-                None => provider_display_name(&slice.label, providers),
+                None => usage_provider_name(&slice.label, providers),
             };
             SliceRow {
                 label: Cow::Owned(label),
@@ -2074,6 +2074,7 @@ mod tests {
     use crate::repaint::expect::{OWED, QUIET};
     use caudra_providers::UsageLimit;
     use caudra_storage::cache_warming::{EpisodeOutcome, WarmingTotals};
+    use caudra_storage::endpoint_usage::{UsageClass, endpoint_label};
     use caudra_workbench::scroll::{SCROLLBAR_STEP_FORWARD, SCROLLBAR_THUMB_HORIZONTAL};
     use crossterm::event::KeyModifiers;
     use ratatui::buffer::Buffer;
@@ -2750,6 +2751,24 @@ mod tests {
         let texts = lifetime_texts(Some(&shared)).join("\n");
         assert!(texts.contains(PROVIDER_HEADING), "{texts}");
         assert!(texts.contains(&named(FOREIGN_PROVIDER)), "{texts}");
+    }
+
+    #[test]
+    fn the_lifetime_view_names_an_endpoint_by_its_name_and_class() {
+        let endpoint = UsageClass::Decisions.usage_provider(FOREIGN_PROVIDER);
+        let usage = LifetimeUsage {
+            by_provider: vec![
+                slice(&endpoint, RECORDED_COST),
+                slice(&test_model().provider, RECORDED_COST),
+            ],
+            ..lifetime()
+        };
+        let texts = lifetime_texts(Some(&usage)).join("\n");
+        assert!(
+            texts.contains(&endpoint_label(&endpoint).unwrap()),
+            "{texts}"
+        );
+        assert!(!texts.contains(&endpoint), "{texts}");
     }
 
     /// Every slice carries its own counters now, so a breakdown row scores its
