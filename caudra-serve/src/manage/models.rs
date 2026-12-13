@@ -345,9 +345,10 @@ struct Draft {
     /// environment variable.
     #[serde(default)]
     preset: Option<String>,
-    /// The provider its spend counts under, blank or absent to infer it.
-    #[serde(default)]
-    usage_provider: Option<String>,
+    /// The provider its spend counts under, `null` or blank to infer it.
+    /// Absent keeps the saved one, as a client that predates the field sends.
+    #[serde(default, deserialize_with = "sent")]
+    usage_provider: Option<Option<String>>,
 }
 
 impl Draft {
@@ -373,6 +374,11 @@ struct Activate {
 /// An `Option` that must be sent, as `null` when it is `None`.
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     Option::deserialize(deserializer)
+}
+
+/// A field that was sent, as `null` when it is `None`.
+fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -1309,16 +1315,18 @@ fn embedding_def(
     Ok(def)
 }
 
-/// The provider `draft` counts its spend under, `None` to infer it. One
-/// that names no provider is refused, unless the endpoint already named it
-/// as `kept`.
+/// The provider `draft` counts its spend under, `None` to infer it, and
+/// `kept`, the endpoint's saved one, when the draft sends none. One that
+/// names no provider is refused, unless it is `kept`.
 fn chosen_usage_provider(
     file: &ProvidersFile,
     draft: &Draft,
     kept: Option<&str>,
 ) -> Result<Option<String>, Refusal> {
-    let Some(slug) = draft
-        .usage_provider
+    let Some(chosen) = &draft.usage_provider else {
+        return Ok(kept.map(str::to_owned));
+    };
+    let Some(slug) = chosen
         .as_deref()
         .map(str::trim)
         .filter(|slug| !slug.is_empty())
@@ -2125,6 +2133,9 @@ mod tests {
     #[test]
     fn an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with() {
         const PROVIDER: &str = "ninfer-4090";
+        const USAGE_PROVIDER: &str = "usage_provider";
+        const ABSENT_KEEPS: &str = "a save without usage_provider must keep the saved one";
+        const NULL_CLEARS: &str = "a save with a null usage_provider must infer it again";
         if !own_config(
             "an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with",
         ) {
@@ -2136,12 +2147,21 @@ mod tests {
         ));
         let node = Node::start();
         let inferred = node.list();
-        let named = |usage_provider: &str| json!({ "protocol": "openai", "base_url": base_url, "model": MODEL, "keyless": true, "usage_provider": usage_provider });
+        let named = |usage_provider: &str| json!({ "protocol": "openai", "base_url": base_url, "model": MODEL, "keyless": true, USAGE_PROVIDER: usage_provider });
 
         let (unknown, unknown_body) = node.save(LOCAL, named("nowhere"));
         let (saved, _) = node.save(LOCAL, named(PROVIDER));
+        let after_named = node.list();
+        let mut without = named(PROVIDER);
+        without.as_object_mut().unwrap().remove(USAGE_PROVIDER);
+        let (resaved, _) = node.save(LOCAL, without);
+        let after_absent = node.list();
+        let mut cleared = named(PROVIDER);
+        cleared[USAGE_PROVIDER] = Value::Null;
+        node.save(LOCAL, cleared);
+        let after_null = node.list();
 
-        assert_eq!(listed(&inferred, LOCAL)["usage_provider"], Value::Null);
+        assert_eq!(listed(&inferred, LOCAL)[USAGE_PROVIDER], Value::Null);
         assert_eq!(listed(&inferred, LOCAL)["default_usage_provider"], PROVIDER);
         assert!(
             inferred["usage_providers"]
@@ -2159,7 +2179,18 @@ mod tests {
         );
         assert_eq!(unknown_body["error"], UNKNOWN_USAGE_PROVIDER);
         assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
-        assert_eq!(listed(&node.list(), LOCAL)["usage_provider"], PROVIDER);
+        assert_eq!(listed(&after_named, LOCAL)[USAGE_PROVIDER], PROVIDER);
+        assert_eq!(resaved.status, StatusCode::OK, "{}", resaved.body);
+        assert_eq!(
+            listed(&after_absent, LOCAL)[USAGE_PROVIDER],
+            PROVIDER,
+            "{ABSENT_KEEPS}"
+        );
+        assert_eq!(
+            listed(&after_null, LOCAL)[USAGE_PROVIDER],
+            Value::Null,
+            "{NULL_CLEARS}"
+        );
         println!("{OWN_CONFIG_DONE}");
     }
 

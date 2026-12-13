@@ -109,8 +109,8 @@ export interface EndpointDraft {
   api_key?: string
   keyless?: boolean
   preset?: string
-  /** The provider its spend counts under. Absent to infer it. */
-  usage_provider?: string
+  /** The provider its spend counts under, null to infer it. Absent keeps the saved one. */
+  usage_provider?: string | null
 }
 
 const revisionSchema = z.object({ revision: z.string() })

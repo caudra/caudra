@@ -218,7 +218,8 @@ export function asksDimensions(kind: ModelClass, target: FormTarget, presets: re
   return kind === "embeddings" && (presetOf(target, presets)?.dimensions ?? true)
 }
 
-export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[]): EndpointDraft {
+/** `countsUsage` says the node takes `usage_provider`: it then always gets one, `null` for Automatic, so a draft never keeps a provider the form cleared. An older node refuses the field. */
+export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[], countsUsage: boolean): EndpointDraft {
   const preset = presetOf(target, presets)
   const width = fields.dimensions.trim()
   return {
@@ -229,7 +230,7 @@ export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelC
     ...(needsConsent(fields.baseUrl) && { allow_http: fields.allowHttp }),
     ...(takesKey(fields.protocol) && (fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() })),
     ...(target.kind === "new" && preset !== null && { preset: preset.name }),
-    ...(fields.usageProvider !== "" && { usage_provider: fields.usageProvider }),
+    ...(countsUsage && { usage_provider: fields.usageProvider === "" ? null : fields.usageProvider }),
   }
 }
 

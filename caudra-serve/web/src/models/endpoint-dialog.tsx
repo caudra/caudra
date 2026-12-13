@@ -162,8 +162,8 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
     setTest(null)
   }
   const name = fields.name.trim()
-  const draft = () => draftOf(fields, target, kind, reply.presets)
   const usageProviders = models.view.state === "ready" ? models.view.reply.usage_providers : undefined
+  const draft = () => draftOf(fields, target, kind, reply.presets, usageProviders !== undefined)
 
   const runTest = async () => {
     setChecked(true)
