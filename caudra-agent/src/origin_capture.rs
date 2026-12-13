@@ -19,7 +19,9 @@ use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::SessionId;
 use caudra_storage::origin_spool::{OriginSpool, SpoolEvent};
 
-const SESSION_VARIABLE: &str = "CAUDRA_SESSION_ID";
+/// Names the session in every local command it runs, which `caudra message send --to-session`
+/// takes, and which the commit hook reads.
+pub const SESSION_VARIABLE: &str = "CAUDRA_SESSION_ID";
 const SPOOL_VARIABLE: &str = "CAUDRA_COMMIT_SPOOL";
 const CWD_VARIABLE: &str = "CAUDRA_ORIGIN_CWD";
 const CONFIG_COUNT_VARIABLE: &str = "GIT_CONFIG_COUNT";

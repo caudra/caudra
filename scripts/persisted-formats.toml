@@ -282,7 +282,9 @@ const = "MAIL_VERSION"
 # generated and a node moves off when another machine holds it.
 # v7 adds the `control` and `controlled` frames, by which the hub's owner
 # changes one membership of a live registration at the revision read, and the
-# welcome's `control`, which says whether the hub grants `mail:control`.
+# welcome's `control`, which says whether the hub grants `mail:control`. It
+# also adds the `send_to_session` script command, which names a session by its
+# id and the messaging name it saved.
 kind = "protocol"
 
 [[tracked]]

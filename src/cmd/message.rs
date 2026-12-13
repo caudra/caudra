@@ -24,6 +24,7 @@ use caudra_storage::messages::{
     DeliveryRecord, GroupChange, GroupPolicy, MessageRef, MessageSender, StoredMessage,
     WorkAttempt, WorkCounts, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner, WorkState,
 };
+use caudra_storage::sessions::SessionDatabase;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, bail, eyre};
 use jiff::Timestamp;
@@ -35,6 +36,8 @@ use crate::cli::{Cli, GroupAction, MessageAction, MessageArgs, WorkAction, WorkT
 
 const LOCAL_ONLY: &str = "agent messaging uses this machine's persistent storage; drop --ephemeral";
 const NEEDS_TEXT: &str = "pass the message text as an argument or pipe it on stdin";
+const NO_RECIPIENT: &str = "name the recipient with --to or --to-session";
+const SAVED_NAME_UNREAD: &str = "warning: could not read the session's saved messaging name, so the message reaches it only while it is live";
 const TEXT_TOO_LONG: &str = "message text exceeds 32 KiB";
 const NOT_UTF8: &str = "message text on stdin is not UTF-8";
 const UNEXPECTED_ANSWER: &str =
@@ -150,15 +153,32 @@ pub(in crate::cmd) fn on_machine(
         }
         _ => {}
     }
+    let saved_name = match &action {
+        MessageAction::Send {
+            to_session: Some(session),
+            ..
+        } => match SessionDatabase::open_read_only(state)
+            .and_then(|database| database.saved_messaging_name(*session))
+        {
+            Ok(name) => name,
+            Err(error) => {
+                writeln!(warnings, "{SAVED_NAME_UNREAD}: {error}")?;
+                None
+            }
+        },
+        _ => None,
+    };
     let mut hub = |command| mail_command(state, link, command).map_err(Report::new);
-    execute(&mut hub, action, out, warnings)
+    execute(&mut hub, action, saved_name, out, warnings)
 }
 
 /// Runs `action` with the hub `ask` answers for, printing on `out` and
-/// warnings on `warnings`.
+/// warnings on `warnings`. A send to a session goes to `saved_name` while no
+/// copy of the session is live.
 fn execute(
     ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
     action: MessageAction,
+    saved_name: Option<String>,
     out: &mut impl Write,
     warnings: &mut impl Write,
 ) -> Result<ExitCode> {
@@ -215,13 +235,28 @@ fn execute(
             };
             (message, command)
         }
-        MessageAction::Send { to, message } => {
+        MessageAction::Send {
+            to,
+            to_session,
+            message,
+        } => {
             let text = message_text(&message)?;
-            let command = MailCommand::Send {
-                from: message.from.clone(),
-                to,
-                text,
-                key: message.key.clone(),
+            let (from, key) = (message.from.clone(), message.key.clone());
+            let command = match (to, to_session) {
+                (Some(to), _) => MailCommand::Send {
+                    from,
+                    to,
+                    text,
+                    key,
+                },
+                (None, Some(session)) => MailCommand::SendToSession {
+                    from,
+                    session,
+                    saved_name,
+                    text,
+                    key,
+                },
+                (None, None) => bail!(NO_RECIPIENT),
             };
             (message, command)
         }
@@ -1018,6 +1053,7 @@ mod tests {
     use caudra_providers::{PEER_SCRIPT_SENDER, PeerAudience};
     use caudra_serve::hub_reach;
     use caudra_storage::StateDir;
+    use caudra_storage::id::SessionId;
     use caudra_storage::messages::{
         Assignment, DeliveryRecord, GroupPolicy, MessageAudience, MessageLog, MessageRef,
         MessageSender, MessageThread, NewMessage, QueuedWork, StoredMessage, WorkFence,
@@ -1117,12 +1153,27 @@ mod tests {
         ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
         args: &[&str],
     ) -> Result<(ExitCode, String, String)> {
+        run_saved(ask, args, None)
+    }
+
+    /// [`run_with`] for a session that saved `saved_name` on this machine.
+    fn run_saved(
+        ask: &mut impl FnMut(MailCommand) -> Result<CommandAnswer>,
+        args: &[&str],
+        saved_name: Option<&str>,
+    ) -> Result<(ExitCode, String, String)> {
         let cli = Cli::try_parse_from(["caudra", "message"].iter().chain(args)).unwrap();
         let Some(Command::Message { action }) = cli.command else {
             panic!("{NOT_A_MESSAGE_COMMAND}");
         };
         let (mut out, mut warnings) = (Vec::new(), Vec::new());
-        let code = execute(ask, action, &mut out, &mut warnings)?;
+        let code = execute(
+            ask,
+            action,
+            saved_name.map(str::to_owned),
+            &mut out,
+            &mut warnings,
+        )?;
         Ok((
             code,
             String::from_utf8(out).unwrap(),
@@ -1835,6 +1886,38 @@ mod tests {
             command => panic!("{NOT_A_MESSAGE_COMMAND}: {command:?}"),
         };
         assert_eq!(key.as_deref(), Some(RETRY_KEY));
+    }
+
+    #[test_case(Some(HANDLE); "saved")]
+    #[test_case(None; "unsaved")]
+    fn a_send_to_a_session_names_it_and_the_name_it_saved(saved: Option<&str>) {
+        let session = SessionId::generate();
+        let mut asked = None;
+        let mut ask = |command| {
+            asked = Some(command);
+            Ok(CommandAnswer::Receipt {
+                receipt: receipt(PeerAudience::Direct, &[QUEUED]),
+                replay: false,
+            })
+        };
+        let id = session.to_string();
+
+        let (code, ..) = run_saved(&mut ask, &["send", "--to-session", &id, TEXT], saved).unwrap();
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        let Some(MailCommand::SendToSession {
+            session: sent,
+            saved_name,
+            text,
+            ..
+        }) = asked
+        else {
+            panic!("{NOT_A_MESSAGE_COMMAND}: {asked:?}");
+        };
+        assert_eq!(
+            (sent, saved_name.as_deref(), text.as_str()),
+            (session, saved, TEXT)
+        );
     }
 
     #[test_case(&["send", "--to", HANDLE]; "send")]

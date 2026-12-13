@@ -8,7 +8,7 @@ use std::sync::Arc;
 use caudra_config::MessagingConfig;
 use caudra_providers::PeerAudience;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MailTokenId, PeerName, canonical_slug};
+use caudra_storage::id::{AgentId, MailTokenId, PeerName, SessionId, canonical_slug};
 use caudra_storage::messages::{
     HistoryChannel, MessageLog, MessageLogError, MessageRecipient, WorkItem,
 };
@@ -29,6 +29,7 @@ use super::{MailRouter, MailStore, RouterState, root};
 pub const NO_HUB_HISTORY: &str =
     "This hub keeps no message history, so it takes no mail from outside a session";
 pub const NOT_BOUND_HOLDER: &str = "the session the app was bound to no longer holds";
+pub const SESSION_UNREACHABLE: &str = "No live session has this id and it saved no messaging name, so nothing can receive the message";
 /// The most messages or work items one command answers with.
 pub const MAX_COMMAND_ROWS: usize = 500;
 
@@ -320,6 +321,34 @@ impl<S: MailStore> MailRouter<S> {
                 self.admit_external(&script(from), &to, None, &text, key)
                     .await?,
             ),
+            MailCommand::SendToSession {
+                from,
+                session,
+                saved_name,
+                text,
+                key,
+            } => {
+                let live = lock(&self.0.state).session_handle(session);
+                let sent = match (live, saved_name) {
+                    (Some(handle), _) => {
+                        let bound = session.to_string();
+                        self.admit_external(
+                            &script(from),
+                            &handle_address(&handle),
+                            Some(&bound),
+                            &text,
+                            key,
+                        )
+                        .await?
+                    }
+                    (None, Some(name)) => {
+                        self.admit_external(&script(from), &name, None, &text, key)
+                            .await?
+                    }
+                    (None, None) => return Err(SESSION_UNREACHABLE.into()),
+                };
+                receipt(sent)
+            }
             MailCommand::Publish {
                 from,
                 topic,
@@ -435,6 +464,16 @@ impl<S: MailStore> RouterState<S> {
             .iter()
             .find(|peer| self.owns(owner.endpoint, peer))
             .filter(|peer| peer.session_id == owner.session)
+            .cloned()
+    }
+
+    /// The name a live copy of `session` holds, if one holds a name.
+    fn session_handle(&self, session: SessionId) -> Option<String> {
+        self.owners
+            .iter()
+            .filter(|(_, owner)| owner.session == session)
+            .map(|(alias, _)| alias)
+            .find(|alias| self.alias_holder(alias).is_some())
             .cloned()
     }
 }

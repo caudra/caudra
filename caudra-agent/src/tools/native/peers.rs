@@ -497,6 +497,7 @@ impl ToolInvocation for ListCall {
                     ToolExecResult::from(Ok(ToolOutput::Peers(PeerOutput::Sessions {
                         sessions,
                         asleep,
+                        own: Some(peer.own()),
                     })))
                 }
                 Err(error) => ToolExecResult::failed(ToolFailure::Other, error),

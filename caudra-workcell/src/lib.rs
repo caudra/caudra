@@ -80,6 +80,7 @@ use caudra_config::{
 };
 use caudra_proxy::user_agent;
 use caudra_storage::StateDir;
+use caudra_storage::id::SessionRef;
 use caudra_storage::permission_state::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE,
 };
@@ -1196,7 +1197,11 @@ impl WorkcellInvocation {
                 let output_filter = ctx.config.shell_output_filter;
                 let LocalShell { overlay, redactor } =
                     LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
-                let environment = local_shell_environment(overlay, origin_capture(ctx).as_ref());
+                let environment = local_shell_environment(
+                    overlay,
+                    ctx.session_id.as_ref().map(SessionRef::id),
+                    origin_capture(ctx).as_ref(),
+                );
                 let (group, shell) = self
                     .host
                     .run(ctx, move |_| async move {
