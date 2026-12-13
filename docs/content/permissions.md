@@ -38,7 +38,7 @@ Prompt decisions use four lifetimes:
 | Project | Applies in the same canonical project directory |
 | Global | Applies in every project |
 
-Project and global rules bind to the native tool contract or MCP server authority and tool contract. Explicit filesystem family grants cover the trusted native tools described under [Typed resources](#typed-resources). Replacing a tool, changing an MCP endpoint, or changing an MCP schema does not silently transfer authority.
+Project and global rules bind to the native tool contract or MCP server authority and tool contract. A native tool's contract is its name, effect and input schema, so a reworded description keeps its approvals. Explicit filesystem family grants cover the trusted native tools described under [Typed resources](#typed-resources). Replacing a tool, changing an MCP endpoint, or changing an MCP schema does not silently transfer authority.
 
 A user-created fork starts with no conversation grants and no inherited explicit permission mode. Subtasks share the root conversation's grants and mode. `/new` also starts clean.
 

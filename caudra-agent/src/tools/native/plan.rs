@@ -43,7 +43,7 @@ pub(crate) const CWD: &str = "{cwd}";
 const PLANS_DIR: &str = "plans";
 
 static PERMISSION_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| super::permission_contract(&PlanTool, ToolEffect::Mutating, DESCRIPTION));
+    LazyLock::new(|| super::permission_contract(&PlanTool, ToolEffect::Mutating));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanAccess {

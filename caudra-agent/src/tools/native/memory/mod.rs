@@ -211,7 +211,7 @@ static SCHEMA: ParamSchema = ParamSchema::Object {
     reject_unknown: false,
 };
 static PERMISSION_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| super::permission_contract(&MemoryTool, ToolEffect::Mutating, DESCRIPTION));
+    LazyLock::new(|| super::permission_contract(&MemoryTool, ToolEffect::Mutating));
 /// `/context` is measured on every request and would otherwise re-read every
 /// note each time; the cache keys on size and mtime, so a note just written
 /// is never stale.

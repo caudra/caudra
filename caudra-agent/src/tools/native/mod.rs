@@ -48,16 +48,8 @@ pub const OWNER: &str = "caudra";
 
 pub fn review_contracts() -> Vec<(String, String)> {
     [
-        entry(
-            tool_output::ToolOutputTool,
-            ToolEffect::ReadOnly,
-            tool_output::DESCRIPTION,
-        ),
-        entry(
-            view_image::ViewImage,
-            ToolEffect::ReadOnly,
-            view_image::DESCRIPTION,
-        ),
+        entry(tool_output::ToolOutputTool, ToolEffect::ReadOnly),
+        entry(view_image::ViewImage, ToolEffect::ReadOnly),
     ]
     .into_iter()
     .filter_map(|(tool, source, _)| {
@@ -82,119 +74,39 @@ pub fn register(registry: &ToolRegistry) -> Result<(), RegistryError> {
 
 fn entries(skill: skill::SkillTool) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
     vec![
-        entry(
-            tool_output::ToolOutputTool,
-            ToolEffect::ReadOnly,
-            tool_output::DESCRIPTION,
-        ),
-        entry(
-            batch::BatchTool,
-            ToolEffect::Orchestrator,
-            batch::DESCRIPTION,
-        ),
-        entry(
-            image_generate::ImageGenerate,
-            ToolEffect::Mutating,
-            image_generate::DESCRIPTION,
-        ),
-        entry(code::CodeTool, ToolEffect::Orchestrator, &code::DESCRIPTION),
-        entry(
-            memory::MemoryTool,
-            ToolEffect::Mutating,
-            memory::DESCRIPTION,
-        ),
-        entry(plan::PlanTool, ToolEffect::Mutating, plan::DESCRIPTION),
-        entry(
-            question::QuestionTool,
-            ToolEffect::Isolated,
-            question::DESCRIPTION,
-        ),
-        entry(
-            secret::RequestSecretTool,
-            ToolEffect::Isolated,
-            secret::DESCRIPTION,
-        ),
-        entry(sheet::SheetTool, ToolEffect::Mutating, sheet::DESCRIPTION),
-        entry(
-            drawing::DrawingTool,
-            ToolEffect::Mutating,
-            drawing::DESCRIPTION,
-        ),
-        entry(typst::TypstTool, ToolEffect::Mutating, typst::DESCRIPTION),
-        entry(pdf::PdfTool, ToolEffect::Mutating, pdf::DESCRIPTION),
-        entry(docs::DocsTool, ToolEffect::Mutating, docs::DESCRIPTION),
-        entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
-        entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
-        entry(
-            task_control::TaskControl,
-            ToolEffect::Orchestrator,
-            task_control::DESCRIPTION,
-        ),
-        entry(
-            todo_write::TodoWrite,
-            ToolEffect::Isolated,
-            todo_write::DESCRIPTION,
-        ),
-        entry(
-            view_image::ViewImage,
-            ToolEffect::ReadOnly,
-            view_image::DESCRIPTION,
-        ),
-        entry(
-            html_render::HtmlRender,
-            ToolEffect::Isolated,
-            html_render::DESCRIPTION,
-        ),
-        entry(
-            browser::BrowserTool,
-            ToolEffect::Mutating,
-            browser::DESCRIPTION,
-        ),
-        entry(graph::GraphTool, ToolEffect::Mutating, graph::DESCRIPTION),
-        entry(
-            peers::ListSessions,
-            ToolEffect::ReadOnly,
-            peers::LIST_DESCRIPTION,
-        ),
-        entry(
-            peers::SendMessage,
-            ToolEffect::Mutating,
-            peers::SEND_DESCRIPTION,
-        ),
-        entry(
-            peers::PublishMessage,
-            ToolEffect::Mutating,
-            peers::PUBLISH_DESCRIPTION,
-        ),
-        entry(
-            peers::ReadTopic,
-            ToolEffect::ReadOnly,
-            peers::READ_DESCRIPTION,
-        ),
-        entry(
-            peers::WorkAssignment,
-            ToolEffect::Mutating,
-            peers::WORK_DESCRIPTION,
-        ),
-        entry(
-            peers::CommissionTool,
-            peers::COMMISSION_EFFECT,
-            peers::COMMISSION_DESCRIPTION,
-        ),
+        entry(tool_output::ToolOutputTool, ToolEffect::ReadOnly),
+        entry(batch::BatchTool, ToolEffect::Orchestrator),
+        entry(image_generate::ImageGenerate, ToolEffect::Mutating),
+        entry(code::CodeTool, ToolEffect::Orchestrator),
+        entry(memory::MemoryTool, ToolEffect::Mutating),
+        entry(plan::PlanTool, ToolEffect::Mutating),
+        entry(question::QuestionTool, ToolEffect::Isolated),
+        entry(secret::RequestSecretTool, ToolEffect::Isolated),
+        entry(sheet::SheetTool, ToolEffect::Mutating),
+        entry(drawing::DrawingTool, ToolEffect::Mutating),
+        entry(typst::TypstTool, ToolEffect::Mutating),
+        entry(pdf::PdfTool, ToolEffect::Mutating),
+        entry(docs::DocsTool, ToolEffect::Mutating),
+        entry(skill, ToolEffect::ReadOnly),
+        entry(task::TaskTool, ToolEffect::Orchestrator),
+        entry(task_control::TaskControl, ToolEffect::Orchestrator),
+        entry(todo_write::TodoWrite, ToolEffect::Isolated),
+        entry(view_image::ViewImage, ToolEffect::ReadOnly),
+        entry(html_render::HtmlRender, ToolEffect::Isolated),
+        entry(browser::BrowserTool, ToolEffect::Mutating),
+        entry(graph::GraphTool, ToolEffect::Mutating),
+        entry(peers::ListSessions, ToolEffect::ReadOnly),
+        entry(peers::SendMessage, ToolEffect::Mutating),
+        entry(peers::PublishMessage, ToolEffect::Mutating),
+        entry(peers::ReadTopic, ToolEffect::ReadOnly),
+        entry(peers::WorkAssignment, ToolEffect::Mutating),
+        entry(peers::CommissionTool, peers::COMMISSION_EFFECT),
     ]
 }
 
-/// `description` is passed separately because a tool may augment its live
-/// description with discovered context (skills on disk, configured profiles).
-/// Permission memory keys on the contract, so only the fixed text belongs in
-/// it: a new skill directory must not silently revoke an approval.
-fn entry(
-    tool: impl Tool,
-    effect: ToolEffect,
-    description: &str,
-) -> (Arc<dyn Tool>, ToolSource, ToolEffect) {
+fn entry(tool: impl Tool, effect: ToolEffect) -> (Arc<dyn Tool>, ToolSource, ToolEffect) {
     let tool: Arc<dyn Tool> = Arc::new(tool);
-    let contract = permission_contract(tool.as_ref(), effect, description);
+    let contract = permission_contract(tool.as_ref(), effect);
     let source = ToolSource::Native {
         owner: OWNER.into(),
         contract: contract.into(),
@@ -203,11 +115,12 @@ fn entry(
     (tool, source, effect)
 }
 
-fn permission_contract(tool: &dyn Tool, effect: ToolEffect, description: &str) -> String {
+/// Permission memory keys on what a tool can do: its name, effect and input schema. Its
+/// description is left out, so rewording it never revokes an approval.
+fn permission_contract(tool: &dyn Tool, effect: ToolEffect) -> String {
     canonical_json_sha256(&json!({
         "tool": tool.name(),
         "effect": effect.as_str(),
-        "description": description,
         "schema": tool.schema(),
     }))
 }
