@@ -22,7 +22,7 @@ use caudra_config::providers::{
 use caudra_storage::paths;
 use caudra_storage::provider_accounts::{
     list_provider_accounts, lock_provider_account_edits, move_provider_accounts,
-    pending_provider_account_rename, validate_provider_slug,
+    pending_provider_account_rename, try_lock_provider_account_edits, validate_provider_slug,
 };
 use caudra_storage::provider_rename::{
     PendingProviderRename, ProviderHistoryMoved, ProviderRenames, begin_provider_rename,
@@ -63,6 +63,14 @@ pub enum ProviderRenameError {
         "this hub lends `{from}` to nodes, and they cannot take it as `{to}` because {reason}. Choose another name, or take the provider off those nodes first"
     )]
     StopsLending {
+        from: String,
+        to: String,
+        reason: String,
+    },
+    #[error(
+        "this machine cannot follow the managing hub's rename of `{from}` to `{to}` because {reason}"
+    )]
+    HubRenameCollides {
         from: String,
         to: String,
         reason: String,
@@ -122,7 +130,8 @@ static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(Ha
 /// it, once nothing refuses it and `admits` accepts it in `providers.toml`
 /// as read, as a caller that checks the revision it was read at or what a
 /// hub lends of it does. A rename that stopped finishes first; the same
-/// rename again finishes it whatever the file holds.
+/// rename again finishes it whatever the file holds. A stopped follow of the
+/// managing hub's rename that cannot finish is dropped instead.
 ///
 /// The pending record goes on disk first, then the rename log, then
 /// `providers.toml`, the saved accounts, what a hub on this machine lends
@@ -142,9 +151,14 @@ pub fn rename_provider(
     }
     let _edits = lock_provider_account_edits(dir)?;
     if let Some(pending) = pending_provider_rename(dir)? {
-        let renamed = finish(dir, locking, &pending)?;
-        if pending.from == from && pending.to == to {
-            return Ok(renamed);
+        match finish(dir, locking, &pending) {
+            Ok(renamed) if pending.from == from && pending.to == to => return Ok(renamed),
+            Ok(_) => {}
+            Err(error) if pending.from_hub => {
+                warn!(from = %pending.from, to = %pending.to, %error, "dropped the managing hub's provider rename, which could not finish");
+                end_provider_rename(dir)?;
+            }
+            Err(error) => return Err(error),
         }
     }
     let file = ProvidersFile::load()?;
@@ -216,8 +230,7 @@ pub(crate) fn finish_stopped_provider_rename(dir: &StateDir) {
     let Ok(Some(_)) = pending_provider_rename(dir) else {
         return;
     };
-    let Ok(Some(_edits)) = caudra_storage::provider_accounts::try_lock_provider_account_edits(dir)
-    else {
+    let Ok(Some(_edits)) = try_lock_provider_account_edits(dir) else {
         return;
     };
     match pending_provider_rename(dir) {
@@ -331,8 +344,10 @@ fn is_set(variable: &str) -> bool {
 
 /// Runs every step of `rename` that is not done yet. While `providers.toml`
 /// still names `from`, a provider that took `to` meanwhile drops the rename
-/// as if it never began. Any failure after that keeps the pending record and
-/// answers [`ProviderRenameError::PartlyRenamed`].
+/// as if it never began, and so does a follow of the managing hub's rename
+/// that would move something of this machine's own onto the hub's provider.
+/// Any failure after that keeps the pending record and answers
+/// [`ProviderRenameError::PartlyRenamed`].
 fn finish(
     dir: &StateDir,
     locking: Locking,
@@ -350,6 +365,14 @@ fn finish(
         source: Box::new(source),
     };
     let mut file = ProvidersFile::load().map_err(|error| partly(error.into()))?;
+    if *from_hub && let Some(reason) = hub_collision(dir, &file, from, to).map_err(partly)? {
+        end_provider_rename(dir).map_err(|error| partly(error.into()))?;
+        return Err(ProviderRenameError::HubRenameCollides {
+            from: from.clone(),
+            to: to.clone(),
+            reason,
+        });
+    }
     if !from_hub && file.get(from).is_some() && taken(&file, to) {
         forget_provider_rename(dir, from).map_err(|error| partly(error.into()))?;
         end_provider_rename(dir).map_err(|error| partly(error.into()))?;
@@ -395,6 +418,43 @@ fn finish(
     Ok(ProviderRenamed {
         warnings: warnings(rename, def.as_ref(), &global, moved.kept),
     })
+}
+
+/// Why this machine cannot follow the managing hub's rename of `from` to
+/// `to` without moving something of its own onto the hub's provider.
+fn hub_collision(
+    dir: &StateDir,
+    file: &ProvidersFile,
+    from: &str,
+    to: &str,
+) -> Result<Option<String>, ProviderRenameError> {
+    let defines = |slug: &str| file.get(slug).is_some_and(|def| !def.is_accounts_only());
+    if defines(from) {
+        return Ok(Some(format!("this machine defines `{from}` itself")));
+    }
+    if defines(to) {
+        return Ok(Some(format!("this machine defines `{to}` itself")));
+    }
+    if file.get(from).is_some() && file.get(to).is_some() {
+        return Ok(Some(format!(
+            "this machine's providers.toml has tables for both `{from}` and `{to}`"
+        )));
+    }
+    let saved_under_to: HashSet<String> = list_provider_accounts(dir, to)?
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let both: Vec<String> = list_provider_accounts(dir, from)?
+        .into_iter()
+        .map(|(name, _)| name.to_string())
+        .filter(|name| saved_under_to.contains(name))
+        .collect();
+    Ok((!both.is_empty()).then(|| {
+        format!(
+            "this machine saves accounts named {} under both `{from}` and `{to}`",
+            both.join(", ")
+        )
+    }))
 }
 
 fn warnings(
@@ -475,6 +535,7 @@ mod tests {
     const FROM: &str = "ninfer-4090";
     const TO: &str = "ninfer";
     const SPARE: &str = "spare";
+    const ELSEWHERE: &str = "elsewhere";
     const BUILTIN: &str = "anthropic";
     const MODEL: &str = "qwen3";
     const ACCOUNT: &str = "home";
@@ -561,20 +622,7 @@ mod tests {
     /// A saved key, a turn of usage, a favorite and the selected model, all
     /// naming [`FROM`].
     fn record(dir: &StateDir) {
-        save_provider_account(
-            dir,
-            &ProviderAccountId::new(FROM, ProviderAccountName::new(ACCOUNT).unwrap()),
-            &StoredProviderAccount {
-                secret: StoredSecret::ApiKey(ProviderCredentials {
-                    api_key: KEY.to_owned(),
-                    host: None,
-                    origin: None,
-                }),
-                identity: AccountIdentity::default(),
-                created_at: 0,
-            },
-        )
-        .unwrap();
+        save_account(dir, FROM);
         UsageLedger::open(dir)
             .unwrap()
             .record(&TurnUsage {
@@ -593,6 +641,23 @@ mod tests {
             .unwrap();
         set_favorite(dir, &spec(FROM), true).unwrap();
         persist_model_for_every_mode(dir, &spec(FROM));
+    }
+
+    fn save_account(dir: &StateDir, slug: &str) {
+        save_provider_account(
+            dir,
+            &ProviderAccountId::new(slug, ProviderAccountName::new(ACCOUNT).unwrap()),
+            &StoredProviderAccount {
+                secret: StoredSecret::ApiKey(ProviderCredentials {
+                    api_key: KEY.to_owned(),
+                    host: None,
+                    origin: None,
+                }),
+                identity: AccountIdentity::default(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
     }
 
     fn rename(
@@ -734,6 +799,96 @@ mod tests {
             );
             assert_eq!(renamed_provider(FROM).as_deref(), Some(TO));
             assert_eq!(pending_provider_rename(dir).unwrap(), None);
+        });
+    }
+
+    enum Collision {
+        OwnFrom,
+        OwnTo,
+        BothTables,
+        SameAccount,
+    }
+
+    fn accounts_only(accounts: Vec<ProviderAccountDef>) -> ProviderDef {
+        ProviderDef {
+            accounts,
+            ..ProviderDef::default()
+        }
+    }
+
+    /// The managing hub renames [`FROM`] to [`TO`] while this machine keeps
+    /// something of its own under one of them. Following would move it
+    /// onto the hub's provider, so nothing moves and no record is left to
+    /// stop a later rename.
+    #[test_case(Collision::OwnFrom ; "own_from")]
+    #[test_case(Collision::OwnTo ; "own_to")]
+    #[test_case(Collision::BothTables ; "both_tables")]
+    #[test_case(Collision::SameAccount ; "same_account")]
+    fn a_hub_rename_onto_what_this_machine_keeps_of_its_own_moves_nothing(collision: Collision) {
+        in_own_config(|dir| {
+            record(dir);
+            let mut file = ProvidersFile::load().unwrap();
+            let accounts = file.get(FROM).unwrap().accounts.clone();
+            let spare = file.get(SPARE).unwrap().clone();
+            match collision {
+                Collision::OwnFrom => {}
+                Collision::OwnTo => {
+                    file.remove(FROM);
+                    file.upsert(TO.to_owned(), spare).unwrap();
+                }
+                Collision::BothTables => {
+                    file.upsert(FROM.to_owned(), accounts_only(accounts.clone()))
+                        .unwrap();
+                    file.upsert(TO.to_owned(), accounts_only(accounts)).unwrap();
+                }
+                Collision::SameAccount => {
+                    file.remove(FROM);
+                    save_account(dir, TO);
+                }
+            }
+            file.save().unwrap();
+            let providers_path = paths::config_dir_path().unwrap().join(PROVIDERS_FILE);
+            let providers = fs::read_to_string(&providers_path).unwrap();
+            let global = fs::read_to_string(global_config_path().unwrap()).unwrap();
+
+            let followed = follow_hub_provider_rename_in(dir, FROM, TO);
+
+            assert!(
+                matches!(followed, Err(ProviderRenameError::HubRenameCollides { .. })),
+                "{followed:?}"
+            );
+            assert_eq!(fs::read_to_string(&providers_path).unwrap(), providers);
+            assert_eq!(
+                fs::read_to_string(global_config_path().unwrap()).unwrap(),
+                global
+            );
+            assert_eq!(list_provider_accounts(dir, FROM).unwrap().len(), 1);
+            assert!(provider_history_exists(dir, FROM).unwrap());
+            assert_eq!(read_favorites(dir), [spec(FROM)]);
+            assert_eq!(read_provider_renames(dir).unwrap(), ProviderRenames::new());
+            assert_eq!(pending_provider_rename(dir).unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_hub_rename_that_cannot_finish_never_stops_a_rename_of_this_machines_own() {
+        in_own_config(|dir| {
+            record(dir);
+            begin_provider_rename(
+                dir,
+                &PendingProviderRename {
+                    from: SPARE.to_owned(),
+                    to: ELSEWHERE.to_owned(),
+                    kept_key_env: None,
+                    from_hub: true,
+                },
+            )
+            .unwrap();
+
+            rename(dir, FROM, TO).unwrap();
+
+            assert_renamed(dir);
+            assert!(ProvidersFile::load().unwrap().get(SPARE).is_some());
         });
     }
 

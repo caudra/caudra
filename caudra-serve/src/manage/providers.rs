@@ -411,6 +411,7 @@ fn rename_status(error: &ProviderRenameError) -> StatusCode {
         | ProviderRenameError::ProviderExists(_)
         | ProviderRenameError::NameInUse(_)
         | ProviderRenameError::Lent(_)
+        | ProviderRenameError::HubRenameCollides { .. }
         | ProviderRenameError::Busy(_) => StatusCode::CONFLICT,
         ProviderRenameError::PartlyRenamed { .. }
         | ProviderRenameError::Lending(_)
@@ -426,9 +427,9 @@ fn rename_kind(error: &ProviderRenameError) -> &'static str {
         ProviderRenameError::UnknownProvider(_) => UNKNOWN_KIND,
         ProviderRenameError::BuiltinProvider(_) => BUILTIN_PROVIDER_KIND,
         ProviderRenameError::HubProvider(_) => HUB_PROVIDER_KIND,
-        ProviderRenameError::ProviderExists(_) | ProviderRenameError::NameInUse(_) => {
-            PROVIDER_EXISTS_KIND
-        }
+        ProviderRenameError::ProviderExists(_)
+        | ProviderRenameError::NameInUse(_)
+        | ProviderRenameError::HubRenameCollides { .. } => PROVIDER_EXISTS_KIND,
         ProviderRenameError::Lent(_) => LENT_PROVIDER_KIND,
         ProviderRenameError::StopsLending { .. } => UNLENDABLE_KIND,
         ProviderRenameError::Stale => STALE_KIND,
