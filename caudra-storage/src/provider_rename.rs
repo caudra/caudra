@@ -13,7 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::auth::{now_millis, read_private_credential, save_auth};
+use crate::auth::{AUTH_FILE_MODE, now_millis, read_private_credential, save_auth};
 use crate::model::{FAVORITES, PSTACK_ROLES, PURPOSES, RECENT, SELECTED, SELECTED_BY_MODE};
 use crate::provider_accounts::{
     ACTIVE_PROVIDER_ACCOUNT_SELECTIONS, merge_usage, provider_accounts_root, validate_provider_slug,
@@ -21,10 +21,13 @@ use crate::provider_accounts::{
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::thinking::SELECTED_BY_MODEL;
-use crate::{StateClass, StateDir, StorageError, sync_parent_dir};
+use crate::{StateClass, StateDir, StorageError, atomic_write_permissions, sync_parent_dir};
 
 /// Beside the provider directories, where no listing takes it for one.
 const PENDING_FILE: &str = "provider-renaming.json";
+/// Beside [`PENDING_FILE`]: a number that moves after each change of the
+/// rename log commits, which a process that cached the log reads cheaply.
+const GENERATION_FILE: &str = "provider-renames.generation";
 const MAX_PENDING_BYTES: usize = 4 * 1024;
 const LOG_OPERATION: &str = "provider_rename_log";
 const READ_OPERATION: &str = "provider_history_read";
@@ -166,24 +169,56 @@ pub fn read_provider_renames(dir: &StateDir) -> Result<ProviderRenames, StorageE
     Ok(state::get(dir, SCOPE_GLOBAL, RENAMED)?.unwrap_or_default())
 }
 
+/// What moves each time a change of the rename log commits, `None` before
+/// the first. A process keeps the log it read until this moves.
+pub fn provider_renames_generation(dir: &StateDir) -> Option<u64> {
+    fs::read_to_string(generation_file(dir))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn generation_file(dir: &StateDir) -> PathBuf {
+    provider_accounts_root(dir).join(GENERATION_FILE)
+}
+
+/// Moves [`provider_renames_generation`] once a change of the log committed.
+/// Writers hold the provider account edits lock, so none moves it to the
+/// value another just wrote.
+fn renames_changed(dir: &StateDir) -> Result<(), StorageError> {
+    let path = generation_file(dir);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let next = provider_renames_generation(dir).map_or(0, |generation| generation.wrapping_add(1));
+    atomic_write_permissions(&path, next.to_string().as_bytes(), AUTH_FILE_MODE)
+}
+
 /// Logs `from` as renamed to `to`, alone, so `from/<model>` resolves before
 /// anything else moved.
 pub fn record_provider_rename(dir: &StateDir, from: &str, to: &str) -> Result<(), StorageError> {
     in_transaction(dir, LOG_OPERATION, |transaction| {
         log_rename(transaction, from, to)
-    })
+    })?;
+    renames_changed(dir)
 }
 
 /// Takes `from` out of the log, for a rename that stopped before its first
 /// change outside the database.
 pub fn forget_provider_rename(dir: &StateDir, from: &str) -> Result<(), StorageError> {
-    in_transaction(dir, LOG_OPERATION, |transaction| {
+    let forgot = in_transaction(dir, LOG_OPERATION, |transaction| {
         let mut renames: ProviderRenames = read_state(transaction, RENAMED)?.unwrap_or_default();
-        if renames.remove(from).is_some() {
+        let forgot = renames.remove(from).is_some();
+        if forgot {
             write_state(transaction, RENAMED, &renames)?;
         }
-        Ok(())
-    })
+        Ok(forgot)
+    })?;
+    if forgot {
+        renames_changed(dir)?;
+    }
+    Ok(())
 }
 
 /// Whether any row the state database keeps names `slug`.
@@ -226,9 +261,11 @@ pub fn rename_provider_history(
     from: &str,
     to: &str,
 ) -> Result<ProviderHistoryMoved, StorageError> {
-    in_transaction(dir, MOVE_OPERATION, |transaction| {
+    let moved = in_transaction(dir, MOVE_OPERATION, |transaction| {
         move_rows(transaction, from, to)
-    })
+    })?;
+    renames_changed(dir)?;
+    Ok(moved)
 }
 
 fn in_transaction<T>(

@@ -7,19 +7,15 @@
 
 use std::collections::HashSet;
 use std::env;
-use std::fs;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use caudra_config::atomic_file::Locking;
 use caudra_config::global_config_path;
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::providers::{
-    GlobalConfigRenamed, PROVIDERS_FILE, ProviderDef, ProvidersFile, ProvidersFileError,
-    base_url_env_var, custom_api_key_env, custom_provider_slug, hub_defined,
-    rename_provider_in_global_config,
+    GlobalConfigRenamed, ProviderDef, ProvidersFile, ProvidersFileError, base_url_env_var,
+    custom_api_key_env, custom_provider_slug, hub_defined, rename_provider_in_global_config,
 };
-use caudra_storage::paths;
 use caudra_storage::provider_accounts::{
     list_provider_accounts, lock_provider_account_edits, move_provider_accounts,
     pending_provider_account_rename, try_lock_provider_account_edits, validate_provider_slug,
@@ -27,7 +23,8 @@ use caudra_storage::provider_accounts::{
 use caudra_storage::provider_rename::{
     PendingProviderRename, ProviderHistoryMoved, ProviderRenames, begin_provider_rename,
     end_provider_rename, forget_provider_rename, pending_provider_rename, provider_history_exists,
-    read_provider_renames, record_provider_rename, rename_provider_history,
+    provider_renames_generation, read_provider_renames, record_provider_rename,
+    rename_provider_history,
 };
 use caudra_storage::{StateDir, StorageError};
 use serde::Serialize;
@@ -120,10 +117,10 @@ pub struct ProviderRenamed {
     pub warnings: Vec<ProviderRenameWarning>,
 }
 
-/// The rename log as last read, with what `providers.toml` looked like then,
-/// since every rename changes the file once it logged itself.
+/// The rename log as last read, with its generation then, which every
+/// change of the log moves once it committed, whichever process made it.
 struct CachedRenames {
-    stamp: Option<(u64, SystemTime)>,
+    generation: Option<u64>,
     renames: ProviderRenames,
 }
 
@@ -252,12 +249,16 @@ pub(crate) fn finish_stopped_provider_rename(dir: &StateDir) {
 /// for each slug it answers for.
 pub fn renamed_provider(slug: &str) -> Option<String> {
     let to = {
-        let stamp = providers_stamp();
+        let dir = StateDir::resolve_without_create().ok();
+        let generation = dir.as_ref().and_then(provider_renames_generation);
         let mut cached = RENAMES.lock().unwrap_or_else(PoisonError::into_inner);
-        if cached.as_ref().is_none_or(|cached| cached.stamp != stamp) {
+        if cached
+            .as_ref()
+            .is_none_or(|cached| cached.generation != generation)
+        {
             *cached = Some(CachedRenames {
-                stamp,
-                renames: read_renames(),
+                generation,
+                renames: dir.as_ref().map(read_renames).unwrap_or_default(),
             });
         }
         cached
@@ -275,20 +276,11 @@ pub fn renamed_provider(slug: &str) -> Option<String> {
     Some(to)
 }
 
-fn read_renames() -> ProviderRenames {
-    let Ok(dir) = StateDir::resolve() else {
-        return ProviderRenames::new();
-    };
-    read_provider_renames(&dir).unwrap_or_else(|error| {
+fn read_renames(dir: &StateDir) -> ProviderRenames {
+    read_provider_renames(dir).unwrap_or_else(|error| {
         warn!(%error, "could not read the provider rename log");
         ProviderRenames::new()
     })
-}
-
-fn providers_stamp() -> Option<(u64, SystemTime)> {
-    let path = paths::config_dir_path().ok()?.join(PROVIDERS_FILE);
-    let metadata = fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 fn forget_cached_renames() {
@@ -515,16 +507,18 @@ fn warnings(
 /// binary with its own.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
     use std::thread;
 
     use caudra_config::config_file::CONFIG_VERSION;
-    use caudra_config::providers::{Protocol, ProviderAccountDef};
+    use caudra_config::providers::{PROVIDERS_FILE, Protocol, ProviderAccountDef};
     use caudra_storage::auth::ProviderCredentials;
     use caudra_storage::model::{
         persist_model_for_every_mode, read_favorites, read_model, set_favorite,
     };
+    use caudra_storage::paths;
     use caudra_storage::provider_accounts::{
         AccountIdentity, ProviderAccountId, ProviderAccountName, SavedSelection,
         StoredProviderAccount, StoredSecret, persist_saved_selection, read_saved_selection,
@@ -1055,6 +1049,23 @@ mod tests {
             assert_eq!(renamed_provider(FROM).as_deref(), Some(TO));
             assert_eq!(&*Model::from_spec(&spec(FROM)).unwrap().provider, TO);
             assert_eq!(&*Model::from_spec(&spec(TO)).unwrap().provider, TO);
+        });
+    }
+
+    /// A follow of the managing hub's rename in another process changes
+    /// the state database alone: this one's cached log reads again all the
+    /// same.
+    #[test]
+    fn a_rename_logged_in_the_database_alone_resolves_here() {
+        in_own_config(|dir| {
+            let path = paths::config_dir_path().unwrap().join(PROVIDERS_FILE);
+            let providers = fs::read_to_string(&path).unwrap();
+            assert_eq!(renamed_provider(FROM), None);
+
+            record_provider_rename(dir, FROM, TO).unwrap();
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), providers);
+            assert_eq!(renamed_provider(FROM).as_deref(), Some(TO));
         });
     }
 
