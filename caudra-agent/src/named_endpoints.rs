@@ -594,7 +594,7 @@ pub fn follow_hub_endpoint_rename<C: EndpointClass>(
         hub: hub.to_owned(),
         name: from.to_owned(),
     };
-    if C::ACTIVE.selection(state_dir) != Some(chosen) {
+    if active_row::<C>(state_dir)? != Some(chosen) {
         return Ok(false);
     }
     let selection = EndpointSelection::Hub {
@@ -710,7 +710,8 @@ pub fn switch_active<C: EndpointClass>(
 }
 
 /// Runs `change` on `providers.toml` under the lock, once the endpoints are
-/// still at `expected`.
+/// still at `expected` and a rename that stopped is finished, which must
+/// leave them there too.
 fn edit<T>(
     state_dir: &StateDir,
     expected: Option<&str>,
@@ -720,7 +721,10 @@ fn edit<T>(
     let _locked = lock(state_dir, locking)?;
     let mut file = ProvidersFile::load()?;
     check_revision(state_dir, &file, expected)?;
-    finish_stopped(state_dir, &mut file, locking);
+    if let Some(pending) = pending_endpoint_rename(state_dir).map_err(EndpointsError::Pending)? {
+        finish_rename(state_dir, &mut file, locking, &pending)?;
+        check_revision(state_dir, &file, expected)?;
+    }
     let value = change(&mut file)?;
     Ok(committed(state_dir, &file, value))
 }
@@ -842,8 +846,8 @@ pub fn finish_stopped_rename(state_dir: &StateDir) {
     }
 }
 
-/// Finishes the rename on record, if any, for an edit or read under the
-/// lock. A failure is logged and leaves the record for the next one.
+/// Finishes the rename on record, if any, for a read under the lock. A
+/// failure is logged and leaves the record for the next one.
 fn finish_stopped(state_dir: &StateDir, file: &mut ProvidersFile, locking: Locking) {
     let finished = pending_endpoint_rename(state_dir)
         .map_err(EndpointsError::Pending)
@@ -922,7 +926,7 @@ fn finish_rename_of<C: EndpointClass>(
         to: to.to_owned(),
         source: Box::new(source),
     };
-    let active = match C::ACTIVE.selection(state_dir) {
+    let active = match active_row::<C>(state_dir).map_err(partly)? {
         Some(EndpointSelection::Own(name)) if name == from => {
             persist_active::<C>(state_dir, Some(to)).map_err(partly)?;
             true
@@ -942,6 +946,31 @@ fn finish_rename_of<C: EndpointClass>(
     rescreen_lent();
     info!(class, %from, %to, active, resumed, "renamed a model endpoint");
     Ok(active)
+}
+
+/// `C`'s active row, or why it could not be read, for a change that must
+/// not take an unread row for none.
+fn active_row<C: EndpointClass>(
+    state_dir: &StateDir,
+) -> Result<Option<EndpointSelection>, EndpointsError> {
+    C::ACTIVE
+        .try_selection(state_dir)
+        .map_err(|source| EndpointsError::ActiveRow {
+            class: C::CLASS,
+            source,
+        })
+}
+
+/// The name a rename under way, which another process still makes, gives
+/// this machine's own `C` endpoint `name`. A process that reads the
+/// endpoint in use once that rename moved its table but not the choice of
+/// it uses the endpoint under its new name.
+pub fn renaming_to<C: EndpointClass>(state_dir: &StateDir, name: &str) -> Option<String> {
+    pending_endpoint_rename(state_dir)
+        .ok()
+        .flatten()
+        .filter(|pending| pending.class == C::CLASS && pending.from == name)
+        .map(|pending| pending.to)
 }
 
 /// Saves `from`'s key under `to`, or drops whatever `to` held, then moves
@@ -1252,10 +1281,12 @@ mod tests {
     use caudra_config::embeddings::{
         EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingPreset, EmbeddingProtocol,
     };
+    use caudra_config::providers::ProvidersConfig;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::embeddings::resolve_active_embedding_endpoint;
 
     const CHILD_ENV: &str = "CAUDRA_TEST_NAMED_ENDPOINTS_CONFIG";
     /// What the child's test harness prints once it ran the one test it
@@ -2057,6 +2088,69 @@ mod tests {
             );
             assert_renamed(dir, true);
             assert_eq!(lending.heard(), [followed(), followed()]);
+        });
+    }
+
+    /// An edit waits for a rename that stopped once its table moved: it is
+    /// refused while the rename cannot finish, so a fresh endpoint under
+    /// the old name never meets the record, and goes through once it can.
+    #[test]
+    fn an_edit_after_a_rename_that_could_not_finish_waits_for_it() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            let lending = Arc::new(Lending {
+                failing: AtomicBool::new(true),
+                ..Lending::default()
+            });
+            install_endpoint_lending(Arc::clone(&lending) as Arc<dyn EndpointLending>);
+            renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
+            let fresh = || {
+                save::<EmbeddingEndpoints>(
+                    dir,
+                    None,
+                    Locking::BestEffort,
+                    TUNNEL,
+                    tunnel(MOVED_BASE_URL),
+                    KeyInput::Keyless,
+                )
+            };
+
+            let refused = fresh().unwrap_err();
+            let stopped = (names(), pending_endpoint_rename(dir).unwrap());
+            lending.failing.store(false, Ordering::SeqCst);
+            fresh().unwrap();
+
+            assert!(
+                matches!(&refused, EndpointsError::PartlyRenamed { source, .. } if matches!(**source, EndpointsError::Lending(_))),
+                "{refused}"
+            );
+            assert_eq!(
+                stopped,
+                (vec![OPENAI.to_owned(), RENAMED.to_owned()], Some(pending()))
+            );
+            assert_eq!(names(), [OPENAI, TUNNEL, RENAMED]);
+            assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+            assert_eq!(lending.heard(), [followed(), followed(), followed()]);
+        });
+    }
+
+    /// A process that reads the endpoint in use while another still
+    /// renames it, past the table but before the choice of it, uses it
+    /// under its new name rather than none.
+    #[test]
+    fn the_endpoint_in_use_resolves_under_its_new_name_mid_rename() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            stop_rename(dir, 2);
+            let _renaming = lock_endpoints(dir).unwrap();
+
+            let endpoint = resolve_active_embedding_endpoint(dir, ProvidersConfig::load).unwrap();
+
+            assert_eq!(
+                endpoint.map(|endpoint| endpoint.name).as_deref(),
+                Some(RENAMED)
+            );
+            assert_eq!(pending_endpoint_rename(dir).unwrap(), Some(pending()));
         });
     }
 

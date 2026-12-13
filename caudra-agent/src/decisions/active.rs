@@ -47,7 +47,14 @@ pub fn resolve_active_decisions(
     named_endpoints::finish_stopped_rename(state_dir);
     let endpoint = match DecisionEndpoints::ACTIVE.selection(state_dir) {
         Some(EndpointSelection::Own(name)) => {
-            let own = resolve_decision_endpoint(&providers(), &name)?;
+            let providers = providers();
+            let own = match resolve_decision_endpoint(&providers, &name)? {
+                None => named_endpoints::renaming_to::<DecisionEndpoints>(state_dir, &name)
+                    .map(|to| resolve_decision_endpoint(&providers, &to))
+                    .transpose()?
+                    .flatten(),
+                own => own,
+            };
             if own.is_none() {
                 warn!(endpoint = %name, "active decision endpoint is not in providers.toml; decisions are off");
             }

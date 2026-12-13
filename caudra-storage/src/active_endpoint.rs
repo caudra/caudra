@@ -187,13 +187,18 @@ impl ActiveEndpoint {
     /// The active endpoint and where it comes from. An absent or unreadable
     /// row means none is.
     pub fn selection(&self, dir: &StateDir) -> Option<EndpointSelection> {
-        state::get::<String>(dir, SCOPE_GLOBAL, self.key)
-            .unwrap_or_else(|error| {
-                warn!(%error, class = self.class, "failed to read the active endpoint");
-                None
-            })
+        self.try_selection(dir).unwrap_or_else(|error| {
+            warn!(%error, class = self.class, "failed to read the active endpoint");
+            None
+        })
+    }
+
+    /// The active endpoint and where it comes from, or why the row could
+    /// not be read, for a change that must not take an unread row for none.
+    pub fn try_selection(&self, dir: &StateDir) -> Result<Option<EndpointSelection>, StorageError> {
+        Ok(state::get::<String>(dir, SCOPE_GLOBAL, self.key)?
             .filter(|name| !name.is_empty())
-            .map(|value| EndpointSelection::parse(&value))
+            .map(|value| EndpointSelection::parse(&value)))
     }
 
     /// The name of the active endpoint while it is one of this machine's
@@ -238,6 +243,8 @@ mod tests {
     const TYPESAFE: &str = "typesafe";
     const TUNNEL: &str = "tunnel";
     const HUB: &str = "hub-fingerprint";
+    /// A value no row of a name holds.
+    const UNREADABLE_ROW: u64 = 7;
     const FIRST: ActiveEndpoint = ActiveEndpoint::new("test.first", "first");
     const SECOND: ActiveEndpoint = ActiveEndpoint::new("test.second", "second");
 
@@ -304,6 +311,18 @@ mod tests {
         end_endpoint_rename(&dir).unwrap();
         end_endpoint_rename(&dir).unwrap();
         assert_eq!(pending_endpoint_rename(&dir).unwrap(), None);
+    }
+
+    /// A row that does not read is an error to a change, while a reader
+    /// takes it for none.
+    #[test]
+    fn an_unreadable_row_fails_a_fallible_read() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        state::set(&dir, SCOPE_GLOBAL, FIRST.key, &UNREADABLE_ROW).unwrap();
+
+        assert!(FIRST.try_selection(&dir).is_err());
+        assert_eq!(FIRST.selection(&dir), None);
     }
 
     #[test]
