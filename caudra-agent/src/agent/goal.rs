@@ -27,6 +27,7 @@ use serde_json::json;
 use strum::Display;
 use tracing::warn;
 
+use super::budget::RequestSpend;
 use super::goal_progress::{GoalPace, GoalTurn, StallTracker};
 use super::judging::{
     self, INITIAL_TRANSCRIPT_PERCENT, ONE_JSON_OBJECT_ERROR, RETRY_TRANSCRIPT_PERCENT,
@@ -1068,17 +1069,14 @@ pub(crate) struct EvaluationResult {
     /// Whether the evaluator saw the goal waiting on a change outside the
     /// session that may come by itself.
     pub waiting: bool,
-    pub usage: TokenUsage,
-    pub cost: Option<f64>,
-    pub billing: Billing,
+    /// What every attempt cost, billed as the last one was.
+    pub spend: RequestSpend,
     pub model: String,
 }
 
 pub(crate) struct EvaluationError {
     pub error: AgentError,
-    pub usage: TokenUsage,
-    pub cost: Option<f64>,
-    pub billing: Billing,
+    pub spend: RequestSpend,
     pub model: String,
 }
 
@@ -1251,8 +1249,7 @@ impl Evaluator<'_> {
         let mut validation_attempt = 0;
         let mut previous_error = None;
         let mut previous_output = None;
-        let mut usage = TokenUsage::default();
-        let mut cost = None;
+        let mut spend = RequestSpend::none(model);
 
         loop {
             let mut messages = transcript_within_budget(self.history, model, percent);
@@ -1283,15 +1280,12 @@ impl Evaluator<'_> {
                 Err(error) => {
                     return Err(Box::new(EvaluationError {
                         error,
-                        usage,
-                        cost,
-                        billing: model.billing,
+                        spend,
                         model: model.spec(),
                     }));
                 }
             };
-            usage += response.usage;
-            add_cost(&mut cost, model.billed_cost(&response.usage, false));
+            spend.add(RequestSpend::of(model, &response, false));
 
             let (error, output) = match response_text(&response.message) {
                 Ok(output) => match parse_evaluation(&output) {
@@ -1306,9 +1300,7 @@ impl Evaluator<'_> {
                             reason,
                             progress,
                             waiting,
-                            usage,
-                            cost,
-                            billing: model.billing,
+                            spend,
                             model: model.spec(),
                         });
                     }
@@ -1325,9 +1317,7 @@ impl Evaluator<'_> {
                             "invalid evaluator response after {MAX_VALIDATION_ATTEMPTS} attempts: {error}"
                         ),
                     },
-                    usage,
-                    cost,
-                    billing: model.billing,
+                    spend,
                     model: model.spec(),
                 }));
             }

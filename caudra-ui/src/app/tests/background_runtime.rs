@@ -1480,6 +1480,7 @@ mod ledgered_once {
                 usage: LEDGER_USAGE,
                 cost: Some(LEDGER_COST),
                 billing: Billing::Subscription,
+                provider_account: None,
                 model: LEDGER_MODEL.into(),
                 provider: LEDGER_PROVIDER.into(),
             };

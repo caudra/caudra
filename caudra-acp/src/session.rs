@@ -2622,6 +2622,7 @@ mod tests {
             usage: Default::default(),
             cost: None,
             billing: Default::default(),
+            provider_account: None,
             model: String::new(),
             provider: String::new(),
         }

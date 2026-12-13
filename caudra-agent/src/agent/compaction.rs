@@ -20,6 +20,7 @@ use tracing::{info, warn};
 
 pub use self::retention::Retention;
 use self::retention::{RetentionPlan, rank_tool_results};
+use super::budget::RequestSpend;
 use super::call_ids::CallIds;
 use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair_tool_pairs};
 use super::requirements::{
@@ -71,29 +72,22 @@ const KEPT_TAIL_QUOTE_MAX_BYTES: usize = 200;
 // A completed request is billable even when its summary cannot replace history.
 #[derive(Debug)]
 pub(super) struct CompactionOutcome {
-    pub usage: TokenUsage,
+    pub spend: CompactionSpend,
     pub result: Result<(), AgentError>,
-    /// What the requirements extraction cost, when one ran to completion. It
-    /// is billed to its own model, so it cannot fold into `usage`.
-    pub extraction: Option<Spend>,
-}
-
-/// What a side request cost, for callers that fold spend into a goal.
-#[derive(Debug, Clone, Copy)]
-pub struct Spend {
-    pub usage: TokenUsage,
-    pub cost: Option<f64>,
-    pub billing: Billing,
 }
 
 /// What a compaction cost: the summary, and the requirements extraction that
 /// ran beside it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CompactionSpend {
     pub usage: TokenUsage,
     /// What `usage` cost, at the rates of the speed the summary ran at.
     pub cost: Option<f64>,
-    pub extraction: Option<Spend>,
+    /// Who pays for the summary: the provider account that wrote it.
+    pub billing: Billing,
+    /// What the requirements extraction cost, when one ran to completion. It
+    /// is billed to its own model, so it cannot fold into `usage`.
+    pub extraction: Option<RequestSpend>,
 }
 
 pub struct PreparedCompaction {
@@ -185,7 +179,7 @@ impl PreparedCompaction {
         if let Some(hook) = session.hook {
             hook.refresh_reminder(history, event_tx, true);
         }
-        Ok(self.spend)
+        Ok(self.spend.clone())
     }
 }
 
@@ -275,7 +269,7 @@ pub(super) async fn compact_history(
     )
     .await?;
     prepared.had_background = had_background;
-    let spend = prepared.spend;
+    let spend = prepared.spend.clone();
     let result = if cancel.is_cancelled() {
         Err(AgentError::Cancelled)
     } else {
@@ -283,11 +277,7 @@ pub(super) async fn compact_history(
             .finish(history, event_tx, config, session.unwrap_or_default())
             .map(|_| ())
     };
-    Ok(CompactionOutcome {
-        usage: spend.usage,
-        extraction: spend.extraction,
-        result,
-    })
+    Ok(CompactionOutcome { spend, result })
 }
 
 /// The chat request a compaction on the chat's own model repeats. Sent as the
@@ -315,12 +305,12 @@ struct Summary {
     fast: bool,
     note: Option<NoteDraft>,
     /// What a cached attempt that wrote no summary cost before the fallback.
-    discarded: Option<Spend>,
+    discarded: Option<RequestSpend>,
 }
 
 enum CachedSummary {
     Written(Box<StreamResponse>),
-    Unusable(Option<Spend>),
+    Unusable(Option<RequestSpend>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,21 +437,12 @@ pub async fn prepare_compaction(
     let extraction = extraction.and_then(|outcome| match outcome {
         Ok(outcome) => {
             let extractor = extractor?;
-            let spend = Spend {
-                usage: outcome.usage,
-                cost: extractor.model.billed_cost(&outcome.usage, false),
-                billing: extractor.model.billing,
-            };
-            let _ = event_tx.send(AgentEvent::ModelUsage {
-                usage: spend.usage,
-                cost: spend.cost,
-                billing: spend.billing,
-                provider: extractor.model.provider.to_string(),
-                model: extractor.model.id.clone(),
-                purpose: LedgerPurpose::Extract,
-                provider_account: None,
-            });
-            Some((outcome.text, spend))
+            let _ = event_tx.send(
+                outcome
+                    .spend
+                    .event(&extractor.model, LedgerPurpose::Extract),
+            );
+            Some((outcome.text, outcome.spend))
         }
         Err(error) => {
             warn!(%error, "requirements extraction failed; carrying the previous section forward");
@@ -497,6 +478,7 @@ pub async fn prepare_compaction(
     }
     let mut usage = response.usage;
     let mut cost = model.billed_cost(&usage, fast);
+    let billing = response.billing(model);
     if let Some(discarded) = discarded {
         usage += discarded.usage;
         cost = cost
@@ -521,6 +503,7 @@ pub async fn prepare_compaction(
         spend: CompactionSpend {
             usage,
             cost,
+            billing,
             extraction,
         },
         completed: Some(completed),
@@ -699,20 +682,8 @@ async fn summarize_from_cache(
         called_tools = response.message.has_tool_calls(),
         "cached compaction reply held no summary; sending a trimmed copy"
     );
-    let spend = Spend {
-        usage: response.usage,
-        cost: model.billed_cost(&response.usage, prefix.options.clamped(model).fast),
-        billing: response.billing(model),
-    };
-    let _ = event_tx.send(AgentEvent::ModelUsage {
-        usage: spend.usage,
-        cost: spend.cost,
-        billing: spend.billing,
-        provider: model.provider.to_string(),
-        model: model.id.clone(),
-        purpose: LedgerPurpose::Compaction,
-        provider_account: response.provider_account_name(),
-    });
+    let spend = RequestSpend::of(model, &response, prefix.options.clamped(model).fast);
+    let _ = event_tx.send(spend.event(model, LedgerPurpose::Compaction));
     if streamed {
         event_tx.send(AgentEvent::StreamReset)?;
     }
@@ -922,20 +893,15 @@ pub async fn compact_with_session(
     )
     .await?;
     compacted.result?;
-    let usage = compacted.usage;
     append_post_compaction_instructions(history, event_tx, config)?;
 
     event_tx.send(AgentEvent::Done {
-        usage,
+        usage: compacted.spend.usage,
         num_turns: 1,
         reason: DoneReason::EndTurn,
     })?;
 
-    Ok(CompactionSpend {
-        usage,
-        cost: model.billed_cost(&usage, false),
-        extraction: compacted.extraction,
-    })
+    Ok(compacted.spend)
 }
 
 pub fn append_post_compaction_instructions(
@@ -1160,6 +1126,7 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_providers::provider::{BoxFuture, Provider};
+    use caudra_providers::provider_accounts::RoutedProviderAccount;
     use caudra_providers::{
         CacheKey, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelPricing,
         ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason, StreamResponse,
@@ -1171,6 +1138,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::{AgentConfig, AgentMode};
 
     const KEPT_THINKING: &str = "weighing the kept turn";
@@ -1349,6 +1317,7 @@ mod tests {
     }
 
     const SUMMARY_TEXT: &str = "response";
+    const SERVING_PROVIDER: &str = "anthropic";
     const EXTRACTED: &str = "## Requirements\n- build /extract";
     const PREVIOUS_SECTION: &str = "# User requirements\n## Requirements\n- keep me";
 
@@ -1381,8 +1350,19 @@ mod tests {
     #[test]
     fn compact_appends_the_extracted_requirements() {
         smol::block_on(async {
-            let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
-            let extractor = extractor(vec![Ok(text_of(EXTRACTED))]);
+            let summary = StreamResponse {
+                provider_account: Some(RoutedProviderAccount {
+                    billing: Billing::Subscription,
+                    ..api_key_account(SERVING_PROVIDER)
+                }),
+                ..text_response(StopReason::EndTurn)
+            };
+            let provider = MockProvider::new(vec![Ok(summary)]);
+            let extraction = StreamResponse {
+                provider_account: Some(api_key_account(SERVING_PROVIDER)),
+                ..text_of(EXTRACTED)
+            };
+            let extractor = extractor(vec![Ok(extraction)]);
             let (raw_tx, rx) = flume::unbounded();
             let mut history = History::new(vec![Message::user("work".into())]);
 
@@ -1401,14 +1381,24 @@ mod tests {
                 summary_text(&history),
                 format!("{SUMMARY_TEXT}\n\n{REQUIREMENTS_MARKER}\n{EXTRACTED}\n")
             );
+            assert_eq!(spend.billing, Billing::Subscription);
             assert_eq!(spend.extraction.map(|spend| spend.usage.input), Some(3));
-            assert!(rx.drain().any(|envelope| matches!(
-                envelope.event,
-                AgentEvent::ModelUsage {
-                    purpose: LedgerPurpose::Extract,
-                    ..
-                }
-            )));
+            let extracted: Vec<(Billing, Option<String>)> = rx
+                .drain()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::ModelUsage {
+                        purpose: LedgerPurpose::Extract,
+                        billing,
+                        provider_account,
+                        ..
+                    } => Some((billing, provider_account)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                extracted,
+                vec![(Billing::Api, Some(SERVING_ACCOUNT.to_owned()))]
+            );
             let requests = provider.requests.lock().unwrap();
             assert!(
                 !requests[0]

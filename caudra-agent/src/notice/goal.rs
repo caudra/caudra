@@ -248,6 +248,7 @@ mod tests {
             usage: TokenUsage::default(),
             cost: None,
             billing: Billing::Api,
+            provider_account: None,
             model: String::new(),
         }
     }
@@ -264,6 +265,7 @@ mod tests {
             usage: TokenUsage::default(),
             cost: None,
             billing: Billing::Api,
+            provider_account: None,
             model: String::new(),
         }
     }

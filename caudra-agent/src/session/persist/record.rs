@@ -172,21 +172,26 @@ impl<'a> Spend<'a> {
                 billing,
                 model,
                 provider,
+                provider_account,
                 ..
             } => Some(Self {
                 provider,
-                provider_account: None,
+                provider_account: provider_account.as_deref(),
                 model,
                 purpose: LedgerPurpose::Title,
                 usage: *usage,
                 cost: *cost,
                 billing: *billing,
             }),
+            // The evaluator reports a fully qualified spec, since a provider
+            // the session never chose may have served it. One that failed
+            // before reaching a model spent nothing.
             AgentEvent::GoalEvaluation {
                 usage,
                 cost,
                 billing,
                 model,
+                provider_account,
                 ..
             }
             | AgentEvent::GoalEvaluationFailed {
@@ -194,36 +199,25 @@ impl<'a> Spend<'a> {
                 cost,
                 billing,
                 model,
+                provider_account,
                 ..
-            } => Self::goal(model, *usage, *cost, *billing, chat_provider),
+            } => {
+                if spent_nothing(*usage, *cost) {
+                    return None;
+                }
+                let (provider, model) = model.split_once('/').unwrap_or((chat_provider, model));
+                Some(Self {
+                    provider,
+                    provider_account: provider_account.as_deref(),
+                    model,
+                    purpose: LedgerPurpose::Goal,
+                    usage: *usage,
+                    cost: *cost,
+                    billing: *billing,
+                })
+            }
             _ => None,
         }
-    }
-
-    /// A goal check's spend. The evaluator reports a fully qualified spec,
-    /// since a provider the session never chose may have served it; one that
-    /// failed before reaching a model reports no spend, and recording zeroes
-    /// would invent a request that never happened.
-    pub fn goal(
-        spec: &'a str,
-        usage: TokenUsage,
-        cost: Option<f64>,
-        billing: Billing,
-        chat_provider: &'a str,
-    ) -> Option<Self> {
-        if usage.context_tokens() == 0 && cost.is_none() {
-            return None;
-        }
-        let (provider, model) = spec.split_once('/').unwrap_or((chat_provider, spec));
-        Some(Self {
-            provider,
-            provider_account: None,
-            model,
-            purpose: LedgerPurpose::Goal,
-            usage,
-            cost,
-            billing,
-        })
     }
 
     /// Files the spend in `session`'s per-model and per-purpose breakdowns, which `/usage`
@@ -237,9 +231,19 @@ impl<'a> Spend<'a> {
     }
 
     /// The spend ledger's row, or `None` for a purpose its maker records at
-    /// the source.
+    /// the source, or for a request that spent nothing.
     pub fn ledger_row(&self, cwd: &str) -> Option<TurnUsage> {
         if self.purpose.ledgered_at_source() {
+            return None;
+        }
+        self.row(cwd)
+    }
+
+    /// The row this spend makes in the ledger, whoever writes it. `None` for
+    /// a request that spent nothing, such as one interrupted before its
+    /// provider reported any usage: a row of zeroes would invent a request.
+    pub fn row(&self, cwd: &str) -> Option<TurnUsage> {
+        if spent_nothing(self.usage, self.cost) {
             return None;
         }
         Some(TurnUsage {
@@ -256,6 +260,10 @@ impl<'a> Spend<'a> {
             subscription: self.billing.is_subscription(),
         })
     }
+}
+
+fn spent_nothing(usage: TokenUsage, cost: Option<f64>) -> bool {
+    usage.context_tokens() == 0 && cost.is_none_or(|cost| cost == 0.0)
 }
 
 /// The key `/usage` groups a session's spend under: always the full spec, so a
@@ -351,9 +359,123 @@ fn code_calls(output: &ToolOutput, cwd: &str, calls: &mut Vec<ToolCall>) {
 
 #[cfg(test)]
 mod tests {
+    use caudra_providers::{Billing, TokenUsage};
+    use caudra_storage::goal_log::GoalEvaluationOutcome;
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use test_case::test_case;
 
-    use super::usage_key;
+    use super::{Spend, usage_key};
+    use crate::{AgentEvent, GoalVerdict};
+
+    const CWD: &str = "/home/dev/caudra";
+    const CHAT_PROVIDER: &str = "anthropic";
+    const SERVING_PROVIDER: &str = "openai";
+    const MODEL: &str = "gpt-5";
+    const GOAL_SPEC: &str = "openai/gpt-5";
+    const ACCOUNT: &str = "work-api";
+    const COST: f64 = 0.125;
+    const SPENT: TokenUsage = TokenUsage {
+        input: 400,
+        output: 90,
+        cache_creation: 0,
+        cache_read: 0,
+        reasoning: 0,
+    };
+
+    fn model_usage(usage: TokenUsage, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::ModelUsage {
+            usage,
+            cost,
+            billing: Billing::Api,
+            provider: SERVING_PROVIDER.into(),
+            model: MODEL.into(),
+            purpose: LedgerPurpose::Compaction,
+            provider_account: Some(ACCOUNT.into()),
+        }
+    }
+
+    fn title(usage: TokenUsage, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::SessionTitle {
+            title: None,
+            usage,
+            cost,
+            billing: Billing::Api,
+            model: MODEL.into(),
+            provider: SERVING_PROVIDER.into(),
+            provider_account: Some(ACCOUNT.into()),
+        }
+    }
+
+    fn evaluation(usage: TokenUsage, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::GoalEvaluation {
+            seq: 1,
+            goal: 1,
+            started_at_ms: 0,
+            at_ms: 0,
+            verdict: GoalVerdict::NotMet,
+            reason: String::new(),
+            evaluation: 1,
+            applied: true,
+            outcome: GoalEvaluationOutcome::Applied,
+            usage,
+            cost,
+            billing: Billing::Api,
+            model: GOAL_SPEC.into(),
+            provider_account: Some(ACCOUNT.into()),
+        }
+    }
+
+    fn evaluation_failed(usage: TokenUsage, cost: Option<f64>) -> AgentEvent {
+        AgentEvent::GoalEvaluationFailed {
+            seq: 1,
+            goal: 1,
+            started_at_ms: 0,
+            at_ms: 0,
+            evaluation: 1,
+            message: String::new(),
+            applied: true,
+            usage,
+            cost,
+            billing: Billing::Api,
+            model: GOAL_SPEC.into(),
+            provider_account: Some(ACCOUNT.into()),
+        }
+    }
+
+    #[test_case(model_usage, LedgerPurpose::Compaction ; "model_usage")]
+    #[test_case(title, LedgerPurpose::Title ; "session_title")]
+    #[test_case(evaluation, LedgerPurpose::Goal ; "goal_evaluation")]
+    #[test_case(evaluation_failed, LedgerPurpose::Goal ; "goal_evaluation_failed")]
+    fn every_spend_event_ledgers_the_account_that_served_it(
+        event: fn(TokenUsage, Option<f64>) -> AgentEvent,
+        purpose: LedgerPurpose,
+    ) {
+        let spent = event(SPENT, Some(COST));
+        let row = Spend::of(&spent, CHAT_PROVIDER)
+            .and_then(|spend| spend.ledger_row(CWD))
+            .expect("a request that spent writes a row");
+        assert_eq!(row.provider_account, ACCOUNT);
+        assert_eq!(row.provider, SERVING_PROVIDER);
+        assert_eq!(row.model, MODEL);
+        assert_eq!(row.purpose, purpose);
+        assert_eq!(row.input, SPENT.input);
+        assert_eq!(row.cost, Some(COST));
+        assert!(!row.subscription);
+    }
+
+    #[test_case(model_usage, None ; "model_usage_without_cost")]
+    #[test_case(model_usage, Some(0.0) ; "model_usage_at_zero_cost")]
+    #[test_case(title, None ; "session_title")]
+    #[test_case(evaluation, None ; "goal_evaluation")]
+    #[test_case(evaluation_failed, Some(0.0) ; "goal_evaluation_failed")]
+    fn a_request_that_spent_nothing_writes_no_row(
+        event: fn(TokenUsage, Option<f64>) -> AgentEvent,
+        cost: Option<f64>,
+    ) {
+        let spent = event(TokenUsage::default(), cost);
+        let row = Spend::of(&spent, CHAT_PROVIDER).and_then(|spend| spend.row(CWD));
+        assert!(row.is_none(), "{row:?}");
+    }
 
     #[test_case("anthropic", "claude-haiku", "anthropic/claude-haiku" ; "own_provider_is_still_named")]
     #[test_case("openrouter", "vendor/model", "openrouter/vendor/model" ; "a_nested_model_id_gains_one_prefix")]

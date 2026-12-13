@@ -1015,6 +1015,10 @@ pub fn cli_tool_ctx(project_cwd: &Path) -> ToolContext {
 pub mod test_support {
     use std::borrow::Cow;
 
+    use caudra_providers::Billing;
+    use caudra_providers::provider_accounts::{
+        ProviderAccountTier, RoutedProviderAccount, SelectionMode,
+    };
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
 
@@ -1023,8 +1027,26 @@ pub mod test_support {
     use super::*;
 
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
+    /// The provider account [`api_key_account`] names.
+    pub const SERVING_ACCOUNT: &str = "work-api";
+    const SERVING_POOL_SIZE: usize = 2;
     const OUTPUT_OWNER_MODEL: &str = "test/model";
     const OUTPUT_OWNER_CWD: &str = "/project";
+
+    /// A provider account of `provider` that signs in with an API key, as
+    /// routing reports it on the response it served.
+    pub fn api_key_account(provider: &str) -> RoutedProviderAccount {
+        RoutedProviderAccount {
+            provider: provider.to_owned(),
+            name: SERVING_ACCOUNT.to_owned(),
+            billing: Billing::Api,
+            mode: SelectionMode::Auto,
+            left_percent: None,
+            tightest_window: None,
+            tier: ProviderAccountTier::Healthy,
+            pool_size: SERVING_POOL_SIZE,
+        }
+    }
 
     /// Saves the session row that a test's tool outputs belong to.
     pub fn save_output_owner(state_dir: &StateDir, session: SessionId) {

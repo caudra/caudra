@@ -5,13 +5,14 @@ use caudra_config::ModelPolicy;
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     AgentError, ContentBlock, MIN_THINKING_BUDGET, Message, Model, ModelPurpose, RequestOptions,
-    Timeouts, TokenUsage,
+    Timeouts,
 };
 use caudra_storage::sessions::{normalize_title, truncate_title};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::json;
 use tracing::warn;
 
+use super::budget::RequestSpend;
 use super::side_model::{self, SideModel};
 use super::streaming::{StreamError, stream_silent_with_retry};
 use crate::cancel::CancelToken;
@@ -61,7 +62,7 @@ pub async fn for_prompt(
 /// answer was still billed.
 pub struct TitleOutcome {
     pub title: Option<String>,
-    pub usage: TokenUsage,
+    pub spend: RequestSpend,
 }
 
 /// Errors only when the request itself failed or stalled, which is the one
@@ -103,7 +104,7 @@ async fn generate(
     match response {
         Ok(response) => Ok(TitleOutcome {
             title: clean(&response_text(&response.message)),
-            usage: response.usage,
+            spend: RequestSpend::of(model, &response, false),
         }),
         Err(error) => {
             warn!(%error, model = %model.id, "session title generation failed");

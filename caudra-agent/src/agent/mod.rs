@@ -47,7 +47,7 @@ pub(crate) use compaction::compaction_reserve;
 pub(crate) use compaction::retention::{ToolResultView, retention_query, select_tool_results};
 pub use compaction::{
     COMPACT_DESCRIPTION, COMPACTION_ANCHOR, CachePrefix, CompactionSpend, PreparedCompaction,
-    Retention, Spend, append_post_compaction_instructions, auto_compact_enabled, compact,
+    Retention, append_post_compaction_instructions, auto_compact_enabled, compact,
     compact_with_session, prepare_compaction, reads_chat_cache, resolve_extractor,
 };
 pub use goal::{

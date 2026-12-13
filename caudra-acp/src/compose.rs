@@ -310,14 +310,15 @@ async fn composed(
 
 fn bill(control: &dyn SessionControl, outcome: &ComposeOutcome) {
     let model = &outcome.model;
+    let spent = &outcome.spend;
     let spend = ClientSpend {
         provider: model.provider.to_string(),
-        provider_account: None,
+        provider_account: spent.provider_account.clone(),
         model: model.id.clone(),
         purpose: LedgerPurpose::ChangeRequest,
-        usage: outcome.usage,
-        cost: model.billed_cost(&outcome.usage, false),
-        billing: model.billing,
+        usage: spent.usage,
+        cost: spent.cost,
+        billing: spent.billing,
     };
     if let Err(error) = control.request(SessionCommand::ClientSpend(Box::new(spend)).into()) {
         warn!(%error, "change request text went unbilled");

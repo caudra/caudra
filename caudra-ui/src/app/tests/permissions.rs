@@ -503,6 +503,7 @@ fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
         },
         cost: Some(GOAL_COST),
         billing: Billing::Api,
+        provider_account: Some(LEDGER_ACCOUNT.into()),
         model: format!("{OTHER_PROVIDER}/{LEDGER_MODEL}"),
     }));
     drain_writer(app, writer);
@@ -510,6 +511,10 @@ fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
     let rows = UsageLedger::open(&dir).unwrap().buckets(None).unwrap();
     assert_eq!(rows.len(), 1, "{GOAL_SPEND_IS_ITS_OWN}");
     assert_eq!(rows[0].provider, OTHER_PROVIDER, "{GOAL_SPEND_IS_ITS_OWN}");
+    assert_eq!(
+        rows[0].provider_account, LEDGER_ACCOUNT,
+        "{GOAL_SPEND_IS_ITS_OWN}"
+    );
     assert_eq!(rows[0].model, LEDGER_MODEL, "{GOAL_SPEND_IS_ITS_OWN}");
     assert_eq!(
         rows[0].purpose,

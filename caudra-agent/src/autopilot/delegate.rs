@@ -12,6 +12,7 @@ use caudra_providers::provider::Provider;
 use caudra_providers::{
     AgentError, Billing, ContentBlock, Message, Model, ModelPurpose, Timeouts, TokenUsage,
 };
+use caudra_storage::sessions::add_cost;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use tracing::warn;
 
@@ -21,12 +22,13 @@ use super::wire::{
     after_invalid, parse_output,
 };
 use super::{AutopilotHandle, DecisionOutcome};
+use crate::EventSender;
+use crate::agent::budget::RequestSpend;
 use crate::agent::judging::{INITIAL_TRANSCRIPT_PERCENT, RETRY_TRANSCRIPT_PERCENT};
 use crate::agent::{JudgeRole, ResolvedEvaluator, evaluator_request, resolve_evaluator};
 use crate::cancel::CancelToken;
 use crate::prompt::AUTOPILOT_PROMPT;
 use crate::types::AutopilotEvent;
-use crate::{AgentEvent, EventSender};
 
 const DELEGATE_ROLE: JudgeRole = JudgeRole {
     purpose: ModelPurpose::Autopilot,
@@ -431,7 +433,7 @@ impl Delegate<'_> {
                 }
                 Err(error) => return Err(error),
             };
-            self.account(model, response.usage, outcome);
+            self.account(model, RequestSpend::of(model, &response, false), outcome);
             let output = answer_text(&response.message);
             let error = match parse_output(&output, request.kind, request.reserved) {
                 Ok(answer) => return Ok(Ok(answer)),
@@ -447,22 +449,16 @@ impl Delegate<'_> {
         }
     }
 
-    fn account(&self, model: &Model, usage: TokenUsage, outcome: &mut DelegateOutcome) {
-        let cost = model.billed_cost(&usage, false);
-        outcome.usage += usage;
-        if let Some(cost) = cost {
-            outcome.cost = Some(outcome.cost.unwrap_or_default() + cost);
-        }
-        self.event_tx.try_send(AgentEvent::ModelUsage {
-            usage,
-            cost,
-            billing: model.billing,
-            provider: model.provider.to_string(),
-            model: model.id.clone(),
-            purpose: LedgerPurpose::Autopilot,
-            provider_account: None,
-        });
-        if let Some(ended) = self.handle.record_spend(cost, model.billing, self.limits) {
+    fn account(&self, model: &Model, spend: RequestSpend, outcome: &mut DelegateOutcome) {
+        outcome.usage += spend.usage;
+        add_cost(&mut outcome.cost, spend.cost);
+        outcome.billing = spend.billing;
+        self.event_tx
+            .try_send(spend.event(model, LedgerPurpose::Autopilot));
+        if let Some(ended) = self
+            .handle
+            .record_spend(spend.cost, spend.billing, self.limits)
+        {
             self.event_tx.try_send(ended);
         }
     }
@@ -529,17 +525,19 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::Envelope;
     use crate::agent::History;
     use crate::autopilot::wire::{DelegateAction, MAX_DECISION_ATTEMPTS, WireError};
     use crate::autopilot::{ChatSession, MAX_CONCURRENT_DECISIONS};
     use crate::cancel::CancelTrigger;
     use crate::hooks::clock::FakeClock;
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::types::AutopilotEvent;
+    use crate::{AgentEvent, Envelope};
 
     const START_MS: i64 = 1_790_000_000_000;
     const CHAT_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const BOUND_SPEC: &str = "anthropic/claude-opus-4-6-20260101";
+    const SERVING_PROVIDER: &str = "anthropic";
     const OTHER_PROVIDER_SPEC: &str = "openai/gpt-5";
     const PROMPT: &str = "run the tests and fix what fails";
     const ITEM: &str = "shell: cargo test";
@@ -790,6 +788,7 @@ pub(crate) mod tests {
             },
             usage: usage(),
             stop_reason: Some(StopReason::EndTurn),
+            provider_account: Some(api_key_account(SERVING_PROVIDER)),
             ..StreamResponse::default()
         }
     }
@@ -987,23 +986,29 @@ pub(crate) mod tests {
 
         let outcome = fixture.decide(None, DecisionKind::Permission).unwrap();
 
-        let reported: Vec<(TokenUsage, Option<f64>)> = fixture
+        let reported: Vec<(TokenUsage, Option<f64>, Billing, Option<String>)> = fixture
             .events()
             .into_iter()
             .filter_map(|event| match event {
                 AgentEvent::ModelUsage {
                     usage,
                     cost,
+                    billing,
                     purpose: LedgerPurpose::Autopilot,
+                    provider_account,
                     ..
-                } => Some((usage, cost)),
+                } => Some((usage, cost, billing, provider_account)),
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            reported,
-            [(usage(), outcome.cost.map(|cost| cost / 2.0)); 2]
+        let call = (
+            usage(),
+            outcome.cost.map(|cost| cost / 2.0),
+            Billing::Api,
+            Some(SERVING_ACCOUNT.to_owned()),
         );
+        assert_eq!(reported, [call.clone(), call]);
+        assert_eq!(outcome.billing, Billing::Api);
         let mut total = usage();
         total += usage();
         assert_eq!(outcome.usage, total);

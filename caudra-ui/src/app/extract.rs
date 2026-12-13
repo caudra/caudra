@@ -383,17 +383,9 @@ async fn run_extract(
             text: EMPTY_LIST.into(),
         });
     }
-    settled.push(AgentEvent::ModelUsage {
-        usage: outcome.usage,
-        cost: side.model.billed_cost(&outcome.usage, false),
-        billing: side.model.billing,
-        provider: side.model.provider.to_string(),
-        model: side.model.id.clone(),
-        purpose: LedgerPurpose::Extract,
-        provider_account: None,
-    });
+    settled.push(outcome.spend.event(&side.model, LedgerPurpose::Extract));
     settled.push(AgentEvent::Done {
-        usage: outcome.usage,
+        usage: outcome.spend.usage,
         num_turns: EXTRACT_TURNS,
         reason: DoneReason::EndTurn,
     });

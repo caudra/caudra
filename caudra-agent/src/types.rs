@@ -3633,6 +3633,9 @@ pub enum AgentEvent {
         cost: Option<f64>,
         billing: Billing,
         model: String,
+        /// The provider account that served the last request, when routing named one.
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        provider_account: Option<String>,
     },
     GoalFinished {
         result: GoalResult,
@@ -3692,6 +3695,9 @@ pub enum AgentEvent {
         cost: Option<f64>,
         billing: Billing,
         model: String,
+        /// The provider account that served the last request, when routing named one.
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        provider_account: Option<String>,
     },
     GoalClearedAfterError {
         condition: String,
@@ -3813,6 +3819,9 @@ pub enum AgentEvent {
         billing: Billing,
         model: String,
         provider: String,
+        /// The provider account that served it, when routing named one.
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        provider_account: Option<String>,
     },
     Retry {
         attempt: u32,

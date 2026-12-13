@@ -489,6 +489,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage,
                 cost,
                 billing,
+                provider_account: _,
                 model,
             } => Self::Evaluation {
                 seq: *seq,
@@ -516,6 +517,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage,
                 cost,
                 billing,
+                provider_account: _,
                 model,
             } => Self::EvaluationFailed {
                 seq: *seq,
@@ -5505,6 +5507,7 @@ mod tests {
                     usage: TokenUsage::default(),
                     cost: Some(GOAL_COST),
                     billing: Billing::Api,
+                    provider_account: None,
                     model: GOAL_MODEL.into(),
                 },
                 serde_json::json!({
@@ -5534,6 +5537,7 @@ mod tests {
                     usage: TokenUsage::default(),
                     cost: Some(GOAL_COST),
                     billing: Billing::Api,
+                    provider_account: None,
                     model: GOAL_MODEL.into(),
                 },
                 serde_json::json!({

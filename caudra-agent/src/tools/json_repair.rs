@@ -97,6 +97,8 @@ pub struct ToolSpend {
     pub provider: String,
     pub model: String,
     pub purpose: LedgerPurpose,
+    /// The provider account that served it, when one was named.
+    pub provider_account: Option<String>,
 }
 
 pub struct RepairState {
@@ -289,10 +291,11 @@ impl RepairState {
                     lock(&self.usage).push(ToolSpend {
                         cost: model.billed_cost(&response.usage, fast),
                         usage: response.usage,
-                        billing: model.billing,
+                        billing: response.billing(&model),
                         provider: model.provider.to_string(),
                         model: model.id.clone(),
                         purpose: LedgerPurpose::ToolJsonRepair,
+                        provider_account: response.provider_account_name(),
                     });
                     if response.stop_reason == Some(StopReason::MaxTokens) {
                         return Err(RepairError::Incomplete);
