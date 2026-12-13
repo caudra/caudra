@@ -458,6 +458,8 @@ const LEDGER_MODEL: &str = "claude-opus-5";
 
 const LEDGER_COST: f64 = 0.25;
 
+const LEDGER_ACCOUNT: &str = "work-api";
+
 const GOAL_REASON: &str = "lint has not run";
 
 const GOAL_INPUT: u64 = 400;

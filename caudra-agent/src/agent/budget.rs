@@ -5,13 +5,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use caudra_providers::TokenUsage;
-use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+use caudra_providers::{Billing, Model, StreamResponse, TokenUsage};
+use caudra_storage::sessions::{StoredTokenUsage, add_cost};
+use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
 use thiserror::Error;
 use tracing::warn;
 
 use super::aside::ASIDE_TOOLS_SPENT;
 use crate::memory::compactor::Ledger;
+use crate::session::persist::Spend;
 use crate::types::{AgentEvent, EventSender, TurnCompleteEvent};
 
 /// The tool calls, and the tokens, one run may spend before it is stopped,
@@ -259,12 +261,12 @@ impl CallAllowance {
 /// Where a run's spend goes: an event for the runtime, and the ledger when
 /// the runtime keeps none of its own.
 #[derive(Clone)]
-pub struct Spend {
+pub struct SpendFiler {
     pub events: EventSender,
     pub ledger: Option<Ledger>,
 }
 
-impl Spend {
+impl SpendFiler {
     /// Files one request's spend under `purpose`, once.
     pub async fn report(&self, turn: &TurnCompleteEvent, purpose: LedgerPurpose) {
         self.file(spend_event(turn, purpose)).await;
@@ -302,32 +304,13 @@ pub async fn record_spend(ledger: &Ledger, turn: &TurnCompleteEvent, purpose: Le
 /// Writes the row of `spent`, an [`AgentEvent::ModelUsage`], to the usage
 /// ledger, warning when it cannot.
 async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
-    let AgentEvent::ModelUsage {
-        usage,
-        cost,
-        billing,
-        provider,
-        model,
-        purpose,
-        provider_account,
-    } = spent
-    else {
+    let AgentEvent::ModelUsage { model, purpose, .. } = spent else {
+        return;
+    };
+    let Some(row) = Spend::of(spent).map(|spend| spend.row(&ledger.cwd)) else {
         return;
     };
     let state = ledger.state.clone();
-    let row = TurnUsage {
-        provider: provider.clone(),
-        provider_account: provider_account.clone().unwrap_or_default(),
-        model: model.clone(),
-        cwd: ledger.cwd.clone(),
-        purpose: *purpose,
-        input: usage.input,
-        output: usage.output,
-        cache_creation: usage.cache_creation,
-        cache_read: usage.cache_read,
-        cost: *cost,
-        subscription: billing.is_subscription(),
-    };
     if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&row)).await {
         warn!(
             %error,
@@ -338,16 +321,111 @@ async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
     }
 }
 
+/// What one model request cost, as its response tells it: billed to the
+/// provider account that served it, whose billing can differ from the model's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestSpend {
+    pub usage: TokenUsage,
+    pub cost: Option<f64>,
+    pub billing: Billing,
+    pub provider_account: Option<String>,
+}
+
+impl RequestSpend {
+    /// What `response` to a request on `model` cost, at the rates of the
+    /// speed it ran at.
+    pub fn of(model: &Model, response: &StreamResponse, fast: bool) -> Self {
+        Self {
+            usage: response.usage,
+            cost: model.billed_cost(&response.usage, fast),
+            billing: response.billing(model),
+            provider_account: response.provider_account_name(),
+        }
+    }
+
+    /// The [`AgentEvent::ModelUsage`] that files this spend on `model` under
+    /// `purpose`.
+    pub fn event(&self, model: &Model, purpose: LedgerPurpose) -> AgentEvent {
+        AgentEvent::ModelUsage {
+            usage: self.usage,
+            cost: self.cost,
+            billing: self.billing,
+            provider: model.provider.to_string(),
+            model: model.id.clone(),
+            purpose,
+            provider_account: self.provider_account.clone(),
+        }
+    }
+}
+
+/// The requests one piece of work made, each billed as its own response was,
+/// so a total never files one request under another's billing or account.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestSpends(Vec<RequestSpend>);
+
+impl FromIterator<RequestSpend> for RequestSpends {
+    fn from_iter<I: IntoIterator<Item = RequestSpend>>(spends: I) -> Self {
+        Self(spends.into_iter().collect())
+    }
+}
+
+impl RequestSpends {
+    pub fn push(&mut self, spend: RequestSpend) {
+        self.0.push(spend);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &RequestSpend> {
+        self.0.iter()
+    }
+
+    pub fn usage(&self) -> TokenUsage {
+        self.iter().fold(TokenUsage::default(), |mut total, spend| {
+            total += spend.usage;
+            total
+        })
+    }
+
+    pub fn cost(&self) -> Option<f64> {
+        self.iter().fold(None, |mut total, spend| {
+            add_cost(&mut total, spend.cost);
+            total
+        })
+    }
+
+    /// The tokens and cost, with what a subscription covered kept apart from
+    /// what an API key paid.
+    pub fn billed(&self) -> StoredTokenUsage {
+        self.iter()
+            .fold(StoredTokenUsage::default(), |mut total, spend| {
+                total += spend.usage.billed(spend.cost, spend.billing);
+                total
+            })
+    }
+
+    /// Who paid for the last request, which a single figure for all of them
+    /// names.
+    pub fn last_billing(&self) -> Billing {
+        self.0.last().map(|last| last.billing).unwrap_or_default()
+    }
+
+    /// The account that served the last request.
+    pub fn last_account(&self) -> Option<String> {
+        self.0.last().and_then(|last| last.provider_account.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use caudra_providers::{Billing, Message};
+    use caudra_providers::Message;
+    use caudra_providers::provider_accounts::RoutedProviderAccount;
     use test_case::test_case;
 
     use super::*;
     use crate::code::output::{CodeCall, CodeProgressEvent};
     use crate::tools::ToolEffect;
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::types::ToolStartEvent;
 
     const MAX_CALLS: usize = 2;
@@ -361,6 +439,8 @@ mod tests {
     const READS: &[&str] = &[READ_TOOL];
     const REFUSAL: &str = "calls spent";
     const READS_REFUSAL: &str = "reads spent";
+    const SUBSCRIPTION_PROVIDER: &str = "anthropic";
+    const SUBSCRIPTION_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
 
     fn usage(input: u64, output: u64) -> TokenUsage {
         TokenUsage {
@@ -493,5 +573,67 @@ mod tests {
             allowance.refused(),
             usize::from(read.is_some()) + usize::from(other.is_some())
         );
+    }
+
+    fn subscription_model() -> Model {
+        let mut model = Model::from_spec(SUBSCRIPTION_SPEC).unwrap();
+        model.billing = Billing::Subscription;
+        model
+    }
+
+    fn served(account: Option<RoutedProviderAccount>) -> StreamResponse {
+        StreamResponse {
+            usage: usage(UNDER_TOKENS, UNDER_TOKENS),
+            provider_account: account,
+            ..StreamResponse::default()
+        }
+    }
+
+    #[test_case(Some(api_key_account(SUBSCRIPTION_PROVIDER)), Billing::Api, Some(SERVING_ACCOUNT) ; "an_api_key_account_bills_the_api")]
+    #[test_case(None, Billing::Subscription, None ; "unrouted_keeps_the_model_billing")]
+    fn a_request_is_billed_as_the_account_that_served_it(
+        account: Option<RoutedProviderAccount>,
+        billing: Billing,
+        provider_account: Option<&str>,
+    ) {
+        let model = subscription_model();
+        let spend = RequestSpend::of(&model, &served(account), false);
+        assert_eq!(spend.billing, billing);
+        assert_eq!(spend.provider_account.as_deref(), provider_account);
+        let AgentEvent::ModelUsage {
+            billing: filed_billing,
+            provider_account: filed_account,
+            purpose,
+            ..
+        } = spend.event(&model, LedgerPurpose::Title)
+        else {
+            panic!("a spend files as model usage");
+        };
+        assert_eq!(
+            (filed_billing, filed_account.as_deref(), purpose),
+            (billing, provider_account, LedgerPurpose::Title)
+        );
+    }
+
+    /// Requests served by an API key and by a subscription keep their spend
+    /// apart, and the totals name the last request's account.
+    #[test]
+    fn requests_keep_each_billing_apart() {
+        let model = subscription_model();
+        let unrouted = RequestSpend::of(&model, &served(None), false);
+        let routed = RequestSpend::of(
+            &model,
+            &served(Some(api_key_account(SUBSCRIPTION_PROVIDER))),
+            false,
+        );
+        let spends = RequestSpends::from_iter([unrouted.clone(), routed.clone()]);
+        let billed = spends.billed();
+        assert_eq!(spends.usage(), usage(2 * UNDER_TOKENS, 2 * UNDER_TOKENS));
+        assert_eq!(
+            (billed.cost, billed.subscription_cost),
+            (routed.cost, unrouted.cost)
+        );
+        assert_eq!(spends.last_billing(), Billing::Api);
+        assert_eq!(spends.last_account().as_deref(), Some(SERVING_ACCOUNT));
     }
 }

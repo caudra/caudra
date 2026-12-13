@@ -102,6 +102,7 @@ fn verdict(seq: u64, verdict: GoalVerdict) -> Msg {
         usage: TokenUsage::default(),
         cost: None,
         billing: Billing::Api,
+        provider_account: None,
         model: EVALUATOR.into(),
     })
 }

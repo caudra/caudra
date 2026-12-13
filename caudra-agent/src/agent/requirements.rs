@@ -12,13 +12,14 @@ use caudra_providers::provider::Provider;
 use caudra_providers::tokens::{cut_middle, estimate_tokens_cached};
 use caudra_providers::{
     AgentError, ContentBlock, HistoryItem, HistoryItemKind, MIN_THINKING_BUDGET, Message, Model,
-    ProviderEvent, RequestOptions, TokenUsage, UserOrigin,
+    ProviderEvent, RequestOptions, UserOrigin,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Sender;
 use serde_json::json;
 use tracing::warn;
 
+use super::budget::RequestSpend;
 use super::compaction::COMPACTION_ANCHOR;
 use crate::cancel::CancelToken;
 use crate::tools::QUESTION_TOOL_NAME;
@@ -377,7 +378,7 @@ impl Entry {
 /// model answered with nothing usable; the spend is reported either way.
 pub struct RequirementsOutcome {
     pub text: Option<String>,
-    pub usage: TokenUsage,
+    pub spend: RequestSpend,
 }
 
 /// Asks the model for the list. Text deltas and prefill progress reach
@@ -452,7 +453,7 @@ pub async fn extract(
     match response {
         Ok(response) => Ok(RequirementsOutcome {
             text: clean(&response_text(&response.message)),
-            usage: response.usage,
+            spend: RequestSpend::of(model, &response, false),
         }),
         Err(error) => {
             warn!(%error, model = %model.id, "requirements extraction failed");

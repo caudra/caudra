@@ -857,7 +857,7 @@ impl SessionStore {
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
         let cwd = &self.session.cwd;
-        if let Some(turn) = turn_usage(event, cwd, self.chat_provider()) {
+        if let Some(turn) = turn_usage(event, cwd) {
             self.writer.record_usage(turn);
         }
         match event {
@@ -882,15 +882,6 @@ impl SessionStore {
         }
     }
 
-    /// The provider of the session's chat model, which stands for a goal check whose spec names
-    /// none.
-    fn chat_provider(&self) -> &str {
-        let model = &self.session.model;
-        model
-            .split_once('/')
-            .map_or(model, |(provider, _)| provider)
-    }
-
     /// A plan write the session already holds was counted when it first arrived.
     fn counted(&self, done: &ToolDoneEvent) -> bool {
         &*done.tool == plan::NAME && self.session.tool_outputs().contains_key(&done.id)
@@ -912,11 +903,8 @@ impl SessionStore {
             }
             AgentEvent::TurnComplete(_)
             | AgentEvent::ModelUsage { .. }
-            | AgentEvent::SessionTitle { .. }
-            | AgentEvent::GoalEvaluation { .. }
-            | AgentEvent::GoalEvaluationFailed { .. } => {
-                let chat_provider = self.chat_provider().to_owned();
-                let Some(spend) = Spend::of(event, &chat_provider) else {
+            | AgentEvent::SessionTitle { .. } => {
+                let Some(spend) = Spend::of(event) else {
                     return false;
                 };
                 spend.file_in(&mut self.session);
@@ -3899,8 +3887,6 @@ pub fn billed_cost(event: &AgentEvent) -> Option<f64> {
     let (cost, billing) = match event {
         AgentEvent::TurnComplete(turn) => (turn.cost, turn.billing),
         AgentEvent::ModelUsage { cost, billing, .. }
-        | AgentEvent::GoalEvaluation { cost, billing, .. }
-        | AgentEvent::GoalEvaluationFailed { cost, billing, .. }
         | AgentEvent::SessionTitle { cost, billing, .. } => (*cost, *billing),
         _ => return None,
     };

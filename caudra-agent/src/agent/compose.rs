@@ -4,12 +4,13 @@
 use std::time::Duration;
 
 use caudra_providers::provider::Provider;
-use caudra_providers::{AgentError, Message, Model, RequestOptions, TokenUsage};
+use caudra_providers::{AgentError, Message, Model, RequestOptions};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 
+use super::budget::RequestSpend;
 use super::streaming::{StreamError, stream_silent_with_retry};
 use super::title::{clamp, response_text, strip_thinking};
 use crate::cancel::CancelToken;
@@ -50,7 +51,7 @@ pub struct Composed {
 /// way: an unusable answer was still billed.
 pub struct ComposeOutcome {
     pub composed: Option<Composed>,
-    pub usage: TokenUsage,
+    pub spend: RequestSpend,
     /// The model the request ran on, with its output capped, which prices the spend.
     pub model: Model,
 }
@@ -97,7 +98,7 @@ pub async fn compose(
     match response {
         Ok(response) => Ok(ComposeOutcome {
             composed: parsed(&response_text(&response.message)),
-            usage: response.usage,
+            spend: RequestSpend::of(&model, &response, false),
             model,
         }),
         Err(error) => {
@@ -182,7 +183,7 @@ mod tests {
 
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
-        CacheKey, ContentBlock, ModelInfo, ProviderEvent, Role, StreamResponse,
+        CacheKey, ContentBlock, ModelInfo, ProviderEvent, Role, StreamResponse, TokenUsage,
     };
     use flume::Sender;
     use serde_json::Value;
@@ -352,7 +353,7 @@ mod tests {
 
         assert_eq!(outcome.composed, Some(composed()));
         assert_eq!(
-            (outcome.usage.input, outcome.usage.output),
+            (outcome.spend.usage.input, outcome.spend.usage.output),
             (INPUT_TOKENS, OUTPUT_TOKENS)
         );
         let sent = provider.sent.into_inner().unwrap();
@@ -376,6 +377,6 @@ mod tests {
         let (outcome, _) = composed_with(TITLE.into());
 
         assert_eq!(outcome.composed, None);
-        assert_eq!(outcome.usage.input, INPUT_TOKENS);
+        assert_eq!(outcome.spend.usage.input, INPUT_TOKENS);
     }
 }

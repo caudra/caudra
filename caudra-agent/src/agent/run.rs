@@ -27,7 +27,7 @@ use caudra_providers::{
     StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
-use super::budget::CallAllowance;
+use super::budget::{CallAllowance, RequestSpend, RequestSpends};
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
 use super::call_ids::{CallIds, SessionCallIds};
 use super::commit_preamble;
@@ -1517,13 +1517,15 @@ impl<'h> Agent<'h> {
             else {
                 return;
             };
+            let spend = outcome.spend;
             let title = AgentEvent::SessionTitle {
                 title: outcome.title,
-                usage: outcome.usage,
-                cost: resolved.model.billed_cost(&outcome.usage, false),
-                billing: resolved.model.billing,
+                usage: spend.usage,
+                cost: spend.cost,
+                billing: spend.billing,
                 model: resolved.model.id.clone(),
                 provider: resolved.model.provider.to_string(),
+                provider_account: spend.provider_account,
             };
             let undelivered = match events.upgrade() {
                 Some(event_tx) => event_tx.send(title.clone()).err().map(|_| title),
@@ -1531,7 +1533,7 @@ impl<'h> Agent<'h> {
             };
             if let Some(title) = undelivered
                 && let Some((state, cwd)) = ledger
-                && let Some(turn) = turn_usage(&title, &cwd, "")
+                && let Some(turn) = turn_usage(&title, &cwd)
                 && let Err(error) =
                     smol::unblock(move || UsageLedger::open(&state)?.record(&turn)).await
             {
@@ -3117,12 +3119,8 @@ impl<'h> Agent<'h> {
         let usage = response.usage;
         self.total_usage += usage;
         self.emit_turn_complete(&response, interrupted.is_some())?;
-        self.record_spend(
-            usage,
-            self.model
-                .billed_cost(&usage, self.opts.clamped(&self.model).fast),
-            self.model.billing,
-        );
+        let spend = RequestSpend::of(&self.model, &response, self.opts.clamped(&self.model).fast);
+        self.record_spend(spend.usage, spend.cost, spend.billing);
 
         // Settle the response before deciding whether another request is needed.
         // Tool feedback is already sufficient for repair; charging it must not
@@ -3683,6 +3681,7 @@ impl<'h> Agent<'h> {
                     cost: None,
                     billing: Billing::default(),
                     model: binding_label,
+                    provider_account: None,
                 })?;
                 if cancelled {
                     return Err(AgentError::Cancelled);
@@ -3723,7 +3722,8 @@ impl<'h> Agent<'h> {
                     error_kind = failure.error.kind(),
                     "goal evaluator model unavailable, falling back to chat model"
                 );
-                let announce = failure.usage != TokenUsage::default() || failure.cost.is_some();
+                let announce = failure.spend.usage() != TokenUsage::default()
+                    || failure.spend.cost().is_some();
                 self.record_goal_evaluation_failure(
                     &goal,
                     evaluation,
@@ -3782,10 +3782,7 @@ impl<'h> Agent<'h> {
                 )
                 .await;
         }
-        self.total_usage += result.usage;
-        self.goal
-            .record_usage_for(goal.generation, result.usage, result.cost, result.billing);
-        self.record_cost(result.cost, result.billing);
+        self.bill_goal_check(goal.generation, &result.spend);
         let reason: Arc<str> = Arc::from(result.reason.as_str());
         let guidance = if result.verdict == GoalVerdict::Impossible {
             Box::pin(self.second_opinion(&goal, evaluation, &reason)).await
@@ -3823,8 +3820,8 @@ impl<'h> Agent<'h> {
                 verdict: Some(result.verdict),
                 reason: result.reason.clone(),
                 model: Some(result.model.clone()),
-                usage: Some(result.usage.billed(result.cost, result.billing)),
-                cost: result.cost,
+                usage: Some(result.spend.billed()),
+                cost: result.spend.cost(),
                 ..self.goal_evaluation_draft(evaluation, started_at_ms, outcome.clone())
             },
         );
@@ -3838,10 +3835,11 @@ impl<'h> Agent<'h> {
             evaluation,
             applied: !matches!(apply, GoalApply::Stale),
             outcome,
-            usage: result.usage,
-            cost: result.cost,
-            billing: result.billing,
+            usage: result.spend.usage(),
+            cost: result.spend.cost(),
+            billing: result.spend.last_billing(),
             model: result.model,
+            provider_account: result.spend.last_account(),
         })?;
 
         if self.cancel.is_cancelled() {
@@ -4544,21 +4542,15 @@ impl<'h> Agent<'h> {
         applied: bool,
         announce: bool,
     ) -> Result<(), AgentError> {
-        self.total_usage += failure.usage;
-        self.goal.record_usage_for(
-            goal.generation,
-            failure.usage,
-            failure.cost,
-            failure.billing,
-        );
-        self.record_cost(failure.cost, failure.billing);
+        let spend = failure.spend;
+        self.bill_goal_check(goal.generation, &spend);
         let message = failure.error.to_string();
         let logged = self.goal.log_evaluation(
             goal.goal,
             EvaluationDraft {
                 model: Some(failure.model.clone()),
-                usage: Some(failure.usage.billed(failure.cost, failure.billing)),
-                cost: failure.cost,
+                usage: Some(spend.billed()),
+                cost: spend.cost(),
                 ..self.goal_evaluation_draft(
                     evaluation,
                     started_at_ms,
@@ -4580,11 +4572,24 @@ impl<'h> Agent<'h> {
             evaluation,
             message,
             applied,
-            usage: failure.usage,
-            cost: failure.cost,
-            billing: failure.billing,
+            usage: spend.usage(),
+            cost: spend.cost(),
+            billing: spend.last_billing(),
             model: failure.model,
+            provider_account: spend.last_account(),
         })
+    }
+
+    /// Counts a goal check's requests toward the goal and an engaged
+    /// autopilot, each under the billing of the account that served it. Their
+    /// ledger rows went out as `ModelUsage` when they came back.
+    fn bill_goal_check(&mut self, generation: u64, spend: &RequestSpends) {
+        for request in spend.iter() {
+            self.total_usage += request.usage;
+            self.goal
+                .record_usage_for(generation, request.usage, request.cost, request.billing);
+            self.record_cost(request.cost, request.billing);
+        }
     }
 
     async fn wait_for_reauth(
@@ -5044,7 +5049,7 @@ impl<'h> Agent<'h> {
                 provider: repair.provider,
                 model: repair.model,
                 purpose: repair.purpose,
-                provider_account: None,
+                provider_account: repair.provider_account,
             });
         }
     }
@@ -5310,12 +5315,9 @@ impl<'h> Agent<'h> {
         )
         .await?;
         drop(projected);
-        let usage = compacted.spend.usage;
-        self.total_usage += usage;
-        self.record_spend(usage, compacted.spend.cost, compact_model.billing);
-        if let Some(spend) = compacted.spend.extraction {
-            self.total_usage += spend.usage;
-            self.record_spend(spend.usage, spend.cost, spend.billing);
+        for request in compacted.spend.requests() {
+            self.total_usage += request.usage;
+            self.record_spend(request.usage, request.cost, request.billing);
         }
         compacted.validate()?;
         let listed = self
@@ -6712,7 +6714,7 @@ mod tests {
     use crate::tools::native::tests::tempdir;
     use crate::tools::native::todo_write::TodoWrite;
     use crate::tools::registry::ToolSource;
-    use crate::tools::test_support::NamedMock;
+    use crate::tools::test_support::{NamedMock, SERVING_ACCOUNT, api_key_account};
     use crate::tools::{
         CODE_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect,
         audited_local_tool, local_tool,
@@ -6728,6 +6730,8 @@ mod tests {
     const REFRESHED_ENVIRONMENT: &str = "<system-reminder>\n# Environment\n\n- Working directory: /current\n- Date: 2026-10-26\n</system-reminder>";
     const DECISION_BASE_URL: &str = "http://127.0.0.1:1";
     const DECISION_GOAL: &str = "tests pass";
+    /// How many answers the evaluator asks for before a check fails.
+    const GOAL_CHECK_ATTEMPTS: usize = 3;
     const FEATURE_INPUT_TOKENS: u64 = 1_000;
     /// `jev-latest`, the default TypeSafe model, per million input tokens.
     const JEV_INPUT_RATE: f64 = 0.042;
@@ -11292,6 +11296,48 @@ mod tests {
         });
     }
 
+    /// The evaluator's spend names the provider account that served it, so
+    /// the ledger bills the account rather than leaving it blank.
+    #[test_case(|| goal_response(true, false, "verified") ; "evaluation")]
+    #[test_case(invalid_goal_response ; "failed_evaluation")]
+    fn a_goal_check_reports_the_account_that_served_it(answer: fn() -> StreamResponse) {
+        smol::block_on(async {
+            let account = api_key_account(default_model().provider.as_ref());
+            let mut responses = vec![text_response(StopReason::EndTurn)];
+            responses.extend((0..GOAL_CHECK_ATTEMPTS).map(|_| StreamResponse {
+                provider_account: Some(account.clone()),
+                ..answer()
+            }));
+            let goal = GoalHandle::default();
+            goal.set("tests pass").unwrap();
+            let mut history = History::new(Vec::new());
+            let (agent, event_rx) = make_agent(MockProvider::new(responses), &mut history);
+            let mut agent = agent.with_goal(goal);
+
+            agent.run(default_input()).await.unwrap();
+            drop(agent);
+
+            let reported: Vec<_> = event_rx
+                .try_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::GoalEvaluation {
+                        provider_account,
+                        billing,
+                        ..
+                    }
+                    | AgentEvent::GoalEvaluationFailed {
+                        applied: true,
+                        provider_account,
+                        billing,
+                        ..
+                    } => Some((provider_account, billing)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reported, [(Some(SERVING_ACCOUNT.to_owned()), Billing::Api)]);
+        });
+    }
+
     #[test]
     fn evaluator_tool_call_is_reprompted_without_interrupting_the_goal() {
         smol::block_on(async {
@@ -11698,10 +11744,9 @@ mod tests {
     #[test_case(false; "invalid_json")]
     #[test_case(true; "invalid_tool_call")]
     fn evaluator_failure_leaves_the_goal_idle(tool_call: bool) {
-        const ATTEMPTS: usize = 3;
         smol::block_on(async {
             let mut responses = vec![text_response(StopReason::EndTurn)];
-            responses.extend((0..ATTEMPTS).map(|_| {
+            responses.extend((0..GOAL_CHECK_ATTEMPTS).map(|_| {
                 if tool_call {
                     tool_call_goal_response()
                 } else {
@@ -14025,6 +14070,7 @@ mod tests {
             let (answer, gate) = flume::bounded(1);
             let mut response = title_response();
             response.usage.input = TITLE_INPUT_TOKENS;
+            response.provider_account = Some(api_key_account(default_model().provider.as_ref()));
             let mut history = History::default();
             let (mut agent, event_rx) = make_agent_with_output_store(
                 GatedProvider {
@@ -14042,15 +14088,24 @@ mod tests {
             answer.send(()).unwrap();
             title.await;
 
-            let titles: u64 = UsageLedger::open(&state_dir)
+            let titles: Vec<_> = UsageLedger::open(&state_dir)
                 .unwrap()
                 .buckets(None)
                 .unwrap()
-                .iter()
+                .into_iter()
                 .filter(|bucket| bucket.purpose == LedgerPurpose::Title.storage_name())
-                .map(|bucket| bucket.input)
-                .sum();
-            assert_eq!(titles, TITLE_INPUT_TOKENS, "{LATE_TITLE_UNLEDGERED}");
+                .collect();
+            assert_eq!(
+                titles.iter().map(|bucket| bucket.input).sum::<u64>(),
+                TITLE_INPUT_TOKENS,
+                "{LATE_TITLE_UNLEDGERED}"
+            );
+            assert!(
+                titles
+                    .iter()
+                    .all(|bucket| bucket.provider_account == SERVING_ACCOUNT),
+                "{titles:?}"
+            );
         });
     }
 

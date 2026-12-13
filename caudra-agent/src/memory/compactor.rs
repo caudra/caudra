@@ -16,14 +16,14 @@ use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
     AgentError, CacheKey, ContentBlock, MIN_THINKING_BUDGET, Message, Model, ModelError,
-    ModelPurpose, RequestOptions, Role, Timeouts, TokenUsage,
+    ModelPurpose, RequestOptions, Role, Timeouts,
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::OwnerId;
 use caudra_storage::memory_journal::{
     Entry, EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, StoredNode,
 };
-use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Sender;
 use futures_lite::future::{self, Boxed};
 use serde_json::json;
@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 use super::snapshot::{EntryStatus, statuses};
 use super::store::{MemoryError, MemoryState, MemoryStore, leaf_kind, now_ms};
 use super::tree::{NODE, Part, VIEW, entry_text, replaced_after, scale, stale};
+use crate::agent::budget::{RequestSpend, SpendFiler};
 use crate::agent::requirements::{clean, response_text};
 use crate::agent::task_runner::ModelResolver;
 use crate::nudge::Nudge;
@@ -111,47 +112,6 @@ pub struct Ledger {
     pub state: StateDir,
     /// The project the spend is filed under.
     pub cwd: String,
-}
-
-/// Where each call's spend goes: an event for the runtime, and the ledger
-/// when the runtime keeps none of its own.
-struct Spend {
-    events: EventSender,
-    ledger: Option<Ledger>,
-}
-
-impl Spend {
-    async fn report(&self, model: &Model, usage: TokenUsage) {
-        let cost = model.billed_cost(&usage, false);
-        self.events.try_send(AgentEvent::ModelUsage {
-            usage,
-            cost,
-            billing: model.billing,
-            provider: model.provider.to_string(),
-            model: model.id.clone(),
-            purpose: LedgerPurpose::Memory,
-            provider_account: None,
-        });
-        let Some(Ledger { state, cwd }) = self.ledger.clone() else {
-            return;
-        };
-        let turn = TurnUsage {
-            provider: model.provider.to_string(),
-            provider_account: String::new(),
-            model: model.id.clone(),
-            cwd,
-            purpose: LedgerPurpose::Memory,
-            input: usage.input,
-            output: usage.output,
-            cache_creation: usage.cache_creation,
-            cache_read: usage.cache_read,
-            cost,
-            subscription: model.billing.is_subscription(),
-        };
-        if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&turn)).await {
-            warn!(%error, model = %model.id, "memory summary spend not recorded in the usage ledger");
-        }
-    }
 }
 
 /// The model that writes the lines, and the provider that serves it.
@@ -314,7 +274,7 @@ impl Pump {
             Arc::clone(&store),
             chat,
             resolver(policy, timeouts),
-            Spend { events, ledger },
+            SpendFiler { events, ledger },
             Arc::new(SystemTimer),
         );
         let task = smol::spawn(Arc::new(shared).run(nudge.clone()));
@@ -426,7 +386,7 @@ struct Shared {
     store: Arc<MemoryStore>,
     chat: ModelResolver,
     resolve: Resolve,
-    spend: Spend,
+    spend: SpendFiler,
     timer: Arc<dyn Timer>,
     /// Unique to this pump, so two pumps never build one node, even in one
     /// process.
@@ -439,7 +399,7 @@ impl Shared {
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         resolve: Resolve,
-        spend: Spend,
+        spend: SpendFiler,
         timer: Arc<dyn Timer>,
     ) -> Self {
         Self {
@@ -752,7 +712,9 @@ impl Shared {
             })
         })
         .await?;
-        self.spend.report(model, response.usage).await;
+        self.spend
+            .file(RequestSpend::of(model, &response, false).event(model, LedgerPurpose::Memory))
+            .await;
         clean(&response_text(&response.message)).ok_or(BuildError::Empty)
     }
 
@@ -996,8 +958,9 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use caudra_providers::provider::BoxFuture;
-    use caudra_providers::{ModelInfo, ProviderEvent, StopReason, StreamResponse};
+    use caudra_providers::{ModelInfo, ProviderEvent, StopReason, StreamResponse, TokenUsage};
     use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::usage_ledger::UsageLedger;
     use flume::Receiver;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1005,6 +968,7 @@ mod tests {
 
     use super::*;
     use crate::memory::store::Source;
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::types::{Envelope, MEMORY_EVENT_RUN_ID};
 
     const SCOPE: &str = "projects/compactor";
@@ -1014,6 +978,7 @@ mod tests {
     const CWD: &str = "/work/project";
     const CHAT_SPEC: &str = "openai/gpt-5.6-sol";
     const FAST_SPEC: &str = "openai/gpt-5.6-luna";
+    const SERVING_PROVIDER: &str = "openai";
     /// Refuses a binding to the OpenAI Fast model.
     const ONLY_ANTHROPIC: &str = "anthropic/*";
     /// Four leaves, the two merges over them, and the one over those.
@@ -1243,7 +1208,7 @@ mod tests {
                 })
             })
         });
-        let spend = Spend {
+        let spend = SpendFiler {
             events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
             ledger,
         };
@@ -1282,6 +1247,7 @@ mod tests {
             },
             usage: USAGE,
             stop_reason: Some(StopReason::EndTurn),
+            provider_account: Some(api_key_account(SERVING_PROVIDER)),
             ..StreamResponse::default()
         }
     }
@@ -1528,8 +1494,9 @@ mod tests {
                         provider,
                         model,
                         purpose,
+                        provider_account,
                         ..
-                    } => Some((usage, provider, model, purpose)),
+                    } => Some((usage, provider, model, purpose, provider_account)),
                     _ => None,
                 })
                 .collect();
@@ -1538,18 +1505,26 @@ mod tests {
                 fast.provider.to_string(),
                 fast.id,
                 LedgerPurpose::Memory,
+                Some(SERVING_ACCOUNT.to_owned()),
             );
             assert_eq!(spent, [call.clone(), call]);
             let rows = UsageLedger::open(&fixture.state_dir())
                 .unwrap()
                 .buckets(None)
                 .unwrap();
-            let recorded: u64 = rows
+            let recorded: Vec<_> = rows
                 .iter()
                 .filter(|row| row.purpose == LedgerPurpose::Memory.storage_name() && row.cwd == CWD)
-                .map(|row| row.input)
-                .sum();
-            assert_eq!(recorded, 2 * USAGE.input);
+                .collect();
+            assert_eq!(
+                recorded.iter().map(|row| row.input).sum::<u64>(),
+                2 * USAGE.input
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .all(|row| row.provider_account == SERVING_ACCOUNT && !row.subscription)
+            );
         });
     }
 

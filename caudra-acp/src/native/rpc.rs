@@ -44,6 +44,7 @@ use caudra_storage::id::{ItemId, MessageId, SessionId};
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::PermissionLifetime;
 use caudra_storage::sessions::{PendingConversationRevert, StoredMode, StoredSubagentTaskSpec};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use strum::VariantNames;
@@ -766,6 +767,21 @@ pub struct WireClientSpend {
     pub usage: TokenUsage,
     pub cost: Option<f64>,
     pub billing: Billing,
+    /// The [`LedgerPurpose`] storage name. A peer from before it was sent
+    /// spent only on `/extract`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+}
+
+impl WireClientSpend {
+    /// What the spend was for, `/extract` when the peer did not say or named
+    /// a purpose this build does not know.
+    pub fn ledger_purpose(&self) -> LedgerPurpose {
+        self.purpose
+            .as_deref()
+            .and_then(LedgerPurpose::from_storage_name)
+            .unwrap_or(LedgerPurpose::Extract)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1506,11 +1522,38 @@ impl From<ControlError> for WireControlError {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
 
     const NOTICE: &str = "Reverted 2 files";
     const DRAFT: &str = "the prompt handed back";
+    const SPEND_PROVIDER: &str = "anthropic";
+    const SPEND_MODEL: &str = "claude-haiku-4-5";
+    const UNKNOWN_PURPOSE: &str = "a_purpose_from_a_newer_peer";
+
+    /// A side spend keeps the purpose its peer named, and one from a peer
+    /// that names none, or none this build knows, files as `/extract`.
+    #[test_case(Some(LedgerPurpose::ChangeRequest.storage_name()), LedgerPurpose::ChangeRequest ; "named_purpose")]
+    #[test_case(None, LedgerPurpose::Extract ; "older_peer")]
+    #[test_case(Some(UNKNOWN_PURPOSE), LedgerPurpose::Extract ; "unknown_purpose")]
+    fn a_client_spend_reads_its_purpose(purpose: Option<&str>, expected: LedgerPurpose) {
+        let mut sent = json!({
+            "provider": SPEND_PROVIDER,
+            "account": null,
+            "model": SPEND_MODEL,
+            "usage": TokenUsage::default(),
+            "cost": null,
+            "billing": Billing::Api,
+        });
+        if let Some(purpose) = purpose {
+            sent["purpose"] = purpose.into();
+        }
+
+        let spend: WireClientSpend = serde_json::from_value(sent).expect("a spend deserializes");
+
+        assert_eq!(spend.ledger_purpose(), expected);
+    }
 
     fn pending() -> PendingConversationRevert {
         PendingConversationRevert {

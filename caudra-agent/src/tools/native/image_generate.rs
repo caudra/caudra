@@ -422,6 +422,8 @@ impl<'a> Booking<'a> {
             provider: UsageClass::Images.usage_provider(&self.endpoint.backend),
             model: answered.to_owned(),
             purpose: LedgerPurpose::Image,
+            provider_account: (!self.endpoint.provider_account.is_empty())
+                .then(|| self.endpoint.provider_account.clone()),
         });
         cost
     }

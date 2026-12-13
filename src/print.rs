@@ -598,14 +598,9 @@ pub fn run(
                 }
             }
             AgentEvent::CommissionSpan(_) => {}
-            AgentEvent::GoalEvaluating { .. } | AgentEvent::GoalSkipped { .. } => {}
-            AgentEvent::GoalEvaluation {
-                cost: goal_cost,
-                billing,
-                ..
-            } => {
-                add_spend(&mut cost, &mut subscription_cost, *goal_cost, *billing);
-            }
+            AgentEvent::GoalEvaluating { .. }
+            | AgentEvent::GoalSkipped { .. }
+            | AgentEvent::GoalEvaluation { .. } => {}
             AgentEvent::GoalFinished { result, .. } => {
                 if result.verdict != GoalVerdict::Met {
                     is_error = true;
@@ -655,11 +650,8 @@ pub fn run(
                 evaluation,
                 message,
                 applied,
-                cost: goal_cost,
-                billing,
                 ..
             } => {
-                add_spend(&mut cost, &mut subscription_cost, *goal_cost, *billing);
                 if *applied {
                     is_error = true;
                     result_text = format!("Goal evaluation #{evaluation} failed: {message}");

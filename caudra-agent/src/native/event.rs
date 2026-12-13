@@ -133,6 +133,8 @@ pub enum WireEvent {
         cost: Option<f64>,
         billing: Billing,
         model: String,
+        #[serde(rename = "account")]
+        provider_account: Option<String>,
     },
     GoalFinished {
         result: WireGoalResult,
@@ -180,6 +182,8 @@ pub enum WireEvent {
         cost: Option<f64>,
         billing: Billing,
         model: String,
+        #[serde(rename = "account")]
+        provider_account: Option<String>,
     },
     GoalClearedAfterError {
         condition: String,
@@ -264,6 +268,8 @@ pub enum WireEvent {
         billing: Billing,
         model: String,
         provider: String,
+        #[serde(rename = "account")]
+        provider_account: Option<String>,
     },
     Retry {
         attempt: u32,
@@ -687,6 +693,7 @@ impl Project for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             } => WireEvent::GoalEvaluation {
                 seq: *seq,
                 goal: *goal,
@@ -701,6 +708,7 @@ impl Project for AgentEvent {
                 cost: *cost,
                 billing: *billing,
                 model: model.clone(),
+                provider_account: provider_account.clone(),
             },
             Self::GoalFinished {
                 result,
@@ -773,6 +781,7 @@ impl Project for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             } => WireEvent::GoalEvaluationFailed {
                 seq: *seq,
                 goal: *goal,
@@ -785,6 +794,7 @@ impl Project for AgentEvent {
                 cost: *cost,
                 billing: *billing,
                 model: model.clone(),
+                provider_account: provider_account.clone(),
             },
             Self::GoalClearedAfterError {
                 condition,
@@ -905,6 +915,7 @@ impl Project for AgentEvent {
                 billing,
                 model,
                 provider,
+                provider_account,
             } => WireEvent::SessionTitle {
                 title: title.clone(),
                 usage: *usage,
@@ -912,6 +923,7 @@ impl Project for AgentEvent {
                 billing: *billing,
                 model: model.clone(),
                 provider: provider.clone(),
+                provider_account: provider_account.clone(),
             },
             Self::Retry {
                 attempt,
@@ -1138,6 +1150,7 @@ impl FromWire for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             } => Self::GoalEvaluation {
                 seq,
                 goal,
@@ -1152,6 +1165,7 @@ impl FromWire for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             },
             WireEvent::GoalFinished {
                 result,
@@ -1222,6 +1236,7 @@ impl FromWire for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             } => Self::GoalEvaluationFailed {
                 seq,
                 goal,
@@ -1234,6 +1249,7 @@ impl FromWire for AgentEvent {
                 cost,
                 billing,
                 model,
+                provider_account,
             },
             WireEvent::GoalClearedAfterError {
                 condition,
@@ -1361,6 +1377,7 @@ impl FromWire for AgentEvent {
                 billing,
                 model,
                 provider,
+                provider_account,
             } => Self::SessionTitle {
                 title,
                 usage,
@@ -1368,6 +1385,7 @@ impl FromWire for AgentEvent {
                 billing,
                 model,
                 provider,
+                provider_account,
             },
             WireEvent::Retry {
                 attempt,
@@ -1947,6 +1965,7 @@ pub(crate) mod tests {
                 cost: Some(COST),
                 billing: Billing::Api,
                 model: MODEL.to_owned(),
+                provider_account: Some(TEXT.to_owned()),
             },
             AgentEvent::GoalFinished {
                 result: goal_result(),
@@ -1992,6 +2011,7 @@ pub(crate) mod tests {
                 cost: None,
                 billing: Billing::Api,
                 model: MODEL.to_owned(),
+                provider_account: None,
             },
             AgentEvent::GoalClearedAfterError {
                 condition: TEXT.to_owned(),
@@ -2088,6 +2108,7 @@ pub(crate) mod tests {
                 billing: Billing::Api,
                 model: MODEL.to_owned(),
                 provider: PROVIDER.to_owned(),
+                provider_account: Some(TEXT.to_owned()),
             },
             AgentEvent::Retry {
                 attempt: 1,

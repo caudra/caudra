@@ -39,7 +39,6 @@ use caudra_providers::provider::BoxFuture;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message};
 use caudra_storage::background::BackgroundCursor;
 use caudra_storage::id::SessionId;
-use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
 use smol::future;
 use smol::lock::RwLock;
@@ -1525,6 +1524,7 @@ impl HostRpc {
     /// Takes a controller's side spend, which the session counts as its own, once it is a cost
     /// the session can count.
     fn spend(&self, spend: WireClientSpend) -> Result<Pending, WireControlError> {
+        let purpose = spend.ledger_purpose();
         let WireClientSpend {
             provider,
             provider_account,
@@ -1532,6 +1532,7 @@ impl HostRpc {
             usage,
             cost,
             billing,
+            purpose: _,
         } = spend;
         if cost.is_some_and(|cost| !cost.is_finite() || cost < 0.0) {
             return Err(WireControlError::Refused {
@@ -1551,7 +1552,7 @@ impl HostRpc {
                     provider,
                     provider_account,
                     model,
-                    purpose: LedgerPurpose::Extract,
+                    purpose,
                     usage,
                     cost,
                     billing,
@@ -1755,6 +1756,7 @@ mod tests {
     use caudra_storage::autopilot::AutopilotStopper;
     use caudra_storage::background::TaskRecord;
     use caudra_storage::sessions::{RuntimeRetry, SessionDatabase, StoredMode};
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, json};
     use smol::LocalExecutor;
     use strum::IntoEnumIterator;
@@ -1997,6 +1999,7 @@ mod tests {
                     usage: TokenUsage::default(),
                     cost: Some(0.0),
                     billing: Billing::default(),
+                    purpose: None,
                 },
             }),
         }

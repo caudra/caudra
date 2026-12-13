@@ -1952,6 +1952,7 @@ fn title_spend_reaches_the_ledger_without_moving_the_context_size() {
         },
         cost: Some(GOAL_COST),
         billing: Billing::Api,
+        provider_account: Some(LEDGER_ACCOUNT.into()),
         model: LEDGER_MODEL.into(),
         provider: OTHER_PROVIDER.into(),
     }));
@@ -1971,6 +1972,10 @@ fn title_spend_reaches_the_ledger_without_moving_the_context_size() {
     );
     assert_eq!(
         rows[0].provider, OTHER_PROVIDER,
+        "{TITLE_SPEND_IS_RECORDED}"
+    );
+    assert_eq!(
+        rows[0].provider_account, LEDGER_ACCOUNT,
         "{TITLE_SPEND_IS_RECORDED}"
     );
     assert_eq!(rows[0].cost, GOAL_COST, "{TITLE_SPEND_IS_RECORDED}");
@@ -1993,6 +1998,7 @@ fn an_unusable_title_still_records_what_it_cost() {
         },
         cost: Some(GOAL_COST),
         billing: Billing::Api,
+        provider_account: None,
         model: LEDGER_MODEL.into(),
         provider: TEST_PROVIDER.into(),
     }));

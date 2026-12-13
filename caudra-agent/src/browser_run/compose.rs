@@ -13,11 +13,12 @@ use caudra_providers::{
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::{Value, json};
 
+use crate::agent::budget::RequestSpend;
 use crate::agent::side_model;
 use crate::agent::title::{response_text, strip_thinking};
 use crate::agent::{StreamError, stream_silent_with_retry};
 use crate::cancel::CancelToken;
-use crate::types::{AgentEvent, EventSender};
+use crate::types::EventSender;
 
 /// Enough for a field's text, and for a model that reasons to keep a thinking budget.
 const COMPOSE_OUTPUT_TOKENS: u32 = MIN_THINKING_BUDGET * 4;
@@ -81,19 +82,12 @@ impl Compose for SideComposer {
         })
         .await
         .map_err(|error| AgentError::from(error).to_string())?;
-        let usd = side.model.billed_cost(&response.usage, false);
-        self.events.try_send(AgentEvent::ModelUsage {
-            usage: response.usage,
-            cost: usd,
-            billing: response.billing(&side.model),
-            provider: side.model.provider.to_string(),
-            model: side.model.id.clone(),
-            purpose: LedgerPurpose::Browser,
-            provider_account: response.provider_account_name(),
-        });
+        let spend = RequestSpend::of(&side.model, &response, false);
+        self.events
+            .try_send(spend.event(&side.model, LedgerPurpose::Browser));
         Ok(Composed {
             text: parse(&response_text(&response.message)),
-            usd,
+            usd: spend.cost,
         })
     }
 }

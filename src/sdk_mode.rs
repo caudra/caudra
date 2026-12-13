@@ -418,6 +418,8 @@ enum GoalSystemPayload<'a> {
         usage: TokenUsage,
         cost: Option<f64>,
         billing: Billing,
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        provider_account: Option<&'a str>,
         model: &'a str,
     },
     EvaluationFailed {
@@ -431,6 +433,8 @@ enum GoalSystemPayload<'a> {
         usage: TokenUsage,
         cost: Option<f64>,
         billing: Billing,
+        #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+        provider_account: Option<&'a str>,
         model: &'a str,
     },
     /// The prescreen judged the goal unlikely met, so the evaluator never ran.
@@ -489,6 +493,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage,
                 cost,
                 billing,
+                provider_account,
                 model,
             } => Self::Evaluation {
                 seq: *seq,
@@ -503,6 +508,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage: *usage,
                 cost: *cost,
                 billing: *billing,
+                provider_account: provider_account.as_deref(),
                 model,
             },
             AgentEvent::GoalEvaluationFailed {
@@ -516,6 +522,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage,
                 cost,
                 billing,
+                provider_account,
                 model,
             } => Self::EvaluationFailed {
                 seq: *seq,
@@ -528,6 +535,7 @@ impl<'a> GoalSystemPayload<'a> {
                 usage: *usage,
                 cost: *cost,
                 billing: *billing,
+                provider_account: provider_account.as_deref(),
                 model,
             },
             AgentEvent::GoalSkipped {
@@ -3323,14 +3331,9 @@ impl EventPump {
             | AgentEvent::GoalStalled { .. }
             | AgentEvent::GoalWaiting { .. }
             | AgentEvent::GoalTurnLimit { .. }
-            | AgentEvent::GoalClearedAfterError { .. } => self.emit_goal(&envelope.event)?,
-            AgentEvent::GoalEvaluation { cost, billing, .. }
-            | AgentEvent::GoalEvaluationFailed { cost, billing, .. } => {
-                if !detached {
-                    self.add_spend(*cost, *billing);
-                }
-                self.emit_goal(&envelope.event)?;
-            }
+            | AgentEvent::GoalClearedAfterError { .. }
+            | AgentEvent::GoalEvaluation { .. }
+            | AgentEvent::GoalEvaluationFailed { .. } => self.emit_goal(&envelope.event)?,
             AgentEvent::Retry {
                 attempt,
                 message,
@@ -5444,6 +5447,9 @@ mod tests {
     const OTHER_GOAL_CONDITION: &str = "the suite is fast";
     const GOAL_REASON: &str = "two tests still fail";
     const GOAL_MODEL: &str = "anthropic/claude-haiku";
+    const GOAL_ACCOUNT: &str = "work-api";
+    const GOAL_SPENDS_NOTHING: &str =
+        "a goal event only reports spend its attempts already filed as model usage";
     const GOAL_FAILURE: &str = "evaluator returned no text";
     const GOAL_COST: f64 = 0.125;
     const GOAL_EVALUATION: u32 = 2;
@@ -5480,16 +5486,14 @@ mod tests {
         }
     }
 
-    /// A goal event, the `goal` message fields it must become, and the
-    /// spend it adds to the turn.
-    fn goal_event(kind: &str) -> (AgentEvent, Value, Option<f64>) {
+    /// A goal event and the `goal` message fields it must become.
+    fn goal_event(kind: &str) -> (AgentEvent, Value) {
         match kind {
             "evaluating" => (
                 AgentEvent::GoalEvaluating {
                     evaluation: GOAL_EVALUATION,
                 },
                 serde_json::json!({"evaluation": GOAL_EVALUATION}),
-                None,
             ),
             "evaluation" => (
                 AgentEvent::GoalEvaluation {
@@ -5505,6 +5509,7 @@ mod tests {
                     usage: TokenUsage::default(),
                     cost: Some(GOAL_COST),
                     billing: Billing::Api,
+                    provider_account: Some(GOAL_ACCOUNT.into()),
                     model: GOAL_MODEL.into(),
                 },
                 serde_json::json!({
@@ -5518,9 +5523,9 @@ mod tests {
                     "applied": true,
                     "outcome": {"status": "reconsidered"},
                     "cost": GOAL_COST,
+                    "account": GOAL_ACCOUNT,
                     "model": GOAL_MODEL,
                 }),
-                Some(GOAL_COST),
             ),
             "evaluation_failed" => (
                 AgentEvent::GoalEvaluationFailed {
@@ -5534,6 +5539,7 @@ mod tests {
                     usage: TokenUsage::default(),
                     cost: Some(GOAL_COST),
                     billing: Billing::Api,
+                    provider_account: None,
                     model: GOAL_MODEL.into(),
                 },
                 serde_json::json!({
@@ -5545,9 +5551,9 @@ mod tests {
                     "message": GOAL_FAILURE,
                     "applied": false,
                     "cost": GOAL_COST,
+                    "account": null,
                     "model": GOAL_MODEL,
                 }),
-                Some(GOAL_COST),
             ),
             "skipped" => (
                 AgentEvent::GoalSkipped {
@@ -5564,14 +5570,12 @@ mod tests {
                     "probability": GOAL_PASS_PROBABILITY,
                     "at_ms": GOAL_AT_MS,
                 }),
-                None,
             ),
             "deferred" => (
                 AgentEvent::GoalDeferred {
                     active_background_tasks: GOAL_TASKS,
                 },
                 serde_json::json!({"active_background_tasks": GOAL_TASKS}),
-                None,
             ),
             "finished" => (
                 AgentEvent::GoalFinished {
@@ -5588,7 +5592,6 @@ mod tests {
                     "duration_ms": GOAL_DURATION_MS,
                     "cost": GOAL_COST,
                 }),
-                None,
             ),
             "loop_cap" => (
                 AgentEvent::GoalLoopCap {
@@ -5602,7 +5605,6 @@ mod tests {
                     "continuations": GOAL_CONTINUATIONS,
                     "limit": GOAL_LIMIT,
                 }),
-                None,
             ),
             "stalled" => (
                 AgentEvent::GoalStalled {
@@ -5614,7 +5616,6 @@ mod tests {
                     "evaluations": GOAL_EVALUATION,
                     "turns": GOAL_STALLED_TURNS,
                 }),
-                None,
             ),
             "waiting" => (
                 AgentEvent::GoalWaiting {
@@ -5629,14 +5630,12 @@ mod tests {
                     "limit": GOAL_LIMIT,
                     "delay_ms": GOAL_WAIT_DELAY_MS,
                 }),
-                None,
             ),
             "turn_limit" => (
                 AgentEvent::GoalTurnLimit {
                     evaluations: GOAL_EVALUATION,
                 },
                 serde_json::json!({"evaluations": GOAL_EVALUATION}),
-                None,
             ),
             "cleared_after_error" => (
                 AgentEvent::GoalClearedAfterError {
@@ -5645,7 +5644,6 @@ mod tests {
                     autopilot_owned: false,
                 },
                 serde_json::json!({"condition": GOAL_CONDITION, "message": GOAL_FAILURE}),
-                None,
             ),
             other => unreachable!("no goal event is named {other}"),
         }
@@ -5663,7 +5661,7 @@ mod tests {
     #[test_case("turn_limit"; "turn_limit")]
     #[test_case("cleared_after_error"; "cleared_after_error")]
     fn a_goal_event_is_a_goal_system_message(kind: &str) {
-        let (event, fields, spend) = goal_event(kind);
+        let (event, fields) = goal_event(kind);
         let (mut pump, out_rx, _) =
             permission_event_pump(permission_manager(), PermissionMode::Default);
 
@@ -5683,7 +5681,7 @@ mod tests {
             assert_eq!(&message[key], value, "{kind}.{key}");
         }
         assert!(out_rx.is_empty());
-        assert_eq!(pump.cost, spend);
+        assert_eq!(pump.cost, None, "{GOAL_SPENDS_NOTHING}");
     }
 
     fn kickoff_queue() -> (SessionQueue, QueueReceiver) {
@@ -5798,7 +5796,7 @@ mod tests {
 
         goal.set_continuation_limit(GOAL_LIMIT);
         goal.restore_finished(goal_result());
-        let (_, mut expected, _) = goal_event("finished");
+        let (_, mut expected) = goal_event("finished");
         expected["status"] = GOAL_FINISHED.into();
         expected["continuation_limit"] = GOAL_LIMIT.into();
         expected["subscription_cost"] = Value::Null;

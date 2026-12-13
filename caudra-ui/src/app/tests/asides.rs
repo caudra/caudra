@@ -1826,7 +1826,7 @@ fn extract_answer(text: &str, usage: TokenUsage, cost: Option<f64>) -> [AgentEve
             provider: TEST_PROVIDER.into(),
             model: EXTRACT_MODEL.into(),
             purpose: LedgerPurpose::Extract,
-            provider_account: None,
+            provider_account: Some(LEDGER_ACCOUNT.into()),
         },
         AgentEvent::Done {
             usage,
@@ -1909,6 +1909,7 @@ fn extract_usage_settles_once_under_the_extract_purpose() {
     let rows = UsageLedger::open(&dir).unwrap().buckets(None).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].purpose, LedgerPurpose::Extract.storage_name());
+    assert_eq!(rows[0].provider_account, LEDGER_ACCOUNT);
     assert_eq!(rows[0].cost, EXTRACT_COST);
 }
 
