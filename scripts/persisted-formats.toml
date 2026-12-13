@@ -230,6 +230,17 @@ const = "USAGE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "serve-manage-usage-nested"
+path = "caudra-serve/src/manage/usage.rs"
+const = "NESTED_VERSION"
+# v3 is the `manage/usage` report a client asks for in the
+# `X-Caudra-Usage-Version` header: each endpoint's rows nest under the provider
+# they count under, whose figures and filters take them in. A client that
+# sends no header reads the v2 report, so an older client still reads a newer
+# node, and an older node ignores the header and answers v2.
+kind = "protocol"
+
+[[tracked]]
 name = "usage-merge-backup"
 path = "caudra-storage/src/usage_merge.rs"
 const = "BACKUP_VERSION"

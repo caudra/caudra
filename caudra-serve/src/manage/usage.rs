@@ -10,13 +10,14 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::provider::usage_provider_name;
 use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
+use caudra_storage::endpoint_usage::EndpointOwner;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use caudra_storage::usage_ledger::{
     SessionRow, SessionUsage, Split, Step, UsageFilters, UsageQuery, UsageReport, UsageReportError,
 };
 use caudra_storage::{StateClass, StorageError};
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,9 +32,15 @@ pub(crate) const USAGE_PATH: &str = "/manage/usage";
 pub(super) const SESSIONS_PATH: &str = "/manage/usage/sessions";
 pub(super) const SESSION_PATH: &str = "/manage/usage/sessions/{id}";
 /// The shape of every answer under `manage/usage`. Raised when a field
-/// changes meaning or goes; a new field is only added. Version 3 nests
-/// endpoint rows under the provider they count under.
-pub(super) const USAGE_VERSION: u32 = 3;
+/// changes meaning or goes; a new field is only added.
+pub(super) const USAGE_VERSION: u32 = 2;
+/// The report's shape for a client that names it in [`VERSION_HEADER`]: each
+/// endpoint's rows nest under the provider it counts under, whose figures and
+/// filter take them in. A client that names none reads [`USAGE_VERSION`]'s,
+/// so one that predates nesting still reads a newer node.
+pub(super) const NESTED_VERSION: u32 = 3;
+/// Names the newest report version the client reads.
+const VERSION_HEADER: &str = "x-caudra-usage-version";
 const UTC: &str = "UTC";
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -199,9 +206,14 @@ fn warming(summary: WarmingSummary) -> Vec<Warming> {
 
 async fn report(
     State(state): State<Arc<NodeState>>,
+    headers: HeaderMap,
     query: Result<Query<ReportParams>, QueryRejection>,
 ) -> Result<Response, UsageError> {
     let params = params(query)?;
+    let nested = headers
+        .get(VERSION_HEADER)
+        .and_then(|value| value.to_str().ok()?.trim().parse::<u32>().ok())
+        .is_some_and(|version| version >= NESTED_VERSION);
     let to = end(params.from, params.to)?;
     let query = UsageQuery {
         from: params.from,
@@ -223,17 +235,27 @@ async fn report(
             .unwrap_or(TimeZone::UTC);
         let providers = ProvidersConfig::load();
         let owner = |class, name: &str| endpoint_usage_provider(&providers, class, name);
-        let (usage, summary) =
-            UsageReport::read(database, &query, &tz, params.step, params.split, &owner).map_err(
-                |error| match error {
-                    UsageReportError::Storage(storage) => UsageError::Storage(storage),
-                    UsageReportError::TooManyPoints | UsageReportError::InvalidRange(_) => {
-                        UsageError::Query(error.to_string())
-                    }
-                },
-            )?;
+        let owner: EndpointOwner = &owner;
+        let (usage, summary) = UsageReport::read(
+            database,
+            &query,
+            &tz,
+            params.step,
+            params.split,
+            nested.then_some(owner),
+        )
+        .map_err(|error| match error {
+            UsageReportError::Storage(storage) => UsageError::Storage(storage),
+            UsageReportError::TooManyPoints | UsageReportError::InvalidRange(_) => {
+                UsageError::Query(error.to_string())
+            }
+        })?;
         Ok(Report {
-            version: USAGE_VERSION,
+            version: if nested {
+                NESTED_VERSION
+            } else {
+                USAGE_VERSION
+            },
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
             from: query.from,
             to,
@@ -343,7 +365,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BAD_QUERY, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC, warming,
+        BAD_QUERY, NESTED_VERSION, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC,
+        VERSION_HEADER, warming,
     };
     use crate::Access;
     use crate::test_server::{
@@ -365,6 +388,8 @@ mod tests {
     const NESTED: &str = "src";
     const GIT_MARKER: &str = ".git";
     const HEAD: &str = "ref: refs/heads/main\n";
+    const UNNESTED: &str =
+        "a client that names no version must read the report as it was before endpoints nested";
 
     #[test_case(EpisodeKind::Real ; "real")]
     #[test_case(EpisodeKind::Shadow ; "shadow")]
@@ -391,6 +416,13 @@ mod tests {
     fn get(server: &TestServer, path: &str) -> Reply {
         server.send(Method::GET, &self_path(path), |r| {
             r.bearer_auth(server.server.secret().expose())
+        })
+    }
+
+    fn get_nested(server: &TestServer, path: &str) -> Reply {
+        server.send(Method::GET, &self_path(path), |r| {
+            r.bearer_auth(server.server.secret().expose())
+                .header(VERSION_HEADER, NESTED_VERSION)
         })
     }
 
@@ -504,7 +536,7 @@ mod tests {
     }
 
     /// A decision call of the endpoint [`ENDPOINT`], and a chat turn of
-    /// [`PROVIDER`], answered for all time.
+    /// [`PROVIDER`], answered for all time to a client that reads nesting.
     fn endpoint_report(server: &TestServer, query: &str) -> Result<Value, Box<dyn Error>> {
         let ledger = UsageLedger::open(&server.state_dir)?;
         ledger.record_at(&covered_turn(), 0)?;
@@ -516,9 +548,41 @@ mod tests {
             },
             0,
         )?;
-        let response = get(server, &format!("{USAGE_PATH}?to=1{query}"));
+        let response = get_nested(server, &format!("{USAGE_PATH}?to=1{query}"));
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-        Ok(serde_json::from_str(&response.body)?)
+        let body: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["version"], NESTED_VERSION);
+        Ok(body)
+    }
+
+    #[test]
+    fn a_client_that_names_no_version_reads_each_endpoint_as_its_own_row()
+    -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let ledger = UsageLedger::open(&server.state_dir)?;
+        let endpoint = UsageClass::Decisions.usage_provider(ENDPOINT);
+        ledger.record_at(&covered_turn(), 0)?;
+        ledger.record_at(
+            &TurnUsage {
+                provider: endpoint.clone(),
+                ..covered_turn()
+            },
+            0,
+        )?;
+
+        let response = get(&server, &format!("{USAGE_PATH}?to=1"));
+
+        let body: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["version"], USAGE_VERSION, "{UNNESTED}");
+        let labels: Vec<&Value> = body["breakdowns"]["provider"]["rows"]
+            .as_array()
+            .ok_or("no provider rows")?
+            .iter()
+            .map(|row| &row["label"])
+            .collect();
+        assert_eq!(labels.len(), 2, "{UNNESTED}: {labels:?}");
+        assert!(labels.contains(&&json!(endpoint)), "{UNNESTED}: {labels:?}");
+        Ok(())
     }
 
     #[test]

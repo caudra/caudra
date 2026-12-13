@@ -8,7 +8,11 @@ const USAGE_PATH = "/manage/usage"
 const SESSIONS_SEGMENT = "/sessions"
 const MERGE_SEGMENT = "/merge"
 const TARGETS_SEGMENT = "/targets"
-export const USAGE_VERSION = 3
+/** The shape of every answer under `manage/usage`, and of a report from a node that does not nest endpoints. */
+export const USAGE_VERSION = 2
+/** A report whose endpoint rows nest under the provider they count under, which a node sends only when asked. */
+export const NESTED_USAGE_VERSION = 3
+const VERSION_HEADER = "X-Caudra-Usage-Version"
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
@@ -61,6 +65,7 @@ const breakdownSchema = z.object({ rows: z.array(sliceSchema), other: sliceSchem
 const providerBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ endpoints: z.array(sliceSchema).optional() })) })
 const worktreeBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ project: z.string() })) })
 const version = z.literal(USAGE_VERSION)
+const reportVersion = z.union([version, z.literal(NESTED_USAGE_VERSION)])
 
 const partSchema = z.object({ cost, subscription_cost: cost, tokens: count, turns: count })
 
@@ -80,7 +85,7 @@ const warmingSchema = z.object({
 })
 
 export const usageReportSchema = z.object({
-  version,
+  version: reportVersion,
   /** The zone the node used, UTC when it did not know the one asked for. */
   tz: z.string(),
   from: z.number().nullable(),
@@ -242,7 +247,8 @@ export function usageClient(fetch: Fetch, storage: TokenStorage): UsageClient {
     return schema.parse(body)
   }
   return {
-    report: (node, params, signal) => read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal),
+    report: (node, params, signal) =>
+      read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal, { headers: { [VERSION_HEADER]: String(NESTED_USAGE_VERSION) } }),
     sessions: (node, params, signal) => read(`${usageSessionsPath(node)}?${sessionsQuery(params)}`, sessionsReplySchema, signal),
     session: (node, id, signal) => read(usageSessionPath(node, id), sessionDetailSchema, signal),
     mergeTargets: (node, from, signal) => read(`${usageMergeTargetsPath(node)}?${query({ from })}`, mergeTargetsSchema, signal),

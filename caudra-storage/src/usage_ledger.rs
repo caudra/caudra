@@ -569,27 +569,31 @@ impl UsageLedger {
 }
 
 impl UsageReport {
-    /// The provider breakdown and series nest each endpoint's spend under
-    /// the provider `owner` names, and its spend on an account under that
-    /// provider's account. A provider or account filter takes in the
-    /// endpoints nested under its provider.
+    /// With `owner`, the provider breakdown and series nest each endpoint's
+    /// spend under the provider it names, and its spend on an account under
+    /// that provider's account, and a provider or account filter takes in
+    /// the endpoints nested under its provider. Without, every endpoint's
+    /// spend is a row of its own, as it was before endpoints nested.
     pub fn read(
         database: Option<&SessionDatabase>,
         query: &UsageQuery,
         tz: &TimeZone,
         step: Step,
         split: Split,
-        owner: EndpointOwner,
+        owner: Option<EndpointOwner>,
     ) -> Result<(Self, WarmingSummary), UsageReportError> {
         let (since, previous, buckets, warming, places, groups) = if let Some(database) = database {
             let snapshot = database
                 .connection()
                 .unchecked_transaction()
                 .map_err(SessionError::from)?;
-            let groups = endpoint_groups(
-                database.ledger_endpoints()?.iter().map(String::as_str),
-                owner,
-            );
+            let groups = match owner {
+                Some(owner) => endpoint_groups(
+                    database.ledger_endpoints()?.iter().map(String::as_str),
+                    owner,
+                ),
+                None => BTreeMap::new(),
+            };
             let providers = ProviderKeys {
                 provider: query
                     .filters
@@ -1067,7 +1071,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::checkout::fixture::{canonical_tempdir, linked_pair};
-    use crate::endpoint_usage::{UNGROUPED, UsageClass};
+    use crate::endpoint_usage::{EndpointOwner, UNGROUPED, UsageClass};
     use crate::sessions::{ProjectUsageRelocation, Session, SessionDatabase, StoredTokenUsage};
     use jiff::{Timestamp, tz::TimeZone};
     use rusqlite::params;
@@ -1125,6 +1129,8 @@ mod tests {
     const PROVIDER_TAKES_IN: &str = "a provider's spend must include its endpoints'";
     const SERIES_NESTS: &str = "a provider split must count an endpoint under its provider";
     const ACCOUNT: &str = "work";
+    const UNNESTED: &str =
+        "a report without owners must list and filter each endpoint as its own provider";
     const ACCOUNTS_NEST: &str =
         "an endpoint's spend on an account must count under its provider's account";
 
@@ -1218,7 +1224,7 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             split,
-            &no_owner,
+            None,
         )?;
         assert_eq!(report.since, Some(HOUR as i64));
         assert_eq!(report.totals.cost, REPORT_COST);
@@ -1248,7 +1254,7 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             split,
-            &no_owner,
+            None,
         )?;
         let breakdown = report.breakdowns.model;
         assert_eq!(breakdown.rows.len(), MAX_KEYS);
@@ -1368,7 +1374,7 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             Split::ProviderAccount,
-            &no_owner,
+            None,
         )?;
         let point = &report.series.points[0];
         assert_eq!(point.parts[""].cost, REPORT_COST);
@@ -1463,10 +1469,6 @@ mod tests {
         UsageLedger::open(dir).unwrap()
     }
 
-    fn no_owner(_: UsageClass, _: &str) -> Option<String> {
-        None
-    }
-
     /// Counts [`OWNED`]'s spend under [`PROVIDER`], and every other
     /// endpoint's under none.
     fn owner(class: UsageClass, name: &str) -> Option<String> {
@@ -1494,6 +1496,14 @@ mod tests {
     }
 
     fn report(ledger: &UsageLedger, filters: UsageFilters) -> UsageReport {
+        report_by(ledger, filters, Some(&owner))
+    }
+
+    fn report_by(
+        ledger: &UsageLedger,
+        filters: UsageFilters,
+        owner: Option<EndpointOwner>,
+    ) -> UsageReport {
         let query = UsageQuery {
             from: None,
             to: HOUR as i64,
@@ -1505,10 +1515,35 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             Split::Provider,
-            &owner,
+            owner,
         )
         .unwrap()
         .0
+    }
+
+    #[test]
+    fn a_report_without_owners_lists_each_endpoint_as_a_row_of_its_own() {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        record_endpoints(&ledger);
+
+        let flat = report_by(&ledger, UsageFilters::default(), None);
+        let filtered = report_by(
+            &ledger,
+            UsageFilters {
+                provider: Some(PROVIDER.into()),
+                ..UsageFilters::default()
+            },
+            None,
+        );
+
+        let rows = &flat.breakdowns.provider.rows;
+        assert_eq!(rows.len(), 3, "{UNNESTED}");
+        assert!(
+            rows.iter().all(|row| row.endpoints.is_empty()),
+            "{UNNESTED}"
+        );
+        assert_eq!(filtered.totals.priced_turns, 1, "{UNNESTED}");
     }
 
     #[test]
@@ -2331,7 +2366,7 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             split.clone(),
-            &no_owner,
+            None,
         )?;
         let (breakdown, label) = match split {
             Split::Project => (report.breakdowns.project, main),
@@ -2370,7 +2405,7 @@ mod tests {
             &TimeZone::UTC,
             Step::Hour,
             Split::Worktree,
-            &no_owner,
+            None,
         )?;
 
         let places: Vec<(&str, &str)> = report
