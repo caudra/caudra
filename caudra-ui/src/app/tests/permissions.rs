@@ -478,14 +478,29 @@ fn reset_session_writes_no_row_until_its_first_run() {
 
 /// The evaluator can be served by a provider this session never chose. Billing
 /// that to the chat provider would make `--group-by provider` describe a
-/// session that never happened.
+/// session that never happened. Each attempt files its own spend, so the
+/// verdict that totals them only reports it.
 #[test]
 fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     app.state.goal.set(GOAL_CONDITION).unwrap();
     app.status = Status::Streaming;
     app.run_id = 1;
+    let usage = TokenUsage {
+        input: GOAL_INPUT,
+        output: GOAL_OUTPUT,
+        ..Default::default()
+    };
 
+    app.update(agent_msg(AgentEvent::ModelUsage {
+        usage,
+        cost: Some(GOAL_COST),
+        billing: Billing::Api,
+        provider: OTHER_PROVIDER.into(),
+        model: LEDGER_MODEL.into(),
+        purpose: LedgerPurpose::Goal,
+        provider_account: Some(LEDGER_ACCOUNT.into()),
+    }));
     app.update(agent_msg(AgentEvent::GoalEvaluation {
         seq: 1,
         goal: 1,
@@ -496,16 +511,14 @@ fn goal_evaluation_is_billed_to_its_own_provider_and_purpose() {
         evaluation: 1,
         applied: true,
         outcome: GoalEvaluationOutcome::Applied,
-        usage: TokenUsage {
-            input: GOAL_INPUT,
-            output: GOAL_OUTPUT,
-            ..Default::default()
-        },
+        usage,
         cost: Some(GOAL_COST),
         billing: Billing::Api,
         provider_account: Some(LEDGER_ACCOUNT.into()),
         model: format!("{OTHER_PROVIDER}/{LEDGER_MODEL}"),
     }));
+    assert_eq!(app.state.cost, Some(GOAL_COST), "{GOAL_SPEND_IS_ITS_OWN}");
+    assert_eq!(app.state.token_usage, usage, "{GOAL_SPEND_IS_ITS_OWN}");
     drain_writer(app, writer);
 
     let rows = UsageLedger::open(&dir).unwrap().buckets(None).unwrap();

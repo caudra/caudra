@@ -27,7 +27,7 @@ use serde_json::json;
 use strum::Display;
 use tracing::warn;
 
-use super::budget::RequestSpend;
+use super::budget::{RequestSpend, RequestSpends};
 use super::goal_progress::{GoalPace, GoalTurn, StallTracker};
 use super::judging::{
     self, INITIAL_TRANSCRIPT_PERCENT, ONE_JSON_OBJECT_ERROR, RETRY_TRANSCRIPT_PERCENT,
@@ -1069,14 +1069,14 @@ pub(crate) struct EvaluationResult {
     /// Whether the evaluator saw the goal waiting on a change outside the
     /// session that may come by itself.
     pub waiting: bool,
-    /// What every attempt cost, billed as the last one was.
-    pub spend: RequestSpend,
+    /// What each attempt cost, already filed as its own `ModelUsage`.
+    pub spend: RequestSpends,
     pub model: String,
 }
 
 pub(crate) struct EvaluationError {
     pub error: AgentError,
-    pub spend: RequestSpend,
+    pub spend: RequestSpends,
     pub model: String,
 }
 
@@ -1249,7 +1249,7 @@ impl Evaluator<'_> {
         let mut validation_attempt = 0;
         let mut previous_error = None;
         let mut previous_output = None;
-        let mut spend = RequestSpend::none(model);
+        let mut spend = RequestSpends::default();
 
         loop {
             let mut messages = transcript_within_budget(self.history, model, percent);
@@ -1285,7 +1285,10 @@ impl Evaluator<'_> {
                     }));
                 }
             };
-            spend.add(RequestSpend::of(model, &response, false));
+            let attempt = RequestSpend::of(model, &response, false);
+            self.event_tx
+                .try_send(attempt.event(model, LedgerPurpose::Goal));
+            spend.push(attempt);
 
             let (error, output) = match response_text(&response.message) {
                 Ok(output) => match parse_evaluation(&output) {

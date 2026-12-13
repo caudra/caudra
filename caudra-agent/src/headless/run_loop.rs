@@ -11557,7 +11557,7 @@ mod tests {
                 .iter()
                 .filter(|event| matches!(event, AgentEvent::AsideStep(_)))
             {
-                assert!(turn_usage(event, CWD, MODEL_SPEC).is_none());
+                assert!(turn_usage(event, CWD).is_none());
                 assert!(serde_json::to_value(event).is_err());
             }
         });

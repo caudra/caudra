@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 
 use super::apply::{self, ApplyError, Dropped, Evidence, Report, RunCounts, SharedGround};
 use super::digest::{self, Digest, Entry};
-use super::runner::{self, RUN_TIMEOUT, Shown, Spend};
+use super::runner::{self, RUN_TIMEOUT, Shown, SpendFiler};
 use super::skills::{self, SkillDraft, SkillGround, SkillItem, SkillRemoval};
 use super::targets::{self, InstructionFile};
 use super::{LearnedNotice, LearnerActivity, LearnerStep};
@@ -151,7 +151,7 @@ pub struct LearnerDeps {
     pub host: TaskHostContext,
     pub memory: Option<Arc<MemoryStore>>,
     pub targets: Vec<LearningTarget>,
-    pub spend: Spend,
+    pub spend: SpendFiler,
 }
 
 enum Wake {

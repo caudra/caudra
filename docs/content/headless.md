@@ -200,8 +200,8 @@ Every goal event arrives as a `system` message with subtype `goal`, before the `
 | `kind` | Fields | When |
 |--------|--------|------|
 | `evaluating` | `evaluation` | An evaluation starts. `evaluation` numbers it within the goal |
-| `evaluation` | `verdict` (`met`, `not_met`, or `impossible`), `reason`, `seq`, `goal`, `evaluation`, `started_at_ms`, `at_ms`, `applied`, `outcome`, `usage`, `cost`, `billing`, `model` | The evaluator answered |
-| `evaluation_failed` | `seq`, `goal`, `evaluation`, `started_at_ms`, `at_ms`, `message`, `applied`, `usage`, `cost`, `billing`, `model` | The evaluator call failed. The goal stays active |
+| `evaluation` | `verdict` (`met`, `not_met`, or `impossible`), `reason`, `seq`, `goal`, `evaluation`, `started_at_ms`, `at_ms`, `applied`, `outcome`, `usage`, `cost`, `billing`, `account`, `model` | The evaluator answered |
+| `evaluation_failed` | `seq`, `goal`, `evaluation`, `started_at_ms`, `at_ms`, `message`, `applied`, `usage`, `cost`, `billing`, `account`, `model` | The evaluator call failed. The goal stays active |
 | `skipped` | `seq`, `goal`, `evaluation`, `probability`, `at_ms` | The decision engine's [goal prescreen](/docs/configuration/#decisions) skipped an evaluation it judged unlikely to pass. `probability` is the estimated chance of a pass |
 | `deferred` | `active_background_tasks` | The run ended before session work settled, so evaluation waits. See [Check-ins and resume](#check-ins-and-resume) |
 | `finished` | `goal`, `condition`, `set_at_ms`, `verdict`, `reason`, `evaluations`, `duration_ms`, `usage`, `cost`, `subscription_cost` | The goal was met or judged impossible, and cleared itself |
@@ -211,7 +211,7 @@ Every goal event arrives as a `system` message with subtype `goal`, before the `
 | `turn_limit` | `evaluations` | The run reached its turn limit. The goal stays active |
 | `cleared_after_error` | `condition`, `message` | An unrecoverable error ended the run and cleared the goal |
 
-`applied` is `false` when the outcome no longer counts, for example because the goal was replaced while the evaluator ran. `billing` says who pays `cost`: `api` or `subscription`. The `usage`, `cost`, and `subscription_cost` of `finished` total the goal's whole spend, evaluator calls included. As in the `result`, `cost` is money owed and `subscription_cost` the list price a subscription covered.
+`applied` is `false` when the outcome no longer counts, for example because the goal was replaced while the evaluator ran. An evaluation's `usage` and `cost` total every attempt the check made. `billing` says who pays `cost`, `api` or `subscription`, and `account` names the provider account that served the check. When a retry went to another account, both describe the last attempt. `account` is absent when routing named no account. The `usage`, `cost`, and `subscription_cost` of `finished` total the goal's whole spend, evaluator calls included. As in the `result`, `cost` is money owed and `subscription_cost` the list price a subscription covered.
 
 `seq` numbers every check in the session, across goals, and `goal` numbers the session's goals from 1. When the bound evaluator fails and the check falls back to the chat model, the [log](#goal-log) records the failed attempt with `applied: false`. That attempt sends an event only when it spent tokens, so the `seq` of events can skip numbers the log holds.
 

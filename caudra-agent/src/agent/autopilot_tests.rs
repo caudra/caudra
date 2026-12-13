@@ -4,6 +4,8 @@ mod autopilot_tests {
     use std::sync::atomic::AtomicBool;
 
     use caudra_config::AutopilotConfig;
+    use caudra_providers::FastPricing;
+    use caudra_providers::provider_accounts::RoutedProviderAccount;
     #[cfg(unix)]
     use caudra_providers::tag_safe_literal;
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
@@ -19,12 +21,15 @@ mod autopilot_tests {
     #[cfg(unix)]
     use crate::peers::held_work;
     use crate::permissions::PermissionAnswer;
+    use crate::session::persist::Spend;
     #[cfg(unix)]
     use crate::tools::native::code::CodeTool;
     #[cfg(unix)]
     use crate::tools::native::peers::WorkAssignment;
     use crate::tools::native::tests::tempdir;
-    use crate::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock};
+    use crate::tools::test_support::{
+        GUARDED_TOOL_NAME, GuardedMock, SUBSCRIPTION_ACCOUNT, subscription_account,
+    };
     use crate::types::AutopilotEvent;
 
     const BIG_TURN_BYTES: usize = 8 * 1024;
@@ -63,6 +68,16 @@ mod autopilot_tests {
     const CONTINUES_ANYWAY: &str = "the goal must continue whether autopilot ended or not";
     const SPEND_COUNTED: &str = "the turn and the evaluator must both be counted";
     const COST_ENDS: &str = "only API spend past the cost limit ends autopilot";
+    const ATTEMPT_FILED: &str =
+        "each goal check attempt must be filed once, under the account that served it";
+    const ATTEMPT_BILLED: &str =
+        "the goal and autopilot must count each attempt once, under its own billing";
+    const COMPACTION_BILLED: &str =
+        "autopilot must count each compaction request once, under its own billing";
+    const FAST_DISCARD: &str =
+        "a discarded cached summary must be filed at its fast rates under its own account";
+    const FAST_INPUT_RATE: f64 = 30.0;
+    const FAST_OUTPUT_RATE: f64 = 150.0;
     const OWNED_ENDS: &str = "only a goal autopilot owns ends it when it finishes";
     const OWNER_AT_FINISH: &str =
         "a goal's end must say whether autopilot owned it before ending autopilot";
@@ -291,6 +306,46 @@ mod autopilot_tests {
             },
             ..response
         }
+    }
+
+    /// Who serves one goal check attempt.
+    #[derive(Clone, Copy)]
+    enum Served {
+        ApiKey,
+        Subscription,
+        Unnamed,
+    }
+
+    impl Served {
+        fn account(self, provider: &str) -> Option<RoutedProviderAccount> {
+            match self {
+                Self::ApiKey => Some(api_key_account(provider)),
+                Self::Subscription => Some(subscription_account(provider)),
+                Self::Unnamed => None,
+            }
+        }
+
+        /// The account and billing the attempt's ledger row names. An
+        /// unnamed account bills as the model does.
+        fn filed(self) -> (Option<String>, Billing) {
+            match self {
+                Self::ApiKey => (Some(SERVING_ACCOUNT.to_owned()), Billing::Api),
+                Self::Subscription => {
+                    (Some(SUBSCRIPTION_ACCOUNT.to_owned()), Billing::Subscription)
+                }
+                Self::Unnamed => (None, Billing::Api),
+            }
+        }
+    }
+
+    /// What every spend event in `events` billed to `billing`.
+    fn billed_to(events: &[Envelope], billing: Billing) -> f64 {
+        events
+            .iter()
+            .filter_map(|envelope| Spend::of(&envelope.event))
+            .filter(|spend| spend.billing == billing)
+            .filter_map(|spend| spend.cost)
+            .sum()
     }
 
     fn big_history() -> History {
@@ -793,6 +848,154 @@ mod autopilot_tests {
                 .collect::<Vec<_>>();
             assert_eq!(ends(&drain_events(&events)), expected, "{COST_ENDS}");
             assert_eq!(handle.is_engaged(), !ended, "{COST_ENDS}");
+        });
+    }
+
+    #[test_case([Served::ApiKey, Served::Subscription, Served::Subscription], true ; "evaluated_api_then_subscription")]
+    #[test_case([Served::Subscription, Served::Unnamed, Served::Unnamed], true ; "evaluated_named_then_unnamed")]
+    #[test_case([Served::ApiKey, Served::Subscription, Served::Subscription], false ; "failed_api_then_subscription")]
+    #[test_case([Served::Subscription, Served::Unnamed, Served::Unnamed], false ; "failed_named_then_unnamed")]
+    fn each_goal_check_attempt_is_billed_as_its_own_account(
+        served: [Served; GOAL_CHECK_ATTEMPTS],
+        evaluated: bool,
+    ) {
+        smol::block_on(async {
+            let handle = engaged(false);
+            let provider = default_model().provider.to_string();
+            let mut responses = vec![text_response(StopReason::EndTurn)];
+            responses.extend(served.iter().enumerate().map(|(attempt, serving)| {
+                let answer = if evaluated && attempt + 1 == GOAL_CHECK_ATTEMPTS {
+                    goal_response(true, false, DECISION_VERDICT)
+                } else {
+                    invalid_goal_response()
+                };
+                StreamResponse {
+                    provider_account: serving.account(&provider),
+                    ..priced(answer)
+                }
+            }));
+            let mut history = History::default();
+            let (agent, events) = make_agent(MockProvider::new(responses), &mut history);
+            let mut agent = agent.with_autopilot(handle.clone());
+            agent.goal.set(DECISION_GOAL).unwrap();
+            let goal = agent.goal.clone();
+
+            agent.run(default_input()).await.unwrap();
+            drop(agent);
+
+            let events = drain_events(&events);
+            let filed: Vec<_> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    AgentEvent::ModelUsage {
+                        purpose: LedgerPurpose::Goal,
+                        provider_account,
+                        billing,
+                        ..
+                    } => Some((provider_account.clone(), *billing)),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<_> = served.iter().map(|serving| serving.filed()).collect();
+            assert_eq!(filed, expected, "{ATTEMPT_FILED}");
+            let billed = (
+                billed_to(&events, Billing::Api),
+                billed_to(&events, Billing::Subscription),
+            );
+            assert!(billed.0 > 0.0 && billed.1 > 0.0, "{ATTEMPT_BILLED}");
+            let (goal_cost, goal_subscription_cost) = match goal.status() {
+                Some(GoalStatus::Finished(result)) => (result.cost, result.subscription_cost),
+                Some(GoalStatus::Active(goal)) => (goal.cost, goal.subscription_cost),
+                None => panic!("{ATTEMPT_BILLED}"),
+            };
+            assert_eq!(
+                (
+                    goal_cost.unwrap_or_default(),
+                    goal_subscription_cost.unwrap_or_default()
+                ),
+                billed,
+                "{ATTEMPT_BILLED}"
+            );
+            let budget = handle.stored().unwrap();
+            assert_eq!(
+                (budget.cost_usd, budget.subscription_cost_usd),
+                billed,
+                "{ATTEMPT_BILLED}"
+            );
+        });
+    }
+
+    /// A cached compaction reply that wrote no summary is billed at the fast
+    /// rates its request ran at, under the API account that served it, and
+    /// the trimmed summary after it under its own subscription.
+    #[test]
+    fn a_discarded_cached_summary_and_its_fallback_bill_their_own_accounts() {
+        smol::block_on(async {
+            let handle = engaged(false);
+            let provider = default_model().provider.to_string();
+            let cached = StreamResponse {
+                provider_account: Some(api_key_account(&provider)),
+                ..priced(tool_use_response(TEST_TOOL, json!({})))
+            };
+            let discarded_usage = cached.usage;
+            let trimmed = StreamResponse {
+                provider_account: Some(subscription_account(&provider)),
+                ..priced(summary_response())
+            };
+            let mut history = History::new(vec![Message::user(GO.into()); PRIOR_TURNS]);
+            let (agent, events) = make_agent(
+                compacting_provider(vec![Ok(cached), Ok(trimmed)]),
+                &mut history,
+            );
+            let mut agent = agent.with_autopilot(handle.clone());
+            arm_compaction(&mut agent);
+            Arc::make_mut(&mut agent.model).pricing.fast =
+                Some(FastPricing::derived(FAST_INPUT_RATE, FAST_OUTPUT_RATE));
+            let model = Arc::clone(&agent.model);
+            assert!(model.supports_fast(), "{FAST_DISCARD}");
+
+            agent
+                .run(AgentInput {
+                    fast: true,
+                    ..compacting_input()
+                })
+                .await
+                .unwrap();
+            drop(agent);
+            assert_summarized(&history);
+
+            let events = drain_events(&events);
+            let discarded: Vec<_> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    AgentEvent::ModelUsage {
+                        purpose: LedgerPurpose::Compaction,
+                        provider_account,
+                        billing,
+                        cost,
+                        ..
+                    } => Some((provider_account.as_deref(), *billing, *cost)),
+                    _ => None,
+                })
+                .collect();
+            let fast_cost = model.billed_cost(&discarded_usage, true);
+            assert_ne!(fast_cost, model.billed_cost(&discarded_usage, false));
+            assert_eq!(
+                discarded,
+                [(Some(SERVING_ACCOUNT), Billing::Api, fast_cost)],
+                "{FAST_DISCARD}"
+            );
+            let billed = (
+                billed_to(&events, Billing::Api),
+                billed_to(&events, Billing::Subscription),
+            );
+            assert!(billed.1 > 0.0, "{COMPACTION_BILLED}");
+            let budget = handle.stored().unwrap();
+            assert_eq!(
+                (budget.cost_usd, budget.subscription_cost_usd),
+                billed,
+                "{COMPACTION_BILLED}"
+            );
         });
     }
 

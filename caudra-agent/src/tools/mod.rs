@@ -1029,6 +1029,8 @@ pub mod test_support {
     pub const GUARDED_TOOL_NAME: &str = "guarded_mock";
     /// The provider account [`api_key_account`] names.
     pub const SERVING_ACCOUNT: &str = "work-api";
+    /// The provider account [`subscription_account`] names.
+    pub const SUBSCRIPTION_ACCOUNT: &str = "personal-plan";
     const SERVING_POOL_SIZE: usize = 2;
     const OUTPUT_OWNER_MODEL: &str = "test/model";
     const OUTPUT_OWNER_CWD: &str = "/project";
@@ -1036,10 +1038,20 @@ pub mod test_support {
     /// A provider account of `provider` that signs in with an API key, as
     /// routing reports it on the response it served.
     pub fn api_key_account(provider: &str) -> RoutedProviderAccount {
+        routed_account(provider, SERVING_ACCOUNT, Billing::Api)
+    }
+
+    /// A provider account of `provider` whose subscription covers what it
+    /// serves.
+    pub fn subscription_account(provider: &str) -> RoutedProviderAccount {
+        routed_account(provider, SUBSCRIPTION_ACCOUNT, Billing::Subscription)
+    }
+
+    fn routed_account(provider: &str, name: &str, billing: Billing) -> RoutedProviderAccount {
         RoutedProviderAccount {
             provider: provider.to_owned(),
-            name: SERVING_ACCOUNT.to_owned(),
-            billing: Billing::Api,
+            name: name.to_owned(),
+            billing,
             mode: SelectionMode::Auto,
             left_percent: None,
             tightest_window: None,

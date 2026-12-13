@@ -5922,15 +5922,7 @@ impl App {
             if main_agent && matches!(tc.purpose, LedgerPurpose::Chat) {
                 self.hook_turn_complete(&tc.message);
             }
-            self.record_model_usage(Spend {
-                provider: &tc.provider,
-                provider_account: tc.provider_account.as_deref(),
-                model: &tc.model,
-                purpose: tc.purpose,
-                usage: tc.usage,
-                cost: tc.cost,
-                billing: tc.billing,
-            });
+            self.record_event_usage(&envelope.event);
             let ctx_size = tc.context_used();
             self.chats[chat_idx].context_size = ctx_size;
             if matches!(tc.purpose, LedgerPurpose::Chat) {
@@ -6028,19 +6020,14 @@ impl App {
                 self.flush_goal_log();
                 return vec![];
             }
+            // The check's requests each arrived as their own `ModelUsage`, so
+            // its totals here are for the notice alone.
             AgentEvent::GoalEvaluation {
                 seq,
                 verdict,
                 applied,
-                usage,
-                cost,
-                billing,
                 ..
             } => {
-                self.state.token_usage += usage;
-                self.add_session_spend(cost, billing);
-                add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                self.record_event_usage(&envelope.event);
                 if applied && matches!(verdict, GoalVerdict::Met | GoalVerdict::Impossible) {
                     self.goal_verdict_seq = Some(seq);
                 }
@@ -6077,16 +6064,7 @@ impl App {
                 self.push_goal_notice(&envelope.event, None);
                 return vec![];
             }
-            AgentEvent::GoalEvaluationFailed {
-                usage,
-                cost,
-                billing,
-                ..
-            } => {
-                self.state.token_usage += usage;
-                self.add_session_spend(cost, billing);
-                add_chat_spend(&mut self.chats[chat_idx], cost, billing);
-                self.record_event_usage(&envelope.event);
+            AgentEvent::GoalEvaluationFailed { .. } => {
                 self.push_goal_notice(&envelope.event, None);
                 self.flush_goal_log();
                 return vec![];
@@ -7920,8 +7898,7 @@ impl App {
 
     /// The spend `event` reports, as [`Spend::of`] reads it.
     fn record_event_usage(&mut self, event: &AgentEvent) {
-        let chat_provider = self.state.model.provider.to_string();
-        if let Some(spend) = Spend::of(event, &chat_provider) {
+        if let Some(spend) = Spend::of(event) {
             self.record_model_usage(spend);
         }
     }

@@ -34,7 +34,7 @@ use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
 use super::problem;
 use super::pump::{DEFERRED, FAILED, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED};
-use super::runner::{LOOK_UP_FIRST, MAX_TOKENS, REPORT_NOW, Spend};
+use super::runner::{LOOK_UP_FIRST, MAX_TOKENS, REPORT_NOW, SpendFiler};
 use super::skills::{SKILL_SESSIONS, SKILL_TARGET};
 use super::targets::{BLOCK_OPEN, bullets};
 use super::{LearnedNotice, Learner, LearnerActivity, LearnerDeps, LearnerHandle, LearnerStep};
@@ -389,7 +389,7 @@ impl Fixture {
             host,
             memory: Some(Arc::clone(&memory)),
             targets: vec![LearningTarget::Project, LearningTarget::Memory],
-            spend: Spend {
+            spend: SpendFiler {
                 events: EventSender::new(events_tx, 0),
                 ledger: Some(Ledger {
                     state: state.clone(),

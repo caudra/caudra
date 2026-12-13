@@ -31,7 +31,7 @@ use crate::context::{
     ContextSnapshot, ContextStore, MainPrefix, RequestPrefix,
 };
 use crate::efficiency::judge::{Judge, JudgeDeps};
-use crate::learning::runner::Spend;
+use crate::learning::runner::SpendFiler;
 use crate::learning::{Learner, LearnerDeps, LearnerHandle};
 use crate::mcp::{McpSession, McpSnapshot};
 use crate::memory::compactor::{Ledger, Pump};
@@ -466,7 +466,7 @@ impl SessionSidecars {
             host,
             memory: assembler.memory_store().cloned(),
             targets: base.config.learning_targets.clone(),
-            spend: Spend {
+            spend: SpendFiler {
                 events: EventSender::new(self.events.clone(), LEARNING_EVENT_RUN_ID),
                 ledger: Some(Ledger {
                     state,

@@ -11,7 +11,7 @@ use caudra_config::{
 };
 use caudra_providers::provider::Provider;
 use caudra_providers::{
-    Billing, CacheKey, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
+    CacheKey, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
     RequestOptions, Role, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -76,18 +76,39 @@ pub(super) struct CompactionOutcome {
     pub result: Result<(), AgentError>,
 }
 
-/// What a compaction cost: the summary, and the requirements extraction that
-/// ran beside it.
+/// What a compaction cost, request by request, each billed as the account
+/// that served it bills.
 #[derive(Debug, Clone)]
 pub struct CompactionSpend {
-    pub usage: TokenUsage,
-    /// What `usage` cost, at the rates of the speed the summary ran at.
-    pub cost: Option<f64>,
-    /// Who pays for the summary: the provider account that wrote it.
-    pub billing: Billing,
-    /// What the requirements extraction cost, when one ran to completion. It
-    /// is billed to its own model, so it cannot fold into `usage`.
+    /// The summary, at the rates of the speed it ran at.
+    pub summary: RequestSpend,
+    /// A cached attempt that wrote no summary before the trimmed fallback.
+    pub discarded: Option<RequestSpend>,
+    /// The requirements extraction, when one ran to completion, on its own
+    /// model.
     pub extraction: Option<RequestSpend>,
+}
+
+impl CompactionSpend {
+    /// Every request the compaction made.
+    pub fn requests(&self) -> impl Iterator<Item = &RequestSpend> {
+        [
+            Some(&self.summary),
+            self.discarded.as_ref(),
+            self.extraction.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// The tokens summarizing took, a discarded cached attempt included.
+    pub fn summary_usage(&self) -> TokenUsage {
+        let mut usage = self.summary.usage;
+        if let Some(discarded) = &self.discarded {
+            usage += discarded.usage;
+        }
+        usage
+    }
 }
 
 pub struct PreparedCompaction {
@@ -476,15 +497,7 @@ pub async fn prepare_compaction(
     {
         let _ = event_tx.send(AgentEvent::TextDelta { text: appended });
     }
-    let mut usage = response.usage;
-    let mut cost = model.billed_cost(&usage, fast);
-    let billing = response.billing(model);
-    if let Some(discarded) = discarded {
-        usage += discarded.usage;
-        cost = cost
-            .zip(discarded.cost)
-            .map(|(summary, discarded)| summary + discarded);
-    }
+    let summary = RequestSpend::of(model, &response, fast);
     let stranded = stranded_reminders(history.as_slice(), head_end);
     let unanswered = unanswered_resume(history, head_end);
     let mut staged = history.staged();
@@ -501,9 +514,8 @@ pub async fn prepare_compaction(
     let prepared = PreparedCompaction {
         history: staged,
         spend: CompactionSpend {
-            usage,
-            cost,
-            billing,
+            summary,
+            discarded,
             extraction,
         },
         completed: Some(completed),
@@ -896,7 +908,7 @@ pub async fn compact_with_session(
     append_post_compaction_instructions(history, event_tx, config)?;
 
     event_tx.send(AgentEvent::Done {
-        usage: compacted.spend.usage,
+        usage: compacted.spend.summary_usage(),
         num_turns: 1,
         reason: DoneReason::EndTurn,
     })?;
@@ -1126,9 +1138,8 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_providers::provider::{BoxFuture, Provider};
-    use caudra_providers::provider_accounts::RoutedProviderAccount;
     use caudra_providers::{
-        CacheKey, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelPricing,
+        Billing, CacheKey, ContentBlock, ImageMediaType, ImageSource, Message, Model, ModelPricing,
         ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason, StreamResponse,
         TokenUsage,
     };
@@ -1138,7 +1149,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account, subscription_account};
     use crate::{AgentConfig, AgentMode};
 
     const KEPT_THINKING: &str = "weighing the kept turn";
@@ -1351,10 +1362,7 @@ mod tests {
     fn compact_appends_the_extracted_requirements() {
         smol::block_on(async {
             let summary = StreamResponse {
-                provider_account: Some(RoutedProviderAccount {
-                    billing: Billing::Subscription,
-                    ..api_key_account(SERVING_PROVIDER)
-                }),
+                provider_account: Some(subscription_account(SERVING_PROVIDER)),
                 ..text_response(StopReason::EndTurn)
             };
             let provider = MockProvider::new(vec![Ok(summary)]);
@@ -1381,7 +1389,7 @@ mod tests {
                 summary_text(&history),
                 format!("{SUMMARY_TEXT}\n\n{REQUIREMENTS_MARKER}\n{EXTRACTED}\n")
             );
-            assert_eq!(spend.billing, Billing::Subscription);
+            assert_eq!(spend.summary.billing, Billing::Subscription);
             assert_eq!(spend.extraction.map(|spend| spend.usage.input), Some(3));
             let extracted: Vec<(Billing, Option<String>)> = rx
                 .drain()

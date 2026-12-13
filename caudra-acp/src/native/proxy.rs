@@ -357,7 +357,7 @@ impl RemoteControl {
                     usage,
                     cost,
                     billing,
-                    purpose: _,
+                    purpose,
                 } = *spend;
                 self.requests
                     .submit(Op::ClientSpend {
@@ -368,6 +368,7 @@ impl RemoteControl {
                             usage,
                             cost,
                             billing,
+                            purpose: Some(purpose.storage_name().to_owned()),
                         },
                     })
                     .map(drop)

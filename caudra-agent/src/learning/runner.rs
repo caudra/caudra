@@ -33,7 +33,7 @@ use super::dream::report::{DreamReport, OUTPUT_SCHEMA as DREAM_SCHEMA};
 use super::targets::{InstructionFile, heading};
 use super::{LearnerActivity, LearnerStep};
 use crate::AgentMode;
-pub use crate::agent::budget::Spend;
+pub use crate::agent::budget::SpendFiler;
 use crate::agent::budget::{CallAllowance, Overrun, RunBudget};
 use crate::agent::subagent::{TaskIdentity, TaskModel};
 use crate::agent::task_runner::{
@@ -359,7 +359,7 @@ pub async fn run<R: DeserializeOwned>(
     run_id: i64,
     prompt: String,
     look_up: &HashSet<String>,
-    spend: &Spend,
+    spend: &SpendFiler,
 ) -> Ran<R> {
     let call_id = format!("{}{run_id}", job.call_prefix);
     let first = request(job, Some(prompt), TaskIdentity::Derive, call_id.clone());
@@ -429,7 +429,7 @@ fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: Strin
 /// on to the frontends as [`LearnerActivity`].
 struct Watched<'a> {
     private: bool,
-    spend: &'a Spend,
+    spend: &'a SpendFiler,
     run_id: i64,
     budget: RunBudget,
     allowance: CallAllowance,
@@ -452,7 +452,7 @@ enum Watch {
 }
 
 impl<'a> Watched<'a> {
-    fn new(spend: &'a Spend, run_id: i64, budget: RunBudget) -> Self {
+    fn new(spend: &'a SpendFiler, run_id: i64, budget: RunBudget) -> Self {
         Self {
             spend,
             private: false,
@@ -916,7 +916,7 @@ mod tests {
     #[test_case(|watched| watched.lookups.failed = 1, NOTE, &[false] ; "not_when_history_failed")]
     #[test_case(|watched| watched.budget = RunBudget::new(0, MAX_TOKENS), NOTE, &[false] ; "not_when_history_calls_are_spent")]
     fn a_dream_is_sent_back_to_look_up(prepare: fn(&mut Watched<'_>), left: &str, nudged: &[bool]) {
-        let spend = Spend {
+        let spend = SpendFiler {
             events: EventSender::new(flume::unbounded().0, 0),
             ledger: None,
         };

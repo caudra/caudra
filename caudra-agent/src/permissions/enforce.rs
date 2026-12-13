@@ -1826,6 +1826,7 @@ pub(super) mod tests {
         screened,
     };
     use crate::Envelope;
+    use crate::agent::budget::RequestSpends;
     use crate::autopilot::{
         ActionName, AutopilotDecision, DecisionKind, DecisionOutcome, DelegateAction,
         DelegateOutcome, DelegateOutput, GatedProvider, ScriptedProvider, Step, WireError,
@@ -1851,7 +1852,6 @@ pub(super) mod tests {
     use caudra_config::decisions::DecisionsConfig;
     use caudra_otel::logs::EVENT_TOOL_DECISION;
     use caudra_providers::provider::Provider;
-    use caudra_providers::{Billing, TokenUsage};
     use caudra_storage::id::SessionId;
     use futures_lite::future;
     use std::fmt::Debug;
@@ -4684,9 +4684,7 @@ pub(super) mod tests {
                 action,
                 reason: DELEGATE_REASON.into(),
             }),
-            usage: TokenUsage::default(),
-            cost: None,
-            billing: Billing::default(),
+            spend: RequestSpends::default(),
             model: None,
         }
     }

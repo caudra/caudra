@@ -9,10 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use caudra_config::{AutopilotConfig, ModelPolicy};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
-use caudra_providers::{
-    AgentError, Billing, ContentBlock, Message, Model, ModelPurpose, Timeouts, TokenUsage,
-};
-use caudra_storage::sessions::add_cost;
+use caudra_providers::{AgentError, ContentBlock, Message, Model, ModelPurpose, Timeouts};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use tracing::warn;
 
@@ -23,7 +20,7 @@ use super::wire::{
 };
 use super::{AutopilotHandle, DecisionOutcome};
 use crate::EventSender;
-use crate::agent::budget::RequestSpend;
+use crate::agent::budget::{RequestSpend, RequestSpends};
 use crate::agent::judging::{INITIAL_TRANSCRIPT_PERCENT, RETRY_TRANSCRIPT_PERCENT};
 use crate::agent::{JudgeRole, ResolvedEvaluator, evaluator_request, resolve_evaluator};
 use crate::cancel::CancelToken;
@@ -224,9 +221,8 @@ pub struct DelegateOutcome {
     pub kind: DecisionKind,
     /// The delegate's valid answer, or why the decision is left to the human.
     pub answer: Result<DelegateOutput, String>,
-    pub usage: TokenUsage,
-    pub cost: Option<f64>,
-    pub billing: Billing,
+    /// What each request cost, billed as the account that served it bills.
+    pub spend: RequestSpends,
     /// The model last asked, `None` when none could be resolved.
     pub model: Option<String>,
 }
@@ -236,9 +232,7 @@ impl DelegateOutcome {
         Self {
             kind,
             answer: Err(reason),
-            usage: TokenUsage::default(),
-            cost: None,
-            billing: Billing::default(),
+            spend: RequestSpends::default(),
             model: None,
         }
     }
@@ -261,10 +255,6 @@ impl DelegateOutcome {
             ),
             Err(reason) => (ActionName::Escalate, reason.clone(), None),
         };
-        let (cost, subscription_cost) = match self.billing {
-            Billing::Api => (self.cost, None),
-            Billing::Subscription => (None, self.cost),
-        };
         AutopilotDecision {
             seq,
             at_ms,
@@ -276,11 +266,8 @@ impl DelegateOutcome {
             tool_use_id: origin.tool_use_id,
             history_len: origin.history_len,
             model: self.model.clone(),
-            usage: self
-                .model
-                .is_some()
-                .then(|| self.usage.spent(cost, subscription_cost)),
-            cost: self.cost,
+            usage: self.model.is_some().then(|| self.spend.billed()),
+            cost: self.spend.cost(),
             engagement: origin.engagement,
             item: origin.item,
             payload,
@@ -397,7 +384,6 @@ impl Delegate<'_> {
     ) -> Result<Result<DelegateOutput, String>, AgentError> {
         let model = &judge.model;
         outcome.model = Some(model.spec());
-        outcome.billing = model.billing;
         let mut transcript_percent = INITIAL_TRANSCRIPT_PERCENT;
         let mut attempt = 1;
         let mut correction: Option<String> = None;
@@ -450,9 +436,6 @@ impl Delegate<'_> {
     }
 
     fn account(&self, model: &Model, spend: RequestSpend, outcome: &mut DelegateOutcome) {
-        outcome.usage += spend.usage;
-        add_cost(&mut outcome.cost, spend.cost);
-        outcome.billing = spend.billing;
         self.event_tx
             .try_send(spend.event(model, LedgerPurpose::Autopilot));
         if let Some(ended) = self
@@ -461,6 +444,7 @@ impl Delegate<'_> {
         {
             self.event_tx.try_send(ended);
         }
+        outcome.spend.push(spend);
     }
 }
 
@@ -515,8 +499,10 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::provider_accounts::RoutedProviderAccount;
     use caudra_providers::{
-        CacheKey, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason, StreamResponse,
+        Billing, CacheKey, ModelInfo, ProviderEvent, RequestOptions, Role, StopReason,
+        StreamResponse, TokenUsage,
     };
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotEnd, DecisionPayload};
     use caudra_storage::sessions::PermissionMode;
@@ -530,7 +516,7 @@ pub(crate) mod tests {
     use crate::autopilot::{ChatSession, MAX_CONCURRENT_DECISIONS};
     use crate::cancel::CancelTrigger;
     use crate::hooks::clock::FakeClock;
-    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
+    use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account, subscription_account};
     use crate::types::AutopilotEvent;
     use crate::{AgentEvent, Envelope};
 
@@ -570,6 +556,7 @@ pub(crate) mod tests {
 
     pub(crate) enum Step {
         Answer(&'static str),
+        AnswerFrom(&'static str, Option<RoutedProviderAccount>),
         Fail(AgentError),
         Cancel(CancelTrigger),
     }
@@ -635,6 +622,10 @@ pub(crate) mod tests {
                 let step = self.steps.lock().unwrap().pop_front();
                 match step.expect("the script ran out") {
                     Step::Answer(text) => Ok(response(text)),
+                    Step::AnswerFrom(text, account) => Ok(StreamResponse {
+                        provider_account: account,
+                        ..response(text)
+                    }),
                     Step::Fail(error) => Err(error),
                     Step::Cancel(trigger) => {
                         trigger.cancel();
@@ -1003,18 +994,77 @@ pub(crate) mod tests {
             .collect();
         let call = (
             usage(),
-            outcome.cost.map(|cost| cost / 2.0),
+            outcome.spend.cost().map(|cost| cost / 2.0),
             Billing::Api,
             Some(SERVING_ACCOUNT.to_owned()),
         );
         assert_eq!(reported, [call.clone(), call]);
-        assert_eq!(outcome.billing, Billing::Api);
         let mut total = usage();
         total += usage();
-        assert_eq!(outcome.usage, total);
+        assert_eq!(outcome.spend.usage(), total);
         assert_eq!(
             fixture.handle.stored().unwrap().cost_usd,
-            outcome.cost.unwrap_or_default()
+            outcome.spend.cost().unwrap_or_default()
+        );
+    }
+
+    /// A retry the router sent to another account is billed as that account
+    /// bills, so neither the decision's spend nor the budget files one call
+    /// under the other's billing. An unnamed account bills as the model does.
+    #[test_case(api_key_account(SERVING_PROVIDER), Some(subscription_account(SERVING_PROVIDER)), [Billing::Api, Billing::Subscription] ; "api_then_subscription")]
+    #[test_case(subscription_account(SERVING_PROVIDER), None, [Billing::Subscription, Billing::Api] ; "named_then_unnamed")]
+    fn each_retry_is_billed_as_its_own_account(
+        first: RoutedProviderAccount,
+        retry: Option<RoutedProviderAccount>,
+        billings: [Billing; 2],
+    ) {
+        let accounts = [
+            Some(first.name.clone()),
+            retry.as_ref().map(|a| a.name.clone()),
+        ];
+        let (_, fixture) = scripted(vec![
+            Step::AnswerFrom(PROSE, Some(first)),
+            Step::AnswerFrom(ALLOW, retry),
+        ]);
+
+        let outcome = fixture.decide(None, DecisionKind::Permission).unwrap();
+
+        let reported: Vec<(Option<String>, Billing, Option<f64>)> = fixture
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ModelUsage {
+                    purpose: LedgerPurpose::Autopilot,
+                    provider_account,
+                    billing,
+                    cost,
+                    ..
+                } => Some((provider_account, billing, cost)),
+                _ => None,
+            })
+            .collect();
+        let filed: Vec<_> = reported
+            .iter()
+            .map(|(account, billing, _)| (account.clone(), *billing))
+            .collect();
+        assert_eq!(
+            filed,
+            accounts.into_iter().zip(billings).collect::<Vec<_>>()
+        );
+        let billed_to = |billing: Billing| {
+            reported
+                .iter()
+                .find(|(_, filed, _)| *filed == billing)
+                .and_then(|(.., cost)| *cost)
+        };
+        let (api, subscription) = (billed_to(Billing::Api), billed_to(Billing::Subscription));
+        assert!(api.is_some_and(|cost| cost > 0.0) && subscription.is_some());
+        let spent = outcome.spend.billed();
+        assert_eq!((spent.cost, spent.subscription_cost), (api, subscription));
+        let stored = fixture.handle.stored().unwrap();
+        assert_eq!(
+            (Some(stored.cost_usd), Some(stored.subscription_cost_usd)),
+            (api, subscription)
         );
     }
 
@@ -1026,7 +1076,7 @@ pub(crate) mod tests {
         let outcome = fixture.decide(None, DecisionKind::Permission).unwrap();
 
         assert!(
-            outcome.cost.is_some(),
+            outcome.spend.cost().is_some(),
             "the chat provider's model is priced"
         );
         assert!(!fixture.handle.is_engaged(), "{SPEND_ENDS}");
@@ -1154,8 +1204,12 @@ pub(crate) mod tests {
         let outcome = DelegateOutcome {
             answer,
             model: Some(CHAT_SPEC.into()),
-            usage: usage(),
-            cost: Some(OUTPUT_TOKENS as f64),
+            spend: RequestSpends::from_iter([RequestSpend {
+                usage: usage(),
+                cost: Some(OUTPUT_TOKENS as f64),
+                billing: Billing::Api,
+                provider_account: None,
+            }]),
             ..DelegateOutcome::escalated(DecisionKind::Permission, String::new())
         };
 
@@ -1179,7 +1233,10 @@ pub(crate) mod tests {
         );
         assert_eq!(decision.payload, payload);
         assert_eq!(decision.outcome, None);
-        assert_eq!(decision.usage.and_then(|usage| usage.cost), outcome.cost);
+        assert_eq!(
+            decision.usage.and_then(|usage| usage.cost),
+            outcome.spend.cost()
+        );
         assert_eq!(event, AutopilotEvent::Decided(Box::new(decision.clone())));
         assert_eq!(fixture.handle.recent_decisions(), [decision]);
     }

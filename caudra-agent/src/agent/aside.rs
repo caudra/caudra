@@ -12,7 +12,7 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use thiserror::Error;
 
-use super::budget::{CallAllowance, Overrun, RunBudget, Spend};
+use super::budget::{CallAllowance, Overrun, RunBudget, SpendFiler};
 use super::{Agent, AgentParams, AgentRunParams, History};
 use crate::AnswerBroker;
 use crate::background::JobView;
@@ -209,7 +209,7 @@ pub async fn run_aside(
     };
     let mut watch = Watch {
         budget: ASIDE_BUDGET,
-        spend: Spend {
+        spend: SpendFiler {
             events: ctx.event_tx.clone(),
             ledger: None,
         },
@@ -256,7 +256,7 @@ fn aside_filter(ctx: &ToolContext, model: &Model) -> ToolFilter {
 /// stopped when it goes on calling or past the token cap.
 struct Watch {
     budget: RunBudget,
-    spend: Spend,
+    spend: SpendFiler,
     allowance: CallAllowance,
     calling_after_cap: usize,
     stop: Option<CancelTrigger>,

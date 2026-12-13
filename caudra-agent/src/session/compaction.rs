@@ -148,26 +148,17 @@ async fn compact(
     )
     .await?;
     drop(projected);
-    let spend = &prepared.spend;
-    let usage = spend.usage;
-    record_spend(
-        goal,
-        &base.permissions,
-        event_tx,
-        spend.usage,
-        spend.cost,
-        spend.billing,
-    );
-    if let Some(extraction) = &spend.extraction {
+    for request in prepared.spend.requests() {
         record_spend(
             goal,
             &base.permissions,
             event_tx,
-            extraction.usage,
-            extraction.cost,
-            extraction.billing,
+            request.usage,
+            request.cost,
+            request.billing,
         );
     }
+    let usage = prepared.spend.summary_usage();
     prepared.validate()?;
     assembler.adopt_settings();
     let listed = if assembler.base().config.task_model_choice {

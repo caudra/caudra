@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use super::snapshot::{EntryStatus, statuses};
 use super::store::{MemoryError, MemoryState, MemoryStore, leaf_kind, now_ms};
 use super::tree::{NODE, Part, VIEW, entry_text, replaced_after, scale, stale};
-use crate::agent::budget::{RequestSpend, Spend};
+use crate::agent::budget::{RequestSpend, SpendFiler};
 use crate::agent::requirements::{clean, response_text};
 use crate::agent::task_runner::ModelResolver;
 use crate::nudge::Nudge;
@@ -274,7 +274,7 @@ impl Pump {
             Arc::clone(&store),
             chat,
             resolver(policy, timeouts),
-            Spend { events, ledger },
+            SpendFiler { events, ledger },
             Arc::new(SystemTimer),
         );
         let task = smol::spawn(Arc::new(shared).run(nudge.clone()));
@@ -386,7 +386,7 @@ struct Shared {
     store: Arc<MemoryStore>,
     chat: ModelResolver,
     resolve: Resolve,
-    spend: Spend,
+    spend: SpendFiler,
     timer: Arc<dyn Timer>,
     /// Unique to this pump, so two pumps never build one node, even in one
     /// process.
@@ -399,7 +399,7 @@ impl Shared {
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         resolve: Resolve,
-        spend: Spend,
+        spend: SpendFiler,
         timer: Arc<dyn Timer>,
     ) -> Self {
         Self {
@@ -1208,7 +1208,7 @@ mod tests {
                 })
             })
         });
-        let spend = Spend {
+        let spend = SpendFiler {
             events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
             ledger,
         };
