@@ -15,6 +15,7 @@ use toml::de::Error as TomlError;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
+use caudra_storage::endpoint_usage::ENDPOINT_SEPARATOR;
 use caudra_storage::paths;
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::thinking::ReasoningOptions;
@@ -85,6 +86,7 @@ const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints u
 const ACCOUNTS_WHY: &str = "a provider's credentials are now called accounts";
 /// What version 4 called a provider's `accounts`.
 const CREDENTIALS_KEY: &str = "credentials";
+const ENDPOINT_SEPARATOR_MESSAGE: &str = "a provider slug cannot contain `:`, which usage reports keep for model endpoints such as `decisions:<name>`";
 /// Top-level keys of `providers.toml` that are not provider slugs.
 pub const RESERVED_KEYS: [&str; 5] = [
     CONFIG_VERSION_KEY,
@@ -1257,6 +1259,11 @@ impl<'de> Visitor<'de> for ProvidersVisitor {
     {
         let mut providers = HashMap::new();
         while let Some(slug) = map.next_key::<String>()? {
+            if slug.contains(ENDPOINT_SEPARATOR) {
+                return Err(A::Error::custom(format!(
+                    "{slug}: {ENDPOINT_SEPARATOR_MESSAGE}"
+                )));
+            }
             let def: ProviderDef = map
                 .next_value()
                 .map_err(|error| A::Error::custom(format!("{slug}: {error}")))?;
@@ -2561,6 +2568,18 @@ best = "gpt-4.1"
         expected: Result<String, ProviderSlugError>,
     ) {
         assert_eq!(custom_provider_slug(name), expected);
+    }
+
+    #[test]
+    fn a_slug_holding_the_endpoint_separator_is_refused() {
+        let error = parse_config(&format!(
+            "[\"local{ENDPOINT_SEPARATOR}ninfer\"]\nprotocol = \"openai\"\n"
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(ENDPOINT_SEPARATOR_MESSAGE),
+            "{error}"
+        );
     }
 
     /// Caudra rewrites the whole file on save, in the current shape.
