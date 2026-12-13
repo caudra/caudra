@@ -3,6 +3,8 @@
 //! `decisions:ninfer`, where a model's spend names its provider, so an
 //! endpoint's spend never lands under a provider of the same name.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Transaction, params};
 
 use crate::provider_accounts::merge_usage;
@@ -12,7 +14,14 @@ use crate::{StateClass, StateDir, StorageError};
 /// Between an endpoint's class and its name. No provider slug holds it:
 /// `providers.toml` refuses one that does, and Caudra never makes one.
 pub const ENDPOINT_SEPARATOR: char = ':';
+/// The provider row that nests each endpoint whose spend counts under no
+/// provider. No provider slug or endpoint key reads this way.
+pub const UNGROUPED: &str = ":endpoints";
 const RENAME_OPERATION: &str = "endpoint_usage_rename";
+
+/// The provider a named endpoint's spend counts under, `None` for one that
+/// counts under no provider.
+pub type EndpointOwner<'a> = &'a dyn Fn(UsageClass, &str) -> Option<String>;
 
 /// The classes of named model endpoint whose spend is filed by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -61,6 +70,21 @@ impl UsageClass {
 /// `ninfer (decision model)`, `None` for a provider's.
 pub fn endpoint_label(provider: &str) -> Option<String> {
     UsageClass::of(provider).map(|(class, name)| format!("{name} ({})", class.noun()))
+}
+
+/// The provider row each endpoint key among `providers` nests under, by key.
+pub(crate) fn endpoint_groups<'a>(
+    providers: impl IntoIterator<Item = &'a str>,
+    owner: EndpointOwner,
+) -> BTreeMap<String, String> {
+    providers
+        .into_iter()
+        .filter_map(|provider| {
+            let (class, name) = UsageClass::of(provider)?;
+            let group = owner(class, name).unwrap_or_else(|| UNGROUPED.to_owned());
+            Some((provider.to_owned(), group))
+        })
+        .collect()
 }
 
 /// Moves the spend filed under `class`'s endpoint `from` to `to`, in the

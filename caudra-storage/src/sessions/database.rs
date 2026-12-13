@@ -715,6 +715,7 @@ use super::{
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
+use crate::endpoint_usage::ENDPOINT_SEPARATOR;
 use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
@@ -748,9 +749,9 @@ pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
 macro_rules! usage_params {
-    ($filters:expr $(, $key:literal : $value:expr)*) => {
+    ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
         named_params! {
-            ":provider": $filters.provider,
+            ":providers": $providers,
             ":project": $filters.project,
             ":worktree": $filters.worktree,
             ":purpose": $filters.purpose,
@@ -764,7 +765,8 @@ macro_rules! usage_params {
 }
 
 const USAGE_FILTERS: &str =
-    "(:provider IS NULL OR provider = :provider) AND (:project IS NULL OR project = :project)
+    "(:providers IS NULL OR provider IN (SELECT value FROM json_each(:providers)))
+    AND (:project IS NULL OR project = :project)
     AND (:worktree IS NULL OR worktree = :worktree) AND (:purpose IS NULL OR purpose = :purpose)
     AND (:provider_account IS NULL
         OR (provider = :provider_account_provider AND provider_account = :provider_account))
@@ -3957,21 +3959,28 @@ impl SessionDatabase {
             .collect()
     }
 
+    /// `providers`, a JSON array, widens the provider filter to the keys it
+    /// lists.
     pub(crate) fn usage_buckets_in(
         &self,
         query: &UsageQuery,
+        providers: Option<&str>,
     ) -> Result<Vec<UsageBucket>, SessionError> {
         let mut statement = self.connection.prepare(&format!("SELECT {BUCKET_COLUMNS} FROM usage_ledger
              WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} ORDER BY bucket_start"))?;
         statement
             .query_and_then(
-                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                usage_params!(query.filters, providers, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
                 Self::usage_bucket,
             )?
             .collect()
     }
 
-    pub(crate) fn usage_places_in(&self, query: &UsageQuery) -> Result<Vec<Place>, SessionError> {
+    pub(crate) fn usage_places_in(
+        &self,
+        query: &UsageQuery,
+        providers: Option<&str>,
+    ) -> Result<Vec<Place>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT DISTINCT project, worktree FROM usage_ledger \
              WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} \
@@ -3979,7 +3988,7 @@ impl SessionDatabase {
         ))?;
         statement
             .query_and_then(
-                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                usage_params!(query.filters, providers, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
                 |row| {
                     Ok(Place {
                         project: row.get(0)?,
@@ -3990,12 +3999,26 @@ impl SessionDatabase {
             .collect()
     }
 
-    pub(crate) fn usage_since(&self, filters: &UsageFilters) -> Result<Option<i64>, SessionError> {
+    pub(crate) fn usage_since(
+        &self,
+        filters: &UsageFilters,
+        providers: Option<&str>,
+    ) -> Result<Option<i64>, SessionError> {
         Ok(self.connection.query_row(
             &format!("SELECT min(bucket_start) FROM usage_ledger WHERE {USAGE_FILTERS}"),
-            usage_params!(filters),
+            usage_params!(filters, providers),
             |row| row.get(0),
         )?)
+    }
+
+    /// Every endpoint key the ledger files spend under.
+    pub(crate) fn ledger_endpoints(&self) -> Result<Vec<String>, SessionError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT DISTINCT provider FROM usage_ledger WHERE instr(provider, '{ENDPOINT_SEPARATOR}') > 0"
+        ))?;
+        statement
+            .query_and_then([], |row| Ok(row.get(0)?))?
+            .collect()
     }
 
     fn usage_bucket(row: &Row<'_>) -> Result<UsageBucket, SessionError> {

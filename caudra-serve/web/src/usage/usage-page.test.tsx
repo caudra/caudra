@@ -15,7 +15,7 @@ import { USAGE_VERSION, usageMergePath, usageMergeTargetsPath, usagePath, usageS
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
+import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, nestedUnder, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = testNodeId("gpu")
@@ -161,6 +161,25 @@ test("a breakdown row filters by its label, and its chip removes the filter", as
   await act(async () => remove!.click())
   await settled()
   expect(router.state.location.search).not.toHaveProperty("model")
+})
+
+test("an endpoint row sits under the provider it counts under, and filters by the endpoint alone", async () => {
+  const endpoint = "decisions:ninfer"
+  const nesting = report({
+    ...answer(3, OPUS),
+    breakdowns: { ...answer(3, OPUS).breakdowns, provider: { rows: [{ ...slice("ninfer-4090", 3), endpoints: [slice(endpoint, 1)] }], other: null } },
+    provider_names: { "ninfer-4090": "Ninfer 4090", [endpoint]: "ninfer (decision model)" },
+  })
+  const { router } = await mountAt("/usage", <UsagePage />, [], { [SELF_NODE]: nesting })
+
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-breakdown-tab-provider"]')!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true })))
+  const nested = document.querySelector('[data-testid="usage-breakdown-provider"] [data-testid="usage-breakdown-endpoint"]')
+  expect(nested?.previousElementSibling?.textContent).toContain("Ninfer 4090")
+  expect(nested?.querySelector("button")?.textContent).toBe(`ninfer (decision model)${nestedUnder("Ninfer 4090")}`)
+
+  await act(async () => nested!.querySelector("button")!.click())
+  await settled()
+  expect(router.state.location.search).toMatchObject({ provider: endpoint })
 })
 
 test("a project row on the server page filters by the project and its own node", async () => {

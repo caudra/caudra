@@ -8,7 +8,7 @@ const USAGE_PATH = "/manage/usage"
 const SESSIONS_SEGMENT = "/sessions"
 const MERGE_SEGMENT = "/merge"
 const TARGETS_SEGMENT = "/targets"
-export const USAGE_VERSION = 2
+export const USAGE_VERSION = 3
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
 /** What the ledger splits spend by, as `split` names it. `token_type` splits tokens alone. */
@@ -57,6 +57,8 @@ const sliceSchema = z.object({
 })
 
 const breakdownSchema = z.object({ rows: z.array(sliceSchema), other: sliceSchema.nullable() })
+/** Each provider row's numbers include the endpoints it nests, dearest first. */
+const providerBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ endpoints: z.array(sliceSchema).optional() })) })
 const worktreeBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ project: z.string() })) })
 const version = z.literal(USAGE_VERSION)
 
@@ -88,7 +90,7 @@ export const usageReportSchema = z.object({
   totals: totalsSchema,
   /** The equally long period before `from`, null for all time. */
   previous: totalsSchema.nullable(),
-  breakdowns: z.object({ provider: breakdownSchema, provider_account: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
+  breakdowns: z.object({ provider: providerBreakdownSchema, provider_account: breakdownSchema, model: breakdownSchema, project: breakdownSchema, worktree: worktreeBreakdownSchema, purpose: breakdownSchema }),
   series: z.object({
     step: z.enum(STEPS),
     split: z.enum(SPLITS),

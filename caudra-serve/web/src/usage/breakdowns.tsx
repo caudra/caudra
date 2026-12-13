@@ -1,5 +1,6 @@
-import { useState } from "react"
+import { Fragment, useState } from "react"
 import { Cell, Pie, PieChart } from "recharts"
+import { cn } from "cn"
 
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -12,7 +13,7 @@ import type { ProviderNames } from "@/usage/api"
 import { CHART_KEYS, rowValue, sliceTokens, type MergedBreakdown, type UsageRow } from "@/usage/fleet"
 import { cacheHitRate, formatCost, formatCount, formatShare, toPercent } from "@/usage/format"
 import { BREAKDOWNS, DEFAULT_TAB, type BreakdownKey, type Measure, type Payer } from "@/usage/query"
-import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, MERGE_INTO, NAME, OTHER, providerKeyLabel, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
+import { BILLED, BREAKDOWN_LABELS, BREAKDOWNS_TITLE, CACHE_HIT, CACHE_HIT_DETAIL, CAPPED, COVERED_SHORT, MERGE_INTO, NAME, nestedUnder, OTHER, providerKeyLabel, SHARE, shareOf, shareSummary, SHOW_FEWER, showAll, TOKENS, TURNS } from "@/usage/text"
 
 const FIRST_ROWS = 8
 const DONUT_PX = 128
@@ -113,6 +114,33 @@ function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate
       <Td label={TURNS}>{formatCount(row.turns)}</Td>
     </>
   )
+  /** A row, or an endpoint `parent` nests, indented beneath it in its colour. */
+  const line = (row: UsageRow, parent: UsageRow | null) => (
+    <StackRow key={parent === null ? row.key : `${parent.key}${OTHER_KEY}${row.key}`} className={onPick ? "cursor-pointer hover:bg-muted/50" : undefined} onClick={onPick ? () => onPick(row) : undefined} data-testid={parent === null ? "usage-breakdown-row" : "usage-breakdown-endpoint"}>
+      <Td lead label={NAME} className={cn("max-w-80", parent !== null && "ps-6")}>
+        <span className="flex min-w-0 items-start gap-1.5">
+          {parent !== null && <span aria-hidden className="text-muted-foreground">›</span>}
+          {onPick ? (
+            <button type="button" className="block min-w-0 max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
+              <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
+              {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
+            </button>
+          ) : (
+            <span className="min-w-0">
+              <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
+              {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
+            </span>
+          )}
+        </span>
+        {row.staleOn !== undefined && (
+          <Button size="xs" variant="outline" className="mt-1 pointer-coarse:min-h-11" onClick={(event) => { event.stopPropagation(); onMerge(row) }} data-testid="usage-merge-row">
+            {MERGE_INTO}
+          </Button>
+        )}
+      </Td>
+      {cells(row, colours.get((parent ?? row).key) ?? OTHER_COLOR)}
+    </StackRow>
+  )
   if (breakdown.rows.length === 0 && breakdown.other === null) return null
   return (
     <div className="flex gap-4 pt-2 max-md:flex-col" data-testid={`usage-breakdown-${dimension}`}>
@@ -145,23 +173,10 @@ function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate
           </StackHead>
           <StackBody>
             {shown.map((row) => (
-              <StackRow key={row.key} className={onPick ? "cursor-pointer hover:bg-muted/50" : undefined} onClick={onPick ? () => onPick(row) : undefined} data-testid="usage-breakdown-row">
-                <Td lead label={NAME} className="max-w-80">
-                  {onPick ? (
-                    <button type="button" className="block max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
-                      <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
-                    </button>
-                  ) : (
-                    <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
-                  )}
-                  {row.staleOn !== undefined && (
-                    <Button size="xs" variant="outline" className="mt-1 pointer-coarse:min-h-11" onClick={(event) => { event.stopPropagation(); onMerge(row) }} data-testid="usage-merge-row">
-                      {MERGE_INTO}
-                    </Button>
-                  )}
-                </Td>
-                {cells(row, colours.get(row.key) ?? OTHER_COLOR)}
-              </StackRow>
+              <Fragment key={row.key}>
+                {line(row, null)}
+                {row.endpoints?.map((endpoint) => line(endpoint, row))}
+              </Fragment>
             ))}
             {whole && breakdown.other !== null && (
               <StackRow>

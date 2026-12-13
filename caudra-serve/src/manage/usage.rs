@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use caudra_config::providers::ProvidersConfig;
+use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::provider::usage_provider_name;
 use caudra_storage::cache_warming::{EpisodeKind, WarmingSummary, WarmingTotals};
 use caudra_storage::id::SessionId;
@@ -30,8 +31,9 @@ pub(crate) const USAGE_PATH: &str = "/manage/usage";
 pub(super) const SESSIONS_PATH: &str = "/manage/usage/sessions";
 pub(super) const SESSION_PATH: &str = "/manage/usage/sessions/{id}";
 /// The shape of every answer under `manage/usage`. Raised when a field
-/// changes meaning or goes; a new field is only added.
-pub(super) const USAGE_VERSION: u32 = 2;
+/// changes meaning or goes; a new field is only added. Version 3 nests
+/// endpoint rows under the provider they count under.
+pub(super) const USAGE_VERSION: u32 = 3;
 const UTC: &str = "UTC";
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -219,19 +221,23 @@ async fn report(
             .as_deref()
             .and_then(|name| TimeZone::get(name).ok())
             .unwrap_or(TimeZone::UTC);
-        let (usage, summary) = UsageReport::read(database, &query, &tz, params.step, params.split)
-            .map_err(|error| match error {
-                UsageReportError::Storage(storage) => UsageError::Storage(storage),
-                UsageReportError::TooManyPoints | UsageReportError::InvalidRange(_) => {
-                    UsageError::Query(error.to_string())
-                }
-            })?;
+        let providers = ProvidersConfig::load();
+        let owner = |class, name: &str| endpoint_usage_provider(&providers, class, name);
+        let (usage, summary) =
+            UsageReport::read(database, &query, &tz, params.step, params.split, &owner).map_err(
+                |error| match error {
+                    UsageReportError::Storage(storage) => UsageError::Storage(storage),
+                    UsageReportError::TooManyPoints | UsageReportError::InvalidRange(_) => {
+                        UsageError::Query(error.to_string())
+                    }
+                },
+            )?;
         Ok(Report {
             version: USAGE_VERSION,
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
             from: query.from,
             to,
-            provider_names: provider_names(&usage),
+            provider_names: provider_names(&usage, &providers),
             stale: CurrentNames::load().stale(&usage),
             usage,
             warming: warming(summary),
@@ -240,9 +246,10 @@ async fn report(
     .await
 }
 
-/// The slug of every provider a provider, provider account, or model row
-/// names, which a series key is one of, with its display name.
-fn provider_names(usage: &UsageReport) -> BTreeMap<String, String> {
+/// The slug of every provider a provider, nested endpoint, provider
+/// account, or model row names, which a series key is one of, with its
+/// display name.
+fn provider_names(usage: &UsageReport, providers: &ProvidersConfig) -> BTreeMap<String, String> {
     let breakdowns = &usage.breakdowns;
     let slugs: BTreeSet<&str> = [
         &breakdowns.provider,
@@ -251,13 +258,13 @@ fn provider_names(usage: &UsageReport) -> BTreeMap<String, String> {
     ]
     .into_iter()
     .flat_map(|breakdown| &breakdown.rows)
+    .flat_map(|row| [row].into_iter().chain(&row.endpoints))
     .filter_map(|row| row.label.split('/').next())
     .filter(|slug| !slug.is_empty())
     .collect();
-    let providers = ProvidersConfig::load();
     slugs
         .into_iter()
-        .map(|slug| (slug.to_owned(), usage_provider_name(slug, &providers)))
+        .map(|slug| (slug.to_owned(), usage_provider_name(slug, providers)))
         .collect()
 }
 
@@ -313,18 +320,22 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use caudra_agent::StoredSession;
+    use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
     use caudra_providers::provider::ProviderKind;
+    use caudra_providers::provider::UNGROUPED_NAME;
     use caudra_storage::cache_warming::{
         EpisodeKind, EpisodeOutcome, WarmingSummary, WarmingTotals,
     };
-    use caudra_storage::endpoint_usage::{UsageClass, endpoint_label};
+    use caudra_storage::endpoint_usage::{UNGROUPED, UsageClass, endpoint_label};
     use caudra_storage::id::SessionId;
+    use caudra_storage::paths::config_dir_path;
     use caudra_storage::sessions::{SESSIONS_DB_FILE, StoredTokenUsage};
     use caudra_storage::usage_ledger::{
         BUCKET_SECONDS, LedgerPurpose, MAX_SERIES_POINTS, TurnUsage, UsageLedger,
     };
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
+    use std::env;
     use std::error::Error;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -335,9 +346,13 @@ mod tests {
         BAD_QUERY, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC, warming,
     };
     use crate::Access;
-    use crate::test_server::{Reply, TestServer, self_path};
+    use crate::test_server::{
+        OWN_CONFIG_DONE, OWN_CONFIG_ENV, Reply, TestServer, in_own_config, self_path,
+    };
 
+    const MODULE: &str = "manage::usage::tests::";
     const PROVIDER: &str = "anthropic";
+    const ENDPOINT: &str = "ninfer";
     const MODEL: &str = "vendor/model";
     const PROJECT: &str = "/repo";
     const COVERED: f64 = 0.125;
@@ -488,26 +503,71 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn usage_report_names_an_endpoint_by_its_name_and_class() -> Result<(), Box<dyn Error>> {
-        let server = TestServer::start();
-        let endpoint = UsageClass::Decisions.usage_provider(PROVIDER);
-        UsageLedger::open(&server.state_dir)?.record_at(
+    /// A decision call of the endpoint [`ENDPOINT`], and a chat turn of
+    /// [`PROVIDER`], answered for all time.
+    fn endpoint_report(server: &TestServer, query: &str) -> Result<Value, Box<dyn Error>> {
+        let ledger = UsageLedger::open(&server.state_dir)?;
+        ledger.record_at(&covered_turn(), 0)?;
+        ledger.record_at(
             &TurnUsage {
-                provider: endpoint.clone(),
+                provider: UsageClass::Decisions.usage_provider(ENDPOINT),
                 purpose: LedgerPurpose::Decision,
                 ..covered_turn()
             },
             0,
         )?;
-        let response = get(&server, &format!("{USAGE_PATH}?provider={endpoint}&to=1"));
+        let response = get(server, &format!("{USAGE_PATH}?to=1{query}"));
         assert_eq!(response.status, StatusCode::OK, "{}", response.body);
-        let body: Value = serde_json::from_str(&response.body)?;
-        assert_eq!(body["breakdowns"]["provider"]["rows"][0]["label"], endpoint);
+        Ok(serde_json::from_str(&response.body)?)
+    }
+
+    #[test]
+    fn usage_report_names_an_endpoint_by_its_name_and_class() -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        let endpoint = UsageClass::Decisions.usage_provider(ENDPOINT);
+        let body = endpoint_report(&server, &format!("&provider={endpoint}"))?;
+        let row = &body["breakdowns"]["provider"]["rows"][0];
+        assert_eq!(row["label"], UNGROUPED);
+        assert_eq!(row["endpoints"][0]["label"], endpoint);
         assert_eq!(
             body["provider_names"],
-            json!({&endpoint: endpoint_label(&endpoint)})
+            json!({&endpoint: endpoint_label(&endpoint), UNGROUPED: UNGROUPED_NAME})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_report_nests_an_endpoint_under_its_usage_provider() -> Result<(), Box<dyn Error>> {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            in_own_config(
+                &format!("{MODULE}usage_report_nests_an_endpoint_under_its_usage_provider"),
+                &[],
+            );
+            return Ok(());
+        }
+        let path = config_dir_path()?.join(PROVIDERS_FILE);
+        fs::create_dir_all(path.parent().ok_or("no config directory")?)?;
+        fs::write(
+            path,
+            format!(
+                "version = {}\n[decisions.{ENDPOINT}]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nusage_provider = \"{PROVIDER}\"\n",
+                PROVIDERS_FORMAT.latest
+            ),
+        )?;
+        let server = TestServer::start();
+
+        let body = endpoint_report(&server, &format!("&provider={PROVIDER}"))?;
+
+        let rows = &body["breakdowns"]["provider"]["rows"];
+        assert_eq!(rows.as_array().map(Vec::len), Some(1), "{rows}");
+        assert_eq!(rows[0]["label"], PROVIDER);
+        assert_eq!(rows[0]["turns"], 2);
+        assert_eq!(
+            rows[0]["endpoints"][0]["label"],
+            UsageClass::Decisions.usage_provider(ENDPOINT)
+        );
+        assert_eq!(body["totals"]["priced_turns"], 2);
+        println!("{OWN_CONFIG_DONE}");
         Ok(())
     }
 

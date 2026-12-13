@@ -70,6 +70,20 @@ test("a row each node no longer has a name for carries every such node, with the
   ])
 })
 
+test("endpoint rows a provider nests merge across nodes, and keep the node that no longer has the endpoint", () => {
+  const endpoint = "decisions:ninfer"
+  const nesting = (stale: boolean) => report({
+    breakdowns: { ...report().breakdowns, provider: { rows: [{ ...slice("ninfer-4090", 3), endpoints: [slice(endpoint, 1)] }], other: null } },
+    stale: stale ? { [endpoint]: endpoint } : {},
+  })
+
+  const merged = mergeUsage([usage(SELF_NODE, HUB, nesting(false)), usage(OLD, "old", nesting(true))], [], PARAMS, "provider")
+
+  expect(merged.breakdowns.provider.rows.map((row) => [row.label, row.cost, row.endpoints?.map((nested) => [nested.label, nested.cost, nested.staleOn])])).toEqual([
+    ["ninfer-4090", 6, [[endpoint, 2, [{ node: OLD, nodeLabel: "old", subject: endpoint }]]]],
+  ])
+})
+
 test("nodes with different keys merge: totals add up, rows of a label add up, and each node's projects stay apart", () => {
   const hub = report({
     totals: { ...TOTALS, cost: 2, input: 10, priced_turns: 2 },
@@ -246,6 +260,7 @@ test.each([
   ["provider_account", "ninfer/work", "Ninfer 4090 · work"],
   ["provider_account", "groq/work", "groq/work"],
   ["model", "ninfer/served", "ninfer/served"],
+  ["model", "decisions:ninfer/decision-1", "ninfer (decision model) · decision-1"],
 ] as const)("a %s key %s reads as %s", (dimension, label, expected) => {
-  expect(providerKeyLabel(label, dimension, { ninfer: "Ninfer 4090" })).toBe(expected)
+  expect(providerKeyLabel(label, dimension, { ninfer: "Ninfer 4090", "decisions:ninfer": "ninfer (decision model)" })).toBe(expected)
 })

@@ -199,9 +199,9 @@ impl CurrentNames {
         }
     }
 
-    /// Each provider, provider account and endpoint row of `usage` whose
-    /// name this node no longer has, by the row's label, with the name a
-    /// merge takes for it. An account of a provider the node no longer has
+    /// Each provider, provider account and endpoint row of `usage`, nested
+    /// ones too, whose name this node no longer has, by the row's label,
+    /// with the name a merge takes for it. An account of a provider the node no longer has
     /// is left to the provider's row.
     pub(super) fn stale(&self, usage: &UsageReport) -> BTreeMap<String, String> {
         let breakdowns = &usage.breakdowns;
@@ -209,6 +209,7 @@ impl CurrentNames {
             .provider
             .rows
             .iter()
+            .flat_map(|row| [row].into_iter().chain(&row.endpoints))
             .filter_map(|row| Some((&row.label, row.label.parse::<UsageSubject>().ok()?)));
         let accounts = breakdowns.provider_account.rows.iter().filter_map(|row| {
             let (provider, name) = row.label.split_once(LABEL_SEPARATOR)?;
