@@ -86,7 +86,7 @@ const ACCOUNTS_WHY: &str = "a provider's credentials are now called accounts";
 /// What version 4 called a provider's `accounts`.
 const CREDENTIALS_KEY: &str = "credentials";
 /// Top-level keys of `providers.toml` that are not provider slugs.
-const RESERVED_KEYS: [&str; 5] = [
+pub const RESERVED_KEYS: [&str; 5] = [
     CONFIG_VERSION_KEY,
     DECISIONS_TABLE,
     EMBEDDINGS_TABLE,

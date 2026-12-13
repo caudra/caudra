@@ -71,9 +71,17 @@ pub fn resolve_active_embedding_endpoint(
     state_dir: &StateDir,
     providers: impl FnOnce() -> ProvidersConfig,
 ) -> Result<Option<EmbeddingEndpoint>, EmbeddingsError> {
+    named_endpoints::finish_stopped_rename(state_dir);
     Ok(match ACTIVE_EMBEDDING_ENDPOINT.selection(state_dir) {
         Some(EndpointSelection::Own(name)) => {
-            let own = resolve_embedding_endpoint(&providers(), &name)?;
+            let providers = providers();
+            let own = match resolve_embedding_endpoint(&providers, &name)? {
+                None => named_endpoints::renaming_to::<EmbeddingEndpoints>(state_dir, &name)
+                    .map(|to| resolve_embedding_endpoint(&providers, &to))
+                    .transpose()?
+                    .flatten(),
+                own => own,
+            };
             if own.is_none() {
                 warn!(endpoint = %name, "active embedding endpoint is not in providers.toml; none is active");
             }

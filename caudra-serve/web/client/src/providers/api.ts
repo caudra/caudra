@@ -42,6 +42,7 @@ const renameWarning = z.union([
   z.object({ kind: z.literal("env_name"), from: z.string(), to: z.string(), set: z.boolean() }),
   z.object({ kind: z.literal("key_env_written"), name: z.string() }),
   z.object({ kind: z.literal("model_filter"), key: z.string(), pattern: z.string() }),
+  z.object({ kind: z.literal("steering_kept"), key: z.string() }),
   z.object({ kind: z.literal("history_kept"), rows: bound }),
   z.looseObject({ kind: z.string() }),
 ])

@@ -364,6 +364,8 @@ pub enum StorageError {
     InvalidProviderSlug(#[from] provider_accounts::ProviderSlugError),
     #[error("invalid provider account record: {0}")]
     InvalidProviderAccountRecord(String),
+    #[error("invalid model endpoint rename record: {0}")]
+    InvalidEndpointRename(String),
     #[error("provider account {0} already exists; choose another name or log it out first")]
     ProviderAccountExists(String),
     #[error("not found: {0}")]

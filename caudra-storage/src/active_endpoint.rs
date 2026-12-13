@@ -3,15 +3,28 @@
 //! one of this machine's own, or `hub:<hub>/<name>` for one a hub lends.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::{self, File};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::auth::AUTH_FILE_MODE;
+use crate::auth::{AUTH_DIR, AUTH_FILE_MODE, read_private_credential, save_auth, validate_name};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
-use crate::{StateClass, StateDir, StorageError, exclusive_state_lock};
+use crate::{
+    StateClass, StateDir, StorageError, exclusive_state_lock, lock_until, sync_parent_dir,
+    try_exclusive_state_lock, try_shared_state_lock,
+};
 
 const ENDPOINTS_LOCK: &str = "endpoints.lock";
+/// How long a reader waits for an edit of the endpoints to finish.
+const ENDPOINTS_SHARE_WAIT: Duration = Duration::from_secs(2);
+/// Beside the class directories of the endpoints' keys, where no listing
+/// takes it for a key.
+const PENDING_RENAME_FILE: &str = "endpoint-renaming.json";
+const MAX_PENDING_RENAME_BYTES: usize = 1024;
 /// Counts every save and deletion of a named endpoint's key, of any class.
 const KEY_GENERATION: StateKey = StateKey {
     name: "endpoints.key_generation",
@@ -29,6 +42,21 @@ pub fn lock_endpoints(dir: &StateDir) -> Result<File, StorageError> {
     exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
 }
 
+/// [`lock_endpoints`], or `None` at once while another holder has it.
+pub fn try_lock_endpoints(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    try_exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
+}
+
+/// Holds every edit [`lock_endpoints`] guards off until dropped, for a
+/// reader that must never see one half made, such as a rename between its
+/// steps. Readers share it. Waits a moment, then answers `None`.
+pub fn share_endpoints(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    let path = dir.persistent_path().join(ENDPOINTS_LOCK);
+    lock_until(Instant::now() + ENDPOINTS_SHARE_WAIT, || {
+        try_shared_state_lock(&path, AUTH_FILE_MODE)
+    })
+}
+
 /// What moves each time a named endpoint's key is saved or deleted, so a
 /// revision of the endpoints changes with a key it never reads.
 pub fn key_generation(dir: &StateDir) -> u64 {
@@ -44,6 +72,62 @@ pub fn advance_key_generation(dir: &StateDir) -> Result<(), StorageError> {
     state::update(dir, SCOPE_GLOBAL, KEY_GENERATION, |generation: &mut u64| {
         *generation = generation.wrapping_add(1);
     })
+}
+
+/// A rename of a named endpoint that began and has not finished every step,
+/// kept on disk so the next edit of the endpoints finishes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingEndpointRename {
+    /// The class as its endpoints' messages name it, such as `decision`.
+    pub class: String,
+    pub from: String,
+    pub to: String,
+}
+
+fn pending_rename_file(dir: &StateDir) -> PathBuf {
+    dir.persistent_path()
+        .join(AUTH_DIR)
+        .join(PENDING_RENAME_FILE)
+}
+
+/// Records `rename` before its first change. For a caller holding
+/// [`lock_endpoints`].
+pub fn begin_endpoint_rename(
+    dir: &StateDir,
+    rename: &PendingEndpointRename,
+) -> Result<(), StorageError> {
+    validate_name(&rename.to)?;
+    save_auth(&pending_rename_file(dir), rename)
+}
+
+pub fn pending_endpoint_rename(
+    dir: &StateDir,
+) -> Result<Option<PendingEndpointRename>, StorageError> {
+    let path = pending_rename_file(dir);
+    let Some(data) = read_private_credential(
+        &path,
+        MAX_PENDING_RENAME_BYTES,
+        StorageError::InvalidEndpointRename,
+    )?
+    else {
+        return Ok(None);
+    };
+    let rename: PendingEndpointRename = serde_json::from_str(&data).map_err(|error| {
+        StorageError::InvalidEndpointRename(format!("{}: {error}", path.display()))
+    })?;
+    validate_name(&rename.to)?;
+    Ok(Some(rename))
+}
+
+pub fn end_endpoint_rename(dir: &StateDir) -> Result<(), StorageError> {
+    let path = pending_rename_file(dir);
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => {
+            sync_parent_dir(&path);
+            Ok(())
+        }
+    }
 }
 
 /// Where the endpoint in use comes from: one of this machine's own, or one
@@ -116,13 +200,18 @@ impl ActiveEndpoint {
     /// The active endpoint and where it comes from. An absent or unreadable
     /// row means none is.
     pub fn selection(&self, dir: &StateDir) -> Option<EndpointSelection> {
-        state::get::<String>(dir, SCOPE_GLOBAL, self.key)
-            .unwrap_or_else(|error| {
-                warn!(%error, class = self.class, "failed to read the active endpoint");
-                None
-            })
+        self.try_selection(dir).unwrap_or_else(|error| {
+            warn!(%error, class = self.class, "failed to read the active endpoint");
+            None
+        })
+    }
+
+    /// The active endpoint and where it comes from, or why the row could
+    /// not be read, for a change that must not take an unread row for none.
+    pub fn try_selection(&self, dir: &StateDir) -> Result<Option<EndpointSelection>, StorageError> {
+        Ok(state::get::<String>(dir, SCOPE_GLOBAL, self.key)?
             .filter(|name| !name.is_empty())
-            .map(|value| EndpointSelection::parse(&value))
+            .map(|value| EndpointSelection::parse(&value)))
     }
 
     /// The name of the active endpoint while it is one of this machine's
@@ -167,6 +256,8 @@ mod tests {
     const TYPESAFE: &str = "typesafe";
     const TUNNEL: &str = "tunnel";
     const HUB: &str = "hub-fingerprint";
+    /// A value no row of a name holds.
+    const UNREADABLE_ROW: u64 = 7;
     const FIRST: ActiveEndpoint = ActiveEndpoint::new("test.first", "first");
     const SECOND: ActiveEndpoint = ActiveEndpoint::new("test.second", "second");
 
@@ -217,6 +308,34 @@ mod tests {
             EndpointSelection::parse(value),
             EndpointSelection::Own(value.to_owned())
         );
+    }
+
+    #[test]
+    fn a_pending_rename_stays_until_it_ends() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let rename = PendingEndpointRename {
+            class: FIRST.class.into(),
+            from: TUNNEL.into(),
+            to: TYPESAFE.into(),
+        };
+        begin_endpoint_rename(&dir, &rename).unwrap();
+        assert_eq!(pending_endpoint_rename(&dir).unwrap(), Some(rename));
+        end_endpoint_rename(&dir).unwrap();
+        end_endpoint_rename(&dir).unwrap();
+        assert_eq!(pending_endpoint_rename(&dir).unwrap(), None);
+    }
+
+    /// A row that does not read is an error to a change, while a reader
+    /// takes it for none.
+    #[test]
+    fn an_unreadable_row_fails_a_fallible_read() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        state::set(&dir, SCOPE_GLOBAL, FIRST.key, &UNREADABLE_ROW).unwrap();
+
+        assert!(FIRST.try_selection(&dir).is_err());
+        assert_eq!(FIRST.selection(&dir), None);
     }
 
     #[test]

@@ -31,13 +31,14 @@ caudra decisions list
 caudra decisions use openai
 caudra decisions use off
 caudra decisions test
+caudra decisions rename openai judge
 caudra decisions status
 caudra decisions stats --feature permission
 caudra decisions export --feature permission > decisions.jsonl
 caudra decisions purge --yes
 ```
 
-`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision.
+`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision. `rename <from> <to>` renames an endpoint's table and its saved key, and an active endpoint stays active. It refuses a name another endpoint uses and an endpoint a managing hub lends. On a hub, the nodes it lends the endpoint to keep it under the new name.
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
@@ -54,9 +55,10 @@ caudra embeddings list
 caudra embeddings use gemini
 caudra embeddings use off
 caudra embeddings test [name]
+caudra embeddings rename gemini vectors
 ```
 
-`list` shows every endpoint in `providers.toml` with its model, vector width, host, and key source, and marks the active one. `use <name>` checks the endpoint and makes it active, and `use off` leaves none active. `test` embeds one word with the active endpoint, or the one you name, and prints the vector width and the latency. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers without a vector.
+`list` shows every endpoint in `providers.toml` with its model, vector width, host, and key source, and marks the active one. `use <name>` checks the endpoint and makes it active, and `use off` leaves none active. `test` embeds one word with the active endpoint, or the one you name, and prints the vector width and the latency. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers without a vector. `rename <from> <to>` renames an endpoint as `caudra decisions rename` does.
 
 ## caudra message
 

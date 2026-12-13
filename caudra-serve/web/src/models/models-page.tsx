@@ -1,6 +1,6 @@
 import { useId, useState } from "react"
 import { Link } from "@tanstack/react-router"
-import { ActivityIcon, BinaryIcon, PencilIcon, PowerIcon, PowerOffIcon, ScaleIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { ActivityIcon, BinaryIcon, PencilIcon, PowerIcon, PowerOffIcon, ScaleIcon, TextCursorInputIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -12,6 +12,7 @@ import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { HelpButton } from "#web/docs/help-button"
 import { AddEndpointDialog, CLASS_HELP, EditEndpointDialog } from "#web/models/endpoint-dialog"
+import { RENAME, RenameEndpointDialog } from "#web/models/rename-endpoint-dialog"
 import { TestLine, TESTING } from "#web/models/test-line"
 import { NodeHubModels } from "#web/hub-provider-accounts/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
@@ -61,7 +62,7 @@ function ActivePicker({ kind, reply, models }: { kind: ModelClass; reply: ClassR
   )
 }
 
-function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: ModelClass; reply: ClassReply; endpoint: Endpoint; models: NodeModels; edit: () => void; remove: () => void }) {
+function EndpointCard({ kind, reply, endpoint, models, edit, rename, remove }: { kind: ModelClass; reply: ClassReply; endpoint: Endpoint; models: NodeModels; edit: () => void; rename: () => void; remove: () => void }) {
   const chosen = isChosen(reply, endpoint)
   const active = chosen && reply.lapsed === undefined
   const test = models.tests[testKey(kind, endpoint.name)]
@@ -78,6 +79,7 @@ function EndpointCard({ kind, reply, endpoint, models, edit, remove }: { kind: M
       : own
         ? [
             { label: EDIT, icon: PencilIcon, onSelect: edit, movesFocus: true, testId: "model-edit" },
+            { label: RENAME, icon: TextCursorInputIcon, onSelect: rename, disabled: models.busy, movesFocus: true, testId: "model-rename" },
             toggleUse,
             { label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "model-remove" },
           ]
@@ -126,6 +128,7 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
   const heading = useId()
   const [editing, setEditing] = useState<Extract<FormTarget, { kind: "edit" }> | null>(null)
   const [removing, setRemoving] = useState<string | null>(null)
+  const [renaming, setRenaming] = useState<string | null>(null)
   return (
     <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid={`models-${kind}`}>
       <Sticky className="-mx-4 -my-1 flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-1" data-testid={`models-${kind}-header`}>
@@ -154,11 +157,12 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
       ) : (
         <ul className="flex flex-col gap-2">
           {reply.endpoints.map((endpoint) => (
-            <EndpointCard key={endpoint.name} kind={kind} reply={reply} endpoint={endpoint} models={models} edit={() => setEditing({ kind: "edit", endpoint })} remove={() => setRemoving(endpoint.name)} />
+            <EndpointCard key={endpoint.name} kind={kind} reply={reply} endpoint={endpoint} models={models} edit={() => setEditing({ kind: "edit", endpoint })} rename={() => setRenaming(endpoint.name)} remove={() => setRemoving(endpoint.name)} />
           ))}
         </ul>
       )}
       <EditEndpointDialog kind={kind} reply={reply} target={editing} models={models} close={() => setEditing(null)} />
+      {renaming !== null && <RenameEndpointDialog kind={kind} reply={reply} from={renaming} models={models} close={() => setRenaming(null)} />}
       <ConfirmAction
         open={removing !== null}
         onOpenChange={(open) => { if (!open) setRemoving(null) }}

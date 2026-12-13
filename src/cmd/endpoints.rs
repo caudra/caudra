@@ -4,8 +4,12 @@
 use std::array;
 use std::fmt::Write as _;
 
+use caudra_agent::named_endpoints::{self, EndpointClass};
+use caudra_config::atomic_file::Locking;
 use caudra_config::global_env_value;
+use caudra_storage::StateDir;
 use caudra_storage::auth::ProviderCredentials;
+use color_eyre::Result;
 
 use super::subcmd::{
     AUTH_STATUS_EMPTY, AUTH_STATUS_ENV, AUTH_STATUS_KEY, AUTH_STATUS_TOKEN, PROVIDER_SLUG_WIDTH,
@@ -116,6 +120,18 @@ pub(super) fn render_status<'a>(
     }
     output.push('\n');
     output
+}
+
+/// Renames this machine's `C` endpoint `from` to `to` and says so.
+pub(super) fn rename<C: EndpointClass>(storage: &StateDir, from: &str, to: &str) -> Result<()> {
+    let renamed = named_endpoints::rename::<C>(storage, None, Locking::BestEffort, from, to)?.value;
+    let active = if renamed.active {
+        " It stays the active one."
+    } else {
+        ""
+    };
+    println!("Renamed {} endpoint `{from}` to `{to}`.{active}", C::CLASS);
+    Ok(())
 }
 
 /// `None` for `off`, else the name as typed, lowercased.

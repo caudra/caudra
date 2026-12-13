@@ -1795,6 +1795,8 @@ pub enum DecisionAction {
         /// The endpoint to test; the active one when left out
         name: Option<String>,
     },
+    #[command(about = "Rename a decision endpoint, with its saved key and the choice of it")]
+    Rename { from: String, to: String },
     #[command(about = "Show logged decision counts, latency and labelled agreement as JSON")]
     Stats {
         #[arg(long)]
@@ -1826,6 +1828,8 @@ pub enum EmbeddingAction {
         /// The endpoint to test; the active one when left out
         name: Option<String>,
     },
+    #[command(about = "Rename an embedding endpoint, with its saved key and the choice of it")]
+    Rename { from: String, to: String },
 }
 
 #[derive(Subcommand)]
@@ -3616,6 +3620,20 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Decisions { action: DecisionAction::Test { name } }) if name.as_deref() == expected
+        ));
+    }
+
+    #[test_case("decisions"; "decision")]
+    #[test_case("embeddings"; "embedding")]
+    fn endpoint_rename_parses(class: &str) {
+        const FROM: &str = "tunnel";
+        const TO: &str = "laptop";
+        let cli = Cli::try_parse_from(["caudra", class, "rename", FROM, TO]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Decisions { action: DecisionAction::Rename { from, to } })
+                | Some(Command::Embeddings { action: EmbeddingAction::Rename { from, to } })
+                if from == FROM && to == TO
         ));
     }
 

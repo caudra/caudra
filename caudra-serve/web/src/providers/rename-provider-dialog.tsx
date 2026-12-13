@@ -21,7 +21,7 @@ export function RenameProviderDialog({ manager, entry, unsaved, close, renamed }
   const lent = entry.lent_to?.length ?? 0
   const typed = slug.trim()
   const taken = manager.data?.providers.map((provider) => provider.slug) ?? []
-  const problem = typed === "" || typed === entry.slug ? null : slugProblem(typed, taken)
+  const problem = typed === "" || typed === entry.slug ? null : slugProblem(typed, taken, lent > 0)
   const ready = !manager.busy && !manager.stale && !unsaved && problem === null && typed !== "" && typed !== entry.slug
   const onSubmit = async (event: FormEvent) => {
     event.preventDefault()

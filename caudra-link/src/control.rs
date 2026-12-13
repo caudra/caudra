@@ -728,39 +728,41 @@ pub struct HubModelFields {
     pub unknown: BTreeMap<String, Value>,
 }
 
+/// `(from, to)` for each name of `before` that `after` lists under another:
+/// the one name new to `after` with the same origin, which no other name
+/// gone from `before` shares. Both map the names of one kind of thing a hub
+/// lends, such as its custom providers or one class of its endpoints, to
+/// their origins.
+pub fn origin_renames<'a>(
+    before: &'a BTreeMap<String, String>,
+    after: &'a BTreeMap<String, String>,
+) -> Vec<(&'a str, &'a str)> {
+    let left: Vec<(&String, &String)> = before
+        .iter()
+        .filter(|(name, _)| !after.contains_key(*name))
+        .collect();
+    let arrived: Vec<(&String, &String)> = after
+        .iter()
+        .filter(|(name, _)| !before.contains_key(*name))
+        .collect();
+    let sharing = |list: &[(&String, &String)], origin: &String| {
+        list.iter().filter(|(_, other)| *other == origin).count()
+    };
+    left.iter()
+        .filter(|(_, origin)| sharing(&left, origin) == 1 && sharing(&arrived, origin) == 1)
+        .filter_map(|(from, origin)| {
+            let (to, _) = arrived.iter().find(|(_, other)| other == origin)?;
+            Some((from.as_str(), to.as_str()))
+        })
+        .collect()
+}
+
 impl HubProvider {
     /// Each of `providers` with an origin, by slug.
     pub fn origins(providers: &[Self]) -> BTreeMap<String, String> {
         providers
             .iter()
             .filter_map(|provider| Some((provider.slug.clone(), provider.origin.clone()?)))
-            .collect()
-    }
-
-    /// `(from, to)` for each slug of `before` that `after` lists under
-    /// another: the one slug new to `after` with the same origin, which no
-    /// other slug gone from `before` shares. Both map slugs to origins.
-    pub fn renames<'a>(
-        before: &'a BTreeMap<String, String>,
-        after: &'a BTreeMap<String, String>,
-    ) -> Vec<(&'a str, &'a str)> {
-        let left: Vec<(&String, &String)> = before
-            .iter()
-            .filter(|(slug, _)| !after.contains_key(*slug))
-            .collect();
-        let arrived: Vec<(&String, &String)> = after
-            .iter()
-            .filter(|(slug, _)| !before.contains_key(*slug))
-            .collect();
-        let sharing = |list: &[(&String, &String)], origin: &String| {
-            list.iter().filter(|(_, other)| *other == origin).count()
-        };
-        left.iter()
-            .filter(|(_, origin)| sharing(&left, origin) == 1 && sharing(&arrived, origin) == 1)
-            .filter_map(|(from, origin)| {
-                let (to, _) = arrived.iter().find(|(_, other)| other == origin)?;
-                Some((from.as_str(), to.as_str()))
-            })
             .collect()
     }
 
@@ -951,9 +953,47 @@ pub struct HubEndpoint {
     #[serde(default)]
     pub allow_http: bool,
     pub keyed: bool,
+    /// An opaque digest that stays with the endpoint when the hub renames
+    /// it, so a node follows the rename. [`Self::digest`] leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl HubEndpoint {
+    /// Each of `endpoints` of `class` with an origin, by name.
+    pub fn origins(endpoints: &[Self], class: ModelClass) -> BTreeMap<String, String> {
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.class == class)
+            .filter_map(|endpoint| Some((endpoint.name.clone(), endpoint.origin.clone()?)))
+            .collect()
+    }
+
+    /// `(class, from, to)` for each of `before` that `after` lists under
+    /// another name, paired by origin within its class as
+    /// [`origin_renames`] pairs names.
+    pub fn renames(before: &[Self], after: &[Self]) -> Vec<(ModelClass, String, String)> {
+        ModelClass::ALL
+            .into_iter()
+            .flat_map(|class| {
+                let (before, after) = (Self::origins(before, class), Self::origins(after, class));
+                origin_renames(&before, &after)
+                    .into_iter()
+                    .map(|(from, to)| (class, from.to_owned(), to.to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Whether `renamed` is this endpoint as it was, under another name.
+    pub fn renamed_as(&self, renamed: &Self) -> bool {
+        *self
+            == Self {
+                name: self.name.clone(),
+                ..renamed.clone()
+            }
+    }
+
     /// The code a node refuses this definition with on its face, `None`
     /// when it is one this build reads: its own shape, a valid name, and an
     /// `http` or `https` base URL with no credentials, query, or fragment.
@@ -979,7 +1019,11 @@ impl HubEndpoint {
     /// lends a key only for the definition the node calls with it. It
     /// holds no secret.
     pub fn digest(&self) -> String {
-        let encoded = serde_json::to_vec(self).unwrap_or_default();
+        let defined = Self {
+            origin: None,
+            ..self.clone()
+        };
+        let encoded = serde_json::to_vec(&defined).unwrap_or_default();
         BASE64_URL_SAFE_NO_PAD.encode(digest(&SHA256, &encoded))
     }
 }
@@ -1938,10 +1982,10 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, Hello, HubProvider,
-        HubProviderAccount, HubProviderAccountKind, INVALID_MOVE_RESULT, LOCAL_CONTROL_SERVICE,
-        MOVE_RESULT_STATE, Message, MoveOutcome, MoveRefusal, MoveWhen, PUNCH_FEATURE,
-        PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey,
+        Counter, DIRECT_FEATURE, DirectCandidate, DirectVia, HUB_ENDPOINT_VERSION, Hello,
+        HubEndpoint, HubProviderAccount, HubProviderAccountKind, INVALID_MOVE_RESULT,
+        LOCAL_CONTROL_SERVICE, MOVE_RESULT_STATE, Message, ModelClass, MoveOutcome, MoveRefusal,
+        MoveWhen, PUNCH_FEATURE, PUNCH_KEY_BYTES, Policy, ProcessKind, PunchKey, origin_renames,
     };
     use crate::{
         CloseCode, LinkError, Management, NodeIdentity, WIRE_VERSION, identity::random_id,
@@ -1954,6 +1998,9 @@ mod tests {
     const SPARE: &str = "spare";
     const ORIGIN: &str = "4b1d";
     const OTHER_ORIGIN: &str = "9c2e";
+    const PROTOCOL: &str = "openai";
+    const BASE_URL: &str = "https://gateway.example.com/v1";
+    const MODEL: &str = "nomic-embed";
     const DEADLINE_MS: Counter = Counter(1_800_000_000_000);
     const HOLDER_EPOCH: Counter = Counter(42);
     const WRITE_VERSION: i64 = 17;
@@ -2353,21 +2400,68 @@ mod tests {
             .collect()
     }
 
-    /// A slug that left and one that arrived with the same origin are a
-    /// rename, unless another slug that left or arrived shares it.
+    /// A name that left and one that arrived with the same origin are a
+    /// rename, unless another name that left or arrived shares it.
     #[test_case(&[(WORK, ORIGIN)], &[(TEAM, ORIGIN)], &[(WORK, TEAM)] ; "renamed")]
-    #[test_case(&[(WORK, ORIGIN)], &[(TEAM, OTHER_ORIGIN)], &[] ; "another_provider")]
+    #[test_case(&[(WORK, ORIGIN)], &[(TEAM, OTHER_ORIGIN)], &[] ; "another_origin")]
     #[test_case(&[(WORK, ORIGIN)], &[(WORK, ORIGIN), (TEAM, ORIGIN)], &[] ; "kept")]
     #[test_case(&[(WORK, ORIGIN)], &[(TEAM, ORIGIN), (SPARE, ORIGIN)], &[] ; "two_arrivals")]
     #[test_case(&[(WORK, ORIGIN), (SPARE, ORIGIN)], &[(TEAM, ORIGIN)], &[] ; "two_leavers")]
     #[test_case(&[(WORK, ORIGIN), (SPARE, OTHER_ORIGIN)], &[(TEAM, ORIGIN), (PROVIDER, OTHER_ORIGIN)], &[(SPARE, PROVIDER), (WORK, TEAM)] ; "two_renames")]
-    fn a_provider_rename_is_one_origin_under_a_new_slug(
+    fn a_rename_by_origin_is_one_origin_under_a_new_name(
         before: &[(&str, &str)],
         after: &[(&str, &str)],
         expected: &[(&str, &str)],
     ) {
         let (before, after) = (origins(before), origins(after));
 
-        assert_eq!(HubProvider::renames(&before, &after), expected);
+        assert_eq!(origin_renames(&before, &after), expected);
+    }
+
+    fn endpoint(class: ModelClass, name: &str, origin: Option<&str>) -> HubEndpoint {
+        HubEndpoint {
+            version: HUB_ENDPOINT_VERSION,
+            class,
+            name: name.to_owned(),
+            protocol: PROTOCOL.to_owned(),
+            base_url: BASE_URL.to_owned(),
+            model: MODEL.to_owned(),
+            dimensions: None,
+            images: None,
+            allow_http: false,
+            keyed: true,
+            origin: origin.map(str::to_owned),
+        }
+    }
+
+    /// An endpoint renamed within its class pairs by origin, never with one
+    /// of the other class or one without an origin.
+    #[test_case(vec![endpoint(ModelClass::Embeddings, TEAM, Some(ORIGIN))], &[(WORK, TEAM)] ; "renamed")]
+    #[test_case(vec![endpoint(ModelClass::Decisions, TEAM, Some(ORIGIN))], &[] ; "another_class")]
+    #[test_case(vec![endpoint(ModelClass::Embeddings, TEAM, None)], &[] ; "no_origin")]
+    #[test_case(vec![endpoint(ModelClass::Embeddings, TEAM, Some(ORIGIN)), endpoint(ModelClass::Embeddings, SPARE, Some(ORIGIN))], &[] ; "two_arrivals")]
+    fn an_endpoint_rename_pairs_within_its_class(
+        after: Vec<HubEndpoint>,
+        expected: &[(&str, &str)],
+    ) {
+        let before = [endpoint(ModelClass::Embeddings, WORK, Some(ORIGIN))];
+
+        let renames = HubEndpoint::renames(&before, &after);
+
+        let expected: Vec<(ModelClass, String, String)> = expected
+            .iter()
+            .map(|(from, to)| (ModelClass::Embeddings, (*from).to_owned(), (*to).to_owned()))
+            .collect();
+        assert_eq!(renames, expected);
+    }
+
+    #[test_case(endpoint(ModelClass::Embeddings, TEAM, Some(ORIGIN)), true ; "renamed")]
+    #[test_case(endpoint(ModelClass::Embeddings, WORK, Some(ORIGIN)), true ; "unchanged")]
+    #[test_case(HubEndpoint { model: TEAM.to_owned(), ..endpoint(ModelClass::Embeddings, TEAM, Some(ORIGIN)) }, false ; "another_model")]
+    #[test_case(endpoint(ModelClass::Embeddings, TEAM, Some(OTHER_ORIGIN)), false ; "another_origin")]
+    fn an_endpoint_is_renamed_as_one_that_differs_only_in_name(renamed: HubEndpoint, same: bool) {
+        let endpoint = endpoint(ModelClass::Embeddings, WORK, Some(ORIGIN));
+
+        assert_eq!(endpoint.renamed_as(&renamed), same);
     }
 }

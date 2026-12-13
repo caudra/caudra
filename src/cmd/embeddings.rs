@@ -5,6 +5,7 @@ use caudra_agent::embeddings::{
     embedding_api_key, remove_embedding_endpoint, resolve_embedding_endpoint,
     save_embedding_endpoint, test_embedding_endpoint, use_embedding_endpoint,
 };
+use caudra_agent::named_endpoints::EmbeddingEndpoints;
 use caudra_config::embeddings::{
     EMBEDDING_PRESETS, EmbeddingEndpoint, EmbeddingEndpointDef, EmbeddingPreset, EmbeddingProtocol,
 };
@@ -59,6 +60,9 @@ pub(super) fn run(action: EmbeddingAction, cli: &Cli) -> Result<()> {
             }
         }
         EmbeddingAction::Test { name } => test(&storage, name.as_deref())?,
+        EmbeddingAction::Rename { from, to } => {
+            endpoints::rename::<EmbeddingEndpoints>(&storage, &from, &to)?
+        }
     }
     Ok(())
 }

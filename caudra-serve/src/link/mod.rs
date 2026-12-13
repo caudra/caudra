@@ -68,10 +68,10 @@ use caudra_agent::library::{LibraryListener, LibraryRoots, listen};
 use caudra_agent::native::NATIVE_PROTOCOL_VERSION;
 use caudra_link::control::{
     ADDRESSES_FEATURE, Counter, DIRECT_FEATURE, DirectCandidate as OfferedCandidate, Hello, Holder,
-    HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE, LeaseOutcome,
-    LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
+    HubEndpoint, HubProvider, HubProviderAccount, Inventory, InventorySession, LIBRARY_FEATURE,
+    LeaseOutcome, LeaseResource, MAX_DIRECT_CANDIDATES, MAX_PUNCH_ROUNDS, MEMORY_FEATURE, Message,
     PROJECTS_FEATURE, PUNCH_FEATURE, Policy, ProcessKind, PunchKey, QuotaWindowReading,
-    StatusActivity, StatusShell, StatusSubagent,
+    StatusActivity, StatusShell, StatusSubagent, origin_renames,
 };
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::invitation::Invitations;
@@ -146,7 +146,7 @@ use hub_mcp::McpSignIns;
 use hub_provider_accounts::Pause;
 pub use hub_provider_accounts::follow_provider_account_renames;
 pub(crate) use hub_provider_accounts::{
-    Assignment, HubProviderAccountsStore, LendingBreak, lending_break,
+    Assignment, HubProviderAccountsStore, LendingBreak, lending_break, rename_lending_break,
 };
 use hub_provider_accounts::{Lending, NodeReading, Refusals};
 use lease_work::{InFlight, LeaseWork, LinkWork};
@@ -2407,9 +2407,9 @@ pub(crate) fn duration_ms(duration: Duration) -> u64 {
 /// What a node hears as what the hub lends it moves from `before` to
 /// `after`: first the withdrawal of each lease of a provider account or endpoint
 /// key it lost or whose key the hub replaced, then the new list when it
-/// changed. A provider account renamed with its key kept, or one of a
-/// renamed provider, stays lent, as the node takes its lease over to the
-/// new name.
+/// changed. A provider account renamed with its key kept, one of a renamed
+/// provider, or a renamed endpoint with its key kept, stays lent, as the
+/// node takes its lease over to the new name.
 fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
     let key_of = |held: &HubProviderAccount| (held.provider.clone(), held.provider_account.clone());
     let renamed = HubProviderAccount::renames(&before.provider_accounts, &after.provider_accounts);
@@ -2417,7 +2417,7 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
         HubProvider::origins(&before.providers),
         HubProvider::origins(&after.providers),
     );
-    let providers_renamed = HubProvider::renames(&origins_before, &origins_after);
+    let providers_renamed = origin_renames(&origins_before, &origins_after);
     let moved = |held: &HubProviderAccount| {
         if let Some((_, to)) = renamed.iter().find(|(from, _)| *from == held) {
             return Some(*to);
@@ -2442,11 +2442,20 @@ fn lending_changes(before: &Lending, after: &Lending) -> Vec<Message> {
         };
         (!kept).then_some(key)
     });
+    let endpoints_renamed = HubEndpoint::renames(&before.endpoints, &after.endpoints);
     let endpoints = before.endpoints.iter().filter_map(|held| {
-        let key = (held.class.as_str().to_owned(), held.name.clone());
-        (held.keyed
-            && (!after.endpoints.contains(held) || after.keys.get(&key) != before.keys.get(&key)))
-        .then_some(key)
+        let key_of = |name: &str| (held.class.as_str().to_owned(), name.to_owned());
+        let key = key_of(&held.name);
+        let now = endpoints_renamed
+            .iter()
+            .find(|(class, from, _)| *class == held.class && *from == held.name)
+            .map_or(held.name.as_str(), |(_, _, to)| to);
+        let kept = after
+            .endpoints
+            .iter()
+            .any(|lent| lent.class == held.class && lent.name == now && held.renamed_as(lent))
+            && after.keys.get(&key_of(now)) == before.keys.get(&key);
+        (held.keyed && !kept).then_some(key)
     });
     provider_accounts
         .chain(endpoints)
