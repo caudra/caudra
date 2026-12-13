@@ -895,6 +895,23 @@ A session is kept when any rule matches. Pinned sessions, sessions open in any C
 
 The `Hit` column is the share of prompt tokens each group read from cache, and `--json` carries it as `cache_hit_rate`. [Cache hit rate](/docs/token-economy/#cache-hit-rate) defines it.
 
+### `caudra usage`
+
+```bash
+caudra usage merge anthropic:default anthropic:work --dry-run
+caudra usage merge decisions:decision decisions:judge --model 'qwen*'
+caudra usage merge FROM INTO [--model GLOB] [--dry-run] [--yes] [--json]
+caudra usage undo BACKUP [--yes]
+```
+
+`merge` moves the usage recorded under one name into another, such as the history a rename left under the old name of a provider, provider account, or model endpoint. Write a provider as `anthropic`, a provider account as `anthropic:work`, and an endpoint as `decisions:NAME`, `embeddings:NAME`, or `images:NAME`. Both names must be of the same kind, and both accounts must belong to one provider.
+
+`merge` moves rows in the usage ledger, per-model usage, efficiency, cache warming, and account switch records. Where both names already have a matching row, such as one for the same hour and model, it adds their counts together. `--model` moves only the usage of models the glob matches and leaves records that name no model in place. It drops the quota readings of the old name. The [**Usage**](/docs/serve/#usage) page offers the same merge on each row whose name no longer exists.
+
+`merge` prints the rows, tokens, cost, and turns that each table would move, and asks before it moves them. `--dry-run` prints them and changes nothing. Without a terminal, it refuses unless you pass `--yes`. The merge runs in one transaction. Before it commits, it copies every row it changes to a file in the state directory's `backups/usage-merge/`, and prints the file's path.
+
+`undo` puts those rows back from the file, and asks first in the same way. Spend recorded under the target name after the merge is lost, because `undo` restores the target's rows as they were before the merge.
+
 ## Everyday examples
 
 ```bash

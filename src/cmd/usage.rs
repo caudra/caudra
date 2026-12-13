@@ -58,10 +58,7 @@ fn merge(
 }
 
 fn undo(state_dir: &StateDir, backup: &Path, yes: bool) -> Result<()> {
-    let question = format!(
-        "Put back every row the merge backed up in {} changed?",
-        backup.display()
-    );
+    let question = format!("Put back the rows backed up in {}?", backup.display());
     if !confirm(yes, &question)? {
         bail!(NOT_UNDONE);
     }
