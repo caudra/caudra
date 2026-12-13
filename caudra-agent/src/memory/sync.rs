@@ -70,7 +70,7 @@ use super::store::{
 
 /// What a `memory` channel's frames speak. Either side closes a channel
 /// whose hello or welcome names another.
-pub const MEMORY_SYNC_VERSION: u64 = 1;
+pub const MEMORY_SYNC_VERSION: u64 = 2;
 /// A note of the journal's largest size, every byte escaped.
 pub const MAX_MEMORY_FRAME: usize = 8 * 1024 * 1024;
 /// How many notes one manifest frame names at most.
@@ -94,7 +94,7 @@ const LENGTH_BYTES: usize = 4;
 const CONFLICT_MARK: &str = ".conflict-";
 const MARKDOWN_SUFFIX: &str = ".md";
 const FOLDER_SEPARATOR: char = '/';
-const CONFLICT_TIME: &str = "%Y%m%dT%H%M%SZ";
+const CONFLICT_TIME: &str = "%Y%m%dt%H%M%Sz";
 const LABEL_FALLBACK: &str = "node";
 const CLOSED_INSIDE: &str = "the memory channel closed inside a frame";
 
@@ -642,10 +642,13 @@ pub enum Planned {
 /// `rows` in the order a node applies them: every Forget `forget` picks,
 /// then the tombstones and notes `wanted` picks.
 fn plan(
-    rows: Vec<NoteMeta>,
+    mut rows: Vec<NoteMeta>,
     forget: impl Fn(&NoteMeta) -> Option<u64>,
     wanted: impl Fn(&NoteMeta) -> bool,
 ) -> Vec<Planned> {
+    // Older hubs persisted mixed-case versions. Reconcile publishes the
+    // renamed files as new notes, never restore or advertise the old keys.
+    rows.retain(|row| exact_note_name(&row.name).is_some());
     let mut planned: Vec<Planned> = rows
         .iter()
         .filter_map(|row| {
@@ -953,7 +956,10 @@ impl HubSync {
             )?;
         }
         for row in rows.values().filter(|row| {
-            row.live() && !present.contains(row.name.as_str()) && !pending.contains(&row.name)
+            row.live()
+                && exact_note_name(&row.name).is_some()
+                && !present.contains(row.name.as_str())
+                && !pending.contains(&row.name)
         }) {
             let done = match deleted.contains(&row.name) {
                 true => self.record_tombstone(&store, collection, row),
@@ -1704,6 +1710,12 @@ impl NodeSync {
         let mirrored = journal.mirrored(name)?;
         let mut newest: HashMap<String, Queued> = HashMap::new();
         for queued in journal.outbox(name)? {
+            if exact_note_name(&queued.name).is_none() {
+                if journal.settle(&self.hub, queued.id, &Settle::Dropped)? {
+                    warn!(%collection, note = %queued.name, "dropped a queued change with an invalid note name");
+                }
+                continue;
+            }
             newest.insert(queued.name.clone(), queued);
         }
         let mut bytes = journal.outbox_bytes(name)?;
@@ -1772,6 +1784,7 @@ impl NodeSync {
                 .is_some_and(|change| change.forget || change.hash.is_none());
             if let (Some(version), Some(_)) = (mirror.version, mirror.hash)
                 && !present.contains(file.as_str())
+                && exact_note_name(file).is_some()
                 && deleted.contains(file)
                 && !queued
             {
@@ -1826,6 +1839,9 @@ impl NodeSync {
         let mut pages = Vec::new();
         let mut page = ManifestPage::default();
         for (name, mirror) in mirrored {
+            if exact_note_name(&name).is_none() {
+                continue;
+            }
             let gone = mirror.version.is_some()
                 && mirror.hash.is_some()
                 && !present.contains(&name)
@@ -2137,8 +2153,8 @@ mod tests {
     const BODY: &str = "# Release\nTag from main.";
     const EDIT: &str = "# Release\nTag from a release branch.";
     const OTHER_EDIT: &str = "# Release\nTag from a fork.";
-    const TIME: &str = "20261125T120000Z";
-    const SIBLING: &str = "release.conflict-laptop-20261125T120000Z.md";
+    const TIME: &str = "20261125t120000z";
+    const SIBLING: &str = "release.conflict-laptop-20261125t120000z.md";
     const OP: u64 = 11;
     const ERASED: u64 = 3;
     const OTHER_NAME: &str = "deploy.md";
@@ -2299,9 +2315,9 @@ mod tests {
         }
     }
 
-    #[test_case(NAME, LABEL, "release.conflict-laptop-20261125T120000Z" ; "a_plain_label")]
-    #[test_case(NAME, "!!!", "release.conflict-node-20261125T120000Z" ; "a_label_with_nothing_to_keep")]
-    #[test_case("notes/a b.md", "Work PC", "notes/a b.conflict-work-pc-20261125T120000Z" ; "a_name_in_a_folder")]
+    #[test_case(NAME, LABEL, "release.conflict-laptop-20261125t120000z" ; "a_plain_label")]
+    #[test_case(NAME, "!!!", "release.conflict-node-20261125t120000z" ; "a_label_with_nothing_to_keep")]
+    #[test_case("notes/a b.md", "Work PC", "notes/a b.conflict-work-pc-20261125t120000z" ; "a_name_in_a_folder")]
     fn a_sibling_names_the_note_node_and_time(name: &str, label: &str, stem: &str) {
         assert_eq!(sibling_stem(name, label, TIME), stem);
     }
@@ -2540,6 +2556,7 @@ mod tests {
     }
 
     #[cfg_attr(windows, test_case("ops\\release.md"; "a_backslash_windows_reads_as_a_separator"))]
+    #[test_case("Ops/Release.md"; "uppercase")]
     #[test_case("ops/./release.md"; "a_current_folder_part")]
     fn a_change_named_as_another_note_here_is_refused_as_invalid(alias: &str) {
         let hub = Hub::new();
@@ -2555,10 +2572,13 @@ mod tests {
                 code: Refusal::Invalid
             }]
         );
+        assert!(!Refusal::Invalid.kept(false));
+        assert!(!Refusal::Invalid.kept(true));
         assert!(hub.files().is_empty());
     }
 
     #[cfg_attr(windows, test_case("ops\\release.md"; "a_backslash_windows_reads_as_a_separator"))]
+    #[test_case("Ops/Release.md"; "uppercase")]
     #[test_case("ops/./release.md"; "a_current_folder_part")]
     fn a_hub_version_named_as_another_note_here_is_left_alone(alias: &str) {
         let node = Node::new();
@@ -2713,6 +2733,44 @@ mod tests {
                 .unwrap()
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn a_migrated_note_syncs_once_under_its_lowercase_name() {
+        let node = Node::new();
+        let dir = collection_dir(&node.state, &collection());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Release.md"), BODY).unwrap();
+        let SyncFrame::Change {
+            name,
+            body,
+            id,
+            base,
+            ..
+        } = node.sent()
+        else {
+            panic!();
+        };
+        assert_eq!(name, NAME);
+        let hub = Hub::new();
+        let frames = hub.send(id, base, body.as_deref(), false);
+        assert_eq!(hub.files()[NAME], BODY);
+        assert_eq!(hub.planned(&[]), [Planned::Note(name)]);
+        let SyncFrame::Applied {
+            version, sibling, ..
+        } = answer(&frames)
+        else {
+            panic!("{frames:?}");
+        };
+        node.sync
+            .settle(
+                &collection(),
+                id,
+                &Settle::Taken(Answer { version, sibling }),
+            )
+            .unwrap();
+        node.sync.collect(&collection()).unwrap();
+        assert!(node.outbox().is_empty());
     }
 
     #[test]

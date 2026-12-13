@@ -7,6 +7,7 @@ pub mod baseline;
 pub mod collections;
 pub mod compactor;
 pub mod index;
+mod lowercase;
 pub mod relevance;
 pub mod search;
 pub mod snapshot;

@@ -34,6 +34,13 @@ pub struct AnchoredDir {
     below: PathBuf,
 }
 
+/// A file or folder directly in a folder below an [`AnchoredDir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub name: String,
+    pub folder: bool,
+}
+
 impl AnchoredDir {
     pub fn new(root: PathBuf, below: PathBuf) -> Self {
         Self { root, below }
@@ -97,6 +104,26 @@ impl AnchoredDir {
     /// Removes file `name`, or a link in its place.
     pub fn unlink(&self, name: &str) -> io::Result<()> {
         imp::unlink(self, &parts(name)?)
+    }
+
+    /// The plain files and folders directly in `folder`, `""` for the notes
+    /// folder itself, hidden ones included. Links, other kinds of entries,
+    /// and names that are not UTF-8 are left out.
+    pub fn children(&self, folder: &str) -> io::Result<Vec<Child>> {
+        if !folder.is_empty() {
+            parts(folder)?;
+        }
+        imp::children(self, folder)
+    }
+
+    /// Renames file or folder `name` to `to` in the same folder, never over
+    /// an entry already there, which is refused as
+    /// [`io::ErrorKind::AlreadyExists`].
+    pub fn rename_free(&self, name: &str, to: &str) -> io::Result<()> {
+        match parts(to)?.as_slice() {
+            [to] => imp::rename_free(self, &parts(name)?, to),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_RELATIVE)),
+        }
     }
 
     /// Publish an independent file containing exactly the reviewed bytes. No rollback unlinks the destination
@@ -209,7 +236,7 @@ mod imp {
     };
     use rustix::io::Errno;
 
-    use super::{AnchoredDir, MemoryFileStat, hidden, not_a_file, read_text, through_link};
+    use super::{AnchoredDir, Child, MemoryFileStat, hidden, not_a_file, read_text, through_link};
     use crate::id::OwnerId;
 
     const DIRECTORY: OFlags = OFlags::RDONLY
@@ -355,6 +382,49 @@ mod imp {
         let (parent, name) = parent(dir, parts, false)?;
         unlinkat(&parent, name, AtFlags::empty())?;
         parent.sync_all()
+    }
+
+    pub(super) fn children(dir: &AnchoredDir, path: &str) -> io::Result<Vec<Child>> {
+        let folder = folder(dir, path)?;
+        let mut children = Vec::new();
+        for entry in Dir::read_from(&folder)? {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            let Ok(name) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let stat = match statat(&folder, OsStr::from_bytes(bytes), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(errno) => return Err(errno.into()),
+            };
+            let folder = match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => true,
+                FileType::RegularFile => false,
+                _ => continue,
+            };
+            children.push(Child {
+                name: name.to_owned(),
+                folder,
+            });
+        }
+        Ok(children)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(super) fn rename_free(dir: &AnchoredDir, parts: &[&str], to: &str) -> io::Result<()> {
+        use rustix::fs::{RenameFlags, renameat_with};
+        let (parent, name) = parent(dir, parts, false)?;
+        renameat_with(&parent, name, &parent, to, RenameFlags::NOREPLACE)?;
+        parent.sync_all()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    pub(super) fn rename_free(_: &AnchoredDir, _: &[&str], _: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -554,7 +624,7 @@ mod imp {
     };
     use windows_sys::core::NTSTATUS;
 
-    use super::{AnchoredDir, MemoryFileStat, hidden, not_a_file, read_text, through_link};
+    use super::{AnchoredDir, Child, MemoryFileStat, hidden, not_a_file, read_text, through_link};
     use crate::id::OwnerId;
     use crate::nt::{
         Facts, INSPECT, NO_FOLLOW, Request, SHARE_ALL, dispose, entries, open_handle, plain_name,
@@ -818,6 +888,29 @@ mod imp {
         remove(&parent, name)
     }
 
+    pub(super) fn children(dir: &AnchoredDir, path: &str) -> io::Result<Vec<Child>> {
+        let mut children = Vec::new();
+        let _ = entries(&folder(dir, path)?, |entry| {
+            let folder = entry.plain_directory();
+            if (folder || entry.plain_file())
+                && let Ok(name) = entry.name.into_string()
+            {
+                children.push(Child { name, folder });
+            }
+            ControlFlow::<()>::Continue(())
+        })?;
+        Ok(children)
+    }
+
+    pub(super) fn rename_free(dir: &AnchoredDir, parts: &[&str], to: &str) -> io::Result<()> {
+        let (parent, name) = parent(dir, parts, false)?;
+        let entry = open(&parent, name, &REMOVE, FILE_OPEN)?;
+        if Facts::of(&entry)?.redirects() {
+            return Err(through_link());
+        }
+        rename(&entry, &parent, OsStr::new(to), false)
+    }
+
     pub(super) fn move_exact(
         dir: &AnchoredDir,
         parts: &[&str],
@@ -970,15 +1063,20 @@ mod tests {
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::AnchoredDir;
     use super::imp::STAGE_PREFIX;
+    use super::{AnchoredDir, Child};
     use crate::id::OwnerId;
     #[cfg(windows)]
     use crate::nt::{junction, under_wine};
 
     const BELOW: &str = "global/team/memories";
     const NAME: &str = "deploy.md";
+    const FOLDER: &str = "ops";
     const NESTED: &str = "ops/deploy.md";
+    const HIDDEN: &str = ".draft.md";
+    const RENAMED: &str = "release.md";
+    const RENAMED_FOLDER: &str = "runbooks";
+    const RENAMED_NESTED: &str = "runbooks/deploy.md";
     const BODY: &str = "# Deploy\nFrom main.";
     const SECRET: &str = "secret";
     const LIMIT: u64 = 1024;
@@ -1011,6 +1109,51 @@ mod tests {
             ErrorKind::NotFound
         );
         assert_eq!(dir.read(name, LIMIT).expect("read"), None);
+    }
+
+    #[test]
+    fn children_name_hidden_entries_and_folders() {
+        let (_root, dir) = anchored();
+        dir.replace(NESTED, BODY.as_bytes()).unwrap();
+        dir.replace(HIDDEN, BODY.as_bytes()).unwrap();
+        let mut children = dir.children("").unwrap();
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            children,
+            [
+                Child {
+                    name: HIDDEN.to_owned(),
+                    folder: false
+                },
+                Child {
+                    name: FOLDER.to_owned(),
+                    folder: true
+                },
+            ]
+        );
+    }
+
+    #[test_case(NAME, RENAMED, RENAMED ; "a_file")]
+    #[test_case(FOLDER, RENAMED_FOLDER, RENAMED_NESTED ; "a_folder")]
+    fn a_free_rename_moves_the_entry(name: &str, to: &str, read: &str) {
+        let (_root, dir) = anchored();
+        dir.replace(NAME, BODY.as_bytes()).unwrap();
+        dir.replace(NESTED, BODY.as_bytes()).unwrap();
+        dir.rename_free(name, to).unwrap();
+        assert_eq!(dir.read(read, LIMIT).unwrap().as_deref(), Some(BODY));
+    }
+
+    #[test]
+    fn a_rename_never_replaces_an_entry() {
+        let (_root, dir) = anchored();
+        dir.replace(NAME, BODY.as_bytes()).unwrap();
+        dir.replace(RENAMED, SECRET.as_bytes()).unwrap();
+        assert_eq!(
+            dir.rename_free(NAME, RENAMED).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(dir.read(RENAMED, LIMIT).unwrap().as_deref(), Some(SECRET));
+        assert_eq!(dir.read(NAME, LIMIT).unwrap().as_deref(), Some(BODY));
     }
 
     #[test]

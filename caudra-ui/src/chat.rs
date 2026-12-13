@@ -299,6 +299,9 @@ impl Chat {
             AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
             AgentEvent::ToolOutput { id, content } => self.tool_output(&id, &content),
             AgentEvent::BatchProgress(e) => {
+                if let Some(items) = e.entry.todo_list() {
+                    self.todos = items.to_vec();
+                }
                 let plan = e.entry.plan_write_result();
                 if self.messages_panel.batch_progress(&e.id, e.index, e.entry)
                     && let Some(plan) = plan
@@ -314,8 +317,8 @@ impl Chat {
                 if self.live_todos.as_ref().is_some_and(|(id, _)| *id == e.id) {
                     self.live_todos = None;
                 }
-                if let ToolOutput::TodoList(items) = &e.output {
-                    self.todos.clone_from(items);
+                if let Some(items) = e.output.todo_update(e.is_error) {
+                    self.todos = items.to_vec();
                 }
                 let native_plan = &*e.tool == plan::NAME;
                 let plan_write = plan_path.filter(|pp| !native_plan && e.wrote_to(pp));
@@ -1115,10 +1118,8 @@ impl Chat {
         self.todos = msgs
             .iter()
             .rev()
-            .find_map(|msg| match msg.tool_output.as_deref() {
-                Some(ToolOutput::TodoList(items)) => Some(items.clone()),
-                _ => None,
-            })
+            .find_map(|msg| msg.tool_output.as_deref()?.todo_update(false))
+            .map(<[TodoItem]>::to_vec)
             .unwrap_or_default();
         self.messages_panel.load_messages(msgs);
     }
@@ -1144,7 +1145,7 @@ impl Chat {
                 | AgentEvent::ToolDone(_)
                 | AgentEvent::Done { .. }
                 | AgentEvent::Error { .. }
-        )
+        ) || matches!(event, AgentEvent::BatchProgress(e) if e.entry.todo_list().is_some())
     }
 
     pub fn set_producer(&mut self, producer: Option<Producer>) {
@@ -1975,7 +1976,9 @@ pub(crate) mod tests {
     use caudra_agent::tools::native::peers::{
         COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, SEND_NAME, WORK_NAME,
     };
-    use caudra_agent::tools::{BATCH_TOOL_NAME, SHELL_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME};
+    use caudra_agent::tools::{
+        BATCH_TOOL_NAME, SHELL_TOOL_NAME, TODOWRITE_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME,
+    };
     use caudra_agent::types::{Answerer, TodoPriority, TodoStatus};
     use caudra_agent::{
         AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, COMPACTION_ANCHOR,
@@ -2129,6 +2132,8 @@ pub(crate) mod tests {
     const HOOK_FRAMED: &str = "<hook name=\"ci-watch\">The nightly build failed on main.</hook>";
     const TODO_TEXT: &str = "Verify the task-local todo list";
     const TODO_CALL: &str = "todo-update";
+    const BATCHED_TODO_TEXT: &str = "Update the list from a batch";
+    const BATCH_CALL: &str = "batched-todo-update";
     const BLANK_USER_TEXT: &str = " \t\n";
     const FIRST_IMAGE: &str = "Zmlyc3Q=";
     const SECOND_IMAGE: &str = "c2Vjb25k";
@@ -2219,6 +2224,71 @@ pub(crate) mod tests {
             USER_TEXT.into(),
         )]);
         assert!(restored.todos().is_empty());
+    }
+
+    fn pending_todos(content: &str) -> Vec<TodoItem> {
+        vec![TodoItem {
+            content: content.into(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::default(),
+        }]
+    }
+
+    #[test_case(BatchToolStatus::Success => pending_todos(BATCHED_TODO_TEXT); "a_successful_batched_update")]
+    #[test_case(BatchToolStatus::Error => pending_todos(TODO_TEXT); "a_failed_batched_update")]
+    fn batched_todo_updates_follow_a_direct_one_live_and_restored(
+        status: BatchToolStatus,
+    ) -> Vec<TodoItem> {
+        let mut live = chat();
+        let direct = ToolOutput::TodoList(pending_todos(TODO_TEXT));
+        live.handle_event(
+            tool_done(TODO_CALL, TODOWRITE_TOOL_NAME, direct.clone()),
+            None,
+        );
+        live.handle_event(batch_start(BATCH_CALL, 1), None);
+        let entry = BatchToolEntry {
+            tool: TODOWRITE_TOOL_NAME.into(),
+            effect: ToolEffect::Isolated,
+            summary: String::new(),
+            status,
+            input: None,
+            raw_input: None,
+            output: Some(ToolOutput::TodoList(pending_todos(BATCHED_TODO_TEXT))),
+            annotation: None,
+            model_suffix: None,
+            refused: false,
+            accounting: Default::default(),
+            provenance: None,
+            revised: false,
+        };
+        let progress = AgentEvent::BatchProgress(Box::new(BatchProgressEvent {
+            id: BATCH_CALL.into(),
+            index: 0,
+            entry: entry.clone(),
+        }));
+        assert_eq!(
+            Chat::touches_todos(&progress),
+            status == BatchToolStatus::Success
+        );
+        live.handle_event(progress, None);
+        let after_progress = live.todos().to_vec();
+        let batch = ToolOutput::Batch {
+            entries: vec![entry],
+            text: String::new(),
+        };
+        live.handle_event(tool_done(BATCH_CALL, BATCH_TOOL_NAME, batch.clone()), None);
+        assert_eq!(live.todos(), after_progress);
+
+        let mut restored = chat();
+        let mut history = Vec::new();
+        for (tool, output) in [(TODOWRITE_TOOL_NAME, direct), (BATCH_TOOL_NAME, batch)] {
+            let messages = tool_use_pair(tool, serde_json::json!({}), "ok", false);
+            let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
+            history.extend(display_messages(&messages, &outputs).0);
+        }
+        restored.load_messages(history);
+        assert_eq!(restored.todos(), live.todos());
+        after_progress
     }
 
     #[test]

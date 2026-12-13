@@ -1,7 +1,8 @@
 import type { z } from "zod"
 
-import type { todoItemSchema } from "@/acp/structured"
+import type { BatchEntry, todoItemSchema, ToolOutput } from "@/acp/structured"
 import { isOpen } from "@/chat/calls"
+import { BATCH_TOOL } from "@/chat/child-calls"
 import { earlierThan } from "@/chat/children/reconcile"
 import type { Turn } from "@/chat/turns"
 import type { ChatItem, ChatSession, ToolCallState, Transcript } from "@/chat/types"
@@ -34,14 +35,31 @@ const SEPARATOR = " · "
 /** Each turn's calls that may write the list, by the turn they were read from. */
 const writers = new WeakMap<Turn, readonly string[]>()
 
-/** A call that may write the list: a `todo_write`, or one not named yet. */
+/** A call that may write the list: a `todo_write`, a batch that may run one, or one not named yet. */
 function mayWrite(item: ChatItem | undefined): boolean {
-  return item?.type === "tool" && (item.call.toolName === null || item.call.toolName === TODO_TOOL)
+  if (item?.type !== "tool") return false
+  const { toolName } = item.call
+  return toolName === null || toolName === TODO_TOOL || toolName === BATCH_TOOL
 }
 
+/** The list a batch child set, once it succeeded. Its output passed the schema as a nested ToolOutput. */
+function entryList({ status, output }: BatchEntry): readonly Todo[] | null {
+  const nested = output as ToolOutput | undefined
+  return status === "Success" && nested !== undefined && "TodoList" in nested ? nested.TodoList : null
+}
+
+/** The list a call wrote, or, for a batch, the last list its children set. */
 function outputList({ structured }: ToolCallState): readonly Todo[] | null {
   const output = structured?.output
-  return output !== undefined && "TodoList" in output ? output.TodoList : null
+  if (output === undefined) return null
+  if ("TodoList" in output) return output.TodoList
+  if (!("Batch" in output)) return null
+  const { entries } = output.Batch
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const list = entryList(entries[index])
+    if (list !== null) return list
+  }
+  return null
 }
 
 function draftedList({ structured }: ToolCallState): readonly Todo[] | null {

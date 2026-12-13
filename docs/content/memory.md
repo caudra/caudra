@@ -17,9 +17,15 @@ Caudra also keeps a journal of the notes in its global SQLite state database. Ev
 
 Caudra reads edits made outside the tool, in an editor or the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), at the next turn. A new or changed file appends a note entry, and a removed file appends a delete entry.
 
-The first time Caudra opens a project's journal, it imports the existing notes, oldest first by modification time. The import keeps every note whole and leaves the files untouched.
+The first time Caudra opens a project's journal, it imports the existing notes, oldest first by modification time. The import keeps every note whole.
 
 Removing a project's `memories/` directory clears its journal at the next turn, so deleting the project's state directory still clears everything Caudra kept for the project.
+
+### Note names
+
+Caudra stores note names and folders in lowercase. Writing `Ops/Release.md` creates or updates `ops/release.md`. The receipt shows the stored name. This keeps two spellings from sharing one file on Windows and macOS.
+
+After an update, Caudra renames existing notes and folders the next time it scans each collection. If `release.md` already exists, Caudra keeps it and renames `Release.md` to `release-2.md`, then `release-3.md` if needed. The journal records the old name as deleted and the new name as a separate note. Earlier versions stay under the old name.
 
 ## The summary tree
 
@@ -238,6 +244,8 @@ On the hub's page you can also:
 A node that the server [manages](/docs/serve/#manage-a-node) has a Memory tab at `/nodes/<id>/memory`. It edits the node's collections and notes, but does not create, delete or share collections. A collection that the node mirrors from its hub is marked **Synced from hub**: its notes can change there and sync, and only the hub changes what the collection says.
 
 ### Sync through a hub (experimental)
+
+Update the hub and its nodes together. Memory sync pauses between versions that disagree about lowercase [note names](#note-names).
 
 A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental. The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
 
