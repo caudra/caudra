@@ -1620,6 +1620,14 @@ impl ProvidersFile {
         &self.config
     }
 
+    /// Every provider and endpoint with its `{env:}` and `{file:}`
+    /// references expanded, as [`ProvidersConfig::load`] reads them, for
+    /// working out where an address leads. Never for writing back.
+    pub fn resolved(&self) -> Result<ProvidersConfig, ConfigTextError> {
+        let path = providers_file_path(paths::config_dir_path());
+        interpolation::from_str(&self.render(), Lookup::Global(&path))
+    }
+
     /// Puts back what `previous`, an earlier copy of this file, held, so the
     /// next save undoes a save since while it still checks the file holds
     /// what that save wrote.

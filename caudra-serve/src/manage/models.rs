@@ -515,8 +515,13 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
 fn models_reply(state_dir: &StateDir, links: Option<&LinkHub>) -> Result<ModelsReply, Refusal> {
     let snapshot = named_endpoints::snapshot(state_dir)?;
     let config = usage_config(&snapshot.file);
-    let decisions = class_reply(Class::Decisions, &snapshot, &config, state_dir, links);
-    let embeddings = class_reply(Class::Embeddings, &snapshot, &config, state_dir, links);
+    let resolved = resolved_usage_config(&snapshot.file, &config);
+    let configs = UsageConfigs {
+        written: &config,
+        resolved: &resolved,
+    };
+    let decisions = class_reply(Class::Decisions, &snapshot, configs, state_dir, links);
+    let embeddings = class_reply(Class::Embeddings, &snapshot, configs, state_dir, links);
     let named = [&decisions, &embeddings]
         .into_iter()
         .flat_map(|reply| &reply.endpoints)
@@ -539,6 +544,31 @@ fn usage_config(file: &ProvidersFile) -> ProvidersConfig {
         config.providers.entry(slug).or_insert(def);
     }
     config
+}
+
+/// [`usage_config`] with every reference expanded, as usage reports read
+/// it, else `written` while one does not resolve.
+fn resolved_usage_config(file: &ProvidersFile, written: &ProvidersConfig) -> ProvidersConfig {
+    match file.resolved() {
+        Ok(mut config) => {
+            for (slug, def) in hub_defined() {
+                config.providers.entry(slug).or_insert(def);
+            }
+            config
+        }
+        Err(error) => {
+            tracing::debug!(%error, "a providers.toml reference does not resolve, so usage providers are inferred from the file as written");
+            written.clone()
+        }
+    }
+}
+
+/// The providers config as the file writes it, which a listing shows, and
+/// with its references expanded, which says where an address leads.
+#[derive(Clone, Copy)]
+struct UsageConfigs<'a> {
+    written: &'a ProvidersConfig,
+    resolved: &'a ProvidersConfig,
 }
 
 /// The providers `config` defines, each built-in with a saved account, and
@@ -571,14 +601,20 @@ fn usage_providers(
     providers
 }
 
-/// `listed` with the provider its spend counts under, as written and as
-/// inferred.
-fn counted(listed: Listed, class: Class, config: &ProvidersConfig) -> Listed {
-    let Some(ownership) = EndpointOwnership::of(config, class.usage(), &listed.name) else {
+/// `listed` with the provider its spend counts under, as written, and as
+/// usage reports infer it from the expanded address.
+fn counted(listed: Listed, class: Class, configs: UsageConfigs) -> Listed {
+    let Some(ownership) = EndpointOwnership::of(configs.written, class.usage(), &listed.name)
+    else {
         return listed;
     };
     Listed {
-        default_usage_provider: ownership.inferred(config),
+        default_usage_provider: EndpointOwnership::of(
+            configs.resolved,
+            class.usage(),
+            &listed.name,
+        )
+        .and_then(|resolved| resolved.inferred(configs.resolved)),
         usage_provider: ownership
             .explicit
             .filter(|_| listed.source == EndpointSource::Own),
@@ -662,7 +698,7 @@ async fn rename(
 fn class_reply(
     class: Class,
     snapshot: &Snapshot,
-    config: &ProvidersConfig,
+    configs: UsageConfigs,
     state_dir: &StateDir,
     links: Option<&LinkHub>,
 ) -> ClassReply {
@@ -723,7 +759,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
-                .map(|listed| counted(listed, class, config))
+                .map(|listed| counted(listed, class, configs))
                 .collect(),
             presets: DECISION_PRESETS
                 .iter()
@@ -784,7 +820,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
-                .map(|listed| counted(listed, class, config))
+                .map(|listed| counted(listed, class, configs))
                 .collect(),
             presets: EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
         },
@@ -2224,6 +2260,35 @@ mod tests {
         assert!(written.contains(&reference), "{written}");
         assert!(!written.contains(&base_url), "{written}");
         assert!(!written.contains(CANARY), "{written}");
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_referenced_address_counts_under_the_provider_it_expands_to() {
+        const VARIABLE: &str = "CAUDRA_TEST_MODELS_USAGE_BASE_URL";
+        const PROVIDER: &str = "ninfer-4090";
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            let (base_url, _requests) = embedding_server(200, VECTOR);
+            in_own_config(
+                &format!("{MODULE}a_referenced_address_counts_under_the_provider_it_expands_to"),
+                &[(VARIABLE, &base_url)],
+            );
+            return;
+        }
+        let base_url = env::var(VARIABLE).unwrap();
+        let reference = format!("{{env:{VARIABLE}}}");
+        write_providers(&format!(
+            "[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n\n[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"{reference}\"\nmodel = \"{MODEL}\"\n"
+        ));
+
+        let list = Node::start().list();
+
+        assert_eq!(
+            listed(&list, LOCAL)["default_usage_provider"],
+            PROVIDER,
+            "{list}"
+        );
+        assert_eq!(listed(&list, LOCAL)["base_url"], reference.as_str());
         println!("{OWN_CONFIG_DONE}");
     }
 

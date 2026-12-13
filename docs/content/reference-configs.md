@@ -2421,7 +2421,9 @@ version = 5
 # Slug of the provider whose usage this endpoint's spend counts under. Usage
 # views list the endpoint beneath that provider, and the provider's total
 # includes it. A slug that names no built-in or configured provider logs a
-# warning, and the endpoint then counts under no provider.
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
 # Type: string. Default: the provider of the preset at the same address, else a
 # provider in this file whose `base_url` has the same host and port.
 # usage_provider = <string>
@@ -2470,7 +2472,9 @@ version = 5
 # Slug of the provider whose usage this endpoint's spend counts under. Usage
 # views list the endpoint beneath that provider, and the provider's total
 # includes it. A slug that names no built-in or configured provider logs a
-# warning, and the endpoint then counts under no provider.
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
 # Type: string. Default: the provider of the preset at the same address, else a
 # provider in this file whose `base_url` has the same host and port.
 # usage_provider = <string>
@@ -2508,7 +2512,9 @@ version = 5
 # Slug of the provider whose usage this endpoint's spend counts under. Usage
 # views list the endpoint beneath that provider, and the provider's total
 # includes it. A slug that names no built-in or configured provider logs a
-# warning, and the endpoint then counts under no provider.
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
 # Type: string. Default: the provider of the preset at the same address, else a
 # provider in this file whose `base_url` has the same host and port.
 # usage_provider = <string>
