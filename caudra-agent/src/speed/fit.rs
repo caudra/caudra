@@ -92,7 +92,7 @@ const SLOW_STREAM_QUANTILE: f64 = 0.75;
 const MIN_REFERENCE_STREAMS: usize = 8;
 /// Bytes of text and tool calls per visible token until an endpoint's own
 /// responses say otherwise: about what English prose and code take.
-const DEFAULT_BYTES_PER_TOKEN: f64 = 4.0;
+pub const DEFAULT_BYTES_PER_TOKEN: f64 = 4.0;
 /// Newest responses whose prompt and reasoning sizes give the reference
 /// request.
 const REFERENCE_WINDOW: usize = 50;
@@ -758,8 +758,7 @@ impl Shape {
     fn of(sample: &SpeedSample, bytes_per_token: f64) -> Self {
         let hidden = match sample.visible_bytes {
             Some(bytes) if reasoning_unreported(sample) => {
-                let visible = (bytes as f64 / bytes_per_token).round() as u64;
-                sample.output.saturating_sub(visible)
+                hidden_tokens(sample.output, bytes, bytes_per_token)
             }
             _ => sample.reasoning.min(sample.output),
         };
@@ -1277,6 +1276,14 @@ fn cholesky_solve(
         vector[row] = (vector[row] - inner) / matrix[row][row];
     }
     Some(vector)
+}
+
+/// The output tokens past what `visible_bytes` of text and tool calls take at
+/// `bytes_per_token`: the reasoning of a response that counted it only as
+/// output.
+pub fn hidden_tokens(output: u64, visible_bytes: u64, bytes_per_token: f64) -> u64 {
+    let visible = (visible_bytes as f64 / bytes_per_token).round() as u64;
+    output.saturating_sub(visible)
 }
 
 /// The response streamed reasoning but reported none of its tokens apart

@@ -291,6 +291,7 @@ mod tests {
             .connection
             .execute_batch(concat!(
                 endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
                 peer_names_downgrade!()

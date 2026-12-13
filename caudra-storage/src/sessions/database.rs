@@ -183,7 +183,7 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 86, filing each endpoint's spend under its bare name again
+/// Undoes schema 87, filing each endpoint's spend under its bare name again
 /// and adding it to spend already filed there.
 #[cfg(test)]
 macro_rules! endpoint_usage_downgrade {
@@ -222,6 +222,15 @@ macro_rules! endpoint_usage_downgrade {
                  no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate);\n\
          DELETE FROM model_usage WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
              OR model LIKE 'images:%';\n"
+    };
+}
+
+/// Undoes schema 86.
+#[cfg(test)]
+macro_rules! reasoning_estimated_downgrade {
+    () => {
+        "ALTER TABLE efficiency_turn_models DROP COLUMN reasoning_estimated;\n\
+         ALTER TABLE efficiency_tasks DROP COLUMN reasoning_estimated;\n"
     };
 }
 
@@ -319,6 +328,7 @@ macro_rules! collection_generations_downgrade {
     () => {
         concat!(
             endpoint_usage_downgrade!(),
+            reasoning_estimated_downgrade!(),
             provider_account_tables_downgrade!(),
             efficiency_downgrade!(),
             peer_names_downgrade!(),
@@ -818,7 +828,8 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
 
 const SCHEMA_VERSION: i64 = ENDPOINT_USAGE_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
-const ENDPOINT_USAGE_VERSION: i64 = 86;
+const REASONING_ESTIMATED_VERSION: i64 = 86;
+const ENDPOINT_USAGE_VERSION: i64 = 87;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1868,12 +1879,17 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: PROVIDER_ACCOUNTS_VERSION,
+        to: REASONING_ESTIMATED_VERSION,
+        sql: crate::efficiency::REASONING_ESTIMATED,
+    },
+    Migration {
+        from: REASONING_ESTIMATED_VERSION,
         to: ENDPOINT_USAGE_VERSION,
         sql: ENDPOINT_USAGE_KEYS,
     },
 ];
 
-/// Schema 86: a named endpoint's spend is filed under `<class>:<name>`, never
+/// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
 /// a provider's slug. The ledger's purpose tells whose spend a row is: a
 /// decision call's, or an app's, which only its decisions make, is the
 /// decision endpoint's, and an image call's the image backend's. Spend filed
@@ -2402,6 +2418,7 @@ fn full_schema() -> String {
             crate::memory_collections::USED_HERE,
             crate::efficiency::TABLES,
             crate::messages::CONTROL_SCHEMA,
+            crate::efficiency::REASONING_ESTIMATED,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -9967,7 +9984,7 @@ mod tests {
     const CREDENTIAL_ROWS_KEPT: &str = "renaming accounts to credentials must keep every row";
     const PROVIDER_ACCOUNT_ROWS_KEPT: &str =
         "renaming credentials to provider accounts and back must keep every row";
-    const ENDPOINT_USAGE_PREVIOUS_SCHEMA: i64 = 85;
+    const ENDPOINT_USAGE_PREVIOUS_SCHEMA: i64 = 86;
     const ENDPOINT_USAGE_FILED: &str =
         "an endpoint's spend must be filed under its class and name, and a provider's must stay";
     const ENDPOINT_USAGE_ADDED_UP: &str = "spend that meets under one key must add up";
@@ -17771,6 +17788,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         db.connection
             .execute_batch(concat!(
                 endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 message_control_downgrade!()
             ))
@@ -17804,6 +17822,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         db.connection
             .execute_batch(concat!(
                 endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
                 peer_names_downgrade!(),
@@ -17837,6 +17856,27 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn reasoning_estimated_migration_matches_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection
+            .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!()
+            ))
+            .unwrap();
+        db.connection
+            .pragma_update(None, "user_version", PROVIDER_ACCOUNTS_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(schema_objects(&migrated), fresh);
+    }
+
+    #[test]
     fn efficiency_migration_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
@@ -17844,6 +17884,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         db.connection
             .execute_batch(concat!(
                 endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!()
             ))
@@ -19850,6 +19891,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
                     .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
@@ -20011,6 +20053,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
                     .replace(crate::messages::CONTROL_SCHEMA, "")
                     .replace(crate::speed_samples::RESPONSES_COLUMNS, "")
@@ -21086,6 +21129,7 @@ CREATE TABLE subagents (
             .connection
             .execute_batch(concat!(
                 endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!()
             ))
             .unwrap();

@@ -209,7 +209,7 @@ mod tests {
     const COST: f64 = 0.5;
     const SURE: f64 = 0.9;
     const UNSURE: f64 = 0.6;
-    const ROW_FIELDS: [&str; 36] = [
+    const ROW_FIELDS: [&str; 37] = [
         "id",
         "session_id",
         "kind",
@@ -238,6 +238,7 @@ mod tests {
         "cache_write",
         "output",
         "reasoning",
+        "reasoning_estimated",
         "cost",
         "unpriced",
         "subscription",
@@ -290,6 +291,7 @@ mod tests {
                 cache_write: 10,
                 output: 300,
                 reasoning: 50,
+                reasoning_estimated: Some(true),
                 cost: COST,
                 unpriced: 0,
                 subscription: false,

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import type { EfficiencyTask } from "@/efficiency/api"
 import { efficiencyTask } from "@/efficiency/fixture"
 import {
-  bootstrapMedian, capabilityTable, costOf, distribution, filterTasks, groupTasks, judgeTotal, LONG_CONTEXT_INPUT, MIN_STRATUM_TASKS, paretoFront, readCapabilities, signalOnly,
+  bootstrapMedian, capabilityTable, costOf, distribution, distributions, filterTasks, groupTasks, judgeTotal, LONG_CONTEXT_INPUT, MIN_STRATUM_TASKS, paretoFront, readCapabilities, signalOnly,
   sizeBucket, standardize, strataTable, summarize, tokensPerTask, wilson,
 } from "@/efficiency/model"
 
@@ -53,6 +53,17 @@ test("first try needs success with no correction, and cost leaves out tasks with
   expect(summary.correctionsPerTask).toBe(0.5)
   expect(summary.cost).toEqual({ priced: 3, total: 6, perTask: 2, perSucceeded: 3, tasksPerDollar: 0.5 })
   expect(costOf([task({ outcome: "abandoned" })]).perSucceeded).toBeNull()
+})
+
+test("reasoning leaves out tasks stored before it was estimated, and counts the estimated ones", () => {
+  const older = task({ reasoning: 0, reasoning_estimated: null })
+  const reported = task({ reasoning: 400, reasoning_estimated: null })
+  const estimated = task({ reasoning: 600, output: 800, reasoning_estimated: true })
+  const spread = distributions([older, reported, estimated])
+  expect([spread.reasoning?.median, spread.reasoning_share?.median]).toEqual([500, 0.625])
+  expect(distributions([older]).reasoning).toBeNull()
+  const summary = summarize([older, reported, estimated])
+  expect([summary.reasoningEstimated, summary.reasoningUnknown]).toEqual([1, 1])
 })
 
 test("tasks group by model and effort, largest first, and mixed tasks stay out unless asked", () => {
