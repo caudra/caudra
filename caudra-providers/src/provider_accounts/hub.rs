@@ -421,19 +421,22 @@ pub fn lent_mcp_credential(
 
 /// A decision or embedding endpoint the managing hub lends, as this process
 /// holds it in memory: its definition, marked [`DecisionEndpoint::lent`] or
-/// [`EmbeddingEndpoint::lent`], whether the hub leases a key for it, and
-/// the digest of the definition, which a key is leased for alone.
+/// [`EmbeddingEndpoint::lent`], whether the hub leases a key for it, the
+/// digest of the definition, which a key is leased for alone, and the
+/// origin that stays with it when the hub renames it, if the hub gave one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lent<E> {
     pub endpoint: E,
     pub keyed: bool,
     pub definition: String,
+    pub origin: Option<String>,
 }
 
-/// What the hub `hub` lends now.
+/// What the hub `hub` lends now, in the tenure `tenure` names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LentEndpoints {
     pub hub: String,
+    pub tenure: String,
     pub decisions: Vec<Lent<DecisionEndpoint>>,
     pub embeddings: Vec<Lent<EmbeddingEndpoint>>,
 }

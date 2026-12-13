@@ -159,6 +159,9 @@ pub trait EndpointClass {
     fn lent_of(lent: LentEndpoints) -> Vec<Lent<Self::Endpoint>>;
 
     fn name_of(endpoint: &Self::Endpoint) -> &str;
+
+    /// `endpoint` under the name `name`.
+    fn named(endpoint: &Self::Endpoint, name: &str) -> Self::Endpoint;
 }
 
 pub struct DecisionEndpoints;
@@ -211,6 +214,12 @@ impl EndpointClass for DecisionEndpoints {
 
     fn name_of(endpoint: &Self::Endpoint) -> &str {
         &endpoint.name
+    }
+    fn named(endpoint: &Self::Endpoint, name: &str) -> Self::Endpoint {
+        DecisionEndpoint {
+            name: name.to_owned(),
+            ..endpoint.clone()
+        }
     }
 }
 
@@ -270,6 +279,12 @@ impl EndpointClass for EmbeddingEndpoints {
 
     fn name_of(endpoint: &Self::Endpoint) -> &str {
         &endpoint.name
+    }
+    fn named(endpoint: &Self::Endpoint, name: &str) -> Self::Endpoint {
+        EmbeddingEndpoint {
+            name: name.to_owned(),
+            ..endpoint.clone()
+        }
     }
 }
 
@@ -1211,6 +1226,58 @@ pub fn lent_api_key<C: EndpointClass>(
     let name = C::name_of(endpoint);
     let lent = lent::<C>(name)
         .filter(|lent| lent.endpoint == *endpoint)
+        .ok_or_else(|| lease_ended::<C>(name))?;
+    leased_key::<C>(&lent)
+}
+
+/// Where an endpoint the hub lends came from: the hub, the tenure it lent
+/// it in, and its origin, which stays with it when the hub renames it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lender {
+    hub: String,
+    tenure: String,
+    origin: Option<String>,
+}
+
+/// Where the endpoint the managing hub lends as `name` comes from now.
+pub fn lender<C: EndpointClass>(name: &str) -> Option<Lender> {
+    let lent = lent_endpoints();
+    let (hub, tenure) = (lent.hub.clone(), lent.tenure.clone());
+    C::lent_of(lent)
+        .into_iter()
+        .find(|lent| C::name_of(&lent.endpoint) == name)
+        .map(|lent| Lender {
+            hub,
+            tenure,
+            origin: lent.origin,
+        })
+}
+
+/// [`lent_api_key`] for `endpoint`, built from what `lender` lent: while the
+/// same hub lends it in the same tenure, under its name or, once the hub
+/// renamed it, the one name its origin goes by now, as it was built but
+/// for that name. One lent with no origin keeps its name.
+pub fn lent_api_key_from<C: EndpointClass>(
+    lender: &Lender,
+    endpoint: &C::Endpoint,
+) -> Result<Option<ApiKey>, EndpointsError> {
+    let name = C::name_of(endpoint);
+    let lent = lent_endpoints();
+    if lent.hub != lender.hub || lent.tenure != lender.tenure {
+        return Err(lease_ended::<C>(name));
+    }
+    let mut same: Vec<Lent<C::Endpoint>> = C::lent_of(lent)
+        .into_iter()
+        .filter(|lent| match &lender.origin {
+            Some(origin) => lent.origin.as_ref() == Some(origin),
+            None => C::name_of(&lent.endpoint) == name,
+        })
+        .collect();
+    let lent = same
+        .pop()
+        .filter(|lent| {
+            same.is_empty() && lent.endpoint == C::named(endpoint, C::name_of(&lent.endpoint))
+        })
         .ok_or_else(|| lease_ended::<C>(name))?;
     leased_key::<C>(&lent)
 }

@@ -12,12 +12,13 @@ use caudra_decision::{
     Meter,
 };
 
-use crate::named_endpoints::{self, DecisionEndpoints};
+use crate::named_endpoints::{self, DecisionEndpoints, Lender};
 
 const LEASE_ENDED: &str = "the hub no longer lends this endpoint or its key";
 
 pub(super) struct LentEngine {
     endpoint: DecisionEndpoint,
+    lender: Option<Lender>,
     key: Option<String>,
     inner: Arc<dyn DecisionEngine>,
 }
@@ -29,34 +30,25 @@ impl LentEngine {
         inner: Arc<dyn DecisionEngine>,
     ) -> Self {
         Self {
+            lender: named_endpoints::lender::<DecisionEndpoints>(&endpoint.name),
             endpoint,
             key,
             inner,
         }
     }
 
-    /// Whether the hub still lends the endpoint as it was built, with the
-    /// same key, under its name or, once the hub renamed it, another.
+    /// Whether the hub that lent the endpoint still lends it, in the same
+    /// tenure, as it was built, with the same key, under its name or, once
+    /// the hub renamed it, under the name its origin goes by now.
     fn still_lent(&self) -> Result<(), DecisionError> {
-        let name = &self.endpoint.name;
-        let lent_as = |endpoint: &DecisionEndpoint| {
-            named_endpoints::lent_api_key::<DecisionEndpoints>(endpoint)
+        let lent = self.lender.as_ref().is_some_and(|lender| {
+            named_endpoints::lent_api_key_from::<DecisionEndpoints>(lender, &self.endpoint)
                 .is_ok_and(|key| key.map(|key| key.value) == self.key)
-        };
-        let renamed = || {
-            named_endpoints::lent_names::<DecisionEndpoints>()
-                .into_iter()
-                .any(|(_, name)| {
-                    lent_as(&DecisionEndpoint {
-                        name,
-                        ..self.endpoint.clone()
-                    })
-                })
-        };
-        if lent_as(&self.endpoint) || renamed() {
+        });
+        if lent {
             Ok(())
         } else {
-            tracing::warn!(endpoint = %name, "skipped a decision: the hub no longer lends its endpoint or key");
+            tracing::warn!(endpoint = %self.endpoint.name, "skipped a decision: the hub no longer lends its endpoint or key");
             Err(DecisionError::Rejected(LEASE_ENDED))
         }
     }
@@ -109,6 +101,7 @@ mod tests {
     use caudra_storage::provider_accounts::{ProviderAccountName, StoredProviderAccountHealth};
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::LEASE_ENDED;
     use crate::decisions::probe::tests::serve;
@@ -117,7 +110,16 @@ mod tests {
 
     const NAME: &str = "tunnel";
     const RENAMED: &str = "bore";
+    /// An endpoint the hub lends beside [`NAME`], as it is built but for
+    /// its name and origin.
+    const TWIN: &str = "twin";
+    const ORIGIN: &str = "tunnel-origin";
+    const TWIN_ORIGIN: &str = "twin-origin";
+    const OTHER_ORIGIN: &str = "other-origin";
     const HUB: &str = "hub-fingerprint";
+    const OTHER_HUB: &str = "other-hub-fingerprint";
+    const TENURE: &str = "first-tenure";
+    const NEXT_TENURE: &str = "next-tenure";
     const MODEL: &str = "jev-lent";
     const HUB_KEY: &str = "hub-key-canary";
     const LOCAL_KEY: &str = "local-key-canary";
@@ -126,19 +128,25 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(30);
     const UNREACHABLE: &str = "no hub in this test lends provider accounts";
 
-    /// A hub that lends this node one decision endpoint, keyed, while
-    /// `key` holds its lease.
+    /// What a hub lends now: who, in which tenure, and each endpoint by name
+    /// and origin, all built alike.
+    struct Lends {
+        hub: &'static str,
+        tenure: &'static str,
+        named: Vec<(&'static str, &'static str)>,
+    }
+
+    /// A hub that lends this node decision endpoints built alike, keyed,
+    /// while `key` holds their lease.
     struct LendingHub {
-        endpoint: Mutex<DecisionEndpoint>,
+        endpoint: DecisionEndpoint,
+        lends: Mutex<Lends>,
         key: Mutex<Option<String>>,
     }
 
     impl LendingHub {
-        fn endpoint(&self) -> DecisionEndpoint {
-            self.endpoint
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
+        fn lends(&self, lends: Lends) {
+            *self.lends.lock().unwrap_or_else(PoisonError::into_inner) = lends;
         }
     }
 
@@ -173,20 +181,31 @@ mod tests {
         }
 
         fn lent_endpoints(&self) -> LentEndpoints {
+            let lends = self.lends.lock().unwrap_or_else(PoisonError::into_inner);
             LentEndpoints {
-                hub: HUB.to_owned(),
-                decisions: vec![Lent {
-                    endpoint: self.endpoint(),
-                    keyed: true,
-                    definition: DEFINITION.to_owned(),
-                }],
+                hub: lends.hub.to_owned(),
+                tenure: lends.tenure.to_owned(),
+                decisions: lends
+                    .named
+                    .iter()
+                    .map(|(name, origin)| Lent {
+                        endpoint: DecisionEndpoint {
+                            name: (*name).to_owned(),
+                            ..self.endpoint.clone()
+                        },
+                        keyed: true,
+                        definition: DEFINITION.to_owned(),
+                        origin: Some((*origin).to_owned()),
+                    })
+                    .collect(),
                 embeddings: Vec::new(),
             }
         }
 
         fn lent_key(&self, class: ModelClass, name: &str, definition: &str) -> Option<String> {
+            let lends = self.lends.lock().unwrap_or_else(PoisonError::into_inner);
             (class == ModelClass::Decisions
-                && name == self.endpoint().name
+                && lends.named.iter().any(|(lent, _)| *lent == name)
                 && definition == DEFINITION)
                 .then(|| {
                     self.key
@@ -207,8 +226,8 @@ mod tests {
     }
 
     /// A session whose active decision endpoint is `NAME`, which the hub
-    /// lends with `HUB_KEY` leased though this node saved `LOCAL_KEY` under
-    /// the same name.
+    /// lends beside [`TWIN`] with `HUB_KEY` leased though this node saved
+    /// `LOCAL_KEY` under the same name.
     fn lending() -> Lending {
         let reply = json!({
             "model": MODEL,
@@ -221,7 +240,12 @@ mod tests {
         endpoint.model = MODEL.to_owned();
         endpoint.lent = true;
         let hub = Arc::new(LendingHub {
-            endpoint: Mutex::new(endpoint),
+            endpoint,
+            lends: Mutex::new(Lends {
+                hub: HUB,
+                tenure: TENURE,
+                named: vec![(NAME, ORIGIN), (TWIN, TWIN_ORIGIN)],
+            }),
             key: Mutex::new(Some(HUB_KEY.to_owned())),
         });
         install_hub_leases(Arc::clone(&hub) as Arc<dyn HubLeases>);
@@ -286,26 +310,46 @@ mod tests {
         assert!(off.endpoint.is_none());
     }
 
-    /// A session that started with the endpoint keeps deciding once the hub
-    /// renames it, since the hub still lends it as it was built, with the
-    /// same key.
-    #[test]
-    fn a_running_session_keeps_deciding_once_the_hub_renames_its_endpoint() {
+    /// A session that started with the endpoint keeps deciding while the
+    /// hub that lent it lends its origin in the same tenure, as it was
+    /// built, under any name: once the hub renames it, never once it lends
+    /// only a twin, gives the name to another origin, or lends anew in
+    /// another tenure.
+    #[test_case(HUB, TENURE, &[(RENAMED, ORIGIN), (TWIN, TWIN_ORIGIN)], true ; "renamed")]
+    #[test_case(HUB, TENURE, &[(TWIN, TWIN_ORIGIN)], false ; "withdrawn_beside_a_twin")]
+    #[test_case(HUB, TENURE, &[(NAME, OTHER_ORIGIN)], false ; "name_given_to_another_origin")]
+    #[test_case(HUB, NEXT_TENURE, &[(NAME, ORIGIN)], false ; "another_tenure")]
+    #[test_case(OTHER_HUB, TENURE, &[(NAME, ORIGIN)], false ; "another_hub")]
+    fn a_running_session_keeps_deciding_only_while_its_endpoints_origin_is_lent(
+        hub: &'static str,
+        tenure: &'static str,
+        named: &[(&'static str, &'static str)],
+        decides: bool,
+    ) {
         let Lending {
-            hub,
+            hub: lending,
             decisions,
             requests,
             ..
         } = lending();
         let engine = decisions.0.engine.clone().unwrap();
 
-        hub.endpoint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .name = RENAMED.to_owned();
-        smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT)).unwrap();
+        lending.lends(Lends {
+            hub,
+            tenure,
+            named: named.to_vec(),
+        });
+        let decided = smol::block_on(engine.decide(&test_request(MODEL), Instant::now() + WAIT));
 
-        let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
-        assert_sent_only_the_hubs_key(&sent);
+        if decides {
+            decided.unwrap();
+            let sent = requests.recv_timeout(WAIT).unwrap().to_ascii_lowercase();
+            assert_sent_only_the_hubs_key(&sent);
+        } else {
+            assert!(
+                matches!(decided, Err(DecisionError::Rejected(reason)) if reason == LEASE_ENDED),
+                "{decided:?}"
+            );
+        }
     }
 }

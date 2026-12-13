@@ -1625,21 +1625,25 @@ fn protocol<T: DeserializeOwned>(name: &str) -> Result<T, &'static str> {
 fn lent_from(hub: &str, tenure: Locator, taken: Vec<(HubEndpoint, Built)>) -> LentFrom {
     let mut endpoints = LentEndpoints {
         hub: hub.to_owned(),
+        tenure: tenure.to_string(),
         ..LentEndpoints::default()
     };
     let mut told = Vec::with_capacity(taken.len());
     for (endpoint, built) in taken {
-        let (keyed, definition) = (endpoint.keyed, endpoint.digest());
+        let (keyed, definition, origin) =
+            (endpoint.keyed, endpoint.digest(), endpoint.origin.clone());
         match built {
             Built::Decisions(built) => endpoints.decisions.push(Lent {
                 endpoint: built,
                 keyed,
                 definition,
+                origin,
             }),
             Built::Embeddings(built) => endpoints.embeddings.push(Lent {
                 endpoint: built,
                 keyed,
                 definition,
+                origin,
             }),
         }
         told.push(endpoint);

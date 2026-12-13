@@ -935,10 +935,12 @@ mod tests {
             endpoint.lent = true;
             LentEndpoints {
                 hub: LENDER.to_owned(),
+                tenure: String::new(),
                 decisions: vec![Lent {
                     endpoint,
                     keyed: false,
                     definition: String::new(),
+                    origin: None,
                 }],
                 embeddings: Vec::new(),
             }

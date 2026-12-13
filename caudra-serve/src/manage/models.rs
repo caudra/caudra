@@ -2082,6 +2082,7 @@ mod tests {
             let lending = *self.lending.lock().unwrap_or_else(PoisonError::into_inner);
             LentEndpoints {
                 hub: LENDER.to_owned(),
+                tenure: String::new(),
                 decisions: Vec::new(),
                 embeddings: lending
                     .then(|| Lent {
@@ -2096,6 +2097,7 @@ mod tests {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .to_string(),
+                        origin: None,
                     })
                     .into_iter()
                     .collect(),
