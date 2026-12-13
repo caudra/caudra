@@ -32,12 +32,18 @@ use caudra_config::embeddings::{
 use caudra_config::global_env_value;
 use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
-use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
+use caudra_config::providers::{
+    EndpointTable, ProvidersConfig, ProvidersFile, ProvidersFileError, all_builtins, hub_defined,
+};
 use caudra_config::settings::Applies;
 use caudra_link::control::ModelClass;
+use caudra_providers::endpoint_usage::EndpointOwnership;
+use caudra_providers::provider::{provider_known, usage_provider_name};
 use caudra_providers::provider_accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
+use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::provider_accounts::list_provider_accounts;
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
@@ -117,6 +123,8 @@ const MISSING_REASON: &str = "missing";
 const LEASE_ENDED_REASON: &str = "lease_ended";
 const NAME_TAKEN_REASON: &str = "name_taken";
 const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again.";
+const UNKNOWN_USAGE_PROVIDER: &str =
+    "This node has no provider by that name. Choose one from the list, or Automatic";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Class {
@@ -144,6 +152,13 @@ impl Class {
         match self {
             Self::Decisions => ModelClass::Decisions,
             Self::Embeddings => ModelClass::Embeddings,
+        }
+    }
+
+    const fn usage(self) -> UsageClass {
+        match self {
+            Self::Decisions => UsageClass::Decisions,
+            Self::Embeddings => UsageClass::Embeddings,
         }
     }
 
@@ -201,6 +216,14 @@ struct ModelsReply {
     revision: String,
     decisions: ClassReply,
     embeddings: ClassReply,
+    /// The providers an endpoint's spend can count under.
+    usage_providers: Vec<UsageProvider>,
+}
+
+#[derive(Serialize)]
+struct UsageProvider {
+    slug: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -235,6 +258,10 @@ struct Listed {
     source: EndpointSource,
     /// Why the table does not resolve, so nothing can use it.
     problem: Option<String>,
+    /// The provider its `usage_provider` names, as written.
+    usage_provider: Option<String>,
+    /// The provider its spend counts under without a `usage_provider`.
+    default_usage_provider: Option<String>,
     /// On a hub, the nodes it lends one of its own endpoints to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     lent_to: Vec<String>,
@@ -291,6 +318,8 @@ struct Preset {
     keyless: bool,
     /// Whether the server takes a vector width.
     dimensions: bool,
+    /// The provider an endpoint from it counts its spend under.
+    usage_provider: Option<&'static str>,
 }
 
 /// An endpoint as a form sends it. Never printed: it may hold a key.
@@ -316,6 +345,9 @@ struct Draft {
     /// environment variable.
     #[serde(default)]
     preset: Option<String>,
+    /// The provider its spend counts under, blank or absent to infer it.
+    #[serde(default)]
+    usage_provider: Option<String>,
 }
 
 impl Draft {
@@ -476,11 +508,76 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
 
 fn models_reply(state_dir: &StateDir, links: Option<&LinkHub>) -> Result<ModelsReply, Refusal> {
     let snapshot = named_endpoints::snapshot(state_dir)?;
+    let config = usage_config(&snapshot.file);
+    let decisions = class_reply(Class::Decisions, &snapshot, &config, state_dir, links);
+    let embeddings = class_reply(Class::Embeddings, &snapshot, &config, state_dir, links);
+    let named = [&decisions, &embeddings]
+        .into_iter()
+        .flat_map(|reply| &reply.endpoints)
+        .flat_map(|listed| [&listed.usage_provider, &listed.default_usage_provider])
+        .flatten()
+        .cloned();
     Ok(ModelsReply {
-        decisions: class_reply(Class::Decisions, &snapshot, state_dir, links),
-        embeddings: class_reply(Class::Embeddings, &snapshot, state_dir, links),
+        usage_providers: usage_providers(&config, state_dir, named),
+        decisions,
+        embeddings,
         revision: snapshot.revision,
     })
+}
+
+/// The providers `file` writes and the managing hub defines, which a
+/// `usage_provider` may name besides the built-ins.
+fn usage_config(file: &ProvidersFile) -> ProvidersConfig {
+    let mut config = file.written().clone();
+    for (slug, def) in hub_defined() {
+        config.providers.entry(slug).or_insert(def);
+    }
+    config
+}
+
+/// The providers `config` defines, each built-in with a saved account, and
+/// the `named` ones, by name.
+fn usage_providers(
+    config: &ProvidersConfig,
+    state_dir: &StateDir,
+    named: impl Iterator<Item = String>,
+) -> Vec<UsageProvider> {
+    let signed_in = all_builtins()
+        .into_iter()
+        .map(|builtin| builtin.slug)
+        .filter(|slug| list_provider_accounts(state_dir, slug).is_ok_and(|saved| !saved.is_empty()))
+        .map(str::to_owned);
+    let slugs: HashSet<String> = config
+        .providers
+        .keys()
+        .cloned()
+        .chain(signed_in)
+        .chain(named)
+        .collect();
+    let mut providers: Vec<UsageProvider> = slugs
+        .into_iter()
+        .map(|slug| UsageProvider {
+            name: usage_provider_name(&slug, config),
+            slug,
+        })
+        .collect();
+    providers.sort_by_cached_key(|provider| (provider.name.to_lowercase(), provider.slug.clone()));
+    providers
+}
+
+/// `listed` with the provider its spend counts under, as written and as
+/// inferred.
+fn counted(listed: Listed, class: Class, config: &ProvidersConfig) -> Listed {
+    let Some(ownership) = EndpointOwnership::of(config, class.usage(), &listed.name) else {
+        return listed;
+    };
+    Listed {
+        default_usage_provider: ownership.inferred(config),
+        usage_provider: ownership
+            .explicit
+            .filter(|_| listed.source == EndpointSource::Own),
+        ..listed
+    }
 }
 
 /// The nodes the hub this node is, when it is one, lends its own endpoint
@@ -559,6 +656,7 @@ async fn rename(
 fn class_reply(
     class: Class,
     snapshot: &Snapshot,
+    config: &ProvidersConfig,
     state_dir: &StateDir,
     links: Option<&LinkHub>,
 ) -> ClassReply {
@@ -602,6 +700,8 @@ fn class_reply(
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        usage_provider: None,
+                        default_usage_provider: None,
                         lent_to: lent_to(links, class, name),
                     }
                 })
@@ -617,6 +717,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
+                .map(|listed| counted(listed, class, config))
                 .collect(),
             presets: DECISION_PRESETS
                 .iter()
@@ -660,6 +761,8 @@ fn class_reply(
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        usage_provider: None,
+                        default_usage_provider: None,
                         lent_to: lent_to(links, class, name),
                     }
                 })
@@ -675,6 +778,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
+                .map(|listed| counted(listed, class, config))
                 .collect(),
             presets: EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
         },
@@ -739,6 +843,8 @@ fn lent_row<C: EndpointClass>(
         preset: None,
         source: EndpointSource::Hub,
         problem: (!leased).then(|| LEASE_ENDED.to_owned()),
+        usage_provider: None,
+        default_usage_provider: None,
         lent_to: Vec::new(),
         name,
     }
@@ -821,6 +927,7 @@ fn decision_preset(preset: &DecisionPreset, base_url: String) -> Preset {
         key_url: preset.key_url.map(str::to_owned),
         keyless: false,
         dimensions: false,
+        usage_provider: preset.usage_provider,
     }
 }
 
@@ -834,6 +941,7 @@ fn embedding_preset(preset: &EmbeddingPreset) -> Preset {
         key_url: preset.key_url.map(str::to_owned),
         keyless: preset.api_key_env.is_none(),
         dimensions: preset.takes_dimensions,
+        usage_provider: preset.usage_provider,
     }
 }
 
@@ -1158,7 +1266,11 @@ fn decision_def(
         ),
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
-        usage_provider: None,
+        usage_provider: chosen_usage_provider(
+            file,
+            draft,
+            existing.and_then(|existing| existing.usage_provider.as_deref()),
+        )?,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
@@ -1187,10 +1299,37 @@ fn embedding_def(
             |existing| existing.api_key_env.clone(),
         ),
         allow_http: None,
-        usage_provider: None,
+        usage_provider: chosen_usage_provider(
+            file,
+            draft,
+            existing.and_then(|existing| existing.usage_provider.as_deref()),
+        )?,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
+}
+
+/// The provider `draft` counts its spend under, `None` to infer it. One
+/// that names no provider is refused, unless the endpoint already named it
+/// as `kept`.
+fn chosen_usage_provider(
+    file: &ProvidersFile,
+    draft: &Draft,
+    kept: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    let Some(slug) = draft
+        .usage_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+    else {
+        return Ok(None);
+    };
+    if kept == Some(slug) || provider_known(slug, &usage_config(file)) {
+        Ok(Some(slug.to_owned()))
+    } else {
+        Err(Refusal::Invalid(UNKNOWN_USAGE_PROVIDER.to_owned()))
+    }
 }
 
 fn protocol<T: DeserializeOwned>(name: &str) -> Result<T, Refusal> {
@@ -1644,6 +1783,8 @@ mod tests {
                 "preset": null,
                 "source": "own",
                 "problem": null,
+                "usage_provider": null,
+                "default_usage_provider": null,
             })
         );
         println!("{OWN_CONFIG_DONE}");
@@ -1978,6 +2119,47 @@ mod tests {
             assert_eq!(listed(&list, name)["base_url"], Value::Null);
             assert_eq!(listed(&list, name)["problem"], HIDDEN_BASE_URL);
         }
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with() {
+        const PROVIDER: &str = "ninfer-4090";
+        if !own_config(
+            "an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with",
+        ) {
+            return;
+        }
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        write_providers(&format!(
+            "[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n\n[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\nmodel = \"{MODEL}\"\n"
+        ));
+        let node = Node::start();
+        let inferred = node.list();
+        let named = |usage_provider: &str| json!({ "protocol": "openai", "base_url": base_url, "model": MODEL, "keyless": true, "usage_provider": usage_provider });
+
+        let (unknown, unknown_body) = node.save(LOCAL, named("nowhere"));
+        let (saved, _) = node.save(LOCAL, named(PROVIDER));
+
+        assert_eq!(listed(&inferred, LOCAL)["usage_provider"], Value::Null);
+        assert_eq!(listed(&inferred, LOCAL)["default_usage_provider"], PROVIDER);
+        assert!(
+            inferred["usage_providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|provider| provider["slug"] == PROVIDER),
+            "{inferred}"
+        );
+        assert_eq!(
+            unknown.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            unknown.body
+        );
+        assert_eq!(unknown_body["error"], UNKNOWN_USAGE_PROVIDER);
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(listed(&node.list(), LOCAL)["usage_provider"], PROVIDER);
         println!("{OWN_CONFIG_DONE}");
     }
 

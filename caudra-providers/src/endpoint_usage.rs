@@ -11,6 +11,7 @@ use url::Url;
 
 use crate::provider::provider_known;
 use crate::provider_accounts::hub::lent_endpoints;
+use crate::provider_rename::renamed_provider;
 
 /// What this machine knows of one endpoint that decides its provider.
 #[derive(Debug, Default)]
@@ -101,9 +102,10 @@ impl EndpointOwnership {
 }
 
 /// The provider whose usage the spend of the `class` endpoint `name`
-/// counts under: its `usage_provider`, else what [`EndpointOwnership::inferred`]
-/// finds. `None` for an endpoint this machine no longer has, or whose
-/// `usage_provider` names no provider, which logs a warning.
+/// counts under: its `usage_provider`, followed through a provider rename,
+/// else what [`EndpointOwnership::inferred`] finds. `None` for an endpoint
+/// this machine no longer has, or whose `usage_provider` names no provider,
+/// which logs a warning.
 pub fn endpoint_usage_provider(
     config: &ProvidersConfig,
     class: UsageClass,
@@ -112,6 +114,7 @@ pub fn endpoint_usage_provider(
     let ownership = EndpointOwnership::of(config, class, name)?;
     match &ownership.explicit {
         Some(provider) if provider_known(provider, config) => Some(provider.clone()),
+        Some(provider) if let Some(renamed) = renamed_provider(provider) => Some(renamed),
         Some(provider) => {
             warn!(
                 endpoint = %class.usage_provider(name),

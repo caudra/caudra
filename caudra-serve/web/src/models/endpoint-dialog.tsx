@@ -14,6 +14,8 @@ import type { ClassReply, ModelClass, Preset } from "@/models/api"
 import {
   asksBaseUrl,
   asksDimensions,
+  automaticUsageProvider,
+  defaultUsageProvider,
   draftOf,
   fieldsOf,
   hostOf,
@@ -26,6 +28,8 @@ import {
   protocolLabel,
   STALE_FORM,
   takesKey,
+  USAGE_PROVIDER_HINT,
+  USAGE_PROVIDER_LABEL,
   type EndpointFields,
   type FormTarget,
   type TestState,
@@ -69,6 +73,8 @@ export const SAVE = "Save"
 export const BACK = "Back"
 export const RELOAD = "Reload"
 const FIELD_CLASS = "pointer-coarse:min-h-11"
+/** The select's value for no `usage_provider`, which no provider slug can take. */
+const AUTOMATIC = ":automatic"
 export const CLASS_HELP: Record<ModelClass, HelpTopic> = { decisions: "decision-endpoints", embeddings: "embedding-endpoints" }
 
 function Field({ id, label, hint, problem, aside, children }: { id: string; label: string; hint: string; problem?: string; aside?: ReactNode; children: ReactNode }) {
@@ -157,6 +163,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
   }
   const name = fields.name.trim()
   const draft = () => draftOf(fields, target, kind, reply.presets)
+  const usageProviders = models.view.state === "ready" ? models.view.reply.usage_providers : undefined
 
   const runTest = async () => {
     setChecked(true)
@@ -249,6 +256,22 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
           <Field id={`${id}-dimensions`} label={DIMENSIONS_LABEL} hint={DIMENSIONS_HINT} problem={shown(problems.dimensions)}>
             <Input id={`${id}-dimensions`} inputMode="numeric" autoComplete="off" value={fields.dimensions} onChange={(event) => set({ dimensions: event.target.value })} aria-describedby={`${id}-dimensions-hint`} {...invalid(problems.dimensions)} className={FIELD_CLASS} data-testid="model-dimensions" />
           </Field>
+        )}
+        {usageProviders && (
+          <div className="flex flex-col gap-1 text-sm">
+            <span id={`${id}-usage`} className="font-medium">{USAGE_PROVIDER_LABEL}</span>
+            <Select value={fields.usageProvider === "" ? AUTOMATIC : fields.usageProvider} onValueChange={(chosen) => set({ usageProvider: chosen === AUTOMATIC ? "" : chosen })}>
+              <SelectTrigger aria-labelledby={`${id}-usage`} aria-describedby={`${id}-usage-hint`} className={`w-full ${FIELD_CLASS}`} data-testid="model-usage-provider">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={AUTOMATIC}>{automaticUsageProvider(defaultUsageProvider(fields, target, reply.presets), usageProviders)}</SelectItem>
+                {fields.usageProvider !== "" && !usageProviders.some((provider) => provider.slug === fields.usageProvider) && <SelectItem value={fields.usageProvider}>{fields.usageProvider}</SelectItem>}
+                {usageProviders.map((provider) => <SelectItem key={provider.slug} value={provider.slug}>{provider.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <span id={`${id}-usage-hint`} className="text-xs text-muted-foreground">{USAGE_PROVIDER_HINT}</span>
+          </div>
         )}
         {takesKey(fields.protocol) ? (
         <Field

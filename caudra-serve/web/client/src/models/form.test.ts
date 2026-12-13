@@ -5,7 +5,9 @@ import type { Endpoint, Preset } from "@/models/api"
 import {
   asksBaseUrl,
   asksDimensions,
+  automaticUsageProvider,
   CONSENT_NEEDED,
+  defaultUsageProvider,
   draftOf,
   fieldsOf,
   freeName,
@@ -50,7 +52,7 @@ test("a new endpoint from a preset takes the preset's name, or the next free one
 })
 
 test("a custom endpoint starts empty, on the class's first protocol", () => {
-  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false, keyless: false })
+  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false, keyless: false, usageProvider: "" })
 })
 
 test.each([
@@ -111,6 +113,31 @@ test("a draft names its preset only when new, sends the key only when typed, and
 
   expect(draftOf(fields, voyage, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" })
   expect(draftOf(fieldsOf(edit, [], ["openai"]), edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: OPENAI.base_url, model: SAVED.model, dimensions: 512 })
+})
+
+test("a draft names its usage provider only when the user picked one, which an edit keeps", () => {
+  const custom: FormTarget = { kind: "new", preset: null }
+  const fields = { ...fieldsOf(custom, [], ["openai"]), baseUrl: "http://127.0.0.1:8080/v1", model: "decision-1" }
+  const named: FormTarget = { kind: "edit", endpoint: { ...SAVED, usage_provider: "ninfer" } }
+
+  expect(draftOf(fields, custom, "decisions", PRESETS)).not.toHaveProperty("usage_provider")
+  expect(draftOf({ ...fields, usageProvider: "ninfer" }, custom, "decisions", PRESETS).usage_provider).toBe("ninfer")
+  expect(fieldsOf(named, [], ["openai"]).usageProvider).toBe("ninfer")
+})
+
+const PROVIDERS = [{ slug: "ninfer", name: "Ninfer 4090" }, { slug: "openai", name: "OpenAI" }]
+const OPENAI_COUNTED = preset("openai", { usage_provider: "openai" })
+const SAVED_COUNTED: FormTarget = { kind: "edit", endpoint: { ...SAVED, preset: null, base_url: "http://127.0.0.1:8080/v1", default_usage_provider: "ninfer" } }
+const SAVED_UNCOUNTED: FormTarget = { kind: "edit", endpoint: { ...SAVED, preset: null, base_url: "http://127.0.0.1:9090/v1", default_usage_provider: null } }
+
+test.each([
+  ["a preset at its own address", { kind: "new", preset: OPENAI_COUNTED } as FormTarget, OPENAI_COUNTED.base_url, "Automatic (OpenAI)"],
+  ["a saved address the node matched", SAVED_COUNTED, "http://127.0.0.1:8080/v1/", "Automatic (Ninfer 4090)"],
+  ["a saved address nothing matched", SAVED_UNCOUNTED, "http://127.0.0.1:9090/v1", "Automatic (Model endpoints)"],
+  ["an address the node has not seen", SAVED_COUNTED, "http://127.0.0.1:7070/v1", "Automatic (by address)"],
+])("the automatic usage provider of %s", (_, target, baseUrl, label) => {
+  const fields = { ...fieldsOf(target, [], ["openai"]), baseUrl }
+  expect(automaticUsageProvider(defaultUsageProvider(fields, target, [OPENAI_COUNTED]), PROVIDERS)).toBe(label)
 })
 
 test("a test of a moved address asks for the key instead of sending the saved one there", () => {

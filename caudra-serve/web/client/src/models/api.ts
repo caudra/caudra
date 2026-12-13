@@ -49,6 +49,10 @@ export const endpointSchema = z.object({
   problem: z.string().nullable(),
   /** On a hub, the nodes that borrow this endpoint of its own, absent while none do. */
   lent_to: z.array(z.string()).optional(),
+  /** The provider its spend counts under, as written, null to infer it. Absent from older nodes. */
+  usage_provider: z.string().nullable().optional(),
+  /** The provider its spend counts under when it names none. */
+  default_usage_provider: z.string().nullable().optional(),
 })
 export type Endpoint = z.infer<typeof endpointSchema>
 
@@ -62,6 +66,8 @@ export const presetSchema = z.object({
   keyless: z.boolean(),
   /** Whether its server takes a vector width. */
   dimensions: z.boolean(),
+  /** The provider an endpoint from it counts its spend under. */
+  usage_provider: z.string().nullable().optional(),
 })
 export type Preset = z.infer<typeof presetSchema>
 
@@ -81,7 +87,16 @@ export const classReplySchema = z.object({
 })
 export type ClassReply = z.infer<typeof classReplySchema>
 
-export const modelsReplySchema = z.object({ revision: z.string(), decisions: classReplySchema, embeddings: classReplySchema })
+export const usageProviderSchema = z.object({ slug: z.string(), name: z.string() })
+export type UsageProvider = z.infer<typeof usageProviderSchema>
+
+export const modelsReplySchema = z.object({
+  revision: z.string(),
+  decisions: classReplySchema,
+  embeddings: classReplySchema,
+  /** The providers an endpoint's spend can count under. Absent from older nodes. */
+  usage_providers: z.array(usageProviderSchema).optional(),
+})
 export type ModelsReply = z.infer<typeof modelsReplySchema>
 
 /** An endpoint as the form sends it. A blank or absent key keeps the saved one while the address stays, and `keyless` deletes it. */
@@ -94,6 +109,8 @@ export interface EndpointDraft {
   api_key?: string
   keyless?: boolean
   preset?: string
+  /** The provider its spend counts under. Absent to infer it. */
+  usage_provider?: string
 }
 
 const revisionSchema = z.object({ revision: z.string() })
