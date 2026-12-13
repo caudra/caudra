@@ -86,7 +86,9 @@ pub(crate) fn render(output: &PeerOutput, budget: usize, width: u16) -> (Vec<Lin
     let theme = theme::current();
     let mut lines = Vec::new();
     match output {
-        PeerOutput::Sessions { sessions, asleep } => {
+        PeerOutput::Sessions {
+            sessions, asleep, ..
+        } => {
             if sessions.is_empty() && asleep.is_empty() {
                 lines.push(Line::from(Span::styled(EMPTY, theme.tool_dim)));
             }
@@ -970,6 +972,7 @@ mod tests {
     ) {
         let output = PeerOutput::Sessions {
             asleep: Vec::new(),
+            own: None,
             sessions: vec![PeerSummary {
                 busy,
                 blocked,
@@ -994,6 +997,7 @@ mod tests {
     fn peers_show_their_name_in_place_of_their_target(handle: Option<&str>) {
         let output = PeerOutput::Sessions {
             asleep: Vec::new(),
+            own: None,
             sessions: vec![PeerSummary {
                 handle: handle.map(str::to_owned),
                 ..session()
@@ -1040,6 +1044,7 @@ mod tests {
     ) {
         let output = PeerOutput::Sessions {
             asleep: Vec::new(),
+            own: None,
             sessions: vec![PeerSummary {
                 topics: topics.iter().copied().map(str::to_owned).collect(),
                 broadcasts,
@@ -1373,6 +1378,7 @@ mod tests {
         let (lines, truncated) = render(
             &PeerOutput::Sessions {
                 asleep: Vec::new(),
+                own: None,
                 sessions: Vec::new(),
             },
             usize::MAX,
@@ -1400,6 +1406,7 @@ mod tests {
                 wakeable: reason.is_none(),
                 reason: reason.map(str::to_owned),
             }],
+            own: None,
         };
         let shown = text(&render(&output, usize::MAX, WIDTH).0);
         let (live, asleep) = (
@@ -1419,6 +1426,7 @@ mod tests {
         const BUDGET: usize = 4;
         let output = PeerOutput::Sessions {
             asleep: Vec::new(),
+            own: None,
             sessions: vec![
                 session(),
                 PeerSummary {
@@ -1495,6 +1503,7 @@ mod tests {
         };
         PeerOutput::Sessions {
             asleep: Vec::new(),
+            own: None,
             sessions: vec![named, unnamed],
         }
     }
