@@ -70,3 +70,40 @@ test("usage left under an account the node no longer has merges into a current a
     await database(state, "DELETE FROM usage_ledger WHERE provider = ?", slug)
   }
 })
+
+test("a decision endpoint counted under a provider from the Models tab lists beneath it in usage", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const hub = await runtime()
+  const state = hub.env.XDG_STATE_HOME!
+  const providersFile = join(hub.env.XDG_CONFIG_HOME!, hub.env.CAUDRA_NAMESPACE!, "providers.toml")
+  const providers = await readFile(providersFile, "utf8")
+  const name = `E2E endpoint owner ${info.project.name}`
+  const slug = `e2e-endpoint-owner-${info.project.name}`
+  const endpoint = `e2e-judge-${info.project.name}`
+  const endpointUsage = `decisions:${endpoint}`
+  try {
+    await writeFile(providersFile, `${providers}\n[${slug}]\ndisplay_name = "${name}"\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\ndiscover_models = false\n[[${slug}.models]]\nid = "${MODEL}"\n\n[decisions.${endpoint}]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:9/v1"\nmodel = "decision-1"\n`)
+    const hour = Math.floor(Date.now() / 1000 / HOUR) * HOUR
+    for (const [provider, model] of [[slug, MODEL], [endpointUsage, "decision-1"]]) {
+      await database(state, `INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, project, worktree, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, '', ?, ?, ?, ?, 'decision', 0, 0, ${INPUT}, 0, 0, 0, 1, 1, 0)`, hour, provider, model, hub.project, hub.project, hub.project)
+    }
+    await signIn(page, hub)
+
+    await page.goto("/nodes/self/models")
+    await page.locator(`[data-endpoint="${endpoint}"]`).getByTestId("model-menu").click()
+    await page.getByTestId("model-edit").click()
+    const dialog = page.getByTestId("model-dialog")
+    await dialog.getByTestId("model-usage-provider").click()
+    await page.getByRole("option", { name, exact: true }).click()
+    await dialog.getByTestId("model-save").click()
+    await expect(dialog).toHaveCount(0)
+
+    await page.goto(`/usage?range=${encodeURIComponent('"7d"')}&tab=${encodeURIComponent('"provider"')}`)
+    const breakdown = page.getByRole("main").getByTestId("usage-breakdown-provider")
+    await expect(breakdown.getByTestId("usage-breakdown-row").filter({ hasText: name })).toContainText("$2.00")
+    await expect(breakdown.getByTestId("usage-breakdown-endpoint")).toContainText(`${endpoint} (decision model)`)
+  } finally {
+    await writeFile(providersFile, providers)
+    await database(state, "DELETE FROM usage_ledger WHERE provider IN (?, ?)", slug, endpointUsage)
+  }
+})
