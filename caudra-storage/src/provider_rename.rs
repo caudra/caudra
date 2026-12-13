@@ -465,6 +465,17 @@ pub(crate) fn write_state(
     Ok(())
 }
 
+pub(crate) fn delete_state(
+    transaction: &Transaction<'_>,
+    key: StateKey,
+) -> Result<(), SessionError> {
+    transaction.execute(
+        "DELETE FROM state WHERE scope = ?1 AND key = ?2",
+        params![SCOPE_GLOBAL, key.name],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

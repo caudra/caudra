@@ -27,7 +27,7 @@ use crate::endpoint_usage::{
     ENDPOINT_SEPARATOR, EndpointOwner, UsageClass, endpoints_counted_under, merge_model_usage,
 };
 use crate::provider_accounts::{merge_usage, validate_provider_slug};
-use crate::provider_rename::{ProviderRenames, RENAMED, read_state, write_state};
+use crate::provider_rename::{ProviderRenames, RENAMED, delete_state, read_state, write_state};
 use crate::sessions::{SessionDatabase, SessionError, StoredTokenUsage};
 use crate::state::StateKey;
 use crate::{StateClass, StateDir, StorageError, now_epoch};
@@ -656,6 +656,9 @@ fn forget_moved_models(transaction: &Transaction<'_>, backup: &Backup) -> Result
         return Ok(());
     };
     log.remove(index);
+    if log.is_empty() {
+        return delete_state(transaction, MOVED_MODELS);
+    }
     write_state(transaction, MOVED_MODELS, &log)
 }
 
@@ -1640,9 +1643,10 @@ mod tests {
     const RETIRED: &str = "an undone backup must not be applied again";
     const SAVED_WHERE_MOVED: &str =
         "a session running through a merge must save its spend where the merge moved it";
-    /// Every table an undo may touch, the cascading children of a task
-    /// besides the ones a merge changes.
-    const TASK_CHILDREN: [&str; 2] = ["efficiency_turns", "efficiency_labels"];
+    /// Every table an undo may touch besides the ones a merge changes: the
+    /// cascading children of a task, and the state the merge logs its moved
+    /// models in.
+    const ALSO_TOUCHED: [&str; 3] = ["efficiency_turns", "efficiency_labels", "state"];
 
     type TestSession = Session<Json, Json, Json>;
 
@@ -1827,7 +1831,7 @@ mod tests {
         ALL_TABLES
             .into_iter()
             .map(|table| table.name)
-            .chain(TASK_CHILDREN)
+            .chain(ALSO_TOUCHED)
             .map(|table| {
                 let mut statement = connection
                     .prepare(&format!("SELECT * FROM {table}"))
