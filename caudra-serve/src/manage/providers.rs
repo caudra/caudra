@@ -26,7 +26,9 @@ use caudra_config::providers::{
     SetAside, all_builtins, custom_provider_slug, hub_defined, ignored_builtin_fields,
     moves_origin, provider_schema, resolve_api_key_env, resolve_display_name,
 };
-use caudra_link::control::{MAX_HUB_PROVIDER_URL_CHARS, base_url_takes};
+use caudra_link::control::{
+    MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, REFUSED_SLUG, base_url_takes,
+};
 use caudra_providers::provider_accounts::hub::{built_in, hub_assignments, rescreen_lent};
 use caudra_providers::provider_accounts::{invalidate, sign_out};
 use caudra_providers::provider_rename::{
@@ -42,7 +44,7 @@ use tokio::task;
 
 use super::settings::etag;
 use super::{LOCK_UNAVAILABLE_KIND, ManageGuard, ManageRefusal};
-use crate::link::{LendingBreak, LinkHub, lending_break};
+use crate::link::{LendingBreak, LinkHub, lending_break, rename_lending_break};
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
 
@@ -399,7 +401,9 @@ impl Refusal {
 
 fn rename_status(error: &ProviderRenameError) -> StatusCode {
     match error {
-        ProviderRenameError::Invalid(..) => StatusCode::UNPROCESSABLE_ENTITY,
+        ProviderRenameError::Invalid(..) | ProviderRenameError::StopsLending { .. } => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
         ProviderRenameError::UnknownProvider(_) => StatusCode::NOT_FOUND,
         ProviderRenameError::Stale => StatusCode::PRECONDITION_FAILED,
         ProviderRenameError::BuiltinProvider(_)
@@ -426,6 +430,7 @@ fn rename_kind(error: &ProviderRenameError) -> &'static str {
             PROVIDER_EXISTS_KIND
         }
         ProviderRenameError::Lent(_) => LENT_PROVIDER_KIND,
+        ProviderRenameError::StopsLending { .. } => UNLENDABLE_KIND,
         ProviderRenameError::Stale => STALE_KIND,
         ProviderRenameError::Busy(_) => BUSY_KIND,
         ProviderRenameError::PartlyRenamed { .. } => PARTLY_RENAMED_KIND,
@@ -838,6 +843,37 @@ fn keeps_lending(links: Option<&LinkHub>, slug: &str, file: &ProvidersFile) -> R
     }
 }
 
+/// Refuses renaming `from` to `to` in `file` when the hub this node is
+/// lends `from` to nodes that would refuse it, or could no longer hold
+/// what they are lent, under the new slug.
+fn keeps_lending_renamed(
+    links: Option<&LinkHub>,
+    from: &str,
+    to: &str,
+    file: &ProvidersFile,
+) -> Result<(), ProviderRenameError> {
+    let Some(links) = links else {
+        return Ok(());
+    };
+    let reason = match rename_lending_break(links, from, to, file) {
+        Ok(None) => return Ok(()),
+        Ok(Some(LendingBreak::Refused(REFUSED_SLUG))) => {
+            format!("a node takes a slug of up to {MAX_HUB_PROVIDER_SLUG_CHARS} characters")
+        }
+        Ok(Some(LendingBreak::Refused(code))) => format!("they refuse its definition ({code})"),
+        Ok(Some(LendingBreak::TooLarge(nodes))) => format!(
+            "what it lends {} would no longer fit in one link message",
+            nodes.join(", ")
+        ),
+        Err(error) => return Err(ProviderRenameError::Lending(error)),
+    };
+    Err(ProviderRenameError::StopsLending {
+        from: from.to_owned(),
+        to: to.to_owned(),
+        reason,
+    })
+}
+
 async fn remove(
     State(state): State<Arc<NodeState>>,
     Extension(guard): Extension<ManageGuard>,
@@ -943,7 +979,10 @@ async fn rename(
         let _turn = links.as_deref().map(LinkHub::granting);
         let renamed = guarded(&guard, || {
             rename_provider(&state_dir, &slug, &to, Locking::Required, |file| {
-                revision_of(file) == expected
+                if revision_of(file) != expected {
+                    return Err(ProviderRenameError::Stale);
+                }
+                keeps_lending_renamed(links.as_deref(), &slug, &to, file)
             })
             .map_err(Refusal::Rename)
         })?;
@@ -1226,7 +1265,9 @@ mod tests {
     use std::{env, fs, thread};
 
     use caudra_config::config_file::CONFIG_FILE;
-    use caudra_config::providers::{HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT};
+    use caudra_config::providers::{
+        HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT, RESERVED_KEYS,
+    };
     use caudra_link::control::{
         MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES, MAX_HUB_MODEL_ID_CHARS,
         MAX_HUB_PROVIDER_MODELS, REFUSED_DEFAULT_MODEL,
@@ -1293,7 +1334,9 @@ strategy = "drain"
     const UNTOUCHED_BUILTIN: &str = "openai";
     const PROTOCOL_KEY: &str = "protocol";
     const NODE: &str = "node-a";
+    const STALE_NODE: &str = "node-b";
     const PROVIDER_ACCOUNT: &str = "work";
+    const RESERVED_SLUGS: &str = include_str!("../../web/client/src/providers/reserved-slugs.ts");
     const TENURE: Locator = Encoded([1; 16]);
     const STALE_REVISION: &str = "0000";
     const NINFER_OUTPUT: u64 = 32_768;
@@ -1470,6 +1513,11 @@ strategy = "drain"
 
     /// Lends `provider`'s provider account [`PROVIDER_ACCOUNT`] to [`NODE`].
     fn lend(node: &Node, provider: &str) {
+        lend_to(node, NODE, provider);
+    }
+
+    /// Lends `provider`'s provider account [`PROVIDER_ACCOUNT`] to `id`.
+    fn lend_to(node: &Node, id: &str, provider: &str) {
         let links = node.server.server.links().unwrap();
         let lending = links.hub_provider_accounts();
         let held = Assignment {
@@ -1478,7 +1526,7 @@ strategy = "drain"
             keyless: false,
         };
         lending
-            .replace(NODE, lending.revision().unwrap(), Some(&TENURE), vec![held])
+            .replace(id, lending.revision().unwrap(), Some(&TENURE), vec![held])
             .unwrap()
             .unwrap();
     }
@@ -1842,6 +1890,63 @@ strategy = "drain"
         assert!(lending.holders_of(SLUG).unwrap().is_empty());
         assert_eq!(lending.holders_of(RENAMED_SLUG).unwrap(), [NODE]);
         println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A node still given an account of a provider the hub no longer
+    /// defines is never lent the key of the one a rename gives that slug.
+    #[test]
+    fn a_provider_rename_onto_a_slug_a_node_still_holds_never_lends_it_the_key() {
+        if !own_config() {
+            return;
+        }
+        follow_provider_account_renames();
+        write_providers(NINFER);
+        let node = Node::start();
+        save_key(&node.server.state_dir);
+        lend(&node, SLUG);
+        lend_to(&node, STALE_NODE, RENAMED_SLUG);
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+
+        let (reply, _) = rename_to(&node, SLUG, RENAMED_SLUG);
+
+        let allowed = |id: &str| lending.allows(id, &TENURE, RENAMED_SLUG, PROVIDER_ACCOUNT);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert!(allowed(NODE));
+        assert!(!allowed(STALE_NODE));
+        assert_eq!(lending.holders_of(RENAMED_SLUG).unwrap(), [NODE]);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A lent provider keeps a slug its nodes take: one longer than they
+    /// take is refused before anything changes.
+    #[test]
+    fn a_rename_of_a_lent_provider_to_a_slug_its_nodes_refuse_changes_nothing() {
+        if !own_config() {
+            return;
+        }
+        follow_provider_account_renames();
+        write_providers(NINFER);
+        let node = Node::start();
+        lend(&node, SLUG);
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+        let before = written();
+        let long = "n".repeat(MAX_HUB_PROVIDER_SLUG_CHARS + 1);
+
+        let (reply, body) = rename_to(&node, SLUG, &long);
+
+        assert_refused(&reply, &body, UNLENDABLE_KIND);
+        assert_eq!(written(), before);
+        assert_eq!(lending.holders_of(SLUG).unwrap(), [NODE]);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn the_web_refuses_the_slugs_providers_toml_reserves() {
+        let start = RESERVED_SLUGS.find('[').unwrap();
+        let end = RESERVED_SLUGS.rfind(']').unwrap();
+        let reserved: Vec<String> = serde_json::from_str(&RESERVED_SLUGS[start..=end]).unwrap();
+
+        assert_eq!(reserved, RESERVED_KEYS);
     }
 
     /// A global `caudra.toml` that does not load stops the rename after

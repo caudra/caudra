@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import type { RenameWarning } from "@/providers/api"
-import { reservedText, SLUG_RULES, slugProblem, warningText } from "@/providers/rename"
+import { LENT_SLUG_RULES, reservedText, SLUG_RULES, slugProblem, warningText } from "@/providers/rename"
 import { P } from "@/providers/text"
 
 const TAKEN = ["anthropic", "ninfer-4090"]
@@ -24,6 +24,14 @@ test.each([
   ["ninfer-4090", P.taken],
 ])("the slug %p is refused", (slug, problem) => {
   expect(slugProblem(slug, TAKEN)).toBe(problem)
+})
+
+test.each<[string, string | null]>([
+  ["a".repeat(64), null],
+  ["a".repeat(65), LENT_SLUG_RULES],
+  ["Ninfer", SLUG_RULES],
+])("a lent provider's slug %p keeps to what nodes take", (slug, problem) => {
+  expect(slugProblem(slug, TAKEN, true)).toBe(problem)
 })
 
 test.each<[RenameWarning, string | null]>([

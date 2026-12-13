@@ -565,6 +565,18 @@ pub trait RenameFollower: Send + Sync {
     ) -> Result<(), Box<dyn StdError + Send + Sync>> {
         Ok(())
     }
+
+    /// Drops whatever still names the provider `slug`, which no provider
+    /// is defined by, before a rename gives the slug to another one, so
+    /// nothing kept for a provider of that slug before reaches the renamed
+    /// one.
+    fn release_provider(
+        &self,
+        _dir: &StateDir,
+        _slug: &str,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        Ok(())
+    }
 }
 
 static RENAME_FOLLOWER: RwLock<Option<Arc<dyn RenameFollower>>> = RwLock::new(None);

@@ -332,6 +332,16 @@ pub struct Renamed {
 /// What a hub on this machine lends of its own endpoints to the nodes it
 /// manages, which hold them by name.
 pub trait EndpointLending: Send + Sync {
+    /// Drops whatever this hub lends of `class`'s endpoint `name`, which it
+    /// defines no more, so nothing kept for it reaches an endpoint that
+    /// takes the name later.
+    fn release_endpoint(
+        &self,
+        dir: &StateDir,
+        class: ModelClass,
+        name: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+
     /// Moves whatever this hub lends of `class`'s endpoint `from`, renamed
     /// to `to`, so the nodes given it hold it under the new name. A second
     /// call for the same rename moves nothing.
@@ -510,7 +520,14 @@ pub fn remove<C: EndpointClass>(
             });
         }
         let mut persist = |file: &mut ProvidersFile| file.save_with(locking);
-        remove_in::<C>(file, &mut persist, state_dir, name)
+        let removed = remove_in::<C>(file, &mut persist, state_dir, name)?;
+        if removed.removed
+            && let Some(lending) = endpoint_lending()
+            && let Err(error) = lending.release_endpoint(state_dir, C::MODEL_CLASS, name)
+        {
+            warn!(class = C::CLASS, endpoint = %name, %error, "removed a model endpoint the hub still lends to nodes");
+        }
+        Ok(removed)
     })
 }
 
@@ -760,8 +777,16 @@ pub fn rename<C: EndpointClass>(
         if pending == requested && file.endpoints::<C::Def>().contains_key(to) {
             return Ok(committed(state_dir, &file, Renamed { active }));
         }
+        if pending != requested {
+            check_revision(state_dir, &file, expected)?;
+        }
     }
     refuse_rename::<C>(&file, from, to)?;
+    if let Some(lending) = endpoint_lending() {
+        lending
+            .release_endpoint(state_dir, C::MODEL_CLASS, to)
+            .map_err(|error| EndpointsError::Lending(error.to_string()))?;
+    }
     begin_endpoint_rename(state_dir, &requested).map_err(EndpointsError::Pending)?;
     let active = finish_rename_of::<C>(state_dir, &mut file, locking, from, to)?;
     Ok(committed(state_dir, &file, Renamed { active }))
@@ -1876,7 +1901,9 @@ mod tests {
     #[derive(Default)]
     struct Lending {
         failing: AtomicBool,
+        releasing_fails: AtomicBool,
         heard: Mutex<Vec<(ModelClass, String, String)>>,
+        released: Mutex<Vec<(ModelClass, String)>>,
     }
 
     impl Lending {
@@ -1886,9 +1913,32 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
         }
+
+        fn released(&self) -> Vec<(ModelClass, String)> {
+            self.released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl EndpointLending for Lending {
+        fn release_endpoint(
+            &self,
+            _: &StateDir,
+            class: ModelClass,
+            name: &str,
+        ) -> Result<(), Box<dyn Error + Send + Sync>> {
+            if self.releasing_fails.load(Ordering::SeqCst) {
+                return Err(LENDING_UNREADABLE.into());
+            }
+            self.released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((class, name.to_owned()));
+            Ok(())
+        }
+
         fn follow_endpoint(
             &self,
             _: &StateDir,
@@ -1926,6 +1976,49 @@ mod tests {
 
             assert_renamed(dir, true);
             assert_eq!(lending.heard(), [followed()]);
+            assert_eq!(
+                lending.released(),
+                [(EmbeddingEndpoints::MODEL_CLASS, RENAMED.to_owned())]
+            );
+        });
+    }
+
+    /// A hub that could not drop what nodes still hold of an endpoint it
+    /// removed under the new name refuses the rename before anything moves.
+    #[test]
+    fn a_rename_the_hub_could_not_clear_the_new_name_for_changes_nothing() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            let lending = Arc::new(Lending {
+                releasing_fails: AtomicBool::new(true),
+                ..Lending::default()
+            });
+            install_endpoint_lending(Arc::clone(&lending) as Arc<dyn EndpointLending>);
+            let before = snapshot(dir).unwrap().revision;
+
+            let error = renamed(dir, None, TUNNEL, RENAMED).unwrap_err();
+
+            assert!(matches!(error, EndpointsError::Lending(_)), "{error}");
+            assert_eq!(snapshot(dir).unwrap().revision, before);
+            assert_eq!(names(), [OPENAI, TUNNEL]);
+            assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+            assert!(lending.heard().is_empty());
+        });
+    }
+
+    #[test]
+    fn removing_an_endpoint_on_a_hub_drops_what_it_lends_of_it() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            let lending = Arc::new(Lending::default());
+            install_endpoint_lending(Arc::clone(&lending) as Arc<dyn EndpointLending>);
+
+            remove::<EmbeddingEndpoints>(dir, None, Locking::BestEffort, TUNNEL).unwrap();
+
+            assert_eq!(
+                lending.released(),
+                [(EmbeddingEndpoints::MODEL_CLASS, TUNNEL.to_owned())]
+            );
         });
     }
 

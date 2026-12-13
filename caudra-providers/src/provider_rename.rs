@@ -59,6 +59,14 @@ pub enum ProviderRenameError {
     Lent(String),
     #[error("the providers changed since they were read")]
     Stale,
+    #[error(
+        "this hub lends `{from}` to nodes, and they cannot take it as `{to}` because {reason}. Choose another name, or take the provider off those nodes first"
+    )]
+    StopsLending {
+        from: String,
+        to: String,
+        reason: String,
+    },
     #[error("an account of `{0}` is being renamed. Try again once it is done")]
     Busy(String),
     #[error("what this hub lends nodes did not follow the rename: {0}")]
@@ -111,9 +119,10 @@ static RENAMES: Mutex<Option<CachedRenames>> = Mutex::new(None);
 static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Renames the custom provider `from` to `to` everywhere this machine names
-/// it, once `is_current` accepts `providers.toml` as read. A rename that
-/// stopped finishes first; the same rename again finishes it whatever the
-/// file holds.
+/// it, once nothing refuses it and `admits` accepts it in `providers.toml`
+/// as read, as a caller that checks the revision it was read at or what a
+/// hub lends of it does. A rename that stopped finishes first; the same
+/// rename again finishes it whatever the file holds.
 ///
 /// The pending record goes on disk first, then the rename log, then
 /// `providers.toml`, the saved accounts, what a hub on this machine lends
@@ -126,7 +135,7 @@ pub fn rename_provider(
     from: &str,
     to: &str,
     locking: Locking,
-    is_current: impl FnOnce(&ProvidersFile) -> bool,
+    admits: impl FnOnce(&ProvidersFile) -> Result<(), ProviderRenameError>,
 ) -> Result<ProviderRenamed, ProviderRenameError> {
     if let Ok(Some(pending)) = pending_provider_account_rename(dir) {
         finish_stopped_rename(dir, &pending.provider);
@@ -139,12 +148,15 @@ pub fn rename_provider(
         }
     }
     let file = ProvidersFile::load()?;
-    if !is_current(&file) {
-        return Err(ProviderRenameError::Stale);
-    }
     let def = refuse(dir, &file, from, to)?;
+    admits(&file)?;
     if pending_provider_account_rename(dir)?.is_some_and(|pending| pending.provider == from) {
         return Err(ProviderRenameError::Busy(from.to_owned()));
+    }
+    if let Some(follower) = rename_follower() {
+        follower
+            .release_provider(dir, to)
+            .map_err(|error| ProviderRenameError::Lending(error.to_string()))?;
     }
     let key_env = custom_api_key_env(from);
     let rename = PendingProviderRename {
@@ -588,7 +600,7 @@ mod tests {
         from: &str,
         to: &str,
     ) -> Result<ProviderRenamed, ProviderRenameError> {
-        rename_provider(dir, from, to, Locking::BestEffort, |_| true)
+        rename_provider(dir, from, to, Locking::BestEffort, |_| Ok(()))
     }
 
     /// Everything [`record`] and [`in_own_config`] wrote names [`TO`] and
@@ -775,7 +787,10 @@ mod tests {
             .into_iter()
             .map(|(from, to)| refusal(&rename(dir, from, to).unwrap_err()))
             .chain([refusal(
-                &rename_provider(dir, FROM, TO, Locking::BestEffort, |_| false).unwrap_err(),
+                &rename_provider(dir, FROM, TO, Locking::BestEffort, |_| {
+                    Err(ProviderRenameError::Stale)
+                })
+                .unwrap_err(),
             )])
             .collect();
 
@@ -838,7 +853,10 @@ mod tests {
             stop_after(dir, steps);
             assert!(pending_provider_rename(dir).unwrap().is_some());
 
-            rename_provider(dir, FROM, TO, Locking::BestEffort, |_| false).unwrap();
+            rename_provider(dir, FROM, TO, Locking::BestEffort, |_| {
+                Err(ProviderRenameError::Stale)
+            })
+            .unwrap();
 
             assert_renamed(dir);
         });

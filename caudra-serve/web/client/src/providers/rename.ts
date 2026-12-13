@@ -1,14 +1,17 @@
 import type { RenameWarning } from "@/providers/api"
+import { RESERVED_SLUGS } from "@/providers/reserved-slugs"
 import { P } from "@/providers/text"
 
 const MAX_SLUG_LENGTH = 128
+/** caudra-link's `MAX_HUB_PROVIDER_SLUG_CHARS`: the longest slug a node takes for a provider a hub lends it. */
+const MAX_LENT_SLUG_LENGTH = 64
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
-const RESERVED = ["version", "decisions", "embeddings", "images", "switching"]
 
 export const RENAME_PROVIDER = "Rename provider"
 export const NEW_SLUG = "New slug"
 export const RENAMED_WARNINGS = "Renamed. Some things need a change by hand:"
 export const SLUG_RULES = "Use lowercase letters and digits in words joined by single hyphens, up to 128 characters."
+export const LENT_SLUG_RULES = "Nodes borrow this provider, and they take a slug of up to 64 characters."
 export const reservedText = (slug: string) => `${slug} is a key of providers.toml, so no provider can use it.`
 export const renameDetail = (from: string) =>
   `Its accounts, usage history, settings and saved models move to the new slug. Model IDs change from ${from}/model to the new slug's, and the old IDs keep working.`
@@ -17,10 +20,12 @@ export const nodesFollow = (nodes: number) =>
     ? "1 node borrows this provider from this hub. It moves to the new slug too and keeps its running sessions."
     : `${nodes} nodes borrow this provider from this hub. They move to the new slug too and keep their running sessions.`
 
-/** Why a node would refuse `slug` as a provider's new slug, as `rename_provider` does, null when it takes it. */
-export function slugProblem(slug: string, taken: readonly string[]): string | null {
-  if (RESERVED.includes(slug)) return reservedText(slug)
+/** Why a node would refuse `slug` as a provider's new slug, as `rename_provider` does, null when it takes it. A
+ * provider the hub `lent` to nodes also keeps a slug they take. */
+export function slugProblem(slug: string, taken: readonly string[], lent = false): string | null {
+  if (RESERVED_SLUGS.includes(slug)) return reservedText(slug)
   if (!SLUG.test(slug) || slug.length > MAX_SLUG_LENGTH) return SLUG_RULES
+  if (lent && slug.length > MAX_LENT_SLUG_LENGTH) return LENT_SLUG_RULES
   return taken.includes(slug) ? P.taken : null
 }
 

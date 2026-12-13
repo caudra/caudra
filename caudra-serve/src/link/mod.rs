@@ -146,7 +146,7 @@ use hub_mcp::McpSignIns;
 use hub_provider_accounts::Pause;
 pub use hub_provider_accounts::follow_provider_account_renames;
 pub(crate) use hub_provider_accounts::{
-    Assignment, HubProviderAccountsStore, LendingBreak, lending_break,
+    Assignment, HubProviderAccountsStore, LendingBreak, lending_break, rename_lending_break,
 };
 use hub_provider_accounts::{Lending, NodeReading, Refusals};
 use lease_work::{InFlight, LeaseWork, LinkWork};

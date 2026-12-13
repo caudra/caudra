@@ -912,6 +912,70 @@ impl HubProviderAccountsStore {
         Ok(released)
     }
 
+    /// Takes every account of the hub's provider `slug` off every node given
+    /// one, whatever its tenure, with what each read of their quota, their
+    /// leases, and the origin, answering those nodes. The hub defines no
+    /// provider by `slug` now, so a rename may give the slug to another,
+    /// whose accounts none of them was given.
+    pub(crate) fn release_provider(&self, slug: &str) -> Result<Vec<String>, StoreError> {
+        let named = |held: &Assignment| held.provider == slug;
+        let mut released = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            released.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.assigned.iter().any(named) {
+                    given.assigned.retain(|held| !named(held));
+                    released.push(node.clone());
+                }
+            }
+            stored.nodes.retain(|_, given| !given.is_empty());
+            (!released.is_empty()).then_some(())
+        })?;
+        self.readings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, assignment), _| !named(assignment));
+        self.grants().retain(|(_, granted), _| {
+            !matches!(granted, Granted::ProviderAccount(assignment) if named(assignment))
+        });
+        for node in &released {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(released)
+    }
+
+    /// Takes `class`'s endpoint `name` off every node given it, whatever its
+    /// tenure, with its origin, answering those nodes. The hub defines no
+    /// endpoint by `name` now, so a rename may give the name to another,
+    /// which none of them was given.
+    pub(crate) fn release_endpoint(
+        &self,
+        class: ModelClass,
+        name: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let named = |held: &EndpointAssignment| held.class == class && held.name == name;
+        let mut released = Vec::new();
+        let writing = self.writing();
+        let saved = self.save(&writing, |stored| {
+            released.clear();
+            for (node, given) in &mut stored.nodes {
+                if given.endpoints.iter().any(named) {
+                    given.endpoints.retain(|held| !named(held));
+                    released.push(node.clone());
+                }
+            }
+            stored.nodes.retain(|_, given| !given.is_empty());
+            (!released.is_empty()).then_some(())
+        })?;
+        for node in &released {
+            self.moved_on(node);
+        }
+        self.announce(saved);
+        Ok(released)
+    }
+
     /// The ids of the hub library's entries any node holds, whatever its
     /// tenure, or the hub itself.
     pub(crate) fn library_held(&self) -> Result<BTreeSet<String>, StoreError> {
@@ -1680,13 +1744,44 @@ pub(crate) fn lending_break(
     slug: &str,
     file: &ProvidersFile,
 ) -> Result<Option<LendingBreak>, String> {
+    breaks_lending(links, slug, slug, file)
+}
+
+/// Why the hub could no longer lend its custom provider `from` once
+/// renamed to `to` in `file`, as [`lending_break`] tells for an edit.
+pub(crate) fn rename_lending_break(
+    links: &LinkHub,
+    from: &str,
+    to: &str,
+    file: &ProvidersFile,
+) -> Result<Option<LendingBreak>, String> {
+    let mut renamed = file.clone();
+    renamed
+        .rename_provider(from, to, None)
+        .map_err(|error| error.to_string())?;
+    breaks_lending(links, from, to, &renamed)
+}
+
+/// Why the hub could no longer lend `held`, as `file` defines it under
+/// `slug`, to each node given one of its accounts.
+fn breaks_lending(
+    links: &LinkHub,
+    held: &str,
+    slug: &str,
+    file: &ProvidersFile,
+) -> Result<Option<LendingBreak>, String> {
     let holders: Vec<(String, Given)> = links
         .hub_provider_accounts
         .read()
         .map_err(|error| error.to_string())?
         .nodes
         .into_iter()
-        .filter(|(_, given)| given.assigned.iter().any(|held| held.provider == slug))
+        .filter(|(_, given)| {
+            given
+                .assigned
+                .iter()
+                .any(|assigned| assigned.provider == held)
+        })
         .collect();
     if holders.is_empty() {
         return Ok(None);
@@ -1699,8 +1794,20 @@ pub(crate) fn lending_break(
     let too_large: Vec<String> = holders
         .into_iter()
         .filter(|(id, given)| {
+            let assigned: Vec<Assignment> = given
+                .assigned
+                .iter()
+                .map(|assigned| Assignment {
+                    provider: if assigned.provider == held {
+                        slug.to_owned()
+                    } else {
+                        assigned.provider.clone()
+                    },
+                    ..assigned.clone()
+                })
+                .collect();
             !fits(
-                &given.assigned,
+                &assigned,
                 &exports,
                 endpoints.lendable_all(&given.endpoints),
                 lendable_mcp(links, id, &given.mcp),
@@ -2242,9 +2349,49 @@ impl RenameFollower for LendingFollower {
         }
         Ok(())
     }
+
+    fn release_provider(
+        &self,
+        dir: &StateDir,
+        slug: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(store) = lending_store(dir)? else {
+            return Ok(());
+        };
+        let nodes = store.release_provider(slug)?;
+        if !nodes.is_empty() {
+            tracing::warn!(
+                provider = %slug,
+                nodes = nodes.len(),
+                "took a provider slug the hub defines no provider by off the nodes given it, before a rename gives it to another"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl EndpointLending for LendingFollower {
+    fn release_endpoint(
+        &self,
+        dir: &StateDir,
+        class: EndpointClass,
+        name: &str,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(store) = lending_store(dir)? else {
+            return Ok(());
+        };
+        let nodes = store.release_endpoint(wire_class(class), name)?;
+        if !nodes.is_empty() {
+            tracing::warn!(
+                class = wire_class(class).as_str(),
+                endpoint = %name,
+                nodes = nodes.len(),
+                "took a model endpoint the hub no longer defines off the nodes given it"
+            );
+        }
+        Ok(())
+    }
+
     fn follow_endpoint(
         &self,
         dir: &StateDir,
@@ -3128,6 +3275,76 @@ mod tests {
         assert!(store.readings().is_empty());
         assert!(store.grants().is_empty());
         assert_ne!(store.generation(OTHER_NODE), generation);
+    }
+
+    /// A node still given an account of a provider the hub defines no more
+    /// loses it, with its reading and its lease, before a provider rename
+    /// gives that slug to another, so it is never lent the renamed key.
+    #[test]
+    fn a_provider_rename_onto_a_stale_slug_takes_it_off_its_node_first() {
+        let state = TempDir::new().unwrap();
+        let dir = StateDir::from_path(state.path().to_path_buf());
+        let serve_directory = dir
+            .for_class(StateClass::Persistent)
+            .path()
+            .join(SERVE_DIRECTORY);
+        fs::create_dir_all(&serve_directory).unwrap();
+        let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+        give(&store, NODE, vec![assignment(SMALL, PROVIDER_ACCOUNT)]);
+        give(
+            &store,
+            OTHER_NODE,
+            vec![
+                assignment(MEDIUM, PROVIDER_ACCOUNT),
+                assignment(LARGE, PROVIDER_ACCOUNT),
+            ],
+        );
+        lend(&store, OTHER_NODE, assignment(MEDIUM, PROVIDER_ACCOUNT));
+        drop(store);
+
+        LendingFollower.release_provider(&dir, MEDIUM).unwrap();
+        LendingFollower
+            .follow_provider(&dir, SMALL, MEDIUM)
+            .unwrap();
+
+        let store = HubProviderAccountsStore::open(&serve_directory).unwrap();
+        let allowed = |node: &str| store.allows(node, &MEASURED_TENURE, MEDIUM, PROVIDER_ACCOUNT);
+        assert!(allowed(NODE));
+        assert!(!allowed(OTHER_NODE));
+        assert_eq!(
+            store
+                .assigned(OTHER_NODE, Some(&MEASURED_TENURE))
+                .unwrap()
+                .1,
+            [assignment(LARGE, PROVIDER_ACCOUNT)]
+        );
+        assert_eq!(store.holders_of(MEDIUM).unwrap(), [NODE]);
+    }
+
+    /// A node still given an endpoint the hub defines no more loses it
+    /// before a rename gives that name to another, so it is never lent the
+    /// renamed endpoint's key.
+    #[test]
+    fn an_endpoint_rename_onto_a_stale_name_takes_it_off_its_node_first() {
+        let dir = TempDir::new().unwrap();
+        let store = HubProviderAccountsStore::open(dir.path()).unwrap();
+        let class = ModelClass::Embeddings;
+        store.give_endpoint(NODE, &MEASURED_TENURE, class, SMALL);
+        store.give_endpoint(OTHER_NODE, &MEASURED_TENURE, class, RENAMED);
+        store.give_endpoint(OTHER_NODE, &MEASURED_TENURE, ModelClass::Decisions, RENAMED);
+
+        let released = store.release_endpoint(class, RENAMED).unwrap();
+        store.move_endpoint(class, SMALL, RENAMED).unwrap();
+
+        assert_eq!(released, [OTHER_NODE]);
+        assert!(store.allows_endpoint(NODE, &MEASURED_TENURE, class, RENAMED));
+        assert!(!store.allows_endpoint(OTHER_NODE, &MEASURED_TENURE, class, RENAMED));
+        assert_eq!(
+            store
+                .endpoint_holders(ModelClass::Decisions, RENAMED)
+                .unwrap(),
+            [OTHER_NODE]
+        );
     }
 
     /// A rename made with no server running, after a development build

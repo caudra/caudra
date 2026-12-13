@@ -1386,6 +1386,7 @@ mod tests {
     const ABSENT: &str = "absent";
     const INVALID_NAME: &str = "Not a name";
     const BORROWER: &str = "node-a";
+    const STALE_BORROWER: &str = "node-b";
     const BORROWED_IN: Locator = Encoded([1; 16]);
     const LENT_TO_FIELD: &str = "lent_to";
 
@@ -2453,6 +2454,45 @@ mod tests {
         assert_eq!(listed(&models, OTHER)[LENT_TO_FIELD], json!([BORROWER]));
         assert!(lending.endpoint_holders(class, LOCAL).unwrap().is_empty());
         assert_eq!(lending.endpoint_holders(class, OTHER).unwrap(), [BORROWER]);
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    /// A node still given an endpoint the hub removed never gets the key
+    /// of the one a rename gives that name, nor does a removal leave the
+    /// node holding the removed one.
+    #[test]
+    fn a_rename_onto_a_removed_lent_endpoint_never_lends_its_old_borrower_the_key() {
+        if !own_config("a_rename_onto_a_removed_lent_endpoint_never_lends_its_old_borrower_the_key")
+        {
+            return;
+        }
+        follow_provider_account_renames();
+        let node = Node::start();
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        node.save(LOCAL, draft(&base_url, Some(CANARY)));
+        node.save(OTHER, draft(&base_url, Some(OTHER_KEY)));
+        let lending = node.server.server.links().unwrap().hub_provider_accounts();
+        let class = Class::Embeddings.wire();
+        lending.give_endpoint(BORROWER, &BORROWED_IN, class, LOCAL);
+        lending.give_endpoint(STALE_BORROWER, &BORROWED_IN, class, OTHER);
+        let revision = node.revision();
+        let (removed, _) = node.write(
+            Method::DELETE,
+            &endpoint_path(EMBEDDINGS_CLASS, OTHER),
+            Some(&revision),
+            None,
+        );
+        let left = lending.endpoint_holders(class, OTHER).unwrap();
+        lending.give_endpoint(STALE_BORROWER, &BORROWED_IN, class, OTHER);
+
+        let (renamed, _) = node.rename(LOCAL, OTHER);
+
+        assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+        assert_eq!(lending.endpoint_holders(class, OTHER).unwrap(), [BORROWER]);
+        assert!(lending.allows_endpoint(BORROWER, &BORROWED_IN, class, OTHER));
+        assert!(!lending.allows_endpoint(STALE_BORROWER, &BORROWED_IN, class, OTHER));
         println!("{OWN_CONFIG_DONE}");
     }
 
