@@ -23,9 +23,9 @@ pub enum UsageClass {
 }
 
 impl UsageClass {
-    const ALL: [Self; 3] = [Self::Decisions, Self::Embeddings, Self::Images];
+    pub(crate) const ALL: [Self; 3] = [Self::Decisions, Self::Embeddings, Self::Images];
 
-    const fn prefix(self) -> &'static str {
+    pub(crate) const fn prefix(self) -> &'static str {
         match self {
             Self::Decisions => "decisions",
             Self::Embeddings => "embeddings",
@@ -33,7 +33,7 @@ impl UsageClass {
         }
     }
 
-    const fn noun(self) -> &'static str {
+    pub(crate) const fn noun(self) -> &'static str {
         match self {
             Self::Decisions => "decision model",
             Self::Embeddings => "embedding model",
@@ -80,18 +80,20 @@ pub fn rename_endpoint_usage(
     let retry = RuntimeRetry::new(None, &not_cancelled);
     Ok(
         database.runtime_transaction(&retry, RENAME_OPERATION, None, |transaction| {
-            Ok(merge_usage(transaction, (&from, &to), None)?
-                + merge_model_usage(transaction, &from, &to)?)
+            Ok(merge_usage(transaction, (&from, &to), None, None)?
+                + merge_model_usage(transaction, &from, &to, None)?)
         })?,
     )
 }
 
 /// Moves each session's spend on `from/<model>` to `to/<model>`, adding it
-/// into a row already there.
-fn merge_model_usage(
+/// into a row already there. With `model`, only the models that glob
+/// matches move.
+pub(crate) fn merge_model_usage(
     transaction: &Transaction<'_>,
     from: &str,
     to: &str,
+    model: Option<&str>,
 ) -> Result<usize, SessionError> {
     let (from, to) = (format!("{from}/"), format!("{to}/"));
     let moved = transaction.execute(
@@ -100,6 +102,7 @@ fn merge_model_usage(
          SELECT session_id, ?2 || substr(model, length(?1) + 1), input_tokens, output_tokens, \
              cache_creation, cache_read, cost, subscription_cost, no_cost_estimate \
          FROM model_usage WHERE substr(model, 1, length(?1)) = ?1 \
+             AND (?3 IS NULL OR substr(model, length(?1) + 1) GLOB ?3) \
          ON CONFLICT(session_id, model) DO UPDATE SET \
              input_tokens = input_tokens + excluded.input_tokens, \
              output_tokens = output_tokens + excluded.output_tokens, \
@@ -109,11 +112,12 @@ fn merge_model_usage(
              subscription_cost = coalesce(subscription_cost + excluded.subscription_cost, \
                  subscription_cost, excluded.subscription_cost), \
              no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate)",
-        params![from, to],
+        params![from, to, model],
     )?;
     transaction.execute(
-        "DELETE FROM model_usage WHERE substr(model, 1, length(?1)) = ?1",
-        params![from],
+        "DELETE FROM model_usage WHERE substr(model, 1, length(?1)) = ?1 \
+             AND (?2 IS NULL OR substr(model, length(?1) + 1) GLOB ?2)",
+        params![from, model],
     )?;
     Ok(moved)
 }

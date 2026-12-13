@@ -51,7 +51,7 @@ fn move_rows(
          WHERE provider = ?1 AND provider_account = ?2",
         params![provider, from, to],
     )?;
-    let usage_buckets = merge_usage(transaction, (provider, provider), Some((from, to)))?;
+    let usage_buckets = merge_usage(transaction, (provider, provider), Some((from, to)), None)?;
     let switched_from = transaction.execute(
         "UPDATE provider_account_switches SET from_provider_account = ?3 \
          WHERE provider = ?1 AND from_provider_account = ?2",
@@ -77,11 +77,13 @@ fn move_rows(
 
 /// Moves the spend recorded under `provider.0`, and only under the
 /// provider account `account.0` when given, to `provider.1` and `account.1`,
-/// adding it into buckets already there. Answers how many buckets moved.
+/// adding it into buckets already there. With `model`, only the spend on
+/// models that glob matches moves. Answers how many buckets moved.
 pub(crate) fn merge_usage(
     transaction: &Transaction<'_>,
     provider: (&str, &str),
     account: Option<(&str, &str)>,
+    model: Option<&str>,
 ) -> Result<usize, SessionError> {
     let (from_account, to_account) = account.unzip();
     let moved = transaction.execute(
@@ -92,6 +94,7 @@ pub(crate) fn merge_usage(
              ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
              cost, priced_turns, unpriced_turns, project, worktree \
          FROM usage_ledger WHERE provider = ?1 AND (?3 IS NULL OR provider_account = ?3) \
+             AND (?5 IS NULL OR model GLOB ?5) \
          ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
              subscription) \
          DO UPDATE SET \
@@ -102,11 +105,12 @@ pub(crate) fn merge_usage(
              cost = cost + excluded.cost, \
              priced_turns = priced_turns + excluded.priced_turns, \
              unpriced_turns = unpriced_turns + excluded.unpriced_turns",
-        params![provider.0, provider.1, from_account, to_account],
+        params![provider.0, provider.1, from_account, to_account, model],
     )?;
     transaction.execute(
-        "DELETE FROM usage_ledger WHERE provider = ?1 AND (?2 IS NULL OR provider_account = ?2)",
-        params![provider.0, from_account],
+        "DELETE FROM usage_ledger WHERE provider = ?1 AND (?2 IS NULL OR provider_account = ?2) \
+             AND (?3 IS NULL OR model GLOB ?3)",
+        params![provider.0, from_account, model],
     )?;
     Ok(moved)
 }

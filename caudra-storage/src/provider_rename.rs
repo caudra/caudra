@@ -289,7 +289,7 @@ fn move_rows(
     to: &str,
 ) -> Result<ProviderHistoryMoved, SessionError> {
     let mut moved = ProviderHistoryMoved {
-        usage_buckets: merge_usage(transaction, (from, to), None)?,
+        usage_buckets: merge_usage(transaction, (from, to), None, None)?,
         ..ProviderHistoryMoved::default()
     };
     for table in PROVIDER_TABLES {

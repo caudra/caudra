@@ -1,6 +1,7 @@
 //! Copies Caudra takes before it rewrites a file in place: the session
-//! database before a schema migration or a permission repair, a config
-//! file before a format upgrade, and a link file before a reset. Everything
+//! database before a schema migration or a permission repair, the rows a
+//! usage merge changes, a config file before a format upgrade, and a link
+//! file before a reset. Everything
 //! lands under `backups/` in the state directory, which is private and is
 //! not the config directory users sync between machines. Nothing here
 //! prunes.
@@ -23,7 +24,9 @@ const CONFIG_DIR: &str = "config";
 const LINK_DIR: &str = "link";
 const GLOBAL_DIR: &str = "global";
 const PROJECTS_DIR: &str = "projects";
+const USAGE_MERGE_DIR: &str = "usage-merge";
 const BACKUP_EXTENSION: &str = "bak";
+const JSON_EXTENSION: &str = "json";
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 #[cfg(unix)]
 const BACKUP_FILE_MODE: u32 = 0o600;
@@ -57,6 +60,26 @@ pub(crate) fn permission_review_backup(state_dir: &StateDir) -> Result<PathBuf, 
         "{SESSIONS_DB_FILE}.permission-review-{}.{BACKUP_EXTENSION}",
         OperationId::generate()
     )))
+}
+
+/// Writes `contents`, the rows a usage merge changes as they were before it,
+/// to `backups/usage-merge/usage-merge.{at as YYYYMMDDTHHMMSSZ}.{id}.json`
+/// under the persistent root, and returns its path.
+pub(crate) fn back_up_usage_merge(
+    state_dir: &StateDir,
+    contents: &[u8],
+    at: Timestamp,
+) -> Result<PathBuf, StorageError> {
+    let dir = state_dir
+        .for_class(StateClass::Persistent)
+        .ensure_subdir(Path::new(BACKUPS_DIR).join(USAGE_MERGE_DIR))?;
+    let path = dir.join(format!(
+        "{USAGE_MERGE_DIR}.{}.{}.{JSON_EXTENSION}",
+        at.strftime(STAMP_FORMAT),
+        OperationId::generate()
+    ));
+    write_new_private(&path, contents)?;
+    Ok(path)
 }
 
 /// Writes `contents`, the bytes of config `file` at format version `from`, to
