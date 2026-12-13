@@ -30,8 +30,8 @@ interface BreakdownsProps {
   aggregate: boolean
   tab: BreakdownKey
   onTab: (tab: BreakdownKey) => void
-  /** Filters by the row the reader clicked, null where nothing filters by it. */
-  onPick: (dimension: BreakdownKey, row: UsageRow) => void
+  /** What filters by a row when the reader clicks it, null where nothing filters by it. */
+  onPick: (dimension: BreakdownKey, row: UsageRow) => (() => void) | null
   pickable: (dimension: BreakdownKey) => boolean
   /** Hears each merge of a row's usage into a current name. */
   onMerged: () => void
@@ -80,7 +80,7 @@ function RowName({ row, aggregate, dimension, names }: { row: UsageRow; aggregat
   )
 }
 
-function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate, onPick, onMerge }: { dimension: BreakdownKey; breakdown: MergedBreakdown; names: ProviderNames; measure: Measure; payer: Payer; aggregate: boolean; onPick: ((row: UsageRow) => void) | null; onMerge: (row: UsageRow) => void }) {
+function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate, onPick, onMerge }: { dimension: BreakdownKey; breakdown: MergedBreakdown; names: ProviderNames; measure: Measure; payer: Payer; aggregate: boolean; onPick: ((row: UsageRow) => (() => void) | null) | null; onMerge: (row: UsageRow) => void }) {
   const reduced = useReducedMotion()
   const [all, setAll] = useState(false)
   const value = rowValue(measure, payer)
@@ -115,32 +115,35 @@ function BreakdownTable({ dimension, breakdown, names, measure, payer, aggregate
     </>
   )
   /** A row, or an endpoint `parent` nests, indented beneath it in its colour. */
-  const line = (row: UsageRow, parent: UsageRow | null) => (
-    <StackRow key={parent === null ? row.key : `${parent.key}${OTHER_KEY}${row.key}`} className={onPick ? "cursor-pointer hover:bg-muted/50" : undefined} onClick={onPick ? () => onPick(row) : undefined} data-testid={parent === null ? "usage-breakdown-row" : "usage-breakdown-endpoint"}>
-      <Td lead label={NAME} className={cn("max-w-80", parent !== null && "ps-6")}>
-        <span className="flex min-w-0 items-start gap-1.5">
-          {parent !== null && <span aria-hidden className="text-muted-foreground">›</span>}
-          {onPick ? (
-            <button type="button" className="block min-w-0 max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); onPick(row) }}>
-              <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
-              {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
-            </button>
-          ) : (
-            <span className="min-w-0">
-              <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
-              {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
-            </span>
+  const line = (row: UsageRow, parent: UsageRow | null) => {
+    const pick = onPick?.(row) ?? null
+    return (
+      <StackRow key={parent === null ? row.key : `${parent.key}${OTHER_KEY}${row.key}`} className={pick ? "cursor-pointer hover:bg-muted/50" : undefined} onClick={pick ?? undefined} data-testid={parent === null ? "usage-breakdown-row" : "usage-breakdown-endpoint"}>
+        <Td lead label={NAME} className={cn("max-w-80", parent !== null && "ps-6")}>
+          <span className="flex min-w-0 items-start gap-1.5">
+            {parent !== null && <span aria-hidden className="text-muted-foreground">›</span>}
+            {pick ? (
+              <button type="button" className="block min-w-0 max-w-full text-left focus-visible:outline-2 focus-visible:outline-ring" onClick={(event) => { event.stopPropagation(); pick() }}>
+                <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
+                {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
+              </button>
+            ) : (
+              <span className="min-w-0">
+                <RowName row={row} aggregate={aggregate} dimension={dimension} names={names} />
+                {parent !== null && <span className="sr-only">{nestedUnder(providerKeyLabel(parent.label, dimension, names))}</span>}
+              </span>
+            )}
+          </span>
+          {row.staleOn !== undefined && (
+            <Button size="xs" variant="outline" className="mt-1 pointer-coarse:min-h-11" onClick={(event) => { event.stopPropagation(); onMerge(row) }} data-testid="usage-merge-row">
+              {MERGE_INTO}
+            </Button>
           )}
-        </span>
-        {row.staleOn !== undefined && (
-          <Button size="xs" variant="outline" className="mt-1 pointer-coarse:min-h-11" onClick={(event) => { event.stopPropagation(); onMerge(row) }} data-testid="usage-merge-row">
-            {MERGE_INTO}
-          </Button>
-        )}
-      </Td>
-      {cells(row, colours.get((parent ?? row).key) ?? OTHER_COLOR)}
-    </StackRow>
-  )
+        </Td>
+        {cells(row, colours.get((parent ?? row).key) ?? OTHER_COLOR)}
+      </StackRow>
+    )
+  }
   if (breakdown.rows.length === 0 && breakdown.other === null) return null
   return (
     <div className="flex gap-4 pt-2 max-md:flex-col" data-testid={`usage-breakdown-${dimension}`}>

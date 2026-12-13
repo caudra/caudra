@@ -12,6 +12,11 @@ const TARGETS_SEGMENT = "/targets"
 export const USAGE_VERSION = 2
 /** A report whose endpoint rows nest under the provider they count under, which a node sends only when asked. */
 export const NESTED_USAGE_VERSION = 3
+/** A report whose account breakdown has a `provider/` row per provider for its usage with no account recorded. */
+export const NO_ACCOUNT_USAGE_VERSION = 4
+/** Between the provider and the account in a provider account key, as in `anthropic/work`, or `anthropic/` for a
+ * provider's usage with no account recorded. */
+export const ACCOUNT_SEPARATOR = "/"
 const VERSION_HEADER = "X-Caudra-Usage-Version"
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
@@ -65,7 +70,7 @@ const breakdownSchema = z.object({ rows: z.array(sliceSchema), other: sliceSchem
 const providerBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ endpoints: z.array(sliceSchema).optional() })) })
 const worktreeBreakdownSchema = breakdownSchema.extend({ rows: z.array(sliceSchema.extend({ project: z.string() })) })
 const version = z.literal(USAGE_VERSION)
-const reportVersion = z.union([version, z.literal(NESTED_USAGE_VERSION)])
+const reportVersion = z.union([version, z.literal(NESTED_USAGE_VERSION), z.literal(NO_ACCOUNT_USAGE_VERSION)])
 
 const partSchema = z.object({ cost, subscription_cost: cost, tokens: count, turns: count })
 
@@ -172,6 +177,10 @@ export const usageMergedSchema = z.object({
   from: z.string(),
   into: z.string(),
   model: z.string().nullable(),
+  /** Whether only the provider's usage with no account recorded moved. Absent from an older node. */
+  no_account: z.boolean().optional(),
+  /** The RFC 3339 time the merge moved only the usage recorded before. Absent from an older node. */
+  before: z.string().nullable().optional(),
   tables: z.array(tableMovedSchema),
   /** Where the node copied every row it changed, null for a dry run. */
   backup: z.string().nullable(),
@@ -194,11 +203,14 @@ export type MergeTarget = MergeTargets["targets"][number]
 export type TableMoved = z.infer<typeof tableMovedSchema>
 export type UsageMerged = z.infer<typeof usageMergedSchema>
 
-/** A move of the usage recorded under `from` into `into`, of the models the glob `model` matches when it is set. */
+/** A move of the usage recorded under `from` into `into`, of the models the glob `model` matches when it is set, and
+ * only of the usage recorded before `before`, RFC 3339 or a date meaning its midnight UTC, when that is set. An older
+ * node refuses `before`. */
 export interface UsageMergeRequest {
   from: string
   into: string
   model: string | null
+  before?: string
   dry_run: boolean
 }
 
@@ -248,7 +260,7 @@ export function usageClient(fetch: Fetch, storage: TokenStorage): UsageClient {
   }
   return {
     report: (node, params, signal) =>
-      read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal, { headers: { [VERSION_HEADER]: String(NESTED_USAGE_VERSION) } }),
+      read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal, { headers: { [VERSION_HEADER]: String(NO_ACCOUNT_USAGE_VERSION) } }),
     sessions: (node, params, signal) => read(`${usageSessionsPath(node)}?${sessionsQuery(params)}`, sessionsReplySchema, signal),
     session: (node, id, signal) => read(usageSessionPath(node, id), sessionDetailSchema, signal),
     mergeTargets: (node, from, signal) => read(`${usageMergeTargetsPath(node)}?${query({ from })}`, mergeTargetsSchema, signal),

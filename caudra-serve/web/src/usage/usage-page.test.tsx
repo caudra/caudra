@@ -15,7 +15,7 @@ import { USAGE_VERSION, usageMergePath, usageMergeTargetsPath, usagePath, usageS
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, nestedUnder, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
+import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, nestedUnder, NO_ACCOUNT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, UNKNOWN_PROVIDER_ACCOUNT, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = testNodeId("gpu")
@@ -180,6 +180,36 @@ test("an endpoint row sits under the provider it counts under, and filters by th
   await act(async () => nested!.querySelector("button")!.click())
   await settled()
   expect(router.state.location.search).toMatchObject({ provider: endpoint })
+})
+
+test("a provider's usage with no account recorded has a row and a chart key of its own, alike in colour, that filter by nothing", async () => {
+  const WORK = "anthropic/work"
+  const NONE = "anthropic/"
+  const noAccount = `Anthropic · ${NO_ACCOUNT}`
+  const accounts = report({
+    ...answer(3, OPUS),
+    breakdowns: { ...answer(3, OPUS).breakdowns, provider_account: { rows: [slice(WORK, 2), slice(NONE, 1)], other: null } },
+    series: { step: "day", split: "provider_account", points: [{ start: today(), parts: { [WORK]: part(2), [NONE]: part(1), "": part(1) }, other: null }] },
+    provider_names: { anthropic: "Anthropic" },
+  })
+  const { router } = await mountAt("/usage?tab=provider_account&split=provider_account", <UsagePage />, [], { [SELF_NODE]: accounts })
+
+  const rows = [...document.querySelectorAll('[data-testid="usage-breakdown-provider_account"] [data-testid="usage-breakdown-row"]')]
+  const none = rows.find((row) => row.textContent?.includes(noAccount))
+  expect(none).toBeDefined()
+  expect(none?.querySelector("button")).toBeNull()
+  expect(rows.find((row) => row.textContent?.includes("Anthropic · work"))?.querySelector("button")).not.toBeNull()
+  const legend = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="usage-chart-legend"] button')]
+  expect(legend.map((entry) => entry.textContent)).toContain(noAccount)
+  expect(legend.map((entry) => entry.textContent)).toContain(UNKNOWN_PROVIDER_ACCOUNT)
+  const swatch = legend.find((entry) => entry.textContent === noAccount)?.querySelector<HTMLElement>("[aria-hidden]")
+  const bar = none?.querySelector<HTMLElement>("[aria-hidden] > span")
+  expect(swatch?.style.background).toBeTruthy()
+  expect(swatch?.style.background).toBe(bar?.style.background)
+
+  await act(async () => (none as HTMLElement).click())
+  await settled()
+  expect(router.state.location.search).not.toHaveProperty("provider_account")
 })
 
 test("a project row on the server page filters by the project and its own node", async () => {

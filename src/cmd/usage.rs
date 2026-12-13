@@ -5,7 +5,7 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::format_tokens;
 use caudra_storage::StateDir;
-use caudra_storage::usage_merge::{UsageMerge, UsageMerged, UsageSubject, undo_usage_merge};
+use caudra_storage::usage_merge::{UsageMerge, UsageMerged, undo_usage_merge};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
@@ -20,6 +20,7 @@ const MOVED: &str = "Moved";
 const PUT_BACK: &str = "Put back";
 const NOT_MERGED: &str = "Nothing was merged.";
 const NOT_UNDONE: &str = "Nothing was put back.";
+const NO_ACCOUNT_NOTE: &str = "only usage with no account recorded";
 
 pub fn run(action: UsageAction) -> Result<()> {
     let state_dir = StateDir::resolve().context("resolve state directory")?;
@@ -28,28 +29,32 @@ pub fn run(action: UsageAction) -> Result<()> {
             from,
             into,
             model,
+            before,
             dry_run,
             yes,
             json,
-        } => merge(&state_dir, from, into, model, dry_run, yes, json),
+        } => merge(
+            &state_dir,
+            UsageMerge::new(from, into, model)?.recorded_before(before)?,
+            dry_run,
+            yes,
+            json,
+        ),
         UsageAction::Undo { backup, yes, force } => undo(&state_dir, &backup, yes, force),
     }
 }
 
 fn merge(
     state_dir: &StateDir,
-    from: UsageSubject,
-    into: UsageSubject,
-    model: Option<String>,
+    merge: UsageMerge,
     dry_run: bool,
     yes: bool,
     json: bool,
 ) -> Result<()> {
     let providers = ProvidersConfig::load();
-    let merge = UsageMerge::new(from, into, model)?
-        .with_endpoints_counted_under(state_dir, &|class, name| {
-            endpoint_usage_provider(&providers, class, name)
-        })?;
+    let merge = merge.with_endpoints_counted_under(state_dir, &|class, name| {
+        endpoint_usage_provider(&providers, class, name)
+    })?;
     if dry_run {
         return print(&merge.plan(state_dir)?, PLANNED, json);
     }
@@ -86,14 +91,31 @@ fn print(merged: &UsageMerged, verb: &str, json: bool) -> Result<()> {
 
 fn render(merged: &UsageMerged, verb: &str) -> String {
     let mut out = String::new();
-    let model = merged
-        .model
-        .as_deref()
-        .map(|model| format!(" (models matching {model})"))
-        .unwrap_or_default();
+    let notes: Vec<String> = merged
+        .no_account
+        .then(|| NO_ACCOUNT_NOTE.to_owned())
+        .into_iter()
+        .chain(
+            merged
+                .model
+                .as_deref()
+                .map(|model| format!("models matching {model}")),
+        )
+        .chain(
+            merged
+                .before
+                .as_ref()
+                .map(|before| format!("recorded before {before}")),
+        )
+        .collect();
+    let scope = if notes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", notes.join(", "))
+    };
     let _ = writeln!(
         out,
-        "{verb} from {} to {}{model}:",
+        "{verb} from {} to {}{scope}:",
         merged.from, merged.into
     );
     let _ = writeln!(

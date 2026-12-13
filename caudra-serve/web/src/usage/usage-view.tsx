@@ -156,7 +156,7 @@ export function UsageView({ only }: { only?: NodeId }) {
                 tab={search.tab ?? DEFAULT_TAB}
                 onTab={(tab) => change({ tab: tab === DEFAULT_TAB ? undefined : tab }, true)}
                 pickable={(dimension) => available(dimension, aggregate, search.project)}
-                onPick={(dimension, row) => pickOf(dimension, row)?.()}
+                onPick={pickOf}
                 onMerged={refresh}
               />
               <TopSessions

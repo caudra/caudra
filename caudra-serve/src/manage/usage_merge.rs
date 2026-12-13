@@ -70,6 +70,9 @@ impl IntoResponse for MergeError {
                 UsageMergeError::Subject(_)
                 | UsageMergeError::Kinds { .. }
                 | UsageMergeError::Providers { .. }
+                | UsageMergeError::ForeignAccount { .. }
+                | UsageMergeError::Cutoff(_)
+                | UsageMergeError::LaterCutoff(_)
                 | UsageMergeError::Same(_),
             ) => refused(StatusCode::BAD_REQUEST, &self.to_string(), INVALID),
             Self::Merge(UsageMergeError::Nothing(_) | UsageMergeError::NothingOfModel { .. }) => {
@@ -101,6 +104,9 @@ struct MergeRequest {
     into: String,
     #[serde(default)]
     model: Option<String>,
+    /// RFC 3339 or a date, as `caudra usage merge --before` takes it.
+    #[serde(default)]
+    before: Option<String>,
     #[serde(default)]
     dry_run: bool,
 }
@@ -211,7 +217,8 @@ impl CurrentNames {
     /// Each provider, provider account and endpoint row of `usage`, nested
     /// ones too, whose name this node no longer has, by the row's label,
     /// with the name a merge takes for it. An account of a provider the node no longer has
-    /// is left to the provider's row.
+    /// is left to the provider's row, and a provider's spend with no account recorded
+    /// names no account to have.
     pub(super) fn stale(&self, usage: &UsageReport) -> BTreeMap<String, String> {
         let breakdowns = &usage.breakdowns;
         let providers = breakdowns
@@ -219,7 +226,9 @@ impl CurrentNames {
             .labels()
             .filter_map(|label| Some((label, label.parse::<UsageSubject>().ok()?)));
         let accounts = breakdowns.provider_account.labels().filter_map(|label| {
-            let (provider, name) = label.split_once(LABEL_SEPARATOR)?;
+            let (provider, name) = label
+                .split_once(LABEL_SEPARATOR)
+                .filter(|(_, name)| !name.is_empty())?;
             let subject = UsageSubject::ProviderAccount {
                 provider: provider.to_owned(),
                 name: name.to_owned(),
@@ -348,7 +357,9 @@ async fn merge(
 ) -> Result<Json<Merged>, MergeError> {
     let request: MergeRequest =
         serde_json::from_slice(&body).map_err(|error| MergeError::Request(error.to_string()))?;
-    let merge = UsageMerge::new(request.from.parse()?, request.into.parse()?, request.model)?;
+    let before = request.before.as_deref().map(str::parse).transpose()?;
+    let merge = UsageMerge::new(request.from.parse()?, request.into.parse()?, request.model)?
+        .recorded_before(before)?;
     let dry_run = request.dry_run;
     let hub = guard.managing_hub().map(|(hub, _)| hub.to_owned());
     let merged = task::spawn_blocking(move || {
@@ -370,6 +381,8 @@ async fn merge(
             from = %merged.from,
             into = %merged.into,
             model = merged.model.as_deref(),
+            no_account = merged.no_account,
+            before = merged.before.as_ref().map(ToString::to_string),
             dry_run,
             rows = merged.rows(),
             backup = ?merged.backup,
@@ -449,6 +462,11 @@ mod tests {
     const COST: f64 = 0.5;
     const FLAGGED: &str = "a row under a name the node no longer has must be flagged";
     const SUGGESTED_FIRST: &str = "the likeliest targets must come first";
+    const CUTOFF: &str = "2026-06-01";
+    const CUTOFF_RFC_3339: &str = "2026-06-01T00:00:00Z";
+    const LATER_YEAR: &str = "2200-01-01";
+    /// When a turn before [`CUTOFF`] was recorded, in seconds.
+    const EARLIER: u64 = 1_767_225_600;
     const BACKUP_PREFIX: &str = "usage-merge.";
     const BACKUP_NAME_ONLY: &str = "a merge must name its backup without the node's path";
 
@@ -650,6 +668,33 @@ mod tests {
         );
     }
 
+    #[test_case(json!({ "from": RETIRED, "into": OPENAI, "before": CUTOFF, "dry_run": true }), RETIRED, Some(CUTOFF_RFC_3339), false ; "before_a_time")]
+    #[test_case(json!({ "from": ANTHROPIC, "into": format!("{ANTHROPIC}:{ACCOUNT}"), "dry_run": true }), ANTHROPIC, None, true ; "of_a_providers_usage_with_no_account")]
+    fn a_dry_run_answers_how_the_merge_is_scoped(
+        body: Value,
+        from: &str,
+        before: Option<&str>,
+        no_account: bool,
+    ) {
+        let server = TestServer::start();
+        record(&server);
+        UsageLedger::open(&server.state_dir)
+            .unwrap()
+            .record_at(&turn(RETIRED), EARLIER)
+            .unwrap();
+
+        let reply = post(&server, body);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let planned: Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(planned["from"], from);
+        assert_eq!(planned["before"], json!(before));
+        assert_eq!(planned["no_account"], no_account);
+    }
+
+    #[test_case(json!({ "from": ANTHROPIC, "into": format!("{OPENAI}:{ACCOUNT}") }) ; "into_another_providers_account")]
+    #[test_case(json!({ "from": RETIRED, "into": OPENAI, "before": "soon" }) ; "before_no_time")]
+    #[test_case(json!({ "from": RETIRED, "into": OPENAI, "before": LATER_YEAR }) ; "before_a_time_later_than_now")]
     #[test_case(json!({ "from": RETIRED, "into": OLD_ENDPOINT }) ; "across_kinds")]
     #[test_case(json!({ "from": RETIRED, "into": RETIRED }) ; "into_itself")]
     #[test_case(json!({ "from": "decisions", "into": OPENAI }) ; "a_bare_class")]

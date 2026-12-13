@@ -24,7 +24,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::cache_warming::WarmingSummary;
-use crate::endpoint_usage::{EndpointOwner, UNGROUPED, endpoint_groups};
+use crate::endpoint_usage::{EndpointOwner, UNGROUPED, UsageClass, endpoint_groups};
 use crate::id::SessionId;
 use crate::sessions::{
     LedgerEntry, ProviderKeys, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket,
@@ -573,7 +573,9 @@ impl UsageReport {
     /// spend under the provider it names, and its spend on an account under
     /// that provider's account, and a provider or account filter takes in
     /// the endpoints nested under its provider. Without, every endpoint's
-    /// spend is a row of its own, as it was before endpoints nested.
+    /// spend is a row of its own, as it was before endpoints nested. With
+    /// `no_account`, the account breakdown has a row per provider for its
+    /// spend with no account recorded, see [`no_account_label`].
     pub fn read(
         database: Option<&SessionDatabase>,
         query: &UsageQuery,
@@ -581,6 +583,7 @@ impl UsageReport {
         step: Step,
         split: Split,
         owner: Option<EndpointOwner>,
+        no_account: bool,
     ) -> Result<(Self, WarmingSummary), UsageReportError> {
         let (since, previous, buckets, warming, places, groups) = if let Some(database) = database {
             let snapshot = database
@@ -661,14 +664,14 @@ impl UsageReport {
         let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
         let breakdowns = Breakdowns {
             provider: Breakdown::capped(nested(dimension(&buckets, Split::Provider), &groups)),
-            provider_account: Breakdown::capped(accounts(&buckets, &groups)),
+            provider_account: Breakdown::capped(accounts(&buckets, &groups, no_account)),
             model: capped(Split::Model),
             project: capped(Split::Project),
             worktree: capped(Split::Worktree),
             purpose: capped(Split::Purpose),
         };
         let kept = breakdowns.kept_keys(&split);
-        let series = series(&buckets, tz, step, split, kept, &groups)?;
+        let series = series(&buckets, tz, step, split, kept, &groups, no_account)?;
         Ok((
             Self {
                 since,
@@ -748,7 +751,9 @@ pub struct LifetimeUsage {
     /// back it reaches.
     pub since: Option<i64>,
     pub by_provider: Vec<UsageSlice>,
-    /// `provider/account`, for the turns that know which provider account answered.
+    /// `provider/account`, for the turns that know which provider account
+    /// answered, and `provider/` for each provider's spend with no account
+    /// recorded.
     pub by_provider_account: Vec<UsageSlice>,
     pub by_model: Vec<UsageSlice>,
     pub by_project: Vec<ProjectUsage>,
@@ -823,15 +828,43 @@ fn account_group<'a>(provider: &str, groups: &'a BTreeMap<String, String>) -> Op
 }
 
 /// The account breakdown, with each endpoint's spend on an account under
-/// its provider's account, as `groups` nests the endpoint.
-fn accounts(buckets: &[UsageBucket], groups: &BTreeMap<String, String>) -> Vec<UsageSlice> {
+/// its provider's account, as `groups` nests the endpoint, and with
+/// `no_account`, each provider's spend with no account recorded.
+fn accounts(
+    buckets: &[UsageBucket],
+    groups: &BTreeMap<String, String>,
+    no_account: bool,
+) -> Vec<UsageSlice> {
     let mut rows = BTreeMap::new();
     for bucket in buckets {
-        if let Some(label) = Split::ProviderAccount.grouped_label(bucket, groups) {
+        if let Some(label) = account_label(bucket, groups, no_account) {
             add_slice(&mut rows, label, bucket);
         }
     }
     ranked(rows)
+}
+
+/// The account key `bucket`'s spend files under, which the account
+/// breakdown and the account series share: its provider's account as
+/// `groups` nests it, else with `no_account` its provider's row of spend
+/// with no account recorded. `None` for spend no account row takes in.
+fn account_label(
+    bucket: &UsageBucket,
+    groups: &BTreeMap<String, String>,
+    no_account: bool,
+) -> Option<String> {
+    Split::ProviderAccount
+        .grouped_label(bucket, groups)
+        .or_else(|| no_account.then(|| no_account_label(bucket)).flatten())
+}
+
+/// The account row of a provider's spend with no account recorded, such as
+/// a turn's from before Caudra tracked accounts: `provider/`, an account
+/// label with the account left empty. An endpoint's spend has no account to
+/// leave out, so it has none.
+fn no_account_label(bucket: &UsageBucket) -> Option<String> {
+    (bucket.provider_account.is_empty() && UsageClass::of(&bucket.provider).is_none())
+        .then(|| format!("{}{ACCOUNT_SEPARATOR}", bucket.provider))
 }
 
 /// `rows` with each endpoint row `groups` names moved under its provider
@@ -891,7 +924,7 @@ fn summarize(buckets: &[UsageBucket]) -> LifetimeUsage {
         unpriced_turns: totals.unpriced_turns,
         since: buckets.iter().map(|bucket| bucket.bucket_start).min(),
         by_provider: dimension(buckets, Split::Provider),
-        by_provider_account: dimension(buckets, Split::ProviderAccount),
+        by_provider_account: accounts(buckets, &BTreeMap::new(), true),
         by_model: dimension(buckets, Split::Model),
         by_project: projects(buckets),
         by_purpose: dimension(buckets, Split::Purpose),
@@ -942,6 +975,7 @@ fn series(
     split: Split,
     kept: BTreeSet<&str>,
     groups: &BTreeMap<String, String>,
+    no_account: bool,
 ) -> Result<Series, SessionError> {
     let mut points = BTreeMap::new();
     for bucket in buckets {
@@ -967,7 +1001,11 @@ fn series(
                 point.parts.entry(key.to_owned()).or_default().tokens += tokens;
             }
         } else {
-            let part = match split.grouped_label(bucket, groups) {
+            let label = match split {
+                Split::ProviderAccount => account_label(bucket, groups, no_account),
+                _ => split.grouped_label(bucket, groups),
+            };
+            let part = match label {
                 Some(key) if kept.contains(key.as_str()) => point.parts.entry(key).or_default(),
                 None => point.parts.entry(String::new()).or_default(),
                 Some(_) => point.other.get_or_insert_default(),
@@ -1066,8 +1104,9 @@ fn month_label(bucket_start: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BUCKET_SECONDS, LedgerPurpose, MAX_KEYS, SessionAmounts, Split, Step, TurnUsage,
-        UsageFilters, UsageLedger, UsageQuery, UsageReport, UsageReportError, bucket_for,
+        ACCOUNT_SEPARATOR, BUCKET_SECONDS, LedgerPurpose, MAX_KEYS, SessionAmounts, Split, Step,
+        TurnUsage, UsageFilters, UsageLedger, UsageQuery, UsageReport, UsageReportError,
+        bucket_for,
     };
     use crate::StateDir;
     use crate::checkout::fixture::{canonical_tempdir, linked_pair};
@@ -1109,6 +1148,11 @@ mod tests {
     const PERSONAL_PROVIDER_ACCOUNT: &str = "personal";
     const WORK_PROVIDER_ACCOUNT: &str = "work";
     const PROVIDER_ACCOUNT_SEPARATES: &str = "two accounts of one provider must keep separate rows";
+    const NO_ACCOUNT_ROWS: &str = "each provider's spend with no account recorded must have a row of its own, and an endpoint's none";
+    const NO_ACCOUNT_SERIES: &str =
+        "the account series must key spend with no account recorded as the breakdown rows it";
+    /// The series key of spend no account row takes in.
+    const NO_ACCOUNT_KEY: &str = "";
     const REPORT_COST: f64 = 0.25;
     const BERLIN: &str = "Europe/Berlin";
     const SLASH_MODEL: &str = "vendor/model";
@@ -1225,6 +1269,7 @@ mod tests {
             Step::Hour,
             split,
             None,
+            false,
         )?;
         assert_eq!(report.since, Some(HOUR as i64));
         assert_eq!(report.totals.cost, REPORT_COST);
@@ -1255,6 +1300,7 @@ mod tests {
             Step::Hour,
             split,
             None,
+            false,
         )?;
         let breakdown = report.breakdowns.model;
         assert_eq!(breakdown.rows.len(), MAX_KEYS);
@@ -1375,6 +1421,7 @@ mod tests {
             Step::Hour,
             Split::ProviderAccount,
             None,
+            false,
         )?;
         let point = &report.series.points[0];
         assert_eq!(point.parts[""].cost, REPORT_COST);
@@ -1516,6 +1563,7 @@ mod tests {
             Step::Hour,
             Split::Provider,
             owner,
+            true,
         )
         .unwrap()
         .0
@@ -1645,9 +1693,9 @@ mod tests {
         assert_eq!(
             accounts,
             [
-                (format!("{PROVIDER}/{ACCOUNT}"), 2),
+                (account_key(PROVIDER, ACCOUNT), 2),
                 (
-                    format!("{}/{ACCOUNT}", UsageClass::Decisions.usage_provider(LOOSE)),
+                    account_key(&UsageClass::Decisions.usage_provider(LOOSE), ACCOUNT),
                     1
                 ),
             ],
@@ -1758,7 +1806,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lifetime_splits_spend_by_provider_account_and_skips_unknown_ones() {
+    fn the_lifetime_splits_spend_by_provider_account_with_a_row_for_none_recorded() {
         let (_temp, dir) = state_dir();
         for (provider_account, cost) in [
             (PERSONAL_PROVIDER_ACCOUNT, 1.0),
@@ -1787,11 +1835,133 @@ mod tests {
         assert_eq!(
             provider_accounts,
             [
-                (format!("{PROVIDER}/{WORK_PROVIDER_ACCOUNT}"), 2.0),
-                (format!("{PROVIDER}/{PERSONAL_PROVIDER_ACCOUNT}"), 1.0)
+                (account_key(PROVIDER, ""), 4.0),
+                (account_key(PROVIDER, WORK_PROVIDER_ACCOUNT), 2.0),
+                (account_key(PROVIDER, PERSONAL_PROVIDER_ACCOUNT), 1.0)
             ],
             "{PROVIDER_ACCOUNT_SEPARATES}"
         );
+    }
+
+    fn account_key(provider: &str, account: &str) -> String {
+        format!("{provider}{ACCOUNT_SEPARATOR}{account}")
+    }
+
+    #[test_case(true, &[(PROVIDER, WORK_PROVIDER_ACCOUNT, 2), (PROVIDER, "", 1), (OTHER_PROVIDER, "", 1)], 1 ; "with_a_row_per_provider_for_none_recorded")]
+    #[test_case(false, &[(PROVIDER, WORK_PROVIDER_ACCOUNT, 2)], 3 ; "without_for_a_client_that_predates_it")]
+    fn the_account_breakdown_counts_spend_with_no_account_recorded(
+        no_account: bool,
+        expected: &[(&str, &str, u64)],
+        unkeyed_turns: u64,
+    ) {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        for (provider, account) in [
+            (PROVIDER, WORK_PROVIDER_ACCOUNT),
+            (PROVIDER, WORK_PROVIDER_ACCOUNT),
+            (PROVIDER, ""),
+            (OTHER_PROVIDER, ""),
+            (UsageClass::Decisions.usage_provider(LOOSE).as_str(), ""),
+        ] {
+            ledger
+                .record_at(
+                    &TurnUsage {
+                        provider: provider.into(),
+                        provider_account: account.into(),
+                        ..turn(MODEL, Some(REPORT_COST))
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            Split::ProviderAccount,
+            Some(&owner),
+            no_account,
+        )
+        .unwrap();
+
+        let rows: Vec<(String, u64)> = report
+            .breakdowns
+            .provider_account
+            .rows
+            .into_iter()
+            .map(|row| (row.label, row.turns))
+            .collect();
+        let expected: Vec<(String, u64)> = expected
+            .iter()
+            .map(|(provider, account, turns)| (account_key(provider, account), *turns))
+            .collect();
+        assert_eq!(rows, expected, "{NO_ACCOUNT_ROWS}");
+        let [point] = &report.series.points[..] else {
+            panic!("one hour of spend is one point: {:?}", report.series.points);
+        };
+        let mut keys: Vec<(String, u64)> = point
+            .parts
+            .iter()
+            .map(|(key, part)| (key.clone(), part.turns))
+            .collect();
+        let mut keyed = expected;
+        keyed.push((NO_ACCOUNT_KEY.to_owned(), unkeyed_turns));
+        keys.sort();
+        keyed.sort();
+        assert_eq!(keys, keyed, "{NO_ACCOUNT_SERIES}");
+        assert!(point.other.is_none(), "{NO_ACCOUNT_SERIES}");
+    }
+
+    #[test]
+    fn spend_with_no_account_recorded_past_the_cap_counts_under_other_in_the_series() {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        for n in 0..=MAX_KEYS {
+            ledger
+                .record_at(
+                    &TurnUsage {
+                        provider: format!("{PROVIDER}-{n:02}"),
+                        provider_account: String::new(),
+                        ..turn(MODEL, Some(REPORT_COST * (MAX_KEYS + 1 - n) as f64))
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+
+        let (report, _) = UsageReport::read(
+            Some(&ledger.database),
+            &UsageQuery {
+                from: None,
+                to: HOUR as i64,
+                filters: UsageFilters::default(),
+            },
+            &TimeZone::UTC,
+            Step::Hour,
+            Split::ProviderAccount,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let capped = account_key(&format!("{PROVIDER}-{MAX_KEYS:02}"), "");
+        let breakdown = &report.breakdowns.provider_account;
+        assert_eq!(breakdown.rows.len(), MAX_KEYS);
+        assert!(breakdown.other_labels.contains(&capped));
+        let point = &report.series.points[0];
+        assert_eq!(point.parts.len(), MAX_KEYS, "{NO_ACCOUNT_SERIES}");
+        assert!(
+            !point.parts.contains_key(NO_ACCOUNT_KEY),
+            "{NO_ACCOUNT_SERIES}"
+        );
+        assert!(!point.parts.contains_key(&capped), "{NO_ACCOUNT_SERIES}");
+        assert_eq!(point.other.as_ref().map(|other| other.turns), Some(1));
     }
 
     #[test]
@@ -2367,6 +2537,7 @@ mod tests {
             Step::Hour,
             split.clone(),
             None,
+            false,
         )?;
         let (breakdown, label) = match split {
             Split::Project => (report.breakdowns.project, main),
@@ -2406,6 +2577,7 @@ mod tests {
             Step::Hour,
             Split::Worktree,
             None,
+            false,
         )?;
 
         let places: Vec<(&str, &str)> = report

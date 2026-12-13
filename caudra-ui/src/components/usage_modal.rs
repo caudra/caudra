@@ -123,7 +123,9 @@ const TIP_TOKENS: &str = "Every token of the row: base input, output, cache read
 const TIP_HIT: &str =
     "Share of prompt tokens read from the cache. — means the provider reported no prompt tokens";
 const TIP_TURNS: &str = "Model requests recorded, each priced when it happened";
-const TIP_COST: &str = "List price of these tokens in USD. ≈ marks what a subscription covered, and — means no price is known";
+const TIP_COST: &str = "List price of these tokens in USD: what was billed, then after ≈ what a subscription covered. — means no price is known";
+/// A cost cell for tokens no price is known for.
+const NO_COST: &str = "—";
 const TIP_BILLED: &str = "Billed at API list prices";
 const TIP_COVERED: &str = "What a subscription covered, at API list prices. Nothing was billed";
 const TIP_USED: &str = "Share of this window's quota used, as the provider reports it";
@@ -132,8 +134,9 @@ const TIP_QUOTA: &str = "The usage limits of the account in use, as the provider
 const TIP_REFRESH_AGE: &str = "Asks the provider for its usage limits again\nClick";
 const TIP_PROVIDER_ACCOUNTS: &str = "Where each of this provider's accounts stands as of its latest reading. /providers manages them";
 const TIP_PURPOSE: &str = "Why Caudra called the model: chat is the conversation, the rest is work Caudra did on your behalf";
-const TIP_PER_PROVIDER_ACCOUNT: &str =
-    "Turns recorded before Caudra tracked provider accounts have none and stay out of this list";
+const TIP_PER_PROVIDER_ACCOUNT: &str = "Spend by provider account. Spend recorded without an account, such as turns from before Caudra tracked accounts, shows as no account recorded. caudra usage merge can move it into an account";
+/// Stands in for the account of spend recorded before Caudra tracked one.
+const NO_ACCOUNT: &str = "no account recorded";
 const TIP_PER_PROJECT: &str = "Spend by repository. Worktrees and subdirectories count toward their repository, and the costliest worktrees are listed under it";
 const TIP_PER_WORKTREE: &str =
     "Spend by checkout of this repository: its main checkout and each linked worktree";
@@ -926,7 +929,53 @@ fn span_hit(
 struct BreakdownRow {
     label: String,
     usage: StoredTokenUsage,
-    spend: ModelSpend,
+    cost: RowCost,
+}
+
+/// A row's spend by who paid it, so a row that holds both payers shows both
+/// figures instead of one sum that hides the split.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RowCost {
+    billed: Option<f64>,
+    covered: Option<f64>,
+}
+
+impl RowCost {
+    fn recorded(usage: &StoredTokenUsage) -> Self {
+        Self {
+            billed: usage.cost,
+            covered: usage.subscription_cost,
+        }
+    }
+
+    /// What the turns recorded, or else `spend`, the estimate, under the
+    /// payer it names.
+    fn of(usage: &StoredTokenUsage, spend: ModelSpend) -> Self {
+        if usage.cost.is_some() || usage.subscription_cost.is_some() {
+            return Self::recorded(usage);
+        }
+        match spend.billing {
+            Billing::Api => Self {
+                billed: spend.usd,
+                covered: None,
+            },
+            Billing::Subscription => Self {
+                billed: None,
+                covered: spend.usd,
+            },
+        }
+    }
+
+    fn total(&self) -> Option<f64> {
+        let mut total = self.billed;
+        add_cost(&mut total, self.covered);
+        total
+    }
+
+    fn add(&mut self, other: &Self) {
+        add_cost(&mut self.billed, other.billed);
+        add_cost(&mut self.covered, other.covered);
+    }
 }
 
 impl BreakdownRow {
@@ -950,7 +999,7 @@ fn model_rows(ctx: &UsageModalContext) -> Vec<BreakdownRow> {
         .map(|(id, usage)| BreakdownRow {
             label: id.clone(),
             usage: *usage,
-            spend: model_cost(id, usage, ctx.model, ctx.fast),
+            cost: RowCost::of(usage, model_cost(id, usage, ctx.model, ctx.fast)),
         })
         .collect()
 }
@@ -970,17 +1019,12 @@ fn provider_rows(models: &[BreakdownRow], fallback: &str) -> Vec<BreakdownRow> {
         match folded.iter_mut().find(|row| row.label == provider) {
             Some(row) => {
                 row.usage += model.usage;
-                add_cost(&mut row.spend.usd, model.spend.usd);
-                // Any invoiced member makes the figure partly a bill, so the
-                // row must not wear the mark that says nobody was charged.
-                if !model.spend.billing.is_subscription() {
-                    row.spend.billing = Billing::Api;
-                }
+                row.cost.add(&model.cost);
             }
             None => folded.push(BreakdownRow {
                 label: provider.to_owned(),
                 usage: model.usage,
-                spend: model.spend,
+                cost: model.cost.clone(),
             }),
         }
     }
@@ -997,14 +1041,14 @@ fn purpose_rows(by_purpose: &HashMap<String, StoredTokenUsage>) -> Vec<Breakdown
         .map(|(purpose, usage)| BreakdownRow {
             label: purpose.clone(),
             usage: *usage,
-            spend: ModelSpend::recorded(usage).unwrap_or_default(),
+            cost: RowCost::recorded(usage),
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.spend
-            .usd
+        b.cost
+            .total()
             .unwrap_or(0.0)
-            .total_cmp(&a.spend.usd.unwrap_or(0.0))
+            .total_cmp(&a.cost.total().unwrap_or(0.0))
             .then_with(|| b.usage.total().cmp(&a.usage.total()))
             .then_with(|| a.label.cmp(&b.label))
     });
@@ -1111,7 +1155,15 @@ fn provider_entries<'a>(
         .flat_map(|slice| {
             let label = match slice.label.split_once('/') {
                 Some((slug, account)) => {
-                    format!("{} · {account}", usage_provider_name(slug, providers))
+                    let account = if account.is_empty() {
+                        NO_ACCOUNT
+                    } else {
+                        account
+                    };
+                    format!(
+                        "{}{NOTE_SEPARATOR}{account}",
+                        usage_provider_name(slug, providers)
+                    )
                 }
                 None => usage_provider_name(&slice.label, providers),
             };
@@ -1477,10 +1529,10 @@ fn slice_rows(rows: &[SliceRow], fg: Style, dim: Style) -> Content {
             [
                 table_tokens(slice.tokens),
                 slice.turns.to_string(),
-                table_cost(
-                    Some(slice.priced()),
-                    slice.cost == 0.0 && slice.subscription_cost > 0.0,
-                ),
+                table_cost(&RowCost {
+                    billed: Some(slice.cost),
+                    covered: Some(slice.subscription_cost),
+                }),
             ]
         })
         .collect();
@@ -1512,20 +1564,10 @@ fn slice_rows(rows: &[SliceRow], fg: Style, dim: Style) -> Content {
             )
             .push(gap())
             .tipped(Span::styled(format!("{turns:>turns_w$}"), dim), TIP_TURNS)
-            .push(gap())
-            // A slice can hold both payers, so the column shows what the
-            // work was worth and marks it when none of it was billed.
-            .tipped(
-                Span::styled(
-                    format!("{cost:>cost_w$}"),
-                    if slice.cost == 0.0 && slice.subscription_cost > 0.0 {
-                        dim
-                    } else {
-                        fg
-                    },
-                ),
-                TIP_COST,
-            );
+            .push(gap());
+        for span in cost_spans(cost, cost_w, fg, dim) {
+            line.tipped(span, TIP_COST);
+        }
         lines.push_tipped(line);
         if row.more > 0 {
             lines.push_tipped(tipped_note(
@@ -1775,13 +1817,33 @@ fn integer_digits(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
-fn table_cost(cost: Option<f64>, subscription: bool) -> String {
-    match cost {
-        Some(cost) => {
-            let mark = if subscription { NOT_BILLED_MARK } else { "" };
-            format!("{mark}{cost:.3}")
+/// The bill, then what a subscription covered after [`NOT_BILLED_MARK`], as
+/// [`spend_lines`] puts them; each only when the row has it.
+fn table_cost(cost: &RowCost) -> String {
+    let billed = cost.billed.filter(|billed| *billed > 0.0);
+    match (billed, covered_spend(cost.covered)) {
+        (Some(billed), Some(covered)) => {
+            format!("{billed:.3} {NOT_BILLED_MARK}{covered:.3}")
         }
-        None => "—".to_owned(),
+        (_, Some(covered)) => format!("{NOT_BILLED_MARK}{covered:.3}"),
+        _ => cost
+            .total()
+            .map_or_else(|| NO_COST.to_owned(), |total| format!("{total:.3}")),
+    }
+}
+
+/// A [`table_cost`] cell right-aligned to `width`. What a subscription
+/// covered is dim, as is a cell with no price at all.
+fn cost_spans(cell: &str, width: usize, fg: Style, dim: Style) -> Vec<Span<'static>> {
+    let padded = format!("{cell:>width$}");
+    match padded.split_once(NOT_BILLED_MARK) {
+        Some((billed, covered)) if !billed.trim().is_empty() => vec![
+            Span::styled(billed.to_owned(), fg),
+            Span::styled(format!("{NOT_BILLED_MARK}{covered}"), dim),
+        ],
+        Some(_) => vec![Span::styled(padded, dim)],
+        None if cell == NO_COST => vec![Span::styled(padded, dim)],
+        None => vec![Span::styled(padded, fg)],
     }
 }
 
@@ -1802,7 +1864,7 @@ fn breakdown_cells(row: &BreakdownRow) -> [String; 6] {
         table_tokens(usage.cache_read),
         table_tokens(usage.cache_creation),
         table_tokens(usage.total()),
-        table_cost(row.spend.usd, row.spend.billing.is_subscription()),
+        table_cost(&row.cost),
     ]
 }
 
@@ -1850,7 +1912,7 @@ fn model_row(
     let [input_w, output_w, read_w, write_w, total_w, cost_w] = *widths;
     let num = |text: &str, width: usize| Span::styled(format!("{text:>width$}"), fg);
     let gap = || Span::raw(" ".repeat(COL_GAP));
-    vec![
+    let mut spans = vec![
         Span::raw(PREFIX),
         Span::styled(format!("{:<model_w$}", row.label), fg),
         gap(),
@@ -1869,11 +1931,9 @@ fn model_row(
             fg,
         ),
         gap(),
-        Span::styled(
-            format!("{cost:>cost_w$}"),
-            if row.spend.usd.is_some() { fg } else { dim },
-        ),
-    ]
+    ];
+    spans.extend(cost_spans(cost, cost_w, fg, dim));
+    spans
 }
 
 impl crate::components::Overlay for UsageModal {
@@ -2137,7 +2197,6 @@ mod tests {
     const ONE_MILLION: u64 = 1_000_000;
     const ONE_MILLION_TEXT: &str = "1m";
     const UNKNOWN_MODEL: &str = "a-model-no-table-has-ever-heard-of";
-    const NO_COST_TEXT: &str = "—";
     const ALL_BUCKETS: StoredTokenUsage = StoredTokenUsage {
         input: 101,
         output: 37,
@@ -2235,7 +2294,7 @@ mod tests {
         (Some(120.646), true, "\u{2248}120.646"),
         (Some(219.226), true, "\u{2248}219.226"),
         (Some(0.400), false, "0.400"),
-        (None, false, NO_COST_TEXT),
+        (None, false, NO_COST),
         (Some(0.002), true, "\u{2248}0.002"),
         (Some(999.9996), false, "1000.000"),
     ];
@@ -2245,6 +2304,14 @@ mod tests {
     const SHADOW_LABELLED: &str = "a shadow row must say it is an estimate";
     const OUTCOMES_LISTED: &str = "each row lists how its episodes ended";
     const UNCALIBRATED_SHOWN: &str = "savings left out of the estimate are named, not dropped";
+    const BILLED: f64 = 20.916;
+    const COVERED: f64 = 18855.684;
+    const SMALL_BILLED: f64 = 0.4;
+    const BILLED_TEXT: &str = "20.916";
+    const COVERED_TEXT: &str = "\u{2248}18855.684";
+    const MIXED_BILLED_TEXT: &str = "20.916 ";
+    const MIXED_COST: &str = "20.916 \u{2248}18855.684";
+    const FREE_TEXT: &str = "0.000";
 
     fn warming_summary() -> WarmingSummary {
         let totals = |outcomes: &[(EpisodeOutcome, u64)], uncalibrated_cost| WarmingTotals {
@@ -2342,10 +2409,13 @@ mod tests {
                     cache_creation: tokens,
                     ..StoredTokenUsage::default()
                 },
-                spend: ModelSpend {
-                    usd: cost,
-                    billing: Billing::from_oauth(subscription),
-                },
+                cost: RowCost::of(
+                    &StoredTokenUsage::default(),
+                    ModelSpend {
+                        usd: cost,
+                        billing: Billing::from_oauth(subscription),
+                    },
+                ),
             })
             .collect();
         if providers {
@@ -2476,7 +2546,115 @@ mod tests {
             [format!("{PREFIX}... and {HIDDEN_ROWS} more")]
         );
         if mixed {
-            assert_eq!(visible[0].spans[9].content.trim(), "4.690");
+            let first = &line_texts(&visible[..1])[0];
+            assert!(
+                first.ends_with(&format!(
+                    "{RECORDED_COST:.3} {NOT_BILLED_MARK}{SUBSCRIPTION_COST:.3}"
+                )),
+                "{first}"
+            );
+        }
+    }
+
+    fn billed_and_covered(billed: f64, covered: f64) -> RowCost {
+        RowCost {
+            billed: Some(billed),
+            covered: Some(covered),
+        }
+    }
+
+    #[test_case(billed_and_covered(BILLED, 0.0), BILLED_TEXT ; "pure_billed")]
+    #[test_case(billed_and_covered(0.0, COVERED), COVERED_TEXT ; "pure_covered")]
+    #[test_case(billed_and_covered(BILLED, COVERED), MIXED_COST ; "mixed")]
+    #[test_case(billed_and_covered(0.0, 0.0), FREE_TEXT ; "free")]
+    #[test_case(RowCost::default(), NO_COST ; "unpriced")]
+    fn a_cost_cell_shows_the_bill_then_what_a_subscription_covered(cost: RowCost, expected: &str) {
+        assert_eq!(table_cost(&cost), expected);
+    }
+
+    #[test_case(BILLED_TEXT, &[(BILLED_TEXT, false)] ; "pure_billed")]
+    #[test_case(COVERED_TEXT, &[(COVERED_TEXT, true)] ; "pure_covered")]
+    #[test_case(MIXED_COST, &[(MIXED_BILLED_TEXT, false), (COVERED_TEXT, true)] ; "mixed")]
+    #[test_case(NO_COST, &[(NO_COST, true)] ; "unpriced")]
+    fn a_cost_cell_dims_only_what_a_subscription_covered(cell: &str, expected: &[(&str, bool)]) {
+        let theme = crate::theme::current();
+        let fg = Style::new().fg(theme.foreground);
+        let width = MIXED_COST.chars().count();
+
+        let spans = cost_spans(cell, width, fg, theme.status_dim);
+
+        assert_eq!(spans.iter().map(Span::width).sum::<usize>(), width);
+        let parts: Vec<_> = spans
+            .iter()
+            .map(|span| (span.content.trim_start(), span.style == theme.status_dim))
+            .collect();
+        assert_eq!(parts, expected);
+    }
+
+    /// Where the last decimal point sits counted from the end of `text`.
+    fn decimal_tail(text: &str) -> Option<usize> {
+        text.rfind('.').map(|dot| text[dot..].chars().count())
+    }
+
+    #[test_case(false ; "lifetime")]
+    #[test_case(true ; "session_per_provider")]
+    fn a_mixed_row_keeps_the_cost_column_aligned(session: bool) {
+        let theme = crate::theme::current();
+        let fg = Style::new().fg(theme.foreground);
+        let costs = [
+            (BILLED, 0.0),
+            (0.0, COVERED),
+            (BILLED, COVERED),
+            (SMALL_BILLED, 0.0),
+        ];
+        let texts = if session {
+            let models: Vec<_> = costs
+                .iter()
+                .enumerate()
+                .map(|(index, &(billed, covered))| BreakdownRow {
+                    label: format!("provider-{index}/model"),
+                    usage: StoredTokenUsage::default(),
+                    cost: billed_and_covered(billed, covered),
+                })
+                .collect();
+            let lines = breakdown_table(
+                PROVIDER_HEADING,
+                PROVIDER_COLUMN,
+                &provider_rows(&models, FOREIGN_PROVIDER),
+                &theme,
+            )
+            .lines;
+            line_texts(&lines[TABLE_HEADER..])
+        } else {
+            let slices: Vec<_> = costs
+                .iter()
+                .map(|&(cost, subscription_cost)| UsageSlice {
+                    cost,
+                    subscription_cost,
+                    ..slice(LIFETIME_MODEL, 0.0)
+                })
+                .collect();
+            line_texts(&slice_rows(&entries(&slices), fg, theme.status_dim).lines)
+        };
+
+        assert!(
+            texts.iter().any(|text| text.ends_with(MIXED_COST)),
+            "{texts:#?}"
+        );
+        let width = texts[0].chars().count();
+        for text in &texts {
+            assert_eq!(
+                text.chars().count(),
+                width,
+                "{DECIMAL_ALIGNMENT}: {texts:#?}"
+            );
+            if !session || text != &texts[0] {
+                assert_eq!(
+                    decimal_tail(text),
+                    Some(COST_DECIMAL_TAIL),
+                    "{DECIMAL_ALIGNMENT}: {texts:#?}"
+                );
+            }
         }
     }
 
@@ -2574,6 +2752,19 @@ mod tests {
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect()
+    }
+
+    #[test_case("anthropic/work", "work" ; "an_account_by_its_name")]
+    #[test_case("anthropic/", NO_ACCOUNT ; "spend_with_no_account_as_none_recorded")]
+    fn a_provider_account_row_reads_as_its_provider_and_account(label: &str, account: &str) {
+        let slices = [slice(label, RECORDED_COST)];
+
+        let rows = provider_entries(&slices, &ProvidersConfig::default());
+
+        assert_eq!(
+            rows[0].label,
+            format!("{}{NOTE_SEPARATOR}{account}", named("anthropic"))
+        );
     }
 
     #[test]
@@ -3205,8 +3396,8 @@ mod tests {
         assert_eq!(models.len(), if legacy { 3 } else { 2 });
         for row in &models {
             assert_eq!(row.usage, by_model[&row.label]);
-            assert_eq!(row.spend.usd, row.usage.cost);
-            assert_eq!(row.spend.billing, Billing::Api);
+            assert_eq!(row.cost, RowCost::recorded(&row.usage));
+            assert_eq!(row.cost.covered, None);
         }
 
         let providers = provider_rows(&models, &model.provider);
@@ -3227,8 +3418,13 @@ mod tests {
                 no_cost_estimate: true,
             }
         );
-        assert_eq!(openai.spend.usd, Some(2.0 * RECORDED_COST));
-        assert_eq!(openai.spend.billing, Billing::Api);
+        assert_eq!(
+            openai.cost,
+            RowCost {
+                billed: Some(2.0 * RECORDED_COST),
+                covered: None,
+            }
+        );
         let historical = providers.iter().find(|row| row.label == DECISION_PURPOSE);
         assert_eq!(
             historical.map(|row| row.usage),
@@ -3242,8 +3438,8 @@ mod tests {
             .find(|row| row.label == DECISION_PURPOSE)
             .unwrap();
         assert_eq!(decision.usage, decision_usage);
-        assert_eq!(decision.spend.usd, decision_usage.cost);
-        assert_eq!(decision.spend.billing, Billing::Api);
+        assert_eq!(decision.cost, RowCost::recorded(&decision_usage));
+        assert_eq!(decision.cost.covered, None);
         let chat = purposes
             .iter()
             .find(|row| row.label == CHAT_PURPOSE)
@@ -3705,7 +3901,7 @@ mod tests {
         assert!(!recorded_row.contains(REPRICED_TEXT), "{recorded_row}");
 
         let unknown_row = row(UNKNOWN_MODEL);
-        assert!(unknown_row.contains(NO_COST_TEXT), "{unknown_row}");
+        assert!(unknown_row.contains(NO_COST), "{unknown_row}");
         assert!(!unknown_row.contains(REPRICED_TEXT), "{unknown_row}");
     }
 

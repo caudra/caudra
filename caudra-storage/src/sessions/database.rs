@@ -9124,8 +9124,12 @@ fn replace_auxiliary<M, U, T>(
             ],
         )?;
     }
-    let usage_by_model =
-        current_model_usage(transaction, session.created_at, &session.usage_by_model)?;
+    let usage_by_model = current_model_usage(
+        transaction,
+        session.id,
+        session.created_at,
+        &session.usage_by_model,
+    )?;
     replace_usage(transaction, &MODEL_USAGE, session.id, &usage_by_model)?;
     replace_usage(
         transaction,

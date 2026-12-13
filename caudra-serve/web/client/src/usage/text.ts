@@ -36,14 +36,19 @@ export const SHOW_FEWER = "Show fewer"
 export const showAll = (count: number) => `Show all ${count}`
 export const removeFilter = (name: string, value: string) => `Remove filter ${name} ${value}`
 
-/** A provider key by the provider's name, and a provider account key as the name and the account. Every other key,
- * and a provider `names` does not know, stays as the ledger keyed it. */
+/** What a provider's usage from before Caudra tracked accounts is filed under, as `provider/` with no account. */
+export const NO_ACCOUNT = "no account recorded"
+
+/** A provider key by the provider's name, and a provider account key as the name and the account, or as
+ * {@link NO_ACCOUNT} when the key has none. Every other key, and a provider `names` does not know, stays as the ledger
+ * keyed it. */
 export function providerKeyLabel(label: string, dimension: BreakdownKey | ChartSplit, names: ProviderNames): string {
   if (dimension === "provider") return names[label] ?? label
   if (dimension !== "provider_account" && dimension !== "model") return label
   const at = label.indexOf("/")
   const prefix = label.slice(0, at)
   const name = names[prefix]
+  if (dimension === "provider_account" && at > 0 && at === label.length - 1) return `${name ?? prefix} · ${NO_ACCOUNT}`
   // A model keeps its provider's slug, and only an endpoint's model, filed under `<class>:<name>`, takes its name.
   if (at < 0 || name === undefined || (dimension === "model" && !prefix.includes(ENDPOINT_SEPARATOR))) return label
   return `${name} · ${label.slice(at + 1)}`

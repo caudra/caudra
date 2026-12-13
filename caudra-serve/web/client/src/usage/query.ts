@@ -1,7 +1,7 @@
 import { z } from "zod"
 
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { DIMENSIONS, SPLITS, type Split, type Step, type UsageFilters, type UsageParams } from "@/usage/api"
+import { ACCOUNT_SEPARATOR, DIMENSIONS, SPLITS, type Split, type Step, type UsageFilters, type UsageParams } from "@/usage/api"
 import { addSteps, monthsBefore, MS_PER_SECOND, startOf } from "@/usage/calendar"
 
 const MONTHS_PER_YEAR = 12
@@ -134,12 +134,12 @@ export function available(dimension: ChartSplit, aggregate: boolean, project?: s
 }
 
 /** The change of the address that filters by a breakdown row or a series key of `dimension`: its label, and on the
- * server page a project's own node too. Null where nothing filters by it, as a key with no label, which usage with
- * no recorded account has. */
+ * server page a project's own node too. Null where nothing filters by it: a key with no label, or a provider's
+ * account row of usage with no account recorded, `provider/`. */
 export function pickFilter(dimension: ChartSplit, key: { label: string; node: NodeId | null; project?: string }, aggregate: boolean): Partial<UsageSearch> | null {
   if (dimension === "token_type" || !available(dimension, aggregate, key.project)) return null
   if (dimension === "node") return key.node === null ? null : { node: [key.node] }
-  if (key.label === "") return null
+  if (key.label === "" || (dimension === "provider_account" && key.label.endsWith(ACCOUNT_SEPARATOR))) return null
   const node = aggregate && key.node !== null ? { node: [key.node] } : {}
   if (dimension === "project") return { project: key.label, worktree: undefined, ...node }
   if (dimension === "worktree") return key.project ? { project: key.project, worktree: key.label, ...node } : null

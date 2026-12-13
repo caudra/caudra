@@ -4,18 +4,26 @@
 //! A merge first copies every row it changes, as it was, to a backup under
 //! `backups/usage-merge/`, from which [`undo_usage_merge`] puts them back
 //! while nothing has changed those rows since.
+//!
+//! A provider's usage with no account recorded, such as the spend of turns
+//! from before Caudra tracked provider accounts, merges into one of that
+//! provider's accounts. A merge with a [`UsageCutoff`] moves only the usage
+//! recorded before it.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use jiff::Timestamp;
+use jiff::fmt::strtime;
+use jiff::tz::TimeZone;
 use rusqlite::types::Value;
 use rusqlite::{Connection, Transaction, params, params_from_iter};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::backups::{
@@ -24,17 +32,24 @@ use crate::backups::{
     usage_merge_backups,
 };
 use crate::endpoint_usage::{
-    ENDPOINT_SEPARATOR, EndpointOwner, UsageClass, endpoints_counted_under, merge_model_usage,
+    ENDPOINT_SEPARATOR, EndpointOwner, MODEL_USAGE_SUMS, UsageClass, endpoints_counted_under,
 };
-use crate::provider_accounts::{merge_usage, validate_provider_slug};
+use crate::id::SessionId;
+use crate::provider_accounts::{LEDGER_SUMS, validate_provider_slug};
 use crate::provider_rename::{ProviderRenames, RENAMED, delete_state, read_state, write_state};
 use crate::sessions::{SessionDatabase, SessionError, StoredTokenUsage};
 use crate::state::StateKey;
+use crate::usage_ledger::BUCKET_SECONDS;
 use crate::{StateClass, StateDir, StorageError, now_epoch};
 
 const MERGE_OPERATION: &str = "usage_merge";
 const UNDO_OPERATION: &str = "usage_merge_undo";
-const BACKUP_VERSION: u32 = 2;
+/// Version 3 added the cutoff. An undo restores either.
+const BACKUP_VERSION: u32 = 3;
+const RESTORED_BACKUP_VERSIONS: RangeInclusive<u32> = 2..=BACKUP_VERSION;
+/// A cutoff written as a date alone, which means its midnight UTC.
+const CUTOFF_DATE_FORMAT: &str = "%Y-%m-%d";
+const NO_ACCOUNT: &str = "with no account recorded";
 /// Between the provider or endpoint and the model in a session's per-model
 /// usage, as in `anthropic/claude`.
 const MODEL_SEPARATOR: char = '/';
@@ -56,6 +71,15 @@ pub(crate) const MOVED_MODELS: StateKey = StateKey {
     name: "usage.moved_models",
     class: StateClass::Persistent,
 };
+/// Each merge before a time that moved the per-model spend of some sessions,
+/// which those sessions alone save their spend through. Kept apart from
+/// [`MOVED_MODELS`] so a build that reads no session list never applies one
+/// to every session.
+const MOVED_SESSION_MODELS: StateKey = StateKey {
+    name: "usage.moved_session_models",
+    class: StateClass::Persistent,
+};
+const NANOS_PER_MILLI: i32 = 1_000_000;
 
 /// What recorded usage is filed under, written as `PROVIDER`,
 /// `PROVIDER:ACCOUNT`, or `decisions:NAME`, `embeddings:NAME` or
@@ -150,6 +174,76 @@ impl fmt::Display for UsageSubject {
     }
 }
 
+/// Whether `from` and `into` name a provider and one of its accounts, the
+/// merge of the provider's usage with no account recorded into that account.
+fn of_no_account(from: &UsageSubject, into: &UsageSubject) -> bool {
+    matches!(
+        (from, into),
+        (UsageSubject::Provider(provider), UsageSubject::ProviderAccount { provider: owner, .. })
+            if provider == owner
+    )
+}
+
+/// The time before which a merge moves recorded usage, written as RFC 3339,
+/// such as `2026-06-01T12:00:00Z`, or as a date, such as `2026-06-01`, which
+/// means its midnight UTC. Shown as RFC 3339.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageCutoff(Timestamp);
+
+impl UsageCutoff {
+    /// The whole seconds up to the cutoff, which an hour that starts this
+    /// many seconds before it ends no later than.
+    fn seconds(&self) -> i64 {
+        self.0.as_second()
+    }
+
+    /// The first whole `unit` not before the cutoff, so a time counted in
+    /// `unit` is before the cutoff exactly when it is below this.
+    fn exclusive(&self, unit: TimeUnit) -> i64 {
+        let nanos = self.0.subsec_nanosecond();
+        let (whole, part) = match unit {
+            TimeUnit::Seconds => (self.0.as_second(), nanos),
+            TimeUnit::Milliseconds => (self.0.as_millisecond(), nanos % NANOS_PER_MILLI),
+        };
+        whole + i64::from(part > 0)
+    }
+}
+
+impl FromStr for UsageCutoff {
+    type Err = UsageMergeError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if let Ok(at) = text.parse::<Timestamp>() {
+            return Ok(Self(at));
+        }
+        strtime::parse(CUTOFF_DATE_FORMAT, text)
+            .and_then(|parsed| parsed.to_date())
+            .and_then(|date| date.to_zoned_datetime(TimeZone::UTC))
+            .map(|midnight| Self(midnight.timestamp()))
+            .map_err(|_| UsageMergeError::Cutoff(text.to_owned()))
+    }
+}
+
+impl fmt::Display for UsageCutoff {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Serialize for UsageCutoff {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageCutoff {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UsageMergeError {
     #[error(
@@ -157,7 +251,7 @@ pub enum UsageMergeError {
     )]
     Subject(String),
     #[error(
-        "{from} is a {from_kind} and {into} a {into_kind}: usage merges only into a name of the same kind"
+        "{from} is a {from_kind} and {into} a {into_kind}: usage merges only into a name of the same kind, or from a provider into one of its own accounts"
     )]
     Kinds {
         from: String,
@@ -169,6 +263,18 @@ pub enum UsageMergeError {
         "{from} and {into} are accounts of different providers: an account's usage merges only into another account of its provider"
     )]
     Providers { from: String, into: String },
+    #[error(
+        "{into} is not an account of {from}: a provider's usage with no account recorded merges only into one of that provider's accounts"
+    )]
+    ForeignAccount { from: String, into: String },
+    #[error(
+        "`{0}` is not a time: give one in RFC 3339, such as 2026-06-01T12:00:00Z, or a date, such as 2026-06-01, which means its midnight UTC"
+    )]
+    Cutoff(String),
+    #[error(
+        "{0} is later than now: a merge before a time moves only usage recorded already, so give a time no later than now"
+    )]
+    LaterCutoff(UsageCutoff),
     #[error("{0} cannot merge into itself")]
     Same(String),
     #[error("no usage is recorded under {0}")]
@@ -206,6 +312,7 @@ pub struct UsageMerge {
     from: UsageSubject,
     into: UsageSubject,
     model: Option<String>,
+    before: Option<UsageCutoff>,
     /// For an account merge, the endpoints whose spend counts under the
     /// account's provider, whose spend on the account moves too.
     linked: Vec<String>,
@@ -227,6 +334,11 @@ pub struct UsageMerged {
     pub from: String,
     pub into: String,
     pub model: Option<String>,
+    /// Whether only the provider's usage with no account recorded moves, or
+    /// for an undo, moves back.
+    pub no_account: bool,
+    /// The time the merge moves only the usage recorded before.
+    pub before: Option<UsageCutoff>,
     /// Each table with rows to move, in the order the merge moves them.
     pub tables: Vec<TableMoved>,
     /// Where the rows the merge changed were copied first, `None` for a dry
@@ -242,7 +354,9 @@ impl UsageMerged {
 
 impl UsageMerge {
     /// Refuses a merge between names of different kinds, between accounts
-    /// of different providers, and of a name into itself.
+    /// of different providers, and of a name into itself. A provider merges
+    /// into one of its own accounts, which moves only its usage with no
+    /// account recorded.
     pub fn new(
         from: UsageSubject,
         into: UsageSubject,
@@ -251,7 +365,15 @@ impl UsageMerge {
         if from == into {
             return Err(UsageMergeError::Same(from.to_string()));
         }
-        if from.kind() != into.kind() {
+        if let (UsageSubject::Provider(_), UsageSubject::ProviderAccount { .. }) = (&from, &into)
+            && !of_no_account(&from, &into)
+        {
+            return Err(UsageMergeError::ForeignAccount {
+                from: from.to_string(),
+                into: into.to_string(),
+            });
+        }
+        if from.kind() != into.kind() && !of_no_account(&from, &into) {
             return Err(UsageMergeError::Kinds {
                 from: from.to_string(),
                 from_kind: from.kind(),
@@ -277,8 +399,38 @@ impl UsageMerge {
             from,
             into,
             model: model.filter(|model| !model.is_empty()),
+            before: None,
             linked: Vec::new(),
         })
+    }
+
+    /// Moves only the usage recorded before `before`, refusing a time later
+    /// than now: in each table, the rows recorded wholly before it. A
+    /// session's spend moves as a whole once its last save is, a ledger hour
+    /// once it ended, and a task with its turns once it closed. A table that
+    /// holds a name's latest reading rather than its history, the quota
+    /// health of an account, stays as it is.
+    pub fn recorded_before(mut self, before: Option<UsageCutoff>) -> Result<Self, UsageMergeError> {
+        if let Some(before) = before.as_ref().filter(|before| before.0 > Timestamp::now()) {
+            return Err(UsageMergeError::LaterCutoff(before.clone()));
+        }
+        self.before = before;
+        Ok(self)
+    }
+
+    fn no_account(&self) -> bool {
+        of_no_account(&self.from, &self.into)
+    }
+
+    /// The tables this merge has rows in, each with the columns that name
+    /// them. A provider's usage with no account recorded moves in the
+    /// ledger and the cache warming episodes alone: account switches and
+    /// quota readings tell of accounts, not of spend.
+    fn tables(&self) -> &'static [(&'static Table, Binding)] {
+        if self.no_account() {
+            return &NO_ACCOUNT_TABLES;
+        }
+        self.from.tables()
     }
 
     /// For an account merge, also moves the account's spend on each endpoint
@@ -343,8 +495,8 @@ impl UsageMerge {
                 };
                 self.apply(transaction, &planned)?;
                 let backup = self.backup(transaction, &planned)?;
-                if self.from.keys_session_models() {
-                    record_moved_models(transaction, self.moved_models())?;
+                if let Some(moved) = self.moved_models(&planned) {
+                    record_moved_models(transaction, moved)?;
                 }
                 let contents = serde_json::to_vec(&backup).map_err(StorageError::from)?;
                 let pending = back_up_usage_merge(dir, &contents, Timestamp::now())?;
@@ -368,6 +520,8 @@ impl UsageMerge {
             from = %merged.from,
             into = %merged.into,
             model = merged.model.as_deref(),
+            no_account = merged.no_account,
+            before = merged.before.as_ref().map(ToString::to_string),
             linked = ?self.linked,
             rows = merged.rows(),
             backup = ?merged.backup,
@@ -377,7 +531,13 @@ impl UsageMerge {
     }
 
     fn nothing(&self) -> UsageMergeError {
-        let from = self.from.to_string();
+        let mut from = self.from.to_string();
+        if self.no_account() {
+            let _ = write!(from, " {NO_ACCOUNT}");
+        }
+        if let Some(before) = &self.before {
+            let _ = write!(from, " before {before}");
+        }
         match &self.model {
             Some(model) => UsageMergeError::NothingOfModel {
                 from,
@@ -392,16 +552,38 @@ impl UsageMerge {
             linked: self.linked.clone(),
             ..subject.side()
         };
-        (side(&self.from), side(&self.into))
+        let mut from = side(&self.from);
+        if self.no_account() {
+            from.account = Some(String::new());
+        }
+        (from, side(&self.into))
     }
 
-    fn moved_models(&self) -> MovedModels {
-        MovedModels {
+    /// What sessions still running save their spend through, so a save of
+    /// per-model keys the merge moved puts the spend where it went. A merge
+    /// before a time moves the spend of the sessions it names alone, so only
+    /// they do. `None` when no session's per-model spend moved.
+    fn moved_models(&self, planned: &[Planned]) -> Option<MovedModels> {
+        if !self.into.keys_session_models() {
+            return None;
+        }
+        let sessions = match self.before {
+            Some(_) => {
+                let sessions = moved_sessions(planned.iter().map(|step| (step.table, &step.rows)));
+                if sessions.is_empty() {
+                    return None;
+                }
+                Some(sessions)
+            }
+            None => None,
+        };
+        Some(MovedModels {
             from: self.from.side().provider,
             into: self.into.side().provider,
             model: self.model.clone(),
             at: now_epoch(),
-        }
+            sessions,
+        })
     }
 
     fn planned(
@@ -409,13 +591,14 @@ impl UsageMerge {
         connection: &Connection,
     ) -> Result<Result<Vec<Planned>, UsageMergeError>, SessionError> {
         let (from, into) = self.sides();
-        let model = self.model.as_deref();
         let mut planned = Vec::new();
-        for &(table, binding) in self.from.tables() {
-            if model.is_some() && !table.model {
+        for &(table, binding) in self.tables() {
+            if (self.model.is_some() && !table.model)
+                || (self.before.is_some() && table.recorded.is_none())
+            {
                 continue;
             }
-            let (selection, values) = selection(binding, &from, model);
+            let (selection, values) = self.selection(table, binding, &from);
             let rows = read(
                 connection,
                 &format!("SELECT * FROM {} WHERE {selection}", table.name),
@@ -425,7 +608,7 @@ impl UsageMerge {
                 continue;
             }
             let landed = match table.fold {
-                Fold::Sum(_) => landed(connection, table, binding, &rows, &from, &into, model)?,
+                Fold::Sum(_) => self.landed(connection, table, binding, &rows, &from, &into)?,
                 Fold::Relabel | Fold::Drop => Vec::new(),
             };
             planned.push(Planned {
@@ -447,12 +630,37 @@ impl UsageMerge {
         planned: &[Planned],
     ) -> Result<(), SessionError> {
         let (from, into) = self.sides();
-        let model = self.model.as_deref();
         for step in planned {
-            let (selection, mut values) = selection(step.binding, &from, model);
+            let (selection, mut values) = self.selection(step.table, step.binding, &from);
             match step.table.fold {
-                Fold::Sum(merge) => {
-                    merge(transaction, &from, &into, model)?;
+                Fold::Sum(sums) => {
+                    let columns = columns(transaction, step.table.name)?;
+                    let mut set = Vec::new();
+                    let moved = columns
+                        .iter()
+                        .map(|column| {
+                            let (expression, mut renamed) =
+                                renamed_column(step.binding, column, &from, &into);
+                            set.append(&mut renamed);
+                            expression
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    set.extend(values.iter().cloned());
+                    transaction.execute(
+                        &format!(
+                            "INSERT INTO {name} ({columns}) SELECT {moved} FROM {name} \
+                             WHERE {selection} ON CONFLICT ({key}) DO UPDATE SET {sums}",
+                            name = step.table.name,
+                            columns = columns.join(", "),
+                            key = step.table.key.join(", "),
+                        ),
+                        params_from_iter(set),
+                    )?;
+                    transaction.execute(
+                        &format!("DELETE FROM {} WHERE {selection}", step.table.name),
+                        params_from_iter(values),
+                    )?;
                 }
                 Fold::Relabel => {
                     let (assignments, mut set) = relabel(step.binding, &from, &into);
@@ -508,6 +716,7 @@ impl UsageMerge {
             from: self.from.to_string(),
             into: self.into.to_string(),
             model: self.model.clone(),
+            before: self.before.clone(),
             tables,
         })
     }
@@ -517,12 +726,73 @@ impl UsageMerge {
             from: self.from.to_string(),
             into: self.into.to_string(),
             model: self.model.clone(),
+            no_account: self.no_account(),
+            before: self.before.clone(),
             tables: planned
                 .iter()
                 .map(|step| moved(step.table, &step.rows))
                 .collect(),
             backup,
         }
+    }
+
+    fn selection(&self, table: &Table, binding: Binding, from: &Side) -> (String, Vec<Value>) {
+        selection(
+            table,
+            binding,
+            from,
+            self.model.as_deref(),
+            self.before.as_ref(),
+        )
+    }
+
+    /// The key of every row the moved `rows` land on, with that row as it
+    /// was before the merge, `None` where there was none, read in one query.
+    fn landed(
+        &self,
+        connection: &Connection,
+        table: &Table,
+        binding: Binding,
+        rows: &Rows,
+        from: &Side,
+        into: &Side,
+    ) -> Result<Vec<Landed>, SessionError> {
+        let mut values = Vec::new();
+        let landing = table
+            .key
+            .iter()
+            .map(|column| {
+                let (expression, mut renamed) = renamed_column(binding, column, from, into);
+                values.append(&mut renamed);
+                format!("{expression} AS {column}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (selection, mut selected) = self.selection(table, binding, from);
+        values.append(&mut selected);
+        let found = read(
+            connection,
+            &format!(
+                "SELECT target.* FROM (SELECT DISTINCT {landing} FROM {name} WHERE {selection}) \
+                 AS landing JOIN {name} AS target ON {joined}",
+                name = table.name,
+                joined = joined(table, "target", "landing"),
+            ),
+            values,
+        )?;
+        let mut before: HashMap<String, Vec<Value>> = found
+            .rows
+            .iter()
+            .map(|row| (format!("{:?}", key(table, &found, row)), row.clone()))
+            .collect();
+        let mut landed = BTreeMap::new();
+        for row in &rows.rows {
+            let key = key(table, rows, &renamed(binding, rows, row, from, into));
+            landed
+                .entry(format!("{key:?}"))
+                .or_insert_with_key(|sorted| (key, before.remove(sorted)));
+        }
+        Ok(landed.into_values().collect())
     }
 }
 
@@ -543,10 +813,12 @@ pub fn undo_usage_merge(
     };
     let backup: Backup = serde_json::from_slice(&read_usage_merge_backup(&path)?)
         .map_err(|error| unreadable(error.to_string()))?;
-    if backup.version != BACKUP_VERSION {
+    if !RESTORED_BACKUP_VERSIONS.contains(&backup.version) {
         return Err(unreadable(format!(
-            "it has version {}, and this Caudra restores version {BACKUP_VERSION}",
-            backup.version
+            "it has version {}, and this Caudra restores versions {} to {}",
+            backup.version,
+            RESTORED_BACKUP_VERSIONS.start(),
+            RESTORED_BACKUP_VERSIONS.end()
         )));
     }
     let database = SessionDatabase::open_state(&dir.for_class(StateClass::Persistent))?;
@@ -574,7 +846,11 @@ pub fn undo_usage_merge(
             for (table, backed_up, rows) in &tables {
                 restore(transaction, table, backed_up, rows)?;
             }
-            forget_moved_models(transaction, &backup)?;
+            let sessions = backup
+                .before
+                .is_some()
+                .then(|| moved_sessions(tables.iter().map(|(table, _, rows)| (*table, rows))));
+            forget_moved_models(transaction, &backup, sessions)?;
             let restored = tables
                 .iter()
                 .map(|(table, _, rows)| moved(table, rows))
@@ -591,10 +867,16 @@ pub fn undo_usage_merge(
         changed_since = ?changed,
         "undid a usage merge"
     );
+    let no_account = match (backup.from.parse(), backup.into.parse()) {
+        (Ok(from), Ok(into)) => of_no_account(&from, &into),
+        _ => false,
+    };
     Ok(UsageMerged {
         from: backup.into,
         into: backup.from,
         model: backup.model,
+        no_account,
+        before: backup.before,
         tables: restored,
         backup: None,
     })
@@ -609,7 +891,7 @@ pub fn recorded_models(
         UsageSubject::ProviderAccount { .. } => Binding::Account,
         UsageSubject::Provider(_) | UsageSubject::Endpoint { .. } => Binding::Provider,
     };
-    let (selection, values) = selection(binding, &subject.side(), None);
+    let (selection, values) = selection(&LEDGER, binding, &subject.side(), None, None);
     let rows = read(
         database.connection(),
         &format!(
@@ -629,7 +911,8 @@ pub fn recorded_models(
 }
 
 /// One merge or endpoint rename that moved sessions' spend on `from`'s
-/// models, or on those `model` matches, to `into`'s, at `at` in seconds.
+/// models, or on those `model` matches, to `into`'s, at `at` in seconds:
+/// every session's, or with `sessions`, theirs alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MovedModels {
     pub(crate) from: String,
@@ -637,50 +920,99 @@ pub(crate) struct MovedModels {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
     pub(crate) at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sessions: Option<BTreeSet<SessionId>>,
+}
+
+/// The log a move of `sessions` alone, or of every session's spend, goes in.
+fn moved_models_log(sessions: Option<&BTreeSet<SessionId>>) -> StateKey {
+    match sessions {
+        Some(_) => MOVED_SESSION_MODELS,
+        None => MOVED_MODELS,
+    }
 }
 
 pub(crate) fn record_moved_models(
     transaction: &Transaction<'_>,
     moved: MovedModels,
 ) -> Result<(), SessionError> {
-    let mut log: Vec<MovedModels> = read_state(transaction, MOVED_MODELS)?.unwrap_or_default();
+    let key = moved_models_log(moved.sessions.as_ref());
+    let mut log: Vec<MovedModels> = read_state(transaction, key)?.unwrap_or_default();
     log.push(moved);
-    write_state(transaction, MOVED_MODELS, &log)
+    write_state(transaction, key, &log)
 }
 
-fn forget_moved_models(transaction: &Transaction<'_>, backup: &Backup) -> Result<(), SessionError> {
-    let mut log: Vec<MovedModels> = read_state(transaction, MOVED_MODELS)?.unwrap_or_default();
+/// Drops the latest move `backup`'s merge logged, of `sessions` alone when
+/// it moved theirs.
+fn forget_moved_models(
+    transaction: &Transaction<'_>,
+    backup: &Backup,
+    sessions: Option<BTreeSet<SessionId>>,
+) -> Result<(), SessionError> {
+    let key = moved_models_log(sessions.as_ref());
+    let mut log: Vec<MovedModels> = read_state(transaction, key)?.unwrap_or_default();
     let Some(index) = log.iter().rposition(|moved| {
-        moved.from == backup.from && moved.into == backup.into && moved.model == backup.model
+        moved.from == backup.from
+            && moved.into == backup.into
+            && moved.model == backup.model
+            && moved.sessions == sessions
     }) else {
         return Ok(());
     };
     log.remove(index);
     if log.is_empty() {
-        return delete_state(transaction, MOVED_MODELS);
+        return delete_state(transaction, key);
     }
-    write_state(transaction, MOVED_MODELS, &log)
+    write_state(transaction, key, &log)
 }
 
-/// A session's per-model spend `usage`, with each key that a provider
-/// rename, an endpoint rename or a usage merge moved after the session was
-/// created at `created_at`, in seconds, under the name it moved to. A
-/// session still running when its spend moved then saves it where it went,
-/// rather than putting it back under the old name.
+/// The sessions whose per-model spend `steps` hold rows of.
+fn moved_sessions<'a>(steps: impl Iterator<Item = (&'a Table, &'a Rows)>) -> BTreeSet<SessionId> {
+    steps
+        .filter(|(table, _)| table.name == MODEL_USAGE.name)
+        .flat_map(|(_, rows)| {
+            rows.rows
+                .iter()
+                .filter_map(|row| match rows.cell(row, SESSION_COLUMN) {
+                    Some(Value::Blob(bytes)) => bytes.as_slice().try_into().ok(),
+                    _ => None,
+                })
+                .map(SessionId::from_bytes)
+        })
+        .collect()
+}
+
+/// Session `session`'s per-model spend `usage`, with each key that a
+/// provider rename, an endpoint rename or a usage merge moved after the
+/// session was created at `created_at`, in seconds, under the name it moved
+/// to. A session still running when its spend moved then saves it where it
+/// went, rather than putting it back under the old name, as does a session
+/// whose spend a merge before a time moved, though its saves since went on.
 pub(crate) fn current_model_usage<'a>(
     transaction: &Transaction<'_>,
+    session: SessionId,
     created_at: u64,
     usage: &'a HashMap<String, StoredTokenUsage>,
 ) -> Result<Cow<'a, HashMap<String, StoredTokenUsage>>, SessionError> {
     let renames: ProviderRenames = read_state(transaction, RENAMED)?.unwrap_or_default();
     let mut moves: Vec<MovedModels> = read_state(transaction, MOVED_MODELS)?.unwrap_or_default();
+    let scoped: Vec<MovedModels> =
+        read_state(transaction, MOVED_SESSION_MODELS)?.unwrap_or_default();
+    moves.extend(scoped);
     moves.extend(renames.into_iter().map(|(from, renamed)| MovedModels {
         from,
         into: renamed.to,
         model: None,
         at: renamed.at_ms / MILLIS_PER_SECOND,
+        sessions: None,
     }));
-    moves.retain(|moved| moved.at >= created_at);
+    moves.retain(|moved| {
+        moved.at >= created_at
+            && moved
+                .sessions
+                .as_ref()
+                .is_none_or(|sessions| sessions.contains(&session))
+    });
     if moves.is_empty() {
         return Ok(Cow::Borrowed(usage));
     }
@@ -1006,13 +1338,12 @@ enum Binding {
     ModelPrefix,
 }
 
-type SumMerge = fn(&Transaction<'_>, &Side, &Side, Option<&str>) -> Result<usize, SessionError>;
-
 /// How a table takes a merge.
 #[derive(Clone, Copy)]
 enum Fold {
-    /// Moved rows add their counters into a row already under the new name.
-    Sum(SumMerge),
+    /// Moved rows add their counters into a row already under the new name,
+    /// by the `SET` assignments it holds.
+    Sum(&'static str),
     /// Moved rows only change the name they carry.
     Relabel,
     /// A reading about the old name alone, which says nothing of the new one.
@@ -1026,11 +1357,32 @@ struct Parent {
     key: &'static str,
 }
 
+#[derive(Clone, Copy)]
+enum TimeUnit {
+    Seconds,
+    Milliseconds,
+}
+
+/// When a table's row was last added to, which a merge before a time
+/// compares with it.
+enum Recorded {
+    /// An hour-long ledger bucket that starts at this column, in seconds,
+    /// recorded before a time only once the whole hour is.
+    Bucket(&'static str),
+    /// This column of the row.
+    At(&'static str, TimeUnit),
+    /// When the row the row belongs to was, such as its session's last save.
+    Within(Parent, &'static Recorded),
+}
+
 struct Table {
     name: &'static str,
     /// The columns that tell its rows apart.
     key: &'static [&'static str],
     fold: Fold,
+    /// `None` for a table that holds a name's latest reading rather than
+    /// its history, which a merge before a time leaves as it is.
+    recorded: Option<Recorded>,
     /// Whether it has a `model` column, which a merge of some models
     /// filters by. One without it is left as it is by such a merge.
     model: bool,
@@ -1045,6 +1397,25 @@ const SESSION_PARENT: Parent = Parent {
     table: "sessions",
     key: "id",
 };
+const TURN_PARENT: Parent = Parent {
+    column: "turn",
+    table: "efficiency_turns",
+    key: "id",
+};
+const TASK_PARENT: Parent = Parent {
+    column: "task",
+    table: "efficiency_tasks",
+    key: "id",
+};
+const SESSION_UPDATED: Recorded = Recorded::Within(
+    SESSION_PARENT,
+    &Recorded::At("updated_at", TimeUnit::Seconds),
+);
+const TASK_CLOSED: Recorded = Recorded::At("closed_at", TimeUnit::Milliseconds);
+/// A turn's models move with its task once the task closed, and never while
+/// the turn has none, so one cutoff never splits a task from its turns.
+const TURN_TASK_CLOSED: Recorded =
+    Recorded::Within(TURN_PARENT, &Recorded::Within(TASK_PARENT, &TASK_CLOSED));
 const LEDGER_TOKENS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
@@ -1052,6 +1423,14 @@ const LEDGER_TOKENS: [&str; 4] = [
     "cache_read",
 ];
 const EFFICIENCY_TOKENS: [&str; 4] = ["input", "cache_read", "cache_write", "output"];
+const TURN_MODEL_SUMS: &str = "steps = steps + excluded.steps, \
+     input = input + excluded.input, \
+     cache_read = cache_read + excluded.cache_read, \
+     cache_write = cache_write + excluded.cache_write, \
+     output = output + excluded.output, \
+     reasoning = reasoning + excluded.reasoning, \
+     cost = cost + excluded.cost, \
+     unpriced = unpriced + excluded.unpriced";
 
 static LEDGER: Table = Table {
     name: "usage_ledger",
@@ -1065,7 +1444,8 @@ static LEDGER: Table = Table {
         "ephemeral",
         "subscription",
     ],
-    fold: Fold::Sum(merge_ledger),
+    fold: Fold::Sum(LEDGER_SUMS),
+    recorded: Some(Recorded::Bucket("bucket_start")),
     model: true,
     tokens: &LEDGER_TOKENS,
     cost: Some("cost"),
@@ -1075,7 +1455,8 @@ static LEDGER: Table = Table {
 static MODEL_USAGE: Table = Table {
     name: "model_usage",
     key: &[SESSION_COLUMN, MODEL_COLUMN],
-    fold: Fold::Sum(merge_session_models),
+    fold: Fold::Sum(MODEL_USAGE_SUMS),
+    recorded: Some(SESSION_UPDATED),
     model: true,
     tokens: &LEDGER_TOKENS,
     cost: Some("cost"),
@@ -1092,21 +1473,19 @@ static TURN_MODELS: Table = Table {
         "effort",
         "subscription",
     ],
-    fold: Fold::Sum(merge_turn_models),
+    fold: Fold::Sum(TURN_MODEL_SUMS),
+    recorded: Some(TURN_TASK_CLOSED),
     model: true,
     tokens: &EFFICIENCY_TOKENS,
     cost: Some("cost"),
     turns: &[],
-    parent: Some(Parent {
-        column: "turn",
-        table: "efficiency_turns",
-        key: "id",
-    }),
+    parent: Some(TURN_PARENT),
 };
 static TASKS: Table = Table {
     name: "efficiency_tasks",
     key: &["id"],
     fold: Fold::Relabel,
+    recorded: Some(TASK_CLOSED),
     model: true,
     tokens: &EFFICIENCY_TOKENS,
     cost: Some("cost"),
@@ -1117,6 +1496,7 @@ static TURN_TOTALS: Table = Table {
     name: "turn_totals",
     key: &[SESSION_COLUMN, "prompt_id"],
     fold: Fold::Relabel,
+    recorded: Some(SESSION_UPDATED),
     model: true,
     tokens: &[
         "input_tokens",
@@ -1132,6 +1512,7 @@ static EPISODES: Table = Table {
     name: "cache_warm_episodes",
     key: &["id"],
     fold: Fold::Relabel,
+    recorded: Some(Recorded::At("ended_at", TimeUnit::Milliseconds)),
     model: true,
     tokens: &["input_tokens", "cache_read", "cache_creation"],
     cost: Some("warm_cost"),
@@ -1142,6 +1523,7 @@ static SWITCHES: Table = Table {
     name: "provider_account_switches",
     key: &[SESSION_COLUMN, "seq"],
     fold: Fold::Relabel,
+    recorded: Some(Recorded::At("at", TimeUnit::Milliseconds)),
     model: false,
     tokens: &[],
     cost: None,
@@ -1152,6 +1534,7 @@ static HEALTH: Table = Table {
     name: "provider_account_health",
     key: &[PROVIDER_COLUMN, ACCOUNT_COLUMN],
     fold: Fold::Drop,
+    recorded: None,
     model: false,
     tokens: &[],
     cost: None,
@@ -1184,80 +1567,27 @@ static ACCOUNT_TABLES: [(&Table, Binding); 4] = [
     (&SWITCHES, Binding::Switch),
     (&HEALTH, Binding::Account),
 ];
+static NO_ACCOUNT_TABLES: [(&Table, Binding); 2] =
+    [(&LEDGER, Binding::Account), (&EPISODES, Binding::Account)];
 static ENDPOINT_TABLES: [(&Table, Binding); 2] = [
     (&LEDGER, Binding::Provider),
     (&MODEL_USAGE, Binding::ModelPrefix),
 ];
 
-fn merge_ledger(
-    transaction: &Transaction<'_>,
-    from: &Side,
-    into: &Side,
-    model: Option<&str>,
-) -> Result<usize, SessionError> {
-    let accounts = from.account.as_deref().zip(into.account.as_deref());
-    let mut moved = merge_usage(
-        transaction,
-        (&from.provider, &into.provider),
-        accounts,
-        model,
-    )?;
-    if accounts.is_some() {
-        for linked in &from.linked {
-            moved += merge_usage(transaction, (linked, linked), accounts, model)?;
-        }
-    }
-    Ok(moved)
-}
-
-fn merge_session_models(
-    transaction: &Transaction<'_>,
-    from: &Side,
-    into: &Side,
-    model: Option<&str>,
-) -> Result<usize, SessionError> {
-    merge_model_usage(transaction, &from.provider, &into.provider, model)
-}
-
-/// Moves each task turn's spend on `from`'s models to `into`, adding it into
-/// a row already there.
-fn merge_turn_models(
-    transaction: &Transaction<'_>,
-    from: &Side,
-    into: &Side,
-    model: Option<&str>,
-) -> Result<usize, SessionError> {
-    let moved = transaction.execute(
-        "INSERT INTO efficiency_turn_models (turn, purpose, provider, model, effort, subscription, \
-             steps, input, cache_read, cache_write, output, reasoning, cost, unpriced) \
-         SELECT turn, purpose, ?2, model, effort, subscription, steps, input, cache_read, \
-             cache_write, output, reasoning, cost, unpriced \
-         FROM efficiency_turn_models WHERE provider = ?1 AND (?3 IS NULL OR model GLOB ?3) \
-         ON CONFLICT(turn, purpose, provider, model, effort, subscription) DO UPDATE SET \
-             steps = steps + excluded.steps, \
-             input = input + excluded.input, \
-             cache_read = cache_read + excluded.cache_read, \
-             cache_write = cache_write + excluded.cache_write, \
-             output = output + excluded.output, \
-             reasoning = reasoning + excluded.reasoning, \
-             cost = cost + excluded.cost, \
-             unpriced = unpriced + excluded.unpriced",
-        params![from.provider, into.provider, model],
-    )?;
-    transaction.execute(
-        "DELETE FROM efficiency_turn_models WHERE provider = ?1 AND (?2 IS NULL OR model GLOB ?2)",
-        params![from.provider, model],
-    )?;
-    Ok(moved)
-}
-
 fn text(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 
-/// The `WHERE` clause that picks `from`'s rows, of the models `model`
-/// matches when given, with its values.
-fn selection(binding: Binding, from: &Side, model: Option<&str>) -> (String, Vec<Value>) {
+/// The `WHERE` clause that picks `from`'s rows of `table`, of the models
+/// `model` matches and recorded before `before` when given, with its
+/// values.
+fn selection(
+    table: &Table,
+    binding: Binding,
+    from: &Side,
+    model: Option<&str>,
+    before: Option<&UsageCutoff>,
+) -> (String, Vec<Value>) {
     let (mut clause, mut values) = match binding {
         Binding::Provider => (format!("{PROVIDER_COLUMN} = ?"), vec![text(&from.provider)]),
         Binding::Account => {
@@ -1292,7 +1622,33 @@ fn selection(binding: Binding, from: &Side, model: Option<&str>) -> (String, Vec
         }
         values.push(text(model));
     }
+    if let Some((recorded, before)) = table.recorded.as_ref().zip(before) {
+        let (test, at) = recorded_before(recorded, before);
+        clause.push_str(&format!(" AND {test}"));
+        values.push(Value::Integer(at));
+    }
     (clause, values)
+}
+
+/// The test that a row was last added to before `before`, with its value.
+fn recorded_before(recorded: &Recorded, before: &UsageCutoff) -> (String, i64) {
+    match recorded {
+        Recorded::Bucket(column) => (
+            format!("{column} <= ?"),
+            before.seconds().saturating_sub_unsigned(BUCKET_SECONDS),
+        ),
+        Recorded::At(column, unit) => (format!("{column} < ?"), before.exclusive(*unit)),
+        Recorded::Within(parent, recorded) => {
+            let (test, at) = recorded_before(recorded, before);
+            (
+                format!(
+                    "{} IN (SELECT {} FROM {} WHERE {test})",
+                    parent.column, parent.key, parent.table
+                ),
+                at,
+            )
+        }
+    }
 }
 
 /// The `SET` clause that gives `from`'s rows `into`'s name, with its values.
@@ -1367,55 +1723,6 @@ fn renamed(binding: Binding, rows: &Rows, row: &[Value], from: &Side, into: &Sid
         }
     }
     renamed
-}
-
-/// The key of every row the moved `rows` land on, with that row as it was
-/// before the merge, `None` where there was none, read in one query.
-fn landed(
-    connection: &Connection,
-    table: &Table,
-    binding: Binding,
-    rows: &Rows,
-    from: &Side,
-    into: &Side,
-    model: Option<&str>,
-) -> Result<Vec<Landed>, SessionError> {
-    let mut values = Vec::new();
-    let landing = table
-        .key
-        .iter()
-        .map(|column| {
-            let (expression, mut renamed) = renamed_column(binding, column, from, into);
-            values.append(&mut renamed);
-            format!("{expression} AS {column}")
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let (selection, mut selected) = selection(binding, from, model);
-    values.append(&mut selected);
-    let found = read(
-        connection,
-        &format!(
-            "SELECT target.* FROM (SELECT DISTINCT {landing} FROM {name} WHERE {selection}) \
-             AS landing JOIN {name} AS target ON {joined}",
-            name = table.name,
-            joined = joined(table, "target", "landing"),
-        ),
-        values,
-    )?;
-    let mut before: HashMap<String, Vec<Value>> = found
-        .rows
-        .iter()
-        .map(|row| (format!("{:?}", key(table, &found, row)), row.clone()))
-        .collect();
-    let mut landed = BTreeMap::new();
-    for row in &rows.rows {
-        let key = key(table, rows, &renamed(binding, rows, row, from, into));
-        landed
-            .entry(format!("{key:?}"))
-            .or_insert_with_key(|sorted| (key, before.remove(sorted)));
-    }
-    Ok(landed.into_values().collect())
 }
 
 /// `left` and `right` rows of `table` that share a key.
@@ -1530,6 +1837,8 @@ struct Backup {
     from: String,
     into: String,
     model: Option<String>,
+    #[serde(default)]
+    before: Option<UsageCutoff>,
     tables: Vec<BackedUp>,
 }
 
@@ -1589,7 +1898,7 @@ fn values(row: &[Cell]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
@@ -1600,8 +1909,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ACCOUNT_KIND, ALL_TABLES, PROVIDER_KIND, UsageMerge, UsageMergeError, UsageSubject,
-        recorded_models, undo_usage_merge,
+        ACCOUNT_KIND, ALL_TABLES, MILLIS_PER_SECOND, MODEL_SEPARATOR, MOVED_SESSION_MODELS,
+        MovedModels, NO_ACCOUNT, PROVIDER_KIND, UsageCutoff, UsageMerge, UsageMergeError,
+        UsageSubject, recorded_models, undo_usage_merge,
     };
     use crate::StateDir;
     use crate::backups::UNDONE_ALREADY;
@@ -1609,6 +1919,7 @@ mod tests {
     use crate::id::SessionId;
     use crate::provider_account_switches::StoredProviderAccountSwitch;
     use crate::provider_accounts::{StoredProviderAccountHealth, save_provider_account_health};
+    use crate::provider_rename::read_state;
     use crate::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase, StoredTokenUsage};
     use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 
@@ -1641,6 +1952,29 @@ mod tests {
     const RESTORED: &str = "an undo must leave every row as it was before the merge";
     const UNTOUCHED: &str = "a refused undo must change nothing";
     const RETIRED: &str = "an undone backup must not be applied again";
+    const LOGGED: &str =
+        "a merge before a time must log its moved models for the sessions it moved alone";
+    const SKIPPED: &str = "a merge before a time must leave the latest quota readings as they are";
+    const EPISODES_TABLE: &str = "cache_warm_episodes";
+    const TASKS_TABLE: &str = "efficiency_tasks";
+    const TURN_MODELS_TABLE: &str = "efficiency_turn_models";
+    const TURN_TOTALS_TABLE: &str = "turn_totals";
+    const SWITCHES_TABLE: &str = "provider_account_switches";
+    const HEALTH_TABLE: &str = "provider_account_health";
+    const MIDNIGHT: &str = "2026-06-01";
+    const HALF_A_MILLISECOND_PAST: &str = "2026-06-01T00:00:00.0005Z";
+    const HALF_A_SECOND_PAST: &str = "2026-06-01T00:00:00.5Z";
+    const HALF_PAST: &str = "2026-06-01T00:30:00Z";
+    const HALF_A_SECOND_BEFORE_ONE: &str = "2026-06-01T00:59:59.5Z";
+    const ONE_OCLOCK: &str = "2026-06-01T01:00:00Z";
+    /// A cutoff later than now, which a merge refuses.
+    const LATER_YEAR: &str = "2200-01-01";
+    /// When a merge before a time's usage was recorded, in seconds from
+    /// [`MIDNIGHT`]: two hours before it, and ten minutes after.
+    const RECORDED: [i64; 2] = [-7200, 600];
+    /// Rows recorded one unit of their table before [`MIDNIGHT`], at it, and
+    /// one unit after.
+    const AROUND: [i64; 3] = [-1, 0, 1];
     const SAVED_WHERE_MOVED: &str =
         "a session running through a merge must save its spend where the merge moved it";
     /// Every table an undo may touch besides the ones a merge changes: the
@@ -1683,25 +2017,63 @@ mod tests {
         session
     }
 
+    fn turn(provider: &str, account: &str, model: &str) -> TurnUsage {
+        TurnUsage {
+            provider: provider.into(),
+            provider_account: account.into(),
+            model: model.into(),
+            cwd: CWD.into(),
+            purpose: LedgerPurpose::Chat,
+            input: INPUT,
+            output: 0,
+            cache_creation: 0,
+            cache_read: 0,
+            cost: Some(COST),
+            subscription: false,
+        }
+    }
+
+    /// A cache warming episode of `model` on `provider`'s `account` that
+    /// ended at `ended_at`, in milliseconds.
+    fn episode(dir: &StateDir, provider: &str, account: &str, model: &str, ended_at: u64) {
+        CacheWarmLedger::open(dir)
+            .unwrap()
+            .record_episode(&CacheWarmEpisode {
+                session_id: String::new(),
+                agent: String::new(),
+                kind: EpisodeKind::Real,
+                mode: MODE.into(),
+                provider: provider.into(),
+                provider_account: account.into(),
+                model: model.into(),
+                cwd: CWD.into(),
+                started_at: ended_at,
+                ended_at,
+                gap_ms: None,
+                boundary: None,
+                prompt_tokens: 0,
+                warms: 1,
+                input_tokens: u32::try_from(INPUT).unwrap(),
+                cache_read: 0,
+                cache_creation: 0,
+                warm_cost: 0.0,
+                subscription: false,
+                outcome: EpisodeOutcome::Unused,
+                next_cache_read: None,
+                saved_tokens: 0,
+                saved_cost: 0.0,
+                stop_reason: STOP_REASON.into(),
+            })
+            .unwrap();
+    }
+
     /// One turn of `model` on `provider`'s `account` in the ledger, in a
     /// session's per-model usage, and in a cache warming episode, with a
     /// quota reading of the account and a switch to it. Answers the session.
     fn record(dir: &StateDir, provider: &str, account: &str, model: &str) -> SessionId {
         UsageLedger::open(dir)
             .unwrap()
-            .record(&TurnUsage {
-                provider: provider.into(),
-                provider_account: account.into(),
-                model: model.into(),
-                cwd: CWD.into(),
-                purpose: LedgerPurpose::Chat,
-                input: INPUT,
-                output: 0,
-                cache_creation: 0,
-                cache_read: 0,
-                cost: Some(COST),
-                subscription: false,
-            })
+            .record(&turn(provider, account, model))
             .unwrap();
         let session = session(provider, model);
         let mut database = SessionDatabase::open(dir).unwrap();
@@ -1735,35 +2107,7 @@ mod tests {
             },
         )
         .unwrap();
-        CacheWarmLedger::open(dir)
-            .unwrap()
-            .record_episode(&CacheWarmEpisode {
-                session_id: String::new(),
-                agent: String::new(),
-                kind: EpisodeKind::Real,
-                mode: MODE.into(),
-                provider: provider.into(),
-                provider_account: account.into(),
-                model: model.into(),
-                cwd: CWD.into(),
-                started_at: OBSERVED_AT,
-                ended_at: OBSERVED_AT,
-                gap_ms: None,
-                boundary: None,
-                prompt_tokens: 0,
-                warms: 1,
-                input_tokens: u32::try_from(INPUT).unwrap(),
-                cache_read: 0,
-                cache_creation: 0,
-                warm_cost: 0.0,
-                subscription: false,
-                outcome: EpisodeOutcome::Unused,
-                next_cache_read: None,
-                saved_tokens: 0,
-                saved_cost: 0.0,
-                stop_reason: STOP_REASON.into(),
-            })
-            .unwrap();
+        episode(dir, provider, account, model, OBSERVED_AT);
         session.id
     }
 
@@ -1892,6 +2236,16 @@ mod tests {
             .unwrap()
     }
 
+    fn session_rows(dir: &StateDir, key: &str) -> i64 {
+        connection(dir)
+            .query_row(
+                "SELECT count(*) FROM model_usage WHERE model = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn input(rows: usize) -> i64 {
         i64::try_from(INPUT).unwrap() * i64::try_from(rows).unwrap()
     }
@@ -1907,6 +2261,41 @@ mod tests {
 
     fn account(provider: &str, name: &str) -> String {
         format!("{provider}:{name}")
+    }
+
+    fn cutoff(text: &str) -> UsageCutoff {
+        text.parse().unwrap()
+    }
+
+    fn midnight() -> i64 {
+        cutoff(MIDNIGHT).seconds()
+    }
+
+    fn model_key(provider: &str) -> String {
+        format!("{provider}{MODEL_SEPARATOR}{MODEL}")
+    }
+
+    /// The sessions each move a merge before a time logged is of.
+    fn logged_sessions(dir: &StateDir) -> Vec<BTreeSet<SessionId>> {
+        let mut connection = connection(dir);
+        let transaction = connection.transaction().unwrap();
+        read_state::<Vec<MovedModels>>(&transaction, MOVED_SESSION_MODELS)
+            .unwrap()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|moved| moved.sessions)
+            .collect()
+    }
+
+    /// The provider of each row of `table`, sorted.
+    fn providers(dir: &StateDir, table: &str) -> Vec<String> {
+        connection(dir)
+            .prepare(&format!("SELECT provider FROM {table} ORDER BY 1"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
     }
 
     #[test_case(ANTHROPIC, PROVIDER_KIND ; "a_provider")]
@@ -1933,7 +2322,8 @@ mod tests {
     }
 
     #[test_case("anthropic:default", OLD_ENDPOINT ; "an_account_into_an_endpoint")]
-    #[test_case(ANTHROPIC, "anthropic:default" ; "a_provider_into_an_account")]
+    #[test_case("anthropic:default", ANTHROPIC ; "an_account_into_a_provider")]
+    #[test_case(OLD_ENDPOINT, "anthropic:default" ; "an_endpoint_into_an_account")]
     #[test_case(OLD_ENDPOINT, IMAGE_ENDPOINT ; "endpoints_of_two_classes")]
     fn a_merge_across_kinds_is_refused(from: &str, into: &str) {
         let error = UsageMerge::new(subject(from), subject(into), None).unwrap_err();
@@ -1951,6 +2341,149 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test_case(ANTHROPIC, OPENAI ; "of_another_provider")]
+    #[test_case(OLD_PROVIDER, PROVIDER ; "of_a_provider_whose_name_it_starts")]
+    #[test_case(PROVIDER, OLD_PROVIDER ; "of_a_provider_whose_name_starts_it")]
+    fn a_provider_merges_its_usage_with_no_account_only_into_its_own_accounts(
+        from: &str,
+        owner: &str,
+    ) {
+        let error =
+            UsageMerge::new(subject(from), subject(&account(owner, ACCOUNT)), None).unwrap_err();
+        assert!(
+            matches!(error, UsageMergeError::ForeignAccount { .. }),
+            "{error}"
+        );
+    }
+
+    /// Endpoint spend with no account, such as `images:chatgpt`'s, stays
+    /// where it is, even when its spend counts under the provider.
+    #[test_case(None ; "with_an_endpoint_counted_under_no_provider")]
+    #[test_case(Some(ANTHROPIC) ; "with_an_endpoint_counted_under_it")]
+    fn a_provider_merges_its_usage_with_no_account_into_one_of_its_accounts(
+        image_owner: Option<&str>,
+    ) {
+        let (_temp, dir) = state_dir();
+        record(&dir, ANTHROPIC, "", MODEL);
+        episode(&dir, ANTHROPIC, "", MODEL, OBSERVED_AT);
+        record(&dir, ANTHROPIC, ACCOUNT, MODEL);
+        record(&dir, ANTHROPIC, OLD_ACCOUNT, MODEL);
+        record(&dir, OPENAI, "", MODEL);
+        record(&dir, IMAGE_ENDPOINT, "", MODEL);
+        let before = dump(&dir);
+        let sessions = session_models(&dir);
+
+        let merged = merge(ANTHROPIC, &account(ANTHROPIC, ACCOUNT), None)
+            .with_endpoints_counted_under(&dir, &|_, _| image_owner.map(str::to_owned))
+            .unwrap()
+            .run(&dir)
+            .unwrap();
+
+        assert_eq!(
+            ledger(&dir),
+            [
+                row(ANTHROPIC, OLD_ACCOUNT, MODEL, 1),
+                row(ANTHROPIC, ACCOUNT, MODEL, 2),
+                row(IMAGE_ENDPOINT, "", MODEL, 1),
+                row(OPENAI, "", MODEL, 1),
+            ],
+            "{MERGED}"
+        );
+        assert_eq!(count(&dir, EPISODES_TABLE, ANTHROPIC, ""), 0, "{MOVED}");
+        assert_eq!(
+            count(&dir, EPISODES_TABLE, ANTHROPIC, ACCOUNT),
+            2,
+            "{MOVED}"
+        );
+        assert_eq!(session_models(&dir), sessions, "{KEPT}");
+        assert!(merged.no_account);
+        assert_eq!(
+            merged
+                .tables
+                .iter()
+                .map(|table| (table.table.as_str(), table.rows))
+                .collect::<Vec<_>>(),
+            [("usage_ledger", 1), (EPISODES_TABLE, 1)]
+        );
+
+        undo_usage_merge(&dir, &merged.backup.unwrap(), false).unwrap();
+
+        assert_eq!(dump(&dir), before, "{RESTORED}");
+    }
+
+    /// A provider's no-account usage keeps its sessions' per-model keys,
+    /// which name no account, so both sessions stay under them.
+    #[test_case(ANTHROPIC, &account(ANTHROPIC, ACCOUNT), MIDNIGHT, 1, 1, 2, 0 ; "of_no_account_at_midnight")]
+    #[test_case(ANTHROPIC, &account(ANTHROPIC, ACCOUNT), HALF_PAST, 1, 2, 2, 0 ; "of_no_account_keeping_the_unfinished_ledger_hour")]
+    #[test_case(ANTHROPIC, &account(ANTHROPIC, ACCOUNT), HALF_A_SECOND_BEFORE_ONE, 1, 2, 2, 0 ; "of_no_account_keeping_the_ledger_hour_until_its_last_fraction_of_a_second")]
+    #[test_case(ANTHROPIC, &account(ANTHROPIC, ACCOUNT), ONE_OCLOCK, 2, 2, 2, 0 ; "of_no_account_once_the_hour_ended")]
+    #[test_case(OLD_PROVIDER, PROVIDER, MIDNIGHT, 1, 1, 1, 1 ; "of_a_provider_at_midnight")]
+    #[test_case(OLD_PROVIDER, PROVIDER, HALF_PAST, 1, 2, 2, 2 ; "of_a_provider_keeping_the_unfinished_ledger_hour")]
+    fn a_merge_before_a_time_moves_only_what_was_recorded_before_it(
+        from: &str,
+        into: &str,
+        before: &str,
+        ledger_moved: usize,
+        episodes_moved: i64,
+        sessions_under_into: i64,
+        sessions_logged: usize,
+    ) {
+        let (_temp, dir) = state_dir();
+        let mut database = SessionDatabase::open(&dir).unwrap();
+        let mut saved = Vec::new();
+        for offset in RECORDED {
+            let at = u64::try_from(midnight() + offset).unwrap();
+            UsageLedger::open(&dir)
+                .unwrap()
+                .record_at(&turn(from, "", MODEL), at)
+                .unwrap();
+            episode(&dir, from, "", MODEL, at * MILLIS_PER_SECOND);
+            let mut session = session(from, MODEL);
+            session.updated_at = at;
+            database.save(&session, None).unwrap();
+            saved.push(session.id);
+        }
+        let before_merge = dump(&dir);
+        let cutoff = cutoff(before);
+        let merge = merge(from, into, None)
+            .recorded_before(Some(cutoff.clone()))
+            .unwrap();
+
+        let planned = merge.plan(&dir).unwrap();
+        let merged = merge.run(&dir).unwrap();
+
+        let (from_provider, into) = (subject(from).side(), subject(into).side());
+        let stayed = RECORDED.len() - ledger_moved;
+        let mut expected = vec![
+            row(&into.provider, into.account(), MODEL, ledger_moved),
+            row(&from_provider.provider, "", MODEL, stayed),
+        ];
+        expected.retain(|row| row.3 > 0);
+        expected.sort();
+        assert_eq!(ledger(&dir), expected, "{MOVED}");
+        assert_eq!(
+            count(&dir, EPISODES_TABLE, &into.provider, into.account()),
+            episodes_moved,
+            "{MOVED}"
+        );
+        assert_eq!(
+            session_rows(&dir, &format!("{}{MODEL}", into.prefix())),
+            sessions_under_into,
+            "{MOVED}"
+        );
+        assert_eq!(planned.before, Some(cutoff.clone()));
+        assert_eq!(merged.before, Some(cutoff));
+        let logged: Vec<BTreeSet<SessionId>> = (sessions_logged > 0)
+            .then(|| saved[..sessions_logged].iter().copied().collect())
+            .into_iter()
+            .collect();
+        assert_eq!(logged_sessions(&dir), logged, "{LOGGED}");
+
+        undo_usage_merge(&dir, &merged.backup.unwrap(), false).unwrap();
+
+        assert_eq!(dump(&dir), before_merge, "{RESTORED}");
     }
 
     #[test_case(None ; "every_model")]
@@ -2094,20 +2627,264 @@ mod tests {
         record_task(dir, new, PROVIDER, MODEL, &[]);
     }
 
-    #[test_case(&account(ANTHROPIC, OLD_ACCOUNT), &account(ANTHROPIC, ACCOUNT), None ; "an_account")]
-    #[test_case(OLD_PROVIDER, PROVIDER, None ; "a_provider")]
-    #[test_case(OLD_ENDPOINT, ENDPOINT, Some(MODEL) ; "some_models_of_an_endpoint")]
-    fn an_undo_puts_back_every_row_the_merge_changed(from: &str, into: &str, model: Option<&str>) {
+    #[test_case(&account(ANTHROPIC, OLD_ACCOUNT), &account(ANTHROPIC, ACCOUNT), None, None ; "an_account")]
+    #[test_case(&account(ANTHROPIC, OLD_ACCOUNT), &account(ANTHROPIC, ACCOUNT), None, Some(MIDNIGHT) ; "an_account_before_a_time")]
+    #[test_case(OLD_PROVIDER, PROVIDER, None, None ; "a_provider")]
+    #[test_case(OLD_PROVIDER, PROVIDER, None, Some(MIDNIGHT) ; "a_provider_before_a_time")]
+    #[test_case(OLD_ENDPOINT, ENDPOINT, Some(MODEL), None ; "some_models_of_an_endpoint")]
+    fn an_undo_puts_back_every_row_the_merge_changed(
+        from: &str,
+        into: &str,
+        model: Option<&str>,
+        cutoff: Option<&str>,
+    ) {
         let (_temp, dir) = state_dir();
         everything(&dir);
         let before = dump(&dir);
-        let merged = merge(from, into, model).run(&dir).unwrap();
+        let merged = merge(from, into, model)
+            .recorded_before(cutoff.map(self::cutoff))
+            .unwrap()
+            .run(&dir)
+            .unwrap();
         assert_ne!(dump(&dir), before, "{MOVED}");
 
         let undone = undo_usage_merge(&dir, &merged.backup.unwrap(), false).unwrap();
 
         assert_eq!(dump(&dir), before, "{RESTORED}");
         assert_eq!((undone.from.as_str(), undone.into.as_str()), (into, from));
+    }
+
+    #[test]
+    fn an_undo_puts_back_a_merge_that_a_build_without_cutoffs_backed_up() {
+        let (_temp, dir) = state_dir();
+        everything(&dir);
+        let before = dump(&dir);
+        let backup = merge(OLD_PROVIDER, PROVIDER, None)
+            .run(&dir)
+            .unwrap()
+            .backup
+            .unwrap();
+        let mut contents: Json = serde_json::from_slice(&std::fs::read(&backup).unwrap()).unwrap();
+        let fields = contents.as_object_mut().unwrap();
+        fields.insert("version".into(), Json::from(2));
+        fields.remove("before");
+        std::fs::write(&backup, serde_json::to_vec(&contents).unwrap()).unwrap();
+
+        let undone = undo_usage_merge(&dir, &backup, false).unwrap();
+
+        assert_eq!(dump(&dir), before, "{RESTORED}");
+        assert_eq!(undone.before, None);
+    }
+
+    #[test]
+    fn a_merge_before_a_time_later_than_now_is_refused() {
+        let error = merge(OLD_PROVIDER, PROVIDER, None)
+            .recorded_before(Some(cutoff(LATER_YEAR)))
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, UsageMergeError::LaterCutoff(later) if *later == cutoff(LATER_YEAR)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_merge_of_no_usage_with_no_account_says_so() {
+        let (_temp, dir) = state_dir();
+        record(&dir, ANTHROPIC, ACCOUNT, MODEL);
+
+        let error = merge(ANTHROPIC, &account(ANTHROPIC, OLD_ACCOUNT), None)
+            .run(&dir)
+            .unwrap_err();
+
+        assert!(
+            matches!(&error, UsageMergeError::Nothing(from) if from.ends_with(NO_ACCOUNT)),
+            "{error}"
+        );
+    }
+
+    /// A merge before a time moves a session's spend once its last save is
+    /// before the time. Saving the old keys it still holds then lands its
+    /// spend where it moved, while a session the merge left saves where it
+    /// was, and an undo puts every session back.
+    #[test]
+    fn a_session_whose_spend_a_merge_before_a_time_moved_saves_it_where_it_went() {
+        let (_temp, dir) = state_dir();
+        let mut database = SessionDatabase::open(&dir).unwrap();
+        let [moved, kept] = RECORDED.map(|offset| {
+            let mut session = session(OLD_PROVIDER, MODEL);
+            session.updated_at = u64::try_from(midnight() + offset).unwrap();
+            database.save(&session, None).unwrap();
+            session
+        });
+        let before = dump(&dir);
+        let backup = merge(OLD_PROVIDER, PROVIDER, None)
+            .recorded_before(Some(cutoff(MIDNIGHT)))
+            .unwrap()
+            .run(&dir)
+            .unwrap()
+            .backup
+            .unwrap();
+
+        for session in [&moved, &kept] {
+            database.save(session, None).unwrap();
+        }
+
+        assert_eq!(
+            session_models(&dir),
+            [
+                (model_key(OLD_PROVIDER), input(1)),
+                (model_key(PROVIDER), input(1)),
+            ],
+            "{SAVED_WHERE_MOVED}"
+        );
+        assert_eq!(
+            logged_sessions(&dir),
+            [BTreeSet::from([moved.id])],
+            "{LOGGED}"
+        );
+
+        undo_usage_merge(&dir, &backup, false).unwrap();
+        database.save(&moved, None).unwrap();
+
+        assert_eq!(dump(&dir), before, "{RESTORED}");
+    }
+
+    /// A cutoff between two whole units of a table moves the rows of the
+    /// unit it falls in: a fraction of a millisecond past midnight moves an
+    /// episode that ended at midnight, and a fraction of a second a session
+    /// last saved then.
+    #[test_case(MIDNIGHT, 1, 1 ; "on_the_second")]
+    #[test_case(HALF_A_MILLISECOND_PAST, 2, 2 ; "within_a_millisecond")]
+    #[test_case(HALF_A_SECOND_PAST, 3, 2 ; "within_a_second")]
+    fn a_cutoff_with_a_fraction_counts_each_table_in_its_own_unit(
+        before: &str,
+        episodes_moved: i64,
+        sessions_moved: i64,
+    ) {
+        let (_temp, dir) = state_dir();
+        let mut database = SessionDatabase::open(&dir).unwrap();
+        let midnight_ms = midnight() * i64::try_from(MILLIS_PER_SECOND).unwrap();
+        for offset in AROUND {
+            episode(
+                &dir,
+                OLD_PROVIDER,
+                "",
+                MODEL,
+                u64::try_from(midnight_ms + offset).unwrap(),
+            );
+            let mut session = session(OLD_PROVIDER, MODEL);
+            session.updated_at = u64::try_from(midnight() + offset).unwrap();
+            database.save(&session, None).unwrap();
+        }
+        let before_merge = dump(&dir);
+
+        let merged = merge(OLD_PROVIDER, PROVIDER, None)
+            .recorded_before(Some(cutoff(before)))
+            .unwrap()
+            .run(&dir)
+            .unwrap();
+
+        assert_eq!(
+            count(&dir, EPISODES_TABLE, PROVIDER, ""),
+            episodes_moved,
+            "{MOVED}"
+        );
+        assert_eq!(
+            session_rows(&dir, &model_key(PROVIDER)),
+            sessions_moved,
+            "{MOVED}"
+        );
+
+        undo_usage_merge(&dir, &merged.backup.unwrap(), false).unwrap();
+
+        assert_eq!(dump(&dir), before_merge, "{RESTORED}");
+    }
+
+    /// A session, its turn totals and its account switch, last saved or
+    /// switched `offset` seconds from [`MIDNIGHT`], with a task closed then
+    /// whose turn spent on the session's provider, and a quota reading of
+    /// the account.
+    fn recorded_around_midnight(dir: &StateDir, offset: i64) {
+        let at = midnight() + offset;
+        let at_ms = at * i64::try_from(MILLIS_PER_SECOND).unwrap();
+        let mut session = session(OLD_PROVIDER, MODEL);
+        session.updated_at = u64::try_from(at).unwrap();
+        let mut database = SessionDatabase::open(dir).unwrap();
+        database.save(&session, None).unwrap();
+        database
+            .insert_provider_account_switches(
+                session.id,
+                &[StoredProviderAccountSwitch {
+                    seq: 0,
+                    at_ms: u64::try_from(at_ms).unwrap(),
+                    history_len: 0,
+                    provider: OLD_PROVIDER.into(),
+                    from_provider_account: OLD_ACCOUNT.into(),
+                    to_provider_account: ACCOUNT.into(),
+                    summary: SUMMARY.into(),
+                }],
+            )
+            .unwrap();
+        save_provider_account_health(
+            dir,
+            &StoredProviderAccountHealth {
+                provider: OLD_PROVIDER.into(),
+                provider_account: ACCOUNT.into(),
+                windows: Vec::new(),
+                blocked_until: None,
+                blocked_reason: None,
+                observed_at: OBSERVED_AT,
+            },
+        )
+        .unwrap();
+        record_task(dir, session.id, OLD_PROVIDER, MODEL, &[]);
+        connection(dir)
+            .execute("UPDATE efficiency_tasks SET closed_at = ?1", [at_ms])
+            .unwrap();
+    }
+
+    #[test_case(-1, true ; "recorded_before_it_moves")]
+    #[test_case(0, false ; "recorded_at_it_stays")]
+    #[test_case(1, false ; "recorded_after_it_stays")]
+    fn a_merge_before_a_time_moves_tasks_turns_and_switches_by_when_they_were_recorded(
+        offset: i64,
+        moves: bool,
+    ) {
+        let (_temp, dir) = state_dir();
+        recorded_around_midnight(&dir, offset);
+        let before = dump(&dir);
+
+        let merged = merge(OLD_PROVIDER, PROVIDER, None)
+            .recorded_before(Some(cutoff(MIDNIGHT)))
+            .unwrap()
+            .run(&dir);
+
+        if !moves {
+            let error = merged.unwrap_err();
+            assert!(matches!(error, UsageMergeError::Nothing(_)), "{error}");
+            assert_eq!(dump(&dir), before, "{KEPT}");
+            return;
+        }
+        let merged = merged.unwrap();
+        for table in [
+            TASKS_TABLE,
+            TURN_MODELS_TABLE,
+            TURN_TOTALS_TABLE,
+            SWITCHES_TABLE,
+        ] {
+            assert_eq!(providers(&dir, table), [PROVIDER], "{MOVED}: {table}");
+        }
+        assert_eq!(
+            session_models(&dir),
+            [(model_key(PROVIDER), input(1))],
+            "{MOVED}"
+        );
+        assert_eq!(providers(&dir, HEALTH_TABLE), [OLD_PROVIDER], "{SKIPPED}");
+
+        undo_usage_merge(&dir, &merged.backup.unwrap(), false).unwrap();
+
+        assert_eq!(dump(&dir), before, "{RESTORED}");
     }
 
     #[test]

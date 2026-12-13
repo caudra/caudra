@@ -39,6 +39,9 @@ pub(super) const USAGE_VERSION: u32 = 2;
 /// filter take them in. A client that names none reads [`USAGE_VERSION`]'s,
 /// so one that predates nesting still reads a newer node.
 pub(super) const NESTED_VERSION: u32 = 3;
+/// [`NESTED_VERSION`]'s shape, whose account breakdown also has a row per
+/// provider for its spend with no account recorded, labelled `provider/`.
+pub(super) const NO_ACCOUNT_VERSION: u32 = 4;
 /// Names the newest report version the client reads.
 const VERSION_HEADER: &str = "x-caudra-usage-version";
 const UTC: &str = "UTC";
@@ -210,10 +213,14 @@ async fn report(
     query: Result<Query<ReportParams>, QueryRejection>,
 ) -> Result<Response, UsageError> {
     let params = params(query)?;
-    let nested = headers
+    let requested = headers
         .get(VERSION_HEADER)
-        .and_then(|value| value.to_str().ok()?.trim().parse::<u32>().ok())
-        .is_some_and(|version| version >= NESTED_VERSION);
+        .and_then(|value| value.to_str().ok()?.trim().parse::<u32>().ok());
+    let version = [NO_ACCOUNT_VERSION, NESTED_VERSION]
+        .into_iter()
+        .find(|version| requested.is_some_and(|requested| requested >= *version))
+        .unwrap_or(USAGE_VERSION);
+    let nested = version >= NESTED_VERSION;
     let to = end(params.from, params.to)?;
     let query = UsageQuery {
         from: params.from,
@@ -243,6 +250,7 @@ async fn report(
             params.step,
             params.split,
             nested.then_some(owner),
+            version >= NO_ACCOUNT_VERSION,
         )
         .map_err(|error| match error {
             UsageReportError::Storage(storage) => UsageError::Storage(storage),
@@ -251,11 +259,7 @@ async fn report(
             }
         })?;
         Ok(Report {
-            version: if nested {
-                NESTED_VERSION
-            } else {
-                USAGE_VERSION
-            },
+            version,
             tz: tz.iana_name().unwrap_or(UTC).to_owned(),
             from: query.from,
             to,
@@ -365,8 +369,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BAD_QUERY, NESTED_VERSION, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC,
-        VERSION_HEADER, warming,
+        BAD_QUERY, NESTED_VERSION, NO_ACCOUNT_VERSION, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH,
+        USAGE_VERSION, UTC, VERSION_HEADER, warming,
     };
     use crate::Access;
     use crate::test_server::{
@@ -388,6 +392,9 @@ mod tests {
     const NESTED: &str = "src";
     const GIT_MARKER: &str = ".git";
     const HEAD: &str = "ref: refs/heads/main\n";
+    /// [`PROVIDER`]'s row of spend with no account recorded.
+    const NO_ACCOUNT_LABEL: &str = "anthropic/";
+    const NOT_STALE: &str = "spend with no account recorded names no account a merge could take";
     const UNNESTED: &str =
         "a client that names no version must read the report as it was before endpoints nested";
 
@@ -532,6 +539,45 @@ mod tests {
             body["provider_names"],
             json!({PROVIDER: ProviderKind::Anthropic.display_name()})
         );
+        Ok(())
+    }
+
+    #[test_case(None, USAGE_VERSION, &[] ; "for_a_client_that_names_no_version")]
+    #[test_case(Some(NESTED_VERSION), NESTED_VERSION, &[] ; "for_a_client_that_reads_nesting")]
+    #[test_case(Some(NO_ACCOUNT_VERSION), NO_ACCOUNT_VERSION, &[NO_ACCOUNT_LABEL] ; "for_a_client_that_reads_it")]
+    #[test_case(Some(NO_ACCOUNT_VERSION + 1), NO_ACCOUNT_VERSION, &[NO_ACCOUNT_LABEL] ; "for_a_newer_client")]
+    fn the_account_breakdown_counts_usage_with_no_account(
+        requested: Option<u32>,
+        version: u32,
+        labels: &[&str],
+    ) -> Result<(), Box<dyn Error>> {
+        let server = TestServer::start();
+        UsageLedger::open(&server.state_dir)?.record_at(&covered_turn(), 0)?;
+
+        let response = server.send(
+            Method::GET,
+            &self_path(&format!("{USAGE_PATH}?to=1")),
+            |request| {
+                let request = request.bearer_auth(server.server.secret().expose());
+                match requested {
+                    Some(requested) => request.header(VERSION_HEADER, requested),
+                    None => request,
+                }
+            },
+        );
+
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let body: Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["version"], version);
+        let rows: Vec<Value> = body["breakdowns"]["provider_account"]["rows"]
+            .as_array()
+            .ok_or("no account rows")?
+            .iter()
+            .map(|row| row["label"].clone())
+            .collect();
+        let expected: Vec<Value> = labels.iter().map(|label| json!(label)).collect();
+        assert_eq!(rows, expected);
+        assert_eq!(body["stale"], json!({}), "{NOT_STALE}");
         Ok(())
     }
 

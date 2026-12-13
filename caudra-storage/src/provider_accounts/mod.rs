@@ -15,8 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{MAX_NAME_BYTES, NameError, validate_name};
 
 pub(crate) use active::ACTIVE as ACTIVE_PROVIDER_ACCOUNT_SELECTIONS;
-pub(crate) use history::merge_usage;
-pub(crate) use store::provider_accounts_root;
 pub use active::{
     ProviderAccountSelection, SavedSelection, persist_provider_account_selection,
     persist_saved_selection, read_provider_account_selection, read_provider_account_selections,
@@ -27,7 +25,9 @@ pub use health::{
     load_provider_account_health, save_provider_account_health,
 };
 pub use history::{HistoryMoved, rename_provider_account_history};
+pub(crate) use history::{LEDGER_SUMS, merge_usage};
 pub use migrate::{ensure_legacy_auth_migrated, migrate_legacy_auth};
+pub(crate) use store::provider_accounts_root;
 pub use store::{
     PendingRename, StoredProviderAccount, StoredSecret, begin_provider_account_rename,
     delete_provider_account, end_provider_account_rename, list_provider_accounts,

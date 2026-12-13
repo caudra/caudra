@@ -7,7 +7,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { USAGE_VERSION, type UsageClient, type UsageParams, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
-import { providerKeyLabel } from "@/usage/text"
+import { NO_ACCOUNT, providerKeyLabel } from "@/usage/text"
 import {
   emptyChart,
   foldSeries,
@@ -259,6 +259,8 @@ test.each([
   ["provider", "ninfer", "Ninfer 4090"],
   ["provider_account", "ninfer/work", "Ninfer 4090 · work"],
   ["provider_account", "groq/work", "groq/work"],
+  ["provider_account", "ninfer/", `Ninfer 4090 · ${NO_ACCOUNT}`],
+  ["provider_account", "groq/", `groq · ${NO_ACCOUNT}`],
   ["model", "ninfer/served", "ninfer/served"],
   ["model", "decisions:ninfer/decision-1", "ninfer (decision model) · decision-1"],
 ] as const)("a %s key %s reads as %s", (dimension, label, expected) => {

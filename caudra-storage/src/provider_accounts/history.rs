@@ -10,6 +10,14 @@ use crate::sessions::{SessionDatabase, SessionError};
 use crate::{StateClass, StateDir, StorageError};
 
 const RENAME_OPERATION: &str = "provider_account_rename";
+/// How a ledger row that moved spend lands on adds that spend up.
+pub(crate) const LEDGER_SUMS: &str = "input_tokens = input_tokens + excluded.input_tokens, \
+     output_tokens = output_tokens + excluded.output_tokens, \
+     cache_creation = cache_creation + excluded.cache_creation, \
+     cache_read = cache_read + excluded.cache_read, \
+     cost = cost + excluded.cost, \
+     priced_turns = priced_turns + excluded.priced_turns, \
+     unpriced_turns = unpriced_turns + excluded.unpriced_turns";
 
 /// How many rows of each kind followed a rename.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,24 +102,19 @@ pub(crate) fn merge_usage(
 ) -> Result<usize, SessionError> {
     let (from_account, to_account) = account.unzip();
     let moved = transaction.execute(
-        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
-             ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
-             cost, priced_turns, unpriced_turns, project, worktree) \
-         SELECT bucket_start, ?2, coalesce(?4, provider_account), model, cwd, purpose, \
-             ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
-             cost, priced_turns, unpriced_turns, project, worktree \
-         FROM usage_ledger WHERE provider = ?1 AND (?3 IS NULL OR provider_account = ?3) \
-             AND (?5 IS NULL OR model GLOB ?5) \
-         ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
-             subscription) \
-         DO UPDATE SET \
-             input_tokens = input_tokens + excluded.input_tokens, \
-             output_tokens = output_tokens + excluded.output_tokens, \
-             cache_creation = cache_creation + excluded.cache_creation, \
-             cache_read = cache_read + excluded.cache_read, \
-             cost = cost + excluded.cost, \
-             priced_turns = priced_turns + excluded.priced_turns, \
-             unpriced_turns = unpriced_turns + excluded.unpriced_turns",
+        &format!(
+            "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, \
+                 purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
+                 cache_read, cost, priced_turns, unpriced_turns, project, worktree) \
+             SELECT bucket_start, ?2, coalesce(?4, provider_account), model, cwd, purpose, \
+                 ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
+                 cost, priced_turns, unpriced_turns, project, worktree \
+             FROM usage_ledger WHERE provider = ?1 AND (?3 IS NULL OR provider_account = ?3) \
+                 AND (?5 IS NULL OR model GLOB ?5) \
+             ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, \
+                 ephemeral, subscription) \
+             DO UPDATE SET {LEDGER_SUMS}"
+        ),
         params![provider.0, provider.1, from_account, to_account, model],
     )?;
     transaction.execute(

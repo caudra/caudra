@@ -29,7 +29,7 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::usage_merge::UsageSubject;
+use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
 use caudra_ui::SessionAddress;
 
@@ -2082,16 +2082,27 @@ pub enum UsageAction {
     /// Move the usage recorded under one name into another's, such as the
     /// history a rename left under the old name. A name is PROVIDER,
     /// PROVIDER:ACCOUNT, or decisions:NAME, embeddings:NAME or images:NAME.
-    /// Shows what would move and asks first, and backs up every row it
-    /// changes
+    /// A PROVIDER merged into one of its own accounts moves only the usage
+    /// recorded with no account, such as turns from before Caudra tracked
+    /// accounts. Shows what would move and asks first, and backs up every
+    /// row it changes
     Merge {
         /// The name the usage is recorded under
         from: UsageSubject,
-        /// The name to move it to, of the same kind
+        /// The name to move it to: one of the same kind, or an account of
+        /// the provider FROM names
         into: UsageSubject,
         /// Move only the usage of models this glob matches, such as `claude-*`
         #[arg(long, value_name = "GLOB")]
         model: Option<String>,
+        /// Move only the usage recorded before this time, which must not be
+        /// later than now: RFC 3339, such as 2026-06-01T12:00:00Z, or a date,
+        /// such as 2026-06-01, meaning its midnight UTC. A session's spend
+        /// moves whole once its last save is before the time, a ledger hour
+        /// once it ends by then, and a task with its turns once it closed
+        /// before it. Account quota readings stay
+        #[arg(long, value_name = "TIME")]
+        before: Option<UsageCutoff>,
         /// Show what would move without changing anything
         #[arg(long)]
         dry_run: bool,
@@ -3443,6 +3454,36 @@ mod tests {
     #[test_case("anthropic:"; "no_account")]
     fn usage_merge_refuses_a_name_it_cannot_read(from: &str) {
         assert!(Cli::try_parse_from(["caudra", "usage", "merge", from, "anthropic"]).is_err());
+    }
+
+    #[test_case("2026-06-01", Some("2026-06-01T00:00:00Z"); "a_date_at_midnight_utc")]
+    #[test_case("2026-06-01T12:30:00+02:00", Some("2026-06-01T10:30:00Z"); "an_rfc_3339_time")]
+    #[test_case("2026-06-01T12:30:00", None; "a_time_without_an_offset")]
+    #[test_case("June 1st", None; "words")]
+    fn usage_merge_reads_its_cutoff(before: &str, expected: Option<&str>) {
+        let parsed = Cli::try_parse_from([
+            "caudra",
+            "usage",
+            "merge",
+            "anthropic",
+            "anthropic:work",
+            "--before",
+            before,
+        ]);
+        let Some(expected) = expected else {
+            assert!(parsed.is_err());
+            return;
+        };
+        let Some(Command::Usage {
+            action: UsageAction::Merge { before, .. },
+        }) = parsed.unwrap().command
+        else {
+            panic!("{USAGE_MERGE_NOT_PARSED}");
+        };
+        assert_eq!(
+            before.map(|before| before.to_string()).as_deref(),
+            Some(expected)
+        );
     }
 
     #[test]

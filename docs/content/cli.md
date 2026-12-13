@@ -900,17 +900,30 @@ The `Hit` column is the share of prompt tokens each group read from cache, and `
 ```bash
 caudra usage merge anthropic:default anthropic:work --dry-run
 caudra usage merge decisions:decision decisions:judge --model 'qwen*'
-caudra usage merge FROM INTO [--model GLOB] [--dry-run] [--yes] [--json]
+caudra usage merge anthropic anthropic:work --before 2026-06-01
+caudra usage merge FROM INTO [--model GLOB] [--before TIME] [--dry-run] [--yes] [--json]
 caudra usage undo BACKUP [--yes] [--force]
 ```
 
 `merge` moves the usage recorded under one name into another, such as the history a rename left under the old name of a provider, provider account, or model endpoint. Write a provider as `anthropic`, a provider account as `anthropic:work`, and an endpoint as `decisions:NAME`, `embeddings:NAME`, or `images:NAME`. Both names must be of the same kind, and both accounts must belong to one provider.
 
+A provider can also merge into one of its own accounts, such as `anthropic` into `anthropic:work`. That merge moves only the provider's usage with no account recorded, such as turns from before Caudra tracked [provider accounts](/docs/accounts/), and leaves the usage of its other accounts in place. It moves only ledger and cache warming rows. Sessions keep their per-model usage under the provider with no account, so that usage has nothing to move.
+
 `merge` moves rows in the usage ledger, per-model usage, efficiency, cache warming, and account switch records. Where both names already have a matching row, such as one for the same hour and model, it adds their counts together. `--model` moves only the usage of models the glob matches and leaves records that name no model in place. It drops the quota readings of the old name. A provider merge leaves the old name's speed, token calibration, and cache hit baseline readings in place. Those describe how one endpoint behaves, and the two names may serve from different hosts. An account merge also moves the account's spend on each model endpoint whose usage counts under that provider. The [**Usage**](/docs/serve/#usage) page offers the same merge on each row whose name no longer exists.
 
 `merge` prints the rows, tokens, cost, and turns that each table would move, and asks before it moves them. `--dry-run` prints them, changes nothing, and never waits for a running Caudra to finish writing. Without a terminal, it refuses unless you pass `--yes`. The merge runs in one transaction. As it commits, it copies every row it changes to a file in the state directory's `backups/usage-merge/`, and prints its path and the command that undoes the merge.
 
-A session that is running during the merge saves its per-model usage under the new name. Spend that a running Caudra adds to the ledger after the merge still lands under the old name, so merge again once it exits.
+`--before TIME` moves only the usage recorded before a time. Give it in RFC 3339, such as `2026-06-01T12:00:00Z`, or as a date, such as `2026-06-01`, which means its midnight UTC. The time must not be later than now. Each record moves by when it was last written:
+
+- A session's per-model usage and turn totals move together once the session's last save is before the time.
+- A ledger hour moves once the whole hour ends by the time.
+- A task moves with its turns once it closed before the time. A turn that belongs to no task stays.
+- A cache warming episode moves once it ended before the time, and an account switch once it happened before it.
+- Quota readings of the old name stay, because each is the latest reading of an account rather than history.
+
+A time with a fraction of a second takes in the second, or the millisecond, it falls in. So `12:00:00.5Z` moves a session last saved at `12:00:00Z`.
+
+A session that is running during the merge saves its per-model usage under the new name. With `--before`, only the sessions whose usage moved do this, and the others keep saving under the old name. Spend that a running Caudra adds to the ledger after the merge still lands under the old name, so merge again once it exits.
 
 `undo` puts those rows back from the backup, and asks first in the same way. Pass the file's name, or its path inside `backups/usage-merge/`. `undo` refuses when the rows the merge wrote have changed since, for example when a session recorded more spend under the target name. `--force` puts the rows back anyway, and the spend recorded since is lost. Rows of sessions deleted since stay deleted. Once applied, the backup is renamed with an `.undone` suffix, so it cannot be applied twice.
 

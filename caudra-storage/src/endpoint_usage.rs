@@ -19,6 +19,16 @@ pub const ENDPOINT_SEPARATOR: char = ':';
 /// provider. No provider slug or endpoint key reads this way.
 pub const UNGROUPED: &str = ":endpoints";
 const RENAME_OPERATION: &str = "endpoint_usage_rename";
+/// How a session's per-model row that moved spend lands on adds that spend
+/// up, keeping a known cost where only one side has one.
+pub(crate) const MODEL_USAGE_SUMS: &str = "input_tokens = input_tokens + excluded.input_tokens, \
+     output_tokens = output_tokens + excluded.output_tokens, \
+     cache_creation = cache_creation + excluded.cache_creation, \
+     cache_read = cache_read + excluded.cache_read, \
+     cost = coalesce(cost + excluded.cost, cost, excluded.cost), \
+     subscription_cost = coalesce(subscription_cost + excluded.subscription_cost, \
+         subscription_cost, excluded.subscription_cost), \
+     no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate)";
 
 /// The provider a named endpoint's spend counts under, `None` for one that
 /// counts under no provider.
@@ -138,6 +148,7 @@ pub fn rename_endpoint_usage(
                     into: to.clone(),
                     model: None,
                     at: now_epoch(),
+                    sessions: None,
                 },
             )?;
             Ok(moved)
@@ -156,21 +167,16 @@ pub(crate) fn merge_model_usage(
 ) -> Result<usize, SessionError> {
     let (from, to) = (format!("{from}/"), format!("{to}/"));
     let moved = transaction.execute(
-        "INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation, \
-             cache_read, cost, subscription_cost, no_cost_estimate) \
-         SELECT session_id, ?2 || substr(model, length(?1) + 1), input_tokens, output_tokens, \
-             cache_creation, cache_read, cost, subscription_cost, no_cost_estimate \
-         FROM model_usage WHERE substr(model, 1, length(?1)) = ?1 \
-             AND (?3 IS NULL OR substr(model, length(?1) + 1) GLOB ?3) \
-         ON CONFLICT(session_id, model) DO UPDATE SET \
-             input_tokens = input_tokens + excluded.input_tokens, \
-             output_tokens = output_tokens + excluded.output_tokens, \
-             cache_creation = cache_creation + excluded.cache_creation, \
-             cache_read = cache_read + excluded.cache_read, \
-             cost = coalesce(cost + excluded.cost, cost, excluded.cost), \
-             subscription_cost = coalesce(subscription_cost + excluded.subscription_cost, \
-                 subscription_cost, excluded.subscription_cost), \
-             no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate)",
+        &format!(
+            "INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, \
+                 cache_creation, cache_read, cost, subscription_cost, no_cost_estimate) \
+             SELECT session_id, ?2 || substr(model, length(?1) + 1), input_tokens, \
+                 output_tokens, cache_creation, cache_read, cost, subscription_cost, \
+                 no_cost_estimate \
+             FROM model_usage WHERE substr(model, 1, length(?1)) = ?1 \
+                 AND (?3 IS NULL OR substr(model, length(?1) + 1) GLOB ?3) \
+             ON CONFLICT(session_id, model) DO UPDATE SET {MODEL_USAGE_SUMS}"
+        ),
         params![from, to, model],
     )?;
     transaction.execute(

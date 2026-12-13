@@ -94,6 +94,8 @@ test.each<[string, Parameters<typeof pickFilter>, Partial<UsageSearch> | null]>(
   ["a node on a node's page filters by nothing", ["node", { label: "gpu", node: GPU }, false], null],
   ["a token type filters by nothing", ["token_type", { label: "input", node: null }, true], null],
   ["a key with no label filters by nothing", ["provider_account", { label: "", node: null }, true], null],
+  ["a provider's usage with no account recorded filters by nothing", ["provider_account", { label: "anthropic/", node: null }, true], null],
+  ["a provider account filters by its label", ["provider_account", { label: "anthropic/work", node: null }, true], { provider_account: "anthropic/work" }],
 ])("%s", (_, args, filter) => {
   expect(pickFilter(...args)).toEqual(filter)
 })
