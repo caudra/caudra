@@ -34,7 +34,7 @@ export function RenameProviderDialog({ manager, entry, unsaved, close, renamed }
     else setWarnings(texts)
   }
   return (
-    <Dialog open onOpenChange={(open) => { if (!open && !manager.busy) close() }}>
+    <Dialog open onOpenChange={(open) => { if (!open && (warnings !== null || !manager.busy)) close() }}>
       <DialogContent data-testid="rename-provider-dialog">
         <DialogHeader>
           <DialogHelpTitle topic="providers-rename">{RENAME_PROVIDER}</DialogHelpTitle>

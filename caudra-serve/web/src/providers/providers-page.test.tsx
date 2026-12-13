@@ -35,7 +35,7 @@ let root: Root
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 afterEach(() => { act(() => root.unmount()); document.body.replaceChildren() })
 
-async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) => Response, node = NODE, read?: (path: string) => Response | undefined) {
+async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) => Response, node = NODE, read?: (path: string) => Response | Promise<Response> | undefined) {
   const store = createAppStore({
     fetch: async (url, init) => {
       const path = String(url)
@@ -43,7 +43,7 @@ async function mount(ui: ReactNode, write?: (path: string, init?: RequestInit) =
       if (path === providerAccountsRefreshPath(node)) return new Response(null, { status: ACCEPTED })
       if (init?.method && init.method !== "GET") return write!(path, init)
       if (path === capabilitiesPath(node)) return Response.json({ version: 1, operations: ["providers.read", "providers.write"] })
-      if (path === `${nodePrefix(node)}/manage/providers`) return Response.json({ providers: entries, revision: "first" })
+      if (path === `${nodePrefix(node)}/manage/providers`) return read?.(path) ?? Response.json({ providers: entries, revision: "first" })
       if (path === `${nodePrefix(node)}${PROVIDER_SCHEMA_PATH}`) return Response.json(schema)
       return read?.(path) ?? new Promise<Response>(() => undefined)
     },
@@ -204,6 +204,22 @@ test("only a writable custom provider offers a rename", async () => {
   await mount(<ProvidersPage node={NODE} />)
   expect(row("custom").querySelector('[data-testid="rename-provider"]')).not.toBeNull()
   for (const kind of ["builtin", "hub_defined"]) expect(row(kind).querySelector('[data-testid="rename-provider"]')).toBeNull()
+})
+
+test("a renamed provider's dialog closes on Escape while the page reads the providers again", async () => {
+  let renamed = false
+  const warning = { kind: "env_name", from: "CUSTOM_API_KEY", to: "LAB_API_KEY", set: false } as const
+  await mount(<ProvidersPage node={NODE} />, () => {
+    renamed = true
+    return Response.json({ revision: "second", slug: RENAMED_TO, warnings: [warning] })
+  }, NODE, (path) => (renamed && path === PATH ? new Promise<Response>(() => undefined) : undefined))
+  await openRename("custom")
+  await renameTo(RENAMED_TO)
+  expect(renameDialog()!.querySelector('[data-testid="rename-provider-warnings"]')).not.toBeNull()
+
+  await act(async () => { document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })) })
+
+  expect(renameDialog()).toBeNull()
 })
 
 test("a rename sends the new slug against the read revision and shows what to change by hand", async () => {
