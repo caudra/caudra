@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -13,11 +14,13 @@ use tracing::warn;
 use crate::auth::{AUTH_DIR, AUTH_FILE_MODE, read_private_credential, save_auth, validate_name};
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::{
-    StateClass, StateDir, StorageError, exclusive_state_lock, sync_parent_dir,
-    try_exclusive_state_lock,
+    StateClass, StateDir, StorageError, exclusive_state_lock, lock_until, sync_parent_dir,
+    try_exclusive_state_lock, try_shared_state_lock,
 };
 
 const ENDPOINTS_LOCK: &str = "endpoints.lock";
+/// How long a reader waits for an edit of the endpoints to finish.
+const ENDPOINTS_SHARE_WAIT: Duration = Duration::from_secs(2);
 /// Beside the class directories of the endpoints' keys, where no listing
 /// takes it for a key.
 const PENDING_RENAME_FILE: &str = "endpoint-renaming.json";
@@ -42,6 +45,16 @@ pub fn lock_endpoints(dir: &StateDir) -> Result<File, StorageError> {
 /// [`lock_endpoints`], or `None` at once while another holder has it.
 pub fn try_lock_endpoints(dir: &StateDir) -> Result<Option<File>, StorageError> {
     try_exclusive_state_lock(&dir.persistent_path().join(ENDPOINTS_LOCK), AUTH_FILE_MODE)
+}
+
+/// Holds every edit [`lock_endpoints`] guards off until dropped, for a
+/// reader that must never see one half made, such as a rename between its
+/// steps. Readers share it. Waits a moment, then answers `None`.
+pub fn share_endpoints(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    let path = dir.persistent_path().join(ENDPOINTS_LOCK);
+    lock_until(Instant::now() + ENDPOINTS_SHARE_WAIT, || {
+        try_shared_state_lock(&path, AUTH_FILE_MODE)
+    })
 }
 
 /// What moves each time a named endpoint's key is saved or deleted, so a

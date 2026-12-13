@@ -42,10 +42,11 @@ use caudra_providers::provider_accounts::hub::{
 };
 use caudra_providers::provider_accounts::login_flow::{LoginRequest, Subscription};
 use caudra_providers::provider_accounts::{RenameFollower, install_rename_follower};
+use caudra_storage::active_endpoint::share_endpoints;
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::{Node, canonical_id};
 use caudra_storage::private_file::{PrivateFile, PrivateFileError};
-use caudra_storage::provider_accounts::ProviderAccountName;
+use caudra_storage::provider_accounts::{ProviderAccountName, share_provider_account_edits};
 use caudra_storage::{StateClass, StateDir};
 use futures_util::{StreamExt, stream};
 use http::{HeaderMap, StatusCode};
@@ -111,6 +112,8 @@ const UNKNOWN_PROVIDER_ACCOUNT: &str = "The hub stores no provider account by th
 pub(super) const UNKNOWN_PROVIDER_ACCOUNT_KIND: &str = "unknown_provider_account";
 const UNREADABLE: &str = "The hub could not read its provider accounts; see the server's log";
 const UNREADABLE_KIND: &str = "unreadable";
+pub(super) const EDIT_UNDER_WAY: &str =
+    "an edit of the hub's provider accounts or model endpoints is still under way";
 const NOT_MANAGING: &str = "This hub does not manage the node, so it lends it no provider accounts";
 pub(super) const NOT_MANAGING_KIND: &str = "not_managing";
 const NOT_LEASABLE: &str = "This server lends a Copilot account only when its own GitHub sign-in got the token. Sign in to GitHub again on this server to lend this one";
@@ -1820,11 +1823,21 @@ fn breaks_lending(
 }
 
 /// What node `id` may use now, as its links tell it: nothing while this
-/// hub does not manage it.
+/// hub does not manage it. Read while no edit of the provider accounts or
+/// endpoints is under way, as a rename renames the definition first and
+/// what is lent of it after, so a read between the two would list it under
+/// neither name, and its nodes would lose the origin they follow it by.
 pub(super) fn lent_to(links: &LinkHub, id: &str) -> Result<Lending, Failure> {
     let Some(tenure) = managed_in(links, id)? else {
         return Ok(Lending::default());
     };
+    let editing = || Failure::Unreadable(EDIT_UNDER_WAY.to_owned());
+    let _provider_accounts = share_provider_account_edits(&links.store)
+        .map_err(|error| Failure::Unreadable(error.to_string()))?
+        .ok_or_else(editing)?;
+    let _endpoints = share_endpoints(&links.store)
+        .map_err(|error| Failure::Unreadable(error.to_string()))?
+        .ok_or_else(editing)?;
     let (_, given) = links.hub_provider_accounts.given(id, Some(&tenure))?;
     let (assigned, endpoints, mcp, variables) = given.map_or_else(Default::default, |given| {
         (given.assigned, given.endpoints, given.mcp, given.variables)

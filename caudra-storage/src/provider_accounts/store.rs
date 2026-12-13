@@ -17,7 +17,7 @@ use crate::auth::{
 };
 use crate::{
     StateDir, StorageError, durable_rename, exclusive_state_lock, lock_until, sync_parent_dir,
-    try_exclusive_state_lock,
+    try_exclusive_state_lock, try_shared_state_lock,
 };
 
 const PROVIDER_ACCOUNTS_DIR: &str = "accounts";
@@ -214,6 +214,17 @@ pub fn lock_provider_account_edits(dir: &StateDir) -> Result<File, StorageError>
         try_exclusive_state_lock(&path, AUTH_FILE_MODE)
     })?
     .ok_or(StorageError::ProviderAccountsBusy)
+}
+
+/// Holds every change [`lock_provider_account_edits`] guards off until
+/// dropped, for a reader that must never see one half made, such as a
+/// rename between its steps. Readers share it. Waits as long as an edit
+/// would, then answers `None`.
+pub fn share_provider_account_edits(dir: &StateDir) -> Result<Option<File>, StorageError> {
+    let path = provider_accounts_root(dir).join(EDITS_LOCK);
+    lock_until(Instant::now() + EDITS_LOCK_WAIT, || {
+        try_shared_state_lock(&path, AUTH_FILE_MODE)
+    })
 }
 
 /// [`lock_provider_account_edits`] without waiting: `None` while another

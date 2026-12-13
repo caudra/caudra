@@ -16,8 +16,10 @@ use caudra_link::control::{
     REFUSED_STALE_DEFINITION,
 };
 use caudra_providers::provider_accounts::hub::key_digest;
+use caudra_storage::active_endpoint::lock_endpoints;
 use caudra_storage::auth::save_decision_credentials;
 use caudra_storage::paths::config_dir_path;
+use caudra_storage::provider_accounts::lock_provider_account_edits;
 use http::header::IF_MATCH;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -27,7 +29,7 @@ use super::{KIND_FIELD, Linked, Rig, TestNode, eventually};
 use crate::link::hub_endpoints::{KEY_UNSET_KIND, SIGNS_IN_KIND};
 use crate::link::hub_leases::own_endpoint_names;
 use crate::link::hub_provider_accounts::{
-    LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to,
+    EDIT_UNDER_WAY, Failure, LEASE_NOT_ASSIGNED, LEASE_NOT_MANAGING, Lending, lend, lent_to,
 };
 use crate::link::hub_providers::REFERENCE_KIND;
 use crate::link::lending_changes;
@@ -500,6 +502,37 @@ fn a_malformed_providers_file_is_logged_by_path_and_kind_alone() {
         assert!(!text.contains(MALFORMED_CANARY), "{text}");
     }
     println!("{OWN_CONFIG_DONE}");
+}
+
+enum Editing {
+    ProviderAccounts,
+    Endpoints,
+}
+
+/// A rename renames a definition first and what the hub lends of it after,
+/// holding its edit lock throughout. A list read meanwhile waits for it,
+/// and answers nothing once it waited too long, never a list that names
+/// the renamed one under neither name.
+#[test_case(Editing::ProviderAccounts ; "provider_accounts")]
+#[test_case(Editing::Endpoints ; "endpoints")]
+fn a_list_read_during_an_edit_waits_for_it(editing: Editing) {
+    let linked = Linked::start_with(TestNode::local(Arc::default()).with_store());
+    super::hub_provider_accounts::manage(&linked.rig, &linked.node, &linked.open);
+    let links = Arc::clone(linked.rig.hub.server.links().unwrap());
+    let edit = match editing {
+        Editing::ProviderAccounts => lock_provider_account_edits(&links.store).unwrap(),
+        Editing::Endpoints => lock_endpoints(&links.store).unwrap(),
+    };
+
+    let during = lent_to(&links, &linked.id);
+    drop(edit);
+    let after = lent_to(&links, &linked.id);
+
+    assert!(
+        matches!(&during, Err(Failure::Unreadable(reason)) if reason == EDIT_UNDER_WAY),
+        "a list was read during an edit"
+    );
+    assert!(after.is_ok(), "the hub could not say what it lends");
 }
 
 fn lending_of(name: &str, origin: &str, key: &str) -> Lending {
