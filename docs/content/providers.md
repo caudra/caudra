@@ -774,7 +774,7 @@ Switch the active endpoint with the **Decisions** row of `/model`, `/decisions m
 
 #### Decision prices
 
-Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `decision` purpose, priced from the table below by the model id the endpoint answered with, then by the configured `model`. Prices are per 1M tokens, and a prompt past a threshold bills in full at that row's long rates. Answers Caudra reuses from its own cache cost nothing. A model outside the table, such as a local `decision-1`, adds its tokens without a cost, and Caudra counts it as an unpriced turn.
+Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `decision` purpose, priced from the table below by the model id the endpoint answered with, then by the configured `model`. Prices are per 1M tokens, and a prompt past a threshold bills in full at that row's long rates. Answers Caudra reuses from its own cache cost nothing. A model outside the table, such as a local `decision-1`, adds its tokens without a cost, and Caudra counts it as an unpriced turn. Usage views list the endpoint beneath the provider its spend counts under, which `usage_provider` sets.
 
 | Protocol | Models | Input | Cache read | Cache write | Output | Prompts past a threshold |
 |----------|--------|-------|------------|-------------|--------|--------------------------|
