@@ -596,6 +596,11 @@ const = "PROVIDER_ACCOUNTS_VERSION"
 reason = "The caudra.db schema version whose step renames the provider account tables, tracked as SCHEMA_VERSION"
 
 [[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "ENDPOINT_USAGE_VERSION"
+reason = "The caudra.db schema version whose step files each named endpoint's spend under its class, tracked as SCHEMA_VERSION"
+
+[[exempt]]
 path = "caudra-serve/src/link/wake.rs"
 const = "ACP_PROTOCOL_VERSION"
 reason = "ACP protocol version the hub's agent-wake client announces, set by the ACP spec"

@@ -183,6 +183,18 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 86, filing each endpoint's spend under its bare name again.
+#[cfg(test)]
+macro_rules! endpoint_usage_downgrade {
+    () => {
+        "UPDATE usage_ledger SET provider = substr(provider, instr(provider, ':') + 1) \
+             WHERE instr(provider, ':') > 0;\n\
+         UPDATE model_usage SET model = substr(model, instr(model, ':') + 1) \
+             WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
+                 OR model LIKE 'images:%';\n"
+    };
+}
+
 /// Undoes schema 85.
 #[cfg(test)]
 macro_rules! provider_account_tables_downgrade {
@@ -271,11 +283,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 85 to 79, including the collection generation triggers.
+/// Undoes schemas 86 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            endpoint_usage_downgrade!(),
             provider_account_tables_downgrade!(),
             efficiency_downgrade!(),
             peer_names_downgrade!(),
@@ -290,7 +303,7 @@ macro_rules! collection_generations_downgrade {
 #[cfg(test)]
 pub(crate) const COLLECTION_GENERATIONS_DOWNGRADE: &str = collection_generations_downgrade!();
 
-/// Undoes schemas 85 to 78 in a migration fixture.
+/// Undoes schemas 86 to 78 in a migration fixture.
 #[cfg(test)]
 macro_rules! memory_placement_downgrade {
     () => {
@@ -303,7 +316,7 @@ macro_rules! memory_placement_downgrade {
     };
 }
 
-/// Undoes schemas 85 to 77.
+/// Undoes schemas 86 to 77.
 #[cfg(test)]
 macro_rules! memory_collections_downgrade {
     () => {
@@ -760,8 +773,9 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = PROVIDER_ACCOUNTS_VERSION;
+const SCHEMA_VERSION: i64 = ENDPOINT_USAGE_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
+const ENDPOINT_USAGE_VERSION: i64 = 86;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1809,7 +1823,68 @@ const MIGRATIONS: &[Migration] = &[
         to: PROVIDER_ACCOUNTS_VERSION,
         sql: PROVIDER_ACCOUNT_RENAMES,
     },
+    Migration {
+        from: PROVIDER_ACCOUNTS_VERSION,
+        to: ENDPOINT_USAGE_VERSION,
+        sql: ENDPOINT_USAGE_KEYS,
+    },
 ];
+
+/// Schema 86: a named endpoint's spend is filed under `<class>:<name>`, never
+/// a provider's slug. The ledger's purpose tells whose spend a row is: a
+/// decision call's, or an app's, which only its decisions make, is the
+/// decision endpoint's, and an image call's the image backend's. Spend filed
+/// under `decision`, the protocol older builds named it by, becomes
+/// `decisions:decision`. A session's per-model key moves where the ledger
+/// files its `provider/model` under one class of endpoint alone; one a chat
+/// model shares, as `openai` serving both does, stays where it is.
+const ENDPOINT_USAGE_KEYS: &str = "
+CREATE TEMP TABLE endpoint_specs AS
+    SELECT provider || '/' || model AS spec,
+        max(CASE purpose WHEN 'image' THEN 'images:' WHEN 'decision' THEN 'decisions:'
+            WHEN 'app' THEN 'decisions:' END) AS prefix
+    FROM usage_ledger WHERE instr(provider, ':') = 0
+    GROUP BY provider, model
+    HAVING count(DISTINCT CASE purpose WHEN 'image' THEN 'images:' WHEN 'decision' THEN 'decisions:'
+            WHEN 'app' THEN 'decisions:' ELSE '' END) = 1
+        AND prefix IS NOT NULL;
+INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation,
+        cache_read, cost, subscription_cost, no_cost_estimate)
+    SELECT usage.session_id, endpoint_specs.prefix || usage.model, usage.input_tokens,
+        usage.output_tokens, usage.cache_creation, usage.cache_read, usage.cost,
+        usage.subscription_cost, usage.no_cost_estimate
+    FROM model_usage AS usage JOIN temp.endpoint_specs ON endpoint_specs.spec = usage.model
+    WHERE true
+    ON CONFLICT(session_id, model) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cache_creation = cache_creation + excluded.cache_creation,
+        cache_read = cache_read + excluded.cache_read,
+        cost = coalesce(cost + excluded.cost, cost, excluded.cost),
+        subscription_cost = coalesce(subscription_cost + excluded.subscription_cost,
+            subscription_cost, excluded.subscription_cost),
+        no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate);
+DELETE FROM model_usage WHERE model IN (SELECT spec FROM temp.endpoint_specs);
+DROP TABLE temp.endpoint_specs;
+INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose,
+        ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read,
+        cost, priced_turns, unpriced_turns, project, worktree)
+    SELECT bucket_start, CASE purpose WHEN 'image' THEN 'images:' ELSE 'decisions:' END || provider,
+        provider_account, model, cwd, purpose, ephemeral, subscription, input_tokens,
+        output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns, project,
+        worktree
+    FROM usage_ledger WHERE purpose IN ('decision', 'app', 'image') AND instr(provider, ':') = 0
+    ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral,
+        subscription) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cache_creation = cache_creation + excluded.cache_creation,
+        cache_read = cache_read + excluded.cache_read,
+        cost = cost + excluded.cost,
+        priced_turns = priced_turns + excluded.priced_turns,
+        unpriced_turns = unpriced_turns + excluded.unpriced_turns;
+DELETE FROM usage_ledger WHERE purpose IN ('decision', 'app', 'image') AND instr(provider, ':') = 0;
+";
 
 /// Schema 85: credentials are provider accounts again. Only names change, so
 /// each table and column is renamed in place.
@@ -9774,6 +9849,47 @@ mod tests {
     const CREDENTIAL_ROWS_KEPT: &str = "renaming accounts to credentials must keep every row";
     const PROVIDER_ACCOUNT_ROWS_KEPT: &str =
         "renaming credentials to provider accounts and back must keep every row";
+    const ENDPOINT_USAGE_PREVIOUS_SCHEMA: i64 = 85;
+    const ENDPOINT_USAGE_FILED: &str =
+        "an endpoint's spend must be filed under its class and name, and a provider's must stay";
+    const ENDPOINT_USAGE_ADDED_UP: &str = "spend that meets under one key must add up";
+    const ENDPOINT_USAGE_RESTORED: &str = "the downgrade must file every row as it was";
+    /// `(provider, model, purpose, input)` ledger rows as schema 85 filed them,
+    /// in the shapes real databases hold.
+    const LEGACY_LEDGER: [(&str, &str, &str, i64); 7] = [
+        ("anthropic", "claude", "chat", 1),
+        ("decision", "decision-1", "decision", 2),
+        ("ninfer", "decision-1", "decision", 3),
+        ("openai", "gpt-6-luna", "decision", 4),
+        ("openai", "gpt-6-luna", "chat", 5),
+        ("chatgpt", "gpt-image", "image", 6),
+        ("ninfer", "decision-1", "app", 7),
+    ];
+    const FILED_LEDGER: [(&str, &str, &str, i64); 7] = [
+        ("anthropic", "claude", "chat", 1),
+        ("decisions:decision", "decision-1", "decision", 2),
+        ("decisions:ninfer", "decision-1", "app", 7),
+        ("decisions:ninfer", "decision-1", "decision", 3),
+        ("decisions:openai", "gpt-6-luna", "decision", 4),
+        ("images:chatgpt", "gpt-image", "image", 6),
+        ("openai", "gpt-6-luna", "chat", 5),
+    ];
+    /// A session's `(model, input)` keys as schema 85 filed them. The key
+    /// `openai/gpt-6-luna` holds chat and decision spend alike.
+    const LEGACY_MODEL_USAGE: [(&str, i64); 5] = [
+        ("anthropic/claude", 1),
+        ("chatgpt/gpt-image", 6),
+        ("decision/decision-1", 2),
+        ("ninfer/decision-1", 3),
+        ("openai/gpt-6-luna", 4),
+    ];
+    const FILED_MODEL_USAGE: [(&str, i64); 5] = [
+        ("anthropic/claude", 1),
+        ("decisions:decision/decision-1", 2),
+        ("decisions:ninfer/decision-1", 3),
+        ("images:chatgpt/gpt-image", 6),
+        ("openai/gpt-6-luna", 4),
+    ];
     const REMOTE_WORKSPACE_SOURCE: &str = "https://workcell.example";
     /// A managed sandbox's binding named its provider's proxy endpoint.
     const SANDBOX_WORKSPACE_SOURCE: &str = "https://sandbox.example";
@@ -17502,6 +17618,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 provider_account_tables_downgrade!(),
                 message_control_downgrade!()
             ))
@@ -17534,6 +17651,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
                 peer_names_downgrade!(),
@@ -17573,6 +17691,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!()
             ))
@@ -20813,7 +20932,10 @@ CREATE TABLE subagents (
         let before = PROVIDER_ACCOUNT_TABLES.map(|table| table_rows(&database.connection, table));
         database
             .connection
-            .execute_batch(provider_account_tables_downgrade!())
+            .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
+                provider_account_tables_downgrade!()
+            ))
             .unwrap();
         assert_eq!(
             CREDENTIAL_TABLES.map(|table| table_rows(&database.connection, table)),
@@ -20968,5 +21090,147 @@ CREATE TABLE subagents (
                 "{table}: {OLD_ROWS_PLACED}"
             );
         }
+    }
+
+    /// A fresh database holding `ledger` and one session's `models` as
+    /// schema 85 filed them, opened again so it migrates.
+    fn migrate_endpoint_usage(
+        state: &StateDir,
+        ledger: &[(&str, &str, &str, i64)],
+        models: &[(&str, i64, Option<f64>)],
+    ) -> SessionDatabase {
+        let mut database = SessionDatabase::open_state(state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        for (provider, model, purpose, input) in ledger {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO usage_ledger (bucket_start, provider, model, cwd, purpose, \
+                         ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
+                         cache_read, cost, priced_turns, unpriced_turns, project, worktree) \
+                     VALUES (0, ?1, ?2, ?3, ?4, 0, 0, ?5, 0, 0, 0, 0.0, 1, 0, ?3, ?3)",
+                    params![provider, model, CWD, purpose, input],
+                )
+                .unwrap();
+        }
+        for (model, input, cost) in models {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, \
+                         cache_creation, cache_read, cost, no_cost_estimate) \
+                     VALUES (?1, ?2, ?3, 0, 0, 0, ?4, 1)",
+                    params![session.id.as_bytes().as_slice(), model, input, cost],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .pragma_update(None, "user_version", ENDPOINT_USAGE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+        SessionDatabase::open_state(state).unwrap()
+    }
+
+    fn ledger_spend(connection: &Connection) -> Vec<(String, String, String, i64)> {
+        connection
+            .prepare(
+                "SELECT provider, model, purpose, input_tokens FROM usage_ledger ORDER BY 1, 2, 3",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn model_spend(connection: &Connection) -> Vec<(String, i64, Option<f64>)> {
+        connection
+            .prepare("SELECT model, input_tokens, cost FROM model_usage ORDER BY 1")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn owned<const N: usize>(
+        rows: [(&str, &str, &str, i64); N],
+    ) -> Vec<(String, String, String, i64)> {
+        rows.map(|(provider, model, purpose, input)| {
+            (provider.into(), model.into(), purpose.into(), input)
+        })
+        .into()
+    }
+
+    fn priced<const N: usize>(rows: [(&str, i64); N]) -> Vec<(String, i64, Option<f64>)> {
+        rows.map(|(model, input)| (model.into(), input, None))
+            .into()
+    }
+
+    #[test]
+    fn endpoint_usage_migrates_by_purpose_and_downgrades_back() {
+        let (_temp, state) = state_dir();
+        let legacy = LEGACY_MODEL_USAGE.map(|(model, input)| (model, input, None));
+
+        let migrated = migrate_endpoint_usage(&state, &LEGACY_LEDGER, &legacy);
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned(FILED_LEDGER),
+            "{ENDPOINT_USAGE_FILED}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            priced(FILED_MODEL_USAGE),
+            "{ENDPOINT_USAGE_FILED}"
+        );
+        migrated
+            .connection
+            .execute_batch(endpoint_usage_downgrade!())
+            .unwrap();
+        let mut legacy_ledger = owned(LEGACY_LEDGER);
+        legacy_ledger.sort();
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            legacy_ledger,
+            "{ENDPOINT_USAGE_RESTORED}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            priced(LEGACY_MODEL_USAGE),
+            "{ENDPOINT_USAGE_RESTORED}"
+        );
+    }
+
+    #[test]
+    fn endpoint_usage_migration_adds_up_spend_that_meets() {
+        let (_temp, state) = state_dir();
+        let filed = "decisions:ninfer";
+        let ledger = [
+            ("ninfer", "decision-1", "decision", 3),
+            (filed, "decision-1", "decision", 10),
+        ];
+        let models = [
+            ("ninfer/decision-1", 3, Some(0.5)),
+            ("decisions:ninfer/decision-1", 10, None),
+        ];
+
+        let migrated = migrate_endpoint_usage(&state, &ledger, &models);
+
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned([(filed, "decision-1", "decision", 13)]),
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            [("decisions:ninfer/decision-1".to_owned(), 13, Some(0.5))],
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
     }
 }
