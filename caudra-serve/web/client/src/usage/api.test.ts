@@ -21,7 +21,7 @@ test.each([USAGE_VERSION, NESTED_USAGE_VERSION])("a report asks for nested rows 
 
   const read = await client.report(SELF_NODE, PARAMS)
 
-  expect(read.version).toBe(version)
+  expect<number>(read.version).toBe(version)
   expect(sent[0]?.get("X-Caudra-Usage-Version")).toBe(String(NESTED_USAGE_VERSION))
 })
 
