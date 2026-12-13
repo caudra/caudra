@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::backups::{
-    back_up_usage_merge, read_usage_merge_backup, retire_usage_merge_backup,
-    settle_usage_merge_backup, usage_merge_backup_name, usage_merge_backups,
+    UNDONE_ALREADY, back_up_usage_merge, read_usage_merge_backup, retire_usage_merge_backup,
+    retired_usage_merge_backup, settle_usage_merge_backup, usage_merge_backup_name,
+    usage_merge_backups,
 };
 use crate::endpoint_usage::{
     ENDPOINT_SEPARATOR, EndpointOwner, UsageClass, endpoints_counted_under, merge_model_usage,
@@ -758,6 +759,9 @@ fn backup_path(dir: &StateDir, given: &Path) -> Result<PathBuf, UsageMergeError>
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() => Ok(path),
         Ok(_) => Err(refused("it is not a regular file".to_owned())),
+        Err(_) if retired_usage_merge_backup(&path).is_file() => {
+            Err(refused(UNDONE_ALREADY.to_owned()))
+        }
         Err(error) => Err(refused(error.to_string())),
     }
 }
@@ -1597,6 +1601,7 @@ mod tests {
         recorded_models, undo_usage_merge,
     };
     use crate::StateDir;
+    use crate::backups::UNDONE_ALREADY;
     use crate::cache_warming::{CacheWarmEpisode, CacheWarmLedger, EpisodeKind, EpisodeOutcome};
     use crate::id::SessionId;
     use crate::provider_account_switches::StoredProviderAccountSwitch;
@@ -2202,7 +2207,10 @@ mod tests {
 
         let again = undo_usage_merge(&dir, &backup, true).unwrap_err();
 
-        assert!(matches!(again, UsageMergeError::Backup { .. }), "{again}");
+        assert!(
+            matches!(&again, UsageMergeError::Backup { reason, .. } if reason == UNDONE_ALREADY),
+            "{again}"
+        );
         let mut undone = name.clone();
         undone.push(".undone");
         assert!(backup.with_file_name(undone).is_file(), "{RETIRED}");

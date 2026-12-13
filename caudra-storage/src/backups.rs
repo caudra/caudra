@@ -29,6 +29,7 @@ const BACKUP_EXTENSION: &str = "bak";
 const JSON_EXTENSION: &str = "json";
 const PENDING_EXTENSION: &str = "pending";
 const UNDONE_EXTENSION: &str = "undone";
+pub(crate) const UNDONE_ALREADY: &str = "it was undone already";
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 #[cfg(unix)]
 const BACKUP_FILE_MODE: u32 = 0o600;
@@ -100,19 +101,24 @@ pub(crate) fn settle_usage_merge_backup(pending: &Path) -> Result<PathBuf, Stora
 /// Marks the backup at `path` used, once its undo committed, so it cannot
 /// be applied twice.
 pub(crate) fn retire_usage_merge_backup(path: &Path) -> Result<PathBuf, StorageError> {
-    let mut retired = path.as_os_str().to_owned();
-    retired.push(format!(".{UNDONE_EXTENSION}"));
-    let retired = PathBuf::from(retired);
+    let retired = retired_usage_merge_backup(path);
     fs::rename(path, &retired)?;
     sync_parent_dir_durable(&retired)?;
     Ok(retired)
+}
+
+/// Where the backup at `path` lies once its undo committed.
+pub(crate) fn retired_usage_merge_backup(path: &Path) -> PathBuf {
+    let mut retired = path.as_os_str().to_owned();
+    retired.push(format!(".{UNDONE_EXTENSION}"));
+    PathBuf::from(retired)
 }
 
 /// Whether `name` is a usage merge backup that can be undone, `Err` with
 /// why not.
 pub(crate) fn usage_merge_backup_name(name: &str) -> Result<(), &'static str> {
     if name.ends_with(&format!(".{UNDONE_EXTENSION}")) {
-        return Err("it was undone already");
+        return Err(UNDONE_ALREADY);
     }
     if name.ends_with(&format!(".{PENDING_EXTENSION}")) {
         return Err("its merge never committed");
