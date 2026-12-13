@@ -44,6 +44,10 @@ export function warningText(warning: RenameWarning): string | null {
       const { key, pattern } = warning as Extract<RenameWarning, { kind: "model_filter" }>
       return `${key} in caudra.toml still matches the old slug with ${pattern}. Edit it to match the new one.`
     }
+    case "steering_kept": {
+      const { key } = warning as Extract<RenameWarning, { kind: "steering_kept" }>
+      return `Steering in caudra.toml keeps its settings for ${key}, because the new slug already had settings for that model. Merge them by hand.`
+    }
     case "history_kept": {
       const { rows } = warning as Extract<RenameWarning, { kind: "history_kept" }>
       return `${rows} history ${rows === 1 ? "row stays" : "rows stay"} under the old slug, because the new slug already had the same rows.`

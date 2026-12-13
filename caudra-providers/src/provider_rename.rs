@@ -103,9 +103,13 @@ pub enum ProviderRenameWarning {
     /// The provider read its key from `name`, its old slug's variable, which
     /// the rename wrote as its `api_key_env`.
     KeyEnvWritten { name: String },
-    /// A `[provider]` model filter of the global `caudra.toml` names the old
-    /// slug, and a rename never rewrites a pattern.
+    /// A `[provider]` model filter of the global `caudra.toml` matches the
+    /// old slug and not the new one, and a rename never rewrites a pattern.
     ModelFilter { key: String, pattern: String },
+    /// `[agent.steering.models]` in the global `caudra.toml` keeps its entry
+    /// `key` for the old slug, because the same model under the new slug
+    /// has one already.
+    SteeringKept { key: String },
     /// Rows the new slug already held a row of the same key for, which stay
     /// under the old one.
     HistoryKept { rows: usize },
@@ -494,6 +498,12 @@ fn warnings(
             pattern: pattern.clone(),
         }
     }));
+    warnings.extend(
+        global
+            .steering_kept
+            .iter()
+            .map(|key| ProviderRenameWarning::SteeringKept { key: key.clone() }),
+    );
     if kept > 0 {
         warnings.push(ProviderRenameWarning::HistoryKept { rows: kept });
     }
@@ -786,6 +796,7 @@ mod tests {
                 file.get(TO).map(ProviderDef::is_accounts_only),
                 own_accounts.then_some(true)
             );
+            assert_eq!(file.provider_order(), [TO, SPARE]);
             assert_eq!(list_provider_accounts(dir, TO).unwrap().len(), 1);
             assert!(!provider_history_exists(dir, FROM).unwrap());
             assert_eq!(read_favorites(dir), [spec(TO)]);

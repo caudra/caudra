@@ -19,7 +19,7 @@ use crate::provider_accounts::{
     ACTIVE_PROVIDER_ACCOUNT_SELECTIONS, merge_usage, provider_accounts_root, validate_provider_slug,
 };
 use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
-use crate::state::{SCOPE_GLOBAL, StateKey};
+use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::thinking::SELECTED_BY_MODEL;
 use crate::{StateClass, StateDir, StorageError, sync_parent_dir};
 
@@ -163,7 +163,7 @@ pub fn end_provider_rename(dir: &StateDir) -> Result<(), StorageError> {
 }
 
 pub fn read_provider_renames(dir: &StateDir) -> Result<ProviderRenames, StorageError> {
-    Ok(crate::state::get(dir, SCOPE_GLOBAL, RENAMED)?.unwrap_or_default())
+    Ok(state::get(dir, SCOPE_GLOBAL, RENAMED)?.unwrap_or_default())
 }
 
 /// Logs `from` as renamed to `to`, alone, so `from/<model>` resolves before
@@ -439,7 +439,6 @@ mod tests {
 
     use super::*;
     use crate::sessions::{SESSIONS_DB_FILE, Session};
-    use crate::state;
     use crate::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 
     const FROM: &str = "ninfer-4090";

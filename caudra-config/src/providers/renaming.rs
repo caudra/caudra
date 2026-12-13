@@ -5,8 +5,9 @@ use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Key, Table, Value};
 
-use super::{EndpointTable, ProvidersFile, ProvidersFileError};
+use super::{EndpointTable, MIN_PROVIDER_ORDER, ProvidersFile, ProvidersFileError};
 use crate::global_file::{GlobalDocument, GlobalFileError};
+use crate::model_glob;
 use crate::toml_document::set_value;
 
 const API_KEY_ENV_KEY: &str = "api_key_env";
@@ -22,8 +23,12 @@ const STEERING_MODELS: [&str; 3] = ["agent", "steering", "models"];
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GlobalConfigRenamed {
     pub changed: bool,
-    /// `(key, pattern)` of each `[provider]` filter entry naming the old slug.
+    /// `(key, pattern)` of each `[provider]` filter entry that matches the
+    /// old slug and not the new one.
     pub model_filters: Vec<(String, String)>,
+    /// Each `[agent.steering.models]` key naming the old slug that stays,
+    /// since the same model under the new slug has one already.
+    pub steering_kept: Vec<String>,
 }
 
 impl ProvidersFile {
@@ -31,16 +36,31 @@ impl ProvidersFile {
     /// stands, its own `default_model` from `from/<model>` to `to/<model>`,
     /// and `from` in the provider order to `to`. `key_env` is written as the
     /// provider's `api_key_env` when it names none, for a key read from the
-    /// variable its old slug implied. False when the file has no `[from]`,
-    /// as after the same rename.
+    /// variable its old slug implied. The order follows even without a
+    /// `[from]`, as for a provider the managing hub defines. False when
+    /// nothing in the file names `from`, as after the same rename.
     pub fn rename_provider(
         &mut self,
         from: &str,
         to: &str,
         key_env: Option<&str>,
     ) -> Result<bool, ProvidersFileError> {
+        let ordered = self.provider_order().iter().any(|slug| slug == from);
+        if ordered {
+            let mut order: Vec<String> = Vec::new();
+            for slug in self.provider_order() {
+                let slug = if slug == from { to } else { slug.as_str() };
+                if !order.iter().any(|listed| listed == slug) {
+                    order.push(slug.to_owned());
+                }
+            }
+            if order.len() < MIN_PROVIDER_ORDER {
+                order.clear();
+            }
+            self.set_provider_order(&order)?;
+        }
         let Some(mut def) = self.config.providers.remove(from) else {
-            return Ok(false);
+            return Ok(ordered);
         };
         let respec = |model: &str| {
             model
@@ -70,14 +90,6 @@ impl ProvidersFile {
             def.default_model = Some(model);
         }
         self.config.providers.insert(to.to_owned(), def);
-        let order = self.provider_order();
-        if order.iter().any(|slug| slug == from) {
-            let order: Vec<String> = order
-                .iter()
-                .map(|slug| if slug == from { to } else { slug }.to_owned())
-                .collect();
-            self.set_provider_order(&order)?;
-        }
         Ok(true)
     }
 
@@ -124,7 +136,8 @@ pub fn rename_provider_in_global_config(
     let mut document = file.document.clone();
     let mut renamed = GlobalConfigRenamed {
         changed: false,
-        model_filters: model_filters(&document, from),
+        model_filters: model_filters(&document, from, to),
+        steering_kept: Vec::new(),
     };
     let (old, new) = (prefix(from), prefix(to));
     if let Some(provider) = document
@@ -146,6 +159,7 @@ pub fn rename_provider_in_global_config(
         for key in named {
             let target = format!("{new}{}", &key[old.len()..]);
             if models.contains_key(&target) {
+                renamed.steering_kept.push(key);
                 continue;
             }
             if let Some((key, item)) = models.remove_entry(&key) {
@@ -176,8 +190,9 @@ fn table_at<'a>(document: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut 
     Some(table)
 }
 
-/// Each `[provider]` model filter entry whose provider part names `from`.
-fn model_filters(document: &DocumentMut, from: &str) -> Vec<(String, String)> {
+/// Each `[provider]` model filter entry whose provider part matches `from`
+/// and not `to`.
+fn model_filters(document: &DocumentMut, from: &str, to: &str) -> Vec<(String, String)> {
     let Some(provider) = document.get(PROVIDER_TABLE).and_then(Item::as_table_like) else {
         return Vec::new();
     };
@@ -189,9 +204,13 @@ fn model_filters(document: &DocumentMut, from: &str) -> Vec<(String, String)> {
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|pattern| {
-                    pattern
+                    let provider = pattern
                         .split_once(SPEC_SEPARATOR)
-                        .is_some_and(|(provider, _)| provider.contains(from))
+                        .map_or(*pattern, |(provider, _)| provider);
+                    model_glob(provider).is_ok_and(|glob| {
+                        let glob = glob.compile_matcher();
+                        glob.is_match(from) && !glob.is_match(to)
+                    })
                 })
                 .map(move |pattern| (key.to_owned(), pattern.to_owned()))
         })
@@ -203,6 +222,7 @@ mod tests {
     use std::fs;
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
@@ -325,6 +345,22 @@ enabled = false
         assert_eq!(file.render(), settled);
     }
 
+    #[test_case(&[FROM, OTHER], &[TO, OTHER] ; "listed_once")]
+    #[test_case(&[FROM, OTHER, TO], &[TO, OTHER] ; "listed_under_both")]
+    #[test_case(&[FROM, TO], &[] ; "nothing_else_listed")]
+    fn the_order_follows_a_provider_the_file_has_no_table_for(listed: &[&str], followed: &[&str]) {
+        let order: Vec<String> = listed.iter().map(|slug| (*slug).to_owned()).collect();
+        let mut file = ProvidersFile::parse("version = 5\n").unwrap();
+        file.set_provider_order(&order).unwrap();
+
+        assert!(file.rename_provider(FROM, TO, None).unwrap());
+
+        let reparsed = ProvidersFile::parse(&file.render()).unwrap();
+        assert_eq!(reparsed.provider_order(), followed);
+        assert!(reparsed.get(TO).is_none());
+        assert!(!file.rename_provider(FROM, TO, None).unwrap());
+    }
+
     #[test]
     fn the_global_config_follows_and_names_the_filters_it_keeps() {
         let directory = TempDir::new().unwrap();
@@ -356,6 +392,51 @@ enabled = false
             "filters stay as written"
         );
         assert!(written.contains("# defaults"), "{written}");
+    }
+
+    #[test_case("ninfer-4090/*", true ; "the_old_slug")]
+    #[test_case("ninfer-*/*", true ; "a_glob_matching_only_the_old_slug")]
+    #[test_case("ninfer-4090*", true ; "a_pattern_without_a_model_part")]
+    #[test_case("ninfer*/*", false ; "a_glob_matching_both")]
+    #[test_case("*/*-preview", false ; "any_provider")]
+    #[test_case("old-ninfer-4090/*", false ; "a_slug_holding_the_old_one")]
+    #[test_case("openai/*", false ; "another_provider")]
+    fn a_filter_is_named_when_it_matches_the_old_slug_and_not_the_new(pattern: &str, named: bool) {
+        let document: DocumentMut = format!("[provider]\nexcluded_models = [\"{pattern}\"]\n")
+            .parse()
+            .unwrap();
+
+        let filters = model_filters(&document, FROM, TO);
+
+        assert_eq!(
+            filters,
+            named
+                .then(|| ("excluded_models".to_owned(), pattern.to_owned()))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_steering_key_the_new_slug_has_already_stays_and_is_named() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(CONFIG_FILE);
+        fs::write(
+            &path,
+            format!(
+                "version = {CONFIG_VERSION}\n{GLOBAL}\n[agent.steering.models.\"{TO}/qwen3\"]\nenabled = true\n"
+            ),
+        )
+        .unwrap();
+
+        let renamed = rename_provider_in_global_config(&path, FROM, TO).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+
+        assert_eq!(renamed.steering_kept, [format!("{FROM}/qwen3")]);
+        assert!(
+            written.contains(&format!("[agent.steering.models.\"{FROM}/qwen3\"]")),
+            "{written}"
+        );
     }
 
     #[test]

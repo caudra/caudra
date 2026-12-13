@@ -18,7 +18,7 @@ use caudra_storage::sessions::{SOURCE_CODE_TOOL_RENAMES, StoredMode};
 use caudra_storage::thinking::{StoredThinking, ThinkingParseError};
 use caudra_storage::version::UpdateChannel;
 use caudra_terminal_host::PANE_ENVIRONMENT;
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sha2::{Digest, Sha256};
@@ -3898,14 +3898,11 @@ impl ModelPolicy {
     fn compile(field: &'static str, patterns: &[String]) -> Result<GlobSet, ConfigError> {
         let mut globset = GlobSetBuilder::new();
         for pattern in patterns {
-            let glob = GlobBuilder::new(pattern)
-                .literal_separator(false)
-                .build()
-                .map_err(|source| ConfigError::InvalidModelPattern {
-                    field,
-                    pattern: pattern.clone(),
-                    source,
-                })?;
+            let glob = model_glob(pattern).map_err(|source| ConfigError::InvalidModelPattern {
+                field,
+                pattern: pattern.clone(),
+                source,
+            })?;
             globset.add(glob);
         }
         globset
@@ -3924,6 +3921,11 @@ impl ModelPolicy {
     pub fn allows(&self, spec: &str) -> bool {
         (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
     }
+}
+
+/// A `[provider]` model filter pattern as [`ModelPolicy`] matches it.
+pub(crate) fn model_glob(pattern: &str) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(pattern).literal_separator(false).build()
 }
 
 #[derive(Debug, Clone, Copy, ConfigSection)]
