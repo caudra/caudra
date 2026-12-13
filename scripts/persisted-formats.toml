@@ -230,6 +230,16 @@ const = "USAGE_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "usage-merge-backup"
+path = "caudra-storage/src/usage_merge.rs"
+const = "BACKUP_VERSION"
+# v2 is the file a usage merge writes under `backups/usage-merge/`: the
+# names merged, each table's rows as they were before the merge, and a
+# fingerprint of the rows it wrote, which `caudra usage undo` checks before it
+# puts the rows back. An undo refuses a version it does not know.
+kind = "record"
+
+[[tracked]]
 name = "serve-manage-speed"
 path = "caudra-serve/src/manage/speed.rs"
 const = "SPEED_VERSION"

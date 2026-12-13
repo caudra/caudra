@@ -901,16 +901,18 @@ The `Hit` column is the share of prompt tokens each group read from cache, and `
 caudra usage merge anthropic:default anthropic:work --dry-run
 caudra usage merge decisions:decision decisions:judge --model 'qwen*'
 caudra usage merge FROM INTO [--model GLOB] [--dry-run] [--yes] [--json]
-caudra usage undo BACKUP [--yes]
+caudra usage undo BACKUP [--yes] [--force]
 ```
 
 `merge` moves the usage recorded under one name into another, such as the history a rename left under the old name of a provider, provider account, or model endpoint. Write a provider as `anthropic`, a provider account as `anthropic:work`, and an endpoint as `decisions:NAME`, `embeddings:NAME`, or `images:NAME`. Both names must be of the same kind, and both accounts must belong to one provider.
 
-`merge` moves rows in the usage ledger, per-model usage, efficiency, cache warming, and account switch records. Where both names already have a matching row, such as one for the same hour and model, it adds their counts together. `--model` moves only the usage of models the glob matches and leaves records that name no model in place. It drops the quota readings of the old name. The [**Usage**](/docs/serve/#usage) page offers the same merge on each row whose name no longer exists.
+`merge` moves rows in the usage ledger, per-model usage, efficiency, cache warming, and account switch records. Where both names already have a matching row, such as one for the same hour and model, it adds their counts together. `--model` moves only the usage of models the glob matches and leaves records that name no model in place. It drops the quota readings of the old name. A provider merge leaves the old name's speed, token calibration, and cache hit baseline readings in place. Those describe how one endpoint behaves, and the two names may serve from different hosts. An account merge also moves the account's spend on each model endpoint whose usage counts under that provider. The [**Usage**](/docs/serve/#usage) page offers the same merge on each row whose name no longer exists.
 
-`merge` prints the rows, tokens, cost, and turns that each table would move, and asks before it moves them. `--dry-run` prints them and changes nothing. Without a terminal, it refuses unless you pass `--yes`. The merge runs in one transaction. Before it commits, it copies every row it changes to a file in the state directory's `backups/usage-merge/`, and prints the file's path.
+`merge` prints the rows, tokens, cost, and turns that each table would move, and asks before it moves them. `--dry-run` prints them, changes nothing, and never waits for a running Caudra to finish writing. Without a terminal, it refuses unless you pass `--yes`. The merge runs in one transaction. As it commits, it copies every row it changes to a file in the state directory's `backups/usage-merge/`, and prints its path and the command that undoes the merge.
 
-`undo` puts those rows back from the file, and asks first in the same way. Spend recorded under the target name after the merge is lost, because `undo` restores the target's rows as they were before the merge.
+A session that is running during the merge saves its per-model usage under the new name. Spend that a running Caudra adds to the ledger after the merge still lands under the old name, so merge again once it exits.
+
+`undo` puts those rows back from the backup, and asks first in the same way. Pass the file's name, or its path inside `backups/usage-merge/`. `undo` refuses when the rows the merge wrote have changed since, for example when a session recorded more spend under the target name. `--force` puts the rows back anyway, and the spend recorded since is lost. Rows of sessions deleted since stay deleted. Once applied, the backup is renamed with an `.undone` suffix, so it cannot be applied twice.
 
 ## Everyday examples
 

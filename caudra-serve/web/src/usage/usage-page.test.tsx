@@ -440,7 +440,7 @@ test("a row under a name its node no longer has merges into the suggested curren
   const OLD_ACCOUNT = "anthropic/default"
   const FROM = "anthropic:default"
   const INTO = "anthropic:anthropic"
-  const BACKUP = "/state/backups/usage-merge/usage-merge.json"
+  const BACKUP = "usage-merge.20261213T100000Z.op_1.json"
   const TABLES = [{ table: "usage_ledger", rows: 2, tokens: 400, cost: 2, turns: 2 }]
   const stale = report({
     ...answer(2, OPUS),

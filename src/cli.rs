@@ -2104,10 +2104,15 @@ pub enum UsageAction {
     },
     /// Put back every row a merge changed, from the backup the merge printed
     Undo {
+        /// The backup's name, or its path in the usage merge backups directory
         backup: PathBuf,
         /// Undo without asking
         #[arg(long)]
         yes: bool,
+        /// Undo even though usage recorded since changed the rows the merge
+        /// moved, losing that usage
+        #[arg(long)]
+        force: bool,
     },
 }
 

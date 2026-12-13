@@ -156,7 +156,7 @@ export const MERGING = "Merging…"
 export const CANCEL = "Cancel"
 export const CLOSE = "Close"
 export const merged = (rows: number) => `Moved ${rows} ${rows === 1 ? "row" : "rows"}.`
-export const backedUp = (path: string) => `Backup on the node: ${path}. To undo the merge, run caudra usage undo ${path} on that node.`
+export const backedUp = (name: string) => `Backup on the node: ${name}. To undo the merge, run caudra usage undo ${name} on that node.`
 
 export const QUOTA = "Quota"
 export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`

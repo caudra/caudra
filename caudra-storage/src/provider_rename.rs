@@ -433,7 +433,7 @@ fn rekey(value: &mut Value, from: &str, to: &str) -> bool {
     }
 }
 
-fn read_state<T: DeserializeOwned>(
+pub(crate) fn read_state<T: DeserializeOwned>(
     transaction: &Transaction<'_>,
     key: StateKey,
 ) -> Result<Option<T>, SessionError> {
@@ -450,7 +450,7 @@ fn read_state<T: DeserializeOwned>(
         .transpose()
 }
 
-fn write_state(
+pub(crate) fn write_state(
     transaction: &Transaction<'_>,
     key: StateKey,
     value: &impl Serialize,

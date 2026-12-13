@@ -3,6 +3,7 @@
 //! longer has into a current one, and tells which names those are.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -13,9 +14,12 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_config::images::IMAGE_BACKENDS;
 use caudra_config::providers::ProvidersConfig;
+use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::provider::provider_known;
 use caudra_providers::provider_accounts::hub::lent_endpoints;
-use caudra_providers::provider_accounts::{listed_providers, pool_status};
+use caudra_providers::provider_accounts::{
+    implicit_provider_account, listed_providers, pool_status,
+};
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::provider_rename::{ProviderRenames, read_provider_renames};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -71,7 +75,12 @@ impl IntoResponse for MergeError {
             Self::Merge(UsageMergeError::Nothing(_) | UsageMergeError::NothingOfModel { .. }) => {
                 refused(StatusCode::NOT_FOUND, &self.to_string(), NOTHING)
             }
-            Self::Merge(UsageMergeError::Backup { .. } | UsageMergeError::Storage(_))
+            Self::Merge(
+                UsageMergeError::Backup { .. }
+                | UsageMergeError::Changed { .. }
+                | UsageMergeError::Unsettled { .. }
+                | UsageMergeError::Storage(_),
+            )
             | Self::Storage(_)
             | Self::Worker(_) => {
                 tracing::error!(error = %self, "could not merge recorded usage");
@@ -207,27 +216,26 @@ impl CurrentNames {
         let breakdowns = &usage.breakdowns;
         let providers = breakdowns
             .provider
-            .rows
-            .iter()
-            .flat_map(|row| [row].into_iter().chain(&row.endpoints))
-            .filter_map(|row| Some((&row.label, row.label.parse::<UsageSubject>().ok()?)));
-        let accounts = breakdowns.provider_account.rows.iter().filter_map(|row| {
-            let (provider, name) = row.label.split_once(LABEL_SEPARATOR)?;
+            .labels()
+            .filter_map(|label| Some((label, label.parse::<UsageSubject>().ok()?)));
+        let accounts = breakdowns.provider_account.labels().filter_map(|label| {
+            let (provider, name) = label.split_once(LABEL_SEPARATOR)?;
             let subject = UsageSubject::ProviderAccount {
                 provider: provider.to_owned(),
                 name: name.to_owned(),
             };
-            Some((&row.label, subject))
+            Some((label, subject))
         });
         providers
             .chain(accounts)
             .filter(|(_, subject)| self.is_current(subject) == Some(false))
-            .map(|(label, subject)| (label.clone(), subject.to_string()))
+            .map(|(label, subject)| (label.to_owned(), subject.to_string()))
             .collect()
     }
 
-    /// `None` for an account of a provider the node no longer has, or whose
-    /// accounts it cannot read.
+    /// `None` for an account of a provider the node no longer has, whose
+    /// accounts it cannot read, or whose name a process makes from its
+    /// environment or configuration, which another process may still have.
     fn is_current(&self, subject: &UsageSubject) -> Option<bool> {
         match subject {
             UsageSubject::Provider(provider) => Some(provider_known(provider, &self.config)),
@@ -237,7 +245,7 @@ impl CurrentNames {
                     .is_some_and(|endpoints| endpoints.contains_key(name)),
             ),
             UsageSubject::ProviderAccount { provider, name } => {
-                if !provider_known(provider, &self.config) {
+                if !provider_known(provider, &self.config) || implicit_provider_account(name) {
                     return None;
                 }
                 (self.accounts)(provider).map(|accounts| accounts.contains(name))
@@ -344,6 +352,13 @@ async fn merge(
     let dry_run = request.dry_run;
     let hub = guard.managing_hub().map(|(hub, _)| hub.to_owned());
     let merged = task::spawn_blocking(move || {
+        let providers = ProvidersConfig::load();
+        let merge = match merge.with_endpoints_counted_under(&state.state_dir, &|class, name| {
+            endpoint_usage_provider(&providers, class, name)
+        }) {
+            Ok(merge) => merge,
+            Err(error) => return Ok(Err(error)),
+        };
         if dry_run {
             return Ok(merge.plan(&state.state_dir));
         }
@@ -365,10 +380,14 @@ async fn merge(
             tracing::warn!(%error, dry_run, hub = hub.as_deref(), "refused a usage merge")
         }
     }
+    let mut merged = merged?;
+    merged.backup = merged
+        .backup
+        .and_then(|path| path.file_name().map(PathBuf::from));
     Ok(Json(Merged {
         version: USAGE_VERSION,
         dry_run,
-        merged: merged?,
+        merged,
     }))
 }
 
@@ -404,7 +423,7 @@ mod tests {
     use caudra_config::providers::ProvidersConfig;
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::provider_rename::{ProviderRenames, RenamedProvider};
-    use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+    use caudra_storage::usage_ledger::{LedgerPurpose, MAX_KEYS, TurnUsage, UsageLedger};
     use caudra_storage::usage_merge::UsageSubject;
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -420,7 +439,7 @@ mod tests {
     const RENAMED_ONCE: &str = "renamed-gpu";
     const ACCOUNT: &str = "anthropic";
     const SECOND_ACCOUNT: &str = "anthropic2";
-    const OLD_ACCOUNT: &str = "default";
+    const OLD_ACCOUNT: &str = "personal";
     const ENDPOINT: &str = "qwen";
     const OTHER_ENDPOINT: &str = "fast";
     const OLD_ENDPOINT: &str = "decisions:decision";
@@ -430,6 +449,8 @@ mod tests {
     const COST: f64 = 0.5;
     const FLAGGED: &str = "a row under a name the node no longer has must be flagged";
     const SUGGESTED_FIRST: &str = "the likeliest targets must come first";
+    const BACKUP_PREFIX: &str = "usage-merge.";
+    const BACKUP_NAME_ONLY: &str = "a merge must name its backup without the node's path";
 
     fn anthropic_accounts(provider: &str) -> Option<BTreeSet<String>> {
         (provider == ANTHROPIC).then(|| BTreeSet::from([ACCOUNT.into(), SECOND_ACCOUNT.into()]))
@@ -464,6 +485,10 @@ mod tests {
     #[test_case(&format!("{ANTHROPIC}:{OLD_ACCOUNT}"), Some(false) ; "a_signed_out_account")]
     #[test_case(&format!("{ANTHROPIC}:{ACCOUNT}"), Some(true) ; "a_current_account")]
     #[test_case(&format!("{RETIRED}:{ACCOUNT}"), None ; "an_account_of_a_provider_gone_too")]
+    #[test_case(&format!("{ANTHROPIC}:env"), None ; "an_environment_key")]
+    #[test_case(&format!("{ANTHROPIC}:env-2"), None ; "a_numbered_environment_key")]
+    #[test_case(&format!("{ANTHROPIC}:config"), None ; "a_configured_key")]
+    #[test_case(&format!("{ANTHROPIC}:default"), None ; "a_keyless_provider")]
     #[test_case(RETIRED, Some(false) ; "a_provider_gone")]
     #[test_case(OPENAI, Some(true) ; "a_known_provider")]
     #[test_case(OLD_ENDPOINT, Some(false) ; "an_endpoint_gone")]
@@ -578,6 +603,25 @@ mod tests {
     }
 
     #[test]
+    fn the_report_flags_the_rows_its_breakdown_folds_into_other() {
+        let server = TestServer::start();
+        let ledger = UsageLedger::open(&server.state_dir).unwrap();
+        let retired: Vec<String> = (0..=MAX_KEYS).map(|n| format!("{RETIRED}-{n}")).collect();
+        for provider in &retired {
+            ledger.record(&turn(provider)).unwrap();
+        }
+
+        let report = get(&server, &format!("{USAGE_PATH}?split=provider"));
+
+        assert!(
+            report["breakdowns"]["provider"]["other"].is_object(),
+            "{report}"
+        );
+        let flagged = report["stale"].as_object().unwrap();
+        assert_eq!(flagged.len(), retired.len(), "{FLAGGED}");
+    }
+
+    #[test]
     fn a_dry_run_answers_what_would_move_and_a_merge_moves_it() {
         let server = TestServer::start();
         record(&server);
@@ -594,7 +638,11 @@ mod tests {
         assert_eq!(planned["tables"][0]["tokens"], INPUT);
         assert_eq!(planned["backup"], Value::Null);
         let merged: Value = serde_json::from_str(&merged.body).unwrap();
-        assert!(merged["backup"].is_string(), "{merged}");
+        let backup = merged["backup"].as_str().unwrap();
+        assert!(
+            backup.starts_with(BACKUP_PREFIX),
+            "{BACKUP_NAME_ONLY}: {backup}"
+        );
         assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.body);
         assert_eq!(
             serde_json::from_str::<Value>(&again.body).unwrap()["kind"],

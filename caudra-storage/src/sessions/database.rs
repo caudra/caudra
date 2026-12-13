@@ -715,7 +715,7 @@ use super::{
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
-use crate::endpoint_usage::ENDPOINT_SEPARATOR;
+use crate::endpoint_usage::ledger_endpoints;
 use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
@@ -736,6 +736,7 @@ use crate::usage_ledger::{
     LedgerPurpose, SessionAmounts, SessionIdentity, SessionRow, SessionSlice, SessionUsage,
     UsageFilters, UsageQuery,
 };
+use crate::usage_merge::current_model_usage;
 use crate::usage_place::{self, Place};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
@@ -751,7 +752,8 @@ pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 macro_rules! usage_params {
     ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
         named_params! {
-            ":providers": $providers,
+            ":providers": $providers.provider,
+            ":account_providers": $providers.account,
             ":project": $filters.project,
             ":worktree": $filters.worktree,
             ":purpose": $filters.purpose,
@@ -768,9 +770,18 @@ const USAGE_FILTERS: &str =
     "(:providers IS NULL OR provider IN (SELECT value FROM json_each(:providers)))
     AND (:project IS NULL OR project = :project)
     AND (:worktree IS NULL OR worktree = :worktree) AND (:purpose IS NULL OR purpose = :purpose)
-    AND (:provider_account IS NULL
-        OR (provider = :provider_account_provider AND provider_account = :provider_account))
+    AND (:provider_account IS NULL OR (provider_account = :provider_account
+        AND (provider = :provider_account_provider
+            OR provider IN (SELECT value FROM json_each(:account_providers)))))
     AND (:model IS NULL OR (provider = :model_provider AND model = :model))";
+/// The provider keys the provider filter and the account filter take in,
+/// each a JSON array, `None` for the filter's own provider alone.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderKeys {
+    pub(crate) provider: Option<String>,
+    pub(crate) account: Option<String>,
+}
+
 const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, cwd, purpose, ephemeral,
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
@@ -3226,23 +3237,85 @@ impl SessionDatabase {
         self.connection.busy_timeout(Duration::ZERO)?;
         let mut timing = WriteTiming::start(operation, session_id);
         retry.run(operation, || {
-            let transaction =
-                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-            timing.acquired();
-            let result = (|| {
-                let value = write(&transaction)?;
-                retry.check(operation)?;
-                timing.committing();
-                transaction.commit()?;
-                Ok(value)
-            })();
-            if result.is_err() && !self.connection.is_autocommit() {
-                self.connection
-                    .execute_batch("ROLLBACK")
-                    .map_err(|source| SessionError::RuntimeRollback { operation, source })?;
-            }
-            result
+            self.immediate_attempt(operation, &mut timing, &mut write, || {
+                retry.check(operation)
+            })
         })
+    }
+
+    /// An IMMEDIATE transaction for a bulk rewrite someone asked for, such
+    /// as a usage merge. Unlike [`Self::runtime_transaction`], only the time
+    /// spent waiting for another writer counts against the contention
+    /// budget, so a rewrite that works longer than the budget still commits.
+    pub(crate) fn maintenance_transaction<T>(
+        &self,
+        operation: &'static str,
+        write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.maintenance_transaction_waiting(operation, write, thread::sleep)
+    }
+
+    fn maintenance_transaction_waiting<T>(
+        &self,
+        operation: &'static str,
+        mut write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+        wait: impl Fn(Duration),
+    ) -> Result<T, SessionError> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        let mut timing = WriteTiming::start(operation, None);
+        let mut backoff = RUNTIME_INITIAL_BACKOFF;
+        let mut waited = Duration::ZERO;
+        let mut attempts = 0;
+        loop {
+            match self.immediate_attempt(operation, &mut timing, &mut write, || Ok(())) {
+                Err(SessionError::Sqlite(source)) if sqlite_busy(&source) => {
+                    attempts += 1;
+                    if waited + backoff > RUNTIME_CONTENTION_BUDGET {
+                        warn!(
+                            operation,
+                            attempts,
+                            waited_ms = waited.as_millis(),
+                            "maintenance SQLite contention exhausted"
+                        );
+                        return Err(SessionError::RuntimeContention {
+                            operation,
+                            attempts,
+                            elapsed: waited,
+                            source,
+                        });
+                    }
+                    wait(backoff);
+                    waited += backoff;
+                    backoff = (backoff * 2).min(RUNTIME_MAX_BACKOFF);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn immediate_attempt<T>(
+        &self,
+        operation: &'static str,
+        timing: &mut WriteTiming,
+        write: &mut impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+        before_commit: impl Fn() -> Result<(), SessionError>,
+    ) -> Result<T, SessionError> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        timing.acquired();
+        let result = (|| {
+            let value = write(&transaction)?;
+            before_commit()?;
+            timing.committing();
+            transaction.commit()?;
+            Ok(value)
+        })();
+        if result.is_err() && !self.connection.is_autocommit() {
+            self.connection
+                .execute_batch("ROLLBACK")
+                .map_err(|source| SessionError::RuntimeRollback { operation, source })?;
+        }
+        result
     }
 
     fn open_state_inner(
@@ -3959,12 +4032,12 @@ impl SessionDatabase {
             .collect()
     }
 
-    /// `providers`, a JSON array, widens the provider filter to the keys it
-    /// lists.
+    /// `providers` widens the provider and account filters to the keys they
+    /// list.
     pub(crate) fn usage_buckets_in(
         &self,
         query: &UsageQuery,
-        providers: Option<&str>,
+        providers: &ProviderKeys,
     ) -> Result<Vec<UsageBucket>, SessionError> {
         let mut statement = self.connection.prepare(&format!("SELECT {BUCKET_COLUMNS} FROM usage_ledger
              WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} ORDER BY bucket_start"))?;
@@ -3979,7 +4052,7 @@ impl SessionDatabase {
     pub(crate) fn usage_places_in(
         &self,
         query: &UsageQuery,
-        providers: Option<&str>,
+        providers: &ProviderKeys,
     ) -> Result<Vec<Place>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT DISTINCT project, worktree FROM usage_ledger \
@@ -4002,7 +4075,7 @@ impl SessionDatabase {
     pub(crate) fn usage_since(
         &self,
         filters: &UsageFilters,
-        providers: Option<&str>,
+        providers: &ProviderKeys,
     ) -> Result<Option<i64>, SessionError> {
         Ok(self.connection.query_row(
             &format!("SELECT min(bucket_start) FROM usage_ledger WHERE {USAGE_FILTERS}"),
@@ -4013,12 +4086,7 @@ impl SessionDatabase {
 
     /// Every endpoint key the ledger files spend under.
     pub(crate) fn ledger_endpoints(&self) -> Result<Vec<String>, SessionError> {
-        let mut statement = self.connection.prepare(&format!(
-            "SELECT DISTINCT provider FROM usage_ledger WHERE instr(provider, '{ENDPOINT_SEPARATOR}') > 0"
-        ))?;
-        statement
-            .query_and_then([], |row| Ok(row.get(0)?))?
-            .collect()
+        ledger_endpoints(&self.connection)
     }
 
     fn usage_bucket(row: &Row<'_>) -> Result<UsageBucket, SessionError> {
@@ -9009,12 +9077,9 @@ fn replace_auxiliary<M, U, T>(
             ],
         )?;
     }
-    replace_usage(
-        transaction,
-        &MODEL_USAGE,
-        session.id,
-        &session.usage_by_model,
-    )?;
+    let usage_by_model =
+        current_model_usage(transaction, session.created_at, &session.usage_by_model)?;
+    replace_usage(transaction, &MODEL_USAGE, session.id, &usage_by_model)?;
     replace_usage(
         transaction,
         &PURPOSE_USAGE,
@@ -11011,6 +11076,40 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 .state_get::<Value>(ARTIFACT_NAME, ARTIFACT_NAME)
                 .unwrap(),
             Some(Value::Null)
+        );
+    }
+
+    #[test_case(3, true ; "commits_once_the_writer_leaves")]
+    #[test_case(usize::MAX, false ; "gives_up_after_the_budget_of_waiting")]
+    fn maintenance_transaction_retries_contention_within_its_budget(busy: usize, commits: bool) {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let attempts = Cell::new(0);
+        let waited = Cell::new(Duration::ZERO);
+
+        let result = database.maintenance_transaction_waiting(
+            RUNTIME_OWNER_CHECKPOINT,
+            |transaction| {
+                transaction.execute(
+                    "INSERT INTO state(scope, key, value, updated_at) VALUES (?1, ?1, 'null', 0)",
+                    params![ARTIFACT_NAME],
+                )?;
+                attempts.set(attempts.get() + 1);
+                if attempts.get() <= busy {
+                    return Err(sqlite_failure(ffi::SQLITE_BUSY));
+                }
+                Ok(())
+            },
+            |wait| waited.set(waited.get() + wait),
+        );
+
+        assert_eq!(result.is_ok(), commits, "{result:?}");
+        assert!(waited.get() <= RUNTIME_CONTENTION_BUDGET);
+        assert_eq!(
+            database
+                .state_get::<Value>(ARTIFACT_NAME, ARTIFACT_NAME)
+                .unwrap(),
+            commits.then_some(Value::Null)
         );
     }
 

@@ -6,6 +6,8 @@ use caudra_config::embeddings::EmbeddingPreset;
 use caudra_config::images::ImageBackendPreset;
 use caudra_config::providers::{ProvidersConfig, builtin_provider, resolve_base_url};
 use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::provider_accounts::{HistoryMoved, rename_provider_account_history};
+use caudra_storage::{StateDir, StorageError};
 use tracing::warn;
 use url::Url;
 
@@ -125,6 +127,20 @@ pub fn endpoint_usage_provider(
         }
         None => ownership.inferred(config),
     }
+}
+
+/// Moves the history recorded under `provider`'s account `from` to `to`,
+/// with the account's spend on each endpoint counted under `provider`.
+pub fn rename_account_history(
+    dir: &StateDir,
+    provider: &str,
+    from: &str,
+    to: &str,
+) -> Result<HistoryMoved, StorageError> {
+    let config = ProvidersConfig::load();
+    rename_provider_account_history(dir, provider, from, to, &|class, name| {
+        endpoint_usage_provider(&config, class, name)
+    })
 }
 
 fn decision_provider(protocol: &DecisionProtocol, base_url: &str) -> Option<&'static str> {

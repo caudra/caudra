@@ -5,11 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 
 use crate::provider_accounts::merge_usage;
-use crate::sessions::{RuntimeRetry, SessionDatabase, SessionError};
-use crate::{StateClass, StateDir, StorageError};
+use crate::sessions::{SessionDatabase, SessionError};
+use crate::usage_merge::{MovedModels, record_moved_models};
+use crate::{StateClass, StateDir, StorageError, now_epoch};
 
 /// Between an endpoint's class and its name. No provider slug holds it:
 /// `providers.toml` refuses one that does, and Caudra never makes one.
@@ -87,6 +88,32 @@ pub(crate) fn endpoint_groups<'a>(
         .collect()
 }
 
+/// Every endpoint key the ledger files spend under.
+pub(crate) fn ledger_endpoints(connection: &Connection) -> Result<Vec<String>, SessionError> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT DISTINCT provider FROM usage_ledger WHERE instr(provider, '{ENDPOINT_SEPARATOR}') > 0"
+    ))?;
+    statement
+        .query_and_then([], |row| Ok(row.get(0)?))?
+        .collect()
+}
+
+/// The endpoint keys the ledger files spend under whose spend `owner`
+/// counts under `provider`.
+pub(crate) fn endpoints_counted_under(
+    connection: &Connection,
+    provider: &str,
+    owner: EndpointOwner,
+) -> Result<Vec<String>, SessionError> {
+    let mut endpoints = ledger_endpoints(connection)?;
+    endpoints.retain(|endpoint| {
+        UsageClass::of(endpoint)
+            .and_then(|(class, name)| owner(class, name))
+            .is_some_and(|owner| owner == provider)
+    });
+    Ok(endpoints)
+}
+
 /// Moves the spend filed under `class`'s endpoint `from` to `to`, in the
 /// ledger and in every session's per-model usage, in one transaction that
 /// retries only while another writer holds the database. Spend already under
@@ -100,12 +127,20 @@ pub fn rename_endpoint_usage(
 ) -> Result<usize, StorageError> {
     let (from, to) = (class.usage_provider(from), class.usage_provider(to));
     let database = SessionDatabase::open_state(&dir.for_class(StateClass::Persistent))?;
-    let not_cancelled = || false;
-    let retry = RuntimeRetry::new(None, &not_cancelled);
     Ok(
-        database.runtime_transaction(&retry, RENAME_OPERATION, None, |transaction| {
-            Ok(merge_usage(transaction, (&from, &to), None, None)?
-                + merge_model_usage(transaction, &from, &to, None)?)
+        database.maintenance_transaction(RENAME_OPERATION, |transaction| {
+            let moved = merge_usage(transaction, (&from, &to), None, None)?
+                + merge_model_usage(transaction, &from, &to, None)?;
+            record_moved_models(
+                transaction,
+                MovedModels {
+                    from: from.clone(),
+                    into: to.clone(),
+                    model: None,
+                    at: now_epoch(),
+                },
+            )?;
+            Ok(moved)
         })?,
     )
 }

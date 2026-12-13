@@ -12,6 +12,7 @@
 //! most the last turn's accounting.
 
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::AddAssign;
@@ -23,17 +24,20 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::cache_warming::WarmingSummary;
-use crate::endpoint_usage::{EndpointOwner, endpoint_groups};
+use crate::endpoint_usage::{EndpointOwner, UNGROUPED, endpoint_groups};
 use crate::id::SessionId;
 use crate::sessions::{
-    LedgerEntry, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket, cache_hit_rate,
+    LedgerEntry, ProviderKeys, SessionDatabase, SessionError, StoredTokenUsage, UsageBucket,
+    cache_hit_rate,
 };
 use crate::usage_place::Place;
 use crate::{StateClass, StateDir, now_epoch};
 
 pub const BUCKET_SECONDS: u64 = 60 * 60;
 const MONTH_FORMAT: &str = "%Y-%m";
-const MAX_KEYS: usize = 50;
+pub const MAX_KEYS: usize = 50;
+/// Between the provider and the account in an account row's label.
+const ACCOUNT_SEPARATOR: char = '/';
 pub const MAX_SERIES_POINTS: i64 = 1_000;
 
 #[derive(Debug, Default, Clone)]
@@ -94,7 +98,8 @@ pub enum Split {
 
 impl Split {
     /// [`Self::label`], with an endpoint's spend under the provider row
-    /// `groups` nests it in.
+    /// `groups` nests it in, and its spend on an account under that
+    /// provider's account.
     fn grouped_label(
         &self,
         bucket: &UsageBucket,
@@ -103,6 +108,10 @@ impl Split {
         let label = self.label(bucket)?;
         Some(match self {
             Self::Provider => groups.get(&label).cloned().unwrap_or(label),
+            Self::ProviderAccount => account_group(&bucket.provider, groups)
+                .map_or(label, |group| {
+                    format!("{group}{ACCOUNT_SEPARATOR}{}", bucket.provider_account)
+                }),
             _ => label,
         })
     }
@@ -111,7 +120,10 @@ impl Split {
         Some(match self {
             Self::Provider => bucket.provider.clone(),
             Self::ProviderAccount if !bucket.provider_account.is_empty() => {
-                format!("{}/{}", bucket.provider, bucket.provider_account)
+                format!(
+                    "{}{ACCOUNT_SEPARATOR}{}",
+                    bucket.provider, bucket.provider_account
+                )
             }
             Self::Model => format!("{}/{}", bucket.provider, bucket.model),
             Self::Project => bucket.project.clone(),
@@ -205,18 +217,39 @@ impl UsageTotals {
 pub struct Breakdown {
     pub rows: Vec<UsageSlice>,
     pub other: Option<UsageSlice>,
+    /// The label of each row `other` takes in, and of the endpoints nested
+    /// under it.
+    #[serde(skip)]
+    pub other_labels: Vec<String>,
 }
 
 impl Breakdown {
     fn capped(mut rows: Vec<UsageSlice>) -> Self {
+        let mut other_labels = Vec::new();
         let other = (rows.len() > MAX_KEYS).then(|| {
             let mut other = UsageSlice::default();
             for row in rows.drain(MAX_KEYS..) {
                 other += &row;
+                other_labels.extend(row.endpoints.into_iter().map(|endpoint| endpoint.label));
+                other_labels.push(row.label);
             }
             other
         });
-        Self { rows, other }
+        Self {
+            rows,
+            other,
+            other_labels,
+        }
+    }
+
+    /// The label of every row, those `other` takes in and the endpoints
+    /// nested under each too.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        self.rows
+            .iter()
+            .flat_map(|row| [row].into_iter().chain(&row.endpoints))
+            .map(|row| row.label.as_str())
+            .chain(self.other_labels.iter().map(String::as_str))
     }
 }
 
@@ -527,14 +560,19 @@ impl UsageLedger {
                 ..UsageFilters::default()
             },
         };
-        Ok(summarize(&self.database.usage_buckets_in(&query, None)?))
+        Ok(summarize(
+            &self
+                .database
+                .usage_buckets_in(&query, &ProviderKeys::default())?,
+        ))
     }
 }
 
 impl UsageReport {
     /// The provider breakdown and series nest each endpoint's spend under
-    /// the provider `owner` names, and a provider filter takes in the
-    /// endpoints nested under it.
+    /// the provider `owner` names, and its spend on an account under that
+    /// provider's account. A provider or account filter takes in the
+    /// endpoints nested under its provider.
     pub fn read(
         database: Option<&SessionDatabase>,
         query: &UsageQuery,
@@ -552,12 +590,19 @@ impl UsageReport {
                 database.ledger_endpoints()?.iter().map(String::as_str),
                 owner,
             );
-            let providers = query
-                .filters
-                .provider
-                .as_deref()
-                .map(|provider| provider_keys(provider, &groups));
-            let providers = providers.as_deref();
+            let providers = ProviderKeys {
+                provider: query
+                    .filters
+                    .provider
+                    .as_deref()
+                    .map(|provider| provider_keys(provider, &groups)),
+                account: query
+                    .filters
+                    .provider_account
+                    .as_ref()
+                    .map(|(provider, _)| provider_keys(provider, &groups)),
+            };
+            let providers = &providers;
             let since = database.usage_since(&query.filters, providers)?;
             step.validate_range(query.from.or(since), query.to, tz)?;
             let previous = query
@@ -612,7 +657,7 @@ impl UsageReport {
         let capped = |dim| Breakdown::capped(dimension(&buckets, dim));
         let breakdowns = Breakdowns {
             provider: Breakdown::capped(nested(dimension(&buckets, Split::Provider), &groups)),
-            provider_account: capped(Split::ProviderAccount),
+            provider_account: Breakdown::capped(accounts(&buckets, &groups)),
             model: capped(Split::Model),
             project: capped(Split::Project),
             worktree: capped(Split::Worktree),
@@ -746,7 +791,43 @@ impl LifetimeUsage {
     pub fn nest_endpoints(&mut self, owner: EndpointOwner) {
         let groups = endpoint_groups(self.by_provider.iter().map(|row| row.label.as_str()), owner);
         self.by_provider = nested(mem::take(&mut self.by_provider), &groups);
+        let mut accounts = BTreeMap::new();
+        for mut row in mem::take(&mut self.by_provider_account) {
+            if let Some((provider, account)) = row.label.split_once(ACCOUNT_SEPARATOR)
+                && let Some(group) = account_group(provider, &groups)
+            {
+                row.label = format!("{group}{ACCOUNT_SEPARATOR}{account}");
+            }
+            match accounts.entry(row.label.clone()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(row);
+                }
+                Entry::Occupied(mut entry) => *entry.get_mut() += &row,
+            }
+        }
+        self.by_provider_account = ranked(accounts);
     }
+}
+
+/// The provider an endpoint's account spend counts under, by the endpoint's
+/// key, `None` for a provider's key or an endpoint `groups` nests under none.
+fn account_group<'a>(provider: &str, groups: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    groups
+        .get(provider)
+        .map(String::as_str)
+        .filter(|group| *group != UNGROUPED)
+}
+
+/// The account breakdown, with each endpoint's spend on an account under
+/// its provider's account, as `groups` nests the endpoint.
+fn accounts(buckets: &[UsageBucket], groups: &BTreeMap<String, String>) -> Vec<UsageSlice> {
+    let mut rows = BTreeMap::new();
+    for bucket in buckets {
+        if let Some(label) = Split::ProviderAccount.grouped_label(bucket, groups) {
+            add_slice(&mut rows, label, bucket);
+        }
+    }
+    ranked(rows)
 }
 
 /// `rows` with each endpoint row `groups` names moved under its provider
@@ -1043,6 +1124,9 @@ mod tests {
         "each endpoint's row must sit under its provider's, or under the ungrouped row";
     const PROVIDER_TAKES_IN: &str = "a provider's spend must include its endpoints'";
     const SERIES_NESTS: &str = "a provider split must count an endpoint under its provider";
+    const ACCOUNT: &str = "work";
+    const ACCOUNTS_NEST: &str =
+        "an endpoint's spend on an account must count under its provider's account";
 
     #[test_case(Step::Day, "2026-03-29T21:00Z", "2026-03-28T23:00Z" ; "dst_sunday")]
     #[test_case(Step::Day, "2026-03-29T22:00Z", "2026-03-29T22:00Z" ; "dst_monday")]
@@ -1482,17 +1566,77 @@ mod tests {
         assert_eq!(report.since, Some(0));
     }
 
+    /// [`record_endpoints`], with every call on [`ACCOUNT`].
+    fn record_account_endpoints(ledger: &UsageLedger) {
+        for provider in [
+            PROVIDER.to_owned(),
+            UsageClass::Decisions.usage_provider(OWNED),
+            UsageClass::Decisions.usage_provider(LOOSE),
+        ] {
+            ledger
+                .record_at(
+                    &TurnUsage {
+                        provider,
+                        provider_account: ACCOUNT.into(),
+                        ..turn(MODEL, Some(REPORT_COST))
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn an_endpoint_on_an_account_counts_under_its_providers_account() {
+        let (_temp, dir) = state_dir();
+        let ledger = ledger(&dir);
+        record_account_endpoints(&ledger);
+
+        let accounts = report(&ledger, UsageFilters::default())
+            .breakdowns
+            .provider_account
+            .rows
+            .into_iter()
+            .map(|row| (row.label, row.turns))
+            .collect::<Vec<_>>();
+        let filtered = report(
+            &ledger,
+            UsageFilters {
+                provider_account: Some((PROVIDER.into(), ACCOUNT.into())),
+                ..UsageFilters::default()
+            },
+        );
+
+        assert_eq!(
+            accounts,
+            [
+                (format!("{PROVIDER}/{ACCOUNT}"), 2),
+                (
+                    format!("{}/{ACCOUNT}", UsageClass::Decisions.usage_provider(LOOSE)),
+                    1
+                ),
+            ],
+            "{ACCOUNTS_NEST}"
+        );
+        assert_eq!(filtered.totals.priced_turns, 2, "{ACCOUNTS_NEST}");
+    }
+
     #[test]
     fn lifetime_usage_nests_endpoints_as_a_report_does() {
         let (_temp, dir) = state_dir();
         let ledger = ledger(&dir);
         record_endpoints(&ledger);
+        record_account_endpoints(&ledger);
         let mut lifetime = ledger.lifetime().unwrap();
 
         lifetime.nest_endpoints(&owner);
 
         let report = report(&ledger, UsageFilters::default());
         assert_eq!(lifetime.by_provider, report.breakdowns.provider.rows);
+        assert_eq!(
+            lifetime.by_provider_account,
+            report.breakdowns.provider_account.rows
+        );
     }
 
     fn state_dir() -> (TempDir, StateDir) {

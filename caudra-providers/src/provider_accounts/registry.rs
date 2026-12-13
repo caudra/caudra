@@ -22,7 +22,7 @@ use caudra_storage::provider_accounts::{
     ProviderAccountSelection, SavedSelection, StoredProviderAccount, StoredProviderAccountHealth,
     StoredSecret, list_provider_accounts, list_providers_with_accounts,
     lock_provider_account_edits, pending_provider_account_rename, persist_saved_selection,
-    read_saved_selection, rename_provider_account_history, save_provider_account_health,
+    read_saved_selection, save_provider_account_health,
 };
 use caudra_storage::{StateDir, StorageError};
 use tracing::{info, warn};
@@ -39,6 +39,7 @@ use super::resolved::{
 };
 use super::route::{ProviderAccountTier, SelectionMode};
 use crate::AgentError;
+use crate::endpoint_usage::rename_account_history;
 use crate::model::Billing;
 use crate::model_data::{Current, current};
 use crate::provider::{
@@ -55,6 +56,8 @@ const CONFIG_PROVIDER_ACCOUNT: &str = "config";
 const ENV_PROVIDER_ACCOUNT: &str = "env";
 pub(crate) const KEYLESS_PROVIDER_ACCOUNT: &str = "default";
 const KEYLESS_ALTERNATE: &str = "local";
+/// Between `env` and the position of the key in a list of several.
+const ENV_NUMBER_SEPARATOR: char = '-';
 const ENV_KEY_SEPARATOR: char = ',';
 const OVERRIDE_SEPARATOR: char = ':';
 const OVERRIDE_LIST_SEPARATOR: char = ',';
@@ -909,7 +912,10 @@ fn union(
         let numbered = keys.len() > 1;
         for (position, key) in keys.into_iter().enumerate() {
             let name = if numbered {
-                format!("{ENV_PROVIDER_ACCOUNT}-{}", position + 1)
+                format!(
+                    "{ENV_PROVIDER_ACCOUNT}{ENV_NUMBER_SEPARATOR}{}",
+                    position + 1
+                )
             } else {
                 ENV_PROVIDER_ACCOUNT.to_owned()
             };
@@ -1056,6 +1062,26 @@ pub fn lent_slot_name(
     lent_slot(&state.snapshot().provider_accounts, hub, name).map(|slot| slot.name.clone())
 }
 
+/// Whether a provider account named `name` is one a process makes from its
+/// configuration, its environment's keys, or a keyless provider, rather
+/// than one stored. Another process with other keys in its environment may
+/// have it when this one does not.
+pub fn implicit_provider_account(name: &str) -> bool {
+    [
+        CONFIG_PROVIDER_ACCOUNT,
+        ENV_PROVIDER_ACCOUNT,
+        KEYLESS_PROVIDER_ACCOUNT,
+        KEYLESS_ALTERNATE,
+    ]
+    .contains(&name)
+        || name
+            .strip_prefix(ENV_PROVIDER_ACCOUNT)
+            .and_then(|rest| rest.strip_prefix(ENV_NUMBER_SEPARATOR))
+            .is_some_and(|position| {
+                !position.is_empty() && position.bytes().all(|byte| byte.is_ascii_digit())
+            })
+}
+
 /// Follows `rename` on this node: a pin of the hub's account moves to its
 /// new name, and the quota readings, spend and switches kept under the
 /// name of its slot here, with this process's conversations on it, move to
@@ -1084,7 +1110,7 @@ pub fn follow_hub_rename(rename: &HubRename) {
     let Some(dir) = &storage else {
         return;
     };
-    match rename_provider_account_history(dir, provider, before.as_str(), after.as_str()) {
+    match rename_account_history(dir, provider, before.as_str(), after.as_str()) {
         Ok(moved) => info!(
             %provider,
             %hub,
@@ -1940,6 +1966,18 @@ mod tests {
     #[test]
     fn a_keyless_provider_always_has_a_provider_account() {
         assert!(require_provider_account(KEYLESS_SLUG).is_ok());
+    }
+
+    #[test_case(ENV_PROVIDER_ACCOUNT, true ; "env")]
+    #[test_case("env-2", true ; "numbered_env")]
+    #[test_case(CONFIG_PROVIDER_ACCOUNT, true ; "config")]
+    #[test_case(KEYLESS_PROVIDER_ACCOUNT, true ; "keyless")]
+    #[test_case(KEYLESS_ALTERNATE, true ; "keyless_alternate")]
+    #[test_case("env-work", false ; "env_prefixed_name")]
+    #[test_case("environment", false ; "longer_name")]
+    #[test_case("work", false ; "stored")]
+    fn implicit_names_are_told_from_stored_ones(name: &str, implicit: bool) {
+        assert_eq!(implicit_provider_account(name), implicit);
     }
 
     #[test_case("anthropic:team", "anthropic", "team" ; "pinned")]

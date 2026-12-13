@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use caudra_config::providers::ProvidersConfig;
+use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::format_tokens;
 use caudra_storage::StateDir;
 use caudra_storage::usage_merge::{UsageMerge, UsageMerged, UsageSubject, undo_usage_merge};
@@ -30,7 +32,7 @@ pub fn run(action: UsageAction) -> Result<()> {
             yes,
             json,
         } => merge(&state_dir, from, into, model, dry_run, yes, json),
-        UsageAction::Undo { backup, yes } => undo(&state_dir, &backup, yes),
+        UsageAction::Undo { backup, yes, force } => undo(&state_dir, &backup, yes, force),
     }
 }
 
@@ -43,7 +45,11 @@ fn merge(
     yes: bool,
     json: bool,
 ) -> Result<()> {
-    let merge = UsageMerge::new(from, into, model)?;
+    let providers = ProvidersConfig::load();
+    let merge = UsageMerge::new(from, into, model)?
+        .with_endpoints_counted_under(state_dir, &|class, name| {
+            endpoint_usage_provider(&providers, class, name)
+        })?;
     if dry_run {
         return print(&merge.plan(state_dir)?, PLANNED, json);
     }
@@ -57,12 +63,16 @@ fn merge(
     print(&merge.run(state_dir)?, MOVED, json)
 }
 
-fn undo(state_dir: &StateDir, backup: &Path, yes: bool) -> Result<()> {
+fn undo(state_dir: &StateDir, backup: &Path, yes: bool, force: bool) -> Result<()> {
     let question = format!("Put back the rows backed up in {}?", backup.display());
     if !confirm(yes, &question)? {
         bail!(NOT_UNDONE);
     }
-    print(&undo_usage_merge(state_dir, backup)?, PUT_BACK, false)
+    print(
+        &undo_usage_merge(state_dir, backup, force)?,
+        PUT_BACK,
+        false,
+    )
 }
 
 fn print(merged: &UsageMerged, verb: &str, json: bool) -> Result<()> {
@@ -103,10 +113,12 @@ fn render(merged: &UsageMerged, verb: &str) -> String {
         );
     }
     if let Some(backup) = &merged.backup {
+        let name = backup.file_name().unwrap_or(backup.as_os_str());
         let _ = writeln!(
             out,
-            "\nBackup: {}\nUndo with: caudra usage undo {0}",
-            backup.display()
+            "\nBackup: {}\nUndo with: caudra usage undo {}",
+            backup.display(),
+            Path::new(name).display()
         );
     }
     out
