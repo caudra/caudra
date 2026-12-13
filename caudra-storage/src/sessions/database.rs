@@ -183,15 +183,45 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 86, filing each endpoint's spend under its bare name again.
+/// Undoes schema 86, filing each endpoint's spend under its bare name again
+/// and adding it to spend already filed there.
 #[cfg(test)]
 macro_rules! endpoint_usage_downgrade {
     () => {
-        "UPDATE usage_ledger SET provider = substr(provider, instr(provider, ':') + 1) \
-             WHERE instr(provider, ':') > 0;\n\
-         UPDATE model_usage SET model = substr(model, instr(model, ':') + 1) \
-             WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
-                 OR model LIKE 'images:%';\n"
+        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
+                 ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
+                 cost, priced_turns, unpriced_turns, project, worktree) \
+             SELECT bucket_start, substr(provider, instr(provider, ':') + 1), provider_account, \
+                 model, cwd, purpose, ephemeral, subscription, input_tokens, output_tokens, \
+                 cache_creation, cache_read, cost, priced_turns, unpriced_turns, project, worktree \
+             FROM usage_ledger WHERE instr(provider, ':') > 0 \
+             ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
+                 subscription) DO UPDATE SET \
+                 input_tokens = input_tokens + excluded.input_tokens, \
+                 output_tokens = output_tokens + excluded.output_tokens, \
+                 cache_creation = cache_creation + excluded.cache_creation, \
+                 cache_read = cache_read + excluded.cache_read, \
+                 cost = cost + excluded.cost, \
+                 priced_turns = priced_turns + excluded.priced_turns, \
+                 unpriced_turns = unpriced_turns + excluded.unpriced_turns;\n\
+         DELETE FROM usage_ledger WHERE instr(provider, ':') > 0;\n\
+         INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation, \
+                 cache_read, cost, subscription_cost, no_cost_estimate) \
+             SELECT session_id, substr(model, instr(model, ':') + 1), input_tokens, output_tokens, \
+                 cache_creation, cache_read, cost, subscription_cost, no_cost_estimate \
+             FROM model_usage WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
+                 OR model LIKE 'images:%' \
+             ON CONFLICT(session_id, model) DO UPDATE SET \
+                 input_tokens = input_tokens + excluded.input_tokens, \
+                 output_tokens = output_tokens + excluded.output_tokens, \
+                 cache_creation = cache_creation + excluded.cache_creation, \
+                 cache_read = cache_read + excluded.cache_read, \
+                 cost = coalesce(cost + excluded.cost, cost, excluded.cost), \
+                 subscription_cost = coalesce(subscription_cost + excluded.subscription_cost, \
+                     subscription_cost, excluded.subscription_cost), \
+                 no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate);\n\
+         DELETE FROM model_usage WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
+             OR model LIKE 'images:%';\n"
     };
 }
 
@@ -21352,6 +21382,50 @@ CREATE TABLE subagents (
         assert_eq!(
             model_spend(&migrated.connection),
             [("decisions:ninfer/decision-1".to_owned(), 13, Some(0.5))],
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+    }
+
+    #[test]
+    fn endpoint_usage_downgrade_adds_up_spend_that_meets() {
+        let (_temp, state) = state_dir();
+        let ledger = [
+            ("decisions:ninfer", "decision-1", "decision", 10),
+            ("ninfer", "decision-1", "chat", 3),
+        ];
+        let models = [
+            ("ninfer/decision-1", 3, Some(0.5)),
+            ("decisions:ninfer/decision-1", 10, None),
+        ];
+        let migrated = migrate_endpoint_usage(&state, &ledger, &models);
+        migrated
+            .connection
+            .execute(
+                "INSERT INTO usage_ledger (bucket_start, provider, model, cwd, purpose, ephemeral, \
+                     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, \
+                     priced_turns, unpriced_turns, project, worktree) \
+                 VALUES (0, 'ninfer', 'decision-1', ?1, 'decision', 0, 0, 3, 0, 0, 0, 0.0, 1, 0, \
+                     ?1, ?1)",
+                [CWD],
+            )
+            .unwrap();
+
+        migrated
+            .connection
+            .execute_batch(endpoint_usage_downgrade!())
+            .unwrap();
+
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned([
+                ("ninfer", "decision-1", "chat", 3),
+                ("ninfer", "decision-1", "decision", 13),
+            ]),
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            [("ninfer/decision-1".to_owned(), 13, Some(0.5))],
             "{ENDPOINT_USAGE_ADDED_UP}"
         );
     }
