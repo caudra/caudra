@@ -23,6 +23,7 @@ use caudra_providers::images::{
 };
 use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
 use caudra_storage::StateDir;
+use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use image::ImageFormat;
@@ -418,7 +419,7 @@ impl<'a> Booking<'a> {
             },
             cost: cost.usd(),
             billing: self.endpoint.billing,
-            provider: self.endpoint.backend.clone(),
+            provider: UsageClass::Images.usage_provider(&self.endpoint.backend),
             model: answered.to_owned(),
             purpose: LedgerPurpose::Image,
         });
@@ -831,7 +832,10 @@ mod tests {
         assert_eq!(spent[0].cost, Some(0.05));
         assert_eq!(spent[0].usage.output, 42);
         assert_eq!(spent[0].model, "flux-2-pro-2026");
-        assert_eq!(spent[0].provider, "bfl");
+        assert_eq!(
+            spent[0].provider,
+            UsageClass::Images.usage_provider(&endpoint.backend)
+        );
     }
 
     #[test]

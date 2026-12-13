@@ -86,8 +86,8 @@ impl Collected {
     }
 }
 
-/// The decision endpoint a call's replies are timed for, named as the usage
-/// ledger names its spend.
+/// The decision endpoint a call's replies are timed for, by its name, which
+/// the `decision` kind keeps apart from any provider's.
 struct SpeedTarget {
     provider: String,
     origin: String,

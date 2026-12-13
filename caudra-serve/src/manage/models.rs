@@ -449,6 +449,7 @@ impl From<EndpointsError> for Refusal {
             error @ (EndpointsError::Credential { .. }
             | EndpointsError::ActiveRow { .. }
             | EndpointsError::Lending(_)
+            | EndpointsError::Usage { .. }
             | EndpointsError::Pending(_)) => Self::Failed(error.to_string()),
         }
     }
