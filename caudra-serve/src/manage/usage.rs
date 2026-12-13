@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::{self, JoinError};
 
+use super::usage_merge::CurrentNames;
 use crate::node::NodeState;
 use crate::precondition::refused;
 
@@ -30,7 +31,7 @@ pub(super) const SESSIONS_PATH: &str = "/manage/usage/sessions";
 pub(super) const SESSION_PATH: &str = "/manage/usage/sessions/{id}";
 /// The shape of every answer under `manage/usage`. Raised when a field
 /// changes meaning or goes; a new field is only added.
-const USAGE_VERSION: u32 = 2;
+pub(super) const USAGE_VERSION: u32 = 2;
 const UTC: &str = "UTC";
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 100;
@@ -109,6 +110,9 @@ struct Report {
     /// The name this node shows each provider by, keyed by the slug its rows
     /// and filters name it by.
     provider_names: BTreeMap<String, String>,
+    /// The provider, provider account and endpoint rows whose name this node
+    /// no longer has, by label, with the name a merge takes for each.
+    stale: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -228,6 +232,7 @@ async fn report(
             from: query.from,
             to,
             provider_names: provider_names(&usage),
+            stale: CurrentNames::load().stale(&usage),
             usage,
             warming: warming(summary),
         })

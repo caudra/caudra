@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use jiff::Timestamp;
 use rusqlite::types::Value;
-use rusqlite::{Transaction, params, params_from_iter};
+use rusqlite::{Connection, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::backups::back_up_usage_merge;
@@ -457,6 +457,34 @@ pub fn undo_usage_merge(dir: &StateDir, path: &Path) -> Result<UsageMerged, Usag
         tables: restored,
         backup: None,
     })
+}
+
+/// Every model the usage ledger records spend of under `subject`, sorted.
+pub fn recorded_models(
+    database: &SessionDatabase,
+    subject: &UsageSubject,
+) -> Result<Vec<String>, SessionError> {
+    let binding = match subject {
+        UsageSubject::ProviderAccount { .. } => Binding::Account,
+        UsageSubject::Provider(_) | UsageSubject::Endpoint { .. } => Binding::Provider,
+    };
+    let (selection, values) = selection(binding, &subject.side(), None);
+    let rows = read(
+        database.connection(),
+        &format!(
+            "SELECT DISTINCT model FROM {} WHERE {selection} ORDER BY model",
+            LEDGER.name
+        ),
+        values,
+    )?;
+    Ok(rows
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.into_iter().next() {
+            Some(Value::Text(model)) => Some(model),
+            _ => None,
+        })
+        .collect())
 }
 
 fn restore(
@@ -981,12 +1009,8 @@ impl Rows {
     }
 }
 
-fn read(
-    transaction: &Transaction<'_>,
-    sql: &str,
-    values: Vec<Value>,
-) -> Result<Rows, SessionError> {
-    let mut statement = transaction.prepare(sql)?;
+fn read(connection: &Connection, sql: &str, values: Vec<Value>) -> Result<Rows, SessionError> {
+    let mut statement = connection.prepare(sql)?;
     let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let width = columns.len();
     let rows = statement
@@ -1081,7 +1105,6 @@ fn values(row: &[Cell]) -> Vec<Value> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use rusqlite::Connection;
     use serde_json::Value as Json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1103,6 +1126,7 @@ mod tests {
     const ENDPOINT: &str = "decisions:qwen4-35b-a3b";
     const MODEL: &str = "decision-1";
     const OTHER_MODEL: &str = "gpt-6-luna";
+    const ACCOUNT_MODEL: &str = "claude-sonnet";
     const CWD: &str = "/project";
     const MODE: &str = "auto";
     const STOP_REASON: &str = "next_request";
@@ -1510,5 +1534,19 @@ mod tests {
         assert_eq!(dump(&dir), before);
         assert_eq!(planned.backup, None);
         assert_eq!(planned.rows(), 2);
+    }
+
+    #[test]
+    fn the_recorded_models_are_those_of_the_name_alone() {
+        let (_temp, dir) = state_dir();
+        record(&dir, ANTHROPIC, OLD_ACCOUNT, OTHER_MODEL);
+        record(&dir, ANTHROPIC, OLD_ACCOUNT, MODEL);
+        record(&dir, ANTHROPIC, ACCOUNT, ACCOUNT_MODEL);
+
+        let database = SessionDatabase::open_read_only(&dir).unwrap();
+        let models =
+            recorded_models(&database, &subject(&format!("{ANTHROPIC}:{OLD_ACCOUNT}"))).unwrap();
+
+        assert_eq!(models, [MODEL, OTHER_MODEL]);
     }
 }

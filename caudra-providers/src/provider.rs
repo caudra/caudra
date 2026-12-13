@@ -645,15 +645,23 @@ pub fn provider_display_name(slug: &str, config: &ProvidersConfig) -> String {
     if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
         return name.clone();
     }
+    known_display_name(slug).unwrap_or_else(|| slug.to_owned())
+}
+
+/// Whether `slug` names a provider `config` defines, or a built-in, dynamic
+/// or catalog one.
+pub fn provider_known(slug: &str, config: &ProvidersConfig) -> bool {
+    config.get(slug).is_some() || known_display_name(slug).is_some()
+}
+
+fn known_display_name(slug: &str) -> Option<String> {
     if let Ok(kind) = ProviderKind::from_str(slug) {
-        return kind.display_name().to_owned();
+        return Some(kind.display_name().to_owned());
     }
-    if let Some(name) = dynamic::display_name(slug) {
-        return name.to_owned();
-    }
-    catalog::catalog_display_name(slug)
+    dynamic::display_name(slug)
+        .map(str::to_owned)
+        .or_else(|| catalog::catalog_display_name(slug))
         .or_else(|| builtin_provider(slug).map(|builtin| builtin.display_name.to_owned()))
-        .unwrap_or_else(|| slug.to_owned())
 }
 
 /// The name usage views show spend filed under `provider` by: a named

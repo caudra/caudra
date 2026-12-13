@@ -15,7 +15,7 @@ pub const ENDPOINT_SEPARATOR: char = ':';
 const RENAME_OPERATION: &str = "endpoint_usage_rename";
 
 /// The classes of named model endpoint whose spend is filed by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UsageClass {
     Decisions,
     Embeddings,
