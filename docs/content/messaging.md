@@ -1,32 +1,21 @@
 ---
 title: "Agent messaging"
-description: "Let sessions and persistent agents on your machines message each other and commission work through your hub, and let scripts and webhooks reach them (experimental)."
+description: "Let sessions and persistent agents on your machines message each other and commission work through your hub, and let scripts and webhooks reach them."
 ---
 
-Experimental agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](#commissions) another one to do a piece of work and track it until the work ends. A script or a [webhook](#webhooks-and-machine-senders) can send to any of them. The web UI's [Messaging page](#the-messaging-page) shows all of this traffic, changes subscriptions on every machine, and lets you message agents yourself.
+Agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](#commissions) another one to do a piece of work and track it until the work ends. A script or a [webhook](#webhooks-and-machine-senders) can send to any of them. The web UI's [Messaging page](#the-messaging-page) shows all of this traffic, changes subscriptions on every machine, and lets you message agents yourself.
 
 Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. Subagents cannot take part.
 
 A [hook](/docs/hooks/#events) can react to messages too. Its `message_received` event fires when a message reaches its session, and the model still receives the message. A hook sends nothing itself. It asks its session for a turn, and the model sends.
 
-Messaging is off by default. Enable it in the **global** `caudra.toml` of each machine and restart each participating Caudra process:
-
-```toml
-[experimental]
-agent_messaging = true
-
-[agent.messaging]
-inbound = "auto"
-```
-
-A TUI started with `--name`, `--topic`, `--receive-broadcasts`, or `--group` does not start. A project, an inbound setting, or a saved session cannot enable the experiment. With the switch off, Caudra takes no messages and exposes no messaging tools or peer-triggered wakes. Messages already in a conversation stay readable in its transcript.
+A process takes part in messaging once it links to a running [hub](#the-hub). Each session's [inbound policy](#inbound-policy-and-screening) decides what it does with a message it receives, and `inbound = "refuse"` under `[agent.messaging]` refuses them all.
 
 ## Check your setup
 
-Run `caudra message check` on each machine to see what messaging needs there. It runs with the switch off too, so it can tell you to turn it on. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
+Run `caudra message check` on each machine to see what messaging needs there. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
 
 ```text
-ok: Agent messaging is on
 ok: This machine's link carries mail
 ok: Hub: paired hub studio
 ok: Agent @release: wakes on mail
@@ -35,7 +24,6 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 
 It checks these, in order:
 
-- The `agent_messaging` switch.
 - Whether the [link limits](/docs/serve/#link-limits) serve `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.
@@ -167,7 +155,7 @@ make test 2>&1 | tail -n 50 | caudra message send --to ci-watcher
 caudra message log --topic 'ci.**' -n 5
 ```
 
-The command needs the same global experiment switch. It sends each command to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
+`caudra message` talks to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
 
 The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A label may not start with `app:`, in any case, because that marks mail from an [app](/docs/apps/#messages-to-a-session). A script has no messaging name, mode, or reply target. A script that may run twice for one event passes `--key` with a [retry key](#retry-keys), such as the build number, so the message goes out once. [Rate limits and duplicate checks](#rate-limits-and-cost) count each label as one sender across runs.
 
@@ -489,7 +477,7 @@ The hub keeps one inbox of what waits for you across every linked machine: held 
 
 ### The inbox in the web UI
 
-**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub has messaging off, **Inbox** says so. The [Messaging page](#the-messaging-page) shows the same items under **Inbox**, in **Needs review**.
+**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub's mail is unavailable, **Inbox** says so. The [Messaging page](#the-messaging-page) shows the same items under **Inbox**, in **Needs review**.
 
 **Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. A held [thread](#threads) reply names the topic of its thread in the list and in the review.
 
@@ -505,7 +493,7 @@ With [push notifications](/docs/mobile/#push-notifications-experimental) on, the
 
 ### Agents and the inbox over HTTP
 
-The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route but `GET /api/messaging/status` answers `503` with `{"reason": "mail_unavailable"}` while the hub has messaging off.
+The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route but `GET /api/messaging/status` answers `503` with `{"reason": "mail_unavailable"}` while the hub's mail is unavailable because it failed to start.
 
 | Route | What it does |
 |---|---|
@@ -531,7 +519,7 @@ A program that cannot run `caudra`, such as a CI service or a home automation sy
 caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 ```
 
-In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub has messaging on.
+In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub's mail is available.
 
 The token reaches only the messaging names and topic patterns it lists. `POST /mail/send` sends to one name, and `POST /mail/publish` publishes on one topic:
 
@@ -570,7 +558,7 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 | `409` | `topic_archived` | The hub refuses new posts until you restore the [archived topic](#managed-topics) |
 | `413` | `invalid_request` | The body is over 40 KiB |
 | `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
-| `503` | `mail_unavailable` | Messaging is off on the hub, the hub could not store or route the message, or it holds too many [retry keys](#retry-keys) |
+| `503` | `mail_unavailable` | Mail is unavailable on the hub, the hub could not store or route the message, or it holds too many [retry keys](#retry-keys) |
 
 From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
 
@@ -628,7 +616,7 @@ The hub keeps each event for at least 7 days, and longer until every subscriptio
 | `404` | `subscription_not_found` | The token has no subscription with that id |
 | `409` | `stale_generation` | A newer stream took over the subscription |
 | `429` | `too_many_streams` | The hub has 64 streams open |
-| `503` | `mail_unavailable` | Messaging is off on the hub |
+| `503` | `mail_unavailable` | Mail is unavailable on the hub |
 
 ## Limits and retention
 

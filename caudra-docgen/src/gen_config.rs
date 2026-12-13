@@ -172,46 +172,17 @@ fn experiment_scope(feature: Feature) -> &'static str {
              and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still \
              turns Lua off for one run."
         }
-        Feature::AgentMessaging => {
-            "[Agent messaging](/docs/messaging/): the [`code`](/docs/code/) tool's `messaging` module and the `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, and `commission` tools behind it, `/peers`, `/messages`, `/topics`, `/groups`, `caudra message`, session inboxes, persistent agents, webhooks, consumer groups, and the message history. Every participating process must opt in."
-        }
-        Feature::Hooks => {
-            "[Hooks](/docs/hooks/): prompts and handlers a session arms to act on its own events \
-             and schedules, within the limits in [`[hooks]`](#hooks), and the \
-             [`code`](/docs/code/) tool's `hooks` module. The messaging events also need \
-             `agent_messaging`."
-        }
-        Feature::Connect => {
-            "`caudra connect`: reach the web server from anywhere through a relay, set up in \
-             [`[connect]`](#connect)."
-        }
-        Feature::Push => {
-            "Push notifications from the web server to the mobile apps, set up in \
-             [`[push]`](#push): a session that asks for permission or an answer, finishes a turn, \
-             or fails reaches each phone whose app is not connected."
-        }
-        Feature::Graphs => {
-            "The [`code`](/docs/code/) tool's `graph` module and the `graph` tool behind it, which \
-             create, query and patch `.cgraph` files of objects, links and sourced claims."
-        }
-        Feature::Apps => {
-            "[Apps](/docs/apps/): tools the agent writes in TypeScript, publishes, and calls in \
-             later sessions, with state that lasts, within the limits in [`[apps]`](#apps). \
-             Turns on the [`code`](/docs/code/) tool's `apps` module and the `caudra-app-dev` \
-             skill."
-        }
     }
 }
 
 fn write_experimental_section(out: &mut String) {
     out.push_str(
         "## Experimental features\n\n\
-         Some features are experimental and stay off until you turn them on. Each one has its \
-         own switch in the `[experimental]` table of the global `caudra.toml`:\n\n\
+         Lua plugins are experimental and off by default. To turn them on, add this to the \
+         global `caudra.toml` and restart Caudra:\n\n\
          ```toml\n\
          [experimental]\n\
-         hooks = true\n\
-         graphs = true\n\
+         lua_plugins = true\n\
          ```\n\n\
          | Key | Default | Turns on |\n\
          |-----|---------|----------|\n",
@@ -227,18 +198,11 @@ fn write_experimental_section(out: &mut String) {
         .unwrap();
     }
     out.push_str(
-        "\nEach switch is independent, so turning one on never turns on another. A missing file, \
-         table, or key leaves a switch off, and an unknown key is an error.\n\n\
-         Only the global file may hold `[experimental]`. Caudra rejects a project \
-         `.caudra/caudra.toml` that contains the table, even an empty one, so a repository cannot \
-         opt you in. Lua, tool allowlists, and saved sessions cannot turn a feature on either.\n\n\
-         Caudra reads the switches once at startup and keeps them until it exits. `/reload`, \
-         session switches, and ACP sessions all use the startup values. When the table changes on \
-         disk, Caudra shows a notice asking for a restart.\n\n\
-         A feature that is off is hidden and does no work. Its tools, commands, shortcuts, help \
-         entries, and status chips are gone, and startup skips it. Asking for it directly, such \
-         as typing its command or passing its flag, fails with a message that names the switch. \
-         Turning a feature off keeps its data and leaves external resources alone.\n\n",
+        "\nCaudra rejects a project `.caudra/caudra.toml` that contains `[experimental]`, even \
+         an empty table, so a repository cannot turn on Lua.\n\n\
+         Caudra reads `lua_plugins` once at startup. `/reload` and session changes keep the \
+         startup value. While Lua is off, Caudra hides `/init-lua`. Typing it shows which \
+         setting turns Lua on.\n\n",
     );
 }
 
@@ -587,10 +551,9 @@ fn write_hooks_section(out: &mut String) {
     write_section(out, "[hooks]", HooksConfig::FIELDS);
     writeln!(
         out,
-        "[Hooks](/docs/hooks/) are experimental and need `hooks = true` under \
-         [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this \
-         table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
-         one, so a repository cannot raise these limits.\n"
+        "Set limits for [hooks](/docs/hooks/) in the global `caudra.toml`. Caudra rejects a \
+         project `.caudra/caudra.toml` that contains `[hooks]`, even an empty table, so a \
+         repository cannot raise these limits.\n"
     )
     .unwrap();
 }
@@ -599,9 +562,8 @@ fn write_apps_section(out: &mut String) {
     write_section(out, "[apps]", AppsConfig::FIELDS);
     writeln!(
         out,
-        "[Apps](/docs/apps/) are experimental and need `apps = true` under \
-         [`[experimental]`](#experimental-features). The limits apply to each call of an app's \
-         tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+        "These limits apply to each call to an [app](/docs/apps/) tool. Only the global \
+         `caudra.toml` may hold this table. Caudra rejects a project \
          `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise \
          these limits or let apps reach a private network.\n"
     )
@@ -649,8 +611,7 @@ fn write_connect_section(out: &mut String) {
     write_section(out, "[connect]", ConnectConfig::FIELDS);
     out.push_str(
         "`caudra connect` makes a running `caudra serve` reachable from anywhere through a \
-         relay that sees only encrypted traffic. It is experimental and needs `connect = true` \
-         under [`[experimental]`](#experimental-features). `caudra connect` sets `enabled` and \
+         relay that sees only encrypted traffic. `caudra connect` sets `enabled` and \
          `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. \
          Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a \
          repository cannot put your server on the internet. The server reads it when it \
@@ -667,8 +628,7 @@ fn write_push_section(out: &mut String) {
     write_section(out, "[push]", PushConfig::FIELDS);
     out.push_str(
         "`caudra serve` sends push notifications to the mobile apps through the push service \
-         each phone registered, such as ntfy or Firebase Cloud Messaging. It is experimental and \
-         needs `push = true` under [`[experimental]`](#experimental-features). By default the \
+         each phone registered, such as ntfy or Firebase Cloud Messaging. By default the \
          server pushes only to public addresses. Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
          one, so a repository cannot point pushes at your network. The server reads it when it \
@@ -1449,7 +1409,7 @@ Settings go in `caudra.toml`. It has two places, and both are optional:
 - **Global**: `~/.config/caudra/caudra.toml`
 - **Project**: `.caudra/caudra.toml` (relative to your working directory)
 
-When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental switches](#experimental-features), which apply from startup.
+When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental Lua setting](#experimental-features), which applies at startup.
 
 In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
 

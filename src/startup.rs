@@ -309,8 +309,8 @@ mod tests {
     }
 
     #[test_case(None, true; "file_removed")]
-    #[test_case(Some("[experimental]\nhooks = true\n"), false; "same_flags")]
-    #[test_case(Some("[experimental]\ngraphs = true\n"), true; "other_flags")]
+    #[test_case(Some("[experimental]\nlua_plugins = true\n"), false; "same_flags")]
+    #[test_case(Some("[experimental]\nlua_plugins = false\n"), true; "other_flags")]
     #[test_case(Some("[experimental\n"), false; "unparseable")]
     fn only_a_different_experiment_table_asks_for_a_restart(file: Option<&str>, changed: bool) {
         let dir = TempDir::new().unwrap();
@@ -318,7 +318,7 @@ mod tests {
             fs::write(dir.path().join(CONFIG_FILE), contents).unwrap();
         }
         let startup = Startup {
-            features: FeatureFlags::NONE.with(Feature::Hooks),
+            features: FeatureFlags::NONE.with(Feature::LuaPlugins),
             config_dir: Some(dir.path().to_path_buf()),
             ..Startup::default()
         };

@@ -1,4 +1,4 @@
-//! Apps' triggers under `caudra serve` (experimental): the scheduler that records and runs the
+//! Apps' triggers under `caudra serve`: the scheduler that records and runs the
 //! occurrences of every active app's triggers, the route webhook deliveries arrive on, and the
 //! sessions a handler commissions.
 //!
@@ -154,8 +154,7 @@ pub(crate) const OPEN_TIMED_OUT: &str = "the session host did not answer in time
 pub(crate) const STOPPED: &str = "the server is stopping";
 pub(crate) const UNKNOWN_OPENING: &str =
     "the session may have opened, or taken its prompt, before the commission gave up";
-pub(crate) const NO_MAIL: &str =
-    "agent messaging is off on this server, so it delivers no messages";
+pub(crate) const NO_MAIL: &str = "this server routes no mail, so it delivers no messages";
 pub(crate) const MESSAGE_REFUSED: &str = "the hub did not take the message";
 pub(crate) const UNKNOWN_DELIVERY: &str =
     "the message may have reached the hub before the call gave up";
@@ -1036,9 +1035,10 @@ async fn webhook(
     route: Result<RoutePath<(String, String)>, PathRejection>,
     request: Request,
 ) -> Response {
-    let (Some(triggers), Ok(RoutePath((app, trigger)))) = (state.triggers.clone(), route) else {
+    let Ok(RoutePath((app, trigger))) = route else {
         return unknown_hook();
     };
+    let triggers = &state.triggers;
     let received_at = now_ms();
     let (parts, body) = request.into_parts();
     let headers = header_pairs(&parts.headers);
@@ -1053,7 +1053,7 @@ async fn webhook(
         parts.method.as_str().to_owned(),
         parts.uri.path().to_owned(),
     );
-    let receiving = Arc::clone(&triggers);
+    let receiving = Arc::clone(triggers);
     let (app_name, trigger_name) = (app.clone(), trigger.clone());
     let received = task::spawn_blocking(move || {
         let _slot = slot;
@@ -2328,12 +2328,9 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         );
     }
 
-    /// A server with apps on and the ticker published.
+    /// A server with the ticker published.
     fn hooked() -> TestServer {
-        let server = TestServer::start_with_access(Access {
-            apps: true,
-            ..Access::default()
-        });
+        let server = TestServer::start();
         shared(&server.state_dir)
             .unwrap()
             .publish(&bundle(SOURCE), None, &[])
@@ -2488,7 +2485,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
     /// The first run of `app` once it finished, waiting for it at most [`HEARING_TIMEOUT`]: a
     /// pass that ends without it wakes the next look.
     fn finished_run(server: &TestServer, apps: &Apps, app: &str) -> RunRecord {
-        let mut passes = server.server.triggers().unwrap().passes.subscribe();
+        let mut passes = server.server.triggers().passes.subscribe();
         let finished = async {
             loop {
                 if let Some(run) = trigger_runs(apps, app)
@@ -2526,11 +2523,10 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let peers = private_dir();
         let host = PeerHost::unlinked_in(peers.path().to_owned(), Arc::default()).unwrap();
         let server = TestServer::start_with_access(Access {
-            apps: true,
-            messaging: Some(Messaging {
+            messaging: Messaging {
                 host: Some(host.clone()),
                 config: Default::default(),
-            }),
+            },
             ..Access::default()
         });
         let session_id = SessionId::generate();

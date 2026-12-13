@@ -482,7 +482,7 @@ pub(crate) struct LinkHub {
     /// The server's own projects, which list the folders the TUIs of this
     /// machine lend it while they link.
     own_projects: OnceLock<Arc<Projects>>,
-    /// What routes mail while agent messaging is on, or why it cannot.
+    /// What routes mail once the server routes it, or why it cannot.
     mail: OnceLock<Result<HubRouter, String>>,
     /// What keeps the global memory collections it shares in step with its
     /// nodes, while the server shares them.

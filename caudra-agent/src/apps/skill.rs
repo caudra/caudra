@@ -1,5 +1,5 @@
 //! The `caudra-app-dev` builtin skill: the authoring guide bundled with `caudra-apps`, offered
-//! through the native `skill` tool while the `apps` experiment is on.
+//! through the native `skill` tool.
 
 use caudra_apps::{APP_SKILL, APP_UI_TYPES};
 

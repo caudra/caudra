@@ -352,11 +352,6 @@ Some pickers add extra bindings on top of the defaults:
 | Workbench Search | `Ctrl+X w` | Match whole words |
 | Workbench Search | `Ctrl+X r` | Read the query as a regular expression |
 
-Some of these contexts belong to an [experimental feature](/docs/configuration/#experimental-features) and exist only while its switch is on:
-
-- Peer Manager: `agent_messaging`
-- Hooks: `hooks`
-
 ## Context Inheritance
 
 Child contexts inherit their parent's bindings and add their own.

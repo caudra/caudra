@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
-import { FileCodeIcon, MessageSquarePlusIcon, XIcon } from "lucide-react"
+import { MessageSquarePlusIcon, XIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
@@ -15,7 +15,7 @@ import { ChangesPane } from "./changes-pane"
 import { EvidencePane } from "./evidence-pane"
 import { FocusPane } from "./focus-pane"
 import {
-  ADD_SELECTION, CLEAR_SELECTION, counted, EVIDENCE, GRAPH_PANES_LABEL, GRAPHS_OFF_STEPS, GRAPHS_OFF_TITLE, LOADING_GRAPH, OPEN_AS_TEXT, OUTLINE_LABEL,
+  ADD_SELECTION, CLEAR_SELECTION, counted, EVIDENCE, GRAPH_PANES_LABEL, LOADING_GRAPH, OUTLINE_LABEL,
   PANE_NAMES, SEARCH_HINT, SEARCH_LABEL, SEARCH_PLACEHOLDER, SELECTION_LABEL, TRY_AGAIN,
 } from "./graph-words"
 import { OutlineTree, type TableQuery } from "./outline"
@@ -40,7 +40,6 @@ type GraphViewProps = {
   version: string | undefined
   /** Whether the tab has the keyboard, so its state goes in the address. */
   focused: boolean
-  openSource: () => void
   /** The file, as what it adds to a session came from. */
   source: WorktreeFile
 }
@@ -56,7 +55,7 @@ function linkedState(search: unknown, tab: string): GraphState {
 /** A `.cgraph` file read through the graph engine: search, the schema, a table of its records,
  * the links around a focus, paths, changes between revisions, the records waiting for review, and
  * the evidence for one record, each at one view of valid and known time. The browser never reads the file itself. */
-export default function GraphView({ tab, path, client, version, focused, openSource, source }: GraphViewProps) {
+export default function GraphView({ tab, path, client, version, focused, source }: GraphViewProps) {
   const router = useRouter({ warn: false })
   const graph = useMemo(() => graphClient(client), [client])
   const [state, setState] = useState<GraphState>(() => linkedState(router?.latestLocation.search, tab))
@@ -85,7 +84,6 @@ export default function GraphView({ tab, path, client, version, focused, openSou
   const pickNode = (node: GraphNode, add: boolean) => (add ? select(node.id, true) : focusOn(node.id))
   const pickRow = (row: RowItem, add: boolean) => (add || row.record.kind !== "object" ? select(row.record.id, add) : focusOn(row.record.id))
   const search = (text: string, limit: number, signal: AbortSignal) => graph.search(target, { text, view, window: { limit } }, { signal })
-  if (outline.kind === "failed" && outline.off) return <GraphsOff openSource={openSource} />
   const current = state.selected.at(-1)
   return <div className="@container flex min-h-0 flex-1 flex-col" data-testid="graph-view">
     <div className="flex flex-wrap items-center gap-2 border-b px-3 py-1.5">
@@ -136,15 +134,5 @@ export default function GraphView({ tab, path, client, version, focused, openSou
       </aside>
     </div>}
     <SendDialog graph={graph} target={target} view={view} scope={scope} ids={state.selected} open={sending} close={() => setSending(false)} sendTo={sendTo} />
-  </div>
-}
-
-/** Says graph documents are off on the server and how to turn them on, with the file's text a
- * click away. */
-function GraphsOff({ openSource }: { openSource: () => void }) {
-  return <div role="status" className="wb-empty space-y-2" data-testid="graphs-off">
-    <p className="font-medium text-foreground">{GRAPHS_OFF_TITLE}</p>
-    <p>{GRAPHS_OFF_STEPS}</p>
-    <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={openSource}><FileCodeIcon />{OPEN_AS_TEXT}</Button>
   </div>
 }

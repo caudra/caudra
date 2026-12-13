@@ -933,7 +933,7 @@ fn linked_messaging(
     config: &Config,
     storage: &StateDir,
 ) -> (Option<Arc<PeerHost>>, Option<MailLink>) {
-    let host = headless::messaging_host(config.agent.features);
+    let host = headless::messaging_host();
     let mail = host
         .as_deref()
         .and_then(|host| MailLink::start(storage, &config.link, host));
@@ -1441,7 +1441,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let workcell_runtime = Arc::new(super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
         ToolRegistry::global(),
-        cli.startup.features,
     )?);
     let workcell_runtime_ms = lap();
 
@@ -1608,7 +1607,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     let _history_indexer = HistoryIndexer::spawn(storage.clone());
     let mut committed_relocation: Option<String> = None;
     let messaging_flags = cli.requests_messaging();
-    let peer_host = match PeerHost::start_listed(cli.startup.features) {
+    let peer_host = match PeerHost::start_listed() {
         Ok(host) => host.map(Arc::new),
         Err(error) if messaging_flags => {
             return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));

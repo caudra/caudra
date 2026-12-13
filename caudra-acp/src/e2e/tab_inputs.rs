@@ -15,7 +15,7 @@ use caudra_agent::hooks::entry::{Frontend, UNAVAILABLE_IN_SDK};
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores, fetch_index, holder_of};
 use caudra_agent::session::turn::ModelSlot;
 use caudra_agent::{AgentMode, StoredSession};
-use caudra_config::{AutopilotConfig, Feature, FeatureFlags, HooksConfig, SnapshotsConfig};
+use caudra_config::{AutopilotConfig, HooksConfig, SnapshotsConfig};
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::ArmOrigin;
 use caudra_hooks::spec::HookSpec;
@@ -166,25 +166,12 @@ fn a_tab_session_records_its_changes_only_while_snapshots_are_on(enabled: bool) 
     });
 }
 
-/// `params` whose sessions have hooks switched on.
-fn hooking(mut params: AcpParams) -> AcpParams {
-    let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd| {
-        let mut runtime = resolve(cwd)?;
-        runtime.config.features = FeatureFlags::NONE.with(Feature::Hooks);
-        Ok(runtime)
-    });
-    params
-}
-
 /// A session's hooks run under the limits its tab hands the host, and the tab reads the same
 /// hooks the session started.
 #[test]
 fn a_tab_session_runs_its_hooks_under_the_tabs_limits() {
     isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            hooking(params(SELECTED_SPEC, models))
-        });
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let tab = TabParams {
@@ -213,9 +200,7 @@ fn a_tab_session_runs_its_hooks_under_the_tabs_limits() {
 
 /// What the session opened for `tab` answers as it arms the script only a TUI serves.
 fn armed_script(tab: TabParams) -> Result<HookResponse, HookError> {
-    let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-        hooking(params(SELECTED_SPEC, models))
-    });
+    let host = Host::start();
     let client = host.connect();
     let (cwd, _script) = client.project(PROJECT);
     let attachment = open_tab(&host, Open::New { cwd }, tab);

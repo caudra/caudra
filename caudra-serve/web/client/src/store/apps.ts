@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { appsApi, AppsOff, type AppsApi, type AppSessionUser, type AppSummary } from "@/apps/api"
+import { appsApi, type AppsApi, type AppSessionUser, type AppSummary } from "@/apps/api"
 import type { AppChange } from "@/events/stream"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -8,13 +8,10 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 /** How long the agent's `apps.open` of an app it just opened is ignored. */
 export const APP_OPEN_QUIET_MS = 5_000
 
-/** The server's apps, or `off` while it runs none. */
-export type AppsListing = { kind: "listed"; apps: AppSummary[] } | { kind: "off" }
-
 export interface AppsState {
   appsApi: AppsApi
   /** Once listed. */
-  appsListing: AppsListing | null
+  appsListing: AppSummary[] | null
   appsError: string | null
   /** The last change the server told of each app it runs, by name. */
   appChanges: Record<string, AppChange>
@@ -31,12 +28,12 @@ export interface AppsState {
 
 /** The app `name` as the server listed it last, when it did. */
 export function listedApp(state: Pick<AppsState, "appsListing">, name: string): AppSummary | undefined {
-  return state.appsListing?.kind === "listed" ? state.appsListing.apps.find((app) => app.name === name) : undefined
+  return state.appsListing?.find((app) => app.name === name)
 }
 
 /** `listing` without the apps `gone` names. */
-function without(listing: AppsListing | null, gone: (name: string) => boolean): AppsListing | null {
-  return listing?.kind === "listed" ? { kind: "listed", apps: listing.apps.filter((app) => !gone(app.name)) } : listing
+function without(listing: AppSummary[] | null, gone: (name: string) => boolean): AppSummary[] | null {
+  return listing?.filter((app) => !gone(app.name)) ?? null
 }
 
 /** Opens an app's tab when a session's agent asks: brought to the front only when that session is
@@ -63,10 +60,9 @@ export function createAppsSlice(fetch: Fetch, storage: TokenStorage): StateCreat
 
     async function list() {
       try {
-        set({ appsListing: { kind: "listed", apps: await api.list() }, appsError: null })
+        set({ appsListing: await api.list(), appsError: null })
       } catch (error) {
-        if (error instanceof AppsOff) set({ appsListing: { kind: "off" }, appsError: null })
-        else set({ appsError: failureText(error, get().refresh) })
+        set({ appsError: failureText(error, get().refresh) })
       }
     }
 

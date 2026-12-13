@@ -8,6 +8,7 @@ import { openSettings } from "./settings"
 const exec = promisify(execFile)
 const SEND_PATH = "/mail/send"
 const ALIAS = "@e2e-webhook-watcher"
+const STORED_ALIAS = "peer_e2e-webhook-watcher"
 const OK = 200
 const FORBIDDEN = 403
 
@@ -65,7 +66,7 @@ test("the Webhooks sheet creates a token whose secret shows once and posts, then
 
   await card.getByTestId("webhook-label").click()
   const details = page.getByTestId("webhook-details")
-  await expect(details.getByTestId("webhook-scopes")).toContainText(ALIAS)
+  await expect(details.getByTestId("webhook-scopes")).toContainText(STORED_ALIAS)
   await details.getByTestId("webhook-details-revoke").click()
   await page.getByTestId("confirm-revoke-webhook").click()
   await expect(page.getByTestId("confirm-revoke-webhook")).toHaveCount(0)

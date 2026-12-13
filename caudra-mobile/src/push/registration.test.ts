@@ -9,7 +9,6 @@ import {
 
 const KEY = "server-vapid-key"
 const SUBSCRIPTION = { endpoint: "https://push.example/subscription", p256dh: "public-key", auth: "auth-secret" }
-const DISABLED = JSON.stringify({ reason: "disabled", message: "Push notifications are experimental and off on the running server." })
 const UNAVAILABLE = JSON.stringify({ reason: "unavailable", message: "Push notifications could not start on the running server." })
 const UNEXPLAINED = "Conflict"
 const OFFLINE = "Network request failed"
@@ -147,20 +146,27 @@ describe("push registration", () => {
     expect(registration.state.getState()).toMatchObject({ status: "error", detail: OFFLINE, failure: { kind: "push-service", httpStatus: null } })
   })
 
-  test("remembers a disabled server without retrying or registering", async () => {
+  test("remembers unavailable push without retrying or registering", async () => {
     const { registration, deps, storage, keys } = setup()
     let requests = 0
-    deps.request = async () => { requests++; throw Object.assign(new Error(DISABLED), { status: 409 }) }
+    deps.request = async () => { requests++; throw Object.assign(new Error(UNAVAILABLE), { status: 409 }) }
     await registration.start()
     expect(requests).toBe(1)
     expect(keys).toEqual([])
-    expect(storage.get(STATUS_KEY)).toBe("server-off")
-    expect(createRegistration(deps).state.getState().status).toBe("server-off")
+    expect(storage.get(STATUS_KEY)).toBe("unavailable")
+    expect(createRegistration(deps).state.getState().status).toBe("unavailable")
   })
 
-  test("distinguishes disabled and unavailable responses", () => {
+  test("unknown stored statuses mean unavailable, but a previous registration must start again", () => {
+    const { deps, storage } = setup()
+    storage.set(STATUS_KEY, "server-off")
+    expect(createRegistration(deps).state.getState().status).toBe("unavailable")
+    storage.set(STATUS_KEY, "on")
+    expect(createRegistration(deps).state.getState().status).toBe("off")
+  })
+
+  test("a conflict means push is unavailable even without a reason", () => {
     expect(pushFailure(Object.assign(new Error(UNAVAILABLE), { status: 409 })).status).toBe("unavailable")
-    expect(pushFailure(Object.assign(new Error(DISABLED), { status: 409 })).status).toBe("server-off")
     expect(pushFailure(Object.assign(new Error(UNEXPLAINED), { status: 409 })).status).toBe("unavailable")
     expect(pushFailure(new Error(OFFLINE))).toEqual({ status: "error", detail: OFFLINE, failure: { kind: "unexpected", httpStatus: null } })
   })

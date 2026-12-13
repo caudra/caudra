@@ -43,7 +43,7 @@ pub(crate) const CWD: &str = "{cwd}";
 const PLANS_DIR: &str = "plans";
 
 static PERMISSION_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| super::permission_contract(&PlanTool, ToolEffect::Mutating, DESCRIPTION));
+    LazyLock::new(|| super::permission_contract(&PlanTool, ToolEffect::Mutating));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanAccess {
@@ -499,9 +499,7 @@ mod tests {
     use std::slice;
     use std::sync::Arc;
 
-    use caudra_config::{
-        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
-    };
+    use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::plans::{MAX_PLAN_BYTES, PlanFile};
     use caudra_storage::projects::project_subdir;
@@ -588,7 +586,7 @@ mod tests {
     #[test]
     fn permission_contract_is_the_registered_native_identity() {
         let ctx = stub_ctx(&AgentMode::Build);
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         let registered = ctx.registry.get(NAME).unwrap();
         assert!(registered.is_visible_in_read_only());
         assert!(!registered.is_safe_in_read_only());
@@ -613,7 +611,7 @@ mod tests {
     #[test_case(DefaultEffect::Deny; "default_deny")]
     fn a_dispatched_read_needs_no_answer(default: DefaultEffect) {
         let (root, mut ctx, _) = local();
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         run(&ctx, json!({"action": "write", "content": CONTENT}))
             .output
             .unwrap();
@@ -659,7 +657,7 @@ mod tests {
     ) {
         for answering in [false, true] {
             let ((root, owner), mut ctx) = session_context(Session::Build, ToolAudience::MAIN);
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
                     default,
@@ -727,7 +725,7 @@ mod tests {
         refusal: &str,
     ) {
         let ((root, owner), mut ctx) = session_context(session, audience);
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
             PermissionsConfig {
                 default: DefaultEffect::Deny,
@@ -810,7 +808,7 @@ mod tests {
     fn the_boundary_skip_covers_only_the_verified_target() {
         let ((root, owner), mut ctx) = session_context(Session::Build, ToolAudience::MAIN);
         let other = root.path().join(OTHER_FILE_NAME);
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         ctx.registry
             .register_audited(
                 Arc::new(PlanClaim(vec![root.path().join(FILE_NAME), other.clone()])),
@@ -1264,7 +1262,7 @@ mod tests {
         assert!(read.model_output.is_none());
         assert!(read.annotation.is_none());
 
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         let (tx, rx) = flume::unbounded();
         ctx.event_tx = EventSender::new(tx, 0);
         ctx.tool_use_id = Some(BATCH_ID.to_owned());

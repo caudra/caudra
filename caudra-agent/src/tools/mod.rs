@@ -62,9 +62,7 @@ use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::{
-    CODE_INTEL_TOOL_NAME, Feature, FeatureFlags, ModelPolicy, ProfileToolPolicy, ToolOutputLines,
-};
+use caudra_config::{CODE_INTEL_TOOL_NAME, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
 use caudra_providers::images::images_available;
@@ -327,8 +325,7 @@ impl ToolFilter {
                     .collect(),
             )
         };
-        let mut exclude: Vec<&str> = feature_exclusions(config.features).collect();
-        exclude.extend_from_slice(extra_exclude);
+        let mut exclude = extra_exclude.to_vec();
         exclude.extend(credential_exclusions());
         if !config.code_intel.tool {
             exclude.push(CODE_INTEL_TOOL_NAME);
@@ -355,16 +352,7 @@ pub fn capability_exclusions(model: &Model) -> &'static [&'static str] {
     }
 }
 
-/// A tool whose experiment is off leaves every catalog, even one an allowlist
-/// asks for by name: only the global caudra.toml can turn it on.
-pub fn feature_exclusions(features: FeatureFlags) -> impl Iterator<Item = &'static str> {
-    EXPERIMENTAL_TOOLS
-        .iter()
-        .filter(move |(feature, _)| !features.enabled(*feature))
-        .flat_map(|(_, names)| names.iter().copied())
-}
-
-/// Same gate for tools that need a credential the user may not have. Offering
+/// Excludes tools that need a credential the user may not have. Offering
 /// `image_generate` to someone with no image backend signed in only buys a
 /// tool call that always fails. Read every time rather than cached: signing
 /// in mid-session is the expected recovery from that tool's own error.
@@ -411,11 +399,6 @@ pub const TOOL_OUTPUT_TOOL_NAME: &str = "tool_output";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WEBFETCH_TOOL_NAME: &str = "webfetch";
 pub const WEBSEARCH_TOOL_NAME: &str = "websearch";
-/// The tools each experiment registers.
-const EXPERIMENTAL_TOOLS: &[(Feature, &[&str])] = &[
-    (Feature::AgentMessaging, native::peers::TOOL_NAMES),
-    (Feature::Graphs, &[native::graph::NAME]),
-];
 
 /// Containers own nested tool calls: their result is the list of children
 /// rather than output of their own. Callers use this to follow the children
@@ -1341,24 +1324,6 @@ mod tests {
             !available,
             "a tool that can only fail must not be advertised"
         );
-    }
-
-    #[test_case(Vec::new(), FeatureFlags::NONE, false ; "off_by_default")]
-    #[test_case(vec![native::graph::NAME.into()], FeatureFlags::NONE, false ; "allowlist_cannot_turn_it_on")]
-    #[test_case(Vec::new(), FeatureFlags::NONE.with(Feature::Graphs), true ; "experiment_on")]
-    fn an_experimental_tool_follows_its_experiment(
-        allowed_tools: Vec<String>,
-        features: FeatureFlags,
-        offered: bool,
-    ) {
-        let model = Model::from_spec("anthropic/claude-opus-4-8").unwrap();
-        let config = AgentConfig {
-            allowed_tools,
-            features,
-            ..Default::default()
-        };
-        let filter = ToolFilter::from_config(&config, &model, &[]);
-        assert_eq!(filter.matches(native::graph::NAME), offered);
     }
 
     #[test_case(false ; "off_by_default")]

@@ -2513,8 +2513,10 @@ mod tests {
             provider: Arc::new(ReasoningRecorder { requests, hold }),
             home: None,
         });
-        let (mut runtime, ctx) =
-            idle_runtime_configured(|ctx| ctx.model_slot.store(Arc::clone(&slot)));
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
+            ctx.config.generate_titles = false;
+            ctx.model_slot.store(Arc::clone(&slot));
+        });
         runtime.handles.effective_model_slot.store(slot);
         runtime.app.update_model(&model);
         (runtime, ctx, sent)
@@ -5873,9 +5875,7 @@ mod tests {
         const CONTROLLER_PREFIX: &str = "ACP ";
         const BOUNDARY: &str = "_caudra/session/boundary";
         const AUTOPILOT_CONTROL: &str = "_caudra/autopilot/control";
-        const HOOK_FEATURE: &str = "hook";
-        const RUNTIME_FEATURES: &str =
-            "a tab advertises what its runtime runs, and this one runs no hooks";
+        const HOOK_FEATURE: &str = "hooks";
         const RETRY_NOW: &str = "_caudra/session/retryNow";
         const STRUCTURED_EVENT: &str = "_caudra/event";
         const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
@@ -7365,10 +7365,7 @@ mod tests {
                 let features = features.as_array().unwrap();
                 assert!(features.contains(&json!("session/fork")));
                 assert!(features.contains(&json!("promptRetry")));
-                assert!(
-                    !features.contains(&json!(HOOK_FEATURE)),
-                    "{RUNTIME_FEATURES}"
-                );
+                assert!(features.contains(&json!(HOOK_FEATURE)));
                 let unsupported: Vec<_> = ControlCapabilities::all()
                     .iter()
                     .map(|capability| ControlError::Unsupported(capability.clone()).to_string())
@@ -7458,6 +7455,10 @@ mod tests {
                         "goal" => (
                             "_caudra/goal/control",
                             json!({"request": {"action": "setContinuationLimit", "limit": 3}}),
+                        ),
+                        HOOK_FEATURE => (
+                            "_caudra/hooks/control",
+                            json!({"request": {"action": "list"}}),
                         ),
                         "autopilot" => (
                             "_caudra/autopilot/control",

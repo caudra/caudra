@@ -1,6 +1,6 @@
 ---
 title: "Apps"
-description: "TypeScript tools with durable state that the agent writes, publishes, and calls (experimental)."
+description: "TypeScript tools with durable state that the agent writes, publishes, and calls."
 ---
 
 An app is a small set of tools that the agent writes in TypeScript and publishes. Once published, every session can call them through the [`code`](/docs/code/) tool, like this:
@@ -15,20 +15,7 @@ Use an app when a rule must hold every time: a checklist with limits, a tracker 
 
 An app runs with no session open, or has a UI or webhook. A [hook](/docs/hooks/) belongs to one session and acts only while that session is open.
 
-Apps are experimental and off by default.
-
-## Turn them on
-
-Set `apps = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra:
-
-```toml
-[experimental]
-apps = true
-```
-
-While the switch is off, the `code` tool's `apps` module throws an error that says how to turn it on, and no app namespace exists. Turning the switch off keeps every published app and its state.
-
-While apps are on, Caudra installs the builtin `caudra-app-dev` skill. It teaches the agent the app format, the `ctx` API, and the test files, so you can ask for an app in plain words.
+Caudra installs the builtin `caudra-app-dev` skill. It teaches the agent the app format, the `ctx` API, and the test files, so you can ask for an app in plain words.
 
 ## How an app is made
 
@@ -93,7 +80,7 @@ Your answer covers only what the dialog showed. If a role is bound to another co
 
 The rules in your global [permissions](/docs/permissions/) file apply to calls from a UI as they do to a session's calls, under the same `code` scope. A rule that denies the call refuses it, and the UI gets a `denied` error. A rule that allows it does not skip the dialog.
 
-Calls from the UI share the app's state and limits with calls from sessions, and the run log records them. While `experimental.apps` is off, the server answers the apps routes with 404 and the sidebar shows no apps.
+Calls from the UI share the app's state and limits with calls from sessions, and the run log records them.
 
 ## Permissions
 
@@ -238,7 +225,7 @@ A run makes at most 16 calls, and a 17th stops it. With no engine set up, or no 
 
 ## Triggers
 
-A trigger runs one of the app's handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs with `experimental.apps` on. A session alone never runs them. The server reads `experimental.apps` when it starts, so restart `caudra serve` after you turn it on or off. The [Apps page](#pause-triggers) pauses and resumes each trigger.
+A trigger runs one of the app's handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs. A session alone never runs them. The [Apps page](#pause-triggers) pauses and resumes each trigger.
 
 The header declares each trigger, and `app.ts` exports its handler as `on_<trigger>`:
 
@@ -387,7 +374,7 @@ const { status } = await ctx.notify("PR acme/app#42 was merged.", { title: "pull
 
 The publish prompt shows the declaration and marks a revision that adds it. A call from an app that does not declare it is refused.
 
-The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because `experimental.push` is off.
+The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because push could not start.
 
 Only a handler may notify. A tool's call is refused. A run pushes at most 3 notices, and a fourth stops the run. The text may hold up to 1 KiB over several lines. The title is one line of up to 100 bytes. Caudra refuses text that a device would not show as plain text, such as control or direction-changing characters. The run log records each notice's status and never its text.
 
@@ -415,7 +402,7 @@ The **Runs** tab of the [Apps page](#the-apps-page) shows the same log.
 
 ## The Apps page
 
-**Apps** in the **Settings** menu, the command palette, or the list of [server pages](/docs/serve/#server-pages) of the web UI opens `/hub/apps`, which lists every app on the server, with or without a UI. **All apps** on [Home](/docs/serve/#home) opens it too. Each app shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. **Open** shows the app's UI in a workspace tab. Click anywhere on an app's card to open its own page at `/hub/apps/<name>`. While `experimental.apps` is off, the page says how to turn it on.
+**Apps** in the **Settings** menu, the command palette, or the list of [server pages](/docs/serve/#server-pages) of the web UI opens `/hub/apps`, which lists every app on the server, with or without a UI. **All apps** on [Home](/docs/serve/#home) opens it too. Each app shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. **Open** shows the app's UI in a workspace tab. Click anywhere on an app's card to open its own page at `/hub/apps/<name>`.
 
 An app's page starts with its health, its active revision, and when that revision became active. The buttons below them act on the app:
 
@@ -476,7 +463,7 @@ An occurrence held back starts no run, does not count against the trigger's [run
 
 While `caudra serve` runs, the Apps page, each app's page, and **Needs you** on [Home](/docs/serve/#home) update as soon as an app's health or its reasons change, such as when you remove a connection or set up the decision engine. `apps.list()` returns the same `health` and `reasons`.
 
-With `experimental.push` on, the server pushes a notice to your devices when an app turns **Failing** or **Needs setup** from any other health. Its title is the app's name followed by `is failing` or `needs setup`, and its text is the main reason. An app is not pushed again with the same health within 6 hours, unless it was **OK** in between. The server pushes nothing for what it finds when it starts or for an app just installed. The notice reaches the same devices as an app's own [notifications](#notifications).
+The server pushes a notice to your devices when an app turns **Failing** or **Needs setup** from any other health. Its title is the app's name followed by `is failing` or `needs setup`, and its text is the main reason. An app is not pushed again with the same health within 6 hours, unless it was **OK** in between. The server pushes nothing for what it finds when it starts or for an app just installed. The notice reaches the same devices as an app's own [notifications](#notifications).
 
 ### Pause triggers
 

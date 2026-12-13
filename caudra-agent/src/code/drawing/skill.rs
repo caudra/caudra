@@ -30,7 +30,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use caudra_config::FeatureFlags;
     use caudra_storage::StateDir;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use serde_json::Value;
@@ -80,7 +79,7 @@ mod tests {
         install(Arc::new(JsRunner::default()));
         let mut ctx = stub_ctx_in(root, Vec::new());
         ctx.permissions.set_session_mode(Some(PermissionMode::Yolo));
-        crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&ctx.registry).unwrap();
         ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
             state.to_path_buf(),
         ))));

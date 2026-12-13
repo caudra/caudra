@@ -11,7 +11,7 @@ use caudra_agent::peers::{
     history_retention,
 };
 use caudra_agent::{AgentConfig, AgentMode};
-use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
+use caudra_config::{InboundPolicy, MessagingConfig};
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
     AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, PeerAudience, ProviderEvent,
@@ -136,7 +136,6 @@ impl Messaging {
         let peers = Arc::new(PeerHost::start_in(cwd.clone(), Arc::default()).unwrap());
         let (asking, asked) = flume::unbounded();
         let config = AgentConfig {
-            features: FeatureFlags::NONE.with(Feature::AgentMessaging),
             messaging: MessagingConfig {
                 inbound,
                 ..MessagingConfig::default()
@@ -322,7 +321,6 @@ fn flashed(event_loop: &EventLoop<'_>) -> Option<String> {
 fn attached(event_loop: &mut EventLoop<'_>, messaging: &Messaging) {
     attach(event_loop, &messaging.hosted.address());
     let app = &mut event_loop.sessions[REMOTE].app;
-    app.features = FeatureFlags::all();
     in_build_mode(app);
     let followed = drive_until(event_loop, |event_loop| {
         let handle = messaging

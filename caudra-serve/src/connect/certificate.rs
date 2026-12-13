@@ -659,6 +659,7 @@ mod tests {
     };
     use crate::connect::transparency::{check_log, keys_lost, spki_hash};
     use crate::connect::{Connect, ConnectFailure, RelayNetwork};
+    use caudra_config::ConnectConfig;
 
     const HOST: &str = "quiet-otter-7f3k.d.caudra.net";
     const WILDCARD_HOST: &str = "*.quiet-otter-7f3k.d.caudra.net";
@@ -1186,7 +1187,12 @@ mod tests {
         let renewed = fixture.store.certificate().unwrap().unwrap();
         assert_ne!(renewed.key_pem, first.key_pem);
         assert_eq!(fixture.store.keys_lost_at().unwrap(), Some(WINDOW_START));
-        let connect = Connect::new(None, RelayNetwork::default(), fixture._state.path(), None);
+        let connect = Connect::new(
+            ConnectConfig::default(),
+            RelayNetwork::default(),
+            fixture._state.path(),
+            None,
+        );
         let logged = vec![first.chain_pem.into_bytes(), renewed.chain_pem.into_bytes()];
 
         let during = block_on(check_log(&connect, HOST, logged.clone(), WINDOW_START));

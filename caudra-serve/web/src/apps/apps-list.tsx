@@ -9,7 +9,7 @@ export const APPS = "Apps"
 export function AppsList() {
   const listing = useApp((state) => state.appsListing)
   const open = useApp((state) => state.openCenterTab)
-  const apps = listing?.kind === "listed" ? listing.apps.filter((app) => app.ui) : []
+  const apps = listing?.filter((app) => app.ui) ?? []
   if (apps.length === 0) return null
   return (
     <SidebarGroup className="max-h-48 overflow-y-auto" data-testid="apps-list">

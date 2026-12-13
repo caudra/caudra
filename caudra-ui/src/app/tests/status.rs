@@ -112,13 +112,13 @@ fn a_task_footer_follows_the_switch_its_requests_took() {
 }
 
 #[test]
-fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
+fn a_typed_init_lua_names_the_switch_instead_of_prompting() {
     let mut app = test_app();
     app.features = FeatureFlags::NONE;
 
-    let actions = type_and_submit(&mut app, "/peers");
+    let actions = type_and_submit(&mut app, "/init-lua");
 
-    let expected = FeatureDisabled(Feature::AgentMessaging).to_string();
+    let expected = FeatureDisabled(Feature::LuaPlugins).to_string();
     assert_eq!(app.status_bar.flash_text(), Some(expected.as_str()));
     assert!(actions.is_empty());
     assert!(app.state.session.messages().is_empty());

@@ -7,12 +7,9 @@ use std::path::Path;
 use http::StatusCode;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use test_case::test_case;
 
 use super::super::files::hash;
-use super::super::graphs::{
-    GRAPHS_OFF, GRAPHS_OFF_REASON, KEPT_REVISIONS, NOT_A_GRAPH, NOT_AT_REVISION, WORKING_TREE, keep,
-};
+use super::super::graphs::{KEPT_REVISIONS, NOT_A_GRAPH, NOT_AT_REVISION, WORKING_TREE, keep};
 use super::{FILE, Fixture, UPDATE_FIXTURES, git};
 
 const GRAPH_FILE: &str = "people.cgraph";
@@ -55,21 +52,16 @@ const FIXED_TIME: i64 = 1_767_225_600;
 const FIXED_REVIEW: &str = "r_fixed";
 const FIXED_REVIEWED: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
-fn graphs_on() -> Fixture {
-    Fixture::configured(|projects| projects.with_graphs(true))
-}
-
-/// A fixture with the experiment on and [`GRAPH`] in the worktree, uncommitted.
+/// A fixture with [`GRAPH`] in the worktree, uncommitted.
 fn with_graph() -> Fixture {
-    let fixture = graphs_on();
+    let fixture = Fixture::new();
     fs::write(fixture.root.path().join(GRAPH_FILE), GRAPH).unwrap();
     fixture
 }
 
-/// A fixture with the experiment on and [`GRAPH`] with [`PROPOSED`] in the worktree, answering
-/// that version's SHA-256.
+/// A fixture with [`GRAPH`] with [`PROPOSED`] in the worktree, answering that version's SHA-256.
 fn with_proposal() -> (Fixture, String) {
-    let fixture = graphs_on();
+    let fixture = Fixture::new();
     let graph = format!("{GRAPH}{PROPOSED}");
     fs::write(fixture.root.path().join(GRAPH_FILE), &graph).unwrap();
     (fixture, hash(graph.as_bytes()))
@@ -95,48 +87,6 @@ fn ids(items: &Value, key: &str) -> Vec<String> {
         .iter()
         .map(|item| item.pointer(key).unwrap().as_str().unwrap().to_owned())
         .collect()
-}
-
-#[test_case(OUTLINE ; "outline")]
-#[test_case("graph/rows" ; "rows")]
-#[test_case("graph/search" ; "search")]
-#[test_case("graph/evidence" ; "evidence")]
-#[test_case("graph/attachment" ; "attachment")]
-#[test_case("graph/diff" ; "diff")]
-#[test_case(QUEUE ; "queue")]
-fn graph_reads_are_refused_while_the_experiment_is_off(route: &str) {
-    let fixture = Fixture::new();
-    fs::write(fixture.root.path().join(GRAPH_FILE), GRAPH).unwrap();
-
-    let reply = fixture.post(
-        route,
-        json!({"path": GRAPH_FILE, "ids": [ADA], "text": "ada"}),
-    );
-
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
-    let refusal: Value = serde_json::from_str(&reply.body).unwrap();
-    assert_eq!(refusal["error"], GRAPHS_OFF);
-    assert_eq!(refusal["reason"], GRAPHS_OFF_REASON);
-}
-
-#[test]
-fn a_review_is_refused_while_the_experiment_is_off() {
-    let fixture = Fixture::new();
-    let graph = format!("{GRAPH}{PROPOSED}");
-    fs::write(fixture.root.path().join(GRAPH_FILE), &graph).unwrap();
-    let decisions = json!([{"target": DEE, "verdict": "accept"}]);
-
-    let reply = fixture.post(
-        REVIEW,
-        json!({"path": GRAPH_FILE, "base": hash(graph.as_bytes()), "decisions": decisions}),
-    );
-
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
-    assert!(reply.body.contains(GRAPHS_OFF), "{}", reply.body);
-    assert_eq!(
-        fs::read_to_string(fixture.root.path().join(GRAPH_FILE)).unwrap(),
-        graph
-    );
 }
 
 #[test]
@@ -177,16 +127,6 @@ fn a_review_against_a_stale_version_writes_nothing() {
         fs::read_to_string(fixture.root.path().join(GRAPH_FILE)).unwrap(),
         written
     );
-}
-
-#[test]
-fn revisions_are_refused_while_the_experiment_is_off() {
-    let fixture = Fixture::new();
-
-    let reply = fixture.get(REVISIONS);
-
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
-    assert!(reply.body.contains(GRAPHS_OFF), "{}", reply.body);
 }
 
 #[test]
@@ -399,7 +339,6 @@ fn graph_replies_match_the_web_fixture() {
         );
         commit["committed"] = json!(FIXED_TIME);
     }
-    let off = Fixture::new().post(OUTLINE, json!({"path": GRAPH_FILE}));
     let (proposal, base) = with_proposal();
     let queue = proposal.ok(QUEUE, json!({"path": GRAPH_FILE}));
     let mut review = proposal.ok(
@@ -422,7 +361,6 @@ fn graph_replies_match_the_web_fixture() {
         "batches": fixture.ok("graph/batches", target(json!({}))),
         "attachment": fixture.ok("graph/attachment", target(json!({"revision": second, "ids": [ADA, ADA_AT_ACME]}))),
         "diff": fixture.ok("graph/diff", target(json!({"old": first, "new": second}))),
-        "off": serde_json::from_str::<Value>(&off.body).unwrap(),
         "queue": queue,
         "review": review,
     })

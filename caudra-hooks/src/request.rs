@@ -8,13 +8,13 @@ use serde_json::Value;
 use crate::event::{GoalFinishedDetail, IdleDetail, InputKind, SessionView, TurnOutcome};
 use crate::host::DeliveryMode;
 use crate::snapshot::{
-    ArmOrigin, FiringDetail, FiringSummary, HookSnapshot, PauseSource,
-    SessionControlsView, SettleBlocker, WaitReason,
+    ArmOrigin, FiringDetail, FiringSummary, HookSnapshot, PauseSource, SessionControlsView,
+    SettleBlocker, WaitReason,
 };
 use crate::spec::HookSpec;
 
-pub const UNAVAILABLE: &str = "hooks are unavailable here: the experimental hooks \
-     feature is off, or the session's runtime stopped";
+pub const UNAVAILABLE: &str =
+    "hooks are unavailable here: the session's hook runtime is not running";
 pub const LIST_HINT: &str = "list the hooks to see the ones this session registered";
 pub const NOT_WAITING: &str = "is no longer waiting: it already ran, was delivered or was dropped";
 pub const NOT_SAVED: &str = "is not saved yet, and its hooks persist only with it";

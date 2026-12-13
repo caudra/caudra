@@ -120,7 +120,7 @@ impl LinkConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "The paired hub that holds this machine's experimental agent messaging mail, by id or label. With several paired hubs selected and no local server running, set this to choose one",
+            description: "The paired hub that holds this machine's agent messages, by id or label. With several paired hubs selected and no local server running, set this to choose one",
             ..ConfigField::GLOBAL
         },
     ];

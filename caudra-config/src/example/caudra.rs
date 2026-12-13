@@ -35,8 +35,8 @@ const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settin
      [link], [memory], [projects], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
-const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
-     switch is independent. Only the global caudra.toml may hold this table. Caudra reads it once \
+const EXPERIMENTAL_ABOUT: &str = "Lua plugins are off by default. Only the global caudra.toml \
+     may hold this table. Caudra reads it once \
      at startup, so a change needs a restart.";
 const TOOL_OUTPUT_LINES_ABOUT: &str = "Rows of output an open tool card shows before it holds the \
      rest back. `other` covers every tool that no other key names.";
@@ -59,10 +59,9 @@ const DECISION_FEATURES_ABOUT: &str = "`off` turns a feature off, `shadow` colle
 const THRESHOLDS_ABOUT: &str = "Probabilities between 0 and 1. Flags trigger at or above their \
      threshold, goal prescreening skips at or below its own, and enforcing rerank features \
      prune or demote candidates below the relevance floor.";
-const HOOKS_ABOUT: &str = "Limits for hooks, which need `hooks = true` under \
-     [experimental]. Only the global caudra.toml may hold this table.";
-const APPS_ABOUT: &str = "Limits on one call of an app's tool, which need `apps = true` under \
-     [experimental]. Only the global caudra.toml may hold this table.";
+const HOOKS_ABOUT: &str = "Limits for hooks. Only the global caudra.toml may hold this table.";
+const APPS_ABOUT: &str = "Limits on one call of an app's tool. Only the global caudra.toml may \
+     hold this table.";
 const WEBSEARCH_ABOUT: &str = "Backends of the websearch tool. Only the global caudra.toml may \
      hold this table and its backend tables, because they hold credentials and decide where \
      search queries go. A key left unset reads the variable in its Env column, from Caudra's \
@@ -83,10 +82,10 @@ const LINK_ABOUT: &str = "Which hubs a process links to from here: `caudra node`
      which `caudra link limits` shows. Only the global caudra.toml may hold this table, and a \
      change applies when the process starts.";
 const CONNECT_ABOUT: &str = "Whether `caudra serve` keeps a tunnel to a relay open, so browsers \
-     and linked nodes reach it from anywhere. It needs `connect = true` under [experimental]. Only \
+     and linked nodes reach it from anywhere. Only \
      the global caudra.toml may hold this table, and `caudra connect` writes `enabled` there.";
 const PUSH_ABOUT: &str = "Where `caudra serve` may send push notifications to the mobile apps. \
-     It needs `push = true` under [experimental]. Only the global caudra.toml may hold this \
+     Only the global caudra.toml may hold this \
      table, and a change applies when the server starts.";
 const MEMORY_ABOUT: &str = "The topic index at the head of a project's memory view. Only the \
      global caudra.toml may hold this table.";
@@ -410,13 +409,9 @@ mod tests {
     }
 
     #[test]
-    fn messaging_reference_lists_opt_in_and_inbound_defaults() {
+    fn messaging_reference_lists_inbound_defaults() {
         let live = document().render(Render::Live { defaults: true });
         let example: Value = toml::from_str(&live).unwrap();
-        assert_eq!(
-            example["experimental"]["agent_messaging"].as_bool(),
-            Some(false)
-        );
         assert_eq!(
             example["agent"]["messaging"]["inbound"].as_str(),
             Some("auto")

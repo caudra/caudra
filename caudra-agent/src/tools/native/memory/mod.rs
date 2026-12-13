@@ -212,7 +212,7 @@ static SCHEMA: ParamSchema = ParamSchema::Object {
     reject_unknown: false,
 };
 static PERMISSION_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| super::permission_contract(&MemoryTool, ToolEffect::Mutating, DESCRIPTION));
+    LazyLock::new(|| super::permission_contract(&MemoryTool, ToolEffect::Mutating));
 /// `/context` is measured on every request and would otherwise re-read every
 /// note each time; the cache keys on size and mtime, so a note just written
 /// is never stale.
@@ -1300,7 +1300,6 @@ mod tests {
     use std::fs;
     use std::sync::atomic::Ordering;
 
-    use caudra_config::FeatureFlags;
     use caudra_config::decisions::FeatureMode;
     use caudra_storage::decision_log::DecisionEffect;
     use caudra_storage::history_search::{HistoryRef, HistoryStream};
@@ -2724,7 +2723,7 @@ mod tests {
     #[test]
     fn permission_contract_is_the_registered_native_identity() {
         let registry = ToolRegistry::new();
-        crate::tools::native::register(&registry, FeatureFlags::all()).unwrap();
+        crate::tools::native::register(&registry).unwrap();
         let registered = registry.get(MEMORY_TOOL_NAME).unwrap();
         assert_eq!(
             registered.source.permission_identity(MEMORY_TOOL_NAME),

@@ -309,7 +309,7 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_config::decisions::DecisionsConfig;
-    use caudra_config::{AgentConfig, DefaultEffect, FeatureFlags, PermissionsConfig};
+    use caudra_config::{AgentConfig, DefaultEffect, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         CacheKey, ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, ImageMediaType, Message,
@@ -617,7 +617,7 @@ mod tests {
             ));
             permissions.set_session_mode(Some(mode));
             let registry = Arc::new(ToolRegistry::new());
-            native::register(&registry, FeatureFlags::default()).unwrap();
+            native::register(&registry).unwrap();
             for &(name, effect, read_only_calls) in MOCKS {
                 registry
                     .register_audited(

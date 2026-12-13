@@ -225,7 +225,7 @@ fn tools_preview_bound_plan_model_uses_provider_capabilities() {
     let execution = app.execution_mode.as_ref().unwrap().load_full();
     let source = Arc::get_mut(app.tools_preview_source.as_mut().unwrap()).unwrap();
     source.registry = Arc::new(ToolRegistry::new());
-    native::register(&source.registry, FeatureFlags::default()).unwrap();
+    native::register(&source.registry).unwrap();
     let previous = model_registry::binding(ModelPurpose::Plan);
     model_registry::set_binding_and_persist(
         ModelPurpose::Plan,

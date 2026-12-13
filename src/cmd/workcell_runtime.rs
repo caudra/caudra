@@ -5,7 +5,7 @@ use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::session::changes::{ChangeServiceFactory, ChangeStores};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
-use caudra_config::{FeatureFlags, load_env_files};
+use caudra_config::load_env_files;
 use caudra_storage::StateDir;
 use caudra_workcell::{HostError, WorkcellHost};
 use thiserror::Error;
@@ -28,21 +28,19 @@ impl WorkcellRuntime {
     pub fn initialize(
         client_cwd: &Path,
         registry: &ToolRegistry,
-        features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
         load_env_files(client_cwd);
-        Self::initialize_session(client_cwd, registry, features)
+        Self::initialize_session(client_cwd, registry)
     }
 
     pub(super) fn initialize_session(
         client_cwd: &Path,
         registry: &ToolRegistry,
-        features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
         let host = WorkcellHost::new(client_cwd).map_err(WorkcellRuntimeError::Embedded)?;
         host.register(registry)
             .map_err(WorkcellRuntimeError::Registry)?;
-        caudra_agent::tools::native::register_in(registry, features, client_cwd)
+        caudra_agent::tools::native::register_in(registry, client_cwd)
             .map_err(WorkcellRuntimeError::Registry)?;
         install_code_runner();
         for warning in host.warnings() {
@@ -84,7 +82,6 @@ fn install_code_runner() {
 #[cfg(test)]
 mod tests {
     use caudra_agent::tools::{ToolRegistry, ToolSource};
-    use caudra_config::FeatureFlags;
 
     use super::WorkcellRuntime;
 
@@ -94,8 +91,7 @@ mod tests {
     fn registers_the_embedded_canonical_tools() {
         let root = tempfile::tempdir().expect("tempdir");
         let registry = ToolRegistry::new();
-        WorkcellRuntime::initialize_session(root.path(), &registry, FeatureFlags::all())
-            .expect("embedded runtime");
+        WorkcellRuntime::initialize_session(root.path(), &registry).expect("embedded runtime");
 
         for name in caudra_workcell::NATIVE_TOOL_NAMES {
             let registered = registry

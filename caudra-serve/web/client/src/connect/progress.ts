@@ -22,7 +22,7 @@ export const STEP_STATES = {
 
 export type StepId = keyof typeof STEP_LABELS
 export type StepState = keyof typeof STEP_STATES
-export type ConnectPhase = "loading" | "unavailable" | "off" | "suspended" | "starting" | "online" | "error"
+export type ConnectPhase = "loading" | "off" | "suspended" | "starting" | "online" | "error"
 
 export interface ConnectStep {
   id: StepId
@@ -42,7 +42,6 @@ export interface ConnectProgress {
 
 export function connectLabel(status: ConnectStatus, now: number): string {
   if (status.suspended) return SUSPENDED_LABEL
-  if (status.state === "unavailable") return "Off"
   if (status.state === "off") return "Off"
   if (failed(status)) return "Error"
   if (status.state === "registering") return "Registering"
@@ -97,7 +96,6 @@ export function connectProgress(status: ConnectStatus | null, busy: ConnectActio
   if (status === null) return { phase: "loading", label: LOADING_LABEL, steps: [], browsable: false }
   const label = connectLabel(status, now)
   if (status.suspended) return { phase: "suspended", label, steps: [], browsable: false }
-  if (status.state === "unavailable") return { phase: "unavailable", label, steps: [], browsable: false }
   const enabling = busy === "enable" && status.state === "off"
   if (status.state === "off" && !enabling) return { phase: "off", label, steps: [], browsable: false }
   const phase: ConnectPhase = failed(status) ? "error" : reachable(status, now) ? "online" : "starting"

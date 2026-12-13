@@ -138,7 +138,7 @@ fn moving_location_keeps_the_old_device_and_auto_keeps_the_new_one(_: ()) {
         ..RelayNetwork::default()
     };
     let connect = Arc::new(Connect::with_locations(
-        Some(config),
+        config,
         network,
         state.path(),
         None,
@@ -304,13 +304,13 @@ impl LocalRelay {
     /// `tcp_only`, and `http3` as `[connect] http3`.
     pub(crate) fn access_with(&self, tcp_only: bool, http3: bool) -> Access {
         Access {
-            connect: Some(ConnectConfig {
+            connect: ConnectConfig {
                 enabled: true,
                 relay: RelayChoice::Own(self.relay.relay_url().clone()),
                 device_zone: TEST_DEVICE_ZONE.to_owned(),
                 http3,
                 direct: false,
-            }),
+            },
             connect_network: Some(RelayNetwork {
                 roots_pem: Some(self.relay.root_pem().to_owned()),
                 relay_address: Some(self.relay.addr()),

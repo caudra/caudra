@@ -196,6 +196,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{BAD_QUERY, EFFICIENCY_PATH, EFFICIENCY_VERSION, MS_PER_SECOND};
+    use crate::Access;
     use crate::test_server::{Reply, TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
@@ -315,7 +316,10 @@ mod tests {
 
     #[test]
     fn a_node_without_a_database_reports_no_tasks_and_creates_none() -> Result<(), Box<dyn Error>> {
-        let server = TestServer::start();
+        let server = TestServer::start_with_access(Access {
+            idle: true,
+            ..Access::default()
+        });
 
         let report = send(&server, &format!("{EFFICIENCY_PATH}?from={FROM}&to={TO}"))?;
 

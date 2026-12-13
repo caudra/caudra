@@ -276,7 +276,6 @@ fn a_lent_key_signs_the_nodes_request_and_never_reaches_its_disk_or_logs() {
             vec![root],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
-            false,
         )
         .unwrap()
         .unwrap();

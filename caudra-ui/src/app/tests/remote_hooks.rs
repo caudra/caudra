@@ -12,7 +12,7 @@ use caudra_agent::permissions::PermissionAnswer;
 use caudra_agent::session::control::{
     ControlReply, SessionCommand, Transition, WorkspaceRebindTarget,
 };
-use caudra_config::{Feature, FeatureFlags, PermissionsConfig};
+use caudra_config::PermissionsConfig;
 use caudra_hooks::snapshot::{Availability, HookState, PauseSource};
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::MAX_FIRINGS_PER_LOAD;
@@ -25,7 +25,7 @@ use super::remote_tab::{Linked, within};
 use super::{App, Msg, rendered_wide, test_app};
 use crate::agent::AgentHandles;
 use crate::app::HOOK_NOTICE_PREFIX;
-use crate::app::hooks::{ARMED_PREFIX, UNAVAILABLE_MSG};
+use crate::app::hooks::ARMED_PREFIX;
 use crate::components::Overlay;
 use crate::components::command::grammar::Source;
 use crate::components::permission_prompt::PermissionDecision;
@@ -74,7 +74,6 @@ enum Side {
 
 fn config() -> AgentConfig {
     AgentConfig {
-        features: FeatureFlags::NONE.with(Feature::Hooks),
         generate_titles: false,
         summarize_memory: false,
         ..AgentConfig::default()
@@ -107,7 +106,6 @@ fn linked(
     armed: &[&str],
     cap: Option<PermissionMode>,
 ) -> Linked {
-    app.features = FeatureFlags::all();
     Arc::make_mut(&mut app.state.session)
         .save(&app.storage)
         .unwrap();
@@ -338,41 +336,6 @@ fn a_remote_tab_holds_its_hosts_deliveries_while_a_modal_is_up() {
     linked.close();
 
     assert_eq!((idle, inspecting), (true, false), "{DUE_DIVERGED}");
-}
-
-/// A remote tab finds no hooks on a host that runs none, as the host's tab does.
-#[test]
-fn a_remote_tab_finds_no_hooks_where_its_host_runs_none() {
-    let mut app = test_app();
-    let mut linked = Linked::open_with(
-        &mut app,
-        &AgentConfig {
-            generate_titles: false,
-            summarize_memory: false,
-            ..AgentConfig::default()
-        },
-        |_| {},
-        |_| {},
-    );
-    for app in [&mut app, &mut linked.remote_app] {
-        app.features = FeatureFlags::all();
-    }
-
-    let shown = [&mut app, &mut linked.remote_app].map(|app| {
-        app.execute_hooks("");
-        (
-            app.has_hooks(),
-            app.status_bar.flash_text().map(str::to_owned),
-        )
-    });
-    linked.close();
-
-    assert_eq!(shown[1], shown[0], "{SHOWN_DIVERGED}");
-    assert_eq!(
-        shown[0],
-        (false, Some(UNAVAILABLE_MSG.to_owned())),
-        "{SHOWN_DIVERGED}"
-    );
 }
 
 /// Whether `app` shows a permission prompt once it heard what its session published through

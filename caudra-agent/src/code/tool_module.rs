@@ -3,7 +3,6 @@
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
-use caudra_config::Feature;
 use serde_json::{Map, Value, json};
 
 use super::args::bind;
@@ -2889,15 +2888,8 @@ impl ToolModule {
         Self::of(ctx, &DRAWING, drawing::UNAVAILABLE, true)
     }
 
-    /// Listed for every session, and unavailable while the `graphs` experiment is off.
     pub fn graph(ctx: &ToolContext) -> Self {
-        match ctx.config.features.enabled(Feature::Graphs) {
-            true => Self::of(ctx, &GRAPH, graph::UNAVAILABLE, true),
-            false => Self {
-                backing: &GRAPH,
-                unavailable: Some(graph::EXPERIMENT_OFF.to_owned()),
-            },
-        }
+        Self::of(ctx, &GRAPH, graph::UNAVAILABLE, true)
     }
 
     pub fn typst(ctx: &ToolContext) -> Self {

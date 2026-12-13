@@ -200,6 +200,15 @@ pub fn shared(state: &StateDir) -> Result<Arc<Apps>, OpenError> {
     Ok(apps)
 }
 
+/// Drops the cache's hold on the database at shutdown. Calls still running
+/// keep their own share until they finish.
+pub fn release(state: &StateDir) {
+    SHARED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(state.path());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

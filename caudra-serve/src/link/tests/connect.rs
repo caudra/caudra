@@ -430,7 +430,7 @@ fn a_node_linked_through_the_relay_moves_to_a_direct_address() {
 fn a_node_linked_through_the_relay_moves_to_the_hubs_direct_endpoint() {
     let relay = LocalRelay::start();
     let mut access = relay.access();
-    access.connect.as_mut().unwrap().direct = true;
+    access.connect.direct = true;
     let rig = Rig::around(TestServer::start_with_access(access));
     let host = relay.online(&rig.hub);
     resolve(&host, relay.addr());
@@ -517,7 +517,7 @@ fn a_node_behind_a_nat_punches_through_to_the_hubs_direct_endpoint(
 ) {
     let relay = LocalRelay::start();
     let mut access = relay.access();
-    access.connect.as_mut().unwrap().direct = true;
+    access.connect.direct = true;
     access.connect_network.as_mut().unwrap().direct_nat = Some(Nat::Filtering);
     let rig = Rig::around(TestServer::start_with_access(access));
     let host = relay.online_over_http3(&rig.hub);
@@ -588,7 +588,7 @@ fn a_node_behind_a_nat_punches_through_to_the_hubs_direct_endpoint(
 fn a_node_gathers_for_its_round_in_each_family_the_relay_answers_in(silent_ipv6: bool) {
     let relay = LocalRelay::start();
     let mut access = relay.access();
-    access.connect.as_mut().unwrap().direct = true;
+    access.connect.direct = true;
     let hub = TestServer::start_with_access(access);
     let host = relay.online_over_http3(&hub);
     relay.until(&hub, NEVER_PUBLISHED, |status| {
@@ -633,7 +633,7 @@ fn a_node_gathers_for_its_round_in_each_family_the_relay_answers_in(silent_ipv6:
 fn a_node_linked_over_tcp_on_its_lan_moves_to_quic_at_the_hubs_nearby_candidate(answers: bool) {
     let relay = LocalRelay::start();
     let mut access = relay.access();
-    access.connect.as_mut().unwrap().direct = true;
+    access.connect.direct = true;
     let rig = Rig::around(TestServer::start_with_access(access));
     let host = relay.online(&rig.hub);
     resolve(&host, relay.addr());

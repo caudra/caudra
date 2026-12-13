@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{
-    ArgGroup, Args, Command as ClapCommand, CommandFactory, Error as CliError, FromArgMatches,
-    Parser, Subcommand, ValueEnum, error::ErrorKind, value_parser,
+    ArgGroup, Args, CommandFactory, Error as CliError, Parser, Subcommand, ValueEnum,
+    error::ErrorKind, value_parser,
 };
 use color_eyre::Result;
 use color_eyre::eyre::bail;
@@ -17,7 +17,7 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
-use caudra_config::{Feature, FeatureFlags, LinkService, is_disableable_tool, valid_tool_names};
+use caudra_config::{Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
@@ -317,29 +317,8 @@ pub struct Cli {
 }
 
 impl Cli {
-    /// Parses the process arguments against a tree whose help lists only
-    /// what `features` turns on. Hidden commands still parse, so running one
-    /// names the switch it needs instead of calling it unknown.
-    pub fn parse_for(features: FeatureFlags) -> Result<Self, CliError> {
-        let mut matches = Self::command_for(features).try_get_matches()?;
-        Self::from_arg_matches_mut(&mut matches)
-            .map_err(|error| error.format(&mut Self::command_for(features)))?
-            .validate()
-    }
-
-    pub fn command_for(features: FeatureFlags) -> ClapCommand {
-        let off = |feature| !features.enabled(feature);
-        Self::command()
-            .mut_arg("name", |arg| arg.hide(off(Feature::AgentMessaging)))
-            .mut_arg("topics", |arg| arg.hide(off(Feature::AgentMessaging)))
-            .mut_arg("groups", |arg| arg.hide(off(Feature::AgentMessaging)))
-            .mut_arg("receive_broadcasts", |arg| {
-                arg.hide(off(Feature::AgentMessaging))
-            })
-            .mut_subcommand("message", |command| {
-                command.hide(off(Feature::AgentMessaging))
-            })
-            .mut_subcommand("connect", |command| command.hide(off(Feature::Connect)))
+    pub fn parse_validated() -> Result<Self, CliError> {
+        Self::try_parse()?.validate()
     }
 
     pub fn validate(self) -> Result<Self, CliError> {
@@ -2315,6 +2294,7 @@ mod tests {
     use caudra_agent::peers::script::INVALID_LABEL;
     use caudra_agent::peers::topics::INVALID_PATTERN;
     use caudra_agent::peers::{INVALID_GROUP, INVALID_HANDLE};
+    use clap::Command as ClapCommand;
     use test_case::test_case;
 
     const LOGS_NOT_PARSED: &str = "expected the logs subcommand";
@@ -2347,7 +2327,6 @@ mod tests {
     const WORK_NAME: &str = "steady-maple-wren";
     const WORK_PROVIDER_ACCOUNT: &str = "work";
     const PROVIDER_ACCOUNT_LOGOUT_NOT_PARSED: &str = "expected an account logout";
-    const MESSAGING_LAUNCH_FLAGS: [&str; 4] = ["name", "topics", "groups", "receive_broadcasts"];
     const AGENT_ALIAS: &str = "builder";
     const AGENT_CWD: &str = "/tmp/builder";
     const AGENT_PROFILE: &str = "reviewer";
@@ -3130,34 +3109,6 @@ mod tests {
                 assert!(error.to_string().contains(INVALID_PATTERN), "{error}");
             }
         }
-    }
-
-    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
-    fn message_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
-        let command = Cli::command_for(features);
-        assert_eq!(
-            command
-                .find_subcommand("message")
-                .map(ClapCommand::is_hide_set),
-            Some(hidden)
-        );
-    }
-
-    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), false; "experiment_on")]
-    fn messaging_launch_flags_are_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
-        let command = Cli::command_for(features);
-        let hidden_flags: Vec<Option<bool>> = MESSAGING_LAUNCH_FLAGS
-            .iter()
-            .map(|id| {
-                command
-                    .get_arguments()
-                    .find(|arg| arg.get_id().as_str() == *id)
-                    .map(|arg| arg.is_hide_set())
-            })
-            .collect();
-        assert_eq!(hidden_flags, [Some(hidden); MESSAGING_LAUNCH_FLAGS.len()]);
     }
 
     #[test_case(&[]; "interactive")]

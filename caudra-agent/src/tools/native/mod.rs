@@ -38,7 +38,6 @@ pub mod view_image;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::{Feature, FeatureFlags};
 use serde_json::json;
 
 use super::registry::{RegistryError, Tool, ToolEffect, ToolRegistry, ToolSource};
@@ -49,16 +48,8 @@ pub const OWNER: &str = "caudra";
 
 pub fn review_contracts() -> Vec<(String, String)> {
     [
-        entry(
-            tool_output::ToolOutputTool,
-            ToolEffect::ReadOnly,
-            tool_output::DESCRIPTION,
-        ),
-        entry(
-            view_image::ViewImage,
-            ToolEffect::ReadOnly,
-            view_image::DESCRIPTION,
-        ),
+        entry(tool_output::ToolOutputTool, ToolEffect::ReadOnly),
+        entry(view_image::ViewImage, ToolEffect::ReadOnly),
     ]
     .into_iter()
     .filter_map(|(tool, source, _)| {
@@ -71,151 +62,51 @@ pub fn review_contracts() -> Vec<(String, String)> {
     .collect()
 }
 
-/// A tool whose experiment is off is never registered, so no catalog, allowlist,
-/// or batch can reach it. Project skills are read from `project`, the
-/// session's directory.
-pub fn register_in(
-    registry: &ToolRegistry,
-    features: FeatureFlags,
-    project: &Path,
-) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::in_project(project), features))
+/// Registers the native tools with project skills from the session directory.
+pub fn register_in(registry: &ToolRegistry, project: &Path) -> Result<(), RegistryError> {
+    registry.register_many_audited(entries(skill::SkillTool::in_project(project)))
 }
 
 /// [`register_in`] with no project, for a registry that only names the tools.
-pub fn register(registry: &ToolRegistry, features: FeatureFlags) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::global(), features))
+pub fn register(registry: &ToolRegistry) -> Result<(), RegistryError> {
+    registry.register_many_audited(entries(skill::SkillTool::global()))
 }
 
-fn entries(
-    skill: skill::SkillTool,
-    features: FeatureFlags,
-) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-    let mut entries = vec![
-        entry(
-            tool_output::ToolOutputTool,
-            ToolEffect::ReadOnly,
-            tool_output::DESCRIPTION,
-        ),
-        entry(
-            batch::BatchTool,
-            ToolEffect::Orchestrator,
-            batch::DESCRIPTION,
-        ),
-        entry(
-            image_generate::ImageGenerate,
-            ToolEffect::Mutating,
-            image_generate::DESCRIPTION,
-        ),
-        entry(code::CodeTool, ToolEffect::Orchestrator, &code::DESCRIPTION),
-        entry(
-            memory::MemoryTool,
-            ToolEffect::Mutating,
-            memory::DESCRIPTION,
-        ),
-        entry(plan::PlanTool, ToolEffect::Mutating, plan::DESCRIPTION),
-        entry(
-            question::QuestionTool,
-            ToolEffect::Isolated,
-            question::DESCRIPTION,
-        ),
-        entry(
-            secret::RequestSecretTool,
-            ToolEffect::Isolated,
-            secret::DESCRIPTION,
-        ),
-        entry(sheet::SheetTool, ToolEffect::Mutating, sheet::DESCRIPTION),
-        entry(
-            drawing::DrawingTool,
-            ToolEffect::Mutating,
-            drawing::DESCRIPTION,
-        ),
-        entry(typst::TypstTool, ToolEffect::Mutating, typst::DESCRIPTION),
-        entry(pdf::PdfTool, ToolEffect::Mutating, pdf::DESCRIPTION),
-        entry(docs::DocsTool, ToolEffect::Mutating, docs::DESCRIPTION),
-        entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
-        entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
-        entry(
-            task_control::TaskControl,
-            ToolEffect::Orchestrator,
-            task_control::DESCRIPTION,
-        ),
-        entry(
-            todo_write::TodoWrite,
-            ToolEffect::Isolated,
-            todo_write::DESCRIPTION,
-        ),
-        entry(
-            view_image::ViewImage,
-            ToolEffect::ReadOnly,
-            view_image::DESCRIPTION,
-        ),
-        entry(
-            html_render::HtmlRender,
-            ToolEffect::Isolated,
-            html_render::DESCRIPTION,
-        ),
-        entry(
-            browser::BrowserTool,
-            ToolEffect::Mutating,
-            browser::DESCRIPTION,
-        ),
-    ];
-    if features.enabled(Feature::Graphs) {
-        entries.push(entry(
-            graph::GraphTool,
-            ToolEffect::Mutating,
-            graph::DESCRIPTION,
-        ));
-    }
-    if features.enabled(Feature::AgentMessaging) {
-        entries.extend([
-            entry(
-                peers::ListSessions,
-                ToolEffect::ReadOnly,
-                peers::LIST_DESCRIPTION,
-            ),
-            entry(
-                peers::SendMessage,
-                ToolEffect::Mutating,
-                peers::SEND_DESCRIPTION,
-            ),
-            entry(
-                peers::PublishMessage,
-                ToolEffect::Mutating,
-                peers::PUBLISH_DESCRIPTION,
-            ),
-            entry(
-                peers::ReadTopic,
-                ToolEffect::ReadOnly,
-                peers::READ_DESCRIPTION,
-            ),
-            entry(
-                peers::WorkAssignment,
-                ToolEffect::Mutating,
-                peers::WORK_DESCRIPTION,
-            ),
-            entry(
-                peers::CommissionTool,
-                peers::COMMISSION_EFFECT,
-                peers::COMMISSION_DESCRIPTION,
-            ),
-        ]);
-    }
-    entries
+fn entries(skill: skill::SkillTool) -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
+    vec![
+        entry(tool_output::ToolOutputTool, ToolEffect::ReadOnly),
+        entry(batch::BatchTool, ToolEffect::Orchestrator),
+        entry(image_generate::ImageGenerate, ToolEffect::Mutating),
+        entry(code::CodeTool, ToolEffect::Orchestrator),
+        entry(memory::MemoryTool, ToolEffect::Mutating),
+        entry(plan::PlanTool, ToolEffect::Mutating),
+        entry(question::QuestionTool, ToolEffect::Isolated),
+        entry(secret::RequestSecretTool, ToolEffect::Isolated),
+        entry(sheet::SheetTool, ToolEffect::Mutating),
+        entry(drawing::DrawingTool, ToolEffect::Mutating),
+        entry(typst::TypstTool, ToolEffect::Mutating),
+        entry(pdf::PdfTool, ToolEffect::Mutating),
+        entry(docs::DocsTool, ToolEffect::Mutating),
+        entry(skill, ToolEffect::ReadOnly),
+        entry(task::TaskTool, ToolEffect::Orchestrator),
+        entry(task_control::TaskControl, ToolEffect::Orchestrator),
+        entry(todo_write::TodoWrite, ToolEffect::Isolated),
+        entry(view_image::ViewImage, ToolEffect::ReadOnly),
+        entry(html_render::HtmlRender, ToolEffect::Isolated),
+        entry(browser::BrowserTool, ToolEffect::Mutating),
+        entry(graph::GraphTool, ToolEffect::Mutating),
+        entry(peers::ListSessions, ToolEffect::ReadOnly),
+        entry(peers::SendMessage, ToolEffect::Mutating),
+        entry(peers::PublishMessage, ToolEffect::Mutating),
+        entry(peers::ReadTopic, ToolEffect::ReadOnly),
+        entry(peers::WorkAssignment, ToolEffect::Mutating),
+        entry(peers::CommissionTool, peers::COMMISSION_EFFECT),
+    ]
 }
 
-/// `description` is passed separately because a tool may augment its live
-/// description with discovered context (skills on disk, configured profiles).
-/// Permission memory keys on the contract, so only the fixed text belongs in
-/// it: a new skill directory must not silently revoke an approval.
-fn entry(
-    tool: impl Tool,
-    effect: ToolEffect,
-    description: &str,
-) -> (Arc<dyn Tool>, ToolSource, ToolEffect) {
+fn entry(tool: impl Tool, effect: ToolEffect) -> (Arc<dyn Tool>, ToolSource, ToolEffect) {
     let tool: Arc<dyn Tool> = Arc::new(tool);
-    let contract = permission_contract(tool.as_ref(), effect, description);
+    let contract = permission_contract(tool.as_ref(), effect);
     let source = ToolSource::Native {
         owner: OWNER.into(),
         contract: contract.into(),
@@ -224,11 +115,12 @@ fn entry(
     (tool, source, effect)
 }
 
-fn permission_contract(tool: &dyn Tool, effect: ToolEffect, description: &str) -> String {
+/// Permission memory keys on what a tool can do: its name, effect and input schema. Its
+/// description is left out, so rewording it never revokes an approval.
+fn permission_contract(tool: &dyn Tool, effect: ToolEffect) -> String {
     canonical_json_sha256(&json!({
         "tool": tool.name(),
         "effect": effect.as_str(),
-        "description": description,
         "schema": tool.schema(),
     }))
 }
@@ -252,12 +144,11 @@ pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
-    use caudra_config::{Feature, FeatureFlags, ProfileToolDefault, ProfileToolPolicy};
+    use caudra_config::{ProfileToolDefault, ProfileToolPolicy};
     use serde_json::json;
     use tempfile::{Builder, TempDir};
-    use test_case::test_case;
 
-    use super::{entries, peers, register, skill, static_description};
+    use super::{entries, register, skill, static_description};
     use crate::AgentMode;
     use crate::agent::tool_dispatch::{Emit, run};
     use crate::template::Vars;
@@ -292,7 +183,7 @@ pub(crate) mod tests {
     fn removed_document_tools_are_absent_and_refused() {
         smol::block_on(async {
             let ctx = stub_ctx(&AgentMode::Build);
-            register(&ctx.registry, FeatureFlags::all()).unwrap();
+            register(&ctx.registry).unwrap();
             for default in [ProfileToolDefault::Eager, ProfileToolDefault::Disabled] {
                 let definitions = ctx.registry.definitions_split_with_policy(
                     &Vars::new(),
@@ -356,7 +247,7 @@ pub(crate) mod tests {
     }
 
     fn every_entry() -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        entries(skill::SkillTool::global(), FeatureFlags::all())
+        entries(skill::SkillTool::global())
     }
 
     #[test]
@@ -397,30 +288,6 @@ pub(crate) mod tests {
                 !static_description(tool.as_ref()).trim().is_empty(),
                 "{} has no description",
                 tool.name()
-            );
-        }
-    }
-
-    #[test_case(Feature::Graphs, crate::tools::native::graph::NAME; "graph")]
-    fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
-        let registers = |features| {
-            entries(skill::SkillTool::global(), features)
-                .iter()
-                .any(|(tool, ..)| tool.name() == name)
-        };
-        assert!(!registers(FeatureFlags::all().without(feature)));
-        assert!(registers(FeatureFlags::NONE.with(feature)));
-    }
-
-    #[test_case(FeatureFlags::NONE, false; "disabled")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Hooks), false; "independent_of_hooks")]
-    #[test_case(FeatureFlags::NONE.with(Feature::AgentMessaging), true; "enabled")]
-    fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
-        let entries = entries(skill::SkillTool::global(), features);
-        for name in peers::TOOL_NAMES {
-            assert_eq!(
-                entries.iter().any(|(tool, ..)| tool.name() == *name),
-                enabled
             );
         }
     }

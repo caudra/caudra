@@ -61,7 +61,7 @@ the human enters setup by pointing caudra at this page, `pstack/automations/benn
 3. never overwrite user-owned configuration, feature maps, or routing maps in the target's `.caudra/benny/`. if ownership of an existing file is ambiguous, stop and ask before replacing it.
 4. load `pstack/automations/benny/skills/setup-benny/SKILL.md` with the `skill` tool and follow it.
 
-both automations are the `triage` and `reproduce` triggers of pstack's `benny` app, which setup checks out with `apps.checkout("pstack/benny")`, tests, and publishes. they run while `caudra serve` runs with apps on. never write a hook or another app that stands in for either.
+both automations are the `triage` and `reproduce` triggers of pstack's `benny` app, which setup checks out with `apps.checkout("pstack/benny")`, tests, and publishes. they run while `caudra serve` runs. never write a hook or another app that stands in for either.
 
 before setup tests anything, tell me to set `BENNY_SLACK_BOT_TOKEN` in my environment or the global `.env` (`~/.config/caudra/.env`) with `channels:history` on the source channel, or `groups:history` when it is private, and to add `set = { BENNY_SLACK_BOT_TOKEN = "{env:BENNY_SLACK_BOT_TOKEN}" }` under `[agent.shell_env]` in my global `caudra.toml`, which gives it to the app's triggers and to shell commands.
 

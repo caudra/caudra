@@ -127,13 +127,13 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
 | `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, `commission` (`messaging` in `code`) |
 
-Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. When a group turns off a tool reached from `code`, its module throws an error with the reason. Messaging is optional and separate from support and delegation. It still requires its experimental opt-in, an eligible main-session runtime, peer inbound controls, and outgoing permissions.
+Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. When a group turns off a tool reached from `code`, its module throws an error with the reason. Messaging is optional and separate from support and delegation. It requires an eligible main-session runtime, peer inbound controls, and outgoing permissions.
 
 Groups are authoring shortcuts. They do not guarantee that every member exists in a runtime or cause members to load together. A custom tool using a built-in name does not acquire that built-in's group or infrastructure privileges.
 
 ### Restrictions and infrastructure
 
-A profile cannot restore tools removed by global or CLI restrictions, disabled experimental features, model compatibility, audience, or mode. A task in plan mode stays read-only. Permissions still authorize each call, and explicit denies remain effective.
+A profile cannot restore tools removed by global or CLI restrictions, model compatibility, audience, or mode. A task in plan mode stays read-only. Permissions still authorize each call, and explicit denies remain effective.
 
 The trusted `tool_output` pager stays available for truncated results, and `code` stays available to run module calls. Task-report and structured-output tools also remain available where the host protocol requires them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, and `task` require normal opt-in under `default: disabled`.
 

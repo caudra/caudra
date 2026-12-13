@@ -737,10 +737,7 @@ impl App {
         if self.btw.is_open() {
             claim!(self.view_btw(frame, full), self.btw);
         }
-        claim!(
-            self.help_modal.view(frame, full, self.features),
-            self.help_modal
-        );
+        claim!(self.help_modal.view(frame, full), self.help_modal);
         if self.usage_modal.is_open() {
             let scope = self.usage_modal.scope();
             let ctx = UsageModalContext {
@@ -852,7 +849,7 @@ impl App {
             claim!(self.docs_modal.view(frame, full), self.docs_modal);
         }
         // Last, so a pending chord's list sits over whatever it was armed on.
-        let chords = keybindings::leader_chords(&self.leader_contexts(), self.features);
+        let chords = keybindings::leader_chords(&self.leader_contexts());
         claim!(self.which_key.view(frame, full, &chords), topic: None);
         Topmost {
             rect: overlay_rect,

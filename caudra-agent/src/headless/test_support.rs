@@ -15,8 +15,8 @@ use caudra_config::ToolKey;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
 use caudra_config::{
-    AutopilotConfig, FeatureFlags, HooksConfig, MessagingConfig, ModelPolicy, PermissionRule,
-    ResumeInterrupted, SnapshotsConfig,
+    AutopilotConfig, HooksConfig, MessagingConfig, ModelPolicy, PermissionRule, ResumeInterrupted,
+    SnapshotsConfig,
 };
 use caudra_hooks::event::{Event as FiredEvent, EventDetail};
 use caudra_hooks::request::{HookRequest, HookResponse};
@@ -502,7 +502,6 @@ pub(super) struct TestSession {
     pub(super) project: PathBuf,
     pub(super) provider: Arc<ScriptedProvider>,
     pub(super) started: flume::Receiver<()>,
-    pub(super) features: FeatureFlags,
     pub(super) registry: Arc<ToolRegistry>,
     pub(super) titles: bool,
     pub(super) slots: Arc<dyn PromptSlotSource>,
@@ -555,7 +554,6 @@ impl TestSession {
                 title_hold: StdMutex::new(None),
             }),
             started,
-            features: FeatureFlags::all(),
             registry: Arc::new(ToolRegistry::default()),
             titles: false,
             slots: Arc::new(ResolvedSlots::default()),
@@ -585,7 +583,6 @@ impl TestSession {
             generate_titles: self.titles,
             summarize_memory: false,
             compaction_requirements: false,
-            features: self.features,
             resume_interrupted: self.resume_interrupted,
             messaging: self.messaging.clone(),
             ..AgentConfig::default()

@@ -14,7 +14,6 @@ export const LOAD_TIMEOUT_MS = 15_000
 /** The most error reports the page keeps from one frame. */
 const MAX_REPORTS = 5
 export const LOADING = "Loading app…"
-export const APPS_OFF = "Apps are off on this server. Turn on experimental.apps to use them."
 export const NO_UI = "This app has no UI."
 export const LOAD_TIMED_OUT = "The app's UI did not start. Reload it to try again."
 export const LEFT_PAGE = "The app's UI left its page. Reload it to try again."
@@ -66,8 +65,7 @@ export function AppView({ app, page = false, shown = true }: { app: string; page
   }, [])
 
   const reload = () => setGeneration((value) => value + 1)
-  const placeholder =
-    listing === null ? (listError ?? LOADING) : listing.kind === "off" ? APPS_OFF : summary === undefined ? noApp(app) : !summary.ui ? NO_UI : null
+  const placeholder = listing === null ? (listError ?? LOADING) : summary === undefined ? noApp(app) : !summary.ui ? NO_UI : null
   return (
     <section aria-label={app} className="flex min-h-0 flex-1 flex-col" data-testid="app-view" data-app={app}>
       <div className="flex min-h-9 shrink-0 items-center gap-1 border-b px-2">

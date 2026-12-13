@@ -307,8 +307,8 @@ mod tests {
     use crate::connect::relay_tests::LocalRelay;
     use crate::connect::store::{Store, private_state};
     use crate::connect::{
-        CONNECT_BUSY, Connect, ConnectRefusal, ConnectState, ROTATION_OFF, RelayNetwork,
-        STALE_CONNECT, SUSPENDED_DEVICE, Suspension, UNAVAILABLE,
+        CONNECT_BUSY, Connect, ConnectState, ROTATION_OFF, RelayNetwork, STALE_CONNECT,
+        SUSPENDED_DEVICE, Suspension,
     };
     use crate::lifetime::Lifetime;
     use crate::route::RoutePath;
@@ -326,7 +326,7 @@ mod tests {
     fn enabling_a_suspended_device_returns_its_reason_and_contact(_: ()) {
         let relay = LocalRelay::start();
         let mut access = relay.access();
-        access.connect.as_mut().unwrap().enabled = false;
+        access.connect.enabled = false;
         let server = TestServer::start_with_access(access);
         let suspension = Suspension {
             reason: SuspensionReason::Report,
@@ -359,7 +359,7 @@ mod tests {
     fn location_changes_validate_before_writing(location: &str, expected: StatusCode) {
         let relay = LocalRelay::start();
         let mut access = relay.access();
-        access.connect.as_mut().unwrap().enabled = false;
+        access.connect.enabled = false;
         let server = TestServer::start_with_access(access);
         let reply = server.send(Method::POST, CONNECT_PATH, |request| {
             request
@@ -404,7 +404,7 @@ mod tests {
             direct: false,
         };
         let connect = Arc::new(Connect::new(
-            Some(config),
+            config,
             RelayNetwork::default(),
             state.path(),
             None,
@@ -461,29 +461,27 @@ mod tests {
     async fn a_change_that_stops_connect_is_refused_while_another_runs() {
         let state = private_state();
         let connect = Arc::new(Connect::new(
-            None,
+            ConnectConfig::default(),
             RelayNetwork::default(),
             state.path(),
             None,
         ));
         let (release, released) = oneshot::channel::<()>();
-        let mut first = pin!(answer_detached(&connect, |_| async move {
+        let mut first = pin!(answer_detached(&connect, |connect| async move {
             let _ = released.await;
-            Err(ConnectRefusal::Unavailable)
+            connect.rotate().await
         }));
         assert!(poll!(first.as_mut()).is_pending());
 
-        let busy =
-            answer_detached(&connect, |connect| async move { connect.disable().await }).await;
+        let busy = answer_detached(&connect, |connect| async move { connect.rotate().await }).await;
         release.send(()).unwrap();
         let first = first.await;
-        let next =
-            answer_detached(&connect, |connect| async move { connect.disable().await }).await;
+        let next = answer_detached(&connect, |connect| async move { connect.rotate().await }).await;
 
-        let unavailable = (
+        let off = (
             StatusCode::CONFLICT,
-            RefusalReason::Unavailable,
-            UNAVAILABLE.trim_end().to_owned(),
+            RefusalReason::Off,
+            ROTATION_OFF.to_owned(),
         );
         assert_eq!(
             refused(busy).await,
@@ -493,12 +491,12 @@ mod tests {
                 CONNECT_BUSY.to_owned()
             )
         );
-        assert_eq!(refused(first).await, unavailable);
-        assert_eq!(refused(next).await, unavailable);
+        assert_eq!(refused(first).await, off);
+        assert_eq!(refused(next).await, off);
     }
 
     #[test]
-    fn status_says_connect_is_unavailable_while_the_experiment_is_off() {
+    fn status_says_connect_is_off_without_a_connect_table() {
         let server = TestServer::start();
 
         let reply = server.send(Method::GET, CONNECT_PATH, |request| {
@@ -507,7 +505,7 @@ mod tests {
 
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         let status: ConnectStatus = serde_json::from_str(&reply.body).unwrap();
-        assert_eq!(status.state, ConnectState::Unavailable);
+        assert_eq!(status.state, ConnectState::Off);
         assert_eq!(status.host, None);
     }
 
@@ -549,29 +547,11 @@ mod tests {
         assert_eq!(relay.status(&server).device_id, before.device_id);
     }
 
-    #[test_case(Method::POST, CONNECT_PATH ; "enable")]
-    #[test_case(Method::POST, CONNECT_DISABLE_PATH ; "disable")]
-    #[test_case(Method::DELETE, CONNECT_PATH ; "forget")]
-    #[test_case(Method::POST, CONNECT_ROTATE_PATH ; "rotate")]
-    fn every_change_says_how_to_turn_the_experiment_on(method: Method, path: &str) {
-        let server = TestServer::start();
-        let token = server.device_token();
-
-        let reply = server.send(method, path, |request| request.bearer_auth(&token));
-
-        assert_eq!(reply.status, StatusCode::CONFLICT);
-        let refusal = refusal(&reply.body);
-        assert_eq!(
-            (refusal.reason, refusal.error.as_str()),
-            (RefusalReason::Unavailable, UNAVAILABLE.trim_end())
-        );
-    }
-
     #[test_case((); "connect_off")]
     fn rotating_while_connect_is_off_says_to_turn_it_on(_: ()) {
         let relay = LocalRelay::start();
         let mut access = relay.access();
-        access.connect.as_mut().unwrap().enabled = false;
+        access.connect.enabled = false;
         let server = TestServer::start_with_access(access);
 
         let reply = server.send(Method::POST, CONNECT_ROTATE_PATH, |request| {
@@ -605,7 +585,12 @@ mod tests {
             unreachable!("a sign-in makes a device")
         };
         let state = private_state();
-        let connect = Connect::new(None, RelayNetwork::default(), state.path(), None);
+        let connect = Connect::new(
+            ConnectConfig::default(),
+            RelayNetwork::default(),
+            state.path(),
+            None,
+        );
         let (arrived, put_arrived) = oneshot::channel();
         let (release, released) = oneshot::channel();
         let rotation = async {
@@ -661,7 +646,7 @@ mod tests {
     fn api_changes_persist_the_global_setting(enabled: bool) {
         let relay = LocalRelay::start();
         let mut access = relay.access();
-        access.connect.as_mut().unwrap().enabled = !enabled;
+        access.connect.enabled = !enabled;
         let server = TestServer::start_with_access(access);
         let config_path = server.state_dir.persistent_path().join(CONFIG_FILE);
         fs::write(
@@ -692,7 +677,7 @@ mod tests {
     fn enable_then_forget_does_not_register_again_after_restart() {
         let relay = LocalRelay::start();
         let mut access = relay.access();
-        let config = access.connect.as_mut().unwrap();
+        let config = &mut access.connect;
         config.enabled = false;
         let contents = format!(
             "version = {CONFIG_VERSION}\n[connect]\nenabled = false\nrelay = \"{}\"\ndevice_zone = \"{}\"\n",
@@ -724,7 +709,7 @@ mod tests {
             .connect;
         assert!(!saved.enabled);
         let mut access = relay.access();
-        access.connect = Some(saved);
+        access.connect = saved;
         let restarted = server.restart_with_access(access);
         let status = relay.status(&restarted);
         assert_eq!(status.state, ConnectState::Off);

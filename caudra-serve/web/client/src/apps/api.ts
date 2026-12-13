@@ -6,8 +6,6 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const APPS_PATH = "/api/apps"
 const NOT_FOUND = 404
-/** What a server answers while `experimental.apps` is off. */
-const APPS_OFF_STATUS = NOT_FOUND
 const CONFLICT = 409
 const REVISION_CHANGED = "revision_changed"
 const CONFIRM = "confirm"
@@ -230,9 +228,6 @@ export type ConfirmRequest = Omit<Extract<z.infer<typeof conflictSchema>, { reas
  * revision, the tool's code and the connections it was approved with stay the same. */
 export type Confirmation = "once" | "remember"
 
-/** The server runs no apps: `experimental.apps` is off. */
-export class AppsOff extends Error {}
-
 /** The app moved to `revision` since the caller read it. */
 export class RevisionChanged extends Error {
   readonly revision: string
@@ -273,7 +268,6 @@ export interface FrameTicket {
 }
 
 export interface AppsApi {
-  /** Throws `AppsOff` while the server runs none. */
   list: (signal?: AbortSignal) => Promise<AppSummary[]>
   /** A single-use address of the app's UI at `revision`. Throws `RevisionChanged`. */
   frameTicket: (app: string, revision: string, signal?: AbortSignal) => Promise<FrameTicket>
@@ -362,14 +356,7 @@ export function appsApi(fetch: Fetch, storage: TokenStorage): AppsApi {
     }
   }
   return {
-    list: async (signal) => {
-      try {
-        return listSchema.parse(await (await signed(APPS_PATH, { signal })).json()).apps
-      } catch (error) {
-        if (error instanceof Refused && error.status === APPS_OFF_STATUS) throw new AppsOff(error.message)
-        throw error
-      }
-    },
+    list: async (signal) => listSchema.parse(await (await signed(APPS_PATH, { signal })).json()).apps,
     frameTicket: async (app, revision, signal) =>
       ticketSchema.parse(await send(`${appPath(app)}/versions/${encodeURIComponent(revision)}/frame-ticket`, { method: POST, signal })),
     releaseFrame: async (app, frame) => {

@@ -647,9 +647,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use caudra_config::{
-        DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
-    };
+    use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use serde_json::json;
     use test_case::test_case;
@@ -727,7 +725,7 @@ mod tests {
             Arc::default(),
         ));
         let registry = Arc::new(ToolRegistry::new());
-        native::register(&registry, FeatureFlags::default()).unwrap();
+        native::register(&registry).unwrap();
         let base = standalone_tool_ctx(
             &AgentMode::Build,
             &EventSender::new(flume::unbounded().0, 0),

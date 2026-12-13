@@ -288,7 +288,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .iter()
         .flat_map(|module| module.namespaces())
         .collect();
-    modules.push(apps::module(ctx, taken).await);
+    modules.push(apps::module(taken).await);
     Some(modules)
 }
 
@@ -1837,7 +1837,7 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
-    use caudra_config::{DefaultEffect, Effect, FeatureFlags, PermissionRule, PermissionsConfig};
+    use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig};
     use caudra_decision::{
         Answer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest as EngineRequest,
         DecisionResponse, NoulAnswer, QuestionType, ScoreAnswer, Usage,
@@ -3419,7 +3419,6 @@ mod tests {
     #[test_case(AgentMode::ReadOnly, true ; "a_read_only_policy_hides_it")]
     fn image_generation_is_hidden_under_a_read_only_policy(mode: AgentMode, hidden: bool) {
         let mut ctx = stub_ctx(&mode);
-        ctx.config.features = FeatureFlags::all();
         ctx.registry = native_registry(Arc::new(ImageGenerate), ToolEffect::Mutating);
         let module = ToolModule::image(&ctx);
         assert_eq!(

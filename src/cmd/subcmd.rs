@@ -1219,11 +1219,8 @@ pub fn refresh_models(cli: &Cli) -> Result<()> {
 
 pub fn models(cli: &Cli, jobs: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cwd,
-        ToolRegistry::global(),
-        cli.startup.features,
-    )?;
+    let _runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
     let config = super::load_settings(&host, &cli.startup, &cwd)?
@@ -1250,11 +1247,8 @@ pub fn models(cli: &Cli, jobs: bool) -> Result<()> {
 
 pub fn index(cli: &Cli, path: &str) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cwd,
-        ToolRegistry::global(),
-        cli.startup.features,
-    )?;
+    let _runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
 
@@ -1597,11 +1591,8 @@ fn print_group(heading: &str, rows: &[ToolRow]) {
 pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let storage = StateDir::resolve().context("resolve data directory")?;
-    let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cwd,
-        ToolRegistry::global(),
-        cli.startup.features,
-    )?;
+    let runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
@@ -1700,11 +1691,8 @@ pub fn tools(cli: &Cli, enabled_only: bool, json: bool, names: bool, schemas: bo
 /// disagree with the one the model sees.
 pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool) -> Result<()> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    let _runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cwd,
-        ToolRegistry::global(),
-        cli.startup.features,
-    )?;
+    let _runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
     let reg = ToolRegistry::global_arc();
     let host = super::cli_plugin_host(cli, Arc::clone(reg))?;
@@ -1821,11 +1809,8 @@ pub fn prompt(
     }
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
     let storage = StateDir::resolve().context("resolve data directory")?;
-    let runtime = super::workcell_runtime::WorkcellRuntime::initialize(
-        &cwd,
-        ToolRegistry::global(),
-        cli.startup.features,
-    )?;
+    let runtime =
+        super::workcell_runtime::WorkcellRuntime::initialize(&cwd, ToolRegistry::global())?;
 
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();
@@ -1994,7 +1979,7 @@ mod auth_tests {
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
     use caudra_config::decisions::{COPILOT_ENTERPRISE_PRESET, COPILOT_PRESET};
-    use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, RawConfig};
+    use caudra_config::{Effect, PermissionRule, RawConfig};
     use caudra_providers::manifest::ManifestRegistry;
     use caudra_workcell::WorkcellHost;
     use tempfile::TempDir;
@@ -2380,7 +2365,7 @@ Title     default       provider/title\n"
         expected: ToolState,
     ) {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::default()).unwrap();
+        caudra_agent::tools::native::register(&registry).unwrap();
         let mut config = RawConfig::default().into_config(false).unwrap();
         if disabled {
             config.agent.disabled_tools.push(INSPECTION_TODO.into());
@@ -2441,7 +2426,7 @@ Title     default       provider/title\n"
     #[test_case("disabled"; "disabled")]
     fn tools_listing_explains_the_session_plan_requirement(exposure: &str) {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::default()).unwrap();
+        caudra_agent::tools::native::register(&registry).unwrap();
         let config = RawConfig::default().into_config(false).unwrap();
         let model = Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap();
         let filter = ToolFilter::from_config(&config.agent, &model, &[]);
@@ -2486,7 +2471,7 @@ Title     default       provider/title\n"
         available: bool,
     ) {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::default()).unwrap();
+        caudra_agent::tools::native::register(&registry).unwrap();
         let policy: ProfileToolPolicy = serde_json::from_value(serde_json::json!({
             "default": "disabled", "overrides": {"plan": "eager"}
         }))
@@ -2529,7 +2514,7 @@ Title     default       provider/title\n"
     #[test]
     fn inspection_shapes_execution_for_profile_tools() {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::default()).unwrap();
+        caudra_agent::tools::native::register(&registry).unwrap();
         let config = AgentConfig::default();
         let policy: ProfileToolPolicy = serde_json::from_value(serde_json::json!({
             "default": "disabled", "overrides": {INSPECTION_TASK: "eager"}
@@ -2591,10 +2576,8 @@ Title     default       provider/title\n"
     #[test]
     fn a_code_hosted_tool_is_on_without_a_declaration() {
         let registry = ToolRegistry::new();
-        caudra_agent::tools::native::register(&registry, FeatureFlags::NONE.with(Feature::Graphs))
-            .unwrap();
-        let mut config = RawConfig::default().into_config(false).unwrap();
-        config.agent.features = FeatureFlags::NONE.with(Feature::Graphs);
+        caudra_agent::tools::native::register(&registry).unwrap();
+        let config = RawConfig::default().into_config(false).unwrap();
         let model = Model::from_spec(&marked_spec(ModelMarker::Best)).unwrap();
         let filter = ToolFilter::from_config(&config.agent, &model, &[]);
         let policy = ProfileToolPolicy::default();

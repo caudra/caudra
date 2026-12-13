@@ -98,7 +98,7 @@ async fn carry(
     stop: &CancellationToken,
     direct: &mut Option<DirectEndpoint>,
 ) -> Result<(), ConnectFailure> {
-    let Some(serving) = connect.serving.get() else {
+    let Some(router) = connect.serving.get().and_then(|s| s.router.upgrade()) else {
         return Ok(());
     };
     let acceptor = match acceptor(Arc::clone(&connect.certificates)) {
@@ -116,11 +116,10 @@ async fn carry(
         }
     };
     let slots = Arc::new(Semaphore::new(MAX_STREAMS));
-    let http3 = connect.config.as_ref().is_some_and(|config| config.http3);
     let mut ingress = QuicIngress::new(
-        http3,
+        connect.config.http3,
         Arc::clone(&connect.certificates),
-        serving.router.clone(),
+        router.as_ref().clone(),
         stop.clone(),
         Arc::clone(&slots),
     );
@@ -145,14 +144,13 @@ async fn carry(
                 .unwrap_or(QUIC_RETRY_FIRST),
         )
     });
-    let direct_config = (quic.is_some()
-        && connect.config.as_ref().is_some_and(|config| config.direct))
-    .then(|| server_config(Arc::clone(&connect.certificates)))
-    .and_then(|config| {
-        config
-            .inspect_err(|error| tracing::warn!(%error, "direct QUIC has no TLS config"))
-            .ok()
-    });
+    let direct_config = (quic.is_some() && connect.config.direct)
+        .then(|| server_config(Arc::clone(&connect.certificates)))
+        .and_then(|config| {
+            config
+                .inspect_err(|error| tracing::warn!(%error, "direct QUIC has no TLS config"))
+                .ok()
+        });
     let mut retry = Backoff::new(TUNNEL_RETRY_FIRST, TUNNEL_RETRY_LAST);
     let mut upgraded = None;
     loop {

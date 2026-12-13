@@ -53,7 +53,6 @@ use caudra_agent::session_fork::{
 };
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
-use caudra_config::Feature;
 use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
     TokenUsage, UserOrigin, active_history_items, project_messages,
@@ -632,11 +631,7 @@ impl App {
     /// and an empty `Vec` does not allocate.
     fn build_meta(&self) -> SessionMeta {
         let state = &self.state;
-        let peer = self
-            .features
-            .enabled(Feature::AgentMessaging)
-            .then(|| PeerSession::lookup(state.session.id))
-            .flatten();
+        let peer = PeerSession::lookup(state.session.id);
         let ClientState {
             draft,
             draft_images,

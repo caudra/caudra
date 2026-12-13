@@ -1,4 +1,3 @@
-use caudra_config::{Feature, FeatureFlags};
 use caudra_workbench::keys as wb;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fmt::Write;
@@ -514,16 +513,6 @@ impl KeybindContext {
         }
     }
 
-    /// The experiment a whole context belongs to: help leaves it out while
-    /// that experiment is off.
-    pub const fn feature(self) -> Option<Feature> {
-        match self {
-            Self::PeerManager => Some(Feature::AgentMessaging),
-            Self::Hooks => Some(Feature::Hooks),
-            _ => None,
-        }
-    }
-
     pub const fn parent(self) -> Option<KeybindContext> {
         match self {
             Self::RewindPicker
@@ -621,10 +610,10 @@ fn leader_press(label: &str) -> Option<KeyEvent> {
 /// Every chord the leader still reaches from `contexts`, read back out of
 /// [`KEYBINDS`] so the panel, the help modal and the generated docs cannot
 /// describe the same key differently.
-pub fn leader_chords(contexts: &[KeybindContext], features: FeatureFlags) -> Vec<LeaderChord> {
+pub fn leader_chords(contexts: &[KeybindContext]) -> Vec<LeaderChord> {
     KEYBINDS
         .iter()
-        .filter(|kb| kb.is_visible(features) && contexts.contains(&kb.context))
+        .filter(|kb| contexts.contains(&kb.context))
         .filter_map(|kb| {
             let label = kb
                 .label
@@ -654,16 +643,6 @@ pub struct Keybind {
     pub label: KeyLabel,
     pub description: &'static str,
     pub context: KeybindContext,
-}
-
-impl Keybind {
-    /// Whether help and the leader panel list this binding: it needs no
-    /// experiment this process left off.
-    pub fn is_visible(&self, features: FeatureFlags) -> bool {
-        self.context
-            .feature()
-            .is_none_or(|feature| features.enabled(feature))
-    }
 }
 
 pub const KEYBINDS: &[Keybind] = &[
@@ -2306,7 +2285,7 @@ mod tests {
     fn no_two_chords_in_one_context_share_a_second_key() {
         for ctx in all_contexts() {
             let mut seen: Vec<&str> = Vec::new();
-            for chord in leader_chords(&[ctx], FeatureFlags::all()) {
+            for chord in leader_chords(&[ctx]) {
                 assert!(
                     !seen.contains(&chord.key),
                     "{CHORD_COLLISION}: {LEADER_PREFIX} {} in {ctx:?}",
@@ -2314,13 +2293,6 @@ mod tests {
                 );
                 seen.push(chord.key);
             }
-        }
-    }
-
-    #[test]
-    fn an_experiment_context_is_hidden_while_its_experiment_is_off() {
-        for kb in KEYBINDS.iter().filter(|kb| kb.context.feature().is_some()) {
-            assert!(!kb.is_visible(FeatureFlags::NONE), "{}", kb.description);
         }
     }
 

@@ -23,8 +23,6 @@ A hook belongs to one session and acts only while that session is open. An app r
 
 For a reminder or check that only this session needs while it is open, write a hook instead (the `caudra-hooks` skill).
 
-Apps need `[experimental] apps = true` in the global `caudra.toml`. While it is off, the `apps` namespace throws and says so.
-
 ## 2. The workflow
 
 Draft, check, test, publish, then call:

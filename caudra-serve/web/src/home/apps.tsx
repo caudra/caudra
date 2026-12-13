@@ -21,10 +21,10 @@ const DOT_TONES: Record<PillTone, string> = {
   error: "bg-destructive",
 }
 
-/** The server's apps, the least healthy first, listed again as they change while `shown`. None while apps are off. */
+/** The server's apps, the least healthy first, listed again as they change while `shown`. */
 export function useHomeApps(shown: boolean): AppSummary[] {
   const { listing } = useAppsListing(shown)
-  return useMemo(() => (listing?.kind === "listed" ? byHealth(listing.apps) : NO_APPS), [listing])
+  return useMemo(() => (listing ? byHealth(listing) : NO_APPS), [listing])
 }
 
 function useOpenAppPage(): (app: string) => void {

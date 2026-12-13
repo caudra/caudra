@@ -30,7 +30,7 @@ disabled_tools = ["shell", "file_write", "github.*"]
 
 Run [`caudra tools`](/docs/cli/) to see the resulting set, including which rule turned each tool off, or `/tools` inside a session for a [mode-aware inventory](/docs/context/#inspect-the-active-window). To keep a tool available but gate every call, use a `deny` or `prompt` default in [Permissions](/docs/permissions/) instead.
 
-[System prompt profiles](/docs/system-prompts/#choose-tool-availability) can make eligible tools eager or disabled for one actor. Pass `--system-prompt-profile NAME` to `caudra tools` or `caudra prompt --tools` to inspect that profile. A profile cannot re-enable tools excluded by config, CLI flags, experimental feature gates, mode, or runtime requirements.
+[System prompt profiles](/docs/system-prompts/#choose-tool-availability) can make eligible tools eager or disabled for one actor. Pass `--system-prompt-profile NAME` to `caudra tools` or `caudra prompt --tools` to inspect that profile. A profile cannot re-enable tools excluded by config, CLI flags, mode, or runtime requirements.
 
 ## Reached from `code`
 

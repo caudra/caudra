@@ -34,7 +34,7 @@ import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/we
 
 export const WEBHOOKS_DETAIL = "Tokens that let programs, such as a CI service, post messages here."
 export const NO_WEBHOOKS = "No webhook tokens yet. Create one to let a program post messages here."
-export const MESSAGING_OFF = "This hub routes no messages, so it takes no webhooks. Turn on agent messaging to use them."
+export const MESSAGING_UNAVAILABLE = "Webhooks are unavailable on this hub."
 export const SHOWN_ONCE = "Copy them now. The hub does not show them again, and this page discards them when you close the dialog."
 export const BEARER_USAGE = "Send the secret in an Authorization: Bearer header."
 export const SIGNED_USAGE = "Send the HMAC-SHA256 of each request body under the signing key in an X-Caudra-Signature: sha256=<hex> header."
@@ -382,7 +382,7 @@ export function WebhookList() {
   return (
     <SheetBody className="flex flex-col gap-3">
       {error && <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>}
-      {listing?.kind === "off" && <EmptyState icon={WebhookIcon}>{MESSAGING_OFF}</EmptyState>}
+      {listing?.kind === "unavailable" && <EmptyState icon={WebhookIcon}>{MESSAGING_UNAVAILABLE}</EmptyState>}
       {listing?.kind === "listed" && live.length === 0 && <EmptyState icon={WebhookIcon}>{NO_WEBHOOKS}</EmptyState>}
       {live.length > 0 && <TokenCards tokens={live} onDetails={setShown} />}
       {revoked.length > 0 && (

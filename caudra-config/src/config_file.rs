@@ -10,7 +10,7 @@ use toml::de::{DeTable, Deserializer as TomlDeserializer, Error as TomlError};
 use toml_edit::{Array as TomlArray, Value as TomlValue};
 
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
-use crate::experimental::{Feature, FeatureFlags};
+use crate::experimental::FeatureFlags;
 use crate::global_file::{Position, Problem};
 use crate::interpolation::{self, ConfigTextError, InterpolationError, Lookup};
 use crate::link::LINK_TABLE;
@@ -19,7 +19,7 @@ use crate::migration::{self, ArrayRename, ConfigFormat, MigrationError, ReadErro
 use crate::{CODE_TOOL_NAME, PROJECT_DIR, RawConfig};
 
 pub const CONFIG_FILE: &str = "caudra.toml";
-pub const CONFIG_VERSION: u32 = 13;
+pub const CONFIG_VERSION: u32 = 14;
 pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
     file: CONFIG_FILE,
     latest: CONFIG_VERSION,
@@ -84,6 +84,11 @@ pub const CONFIG_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(SERVE_WHY),
             apply: upgrade_from_12,
         },
+        Step {
+            from: 13,
+            why: Some(PROMOTED_WHY),
+            apply: upgrade_from_13,
+        },
     ],
     requires_version: false,
 };
@@ -114,6 +119,8 @@ const REMOTE_WORKCELL_WHY: &str = "direct remote Workcell connections are no lon
 const HOOKS_WHY: &str = "automations are now hooks, which a session registers for itself";
 const HOOK_LIMITS_WHY: &str = "hooks have no `http()`";
 const SERVE_WHY: &str = "the web server is no longer experimental";
+const PROMOTED_WHY: &str = "this feature is no longer experimental";
+const AGENT_MESSAGING_KEY: &str = "agent_messaging";
 const HOOKS_KEY: &str = "hooks";
 const AUTOMATIONS_KEY: &str = "automations";
 const AUTOMATION_TOOL: &str = "automation";
@@ -365,7 +372,7 @@ fn upgrade_from_6(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     upgrade.rename_key(
         &[EXPERIMENTAL_KEY],
         "cross_session_messaging",
-        Feature::AgentMessaging.key(),
+        AGENT_MESSAGING_KEY,
     )
 }
 
@@ -411,6 +418,20 @@ fn upgrade_from_11(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
 
 fn upgrade_from_12(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
     upgrade.retire_key(&[EXPERIMENTAL_KEY], "serve");
+    Ok(())
+}
+
+fn upgrade_from_13(upgrade: &mut Upgrade<'_>) -> Result<(), MigrationError> {
+    for key in [
+        AGENT_MESSAGING_KEY,
+        HOOKS_KEY,
+        "connect",
+        "push",
+        "graphs",
+        "apps",
+    ] {
+        upgrade.retire_key(&[EXPERIMENTAL_KEY], key);
+    }
     Ok(())
 }
 
@@ -487,8 +508,8 @@ serve = true
     const LEGACY_GLOBAL_UPGRADED: &str = "\
 # My Caudra config
 
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 1 → 14.
+version = 14
 
 [ui.tool_output_lines]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `ui.tool_output_lines.python_execution` to `code`, because the `code` tool now runs plain computation.
@@ -531,7 +552,7 @@ disabled_tools = [\"code_refs\", \"mcp\", \"code\"]
 ";
     const LEGACY_PROJECT_UPGRADED: &str = "\
 # Added by Caudra 9.9.9 on 2026-10-20: the format version of this file, which Caudra now requires.
-version = 13
+version = 14
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `code_refs` to `source_code_refs` in `agent.disabled_tools`, because the code-graph tools are now `source_code_context` and `source_code_refs`.
@@ -539,20 +560,21 @@ version = 13
 disabled_tools = [\"source_code_refs\"]
 ";
     const SHELL_DURATION_V2: &str = "version = 2\n\n[decisions.features]\nshell_duration = \"enforce\"\n\n[decisions.thresholds]\nshell_duration = 0.8\nshell_endless = 0.9\n";
-    const AUTOPILOT_V3: &str = "version = 3\n\n[experimental]\nautopilot = true\nconnect = true\n";
+    const AUTOPILOT_V3: &str =
+        "version = 3\n\n[experimental]\nautopilot = true\nlua_plugins = true\n";
     const AUTOPILOT_V3_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 3 → 14.
+version = 14
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.autopilot`, because autopilot is no longer experimental.
 # autopilot = true
-connect = true
+lua_plugins = true
 ";
     const EXECUTION_V4: &str = "version = 4\n\n[agent]\ntask_execution = \"sync\"\nshell_execution = \"async\"\nshell_async_threshold_secs = 300\ntodo_reminder = false\n";
     const EXECUTION_V4_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 4 → 14.
+version = 14
 
 [agent]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `agent.task_execution`, because the model now chooses per task whether it runs in the background.
@@ -564,20 +586,21 @@ version = 13
 todo_reminder = false
 ";
     const MESSAGING_V6: &str =
-        "version = 6\n\n[experimental]\ncross_session_messaging = true\nconnect = true\n";
+        "version = 6\n\n[experimental]\ncross_session_messaging = true\nlua_plugins = true\n";
     const MESSAGING_V6_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 6 → 14.
+version = 14
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: renamed `experimental.cross_session_messaging` to `agent_messaging`, because messaging now also reaches persistent agents, other machines, and webhooks.
-agent_messaging = true
-connect = true
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.agent_messaging`, because this feature is no longer experimental.
+# agent_messaging = true
+lua_plugins = true
 ";
-    const WORKFLOWS_V7: &str = "version = 7\n\n[ui]\nalways_collapsed = [\"file_read\", \"workflow_read\", \"workflow\"]\n\n[agent]\ndisabled_tools = [\"workflow\", \"webfetch\"]\n\n[plugins.skill]\nworkflow_dev = false\ndocs = false\n\n[experimental]\nworkflows = true\nconnect = true\n";
+    const WORKFLOWS_V7: &str = "version = 7\n\n[ui]\nalways_collapsed = [\"file_read\", \"workflow_read\", \"workflow\"]\n\n[agent]\ndisabled_tools = [\"workflow\", \"webfetch\"]\n\n[plugins.skill]\nworkflow_dev = false\ndocs = false\n\n[experimental]\nworkflows = true\nlua_plugins = true\n";
     const WORKFLOWS_V7_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 7 → 14.
+version = 14
 
 [ui]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: removed `workflow` and removed `workflow_read` in `ui.always_collapsed`, because workflows are no longer part of Caudra.
@@ -595,7 +618,7 @@ docs = false
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.workflows`, because workflows are no longer part of Caudra.
 # workflows = true
-connect = true
+lua_plugins = true
 ";
     const LINK_LIMIT_KEYS: usize = 4;
     const LINK_MAIL_HUB: &str = "home";
@@ -611,8 +634,8 @@ services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
     const LINK_V8_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 8 → 14.
+version = 14
 
 [link]
 auto_local = false
@@ -626,23 +649,22 @@ auto_local = false
 # services = [\"workbench\", \"terminal\"]
 mail_hub = \"home\"
 ";
-    const REMOVED_FLAGS_V9: &str =
-        "version = 9\n\n[experimental]\nsandboxes = true\nremote_workcell = true\nconnect = true\n";
+    const REMOVED_FLAGS_V9: &str = "version = 9\n\n[experimental]\nsandboxes = true\nremote_workcell = true\nlua_plugins = true\n";
     const REMOVED_FLAGS_V9_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 9 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 9 → 14.
+version = 14
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.sandboxes`, because managed sandboxes are no longer part of Caudra.
 # sandboxes = true
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.remote_workcell`, because direct remote Workcell connections are no longer part of Caudra.
 # remote_workcell = true
-connect = true
+lua_plugins = true
 ";
-    const AUTOMATIONS_V11: &str = "version = 11\n\n[ui]\nalways_collapsed = [\"automation\"]\n\n[agent]\ndisabled_tools = [\"automation\"]\n\n[plugins.skill]\nautomation_dev = false\n\n[automations]\nturns_per_hour = 4\nallow_private_network = true\n\n[experimental]\nautomations = true\nconnect = true\n";
+    const AUTOMATIONS_V11: &str = "version = 11\n\n[ui]\nalways_collapsed = [\"automation\"]\n\n[agent]\ndisabled_tools = [\"automation\"]\n\n[plugins.skill]\nautomation_dev = false\n\n[automations]\nturns_per_hour = 4\nallow_private_network = true\n\n[experimental]\nautomations = true\nlua_plugins = true\n";
     const AUTOMATIONS_V11_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 11 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 11 → 14.
+version = 14
 
 [ui]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: changed `ui.always_collapsed` from [\"automation\"] to [\"hooks.list\", \"hooks.history\"], because automations are now hooks, which a session registers for itself.
@@ -665,20 +687,51 @@ turns_per_hour = 4
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.automations`, because automations are now hooks, which a session registers for itself.
 # automations = true
-connect = true
+lua_plugins = true
 ";
-    const SERVE_V12: &str = "version = 12\n\n[experimental]\nserve = true\nconnect = true\n";
+    const SERVE_V12: &str = "version = 12\n\n[experimental]\nserve = true\nlua_plugins = true\n";
     const SERVE_V12_UPGRADED: &str = "\
-# Upgraded by Caudra 9.9.9 on 2026-10-20: version 12 → 13.
-version = 13
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 12 → 14.
+version = 14
 
 [experimental]
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.serve`, because the web server is no longer experimental.
 # serve = true
-connect = true
+lua_plugins = true
 ";
     const KEPT_TURNS_PER_HOUR: u32 = 4;
-    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\nagent_messaging = true\nhooks = true\nconnect = true\npush = true\ngraphs = true\napps = true\n";
+    const PROMOTED_V13: &str = "\
+version = 13
+
+[experimental]
+connect = true
+push = false
+agent_messaging = true
+graphs = false
+apps = true
+hooks = true
+lua_plugins = true
+";
+    const PROMOTED_V13_UPGRADED: &str = "\
+# Upgraded by Caudra 9.9.9 on 2026-10-20: version 13 → 14.
+version = 14
+
+[experimental]
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.connect`, because this feature is no longer experimental.
+# connect = true
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.push`, because this feature is no longer experimental.
+# push = false
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.agent_messaging`, because this feature is no longer experimental.
+# agent_messaging = true
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.graphs`, because this feature is no longer experimental.
+# graphs = false
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.apps`, because this feature is no longer experimental.
+# apps = true
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `experimental.hooks`, because this feature is no longer experimental.
+# hooks = true
+lua_plugins = true
+";
+    const EVERY_FLAG: &str = "[experimental]\nlua_plugins = true\n";
 
     fn write(contents: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -703,14 +756,9 @@ connect = true
     }
 
     #[test_case("", FeatureFlags::NONE; "empty_file")]
-    #[test_case("version = 13\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
-    #[test_case("[experimental]\nconnect = false\n", FeatureFlags::NONE; "explicit_false")]
+    #[test_case("version = 14\n[experimental]\n", FeatureFlags::NONE; "empty_table")]
+    #[test_case("[experimental]\nlua_plugins = false\n", FeatureFlags::NONE; "explicit_false")]
     #[test_case("[experimental]\nlua_plugins = true\n", FeatureFlags::NONE.with(Feature::LuaPlugins); "one_flag")]
-    #[test_case("[experimental]\nagent_messaging = false\n", FeatureFlags::NONE; "messaging_false")]
-    #[test_case("[experimental]\nagent_messaging = true\n", FeatureFlags::NONE.with(Feature::AgentMessaging); "messaging_only")]
-    #[test_case("[experimental]\nconnect = true\nagent_messaging = false\n", FeatureFlags::NONE.with(Feature::Connect); "messaging_independent_of_connect")]
-    #[test_case("version = 13\n[experimental]\nhooks = false\n", FeatureFlags::NONE; "hooks_false")]
-    #[test_case("version = 13\n[experimental]\nhooks = true\n", FeatureFlags::NONE.with(Feature::Hooks); "hooks_alone_enables_no_messaging")]
     #[test_case("version = 11\n[experimental]\nautomations = true\n", FeatureFlags::NONE; "retired_automations")]
     fn global_flags_resolve(contents: &str, expected: FeatureFlags) {
         let (_dir, path) = write(contents);
@@ -729,18 +777,17 @@ connect = true
     #[test]
     fn settings_share_the_file_with_flags() {
         let (_dir, path) = write(
-            "version = 13\nalways_fast = true\n[experimental]\nconnect = true\n[ui]\nscrollbar = false\n",
+            "version = 14\nalways_fast = true\n[experimental]\nlua_plugins = true\n[ui]\nscrollbar = false\n",
         );
         let loaded = load_global_config(&path).unwrap();
-        assert!(loaded.features.enabled(Feature::Connect));
+        assert!(loaded.features.enabled(Feature::LuaPlugins));
         assert_eq!(loaded.settings.always_fast, Some(true));
         assert_eq!(loaded.settings.ui.scrollbar, Some(false));
     }
 
-    #[test_case(""; "missing_flag")]
-    #[test_case("[experimental]\nagent_messaging = false\n"; "disabled_flag")]
-    fn inbound_accept_does_not_enable_messaging(flags: &str) {
-        let (_dir, path) = write(&format!("{flags}[agent.messaging]\ninbound = 'accept'\n"));
+    #[test]
+    fn inbound_accept_needs_no_flag() {
+        let (_dir, path) = write("[agent.messaging]\ninbound = 'accept'\n");
         let loaded = load_global_config(&path).unwrap();
         assert_eq!(loaded.features, FeatureFlags::NONE);
         assert_eq!(
@@ -756,9 +803,9 @@ connect = true
     }
 
     #[test_case("[experimental]\ngraph = true\n", "unknown field `graph`"; "unknown_flag")]
-    #[test_case("version = 13\n[experimental]\nconnect = 1\n", "line 3"; "non_bool_flag")]
-    #[test_case("version = 13\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
-    #[test_case("version = 13\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
+    #[test_case("version = 14\n[experimental]\nlua_plugins = 1\n", "line 3"; "non_bool_flag")]
+    #[test_case("version = 14\nexperimental = true\n", "line 2"; "flag_table_not_a_table")]
+    #[test_case("version = 14\n[ui]\nsho_thinking = true\n", "line 3"; "unknown_setting_keeps_its_line")]
     fn invalid_global_files_are_refused(contents: &str, expected: &str) {
         let (_dir, path) = write(contents);
         let error = load_global_config(&path).unwrap_err();
@@ -766,7 +813,7 @@ connect = true
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("version = 14\n", "newer"; "newer_version")]
+    #[test_case("version = 15\n", "newer"; "newer_version")]
     #[test_case("version = 0\n", "version"; "invalid_version")]
     #[test_case("[ui\n", "line 1"; "syntax_error")]
     fn unreadable_formats_are_refused_with_the_path(contents: &str, expected: &str) {
@@ -783,9 +830,6 @@ connect = true
 
     #[test_case("[experimental]\n"; "empty_table")]
     #[test_case(EVERY_FLAG; "enabled_flags")]
-    #[test_case("[experimental]\nagent_messaging = true\n"; "messaging_enabled")]
-    #[test_case("[experimental]\nagent_messaging = false\n"; "messaging_disabled")]
-    #[test_case("[experimental]\nhooks = true\n"; "hooks_enabled")]
     fn project_files_cannot_hold_experiments(contents: &str) {
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
@@ -802,7 +846,7 @@ connect = true
         let dir = tempfile::tempdir().unwrap();
         let path = project_config_path(dir.path());
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "version = 13\n[agent]\ntodo_reminder = false\n").unwrap();
+        fs::write(&path, "version = 14\n[agent]\ntodo_reminder = false\n").unwrap();
         assert_eq!(
             load_project_config(&path).unwrap().agent.todo_reminder,
             Some(false)
@@ -836,7 +880,7 @@ connect = true
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            format!("version = 13\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
+            format!("version = 14\n[ui]\ntheme = \"{open}{MISSING_THEME}}}\"\n"),
         )
         .unwrap();
         let error = if scope == GLOBAL_SCOPE {
@@ -955,7 +999,7 @@ connect = true
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE.with(Feature::Connect)
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
         );
     }
 
@@ -979,7 +1023,7 @@ connect = true
     }
 
     #[test]
-    fn the_messaging_switch_keeps_its_value_under_the_new_name() {
+    fn the_old_messaging_switch_is_renamed_then_retired() {
         let (_dir, path) = write(MESSAGING_V6);
 
         let migrated = migrate(MESSAGING_V6, &CONFIG_FORMAT, &test_stamp()).unwrap();
@@ -989,9 +1033,7 @@ connect = true
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE
-                .with(Feature::AgentMessaging)
-                .with(Feature::Connect)
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
         );
     }
 
@@ -1006,7 +1048,10 @@ connect = true
 
         assert_eq!(text, WORKFLOWS_V7_UPGRADED);
         assert_eq!(validate_global(&path, &text), Ok(()));
-        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Connect));
+        assert_eq!(
+            loaded.features,
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
+        );
         assert_eq!(config.ui.always_collapsed, ["file_read"]);
         assert_eq!(config.agent.disabled_tools, ["webfetch"]);
         assert!(!config.agent.builtin_skills.docs);
@@ -1042,7 +1087,7 @@ connect = true
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE.with(Feature::Connect)
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
         );
     }
 
@@ -1057,23 +1102,27 @@ connect = true
 
         assert_eq!(text, AUTOMATIONS_V11_UPGRADED);
         assert_eq!(validate_global(&path, &text), Ok(()));
-        assert_eq!(loaded.features, FeatureFlags::NONE.with(Feature::Connect));
+        assert_eq!(
+            loaded.features,
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
+        );
         assert_eq!(config.ui.always_collapsed, HOOK_READ_ENTRIES);
         assert_eq!(config.hooks.turns_per_hour, KEPT_TURNS_PER_HOUR);
     }
 
-    #[test]
-    fn the_serve_switch_retires_and_other_flags_stay() {
-        let (_dir, path) = write(SERVE_V12);
+    #[test_case(SERVE_V12, SERVE_V12_UPGRADED; "serve")]
+    #[test_case(PROMOTED_V13, PROMOTED_V13_UPGRADED; "messaging_hooks_connect_push_graphs_apps")]
+    fn the_promoted_switches_retire(original: &str, expected: &str) {
+        let (_dir, path) = write(original);
 
-        let migrated = migrate(SERVE_V12, &CONFIG_FORMAT, &test_stamp()).unwrap();
+        let migrated = migrate(original, &CONFIG_FORMAT, &test_stamp()).unwrap();
         let text = migrated.text.unwrap();
 
-        assert_eq!(text, SERVE_V12_UPGRADED);
+        assert_eq!(text, expected);
         assert_eq!(validate_global(&path, &text), Ok(()));
         assert_eq!(
             load_global_config(&path).unwrap().features,
-            FeatureFlags::NONE.with(Feature::Connect)
+            FeatureFlags::NONE.with(Feature::LuaPlugins)
         );
     }
 

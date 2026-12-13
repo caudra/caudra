@@ -3,7 +3,7 @@ title: "Mobile app"
 description: "Follow and steer sessions from your phone, and get a notification when a session needs you (experimental)."
 ---
 
-The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With push turned on, the server notifies the phone when a session asks for permission, waits for an answer, has a plan ready for review, finishes its turn, or stops with an error.
+The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With notifications on, the server notifies the phone when a session asks for permission, waits for an answer, has a plan ready for review, finishes its turn, or stops with an error.
 
 ## Install and upgrade on Android
 
@@ -18,7 +18,7 @@ On the computer that runs your sessions, choose how the phone will reach it:
 - For access away from home, run `caudra mobile setup` and choose [Connect](/docs/connect/) for a private HTTPS address.
 - On a trusted network, run `caudra mobile setup --lan IP`, replacing `IP` with the computer's LAN address. Join the same network on your phone. Traffic on this address uses plain HTTP.
 
-Setup asks which experimental features to enable and whether to start the server at login. Restarting the server stops its sessions. When the QR code appears, tap **Scan QR code** in the app. To get a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI.
+Setup asks whether to start the server at login. Restarting the server stops its sessions. When the QR code appears, tap **Scan QR code** in the app. To get a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI.
 
 If the camera is unavailable, paste the sign-in link into **Pair a server** and tap **Sign in**. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/#another-device) describes.
 
@@ -148,7 +148,7 @@ Open **Usage** in **Settings** to see each provider account's quota windows, res
 
 ### Inbox
 
-With [agent messaging](/docs/messaging/) on, **Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. **Review** on a commission that waits for approval opens **Commission details**, where you approve it or reject it with a reason. **Dismiss** removes one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
+**Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. **Review** on a commission that waits for approval opens **Commission details**, where you approve it or reject it with a reason. **Dismiss** removes one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
 
 **Show every commission** lists the hub's commissions, and **Show more** loads more of them. The **⋮** button on a commission opens **Commission details**. There, a commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason.
 
@@ -174,16 +174,9 @@ The report lists the app version, build, and variant, and the Android or iOS ver
 
 The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and provider account names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
 
-## Push notifications (experimental)
+## Push notifications {#push-notifications-experimental}
 
-Push is off by default. Set `push` under `[experimental]` in the server's global `caudra.toml`, then restart `caudra serve`:
-
-```toml
-[experimental]
-push = true
-```
-
-When you pair a server that has push on, the app asks **Get session notifications?**. **Continue** subscribes the phone for that server, and **Not now** leaves it off. **Notifications** in the app's settings turns it on or off for each server later.
+When you pair a server that can send push notifications, the app asks **Get session notifications?**. **Continue** subscribes the phone for that server, and **Not now** leaves it off. **Notifications** in the app's settings turns it on or off for each server later.
 
 The server sends a notification when a session it runs, or a session of a [linked process](/docs/serve/#linked-processes-experimental):
 
@@ -195,7 +188,7 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
-With [agent messaging](/docs/messaging/) on, the server also sends one when something new waits in the hub's [inbox](/docs/messaging/#the-inbox-in-the-web-ui) for your review, such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. Tapping it opens the app's [inbox](#inbox).
+The server also sends one when something new waits for your review in the hub's [inbox](/docs/messaging/#the-inbox-in-the-web-ui), such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. Tapping it opens the app's [inbox](#inbox).
 
 When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 

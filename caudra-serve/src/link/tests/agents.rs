@@ -13,7 +13,7 @@ use caudra_agent::AgentMode;
 use caudra_agent::native::WirePeerDecision;
 use caudra_agent::peers::commission::GuidanceFrom;
 use caudra_agent::peers::hub::{MailStore, NODE_UNLINKED, SqliteMailStore, WorkReview};
-use caudra_agent::peers::setup::{HubReach, Level, MESSAGING_OFF, SetupReport};
+use caudra_agent::peers::setup::{HubReach, SetupReport};
 use caudra_agent::peers::{
     HELD_SCREENED_WORK, PeerAgent, PeerDescriptor, PeerHost, PeerSession, RequestIdentity,
     STATUS_HELD, handle_address, history_retention,
@@ -58,7 +58,6 @@ use crate::inbox::{
 use crate::link::routing::CONTROL_PAUSED;
 use crate::link::wake::{NODE_REVOKED, NODE_STOPPED};
 use crate::link::{LinkStore, LiveNodePolicy, NodeParts, node_path, pair_hub};
-use crate::mail_ingress::UNAVAILABLE;
 use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
@@ -813,22 +812,6 @@ fn a_decision_on_mail_no_longer_held_is_not_found() {
     assert_eq!(reason(&again), ITEM_NOT_FOUND);
 }
 
-#[test_case(INBOX_PATH; "list")]
-#[test_case(INBOX_EVENTS_PATH; "events")]
-fn the_inbox_is_unavailable_without_mail(path: &str) {
-    let rig = Rig::around(TestServer::start());
-
-    let reply = rig.send(Method::GET, path, None);
-
-    assert_eq!(
-        reply.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        reply.body
-    );
-    assert_eq!(reason(&reply), UNAVAILABLE);
-}
-
 fn messaging_status(rig: &Rig) -> SetupReport {
     let reply = rig.send(Method::GET, MESSAGING_STATUS_PATH, None);
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -866,22 +849,6 @@ fn the_messaging_status_says_which_agents_wake_once_their_node_links() {
         (false, Some(NODE_UNLINKED.to_owned()))
     );
     assert_eq!(wakes(&linked, &agent), (true, None));
-}
-
-#[test]
-fn the_messaging_status_fails_without_mail() {
-    let rig = Rig::around(TestServer::start());
-
-    let report = messaging_status(&rig);
-
-    assert!(!report.passed && !report.facts.messaging, "{report:?}");
-    assert!(
-        report
-            .lines
-            .iter()
-            .any(|line| line.level == Level::Error && line.text == MESSAGING_OFF),
-        "{report:?}"
-    );
 }
 
 #[test]

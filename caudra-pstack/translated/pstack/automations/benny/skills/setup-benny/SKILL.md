@@ -129,7 +129,7 @@ If any capability is missing, do not configure Benny for the source channel unti
 
 ## 7. Install the app
 
-Benny's two automations are the triggers of pstack's `benny` app. They run only while the user runs `caudra serve` with `experimental.apps` on. Load `caudra-app-dev` with the `skill` tool before you work on the app, and read `../../FOR_AGENTS.md` as the primary user-intent source.
+Benny's two automations are the triggers of pstack's `benny` app. They run only while the user runs `caudra serve`. Load `caudra-app-dev` with the `skill` tool before you work on the app, and read `../../FOR_AGENTS.md` as the primary user-intent source.
 
 1. If `apps.list()` in `code` shows `benny` installed, run `const { dir, revision } = await apps.checkout("benny")` to keep the user's earlier edits. Otherwise run `const { dir, revision } = await apps.checkout("pstack/benny")`.
 2. If the draft still holds the placeholder `/path/to/repository`, replace it with the target repository's absolute path in the header's `uses.sessions.cwd` and in every test under `tests/`. Change nothing else in the app.

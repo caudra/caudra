@@ -63,7 +63,7 @@ fn read_first_note(doc: &ModuleDoc) -> String {
 }
 
 static PERMISSION_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| super::permission_contract(&CodeTool, ToolEffect::Orchestrator, &DESCRIPTION));
+    LazyLock::new(|| super::permission_contract(&CodeTool, ToolEffect::Orchestrator));
 
 /// The identity the `code` tool registers under, which the calls its snippets make ask as.
 pub fn permission_contract() -> &'static str {

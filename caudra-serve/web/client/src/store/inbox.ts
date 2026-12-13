@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import {
   inboxApi,
   InboxRefused,
-  MessagingOff,
+  MessagingUnavailable,
   readInboxEvents,
   REVISION_CONFLICT,
   WRONG_STATE,
@@ -26,8 +26,8 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 /** Refusals that mean the commission changed since the page read it. */
 const STALE_COMMISSION = [REVISION_CONFLICT, WRONG_STATE]
 
-/** The hub's inbox as far as the page read it, or `off` while the hub routes no mail. */
-export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null; more: Unlisted } | { kind: "off" }
+/** The hub's inbox as far as the page read it, or `unavailable` while the hub routes no mail. */
+export type InboxListing = { kind: "listed"; items: InboxItem[]; next: number | null; more: Unlisted } | { kind: "unavailable" }
 /** The hub's commissions as far as the page read them, newest request first. */
 export type CommissionListing = { items: CommissionView[]; next: string | null }
 
@@ -105,7 +105,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         if (attempt === listing) set({ inboxListing: { kind: "listed", items: page.items, next: page.next, more: page.more }, inboxError: null })
       } catch (error) {
         if (attempt !== listing) return
-        if (error instanceof MessagingOff) set({ inboxListing: { kind: "off" }, inboxError: null })
+        if (error instanceof MessagingUnavailable) set({ inboxListing: { kind: "unavailable" }, inboxError: null })
         else set({ inboxError: failureText(error, get().refresh) })
       }
     }
@@ -116,7 +116,7 @@ export function createInboxSlice(fetch: Fetch, storage: TokenStorage): StateCrea
         const page = await api.commissions()
         if (attempt === commissionsRead) set({ commissionListing: { items: page.items, next: page.next }, inboxError: null })
       } catch (error) {
-        if (attempt === commissionsRead && !(error instanceof MessagingOff)) set({ inboxError: failureText(error, get().refresh) })
+        if (attempt === commissionsRead && !(error instanceof MessagingUnavailable)) set({ inboxError: failureText(error, get().refresh) })
       }
     }
 

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use super::mail::{HubStatus, RegisteredAgent};
 use super::{NO_HUB, handle_address};
 
-pub const MESSAGING_ON: &str = "Agent messaging is on";
-pub const MESSAGING_OFF: &str =
-    "Agent messaging is off. Set `agent_messaging = true` under [experimental] in caudra.toml";
+pub const MESSAGING_ON: &str = "Agent messaging is available";
+pub const MESSAGING_UNAVAILABLE: &str =
+    "Agent messaging is unavailable. Check the startup logs on this machine";
 pub const MAIL_SERVICE_ON: &str = "This machine's link carries mail";
 pub const MAIL_SERVICE_OFF: &str = "The link limits leave out mail, so this machine sends and takes none through a paired hub. Name mail with each other service in caudra link limits --service, or change the limits on the hub that manages this machine";
 pub const LOCAL_HUB: &str = "Hub: this machine's own server";
@@ -24,8 +24,9 @@ pub const AGENT_ASLEEP: &str = "cannot wake now:";
 pub const NO_ENGINE: &str = "No decision engine is configured, so messages are delivered unscreened. Pick one with `caudra decisions use <name>`, or add one with `caudra auth login --decision`";
 pub const SCREENING_OFF: &str = "Content screening is off, so messages are delivered unscreened. Set `content_screening` under [decisions.features] to `advise` or `enforce`";
 pub const SCREENING_ON: &str = "Messages are screened";
-pub const PUSH_ON: &str = "Push alerts are on";
-pub const PUSH_OFF: &str = "Push alerts are off. Set `push = true` under [experimental] on the hub's machine to get alerts on your phone";
+pub const PUSH_ON: &str = "Push alerts are available";
+pub const PUSH_UNAVAILABLE: &str =
+    "Push alerts are unavailable. Check the server logs on the hub's machine";
 
 /// Where this machine's mail goes, or why it goes nowhere.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +121,7 @@ pub fn check(facts: &SetupFacts) -> Vec<SetupLine> {
     let mut lines = vec![if facts.messaging {
         SetupLine::new(Level::Ok, MESSAGING_ON)
     } else {
-        SetupLine::new(Level::Error, MESSAGING_OFF)
+        SetupLine::new(Level::Error, MESSAGING_UNAVAILABLE)
     }];
     lines.extend(facts.mail_service.map(|on| {
         if on {
@@ -166,7 +167,7 @@ pub fn check(facts: &SetupFacts) -> Vec<SetupLine> {
         if on {
             SetupLine::new(Level::Ok, PUSH_ON)
         } else {
-            SetupLine::new(Level::Note, PUSH_OFF)
+            SetupLine::new(Level::Note, PUSH_UNAVAILABLE)
         }
     }));
     lines
@@ -206,8 +207,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AGENT_ASLEEP, HubReach, Level, MAIL_SERVICE_OFF, MESSAGING_OFF, NO_ENGINE, SCREENING_OFF,
-        Screening, SetupFacts, check, passed,
+        AGENT_ASLEEP, HubReach, Level, MAIL_SERVICE_OFF, MESSAGING_UNAVAILABLE, NO_ENGINE,
+        PUSH_UNAVAILABLE, SCREENING_OFF, Screening, SetupFacts, check, passed,
     };
     use crate::peers::NO_HUB;
     use crate::peers::mail::{HubStatus, RegisteredAgent, SenderNode};
@@ -275,7 +276,7 @@ mod tests {
     #[test_case(|facts| facts.hub = HubReach::Missing, NO_HUB; "no_hub")]
     #[test_case(|facts| facts.hub = HubReach::Failed { reason: UNREACHABLE.into() }, UNREACHABLE; "unreachable_hub")]
     #[test_case(|facts| facts.mail_service = Some(false), MAIL_SERVICE_OFF; "mail_service_off")]
-    #[test_case(|facts| facts.messaging = false, MESSAGING_OFF; "messaging_flag_off")]
+    #[test_case(|facts| facts.messaging = false, MESSAGING_UNAVAILABLE; "messaging_unavailable")]
     fn a_failure_fails_the_check_and_says_how_to_fix_it(
         break_it: fn(&mut SetupFacts),
         expected: &str,
@@ -288,6 +289,18 @@ mod tests {
         assert!(
             errors.len() == 1 && errors[0].contains(expected),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn unavailable_push_does_not_prevent_messaging() {
+        let mut facts = healthy();
+        facts.push = Some(false);
+        assert!(passed(&check(&facts)));
+        assert!(
+            texts(&facts, Level::Note)
+                .iter()
+                .any(|text| text == PUSH_UNAVAILABLE)
         );
     }
 

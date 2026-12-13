@@ -1423,7 +1423,6 @@ mod tests {
         AgentConfig, AgentEvent, AgentInput, HistorySnapshot, McpPromptRef, PromptAdmission,
         QueueDelivery, QueueItemId,
     };
-    use caudra_config::{Feature, FeatureFlags};
     use caudra_hooks::event::StartedBy;
     use caudra_hooks::request::{HookRequest, HookResponse};
     use caudra_hooks::snapshot::{ActionRow, ActionStatus, HookEvent, HookState};
@@ -1572,7 +1571,7 @@ mod tests {
     /// Opens a session other than `app`'s, holding `history`, so the next respawn switches
     /// the tab to `app`'s.
     fn open_elsewhere(tab: &Tab, app: &App, history: &[Message]) -> AgentHandles {
-        open_elsewhere_with(tab, app, history, opening_config(FeatureFlags::NONE))
+        open_elsewhere_with(tab, app, history, opening_config())
     }
 
     /// [`open_elsewhere`], under `config` from the start.
@@ -1589,9 +1588,8 @@ mod tests {
     }
 
     /// The settings a tab's first session opens with.
-    fn opening_config(features: FeatureFlags) -> AgentConfig {
+    fn opening_config() -> AgentConfig {
         AgentConfig {
-            features,
             summarize_memory: false,
             generate_titles: false,
             ..Default::default()
@@ -2348,12 +2346,7 @@ mod tests {
         let session = AppSession::new(&app.state.session.model, &app.state.session.cwd);
         let id = session.id;
         let lease = Arc::new(SessionLease::acquire(state_dir, id).unwrap());
-        let handles = tab.attach(
-            session,
-            Arc::clone(&lease),
-            &app,
-            opening_config(FeatureFlags::NONE),
-        );
+        let handles = tab.attach(session, Arc::clone(&lease), &app, opening_config());
         (tab, handles, id, lease)
     }
 
@@ -2374,7 +2367,6 @@ mod tests {
     /// where a session's opening prompt would also ask for a title.
     fn turns_only() -> AgentConfig {
         AgentConfig {
-            features: FeatureFlags::NONE,
             summarize_memory: false,
             compaction_requirements: false,
             generate_titles: false,
@@ -2519,7 +2511,7 @@ mod tests {
     fn respawn_twice_keeps_channel_and_delivers_restored_queue(same_session: bool) {
         let (mut app, tab) = stub_tab();
         let mut handles = if same_session {
-            tab.open_app(&app, opening_config(FeatureFlags::NONE))
+            tab.open_app(&app, opening_config())
         } else {
             open_elsewhere(&tab, &app, &[])
         };
@@ -2648,7 +2640,7 @@ mod tests {
     #[test]
     fn native_subscriber_survives_respawn_with_the_same_run_fence() {
         let (mut app, tab) = stub_tab();
-        let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));
+        let mut handles = tab.open_app(&app, opening_config());
         let subscriber = handles.events.subscribe();
         let sender = handles.agent_tx.clone();
         respawn(&mut handles, &tab, &mut app);
@@ -2700,7 +2692,7 @@ mod tests {
     ) {
         let (mut app, tab) = stub_tab();
         let mut handles = if same_session {
-            tab.open_app(&app, opening_config(FeatureFlags::NONE))
+            tab.open_app(&app, opening_config())
         } else {
             open_elsewhere(&tab, &app, &[])
         };
@@ -2803,7 +2795,7 @@ mod tests {
     #[test_case(AgentMode::Plan(PLAN_PATH.into()); "local_plan")]
     fn respawn_keeps_execution_mode_and_route(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
-        let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));
+        let mut handles = tab.open_app(&app, opening_config());
         let model_slot = &tab.model_slot;
         handles.apply_to_app(&mut app);
         handles.execution_mode.store(Arc::new(mode.clone()));
@@ -2861,10 +2853,9 @@ mod tests {
     fn open_with_pending_model(
         app: &mut App,
         tab: &Tab,
-        features: FeatureFlags,
         mode: &AgentMode,
     ) -> (AgentHandles, flume::Receiver<String>) {
-        let mut handles = tab.open_app(app, opening_config(features));
+        let mut handles = tab.open_app(app, opening_config());
         handles.apply_to_app(app);
         handles.execution_mode.store(Arc::new(mode.clone()));
         let (requests, received) = flume::unbounded();
@@ -2891,8 +2882,7 @@ mod tests {
     #[test_case(AgentMode::Plan(PLAN_PATH.into()); "plan")]
     fn a_continue_resumes_the_cut_off_turn_in_its_route(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
-        let (mut handles, received) =
-            open_with_pending_model(&mut app, &tab, FeatureFlags::NONE, &mode);
+        let (mut handles, received) = open_with_pending_model(&mut app, &tab, &mode);
         let reminder = nudge(StopCause::Shutdown, false, &[PROBE_TEXT.into()], None).unwrap();
 
         let actions = app.start_mailbox_run(vec![Message::synthetic(reminder)], StartedBy::Resume);
@@ -2923,8 +2913,7 @@ mod tests {
     #[test_case(AgentMode::Build; "explicit_input_uses_selected_route")]
     fn respawned_runtime_selects_route_at_admission(mode: AgentMode) {
         let (mut app, tab) = stub_tab();
-        let (mut handles, received) =
-            open_with_pending_model(&mut app, &tab, FeatureFlags::NONE, &mode);
+        let (mut handles, received) = open_with_pending_model(&mut app, &tab, &mode);
         handles.queue.sender().push(QueueItem::Message {
             text: PROBE_TEXT.into(),
             prepared: false,
@@ -3018,7 +3007,7 @@ mod tests {
             .unwrap();
         tab.without_background = false;
         let refused = Refuse::next();
-        let mut handles = Box::new(tab.open_app(&app, opening_config(FeatureFlags::NONE)));
+        let mut handles = Box::new(tab.open_app(&app, opening_config()));
         drop(refused);
         let reader = handles.read_resources.clone();
         let events = handles.events.subscribe();
@@ -3044,7 +3033,6 @@ mod tests {
 
     fn automated_session() -> (App, Tab, HookFixture) {
         let (mut app, tab) = stub_tab();
-        app.features = FeatureFlags::all();
         building(&mut app);
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
@@ -3053,23 +3041,13 @@ mod tests {
         (app, tab, HookFixture::default())
     }
 
-    fn open_automated(app: &mut App, tab: &Tab) -> AgentHandles {
-        let features = FeatureFlags::NONE.with(Feature::Hooks);
-        tab.open_app(app, opening_config(features))
-    }
-
     fn arm(handles: &AgentHandles, fixture: &HookFixture, script: &str) {
         let hooks = runtime_hooks(handles).expect(HOOKS_STARTED);
         smol::block_on(fixture.arm(hooks.handle(), script));
     }
 
-    fn start_hooks_with(
-        app: &mut App,
-        tab: &Tab,
-        fixture: &HookFixture,
-        script: &str,
-    ) -> AgentHandles {
-        let handles = open_automated(app, tab);
+    fn start_hooks_with(app: &App, tab: &Tab, fixture: &HookFixture, script: &str) -> AgentHandles {
+        let handles = tab.open_app(app, opening_config());
         arm(&handles, fixture, script);
         handles
     }
@@ -3114,13 +3092,12 @@ mod tests {
     /// for the row, and the session's runtime stores it before the arming fires.
     #[test]
     fn an_empty_tabs_arming_fires_once_its_runtime_stored_the_session() {
-        let (mut app, tab) = stub_tab();
-        app.features = FeatureFlags::all();
+        let (app, tab) = stub_tab();
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
         let fixture = HookFixture::default();
         fixture.script(STARTER, STARTER_FIELDS, START_BODY);
 
-        let mut handles = start_hooks_with(&mut app, &tab, &fixture, STARTER);
+        let mut handles = start_hooks_with(&app, &tab, &fixture, STARTER);
         only_action(&handles, STARTER);
 
         assert!(
@@ -3132,7 +3109,7 @@ mod tests {
 
     #[test]
     fn a_tab_attaches_while_its_hooks_boot() {
-        let (mut app, tab, fixture) = automated_session();
+        let (app, tab, fixture) = automated_session();
         fixture.script(STARTER, STARTER_FIELDS, START_BODY);
         let hold = BootHold::of(app.state.session.id);
         let (attached_tx, attached) = flume::bounded(1);
@@ -3143,7 +3120,7 @@ mod tests {
             entered && attached_while_held
         });
 
-        let mut handles = open_automated(&mut app, &tab);
+        let mut handles = tab.open_app(&app, opening_config());
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_BOOT}");
@@ -3165,7 +3142,7 @@ mod tests {
             entered && attached_while_held
         });
 
-        let mut handles = tab.open_app(&app, opening_config(FeatureFlags::NONE));
+        let mut handles = tab.open_app(&app, opening_config());
         let _ = attached_tx.send(());
 
         assert!(watchdog.join().unwrap(), "{ATTACH_WAITED_ON_CONTEXT}");
@@ -3197,7 +3174,6 @@ mod tests {
         provider: Arc<dyn Provider>,
     ) -> (Tab, AgentHandles, HookFixture) {
         let (mut app, tab) = tab_on(provider);
-        app.features = FeatureFlags::all();
         building(&mut app);
         Arc::make_mut(&mut app.state.session)
             .save(&app.storage)
@@ -3205,7 +3181,7 @@ mod tests {
         tab.permissions.set_session_mode(Some(PermissionMode::Yolo));
         let fixture = HookFixture::default();
         fixture.script(script, ARMED_FIELDS, body);
-        let handles = start_hooks_with(&mut app, &tab, &fixture, script);
+        let handles = start_hooks_with(&app, &tab, &fixture, script);
         handles.attach_app(&mut app);
         hooks_until(&handles, |state| !state.outbox.is_empty());
         app.observe_hooks(false, None, Vec::new());
@@ -3310,12 +3286,7 @@ mod tests {
         let mut tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
         tab.stop_guards = Some(guards);
         let lease = lease(app);
-        let handles = tab.attach(
-            app_session(app),
-            Arc::clone(&lease),
-            app,
-            opening_config(FeatureFlags::NONE),
-        );
+        let handles = tab.attach(app_session(app), Arc::clone(&lease), app, opening_config());
         let (closing, stopping, _events) = handles.into_task_and_events();
         reached
             .recv_timeout(LONG_TIMEOUT)
@@ -3335,14 +3306,7 @@ mod tests {
     fn reopen(app: &App, tabs: Vec<SessionTab>) -> Vec<AgentHandles> {
         let tab = Tab::new(&app.storage, app, Arc::new(StubProvider(None)));
         tabs.into_iter()
-            .map(|kept| {
-                tab.attach(
-                    kept.session,
-                    kept.lease,
-                    app,
-                    opening_config(FeatureFlags::NONE),
-                )
-            })
+            .map(|kept| tab.attach(kept.session, kept.lease, app, opening_config()))
             .collect()
     }
 

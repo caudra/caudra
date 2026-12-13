@@ -6,9 +6,6 @@ const sha256 = z.string().regex(/^[a-f0-9]{64}$/)
 /** A record as the `.cgraph` file writes it. Every string in it is the document's, so untrusted. */
 const recordSchema = z.looseObject({ id: z.string(), kind: z.string() })
 
-/** The reason the server gives when `[experimental] graphs` is off. */
-export const GRAPHS_OFF_REASON = "graphs_disabled"
-
 /** Which time a read answers for: a date (`YYYY-MM-DD`) or an RFC 3339 datetime with an offset. */
 export type View = { valid_at?: string; known_at?: string; include_proposed?: boolean }
 export type Window = { limit?: number; offset?: number }

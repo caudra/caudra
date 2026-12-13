@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
-use caudra_config::Feature;
 use caudra_storage::background::{BackgroundCursor, JobOwner, MAX_HISTORY_PAGE};
 use caudra_storage::id::{CommissionId, Task, canonical_slug};
 use caudra_storage::messages::MAX_GUIDANCE_BYTES;
@@ -356,7 +355,6 @@ impl ToolInvocation for ControlCall {
                     let mut listed = Map::new();
                     let first = self.before.is_none();
                     let lists_commissions = (first || self.commissions_before.is_some())
-                        && ctx.config.features.enabled(Feature::AgentMessaging)
                         && turned_on(ctx, COMMISSION_NAME);
                     if self.commissions_before.is_none() || !first {
                         let (resident, page) = if let Some(jobs) = &ctx.jobs {
@@ -477,8 +475,7 @@ async fn requested_commissions(
 /// Whether a call's result may carry what another agent wrote: a commission
 /// it reads or changes, or the commissions section of a list.
 pub(crate) fn carries_peer_text(input: &Value, ctx: &ToolContext) -> bool {
-    ctx.config.features.enabled(Feature::AgentMessaging)
-        && turned_on(ctx, COMMISSION_NAME)
+    turned_on(ctx, COMMISSION_NAME)
         && match input.get("action").and_then(Value::as_str) {
             Some("list") => {
                 input.get("before").is_none() || input.get(COMMISSIONS_BEFORE).is_some()
@@ -639,7 +636,6 @@ mod commission_tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
 
-    use caudra_config::{Feature, FeatureDisabled, FeatureFlags};
     use caudra_storage::StateDir;
     use caudra_storage::messages::{CommissionState, MAX_GUIDANCE_BYTES, ReportKind};
     use serde_json::{Value, json};
@@ -653,7 +649,7 @@ mod commission_tests {
     };
     use crate::background::BackgroundTasks;
     use crate::peers::{PeerHost, PeerSession};
-    use crate::tools::native::peers::{CommissionTool, READ_ONLY_COMMISSION};
+    use crate::tools::native::peers::{CommissionTool, READ_ONLY_COMMISSION, UNAVAILABLE};
     use crate::tools::registry::{PermissionIntent, Tool, ToolExecResult, ToolFailure};
     use crate::tools::schema::ToolInputErrorKind;
     use crate::tools::test_support::stub_ctx;
@@ -701,7 +697,7 @@ mod commission_tests {
             }
         }
 
-        /// The requester's context in `mode`, with agent messaging on.
+        /// The requester's context in `mode`.
         fn ctx(&self, mode: &AgentMode) -> ToolContext {
             self.ctx_of(&self.requester, mode)
         }
@@ -744,12 +740,11 @@ mod commission_tests {
         }
     }
 
-    /// A context in `mode` with agent messaging on and the peer tools registered.
+    /// A context in `mode` with the peer tools registered.
     fn messaging_ctx(mode: &AgentMode) -> ToolContext {
         let mut ctx = stub_ctx(mode);
-        ctx.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
         let registry = Arc::new(ToolRegistry::new());
-        native::register(&registry, ctx.config.features).unwrap();
+        native::register(&registry).unwrap();
         ctx.registry = registry;
         ctx
     }
@@ -785,21 +780,18 @@ mod commission_tests {
 
     /// A `com_` id goes to the hub even where no messaging runs, and never
     /// to the local jobs; every other id stays local.
-    #[test_case(COMMISSION_ID, ToolFailure::Denied; "a_commission_goes_to_the_hub")]
-    #[test_case(LOCAL_SLUG, ToolFailure::NotFound; "a_task_id_stays_local")]
-    #[test_case(LOCAL_TASK, ToolFailure::NotFound; "a_bare_slug_stays_local")]
-    fn an_id_is_routed_by_its_prefix(task_id: &str, failure: ToolFailure) {
+    #[test_case(COMMISSION_ID, true; "a_commission_goes_to_the_hub")]
+    #[test_case(LOCAL_SLUG, false; "a_task_id_stays_local")]
+    #[test_case(LOCAL_TASK, false; "a_bare_slug_stays_local")]
+    fn an_id_is_routed_by_its_prefix(task_id: &str, commission: bool) {
         smol::block_on(async {
             let fixture = Fixture::new(true).await;
             let mut ctx = fixture.ctx(&AgentMode::Build);
-            ctx.config.features = FeatureFlags::NONE;
             let tasks = fixture.with_jobs(&mut ctx).await;
+            ctx.session_id = None;
             let result = control(&ctx, json!({"action":"status","task_id":task_id})).await;
-            assert_eq!(result.failure, Some(failure));
-            if failure == ToolFailure::Denied {
-                let disabled = FeatureDisabled(Feature::AgentMessaging).to_string();
-                assert_eq!(result.output.err(), Some(disabled));
-            }
+            assert_eq!(result.failure, Some(ToolFailure::NotFound));
+            assert_eq!(result.output.unwrap_err() == UNAVAILABLE, commission);
             tasks.shutdown().await.unwrap();
         });
     }
@@ -878,20 +870,6 @@ mod commission_tests {
             assert!(model[COMMISSIONS_FIELD].get(COMMISSIONS_FIELD).is_none());
             let reason = model[COMMISSIONS_FIELD][ERROR_FIELD].as_str().unwrap();
             assert!(!reason.is_empty());
-            tasks.shutdown().await.unwrap();
-        });
-    }
-
-    #[test]
-    fn a_list_without_messaging_has_no_commissions_section() {
-        smol::block_on(async {
-            let fixture = Fixture::new(true).await;
-            let mut ctx = fixture.ctx(&AgentMode::Build);
-            ctx.config.features = FeatureFlags::NONE;
-            let tasks = fixture.with_jobs(&mut ctx).await;
-            let model = model_of(control(&ctx, json!({"action":"list"})).await);
-            assert_eq!(model["tasks"], json!([]));
-            assert!(model.get(COMMISSIONS_FIELD).is_none());
             tasks.shutdown().await.unwrap();
         });
     }

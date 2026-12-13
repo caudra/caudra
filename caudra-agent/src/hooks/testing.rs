@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use caudra_config::{FeatureFlags, HooksConfig};
+use caudra_config::HooksConfig;
 use caudra_hooks::event::{SessionStatus, SessionView, WorkView};
 use caudra_hooks::request::{HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, HookSnapshot, HookState};
@@ -299,7 +299,6 @@ impl HookFixture {
             state_dir: self.state_dir.clone(),
             session_id,
             cwd: self.project(),
-            features: FeatureFlags::all(),
             frontend: Frontend::Tui,
             config: HooksConfig::default(),
             controls: None,

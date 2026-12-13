@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use caudra_config::decisions::FeatureMode;
-use caudra_config::{Feature, FeatureFlags, InboundPolicy, MessagingConfig};
+use caudra_config::{InboundPolicy, MessagingConfig};
 use caudra_hooks::meta::is_valid_name;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, Message, PeerAssignment, PeerAudience, PeerMessageOrigin,
@@ -243,7 +243,7 @@ pub const THREAD_FULL: &str =
     "This thread reached its reply limit; publish a new message on its topic instead";
 pub const UNKNOWN_THREAD: &str = "The message history no longer keeps the thread of that message";
 const UNKNOWN_MESSAGE: &str = "Unknown or expired peer message name";
-pub const MESSAGING_OFF: &str = "Agent messaging is off in this Caudra";
+pub const MESSAGING_OFF: &str = "Agent messaging is unavailable in this process";
 /// Why a controller's request of a session's peer finds nothing to act on.
 pub const NO_PEER: &str = "The session has no peer registration";
 pub const STATUS_QUEUED: &str = "queued";
@@ -2277,32 +2277,22 @@ fn inbound_policy(policy: &StoredInboundPolicy) -> InboundPolicy {
 }
 
 impl PeerHost {
-    /// Starts messaging when the experiment is on. Fails when the state
-    /// directory cannot resolve.
-    pub fn start(features: FeatureFlags) -> Result<Option<Self>, String> {
-        if !features.enabled(Feature::AgentMessaging) {
-            return Ok(None);
-        }
-        Self::start_messaging().map(Some)
+    /// Starts messaging with the journal in the process's state directory.
+    pub fn start() -> Result<Self, String> {
+        let state = StateDir::resolve().map_err(|error| error.to_string())?;
+        Self::new(process_bytes(), Some(state))
     }
 
-    /// Starts messaging when that experiment is on, and otherwise a host that
-    /// takes no message and only knows which sessions this process holds, so a
-    /// take-over can reach them. `None` where that host cannot start; that
-    /// failure is only logged, since nothing the user asked for depends on it.
-    pub fn start_listed(features: FeatureFlags) -> Result<Option<Self>, String> {
-        if features.enabled(Feature::AgentMessaging) {
-            return Self::start_messaging().map(Some);
+    /// Without a state directory, still list sessions for take-over if possible.
+    pub fn start_listed() -> Result<Option<Self>, String> {
+        match StateDir::resolve() {
+            Ok(state) => return Self::new(process_bytes(), Some(state)).map(Some),
+            Err(error) => warn!(%error, "agent messaging unavailable"),
         }
         let listed = Self::new(process_bytes(), None);
         Ok(listed
             .inspect_err(|error| warn!(%error, "sessions not listed for take-over"))
             .ok())
-    }
-
-    fn start_messaging() -> Result<Self, String> {
-        let state = StateDir::resolve().map_err(|error| error.to_string())?;
-        Self::new(process_bytes(), Some(state))
     }
 
     /// A host that takes messages when it has the state directory `state`,
@@ -2388,8 +2378,7 @@ impl PeerHost {
         session
     }
 
-    /// A host that knows its sessions and takes no message, as one started
-    /// while messaging is off does.
+    /// A host that lists sessions but takes no messages.
     #[cfg(debug_assertions)]
     pub fn listed() -> Result<Self, String> {
         Self::new(Arc::new(AtomicUsize::new(0)), None)
@@ -5781,8 +5770,7 @@ mod tests {
     use caudra_apps::meta::is_messaging_name;
     use caudra_apps::sessions::MAX_MESSAGE_BYTES;
     use caudra_config::{
-        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, FeatureFlags, InboundPolicy,
-        MessagingConfig,
+        DEFAULT_INBOUND_PER_MINUTE, DEFAULT_SENDER_PER_MINUTE, InboundPolicy, MessagingConfig,
     };
     use caudra_hooks::meta::INVALID_NAME;
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
@@ -6456,13 +6444,8 @@ mod tests {
     }
 
     #[test]
-    fn disabled_start_is_inert() {
-        assert!(PeerHost::start(FeatureFlags::NONE).unwrap().is_none());
-    }
-
-    #[test]
     fn listing_without_messaging_takes_no_message() {
-        let listed = PeerHost::start_listed(FeatureFlags::NONE).unwrap().unwrap();
+        let listed = PeerHost::listed().unwrap();
         assert!(!listed.messaging());
     }
 

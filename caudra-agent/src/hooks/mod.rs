@@ -5,7 +5,7 @@
 //! does; [`handle::HookHandle`] is its cloneable face, found by session id through
 //! [`handle::HookHandle::lookup`], and claims [`outbox`] deliveries without waiting on the runtime.
 //! [`busy`] derives a busy period's idle report for the frontend, and [`frontend`] holds what every
-//! frontend tells its runtime. The runtime refuses to start while `experimental.hooks` is off.
+//! frontend tells its runtime.
 
 pub mod authorization;
 pub mod busy;

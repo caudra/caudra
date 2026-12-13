@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    AppFrames, Conflict, ConnectionView, NO_APP, NOT_A_BROWSER, ToolView, blocking, failed, frames,
+    AppFrames, Conflict, ConnectionView, NO_APP, NOT_A_BROWSER, ToolView, blocking, failed,
 };
 use crate::app_triggers::now_ms;
 use crate::auth::Principal;
@@ -442,16 +442,13 @@ pub(super) fn summary(app: &Installed, activity: &AppActivity, context: &Context
     }
 }
 
-/// Runs `work` off the runtime with the page's service, answering the refusal when there is
-/// none.
+/// Runs `work` off the runtime with the page's service, answering the refusal when the apps do
+/// not open.
 async fn with_page(
     state: &AppState,
     work: impl FnOnce(&AppFrames, &Apps) -> Response + Send + 'static,
 ) -> Response {
-    let frames = match frames(state) {
-        Ok(frames) => Arc::clone(frames),
-        Err(refusal) => return *refusal,
-    };
+    let frames = Arc::clone(&state.apps);
     let apps = match frames.apps() {
         Ok(apps) => apps,
         Err(refusal) => return *refusal,
@@ -1046,7 +1043,6 @@ mod tests {
         NO_REVISION, NO_RUN, NO_TRIGGER, Omitted, RUN_FINISHED, RUN_NOT_STALLED,
         mcp_binding_status, source_text,
     };
-    use crate::Access;
     use crate::app_triggers::now_ms;
     use crate::apps::shared;
     use crate::auth::{HubCaller, Principal};
@@ -1112,10 +1108,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
 
     impl Rig {
         fn start() -> Self {
-            let server = TestServer::start_with_access(Access {
-                apps: true,
-                ..Access::default()
-            });
+            let server = TestServer::start();
             let token = server.device_token();
             Self { server, token }
         }

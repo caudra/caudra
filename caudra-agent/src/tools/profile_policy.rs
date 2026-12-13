@@ -206,9 +206,6 @@ pub fn tool_available(registry: &ToolRegistry, ctx: &ToolContext, name: &str) ->
         return local_decision(name, local, &filter, &ctx.profile_tool_policy).available();
     }
     if let Some(entry) = registry.get(name) {
-        if super::feature_exclusions(ctx.config.features).any(|excluded| excluded == name) {
-            return false;
-        }
         return registered_decision(
             &entry,
             &DescriptionContext {
@@ -370,9 +367,9 @@ mod tests {
         );
     }
 
-    #[test_case("graph", false; "graphs_off")]
-    #[test_case("shell", true; "shell_without_scope")]
-    fn profile_cannot_enable_absent_runtime(name: &'static str, available: bool) {
+    #[test_case("graph"; "graph_without_experiments")]
+    #[test_case("shell"; "shell_without_scope")]
+    fn eager_profile_exposes_registered_tools(name: &'static str) {
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.registry
             .register_audited(
@@ -382,7 +379,7 @@ mod tests {
             )
             .unwrap();
         ctx.profile_tool_policy = profile(json!({"default":"eager"}));
-        assert_eq!(ctx.tool_available(name), available);
+        assert!(ctx.tool_available(name));
     }
 
     #[test_case(false; "native")]

@@ -414,12 +414,12 @@ impl WebPush {
     }
 }
 
-/// The sender `access` asks for, its VAPID key kept in `serve_dir`, or why
-/// there is none. One that cannot start is a warning on the server's output,
-/// and the server runs on without push. Reads and may write a file, and
-/// loads the system's certificate authorities.
+/// The sender `access` asks for, its VAPID key kept in `serve_dir`. One that
+/// cannot start is a warning on the server's output, and the server runs on
+/// without push. Reads and may write a file, and loads the system's
+/// certificate authorities.
 pub(crate) fn sender(serve_dir: &Path, access: &Access) -> Result<Arc<WebPush>, PushOff> {
-    let config = access.push.ok_or(PushOff::Disabled)?;
+    let config = access.push;
     #[cfg(test)]
     let opened = match &access.push_roots {
         Some(roots) => WebPush::local(serve_dir, roots.clone()),

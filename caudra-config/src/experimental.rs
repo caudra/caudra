@@ -4,39 +4,17 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use thiserror::Error;
 
 /// Indexed by [`Feature`] discriminant, so the enum and its config keys stay one list.
-const FEATURE_KEYS: [&str; 7] = [
-    "lua_plugins",
-    "agent_messaging",
-    "hooks",
-    "connect",
-    "push",
-    "graphs",
-    "apps",
-];
+const FEATURE_KEYS: [&str; 1] = ["lua_plugins"];
 
 /// A first-party capability that stays off until the user opts in through the
 /// `[experimental]` table of the global `caudra.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
     LuaPlugins,
-    AgentMessaging,
-    Hooks,
-    Connect,
-    Push,
-    Graphs,
-    Apps,
 }
 
 impl Feature {
-    pub const ALL: [Self; 7] = [
-        Self::LuaPlugins,
-        Self::AgentMessaging,
-        Self::Hooks,
-        Self::Connect,
-        Self::Push,
-        Self::Graphs,
-        Self::Apps,
-    ];
+    pub const ALL: [Self; 1] = [Self::LuaPlugins];
 
     pub fn key(self) -> &'static str {
         FEATURE_KEYS[self as usize]
@@ -50,12 +28,6 @@ impl Feature {
     pub fn subject(self) -> &'static str {
         match self {
             Self::LuaPlugins => "Lua plugins and init.lua",
-            Self::AgentMessaging => "agent messages",
-            Self::Hooks => "hooks",
-            Self::Connect => "`caudra connect` and its relay tunnel",
-            Self::Push => "push notifications from `caudra serve` to the mobile apps",
-            Self::Graphs => "graph documents and the `graph` tool",
-            Self::Apps => "apps and the `apps` module of the `code` tool",
         }
     }
 
@@ -94,14 +66,6 @@ impl FeatureFlags {
 
     pub const fn enabled(self, feature: Feature) -> bool {
         self.0 & feature.bit() != 0
-    }
-
-    pub fn require(self, feature: Feature) -> Result<(), FeatureDisabled> {
-        if self.enabled(feature) {
-            Ok(())
-        } else {
-            Err(FeatureDisabled(feature))
-        }
     }
 }
 
@@ -158,10 +122,6 @@ mod tests {
     fn default_enables_nothing() {
         for feature in Feature::ALL {
             assert!(!FeatureFlags::default().enabled(feature));
-            assert_eq!(
-                FeatureFlags::NONE.require(feature),
-                Err(FeatureDisabled(feature))
-            );
         }
     }
 
@@ -176,12 +136,7 @@ mod tests {
         }
     }
 
-    #[test_case(Feature::AgentMessaging, "experimental.agent_messaging"; "agent_messaging")]
-    #[test_case(Feature::Hooks, "experimental.hooks"; "hooks")]
-    #[test_case(Feature::Connect, "experimental.connect"; "connect")]
-    #[test_case(Feature::Push, "experimental.push"; "push")]
-    #[test_case(Feature::Graphs, "experimental.graphs"; "graphs")]
-    #[test_case(Feature::Apps, "experimental.apps"; "apps")]
+    #[test_case(Feature::LuaPlugins, "experimental.lua_plugins"; "lua_plugins")]
     fn disabled_error_names_the_key(feature: Feature, key: &str) {
         let message = FeatureDisabled(feature).to_string();
         assert!(message.contains(&format!("`{key} = true`")), "{message}");
@@ -191,6 +146,12 @@ mod tests {
     #[test_case("decision_engine"; "decision_engine")]
     #[test_case("autopilot"; "autopilot")]
     #[test_case("serve"; "serve")]
+    #[test_case("agent_messaging"; "agent_messaging")]
+    #[test_case("hooks"; "hooks")]
+    #[test_case("connect"; "connect")]
+    #[test_case("push"; "push")]
+    #[test_case("graphs"; "graphs")]
+    #[test_case("apps"; "apps")]
     fn promoted_key_is_unknown(promoted: &str) {
         let error = toml::from_str::<FeatureFlags>(&format!("{promoted} = true")).unwrap_err();
         assert!(

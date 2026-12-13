@@ -14,7 +14,6 @@ const VALID = NOW + 60_000
 const ONLINE: ConnectStatus = { ...OFF, state: "online", host: HOST, certificate_valid_until: VALID }
 
 test.each<[Partial<ConnectStatus>, string]>([
-  [{ state: "unavailable" }, "Off"],
   [{ state: "off" }, "Off"],
   [{ state: "registering" }, "Registering"],
   [{ suspended: SUSPENSION }, SUSPENDED_LABEL],
@@ -33,7 +32,6 @@ test.each<[Partial<ConnectStatus>, string]>([
 
 test.each<[string, ConnectStatus | null, ConnectAction | null, ConnectPhase]>([
   ["no status yet", null, null, "loading"],
-  ["an unavailable experiment", { ...OFF, state: "unavailable" }, null, "unavailable"],
   ["off", OFF, null, "off"],
   ["off with an old error", { ...OFF, tunnel_error: REFUSED }, null, "off"],
   ["a suspension while online", { ...ONLINE, suspended: SUSPENSION }, null, "suspended"],

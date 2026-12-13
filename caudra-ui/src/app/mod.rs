@@ -6512,12 +6512,6 @@ impl App {
         disabled_feature(name, self.features).is_some_and(|feature| self.refuse(feature))
     }
 
-    /// Every way into an experiment's surface, from a shortcut to a footer
-    /// chip, asks here first.
-    pub(crate) fn refuse_disabled(&mut self, feature: Feature) -> bool {
-        !self.features.enabled(feature) && self.refuse(feature)
-    }
-
     fn refuse(&mut self, feature: Feature) -> bool {
         self.flash(FeatureDisabled(feature).to_string());
         true

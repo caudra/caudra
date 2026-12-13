@@ -64,7 +64,7 @@ The JSON fields, `--output-format` options, and `--verbose` behavior are the sam
 
 ## Agent messaging {#cross-session-messaging}
 
-Messages travel through a [hub](/docs/messaging/#the-hub), and only a process linked to one takes part. Once messaging is [enabled](/docs/messaging/) in the global `caudra.toml`, these sessions take part: those that `caudra serve` and [`caudra node`](/docs/serve/#linked-processes-experimental) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
+Messages travel through a [hub](/docs/messaging/#the-hub), and these sessions take part once their process links to one: those that `caudra serve` and [`caudra node`](/docs/serve/#linked-processes-experimental) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
 
 The last three link to the hub that holds this machine's mail, picked as [The hub](/docs/messaging/#the-hub) describes. That link carries only messages. The hub shows neither the process nor its sessions in the web UI and opens nothing on the link. While the process runs, it dials again after a lost or failed link, so a hub started later picks it up. As it starts, the process waits at most one second for the hub. Without one it runs anyway, and a send fails with `Messaging needs a running hub`.
 
@@ -273,7 +273,7 @@ A session keeps its last 200 goals and 2,000 evaluations. The log is deleted wit
 
 ### Hooks
 
-[Hooks](/docs/hooks/) are [experimental](/docs/configuration/#experimental-features) and need `experimental.hooks`. With it on, a stream-json session runs a hook runtime beside the agent. Its hooks act on session events, such as the session going idle or a schedule coming due, and the messages they queue start runs of their own. The client lists, arms, and watches them through controls, and the model reaches the same runtime through the [`hooks` module](/docs/code/#modules) of `code`.
+A stream-json session runs a [hook](/docs/hooks/) runtime beside the agent. Its hooks act on session events, such as the session going idle or a schedule coming due, and the messages they queue start runs of their own. The client lists, arms, and watches them through controls, and the model reaches the same runtime through the [`hooks` module](/docs/code/#modules) of `code`.
 
 The `init` message says whether the runtime is attached and which controls it answers:
 
@@ -282,7 +282,7 @@ The `init` message says whether the runtime is attached and which controls it an
  "hook_controls":["hook_list","hook_arm","hook_disarm","hook_history","hook_pause","hook_resume"],...}
 ```
 
-When `experimental.hooks` is off or the runtime failed to start, `hooks` is `false`, `hook_controls` is empty, and every hook control answers with the `unavailable` error, even a malformed one. One-shot `--print` attaches no runtime.
+When the runtime failed to start, `hooks` is `false`, `hook_controls` is empty, and every hook control answers with the `unavailable` error, even a malformed one. One-shot `--print` attaches no runtime.
 
 #### Arming
 

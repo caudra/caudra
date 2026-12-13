@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { MESSAGING_OFF, MessagingPage, NOT_CURRENT, NEW_TOPIC, THIS_HUB, UNLISTED_DETAIL, updatedText, VIEW_LABELS } from "#web/messaging/page"
+import { MESSAGING_UNAVAILABLE, MessagingPage, NOT_CURRENT, NEW_TOPIC, THIS_HUB, UNLISTED_DETAIL, updatedText, VIEW_LABELS } from "#web/messaging/page"
 import { appRouter, type AppRouter } from "#web/router"
 import { INBOX_PATH, type InboxItem, type InboxPage } from "@/inbox/api"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
@@ -57,7 +57,7 @@ const HUB_ANSWERS: Answers = {
   [STATUS_PATH]: () => Response.json(STATUS),
   [INBOX_PATH]: () => Response.json(INBOX),
 }
-const MAIL_OFF: Answers = {
+const MAIL_UNAVAILABLE: Answers = {
   [SNAPSHOT_PATH]: () => Response.json({ error: "mail_unavailable" }, { status: UNAVAILABLE }),
   [AGENTS_PATH]: () => Response.json([]),
   [STATUS_PATH]: () => Response.json(STATUS),
@@ -117,10 +117,10 @@ async function back(router: AppRouter) {
   await settled()
 }
 
-test("a hub that routes no mail says the page is off, and offers nothing to send", async () => {
-  await mount("/hub/messaging", MAIL_OFF)
+test("when messaging is unavailable the page offers nothing to send", async () => {
+  await mount("/hub/messaging", MAIL_UNAVAILABLE)
 
-  expect(byTestId("messaging-off")!.textContent).toBe(MESSAGING_OFF)
+  expect(byTestId("messaging-unavailable")!.textContent).toBe(MESSAGING_UNAVAILABLE)
   expect(byTestId("messaging-compose")).toBeNull()
   expect(document.querySelector(`nav[aria-label]`)).toBeNull()
 })

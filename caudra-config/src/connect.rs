@@ -118,6 +118,18 @@ pub enum ConnectWriteError {
     Config(#[from] ConnectConfigError),
 }
 
+impl Default for ConnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relay: RelayChoice::Hosted(LocationChoice::default()),
+            device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
+            http3: true,
+            direct: false,
+        }
+    }
+}
+
 impl ConnectConfig {
     pub const FIELDS: &[ConfigField] = &[
         ConfigField {
@@ -202,11 +214,10 @@ impl ConnectConfig {
             }
             None => RelayChoice::Hosted(location),
         };
+        let defaults = Self::default();
         let device_zone = match relay {
-            RelayChoice::Hosted(_) => DEFAULT_DEVICE_ZONE.to_owned(),
-            RelayChoice::Own(_) => file
-                .device_zone
-                .unwrap_or_else(|| DEFAULT_DEVICE_ZONE.to_owned()),
+            RelayChoice::Hosted(_) => defaults.device_zone,
+            RelayChoice::Own(_) => file.device_zone.unwrap_or(defaults.device_zone),
         };
         if device_zone.len() > MAX_DNS_NAME
             || !device_zone.split('.').all(|label| {
@@ -222,11 +233,11 @@ impl ConnectConfig {
             return Err(ConnectConfigError(INVALID_DEVICE_ZONE.to_owned()));
         }
         Ok(Self {
-            enabled: file.enabled.unwrap_or(false),
+            enabled: file.enabled.unwrap_or(defaults.enabled),
             relay,
             device_zone,
-            http3: file.http3.unwrap_or(true),
-            direct: file.direct.unwrap_or(false),
+            http3: file.http3.unwrap_or(defaults.http3),
+            direct: file.direct.unwrap_or(defaults.direct),
         })
     }
 }
@@ -297,7 +308,7 @@ mod tests {
     const LOCAL_RELAY: &str = "http://127.0.0.1:8443/";
     const OWN_ZONE: &str = "d.example.net";
     const KEPT: &str =
-        "version = 13\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
+        "version = 14\n# keep this\n[connect]\nrelay = \"https://relay.example.net\"\n";
 
     fn connect(text: &str) -> Result<ConnectConfig, ConnectConfigError> {
         ConnectConfig::from_file(toml::from_str(text).unwrap())

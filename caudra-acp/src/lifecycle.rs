@@ -32,7 +32,7 @@ use caudra_agent::session_fork::{
 use caudra_agent::tools::LocalTools;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{History, StoredSession, open_stored_session};
-use caudra_config::{Feature, ResumeInterrupted};
+use caudra_config::ResumeInterrupted;
 use caudra_otel::emit;
 use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
@@ -1700,21 +1700,17 @@ fn interactive_params(
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
         mcp_elicitors,
-        hooks: runtime
-            .config
-            .features
-            .enabled(Feature::Hooks)
-            .then(|| HookParams {
-                mode: Arc::clone(&mode),
-                fast,
-                config: tab
-                    .and_then(|tab| tab.hooks.clone())
-                    .unwrap_or_else(|| runtime.hooks.clone()),
-                clock: Arc::new(SystemClock::new()),
-                frontend: tab
-                    .and_then(|tab| tab.hook_frontend)
-                    .unwrap_or(Frontend::Sdk),
-            }),
+        hooks: Some(HookParams {
+            mode: Arc::clone(&mode),
+            fast,
+            config: tab
+                .and_then(|tab| tab.hooks.clone())
+                .unwrap_or_else(|| runtime.hooks.clone()),
+            clock: Arc::new(SystemClock::new()),
+            frontend: tab
+                .and_then(|tab| tab.hook_frontend)
+                .unwrap_or(Frontend::Sdk),
+        }),
         // Engaged only when a client asks; until then the client answers every prompt.
         autopilot: Some(AutopilotParams {
             limits: tab

@@ -22,7 +22,7 @@ import {
   type Unlisted,
 } from "@/inbox/api"
 import { InboxList, NEEDS_APPROVAL } from "#web/inbox/inbox-panel"
-import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_OFF, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
@@ -194,14 +194,14 @@ const page = (items: InboxItem[], next: number | null = null, more: Unlisted = N
 test.each([
   ["routes no mail", UNAVAILABLE],
   ["predates the inbox", NOT_FOUND],
-])("a hub that %s shows the inbox off", async (_, status) => {
+])("a hub that %s shows the inbox as unavailable", async (_, status) => {
   const store = hubStore(async () => Response.json({ reason: "mail_unavailable" }, { status }))
   mount(store, <InboxList />)
 
   await act(() => store.getState().refreshInbox())
 
-  expect(store.getState().inboxListing).toEqual({ kind: "off" })
-  expect(document.body.textContent).toContain(MESSAGING_OFF)
+  expect(store.getState().inboxListing).toEqual({ kind: "unavailable" })
+  expect(document.body.textContent).toContain(MESSAGING_UNAVAILABLE)
   expect(byTestId("inbox-error")).toBeNull()
 })
 
