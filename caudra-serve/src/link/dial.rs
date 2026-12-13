@@ -473,7 +473,9 @@ impl Enrollments for HubTrust {
 }
 
 /// `write`, tried again while another process holds the file it changes.
-fn when_unlocked<T>(mut write: impl FnMut() -> Result<T, LinkError>) -> Result<T, LinkError> {
+pub(super) fn when_unlocked<T>(
+    mut write: impl FnMut() -> Result<T, LinkError>,
+) -> Result<T, LinkError> {
     let mut tries = 1;
     loop {
         match write() {

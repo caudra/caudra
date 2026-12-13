@@ -17,8 +17,9 @@ use caudra_config::providers::{
     custom_api_key_env, custom_provider_slug, hub_defined, rename_provider_in_global_config,
 };
 use caudra_storage::provider_accounts::{
-    list_provider_accounts, lock_provider_account_edits, move_provider_accounts,
-    pending_provider_account_rename, try_lock_provider_account_edits, validate_provider_slug,
+    SavedSelection, list_provider_accounts, lock_provider_account_edits, move_provider_accounts,
+    pending_provider_account_rename, persist_saved_selection, try_lock_provider_account_edits,
+    try_read_provider_account_selections, validate_provider_slug,
 };
 use caudra_storage::provider_rename::{
     PendingProviderRename, ProviderHistoryMoved, ProviderRenames, begin_provider_rename,
@@ -34,7 +35,6 @@ use tracing::{info, warn};
 use crate::provider_accounts::hub::{built_in, hub_assignments};
 use crate::provider_accounts::invalidate;
 use crate::provider_accounts::manage::{finish_stopped_rename, rename_follower};
-use crate::provider_accounts::registry::registry_storage;
 
 /// Why a [`rename_provider`] failed. Only [`Self::PartlyRenamed`] leaves part
 /// of the rename made, and the same rename again, or the next start, finishes it.
@@ -184,20 +184,6 @@ pub fn rename_provider(
     finish(dir, locking, &rename)
 }
 
-/// [`follow_hub_provider_rename_in`] this machine's state directory, warning
-/// when the rename could not be followed.
-pub fn follow_hub_provider_rename(from: &str, to: &str) {
-    let Some(dir) = registry_storage() else {
-        return;
-    };
-    match follow_hub_provider_rename_in(&dir, from, to) {
-        Ok(()) => info!(%from, %to, "followed the managing hub's provider rename"),
-        Err(error) => {
-            warn!(%from, %to, %error, "could not follow the managing hub's provider rename");
-        }
-    }
-}
-
 /// Follows the managing hub's rename of the provider it defines from `from`
 /// to `to`: the saved accounts, history, stored model choices, and global
 /// `caudra.toml` move as [`rename_provider`] moves them, and the old slug
@@ -223,6 +209,28 @@ pub fn follow_hub_provider_rename_in(
     };
     begin_provider_rename(dir, &rename)?;
     finish(dir, Locking::BestEffort, &rename).map(drop)
+}
+
+/// Drops this machine's pin of one of the managing hub `hub`'s accounts of
+/// the provider it defines as `slug`, for when this machine cannot tell
+/// that the provider the hub defines by that slug is the one it pinned an
+/// account of. Answers whether a pin went.
+pub fn drop_hub_provider_pin(
+    dir: &StateDir,
+    hub: &str,
+    slug: &str,
+) -> Result<bool, ProviderRenameError> {
+    let _edits = lock_provider_account_edits(dir)?;
+    let pinned = matches!(
+        try_read_provider_account_selections(dir)?.remove(slug),
+        Some(SavedSelection::Hub { hub: pinned, .. }) if pinned == hub
+    );
+    if pinned {
+        persist_saved_selection(dir, slug, &SavedSelection::default())?;
+        invalidate(Some(slug));
+        warn!(%hub, provider = %slug, "dropped the pin of the hub's account, as the hub may now define another provider by its slug");
+    }
+    Ok(pinned)
 }
 
 /// Finishes a provider rename a crash stopped, unless a change holds the

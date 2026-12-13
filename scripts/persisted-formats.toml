@@ -108,6 +108,19 @@ const = "HUB_LEASES_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "link-hub-follows"
+path = "caudra-serve/src/link/hub_leases/follows.rs"
+const = "HUB_FOLLOWS_VERSION"
+# v1 is a node's link/hub-follows.json: for the hub that manages it and that
+# tenure, each name of a provider it defines and of a decision or embedding
+# endpoint it lends, with its origin, as the hub told last, the name this
+# machine keeps its state of each origin under, and the step under way. A
+# build without the file seeds it from the origins hub-provider-accounts.json
+# keeps. An older build refuses a newer file and opens no link store, so it
+# never writes over it.
+kind = "record"
+
+[[tracked]]
 name = "serve-nodes"
 path = "caudra-serve/src/link/registry.rs"
 const = "NODES_VERSION"

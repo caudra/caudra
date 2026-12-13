@@ -604,6 +604,36 @@ pub fn follow_hub_endpoint_rename<C: EndpointClass>(
     from: &str,
     to: &str,
 ) -> Result<bool, EndpointsError> {
+    let moved = move_hub_choice::<C>(state_dir, hub, from, Some(to))?;
+    if moved {
+        info!(class = C::CLASS, %hub, %from, %to, "followed the hub's rename of the endpoint in use");
+    }
+    Ok(moved)
+}
+
+/// Drops a choice of the hub `hub`'s endpoint `name`, for when this
+/// machine cannot tell that the endpoint the hub lends by that name is the
+/// one it chose, so nothing calls another in its place. Answers whether a
+/// choice went.
+pub fn drop_hub_endpoint_choice<C: EndpointClass>(
+    state_dir: &StateDir,
+    hub: &str,
+    name: &str,
+) -> Result<bool, EndpointsError> {
+    let dropped = move_hub_choice::<C>(state_dir, hub, name, None)?;
+    if dropped {
+        warn!(class = C::CLASS, %hub, endpoint = %name, "dropped the choice of the hub's endpoint, which may now be another under the same name");
+    }
+    Ok(dropped)
+}
+
+/// Makes a choice of the hub `hub`'s `from` one of its `to`, or none.
+fn move_hub_choice<C: EndpointClass>(
+    state_dir: &StateDir,
+    hub: &str,
+    from: &str,
+    to: Option<&str>,
+) -> Result<bool, EndpointsError> {
     let _locked = lock(state_dir, Locking::BestEffort)?;
     let chosen = EndpointSelection::Hub {
         hub: hub.to_owned(),
@@ -612,17 +642,16 @@ pub fn follow_hub_endpoint_rename<C: EndpointClass>(
     if active_row::<C>(state_dir)? != Some(chosen) {
         return Ok(false);
     }
-    let selection = EndpointSelection::Hub {
+    let selection = to.map(|to| EndpointSelection::Hub {
         hub: hub.to_owned(),
         name: to.to_owned(),
-    };
+    });
     C::ACTIVE
-        .persist_selection(state_dir, Some(&selection))
+        .persist_selection(state_dir, selection.as_ref())
         .map_err(|source| EndpointsError::ActiveRow {
             class: C::CLASS,
             source,
         })?;
-    info!(class = C::CLASS, %hub, %from, %to, "followed the hub's rename of the endpoint in use");
     Ok(true)
 }
 
@@ -2241,6 +2270,24 @@ mod tests {
 
         assert_eq!(moved, chosen != expected);
         assert!(!again);
+        assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.selection(&dir), expected);
+    }
+
+    #[test_case(Some(EndpointSelection::Hub { hub: HUB.into(), name: TUNNEL.into() }), None ; "the_hubs_in_use")]
+    #[test_case(Some(EndpointSelection::Hub { hub: OTHER_HUB.into(), name: TUNNEL.into() }), Some(EndpointSelection::Hub { hub: OTHER_HUB.into(), name: TUNNEL.into() }) ; "another_hubs")]
+    #[test_case(Some(EndpointSelection::Own(TUNNEL.into())), Some(EndpointSelection::Own(TUNNEL.into())) ; "the_nodes_own")]
+    fn a_dropped_hub_choice_leaves_every_other_choice(
+        chosen: Option<EndpointSelection>,
+        expected: Option<EndpointSelection>,
+    ) {
+        let (_tmp, dir) = state_dir();
+        ACTIVE_EMBEDDING_ENDPOINT
+            .persist_selection(&dir, chosen.as_ref())
+            .unwrap();
+
+        let dropped = drop_hub_endpoint_choice::<EmbeddingEndpoints>(&dir, HUB, TUNNEL).unwrap();
+
+        assert_eq!(dropped, chosen != expected);
         assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.selection(&dir), expected);
     }
 

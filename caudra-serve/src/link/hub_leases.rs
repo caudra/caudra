@@ -10,13 +10,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use caudra_agent::named_endpoints::{
-    DecisionEndpoints, EmbeddingEndpoints, follow_hub_endpoint_rename,
-};
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::ModelClass as EndpointClass;
@@ -37,7 +34,6 @@ use caudra_providers::provider_accounts::hub::{
     names_own_provider,
 };
 use caudra_providers::provider_accounts::{follow_hub_rename, invalidate, lent_slot_name};
-use caudra_providers::provider_rename::follow_hub_provider_rename;
 use caudra_storage::StateDir;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::id::{Node, canonical_id};
@@ -49,12 +45,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::watch;
 
+use self::follows::{Followed, Follows, InState, Kind, Named};
 use self::mcp::{McpFrom, McpScreen};
 use self::variables::VariablesFrom;
 use super::hub_provider_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired};
 use super::hub_providers::{received, references};
 use crate::manage::Managers;
 
+mod follows;
 mod mcp;
 mod variables;
 
@@ -485,8 +483,7 @@ impl Leasing {
 
 pub(crate) struct HubLeases {
     file: PrivateFile,
-    /// The state whose choice of a model endpoint follows the hub's renames.
-    state: StateDir,
+    follows: Arc<Follows>,
     managers: Managers,
     leasing: Mutex<Leasing>,
     mcp_changed: watch::Sender<()>,
@@ -582,9 +579,23 @@ impl HubLeases {
             None
         });
         assigned.retain(|hub, told| current.as_ref() == Some(&(hub.clone(), told.tenure.clone())));
+        let follows = Follows::open(
+            root,
+            Arc::clone(&managers),
+            Arc::new(InState(state_of(root))),
+            || {
+                assigned
+                    .iter()
+                    .map(|(hub, told)| {
+                        let named = named(&told.providers, &told.endpoints);
+                        (hub.clone(), Followed::new(told.tenure.clone(), named))
+                    })
+                    .collect()
+            },
+        )?;
         Ok(Self {
             file,
-            state: StateDir::from_path(root.to_path_buf()),
+            follows,
             managers,
             leasing: Mutex::new(Leasing {
                 assigned,
@@ -716,7 +727,7 @@ impl HubLeases {
         let (taken, refused) = screen(defined);
         let (lent, refused_endpoints) = screen_endpoints(endpoints);
         let mcp = McpScreen::of(mcp);
-        let (providers, control, asking, answer, renames, provider_renames, endpoint_renames) = {
+        let (providers, control, asking, answer, renames) = {
             let mut leasing = self.leasing();
             let mcp_before = leasing.mcp_servers().to_vec();
             let tenure = self
@@ -794,7 +805,7 @@ impl HubLeases {
                     .any(|(class, name, _)| class == provider && name == provider_account)
             };
             let renames = leasing.renames(hub, tenure.as_ref(), &provider_accounts);
-            let endpoint_renames = leasing.endpoint_renames(hub, tenure.as_ref(), &all);
+            leasing.endpoint_renames(hub, tenure.as_ref(), &all);
             let endpoint_origins: BTreeMap<ModelClass, BTreeMap<String, String>> = ModelClass::ALL
                 .into_iter()
                 .map(|class| (class, HubEndpoint::origins(&all, class)))
@@ -858,6 +869,10 @@ impl HubLeases {
                     }) || provider_renames.iter().any(|(_, to)| to == provider)
                 })
                 .collect();
+            if let Some(tenure) = &tenure {
+                self.follows
+                    .told(hub, tenure, named(&defined_origins, &endpoint_origins));
+            }
             match &tenure {
                 Some(tenure) if !provider_accounts.is_empty() || !endpoint_origins.is_empty() => {
                     leasing.assigned.insert(
@@ -897,12 +912,9 @@ impl HubLeases {
                 asking,
                 answer,
                 renames,
-                provider_renames,
-                endpoint_renames,
             )
         };
-        refresh_pools_following(provider_renames, renames, providers);
-        follow_endpoint_renames(&self.state, hub, endpoint_renames);
+        refresh_pools_following(renames, providers);
         let Some(control) = control else {
             return;
         };
@@ -1405,17 +1417,12 @@ fn millis(duration: Duration) -> u64 {
 /// thread since it reads storage, and with or without a runtime, as a
 /// link's end may come while the runtime stops.
 fn refresh_pools(providers: HashSet<String>) {
-    refresh_pools_following(Vec::new(), Vec::new(), providers);
+    refresh_pools_following(Vec::new(), providers);
 }
 
-/// Follows each of `provider_renames`, `(from, to)` of a provider the hub
-/// defines, then each of `renames` on this node, then makes `providers`'
-/// pools read what the hub lends again, off the caller's thread.
-fn refresh_pools_following(
-    provider_renames: Vec<(String, String)>,
-    renames: Vec<HubRename>,
-    mut providers: HashSet<String>,
-) {
+/// Follows each of `renames` on this node, then makes `providers`' pools
+/// read what the hub lends again, off the caller's thread.
+fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<String>) {
     providers.retain(|provider| ModelClass::of(provider).is_none());
     if providers.is_empty() {
         return;
@@ -1423,9 +1430,6 @@ fn refresh_pools_following(
     let spawned = thread::Builder::new()
         .name(REFRESH_THREAD.to_owned())
         .spawn(move || {
-            for (from, to) in &provider_renames {
-                follow_hub_provider_rename(from, to);
-            }
             for rename in &renames {
                 follow_hub_rename(rename);
             }
@@ -1438,38 +1442,41 @@ fn refresh_pools_following(
     }
 }
 
-/// Follows each of `renames`, `(class, from, to)` of a model endpoint `hub`
-/// lends, in the choice of the endpoint in use that `state` keeps, off the
-/// caller's thread since it writes storage.
-fn follow_endpoint_renames(
-    state: &StateDir,
-    hub: &str,
-    renames: Vec<(ModelClass, String, String)>,
-) {
-    if renames.is_empty() {
-        return;
-    }
-    let (state, hub) = (state.clone(), hub.to_owned());
-    let spawned = thread::Builder::new()
-        .name(REFRESH_THREAD.to_owned())
-        .spawn(move || {
-            for (class, from, to) in renames {
-                let followed = match class {
-                    ModelClass::Decisions => {
-                        follow_hub_endpoint_rename::<DecisionEndpoints>(&state, &hub, &from, &to)
-                    }
-                    ModelClass::Embeddings => {
-                        follow_hub_endpoint_rename::<EmbeddingEndpoints>(&state, &hub, &from, &to)
-                    }
-                };
-                if let Err(error) = followed {
-                    tracing::warn!(%hub, class = class.as_str(), %from, %to, %error, "could not follow a hub's rename of the model endpoint in use");
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "could not follow a hub's rename of a model endpoint");
-    }
+/// The state of this process when its persistent root is `root`, with its
+/// volatile root, else `root` alone.
+fn state_of(root: &Path) -> StateDir {
+    StateDir::resolve()
+        .ok()
+        .filter(|state| {
+            state
+                .persistent_path()
+                .canonicalize()
+                .is_ok_and(|persistent| persistent == root)
+        })
+        .unwrap_or_else(|| StateDir::from_path(root.to_path_buf()))
+}
+
+/// Each of `providers`, the origin of each provider a hub defines by slug,
+/// and `endpoints`, the origin of each model endpoint it lends by class and
+/// name, as what to follow the renames of.
+fn named(
+    providers: &BTreeMap<String, String>,
+    endpoints: &BTreeMap<ModelClass, BTreeMap<String, String>>,
+) -> BTreeMap<Kind, Vec<Named>> {
+    let named = |origins: &BTreeMap<String, String>| {
+        origins
+            .iter()
+            .map(|(name, origin)| Named {
+                name: name.clone(),
+                origin: origin.clone(),
+            })
+            .collect()
+    };
+    endpoints
+        .iter()
+        .map(|(class, origins)| (Kind::from(*class), named(origins)))
+        .chain([(Kind::Providers, named(providers))])
+        .collect()
 }
 
 /// The providers among `defined` this node takes from its managing hub,
@@ -1906,7 +1913,6 @@ mod tests {
     use crate::link::hub_providers::tests::{
         NINFER, NINFER_EFFORTS, NINFER_MODEL, NINFER_OUTPUT, NINFER_WINDOW, ninfer, told,
     };
-    use crate::link::tests::eventually;
     use crate::manage::Managers;
     use crate::test_server::private_dir;
 
@@ -1948,7 +1954,6 @@ mod tests {
     /// The name of an endpoint of the node's own that a hub renames one of
     /// its own to, which no other test in the run defines.
     const TAKEN: &str = "taken-tunnel";
-    const NEVER_FOLLOWED: &str = "the node never followed the hub's rename";
     /// Slugs of a provider the hub renames, which no other test in the run
     /// defines, as a followed rename lands in the run's shared state.
     const MOVED_FROM: &str = "hub-box";
@@ -2133,7 +2138,7 @@ mod tests {
         }
     }
 
-    fn pin(id: &str) -> HubPin {
+    pub(super) fn pin(id: &str) -> HubPin {
         HubPin {
             id: id.to_owned(),
             url: HUB_ADDRESS.to_owned(),
@@ -2906,13 +2911,9 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         );
-        if follows {
-            eventually(NEVER_FOLLOWED, || {
-                node.chosen(class) == Some(node.hubs(MOVED_TO))
-            });
-        } else {
-            assert_eq!(node.chosen(class), Some(node.hubs(LENT)));
-        }
+        assert_eq!(node.leases.follows.run(), None);
+        let chosen = if follows { MOVED_TO } else { LENT };
+        assert_eq!(node.chosen(class), Some(node.hubs(chosen)));
     }
 
     /// The origins of the endpoints the hub lent outlast the process, so a
@@ -2982,9 +2983,8 @@ mod tests {
 
         node.told_endpoints(vec![lent_as(class, TAKEN, LENT)]);
 
-        eventually(NEVER_FOLLOWED, || {
-            node.chosen(class) == Some(node.hubs(TAKEN))
-        });
+        assert_eq!(node.leases.follows.run(), None);
+        assert_eq!(node.chosen(class), Some(node.hubs(TAKEN)));
         assert!(node.leases.leasing().held.is_empty());
         let refused = node
             .leases
