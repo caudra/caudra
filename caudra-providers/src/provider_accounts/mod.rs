@@ -34,9 +34,9 @@ pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
     NextUp, PoolStatus, ProviderAccountKind, ProviderAccountOverrideError, ProviderAccountStatus,
     api_key_provider_account, fetch_provider_account_usage, fetch_quota, follow_hub_rename,
-    invalidate, lend_only_here, lent_slot_name, listed_providers, oauth_provider_account,
-    parse_provider_account_override, parse_provider_account_overrides, pool_status,
-    provider_account_providers, report_reading_to_hub, require_provider_account,
+    implicit_provider_account, invalidate, lend_only_here, lent_slot_name, listed_providers,
+    oauth_provider_account, parse_provider_account_override, parse_provider_account_overrides,
+    pool_status, provider_account_providers, report_reading_to_hub, require_provider_account,
     select_provider_account, set_process_selection,
 };
 pub use resolved::{CredentialSource, ProviderAccountSecret, ResolvedProviderAccount};

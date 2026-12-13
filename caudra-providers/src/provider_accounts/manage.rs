@@ -23,8 +23,7 @@ use caudra_storage::provider_accounts::{
     delete_provider_account_health, end_provider_account_rename, load_provider_account,
     lock_provider_account_edits, pending_provider_account_rename,
     persist_provider_account_selection, persist_saved_selection, read_provider_account_selection,
-    rename_provider_account_history, try_lock_provider_account_edits,
-    try_read_provider_account_selections,
+    try_lock_provider_account_edits, try_read_provider_account_selections,
 };
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
@@ -36,6 +35,7 @@ use super::registry::{
     listed_providers, pool_status,
 };
 use crate::AgentError;
+use crate::endpoint_usage::rename_account_history;
 
 const REVISION_SEPARATOR: &[u8] = &[0];
 
@@ -627,7 +627,7 @@ pub fn rename_provider_account(
         locking,
         from,
         to,
-        rename_provider_account_history,
+        rename_account_history,
     )
 }
 
@@ -722,7 +722,7 @@ pub(crate) fn finish_stopped_rename(dir: &StateDir, provider: &str) {
                 &mut file,
                 Locking::BestEffort,
                 &pending,
-                rename_provider_account_history,
+                rename_account_history,
             )
         });
     if let Err(error) = finished {

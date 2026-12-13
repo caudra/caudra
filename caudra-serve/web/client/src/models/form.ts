@@ -1,5 +1,5 @@
 import { Refused } from "@/lib/api"
-import type { ClassReply, Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested } from "@/models/api"
+import type { ClassReply, Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested, UsageProvider } from "@/models/api"
 import type { Applies } from "@/settings/api"
 
 const STALE_STATUS = 412
@@ -65,6 +65,10 @@ export const KEY_FOR_NEW_ADDRESS = "Enter the key for this address, or check tha
 export const CONSENT_NEEDED = "Check this box to use an http:// address on another machine."
 export const STALE_MODELS = "This node's models changed since this page read them, so nothing was saved. The page now shows them as they are."
 export const STALE_FORM = "This node's models changed after this form opened, so nothing was saved. Reload to see the latest."
+export const USAGE_PROVIDER_LABEL = "Count usage under"
+export const USAGE_PROVIDER_HINT = "Usage lists this model's spend under the provider and adds it to the provider's total. Automatic uses the preset's provider, else the one at the same address."
+const UNGROUPED_NAME = "Model endpoints"
+const BY_ADDRESS = "by address"
 
 /** Where a test stands: running, answered, or refused before it reached the endpoint. */
 export type TestState = { state: "testing" } | { state: "done"; tested: Tested } | { state: "refused"; message: string }
@@ -80,6 +84,8 @@ export interface EndpointFields {
   allowHttp: boolean
   /** Saves it with no key, deleting the saved one. */
   keyless: boolean
+  /** The provider its spend counts under, empty to infer it. */
+  usageProvider: string
 }
 
 /** What the form edits: a new endpoint from `preset`, or none for a custom one, or the saved `endpoint`. */
@@ -152,7 +158,7 @@ export function freeName(base: string, taken: readonly string[]): string {
 export function fieldsOf(target: FormTarget, taken: readonly string[], protocols: readonly string[]): EndpointFields {
   if (target.kind === "edit") {
     const { endpoint } = target
-    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: false }
+    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: false, usageProvider: endpoint.usage_provider ?? "" }
   }
   const { preset } = target
   return {
@@ -164,6 +170,7 @@ export function fieldsOf(target: FormTarget, taken: readonly string[], protocols
     key: "",
     allowHttp: false,
     keyless: false,
+    usageProvider: "",
   }
 }
 
@@ -211,7 +218,8 @@ export function asksDimensions(kind: ModelClass, target: FormTarget, presets: re
   return kind === "embeddings" && (presetOf(target, presets)?.dimensions ?? true)
 }
 
-export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[]): EndpointDraft {
+/** `countsUsage` says the node takes `usage_provider`: it then always gets one, `null` for Automatic, so a draft never keeps a provider the form cleared. An older node refuses the field. */
+export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[], countsUsage: boolean): EndpointDraft {
   const preset = presetOf(target, presets)
   const width = fields.dimensions.trim()
   return {
@@ -222,7 +230,23 @@ export function draftOf(fields: EndpointFields, target: FormTarget, kind: ModelC
     ...(needsConsent(fields.baseUrl) && { allow_http: fields.allowHttp }),
     ...(takesKey(fields.protocol) && (fields.keyless ? { keyless: true } : fields.key.trim() !== "" && { api_key: fields.key.trim() })),
     ...(target.kind === "new" && preset !== null && { preset: preset.name }),
+    ...(countsUsage && { usage_provider: fields.usageProvider === "" ? null : fields.usageProvider }),
   }
+}
+
+/** The provider `fields` count their spend under when they name none: the preset's at its address, else the one the
+ * node found for the saved address, null for none. Undefined at an address the node has not seen. */
+export function defaultUsageProvider(fields: EndpointFields, target: FormTarget, presets: readonly Preset[]): string | null | undefined {
+  const preset = presetOf(target, presets)
+  if (preset !== null && sameUrl(fields.baseUrl, preset.base_url)) return preset.usage_provider ?? null
+  if (target.kind === "edit" && target.endpoint.base_url !== null && sameUrl(fields.baseUrl, target.endpoint.base_url)) return target.endpoint.default_usage_provider ?? null
+  return undefined
+}
+
+/** The automatic choice, naming the provider it picks. */
+export function automaticUsageProvider(slug: string | null | undefined, providers: readonly UsageProvider[]): string {
+  const picked = slug === undefined ? BY_ADDRESS : slug === null ? UNGROUPED_NAME : (providers.find((provider) => provider.slug === slug)?.name ?? slug)
+  return `Automatic (${picked})`
 }
 
 /** Whether `fields` move a saved endpoint that has a key to another address, where that key never goes. */

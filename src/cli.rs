@@ -29,6 +29,7 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::usage_merge::UsageSubject;
 use caudra_storage::version::UpdateChannel;
 use caudra_ui::SessionAddress;
 
@@ -672,6 +673,11 @@ pub enum Command {
     Storage {
         #[command(subcommand)]
         action: StorageAction,
+    },
+    /// Move recorded usage from an old provider, account, or model endpoint name to a current one
+    Usage {
+        #[command(subcommand)]
+        action: UsageAction,
     },
     #[command(about = "Manage decision endpoints and inspect the opt-in decision-engine log")]
     Decisions {
@@ -2071,6 +2077,45 @@ pub enum StorageAction {
     },
 }
 
+#[derive(Subcommand)]
+pub enum UsageAction {
+    /// Move the usage recorded under one name into another's, such as the
+    /// history a rename left under the old name. A name is PROVIDER,
+    /// PROVIDER:ACCOUNT, or decisions:NAME, embeddings:NAME or images:NAME.
+    /// Shows what would move and asks first, and backs up every row it
+    /// changes
+    Merge {
+        /// The name the usage is recorded under
+        from: UsageSubject,
+        /// The name to move it to, of the same kind
+        into: UsageSubject,
+        /// Move only the usage of models this glob matches, such as `claude-*`
+        #[arg(long, value_name = "GLOB")]
+        model: Option<String>,
+        /// Show what would move without changing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Merge without asking
+        #[arg(long)]
+        yes: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put back every row a merge changed, from the backup the merge printed
+    Undo {
+        /// The backup's name, or its path in the usage merge backups directory
+        backup: PathBuf,
+        /// Undo without asking
+        #[arg(long)]
+        yes: bool,
+        /// Undo even though usage recorded since changed the rows the merge
+        /// moved, losing that usage
+        #[arg(long)]
+        force: bool,
+    },
+}
+
 /// How `storage usage` folds the hourly ledger rows together.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageGrouping {
@@ -2308,6 +2353,7 @@ mod tests {
     const MODELS_NOT_PARSED: &str = "expected the models subcommand";
     const TRIM_NOT_PARSED: &str = "expected the storage trim subcommand";
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
+    const USAGE_MERGE_NOT_PARSED: &str = "expected the usage merge subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
     const NODE_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
     const LEGACY_NODE_ID: &str = "-AECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
@@ -3369,6 +3415,34 @@ mod tests {
             panic!("{SNAPSHOTS_NOT_PARSED}");
         };
         assert_eq!(records, expected);
+    }
+
+    #[test_case(&["anthropic:default", "anthropic:anthropic"], None; "accounts")]
+    #[test_case(&["decisions:decision", "decisions:qwen", "--model", "qwen*"], Some("qwen*"); "some_models_of_an_endpoint")]
+    fn usage_merge_reads_its_names(args: &[&str], expected_model: Option<&str>) {
+        let cli = Cli::try_parse_from(
+            ["caudra", "usage", "merge"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        let Some(Command::Usage {
+            action: UsageAction::Merge {
+                from, into, model, ..
+            },
+        }) = cli.command
+        else {
+            panic!("{USAGE_MERGE_NOT_PARSED}");
+        };
+        assert_eq!(from.to_string(), args[0]);
+        assert_eq!(into.to_string(), args[1]);
+        assert_eq!(model.as_deref(), expected_model);
+    }
+
+    #[test_case("decisions"; "a_bare_class")]
+    #[test_case("anthropic:"; "no_account")]
+    fn usage_merge_refuses_a_name_it_cannot_read(from: &str) {
+        assert!(Cli::try_parse_from(["caudra", "usage", "merge", from, "anthropic"]).is_err());
     }
 
     #[test]

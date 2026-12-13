@@ -255,6 +255,7 @@ impl EndpointDraft {
                 api_key_env: None,
                 allow_http: None,
                 images: None,
+                usage_provider: None,
             }),
         )
     }
@@ -269,6 +270,7 @@ impl EndpointDraft {
                 dimensions: None,
                 api_key_env: None,
                 allow_http: None,
+                usage_provider: None,
             }),
         )
     }

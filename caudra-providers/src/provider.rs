@@ -14,6 +14,7 @@ use tracing::{debug, warn};
 use caudra_config::ModelPolicy;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_storage::StateDir;
+use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
 
 use crate::manifest::{ManifestRegistry, ProviderManifest};
@@ -54,6 +55,8 @@ const NO_FALLBACK_NOTE: &str = "no models listed";
 const NO_WIRE_BODY: &str = "this provider does not describe its wire body";
 const POST: &str = "POST";
 const SETUP_THINKING_EFFORT: &str = "medium";
+/// What usage views call the row of endpoints that count under no provider.
+pub const UNGROUPED_NAME: &str = "Model endpoints";
 /// Anthropic's default `ephemeral` breakpoint lifetime, the only one Caudra sets.
 const EPHEMERAL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// The providers Caudra takes a model from, in order, when the user named none.
@@ -644,15 +647,43 @@ pub fn provider_display_name(slug: &str, config: &ProvidersConfig) -> String {
     if let Some(name) = config.get(slug).and_then(|def| def.display_name.as_ref()) {
         return name.clone();
     }
+    known_display_name(slug).unwrap_or_else(|| slug.to_owned())
+}
+
+/// Whether `slug` names a provider `config` defines, or a built-in, dynamic
+/// or catalog one.
+pub fn provider_known(slug: &str, config: &ProvidersConfig) -> bool {
+    config.get(slug).is_some() || known_display_name(slug).is_some()
+}
+
+fn known_display_name(slug: &str) -> Option<String> {
     if let Ok(kind) = ProviderKind::from_str(slug) {
-        return kind.display_name().to_owned();
+        return Some(kind.display_name().to_owned());
     }
-    if let Some(name) = dynamic::display_name(slug) {
-        return name.to_owned();
-    }
-    catalog::catalog_display_name(slug)
+    dynamic::display_name(slug)
+        .map(str::to_owned)
+        .or_else(|| catalog::catalog_display_name(slug))
         .or_else(|| builtin_provider(slug).map(|builtin| builtin.display_name.to_owned()))
-        .unwrap_or_else(|| slug.to_owned())
+}
+
+/// The name usage views show spend filed under `provider` by: a named
+/// endpoint's by its name and class, the row of endpoints that count under
+/// no provider as such, a provider's by [`provider_display_name`].
+pub fn usage_provider_name(provider: &str, config: &ProvidersConfig) -> String {
+    if provider == UNGROUPED {
+        return UNGROUPED_NAME.to_owned();
+    }
+    endpoint_label(provider).unwrap_or_else(|| provider_display_name(provider, config))
+}
+
+/// How usage views name a `provider/model` row: an endpoint's model after
+/// the endpoint, such as `ninfer (decision model) · decision-1`, any other
+/// as it is.
+pub fn usage_model_name(model: &str) -> String {
+    model
+        .split_once('/')
+        .and_then(|(provider, model)| Some(format!("{} · {model}", endpoint_label(provider)?)))
+        .unwrap_or_else(|| model.to_owned())
 }
 
 /// The curated default for `purpose` of each signed-in provider in [`PROVIDER_PRIORITY`] that

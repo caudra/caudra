@@ -2418,6 +2418,16 @@ version = 5
 # typesafe and copilot's `microsoft-decision` models.
 # images = <boolean>
 
+# Slug of the provider whose usage this endpoint's spend counts under. Usage
+# views list the endpoint beneath that provider, and the provider's total
+# includes it. A slug that names no built-in or configured provider logs a
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
+# Type: string. Default: the provider of the preset at the same address, else a
+# provider in this file whose `base_url` has the same host and port.
+# usage_provider = <string>
+
 # [embeddings.my-embeddings]
 # One embedding endpoint, named my-embeddings here. Configuring it is the
 # consent to send text to it, and `caudra embeddings use` makes it the active
@@ -2459,6 +2469,16 @@ version = 5
 # Type: boolean.
 # allow_http = false
 
+# Slug of the provider whose usage this endpoint's spend counts under. Usage
+# views list the endpoint beneath that provider, and the provider's total
+# includes it. A slug that names no built-in or configured provider logs a
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
+# Type: string. Default: the provider of the preset at the same address, else a
+# provider in this file whose `base_url` has the same host and port.
+# usage_provider = <string>
+
 # [images.my-images]
 # One image endpoint, named my-images here. Its models show on the Images page
 # of `/model` as `my-images/MODEL`.
@@ -2488,6 +2508,16 @@ version = 5
 # first.
 # Type: string[]. Default: unset.
 # models = <string[]>
+
+# Slug of the provider whose usage this endpoint's spend counts under. Usage
+# views list the endpoint beneath that provider, and the provider's total
+# includes it. A slug that names no built-in or configured provider logs a
+# warning, and the endpoint then counts under no provider. A hub lends an
+# endpoint without it, because the slug may name no provider on the node that
+# borrows it, so that node infers the provider from its own.
+# Type: string. Default: the provider of the preset at the same address, else a
+# provider in this file whose `base_url` has the same host and port.
+# usage_provider = <string>
 
 # [switching]
 # Lets Auto move a conversation to another provider's subscription when its own

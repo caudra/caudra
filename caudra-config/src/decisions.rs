@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
-use crate::named_endpoint::{self, ApiKey, INVALID_BASE_URL_MESSAGE, is_env_name, resolve_api_key};
+use crate::named_endpoint::{
+    self, ApiKey, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
+    resolve_api_key,
+};
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -66,6 +69,8 @@ pub struct DecisionPreset {
     pub api_key_env: Option<&'static str>,
     /// Where to get a key for it.
     pub key_url: Option<&'static str>,
+    /// The provider whose usage the endpoint's spend counts under.
+    pub usage_provider: Option<&'static str>,
 }
 
 pub static DECISION_PRESETS: [DecisionPreset; 5] = [
@@ -77,6 +82,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         model: DEFAULT_MODEL,
         api_key_env: Some(DEFAULT_API_KEY_ENV),
         key_url: Some("https://console.typesafe.ai"),
+        usage_provider: None,
     },
     DecisionPreset {
         name: "openai",
@@ -86,6 +92,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         model: OPENAI_DEFAULT_MODEL,
         api_key_env: Some(OPENAI_DEFAULT_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
+        usage_provider: Some("openai"),
     },
     DecisionPreset {
         name: "google",
@@ -95,6 +102,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         model: GOOGLE_DEFAULT_MODEL,
         api_key_env: Some(GOOGLE_DEFAULT_API_KEY_ENV),
         key_url: Some("https://aistudio.google.com/apikey"),
+        usage_provider: Some("google"),
     },
     DecisionPreset {
         name: COPILOT_PRESET,
@@ -104,6 +112,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         model: COPILOT_DEFAULT_MODEL,
         api_key_env: None,
         key_url: None,
+        usage_provider: Some(COPILOT_PRESET),
     },
     DecisionPreset {
         name: COPILOT_ENTERPRISE_PRESET,
@@ -113,12 +122,37 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         model: COPILOT_DEFAULT_MODEL,
         api_key_env: None,
         key_url: None,
+        usage_provider: Some(COPILOT_ENTERPRISE_PRESET),
     },
 ];
 
 impl DecisionPreset {
     pub fn find(name: &str) -> Option<&'static Self> {
         DECISION_PRESETS.iter().find(|preset| preset.name == name)
+    }
+
+    /// The preset whose server an endpoint speaking `protocol` at
+    /// `base_url` reaches: a Copilot one by the account its host signs in
+    /// with, any other by its address.
+    pub fn serving(protocol: &DecisionProtocol, base_url: &str) -> Option<&'static Self> {
+        if *protocol == DecisionProtocol::Copilot {
+            let url = Url::parse(base_url.trim()).ok()?;
+            return Self::find(match copilot_host(&url)? {
+                CopilotHost::Public => COPILOT_PRESET,
+                CopilotHost::Enterprise(_) => COPILOT_ENTERPRISE_PRESET,
+            });
+        }
+        let destination = Destination {
+            protocol: protocol.as_str(),
+            base_url,
+        };
+        DECISION_PRESETS.iter().find(|preset| {
+            Destination {
+                protocol: preset.protocol.as_str(),
+                base_url: preset.base_url,
+            }
+            .same_as(&destination)
+        })
     }
 
     pub fn def(&self) -> DecisionEndpointDef {
@@ -129,6 +163,7 @@ impl DecisionPreset {
             api_key_env: self.api_key_env.map(Into::into),
             allow_http: None,
             images: None,
+            usage_provider: None,
         }
     }
 }
@@ -814,6 +849,7 @@ impl RawDecisionsConfig {
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
             images: None,
+            usage_provider: None,
         };
         Some(DecisionsConfigError::LegacyEndpointKeys {
             keys: keys.join(", "),
@@ -992,6 +1028,8 @@ pub struct DecisionEndpointDef {
     pub allow_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_provider: Option<String>,
 }
 
 impl DecisionEndpointDef {
@@ -1126,6 +1164,7 @@ impl DecisionEndpoint {
             description: "Whether features such as `browser` may send screenshots to this endpoint. `false` keeps it to text. TypeSafe and Copilot's `microsoft-decision` models take text only and refuse `true`.",
             ..ConfigField::GLOBAL
         },
+        USAGE_PROVIDER_FIELD,
     ];
 
     /// An endpoint with the protocol's default model and no credential source.
@@ -1325,6 +1364,7 @@ mod tests {
             api_key_env: None,
             allow_http: allow_http.then_some(true),
             images: None,
+            usage_provider: None,
         }
     }
 
@@ -2140,5 +2180,23 @@ mod tests {
             toml::from_str::<RawConfig>(&format!("[decisions]\nendpoint = '{LOCAL_ENDPOINT}'"))
                 .unwrap_err();
         assert!(error.to_string().contains(REMOVED_ENDPOINT_MESSAGE));
+    }
+
+    #[test_case(DecisionProtocol::OpenAI, "https://api.openai.com/v1/", Some("openai") ; "openai")]
+    #[test_case(DecisionProtocol::Google, "https://generativelanguage.googleapis.com/v1beta", Some("google") ; "google")]
+    #[test_case(DecisionProtocol::Copilot, COPILOT_BASE_URL, Some(COPILOT_PRESET) ; "copilot")]
+    #[test_case(DecisionProtocol::Copilot, "https://copilot-api.example.com", Some(COPILOT_ENTERPRISE_PRESET) ; "copilot_enterprise")]
+    #[test_case(DecisionProtocol::TypeSafe, "https://api.typesafe.ai", None ; "typesafe_has_no_provider")]
+    #[test_case(DecisionProtocol::OpenAI, "http://127.0.0.1:8080/v1", None ; "own_server")]
+    #[test_case(DecisionProtocol::Google, "https://api.openai.com/v1", None ; "other_protocol")]
+    fn a_preset_names_the_provider_its_spend_counts_under(
+        protocol: DecisionProtocol,
+        base_url: &str,
+        provider: Option<&str>,
+    ) {
+        assert_eq!(
+            DecisionPreset::serving(&protocol, base_url).and_then(|preset| preset.usage_provider),
+            provider
+        );
     }
 }

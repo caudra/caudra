@@ -31,6 +31,7 @@ use caudra_storage::auth::{
 };
 use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
+use caudra_storage::endpoint_usage::{UsageClass, rename_endpoint_usage};
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
@@ -88,6 +89,12 @@ pub enum EndpointsError {
     LentRename { class: &'static str, name: String },
     #[error("what this hub lends nodes did not follow the rename: {0}")]
     Lending(String),
+    #[error("move the {class} endpoint's usage to its new name: {source}")]
+    Usage {
+        class: &'static str,
+        #[source]
+        source: StorageError,
+    },
     #[error("the record of a model endpoint rename under way: {0}")]
     Pending(#[source] StorageError),
     #[error(
@@ -139,6 +146,8 @@ pub trait EndpointClass {
     /// Whether a new endpoint becomes the one in use even while another is.
     const NEW_REPLACES_ACTIVE: bool;
     const MODEL_CLASS: ModelClass;
+    /// What the usage ledger files the class's spend under.
+    const USAGE_CLASS: UsageClass;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String>;
 
@@ -175,6 +184,7 @@ impl EndpointClass for DecisionEndpoints {
     const ACTIVE: ActiveEndpoint = ACTIVE_DECISION_ENDPOINT;
     const NEW_REPLACES_ACTIVE: bool = true;
     const MODEL_CLASS: ModelClass = ModelClass::Decisions;
+    const USAGE_CLASS: UsageClass = UsageClass::Decisions;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String> {
         def.resolve(name).map_err(|error| error.to_string())
@@ -245,6 +255,7 @@ impl EndpointClass for EmbeddingEndpoints {
     const ACTIVE: ActiveEndpoint = ACTIVE_EMBEDDING_ENDPOINT;
     const NEW_REPLACES_ACTIVE: bool = false;
     const MODEL_CLASS: ModelClass = ModelClass::Embeddings;
+    const USAGE_CLASS: UsageClass = UsageClass::Embeddings;
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String> {
         def.resolve(name).map_err(|error| error.to_string())
@@ -596,8 +607,10 @@ pub fn activate_lent<C: EndpointClass>(
 /// Follows the hub `hub`'s rename of the endpoint it lends from `from` to
 /// `to`: a choice of the hub's `from` becomes a choice of its `to`, which
 /// is used as any choice of the hub's is, and lapses the same way while
-/// this machine has one of its own named `to`. Answers whether the choice
-/// moved. A second call moves nothing.
+/// this machine has one of its own named `to`. The spend filed under `from`
+/// moves to `to` too, unless this machine has an endpoint of its own by
+/// either name, whose spend it may be. Answers whether the choice moved. A
+/// second call moves nothing.
 pub fn follow_hub_endpoint_rename<C: EndpointClass>(
     state_dir: &StateDir,
     hub: &str,
@@ -605,6 +618,11 @@ pub fn follow_hub_endpoint_rename<C: EndpointClass>(
     to: &str,
 ) -> Result<bool, EndpointsError> {
     let moved = move_hub_choice::<C>(state_dir, hub, from, Some(to))?;
+    let file = ProvidersFile::load()?;
+    let own = file.endpoints::<C::Def>();
+    if !own.contains_key(from) && !own.contains_key(to) {
+        move_usage::<C>(state_dir, from, to)?;
+    }
     if moved {
         info!(class = C::CLASS, %hub, %from, %to, "followed the hub's rename of the endpoint in use");
     }
@@ -625,6 +643,20 @@ pub fn drop_hub_endpoint_choice<C: EndpointClass>(
         warn!(class = C::CLASS, %hub, endpoint = %name, "dropped the choice of the hub's endpoint, which may now be another under the same name");
     }
     Ok(dropped)
+}
+
+/// Moves the spend filed under `C`'s endpoint `from` to `to`.
+fn move_usage<C: EndpointClass>(
+    state_dir: &StateDir,
+    from: &str,
+    to: &str,
+) -> Result<(), EndpointsError> {
+    rename_endpoint_usage(state_dir, C::USAGE_CLASS, from, to)
+        .map(drop)
+        .map_err(|source| EndpointsError::Usage {
+            class: C::CLASS,
+            source,
+        })
 }
 
 /// Makes a choice of the hub `hub`'s `from` one of its `to`, or none.
@@ -792,11 +824,12 @@ fn committed<T>(state_dir: &StateDir, file: &ProvidersFile, value: T) -> Committ
 }
 
 /// Renames this machine's own endpoint `from` to `to`: its table, where it
-/// stands in `providers.toml`, its saved key, and the active row while it
-/// names `from`. On a hub, what it lends nodes of `from` moves too, so they
-/// follow. With `expected`, refuses unless the endpoints are still at that
-/// revision. `to` is refused while this machine or the hub has an endpoint
-/// of the class by that name, as `from` is while the hub lends it.
+/// stands in `providers.toml`, its saved key, the spend filed under it, and
+/// the active row while it names `from`. On a hub, what it lends nodes of
+/// `from` moves too, so they follow. With `expected`, refuses unless the
+/// endpoints are still at that revision. `to` is refused while this machine
+/// or the hub has an endpoint of the class by that name, as `from` is while
+/// the hub lends it.
 ///
 /// A record of the rename on disk comes first and goes last, and each step
 /// between does nothing a second time, so the next edit or read of the
@@ -929,8 +962,8 @@ fn finish_rename(
 
 /// Runs each step of renaming `from` to `to` that is not done yet: the key
 /// saved under `to`, the table moved and saved, the active row moved, what
-/// a hub on this machine lends nodes of it moved, the key under `from`
-/// deleted, and the record last. The table moves only once
+/// a hub on this machine lends nodes of it moved, its spend moved, the key
+/// under `from` deleted, and the record last. The table moves only once
 /// `to` holds the key, so whatever reads `to` finds it. A failure before
 /// the table moved takes the rename back as if it never began; one after
 /// keeps the record and answers [`EndpointsError::PartlyRenamed`]. A record
@@ -983,6 +1016,7 @@ fn finish_rename_of<C: EndpointClass>(
             .follow_endpoint(state_dir, C::MODEL_CLASS, from, to)
             .map_err(|error| partly(EndpointsError::Lending(error.to_string())))?;
     }
+    move_usage::<C>(state_dir, from, to).map_err(partly)?;
     if keyed {
         C::delete_key(state_dir, from).map_err(|error| partly(credential::<C>(error)))?;
     }
@@ -1378,6 +1412,7 @@ mod tests {
         EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingPreset, EmbeddingProtocol,
     };
     use caudra_config::providers::ProvidersConfig;
+    use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1416,6 +1451,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
     }
 
@@ -2008,6 +2044,69 @@ mod tests {
             assert_eq!(stored(dir, TUNNEL).as_deref(), Some(STORED_KEY));
             assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.read(dir).as_deref(), Some(TUNNEL));
             assert_eq!(pending_endpoint_rename(dir).unwrap(), None);
+        });
+    }
+
+    /// One call's spend filed under the embedding endpoint `name`.
+    fn book(dir: &StateDir, name: &str) {
+        UsageLedger::open(dir)
+            .unwrap()
+            .record(&TurnUsage {
+                provider: EmbeddingEndpoints::USAGE_CLASS.usage_provider(name),
+                provider_account: String::new(),
+                model: OPENAI.into(),
+                cwd: String::new(),
+                purpose: LedgerPurpose::App,
+                input: 1,
+                output: 0,
+                cache_creation: 0,
+                cache_read: 0,
+                cost: None,
+                subscription: false,
+            })
+            .unwrap();
+    }
+
+    /// The endpoint names the ledger files spend under.
+    fn booked(dir: &StateDir) -> Vec<String> {
+        UsageLedger::open(dir)
+            .unwrap()
+            .buckets(None)
+            .unwrap()
+            .into_iter()
+            .map(|bucket| bucket.provider)
+            .collect()
+    }
+
+    fn filed(name: &str) -> Vec<String> {
+        vec![EmbeddingEndpoints::USAGE_CLASS.usage_provider(name)]
+    }
+
+    #[test]
+    fn a_rename_moves_the_spend_filed_under_the_old_name() {
+        in_own_config(|dir| {
+            two_endpoints(dir, true);
+            book(dir, TUNNEL);
+
+            renamed(dir, None, TUNNEL, RENAMED).unwrap();
+
+            assert_eq!(booked(dir), filed(RENAMED));
+        });
+    }
+
+    #[test_case(None, RENAMED ; "of_the_hubs_endpoint")]
+    #[test_case(Some(TUNNEL), TUNNEL ; "of_an_own_endpoint_by_the_old_name")]
+    #[test_case(Some(RENAMED), TUNNEL ; "onto_an_own_endpoint_by_the_new_name")]
+    fn a_hubs_rename_moves_only_the_spend_of_its_endpoint(own: Option<&str>, filed_under: &str) {
+        in_own_config(|dir| {
+            if let Some(name) = own {
+                save_endpoint(dir, name, tunnel(TUNNEL_BASE_URL), KeyInput::Keyless);
+            }
+            book(dir, TUNNEL);
+
+            follow_hub_endpoint_rename::<EmbeddingEndpoints>(dir, HUB, TUNNEL, RENAMED).unwrap();
+
+            assert_eq!(booked(dir), filed(filed_under));
         });
     }
 

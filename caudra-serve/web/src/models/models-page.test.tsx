@@ -7,7 +7,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
-import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type ModelsReply, type Preset } from "@/models/api"
+import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ModelsReply, type Preset } from "@/models/api"
 import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, nodesFollow, OFF, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-provider-accounts"
 import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-provider-accounts/node-models"
@@ -257,6 +257,29 @@ test("a test of an edited address asks for the key and never sends the saved one
 
   expect(testId("model-test-result")?.textContent).toBe(KEY_FOR_NEW_ADDRESS)
   expect(writes()).toEqual([])
+})
+
+const USAGE_PROVIDERS = [{ slug: "ninfer", name: "Ninfer 4090" }]
+const counted = (extra: Partial<Endpoint>): ModelsReply => ({ ...REPLY, usage_providers: USAGE_PROVIDERS, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, ...extra }] } })
+
+test.each([
+  ["an older node asks nothing", REPLY, undefined],
+  ["an inferred provider is named as automatic", counted({ default_usage_provider: "ninfer" }), "Automatic (Ninfer 4090)"],
+  ["a chosen provider shows by name", counted({ usage_provider: "ninfer", default_usage_provider: null }), "Ninfer 4090"],
+])("the form's usage provider: %s", async (_, reply, shown) => {
+  await mount(undefined, OPERATIONS, () => reply)
+  await menuAction(card("local"), "model-edit")
+
+  expect(testId("model-usage-provider")?.textContent).toBe(shown)
+})
+
+test("an edit keeps the provider the endpoint's usage counts under", async () => {
+  const { writes } = await mount(({ path }) => (path === endpointPath(GPU, "embeddings", "local") ? Response.json({ revision: "rev-2", added: false, active: true, applies: "now" }) : undefined), OPERATIONS, () => counted({ usage_provider: "ninfer" }))
+
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-save"))
+
+  expect(writes().map(({ body }) => (body as EndpointDraft).usage_provider)).toEqual(["ninfer"])
 })
 
 /** Mounts the page so the first save of `local` finds the models already at `changed`, refused as stale. */

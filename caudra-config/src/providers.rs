@@ -7,7 +7,7 @@ use std::process;
 use std::str::FromStr;
 use std::sync::{Mutex, PoisonError};
 
-use serde::de::{DeserializeOwned, Error as _, MapAccess, Visitor};
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -15,6 +15,7 @@ use toml::de::Error as TomlError;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
+use caudra_storage::endpoint_usage::ENDPOINT_SEPARATOR;
 use caudra_storage::paths;
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::thinking::ReasoningOptions;
@@ -85,6 +86,7 @@ const EMBEDDINGS_PROVIDER_REFUSED: &str = "version 2 keeps embedding endpoints u
 const ACCOUNTS_WHY: &str = "a provider's credentials are now called accounts";
 /// What version 4 called a provider's `accounts`.
 const CREDENTIALS_KEY: &str = "credentials";
+const ENDPOINT_SEPARATOR_MESSAGE: &str = "skipped a provider whose slug holds `:`, which usage reports keep for model endpoints such as `decisions:<name>`. Rename its table in providers.toml to use it";
 /// Top-level keys of `providers.toml` that are not provider slugs.
 pub const RESERVED_KEYS: [&str; 5] = [
     CONFIG_VERSION_KEY,
@@ -117,6 +119,9 @@ const PROTOCOL_CHOICES: &[&str] = &[
     Protocol::Google.as_str(),
 ];
 
+/// The slugs holding [`ENDPOINT_SEPARATOR`] already warned about, since the
+/// file is read on every lookup.
+static SKIPPED_SLUGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// The last `providers.toml` this process parsed, which a broken edit falls
 /// back to.
 static LAST_GOOD: Mutex<LastGood> = Mutex::new(LastGood {
@@ -1241,7 +1246,9 @@ where
 
 /// A flattened table loses its place in the file, so each error names the
 /// provider it came from. Account rules span a provider's entries, so they are
-/// checked once it parsed.
+/// checked once it parsed. A slug holding [`ENDPOINT_SEPARATOR`], which older
+/// builds took, is skipped with a warning rather than refused, so the file
+/// still loads, and its table stays in the file for the user to rename.
 struct ProvidersVisitor;
 
 impl<'de> Visitor<'de> for ProvidersVisitor {
@@ -1257,6 +1264,17 @@ impl<'de> Visitor<'de> for ProvidersVisitor {
     {
         let mut providers = HashMap::new();
         while let Some(slug) = map.next_key::<String>()? {
+            if slug.contains(ENDPOINT_SEPARATOR) {
+                map.next_value::<IgnoredAny>()?;
+                if SKIPPED_SLUGS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(slug.clone())
+                {
+                    tracing::warn!(slug, "{ENDPOINT_SEPARATOR_MESSAGE}");
+                }
+                continue;
+            }
             let def: ProviderDef = map
                 .next_value()
                 .map_err(|error| A::Error::custom(format!("{slug}: {error}")))?;
@@ -1600,6 +1618,14 @@ impl ProvidersFile {
     /// Every provider as the file writes it, with no reference expanded.
     pub fn written(&self) -> &ProvidersConfig {
         &self.config
+    }
+
+    /// Every provider and endpoint with its `{env:}` and `{file:}`
+    /// references expanded, as [`ProvidersConfig::load`] reads them, for
+    /// working out where an address leads. Never for writing back.
+    pub fn resolved(&self) -> Result<ProvidersConfig, ConfigTextError> {
+        let path = providers_file_path(paths::config_dir_path());
+        interpolation::from_str(&self.render(), Lookup::Global(&path))
     }
 
     /// Puts back what `previous`, an earlier copy of this file, held, so the
@@ -2561,6 +2587,17 @@ best = "gpt-4.1"
         expected: Result<String, ProviderSlugError>,
     ) {
         assert_eq!(custom_provider_slug(name), expected);
+    }
+
+    #[test]
+    fn a_slug_holding_the_endpoint_separator_is_skipped_and_the_rest_loads() {
+        let skipped = format!("local{ENDPOINT_SEPARATOR}ninfer");
+        let config = parse_config(&format!(
+            "[\"{skipped}\"]\nprotocol = \"openai\"\n\n[ninfer]\nprotocol = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n"
+        ))
+        .unwrap();
+        assert!(config.get(&skipped).is_none());
+        assert!(config.get("ninfer").is_some());
     }
 
     /// Caudra rewrites the whole file on save, in the current shape.

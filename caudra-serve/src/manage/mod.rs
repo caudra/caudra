@@ -21,6 +21,7 @@ pub(crate) mod providers;
 pub(crate) mod settings;
 pub(crate) mod speed;
 pub(crate) mod usage;
+pub(crate) mod usage_merge;
 
 use std::sync::Arc;
 
@@ -44,7 +45,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 31] = [
+const OPERATIONS: [&str; 32] = [
     provider_accounts::READ_OPERATION,
     provider_accounts::REFRESH_OPERATION,
     provider_accounts::WRITE_OPERATION,
@@ -64,6 +65,7 @@ const OPERATIONS: [&str; 31] = [
     mcp::WRITE_OPERATION,
     mcp::AUTH_OPERATION,
     usage::READ_OPERATION,
+    usage_merge::WRITE_OPERATION,
     speed::READ_OPERATION,
     speed::RESET_OPERATION,
     efficiency::READ_OPERATION,
@@ -81,11 +83,21 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 67] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 69] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSION_PATH, usage::READ_OPERATION),
+    (
+        Method::POST,
+        usage_merge::MERGE_PATH,
+        usage_merge::WRITE_OPERATION,
+    ),
+    (
+        Method::GET,
+        usage_merge::TARGETS_PATH,
+        usage::READ_OPERATION,
+    ),
     (Method::GET, speed::SPEED_PATH, speed::READ_OPERATION),
     (Method::DELETE, speed::SPEED_PATH, speed::RESET_OPERATION),
     (Method::GET, speed::ENDPOINT_PATH, speed::READ_OPERATION),
@@ -376,6 +388,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .route(CAPABILITIES_PATH, get(capabilities))
         .merge(provider_accounts::routes())
         .merge(usage::routes())
+        .merge(usage_merge::routes())
         .merge(speed::routes())
         .merge(efficiency::routes())
         .merge(logins::routes())
@@ -496,7 +509,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 31] = [
+    const OPERATIONS: [&str; 32] = [
         "provider_accounts.read",
         "provider_accounts.refresh",
         "provider_accounts.write",
@@ -516,6 +529,7 @@ mod tests {
         "mcp.write",
         "mcp.auth",
         "usage.read",
+        "usage.write",
         "speed.read",
         "speed.reset",
         "efficiency.read",
@@ -581,6 +595,8 @@ mod tests {
     #[test_case(Method::GET, "manage/usage", "usage.read" ; "usage")]
     #[test_case(Method::GET, "manage/usage/sessions", "usage.read" ; "usage_sessions")]
     #[test_case(Method::GET, "manage/usage/sessions/abc", "usage.read" ; "usage_session")]
+    #[test_case(Method::POST, "manage/usage/merge", "usage.write" ; "usage_merge")]
+    #[test_case(Method::GET, "manage/usage/merge/targets", "usage.read" ; "usage_merge_targets")]
     #[test_case(Method::GET, "manage/speed", "speed.read" ; "speed")]
     #[test_case(Method::DELETE, "manage/speed", "speed.reset" ; "speed_reset_all")]
     #[test_case(Method::DELETE, "manage/speed/endpoints/7", "speed.reset" ; "speed_reset_endpoint")]

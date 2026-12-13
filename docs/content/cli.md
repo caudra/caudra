@@ -38,7 +38,7 @@ caudra decisions export --feature permission > decisions.jsonl
 caudra decisions purge --yes
 ```
 
-`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision. `rename <from> <to>` renames an endpoint's table and its saved key, and an active endpoint stays active. It refuses a name another endpoint uses and an endpoint a managing hub lends. On a hub, the nodes it lends the endpoint to keep it under the new name.
+`list` shows every endpoint in `providers.toml` with its protocol, model, host, and key source, and marks the active one. An endpoint whose table does not validate shows its host as `(invalid)`. `use <name>` checks the endpoint, reports any problem, and makes it active. `use off` turns decisions off. Caudra saves the choice globally. Processes that are already running keep their endpoint until they restart. `test [name]` asks the active endpoint, or the one you name, whether a true sentence is true, and prints the model that answered, the latency, and the probability. It fails with the reason when the endpoint cannot be reached, refuses the key, or answers something that is not a decision. `rename <from> <to>` renames an endpoint's table, its saved key, and its recorded spend, and an active endpoint stays active. It refuses a name another endpoint uses and an endpoint a managing hub lends. On a hub, the nodes it lends the endpoint to keep it under the new name.
 
 `status` shows effective configuration without contacting the endpoint, including the active `endpoint` name. Reachability is `not_probed`. `stats` prints JSON with counts, errors, latency percentiles and labelled agreement, using the currently configured thresholds. `acted_count` counts the rows whose effect is not `none`, and `last_timestamp` is the newest row's time in epoch seconds. `export` writes JSONL with only labelled questions in laya-evals format. These commands do not enable logging or create a database. The decision log uses tables in `caudra.db`. `purge --yes` deletes recorded decisions and labels from those live tables, leaving sessions, messages, and the shell runs behind shell ETAs intact. It does not erase copies in SQLite free pages, WAL files, or backups.
 
@@ -894,6 +894,25 @@ A session is kept when any rule matches. Pinned sessions, sessions open in any C
 `usage` reports spend from a ledger that outlives the sessions that produced it, so trimming and forgetting leave the numbers intact. Group by `model` (default), `provider`, `project`, `purpose`, `day`, `month`, or `total`, narrow with `--since 30d`, and trim the ledger itself with `--prune-older-than`, which takes no other flag. [Token Economy](/docs/token-economy/#lifetime-spend) explains what the columns mean.
 
 The `Hit` column is the share of prompt tokens each group read from cache, and `--json` carries it as `cache_hit_rate`. [Cache hit rate](/docs/token-economy/#cache-hit-rate) defines it.
+
+### `caudra usage`
+
+```bash
+caudra usage merge anthropic:default anthropic:work --dry-run
+caudra usage merge decisions:decision decisions:judge --model 'qwen*'
+caudra usage merge FROM INTO [--model GLOB] [--dry-run] [--yes] [--json]
+caudra usage undo BACKUP [--yes] [--force]
+```
+
+`merge` moves the usage recorded under one name into another, such as the history a rename left under the old name of a provider, provider account, or model endpoint. Write a provider as `anthropic`, a provider account as `anthropic:work`, and an endpoint as `decisions:NAME`, `embeddings:NAME`, or `images:NAME`. Both names must be of the same kind, and both accounts must belong to one provider.
+
+`merge` moves rows in the usage ledger, per-model usage, efficiency, cache warming, and account switch records. Where both names already have a matching row, such as one for the same hour and model, it adds their counts together. `--model` moves only the usage of models the glob matches and leaves records that name no model in place. It drops the quota readings of the old name. A provider merge leaves the old name's speed, token calibration, and cache hit baseline readings in place. Those describe how one endpoint behaves, and the two names may serve from different hosts. An account merge also moves the account's spend on each model endpoint whose usage counts under that provider. The [**Usage**](/docs/serve/#usage) page offers the same merge on each row whose name no longer exists.
+
+`merge` prints the rows, tokens, cost, and turns that each table would move, and asks before it moves them. `--dry-run` prints them, changes nothing, and never waits for a running Caudra to finish writing. Without a terminal, it refuses unless you pass `--yes`. The merge runs in one transaction. As it commits, it copies every row it changes to a file in the state directory's `backups/usage-merge/`, and prints its path and the command that undoes the merge.
+
+A session that is running during the merge saves its per-model usage under the new name. Spend that a running Caudra adds to the ledger after the merge still lands under the old name, so merge again once it exits.
+
+`undo` puts those rows back from the backup, and asks first in the same way. Pass the file's name, or its path inside `backups/usage-merge/`. `undo` refuses when the rows the merge wrote have changed since, for example when a session recorded more spend under the target name. `--force` puts the rows back anyway, and the spend recorded since is lost. Rows of sessions deleted since stay deleted. Once applied, the backup is renamed with an `.undone` suffix, so it cannot be applied twice.
 
 ## Everyday examples
 

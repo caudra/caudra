@@ -24,6 +24,8 @@ export const NO_PRICED_USAGE = "No turn in this range has a recorded price."
 export const NO_BILLED_USAGE = "No billed spend in this range."
 export const NO_COVERED_USAGE = "No covered spend in this range."
 export const NOTHING_READ = "No machine answered, so there is no usage to show."
+/** Between an endpoint's class and its name in the key its spend is filed under, such as `decisions:ninfer`. */
+const ENDPOINT_SEPARATOR = ":"
 export const UNKNOWN_PROVIDER_ACCOUNT = "Unknown provider account"
 export const CAPPED = "Each node reports its top 50 rows. The rest count under Other."
 export const CHART_CAPPED = "Each node reports its top 50 keys. The rest count under Other."
@@ -38,11 +40,17 @@ export const removeFilter = (name: string, value: string) => `Remove filter ${na
  * and a provider `names` does not know, stays as the ledger keyed it. */
 export function providerKeyLabel(label: string, dimension: BreakdownKey | ChartSplit, names: ProviderNames): string {
   if (dimension === "provider") return names[label] ?? label
-  if (dimension !== "provider_account") return label
+  if (dimension !== "provider_account" && dimension !== "model") return label
   const at = label.indexOf("/")
-  const name = names[label.slice(0, at)]
-  return at < 0 || name === undefined ? label : `${name} · ${label.slice(at + 1)}`
+  const prefix = label.slice(0, at)
+  const name = names[prefix]
+  // A model keeps its provider's slug, and only an endpoint's model, filed under `<class>:<name>`, takes its name.
+  if (at < 0 || name === undefined || (dimension === "model" && !prefix.includes(ENDPOINT_SEPARATOR))) return label
+  return `${name} · ${label.slice(at + 1)}`
 }
+
+/** What a screen reader hears after an endpoint's name, which the table shows indented under its provider. */
+export const nestedUnder = (provider: string) => `, counted under ${provider}`
 
 export const RANGE_LABELS: Record<Range, string> = { "24h": "24h", "7d": "7d", "30d": "30d", "90d": "90d", "12m": "12m", all: "All" }
 export const RANGE_NAMES: Record<Range, string> = { "24h": "24 hours", "7d": "7 days", "30d": "30 days", "90d": "90 days", "12m": "12 months", all: "all time" }
@@ -127,6 +135,28 @@ export const OUTCOME_LABELS: Record<string, { label: string; detail: string }> =
 export const coverageSummary = (included: number, total: number) => `${included} of ${total} ${total === 1 ? "node" : "nodes"} included`
 export const INCLUDED = "Included"
 export const COVERAGE_DETAIL = "Each machine is read live. One that is offline or cannot report usage stays out of every number on this page."
+
+export const MERGE_INTO = "Merge into…"
+export const MERGE_USAGE = "Merge usage"
+export const mergeDetail = (name: string, kind: string) => `This node no longer has the ${kind} ${name}. Move its recorded usage to a name it has now. The node backs up every row it changes first.`
+export const MERGE_NODE = "Node"
+export const MERGE_TARGET = "Move to"
+export const PICK_TARGET = "Pick a name"
+export const SUGGESTED = "suggested"
+export const NO_TARGETS = "This node has no current name of the same kind to move the usage to."
+export const LOADING_TARGETS = "Loading names…"
+export const MERGE_MODEL = "Only models matching"
+export const MERGE_MODEL_HINT = "Leave empty to move every model. A glob such as claude-* moves only the models it matches."
+export const PLANNING = "Counting what would move…"
+export const WOULD_MOVE = "Would move"
+export const TABLE = "Table"
+export const ROWS = "Rows"
+export const MERGE = "Merge"
+export const MERGING = "Merging…"
+export const CANCEL = "Cancel"
+export const CLOSE = "Close"
+export const merged = (rows: number) => `Moved ${rows} ${rows === 1 ? "row" : "rows"}.`
+export const backedUp = (name: string) => `Backup on the node: ${name}. To undo the merge, run caudra usage undo ${name} on that node.`
 
 export const QUOTA = "Quota"
 export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`

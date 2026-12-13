@@ -183,6 +183,48 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 87, filing each endpoint's spend under its bare name again
+/// and adding it to spend already filed there.
+#[cfg(test)]
+macro_rules! endpoint_usage_downgrade {
+    () => {
+        "INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose, \
+                 ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, \
+                 cost, priced_turns, unpriced_turns, project, worktree) \
+             SELECT bucket_start, substr(provider, instr(provider, ':') + 1), provider_account, \
+                 model, cwd, purpose, ephemeral, subscription, input_tokens, output_tokens, \
+                 cache_creation, cache_read, cost, priced_turns, unpriced_turns, project, worktree \
+             FROM usage_ledger WHERE instr(provider, ':') > 0 \
+             ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral, \
+                 subscription) DO UPDATE SET \
+                 input_tokens = input_tokens + excluded.input_tokens, \
+                 output_tokens = output_tokens + excluded.output_tokens, \
+                 cache_creation = cache_creation + excluded.cache_creation, \
+                 cache_read = cache_read + excluded.cache_read, \
+                 cost = cost + excluded.cost, \
+                 priced_turns = priced_turns + excluded.priced_turns, \
+                 unpriced_turns = unpriced_turns + excluded.unpriced_turns;\n\
+         DELETE FROM usage_ledger WHERE instr(provider, ':') > 0;\n\
+         INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation, \
+                 cache_read, cost, subscription_cost, no_cost_estimate) \
+             SELECT session_id, substr(model, instr(model, ':') + 1), input_tokens, output_tokens, \
+                 cache_creation, cache_read, cost, subscription_cost, no_cost_estimate \
+             FROM model_usage WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
+                 OR model LIKE 'images:%' \
+             ON CONFLICT(session_id, model) DO UPDATE SET \
+                 input_tokens = input_tokens + excluded.input_tokens, \
+                 output_tokens = output_tokens + excluded.output_tokens, \
+                 cache_creation = cache_creation + excluded.cache_creation, \
+                 cache_read = cache_read + excluded.cache_read, \
+                 cost = coalesce(cost + excluded.cost, cost, excluded.cost), \
+                 subscription_cost = coalesce(subscription_cost + excluded.subscription_cost, \
+                     subscription_cost, excluded.subscription_cost), \
+                 no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate);\n\
+         DELETE FROM model_usage WHERE model LIKE 'decisions:%' OR model LIKE 'embeddings:%' \
+             OR model LIKE 'images:%';\n"
+    };
+}
+
 /// Undoes schema 86.
 #[cfg(test)]
 macro_rules! reasoning_estimated_downgrade {
@@ -285,6 +327,7 @@ macro_rules! speed_responses_downgrade {
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            endpoint_usage_downgrade!(),
             reasoning_estimated_downgrade!(),
             provider_account_tables_downgrade!(),
             efficiency_downgrade!(),
@@ -712,6 +755,7 @@ use super::{
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
+use crate::endpoint_usage::ledger_endpoints;
 use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
@@ -732,6 +776,7 @@ use crate::usage_ledger::{
     LedgerPurpose, SessionAmounts, SessionIdentity, SessionRow, SessionSlice, SessionUsage,
     UsageFilters, UsageQuery,
 };
+use crate::usage_merge::current_model_usage;
 use crate::usage_place::{self, Place};
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
@@ -745,9 +790,10 @@ pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
 macro_rules! usage_params {
-    ($filters:expr $(, $key:literal : $value:expr)*) => {
+    ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
         named_params! {
-            ":provider": $filters.provider,
+            ":providers": $providers.provider,
+            ":account_providers": $providers.account,
             ":project": $filters.project,
             ":worktree": $filters.worktree,
             ":purpose": $filters.purpose,
@@ -761,18 +807,29 @@ macro_rules! usage_params {
 }
 
 const USAGE_FILTERS: &str =
-    "(:provider IS NULL OR provider = :provider) AND (:project IS NULL OR project = :project)
+    "(:providers IS NULL OR provider IN (SELECT value FROM json_each(:providers)))
+    AND (:project IS NULL OR project = :project)
     AND (:worktree IS NULL OR worktree = :worktree) AND (:purpose IS NULL OR purpose = :purpose)
-    AND (:provider_account IS NULL
-        OR (provider = :provider_account_provider AND provider_account = :provider_account))
+    AND (:provider_account IS NULL OR (provider_account = :provider_account
+        AND (provider = :provider_account_provider
+            OR provider IN (SELECT value FROM json_each(:account_providers)))))
     AND (:model IS NULL OR (provider = :model_provider AND model = :model))";
+/// The provider keys the provider filter and the account filter take in,
+/// each a JSON array, `None` for the filter's own provider alone.
+#[derive(Debug, Default)]
+pub(crate) struct ProviderKeys {
+    pub(crate) provider: Option<String>,
+    pub(crate) account: Option<String>,
+}
+
 const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, cwd, purpose, ephemeral,
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = REASONING_ESTIMATED_VERSION;
+const SCHEMA_VERSION: i64 = ENDPOINT_USAGE_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
+const ENDPOINT_USAGE_VERSION: i64 = 87;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1825,7 +1882,68 @@ const MIGRATIONS: &[Migration] = &[
         to: REASONING_ESTIMATED_VERSION,
         sql: crate::efficiency::REASONING_ESTIMATED,
     },
+    Migration {
+        from: REASONING_ESTIMATED_VERSION,
+        to: ENDPOINT_USAGE_VERSION,
+        sql: ENDPOINT_USAGE_KEYS,
+    },
 ];
+
+/// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
+/// a provider's slug. The ledger's purpose tells whose spend a row is: a
+/// decision call's, or an app's, which only its decisions make, is the
+/// decision endpoint's, and an image call's the image backend's. Spend filed
+/// under `decision`, the protocol older builds named it by, becomes
+/// `decisions:decision`. A session's per-model key moves where the ledger
+/// files its `provider/model` under one class of endpoint alone; one a chat
+/// model shares, as `openai` serving both does, stays where it is.
+const ENDPOINT_USAGE_KEYS: &str = "
+CREATE TEMP TABLE endpoint_specs AS
+    SELECT provider || '/' || model AS spec,
+        max(CASE purpose WHEN 'image' THEN 'images:' WHEN 'decision' THEN 'decisions:'
+            WHEN 'app' THEN 'decisions:' END) AS prefix
+    FROM usage_ledger WHERE instr(provider, ':') = 0
+    GROUP BY provider, model
+    HAVING count(DISTINCT CASE purpose WHEN 'image' THEN 'images:' WHEN 'decision' THEN 'decisions:'
+            WHEN 'app' THEN 'decisions:' ELSE '' END) = 1
+        AND prefix IS NOT NULL;
+INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, cache_creation,
+        cache_read, cost, subscription_cost, no_cost_estimate)
+    SELECT usage.session_id, endpoint_specs.prefix || usage.model, usage.input_tokens,
+        usage.output_tokens, usage.cache_creation, usage.cache_read, usage.cost,
+        usage.subscription_cost, usage.no_cost_estimate
+    FROM model_usage AS usage JOIN temp.endpoint_specs ON endpoint_specs.spec = usage.model
+    WHERE true
+    ON CONFLICT(session_id, model) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cache_creation = cache_creation + excluded.cache_creation,
+        cache_read = cache_read + excluded.cache_read,
+        cost = coalesce(cost + excluded.cost, cost, excluded.cost),
+        subscription_cost = coalesce(subscription_cost + excluded.subscription_cost,
+            subscription_cost, excluded.subscription_cost),
+        no_cost_estimate = max(no_cost_estimate, excluded.no_cost_estimate);
+DELETE FROM model_usage WHERE model IN (SELECT spec FROM temp.endpoint_specs);
+DROP TABLE temp.endpoint_specs;
+INSERT INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, purpose,
+        ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read,
+        cost, priced_turns, unpriced_turns, project, worktree)
+    SELECT bucket_start, CASE purpose WHEN 'image' THEN 'images:' ELSE 'decisions:' END || provider,
+        provider_account, model, cwd, purpose, ephemeral, subscription, input_tokens,
+        output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns, project,
+        worktree
+    FROM usage_ledger WHERE purpose IN ('decision', 'app', 'image') AND instr(provider, ':') = 0
+    ON CONFLICT(bucket_start, provider, provider_account, model, cwd, purpose, ephemeral,
+        subscription) DO UPDATE SET
+        input_tokens = input_tokens + excluded.input_tokens,
+        output_tokens = output_tokens + excluded.output_tokens,
+        cache_creation = cache_creation + excluded.cache_creation,
+        cache_read = cache_read + excluded.cache_read,
+        cost = cost + excluded.cost,
+        priced_turns = priced_turns + excluded.priced_turns,
+        unpriced_turns = unpriced_turns + excluded.unpriced_turns;
+DELETE FROM usage_ledger WHERE purpose IN ('decision', 'app', 'image') AND instr(provider, ':') = 0;
+";
 
 /// Schema 85: credentials are provider accounts again. Only names change, so
 /// each table and column is renamed in place.
@@ -3166,23 +3284,85 @@ impl SessionDatabase {
         self.connection.busy_timeout(Duration::ZERO)?;
         let mut timing = WriteTiming::start(operation, session_id);
         retry.run(operation, || {
-            let transaction =
-                Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-            timing.acquired();
-            let result = (|| {
-                let value = write(&transaction)?;
-                retry.check(operation)?;
-                timing.committing();
-                transaction.commit()?;
-                Ok(value)
-            })();
-            if result.is_err() && !self.connection.is_autocommit() {
-                self.connection
-                    .execute_batch("ROLLBACK")
-                    .map_err(|source| SessionError::RuntimeRollback { operation, source })?;
-            }
-            result
+            self.immediate_attempt(operation, &mut timing, &mut write, || {
+                retry.check(operation)
+            })
         })
+    }
+
+    /// An IMMEDIATE transaction for a bulk rewrite someone asked for, such
+    /// as a usage merge. Unlike [`Self::runtime_transaction`], only the time
+    /// spent waiting for another writer counts against the contention
+    /// budget, so a rewrite that works longer than the budget still commits.
+    pub(crate) fn maintenance_transaction<T>(
+        &self,
+        operation: &'static str,
+        write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.maintenance_transaction_waiting(operation, write, thread::sleep)
+    }
+
+    fn maintenance_transaction_waiting<T>(
+        &self,
+        operation: &'static str,
+        mut write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+        wait: impl Fn(Duration),
+    ) -> Result<T, SessionError> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        let mut timing = WriteTiming::start(operation, None);
+        let mut backoff = RUNTIME_INITIAL_BACKOFF;
+        let mut waited = Duration::ZERO;
+        let mut attempts = 0;
+        loop {
+            match self.immediate_attempt(operation, &mut timing, &mut write, || Ok(())) {
+                Err(SessionError::Sqlite(source)) if sqlite_busy(&source) => {
+                    attempts += 1;
+                    if waited + backoff > RUNTIME_CONTENTION_BUDGET {
+                        warn!(
+                            operation,
+                            attempts,
+                            waited_ms = waited.as_millis(),
+                            "maintenance SQLite contention exhausted"
+                        );
+                        return Err(SessionError::RuntimeContention {
+                            operation,
+                            attempts,
+                            elapsed: waited,
+                            source,
+                        });
+                    }
+                    wait(backoff);
+                    waited += backoff;
+                    backoff = (backoff * 2).min(RUNTIME_MAX_BACKOFF);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn immediate_attempt<T>(
+        &self,
+        operation: &'static str,
+        timing: &mut WriteTiming,
+        write: &mut impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+        before_commit: impl Fn() -> Result<(), SessionError>,
+    ) -> Result<T, SessionError> {
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        timing.acquired();
+        let result = (|| {
+            let value = write(&transaction)?;
+            before_commit()?;
+            timing.committing();
+            transaction.commit()?;
+            Ok(value)
+        })();
+        if result.is_err() && !self.connection.is_autocommit() {
+            self.connection
+                .execute_batch("ROLLBACK")
+                .map_err(|source| SessionError::RuntimeRollback { operation, source })?;
+        }
+        result
     }
 
     fn open_state_inner(
@@ -3899,21 +4079,28 @@ impl SessionDatabase {
             .collect()
     }
 
+    /// `providers` widens the provider and account filters to the keys they
+    /// list.
     pub(crate) fn usage_buckets_in(
         &self,
         query: &UsageQuery,
+        providers: &ProviderKeys,
     ) -> Result<Vec<UsageBucket>, SessionError> {
         let mut statement = self.connection.prepare(&format!("SELECT {BUCKET_COLUMNS} FROM usage_ledger
              WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} ORDER BY bucket_start"))?;
         statement
             .query_and_then(
-                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                usage_params!(query.filters, providers, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
                 Self::usage_bucket,
             )?
             .collect()
     }
 
-    pub(crate) fn usage_places_in(&self, query: &UsageQuery) -> Result<Vec<Place>, SessionError> {
+    pub(crate) fn usage_places_in(
+        &self,
+        query: &UsageQuery,
+        providers: &ProviderKeys,
+    ) -> Result<Vec<Place>, SessionError> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT DISTINCT project, worktree FROM usage_ledger \
              WHERE bucket_start >= :from AND bucket_start < :to AND {USAGE_FILTERS} \
@@ -3921,7 +4108,7 @@ impl SessionDatabase {
         ))?;
         statement
             .query_and_then(
-                usage_params!(query.filters, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
+                usage_params!(query.filters, providers, ":from": query.from.unwrap_or(i64::MIN), ":to": query.to),
                 |row| {
                     Ok(Place {
                         project: row.get(0)?,
@@ -3932,12 +4119,21 @@ impl SessionDatabase {
             .collect()
     }
 
-    pub(crate) fn usage_since(&self, filters: &UsageFilters) -> Result<Option<i64>, SessionError> {
+    pub(crate) fn usage_since(
+        &self,
+        filters: &UsageFilters,
+        providers: &ProviderKeys,
+    ) -> Result<Option<i64>, SessionError> {
         Ok(self.connection.query_row(
             &format!("SELECT min(bucket_start) FROM usage_ledger WHERE {USAGE_FILTERS}"),
-            usage_params!(filters),
+            usage_params!(filters, providers),
             |row| row.get(0),
         )?)
+    }
+
+    /// Every endpoint key the ledger files spend under.
+    pub(crate) fn ledger_endpoints(&self) -> Result<Vec<String>, SessionError> {
+        ledger_endpoints(&self.connection)
     }
 
     fn usage_bucket(row: &Row<'_>) -> Result<UsageBucket, SessionError> {
@@ -8928,12 +9124,9 @@ fn replace_auxiliary<M, U, T>(
             ],
         )?;
     }
-    replace_usage(
-        transaction,
-        &MODEL_USAGE,
-        session.id,
-        &session.usage_by_model,
-    )?;
+    let usage_by_model =
+        current_model_usage(transaction, session.created_at, &session.usage_by_model)?;
+    replace_usage(transaction, &MODEL_USAGE, session.id, &usage_by_model)?;
     replace_usage(
         transaction,
         &PURPOSE_USAGE,
@@ -9791,6 +9984,47 @@ mod tests {
     const CREDENTIAL_ROWS_KEPT: &str = "renaming accounts to credentials must keep every row";
     const PROVIDER_ACCOUNT_ROWS_KEPT: &str =
         "renaming credentials to provider accounts and back must keep every row";
+    const ENDPOINT_USAGE_PREVIOUS_SCHEMA: i64 = 86;
+    const ENDPOINT_USAGE_FILED: &str =
+        "an endpoint's spend must be filed under its class and name, and a provider's must stay";
+    const ENDPOINT_USAGE_ADDED_UP: &str = "spend that meets under one key must add up";
+    const ENDPOINT_USAGE_RESTORED: &str = "the downgrade must file every row as it was";
+    /// `(provider, model, purpose, input)` ledger rows as schema 85 filed them,
+    /// in the shapes real databases hold.
+    const LEGACY_LEDGER: [(&str, &str, &str, i64); 7] = [
+        ("anthropic", "claude", "chat", 1),
+        ("decision", "decision-1", "decision", 2),
+        ("ninfer", "decision-1", "decision", 3),
+        ("openai", "gpt-6-luna", "decision", 4),
+        ("openai", "gpt-6-luna", "chat", 5),
+        ("chatgpt", "gpt-image", "image", 6),
+        ("ninfer", "decision-1", "app", 7),
+    ];
+    const FILED_LEDGER: [(&str, &str, &str, i64); 7] = [
+        ("anthropic", "claude", "chat", 1),
+        ("decisions:decision", "decision-1", "decision", 2),
+        ("decisions:ninfer", "decision-1", "app", 7),
+        ("decisions:ninfer", "decision-1", "decision", 3),
+        ("decisions:openai", "gpt-6-luna", "decision", 4),
+        ("images:chatgpt", "gpt-image", "image", 6),
+        ("openai", "gpt-6-luna", "chat", 5),
+    ];
+    /// A session's `(model, input)` keys as schema 85 filed them. The key
+    /// `openai/gpt-6-luna` holds chat and decision spend alike.
+    const LEGACY_MODEL_USAGE: [(&str, i64); 5] = [
+        ("anthropic/claude", 1),
+        ("chatgpt/gpt-image", 6),
+        ("decision/decision-1", 2),
+        ("ninfer/decision-1", 3),
+        ("openai/gpt-6-luna", 4),
+    ];
+    const FILED_MODEL_USAGE: [(&str, i64); 5] = [
+        ("anthropic/claude", 1),
+        ("decisions:decision/decision-1", 2),
+        ("decisions:ninfer/decision-1", 3),
+        ("images:chatgpt/gpt-image", 6),
+        ("openai/gpt-6-luna", 4),
+    ];
     const REMOTE_WORKSPACE_SOURCE: &str = "https://workcell.example";
     /// A managed sandbox's binding named its provider's proxy endpoint.
     const SANDBOX_WORKSPACE_SOURCE: &str = "https://sandbox.example";
@@ -10889,6 +11123,40 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 .state_get::<Value>(ARTIFACT_NAME, ARTIFACT_NAME)
                 .unwrap(),
             Some(Value::Null)
+        );
+    }
+
+    #[test_case(3, true ; "commits_once_the_writer_leaves")]
+    #[test_case(usize::MAX, false ; "gives_up_after_the_budget_of_waiting")]
+    fn maintenance_transaction_retries_contention_within_its_budget(busy: usize, commits: bool) {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let attempts = Cell::new(0);
+        let waited = Cell::new(Duration::ZERO);
+
+        let result = database.maintenance_transaction_waiting(
+            RUNTIME_OWNER_CHECKPOINT,
+            |transaction| {
+                transaction.execute(
+                    "INSERT INTO state(scope, key, value, updated_at) VALUES (?1, ?1, 'null', 0)",
+                    params![ARTIFACT_NAME],
+                )?;
+                attempts.set(attempts.get() + 1);
+                if attempts.get() <= busy {
+                    return Err(sqlite_failure(ffi::SQLITE_BUSY));
+                }
+                Ok(())
+            },
+            |wait| waited.set(waited.get() + wait),
+        );
+
+        assert_eq!(result.is_ok(), commits, "{result:?}");
+        assert!(waited.get() <= RUNTIME_CONTENTION_BUDGET);
+        assert_eq!(
+            database
+                .state_get::<Value>(ARTIFACT_NAME, ARTIFACT_NAME)
+                .unwrap(),
+            commits.then_some(Value::Null)
         );
     }
 
@@ -17519,6 +17787,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 message_control_downgrade!()
@@ -17552,6 +17821,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!(),
@@ -17591,7 +17861,10 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let db = SessionDatabase::open_state(&state).unwrap();
         let fresh = schema_objects(&db);
         db.connection
-            .execute_batch(reasoning_estimated_downgrade!())
+            .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
+                reasoning_estimated_downgrade!()
+            ))
             .unwrap();
         db.connection
             .pragma_update(None, "user_version", PROVIDER_ACCOUNTS_VERSION)
@@ -17610,6 +17883,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),
                 efficiency_downgrade!()
@@ -20854,6 +21128,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!()
             ))
@@ -21011,5 +21286,191 @@ CREATE TABLE subagents (
                 "{table}: {OLD_ROWS_PLACED}"
             );
         }
+    }
+
+    /// A fresh database holding `ledger` and one session's `models` as
+    /// schema 85 filed them, opened again so it migrates.
+    fn migrate_endpoint_usage(
+        state: &StateDir,
+        ledger: &[(&str, &str, &str, i64)],
+        models: &[(&str, i64, Option<f64>)],
+    ) -> SessionDatabase {
+        let mut database = SessionDatabase::open_state(state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        for (provider, model, purpose, input) in ledger {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO usage_ledger (bucket_start, provider, model, cwd, purpose, \
+                         ephemeral, subscription, input_tokens, output_tokens, cache_creation, \
+                         cache_read, cost, priced_turns, unpriced_turns, project, worktree) \
+                     VALUES (0, ?1, ?2, ?3, ?4, 0, 0, ?5, 0, 0, 0, 0.0, 1, 0, ?3, ?3)",
+                    params![provider, model, CWD, purpose, input],
+                )
+                .unwrap();
+        }
+        for (model, input, cost) in models {
+            database
+                .connection
+                .execute(
+                    "INSERT INTO model_usage (session_id, model, input_tokens, output_tokens, \
+                         cache_creation, cache_read, cost, no_cost_estimate) \
+                     VALUES (?1, ?2, ?3, 0, 0, 0, ?4, 1)",
+                    params![session.id.as_bytes().as_slice(), model, input, cost],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .pragma_update(None, "user_version", ENDPOINT_USAGE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+        SessionDatabase::open_state(state).unwrap()
+    }
+
+    fn ledger_spend(connection: &Connection) -> Vec<(String, String, String, i64)> {
+        connection
+            .prepare(
+                "SELECT provider, model, purpose, input_tokens FROM usage_ledger ORDER BY 1, 2, 3",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn model_spend(connection: &Connection) -> Vec<(String, i64, Option<f64>)> {
+        connection
+            .prepare("SELECT model, input_tokens, cost FROM model_usage ORDER BY 1")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn owned<const N: usize>(
+        rows: [(&str, &str, &str, i64); N],
+    ) -> Vec<(String, String, String, i64)> {
+        rows.map(|(provider, model, purpose, input)| {
+            (provider.into(), model.into(), purpose.into(), input)
+        })
+        .into()
+    }
+
+    fn priced<const N: usize>(rows: [(&str, i64); N]) -> Vec<(String, i64, Option<f64>)> {
+        rows.map(|(model, input)| (model.into(), input, None))
+            .into()
+    }
+
+    #[test]
+    fn endpoint_usage_migrates_by_purpose_and_downgrades_back() {
+        let (_temp, state) = state_dir();
+        let legacy = LEGACY_MODEL_USAGE.map(|(model, input)| (model, input, None));
+
+        let migrated = migrate_endpoint_usage(&state, &LEGACY_LEDGER, &legacy);
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned(FILED_LEDGER),
+            "{ENDPOINT_USAGE_FILED}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            priced(FILED_MODEL_USAGE),
+            "{ENDPOINT_USAGE_FILED}"
+        );
+        migrated
+            .connection
+            .execute_batch(endpoint_usage_downgrade!())
+            .unwrap();
+        let mut legacy_ledger = owned(LEGACY_LEDGER);
+        legacy_ledger.sort();
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            legacy_ledger,
+            "{ENDPOINT_USAGE_RESTORED}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            priced(LEGACY_MODEL_USAGE),
+            "{ENDPOINT_USAGE_RESTORED}"
+        );
+    }
+
+    #[test]
+    fn endpoint_usage_migration_adds_up_spend_that_meets() {
+        let (_temp, state) = state_dir();
+        let filed = "decisions:ninfer";
+        let ledger = [
+            ("ninfer", "decision-1", "decision", 3),
+            (filed, "decision-1", "decision", 10),
+        ];
+        let models = [
+            ("ninfer/decision-1", 3, Some(0.5)),
+            ("decisions:ninfer/decision-1", 10, None),
+        ];
+
+        let migrated = migrate_endpoint_usage(&state, &ledger, &models);
+
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned([(filed, "decision-1", "decision", 13)]),
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            [("decisions:ninfer/decision-1".to_owned(), 13, Some(0.5))],
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+    }
+
+    #[test]
+    fn endpoint_usage_downgrade_adds_up_spend_that_meets() {
+        let (_temp, state) = state_dir();
+        let ledger = [
+            ("decisions:ninfer", "decision-1", "decision", 10),
+            ("ninfer", "decision-1", "chat", 3),
+        ];
+        let models = [
+            ("ninfer/decision-1", 3, Some(0.5)),
+            ("decisions:ninfer/decision-1", 10, None),
+        ];
+        let migrated = migrate_endpoint_usage(&state, &ledger, &models);
+        migrated
+            .connection
+            .execute(
+                "INSERT INTO usage_ledger (bucket_start, provider, model, cwd, purpose, ephemeral, \
+                     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, \
+                     priced_turns, unpriced_turns, project, worktree) \
+                 VALUES (0, 'ninfer', 'decision-1', ?1, 'decision', 0, 0, 3, 0, 0, 0, 0.0, 1, 0, \
+                     ?1, ?1)",
+                [CWD],
+            )
+            .unwrap();
+
+        migrated
+            .connection
+            .execute_batch(endpoint_usage_downgrade!())
+            .unwrap();
+
+        assert_eq!(
+            ledger_spend(&migrated.connection),
+            owned([
+                ("ninfer", "decision-1", "chat", 3),
+                ("ninfer", "decision-1", "decision", 13),
+            ]),
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
+        assert_eq!(
+            model_spend(&migrated.connection),
+            [("ninfer/decision-1".to_owned(), 13, Some(0.5))],
+            "{ENDPOINT_USAGE_ADDED_UP}"
+        );
     }
 }

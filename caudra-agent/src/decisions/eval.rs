@@ -809,6 +809,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
         base_url: url.into(),
         protocol,
         images: None,
+        usage_provider: None,
     }
     .resolve(EVAL_ENDPOINT)
     .expect(SERVICE_INVALID);

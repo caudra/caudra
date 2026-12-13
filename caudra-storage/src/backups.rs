@@ -1,12 +1,13 @@
 //! Copies Caudra takes before it rewrites a file in place: the session
-//! database before a schema migration or a permission repair, a config
-//! file before a format upgrade, and a link file before a reset. Everything
+//! database before a schema migration or a permission repair, the rows a
+//! usage merge changes, a config file before a format upgrade, and a link
+//! file before a reset. Everything
 //! lands under `backups/` in the state directory, which is private and is
 //! not the config directory users sync between machines. Nothing here
 //! prunes.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,12 @@ const CONFIG_DIR: &str = "config";
 const LINK_DIR: &str = "link";
 const GLOBAL_DIR: &str = "global";
 const PROJECTS_DIR: &str = "projects";
+const USAGE_MERGE_DIR: &str = "usage-merge";
 const BACKUP_EXTENSION: &str = "bak";
+const JSON_EXTENSION: &str = "json";
+const PENDING_EXTENSION: &str = "pending";
+const UNDONE_EXTENSION: &str = "undone";
+pub(crate) const UNDONE_ALREADY: &str = "it was undone already";
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 #[cfg(unix)]
 const BACKUP_FILE_MODE: u32 = 0o600;
@@ -57,6 +63,83 @@ pub(crate) fn permission_review_backup(state_dir: &StateDir) -> Result<PathBuf, 
         "{SESSIONS_DB_FILE}.permission-review-{}.{BACKUP_EXTENSION}",
         OperationId::generate()
     )))
+}
+
+/// The directory usage merge backups are kept in, under the persistent root.
+pub(crate) fn usage_merge_backups(state_dir: &StateDir) -> Result<PathBuf, StorageError> {
+    state_dir
+        .for_class(StateClass::Persistent)
+        .ensure_subdir(Path::new(BACKUPS_DIR).join(USAGE_MERGE_DIR))
+}
+
+/// Writes `contents`, the rows a usage merge changes as they were before it,
+/// to `backups/usage-merge/usage-merge.{at as YYYYMMDDTHHMMSSZ}.{id}.json.pending`
+/// under the persistent root, and returns its path. It holds a merge that
+/// may yet roll back until [`settle_usage_merge_backup`] names it for undo.
+pub(crate) fn back_up_usage_merge(
+    state_dir: &StateDir,
+    contents: &[u8],
+    at: Timestamp,
+) -> Result<PathBuf, StorageError> {
+    let path = usage_merge_backups(state_dir)?.join(format!(
+        "{USAGE_MERGE_DIR}.{}.{}.{JSON_EXTENSION}.{PENDING_EXTENSION}",
+        at.strftime(STAMP_FORMAT),
+        OperationId::generate()
+    ));
+    write_new_private(&path, contents)?;
+    Ok(path)
+}
+
+/// Names the backup at `pending` for undo, once its merge committed.
+pub(crate) fn settle_usage_merge_backup(pending: &Path) -> Result<PathBuf, StorageError> {
+    let settled = pending.with_extension("");
+    fs::rename(pending, &settled)?;
+    sync_parent_dir_durable(&settled)?;
+    Ok(settled)
+}
+
+/// Marks the backup at `path` used, once its undo committed, so it cannot
+/// be applied twice.
+pub(crate) fn retire_usage_merge_backup(path: &Path) -> Result<PathBuf, StorageError> {
+    let retired = retired_usage_merge_backup(path);
+    fs::rename(path, &retired)?;
+    sync_parent_dir_durable(&retired)?;
+    Ok(retired)
+}
+
+/// Where the backup at `path` lies once its undo committed.
+pub(crate) fn retired_usage_merge_backup(path: &Path) -> PathBuf {
+    let mut retired = path.as_os_str().to_owned();
+    retired.push(format!(".{UNDONE_EXTENSION}"));
+    PathBuf::from(retired)
+}
+
+/// Whether `name` is a usage merge backup that can be undone, `Err` with
+/// why not.
+pub(crate) fn usage_merge_backup_name(name: &str) -> Result<(), &'static str> {
+    if name.ends_with(&format!(".{UNDONE_EXTENSION}")) {
+        return Err(UNDONE_ALREADY);
+    }
+    if name.ends_with(&format!(".{PENDING_EXTENSION}")) {
+        return Err("its merge never committed");
+    }
+    if name.starts_with(&format!("{USAGE_MERGE_DIR}."))
+        && name.ends_with(&format!(".{JSON_EXTENSION}"))
+    {
+        return Ok(());
+    }
+    Err("it is not a usage merge backup")
+}
+
+/// The bytes of the backup at `path`, refusing a symbolic link.
+pub(crate) fn read_usage_merge_backup(path: &Path) -> Result<Vec<u8>, StorageError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let mut contents = Vec::new();
+    options.open(path)?.read_to_end(&mut contents)?;
+    Ok(contents)
 }
 
 /// Writes `contents`, the bytes of config `file` at format version `from`, to

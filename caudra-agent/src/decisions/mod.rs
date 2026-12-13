@@ -52,6 +52,7 @@ use caudra_storage::decision_log::{
     DecisionEffect, DecisionLabel, DecisionLog, DecisionLogError, DecisionRecord, EndpointKind,
     StatsThresholds,
 };
+use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionError;
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
@@ -1277,9 +1278,10 @@ impl Decisions {
         if billed.is_empty() {
             return;
         }
-        let provider = self
-            .endpoint()
-            .map_or(UNKNOWN_USAGE_PROVIDER, |endpoint| endpoint.name.as_str());
+        let provider = UsageClass::Decisions.usage_provider(
+            self.endpoint()
+                .map_or(UNKNOWN_USAGE_PROVIDER, |endpoint| endpoint.name.as_str()),
+        );
         let service = self.clone();
         let requested = model.to_owned();
         // Pricing reads the model catalog, and its first reader builds it,
@@ -1300,7 +1302,7 @@ impl Decisions {
         let turns: Vec<_> = spent
             .iter()
             .map(|(usage, cost)| TurnUsage {
-                provider: provider.into(),
+                provider: provider.clone(),
                 provider_account: String::new(),
                 model: model.into(),
                 cwd: cwd.into(),
@@ -1335,7 +1337,7 @@ impl Decisions {
             tracing::warn!(model, "decision usage could not be recorded");
         }
         for (usage, cost) in spent {
-            self.spend().add(provider, model, usage, cost);
+            self.spend().add(&provider, model, usage, cost);
         }
     }
 }
@@ -1502,6 +1504,7 @@ mod tests {
     use caudra_storage::decision_log::{
         DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, DecisionRecord, StatsThresholds,
     };
+    use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::id::SessionId;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
     use caudra_storage::{StateDir, now_epoch};
@@ -3211,7 +3214,7 @@ mod tests {
                 booked(&next).await,
                 BTreeMap::from([(
                     (
-                        DecisionProtocol::TypeSafe.as_str().into(),
+                        UsageClass::Decisions.usage_provider(DecisionProtocol::TypeSafe.as_str()),
                         PRICED_MODEL.into()
                     ),
                     gated_spend()
@@ -3225,7 +3228,7 @@ mod tests {
             assert_eq!(ledger.by_provider.len(), 1);
             assert_eq!(
                 ledger.by_provider[0].label,
-                DecisionProtocol::TypeSafe.as_str()
+                UsageClass::Decisions.usage_provider(DecisionProtocol::TypeSafe.as_str())
             );
         });
     }
@@ -3258,7 +3261,10 @@ mod tests {
     #[test_case(Some(DecisionProtocol::Google), DecisionProtocol::Google.as_str(); "google")]
     #[test_case(Some(DecisionProtocol::OpenAI), ENDPOINT_NAME; "custom_openai_endpoint")]
     #[test_case(None, UNKNOWN_USAGE_PROVIDER; "unknown_endpoint")]
-    fn billed_usage_keeps_the_endpoint_name(protocol: Option<DecisionProtocol>, provider: &str) {
+    fn billed_usage_is_filed_under_the_endpoint_name(
+        protocol: Option<DecisionProtocol>,
+        provider: &str,
+    ) {
         smol::block_on(async {
             let root = tempfile::tempdir().unwrap();
             let state_dir = StateDir::from_path(root.path().into());
@@ -3302,9 +3308,10 @@ mod tests {
                     }],
                 )
                 .await;
+            let filed = UsageClass::Decisions.usage_provider(provider);
             let spent = service.take_spend();
             assert_eq!(spent.len(), 1);
-            let spent = &spent[&(provider.into(), model.clone())];
+            let spent = &spent[&(filed.clone(), model.clone())];
             assert_eq!(spent.usage.input, GATED_INPUT_TOKENS);
             let buckets = UsageLedger::open(&state_dir)
                 .unwrap()
@@ -3312,7 +3319,7 @@ mod tests {
                 .unwrap();
             assert_eq!(buckets.len(), 1);
             let bucket = &buckets[0];
-            assert_eq!(bucket.provider, provider);
+            assert_eq!(bucket.provider, filed);
             assert_eq!(bucket.model, model);
             assert_eq!(bucket.purpose, LedgerPurpose::Decision.storage_name());
             assert_eq!(bucket.input, GATED_INPUT_TOKENS);
@@ -3386,7 +3393,7 @@ mod tests {
                 gate.service.take_spend(),
                 BTreeMap::from([(
                     (
-                        DecisionProtocol::TypeSafe.as_str().into(),
+                        UsageClass::Decisions.usage_provider(DecisionProtocol::TypeSafe.as_str()),
                         PRICED_MODEL.into()
                     ),
                     gated_spend()

@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::iter;
 use std::path::Path;
 
 use arc_swap::ArcSwapOption;
@@ -10,7 +11,7 @@ use arc_swap::ArcSwapOption;
 use caudra_config::ClockFormat;
 use caudra_config::providers::ProvidersConfig;
 use caudra_grab::grab_scope;
-use caudra_providers::provider::provider_display_name;
+use caudra_providers::provider::{provider_display_name, usage_model_name, usage_provider_name};
 use caudra_providers::provider_accounts::ProviderAccountStatus;
 use caudra_providers::{
     AgentError, Billing, Model, ModelSpend, NOT_BILLED_MARK, ProviderUsage, TokenUsage, add_cost,
@@ -47,6 +48,8 @@ const SLICE_LIMIT: usize = 8;
 /// Worktrees listed under a project in the lifetime view, dearest first.
 const WORKTREE_LIMIT: usize = 3;
 const WORKTREE_INDENT: &str = "  ";
+/// Marks an endpoint row nested under the provider its spend counts under.
+const ENDPOINT_MARK: &str = "› ";
 const MAIN_CHECKOUT: &str = "main checkout";
 const TIP_RELOAD: &str = "Rereads recorded spend and the provider's usage limits";
 const TIP_PROJECT: &str =
@@ -867,7 +870,7 @@ fn build_lines(
     let mut models = model_rows(ctx);
     let mut providers = provider_rows(&models, &ctx.model.provider);
     for row in &mut providers {
-        row.label = provider_display_name(&row.label, ctx.providers);
+        row.label = usage_provider_name(&row.label, ctx.providers);
     }
     // One provider row would only restate the session total, which already
     // carries its own rate. The fold earns its lines once there are two.
@@ -1097,25 +1100,46 @@ fn entries(slices: &[UsageSlice]) -> Vec<SliceRow<'_>> {
     slices.iter().map(SliceRow::entry).collect()
 }
 
-/// [`entries`] of provider rows, or of `provider/account` rows, each by its
-/// provider's name.
+/// [`entries`] of provider rows, each by its provider's name with the
+/// endpoints counted under it nested beneath, or of `provider/account` rows.
 fn provider_entries<'a>(
     slices: &'a [UsageSlice],
     providers: &ProvidersConfig,
 ) -> Vec<SliceRow<'a>> {
     slices
         .iter()
-        .map(|slice| {
+        .flat_map(|slice| {
             let label = match slice.label.split_once('/') {
                 Some((slug, account)) => {
-                    format!("{} · {account}", provider_display_name(slug, providers))
+                    format!("{} · {account}", usage_provider_name(slug, providers))
                 }
-                None => provider_display_name(&slice.label, providers),
+                None => usage_provider_name(&slice.label, providers),
             };
-            SliceRow {
+            let endpoints = slice.endpoints.iter().map(|endpoint| SliceRow {
+                label: Cow::Owned(format!(
+                    "{ENDPOINT_MARK}{}",
+                    usage_provider_name(&endpoint.label, providers)
+                )),
+                nested: true,
+                ..SliceRow::entry(endpoint)
+            });
+            iter::once(SliceRow {
                 label: Cow::Owned(label),
                 ..SliceRow::entry(slice)
-            }
+            })
+            .chain(endpoints)
+        })
+        .collect()
+}
+
+/// [`entries`] of `provider/model` rows, an endpoint's model after the
+/// endpoint.
+fn model_entries(slices: &[UsageSlice]) -> Vec<SliceRow<'_>> {
+    slices
+        .iter()
+        .map(|slice| SliceRow {
+            label: Cow::Owned(usage_model_name(&slice.label)),
+            ..SliceRow::entry(slice)
         })
         .collect()
 }
@@ -1216,7 +1240,7 @@ fn ledger_sections<'a>(
         SliceSection {
             heading: "Per model",
             tip: None,
-            rows: entries(&usage.by_model),
+            rows: model_entries(&usage.by_model),
             min_entries: 1,
             section: Some(LifetimeSection::Model),
         },
@@ -1402,7 +1426,7 @@ fn ledger_lines<'a>(
     } in sections
     {
         let entries = rows.iter().filter(|row| !row.nested).count();
-        if entries < min_entries {
+        if rows.len() < min_entries {
             continue;
         }
         lines.push(Line::default());
@@ -2074,6 +2098,7 @@ mod tests {
     use crate::repaint::expect::{OWED, QUIET};
     use caudra_providers::UsageLimit;
     use caudra_storage::cache_warming::{EpisodeOutcome, WarmingTotals};
+    use caudra_storage::endpoint_usage::{UsageClass, endpoint_label};
     use caudra_workbench::scroll::{SCROLLBAR_STEP_FORWARD, SCROLLBAR_THUMB_HORIZONTAL};
     use crossterm::event::KeyModifiers;
     use ratatui::buffer::Buffer;
@@ -2551,6 +2576,38 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn an_endpoint_lists_beneath_the_provider_it_counts_under_and_names_its_models() {
+        const ENDPOINT: &str = "decisions:ninfer";
+        let usage = LifetimeUsage {
+            by_provider: vec![UsageSlice {
+                endpoints: vec![slice(ENDPOINT, RECORDED_COST)],
+                ..slice("openai", RECORDED_COST * 2.0)
+            }],
+            by_model: vec![slice(&format!("{ENDPOINT}/decision-1"), RECORDED_COST)],
+            ..lifetime()
+        };
+
+        let texts = lifetime_texts(Some(&usage));
+
+        let provider = texts
+            .iter()
+            .position(|text| text.trim_start().starts_with("OpenAI"))
+            .unwrap_or_else(|| panic!("{texts:#?}"));
+        assert!(
+            texts[provider + 1].starts_with(&format!(
+                "{PREFIX}{WORKTREE_INDENT}{ENDPOINT_MARK}ninfer (decision model)"
+            )),
+            "{texts:#?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("ninfer (decision model) · decision-1")),
+            "{texts:#?}"
+        );
+    }
+
     /// An open modal on `scope`, reached with the scope key as a reader does.
     fn opened_at(scope: UsageScope) -> UsageModal {
         let mut modal = UsageModal::new();
@@ -2750,6 +2807,24 @@ mod tests {
         let texts = lifetime_texts(Some(&shared)).join("\n");
         assert!(texts.contains(PROVIDER_HEADING), "{texts}");
         assert!(texts.contains(&named(FOREIGN_PROVIDER)), "{texts}");
+    }
+
+    #[test]
+    fn the_lifetime_view_names_an_endpoint_by_its_name_and_class() {
+        let endpoint = UsageClass::Decisions.usage_provider(FOREIGN_PROVIDER);
+        let usage = LifetimeUsage {
+            by_provider: vec![
+                slice(&endpoint, RECORDED_COST),
+                slice(&test_model().provider, RECORDED_COST),
+            ],
+            ..lifetime()
+        };
+        let texts = lifetime_texts(Some(&usage)).join("\n");
+        assert!(
+            texts.contains(&endpoint_label(&endpoint).unwrap()),
+            "{texts}"
+        );
+        assert!(!texts.contains(&endpoint), "{texts}");
     }
 
     /// Every slice carries its own counters now, so a breakdown row scores its

@@ -289,7 +289,7 @@ fn move_rows(
     to: &str,
 ) -> Result<ProviderHistoryMoved, SessionError> {
     let mut moved = ProviderHistoryMoved {
-        usage_buckets: merge_usage(transaction, (from, to), None)?,
+        usage_buckets: merge_usage(transaction, (from, to), None, None)?,
         ..ProviderHistoryMoved::default()
     };
     for table in PROVIDER_TABLES {
@@ -433,7 +433,7 @@ fn rekey(value: &mut Value, from: &str, to: &str) -> bool {
     }
 }
 
-fn read_state<T: DeserializeOwned>(
+pub(crate) fn read_state<T: DeserializeOwned>(
     transaction: &Transaction<'_>,
     key: StateKey,
 ) -> Result<Option<T>, SessionError> {
@@ -450,7 +450,7 @@ fn read_state<T: DeserializeOwned>(
         .transpose()
 }
 
-fn write_state(
+pub(crate) fn write_state(
     transaction: &Transaction<'_>,
     key: StateKey,
     value: &impl Serialize,
@@ -461,6 +461,17 @@ fn write_state(
          ON CONFLICT(scope, key) DO UPDATE SET \
              value = excluded.value, updated_at = excluded.updated_at",
         params![SCOPE_GLOBAL, key.name, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_state(
+    transaction: &Transaction<'_>,
+    key: StateKey,
+) -> Result<(), SessionError> {
+    transaction.execute(
+        "DELETE FROM state WHERE scope = ?1 AND key = ?2",
+        params![SCOPE_GLOBAL, key.name],
     )?;
     Ok(())
 }

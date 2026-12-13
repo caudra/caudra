@@ -314,6 +314,7 @@ fn prompt_custom() -> Result<(String, EmbeddingEndpointDef)> {
         dimensions: None,
         api_key_env: None,
         allow_http: None,
+        usage_provider: None,
     };
     def.model = loop {
         let model = prompt_line(&format!("  Model (e.g. {}): ", example.model))?;
@@ -395,6 +396,7 @@ tunnel  embedder-1              768          100.64.0.2:8080  saved  active
                 dimensions: Some(WIDTH),
                 api_key_env: None,
                 allow_http: Some(true),
+                usage_provider: None,
             },
         );
         providers

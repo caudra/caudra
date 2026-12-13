@@ -6677,6 +6677,7 @@ mod tests {
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
+    use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::goal_log::GoalLogWrite;
     use caudra_storage::sessions::SessionLease;
     use caudra_storage::tool_ledger::ToolOutcome;
@@ -6972,7 +6973,10 @@ mod tests {
             else {
                 panic!("expected the decision spend, then done: {reported:?}");
             };
-            assert_eq!(provider, DecisionProtocol::TypeSafe.as_str());
+            assert_eq!(
+                provider,
+                &UsageClass::Decisions.usage_provider(DecisionProtocol::TypeSafe.as_str())
+            );
             assert_eq!(model, DecisionProtocol::TypeSafe.default_model());
             assert_eq!(usage.input, FEATURE_INPUT_TOKENS);
             assert!((cost - expected).abs() < COST_TOLERANCE);

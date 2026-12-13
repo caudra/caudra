@@ -45,7 +45,19 @@ export interface Coverage {
   problem: ProviderAccountsProblem | null
 }
 
-export type UsageRow = SeriesKey & Slice
+/** A node that recorded a row under a name it no longer has, with the name a merge on it takes. */
+export interface StaleOn {
+  node: NodeId
+  nodeLabel: string
+  subject: string
+}
+
+export type UsageRow = SeriesKey & Slice & {
+  /** Each node whose row this is under a name it no longer has. */
+  staleOn?: StaleOn[]
+  /** The endpoints a provider row nests, already in its numbers, dearest first. */
+  endpoints?: UsageRow[]
+}
 
 export interface MergedBreakdown {
   rows: UsageRow[]
@@ -167,18 +179,29 @@ function byRank(left: UsageRow, right: UsageRow): number {
 
 const scoped = (node: NodeId, key: string) => `${node}${KEY_SEPARATOR}${key}`
 
+/** Adds `slice`, read in `usage`, into the row of `rows` its key names, and each endpoint it nests into that row's. */
+function mergeRow(rows: Map<string, UsageRow>, slice: Slice & { endpoints?: Slice[] }, key: string, local: boolean, usage: NodeUsage) {
+  const { node, label: nodeLabel, report } = usage
+  const { endpoints, ...numbers } = slice
+  let row = rows.get(key)
+  if (row) add(row, numbers)
+  else rows.set(key, (row = { ...numbers, key, node: local ? node : null, nodeLabel: local ? nodeLabel : null }))
+  const subject = report.stale?.[slice.label]
+  if (subject !== undefined) row.staleOn = [...(row.staleOn ?? []), { node, nodeLabel, subject }]
+  if (endpoints === undefined || endpoints.length === 0) return
+  const nested = new Map((row.endpoints ?? []).map((endpoint) => [endpoint.key, endpoint]))
+  for (const endpoint of endpoints) mergeRow(nested, endpoint, endpoint.label, false, usage)
+  row.endpoints = [...nested.values()].sort(byRank)
+}
+
 function mergeBreakdown(read: readonly NodeUsage[], dimension: Dimension): MergedBreakdown {
   const rows = new Map<string, UsageRow>()
   let other: Omit<Slice, "label"> | null = null
-  for (const { node, label: nodeLabel, report } of read) {
+  for (const usage of read) {
+    const { node, report } = usage
     const breakdown = report.breakdowns[dimension]
     const local = dimension === "project" || dimension === "worktree"
-    for (const slice of breakdown.rows) {
-      const key = local ? scoped(node, slice.label) : slice.label
-      const row = rows.get(key)
-      if (row) add(row, slice)
-      else rows.set(key, { ...slice, key, node: local ? node : null, nodeLabel: local ? nodeLabel : null })
-    }
+    for (const slice of breakdown.rows) mergeRow(rows, slice, local ? scoped(node, slice.label) : slice.label, local, usage)
     if (breakdown.other !== null) {
       const { label: _, ...numbers } = breakdown.other
       other = add(other ?? emptySlice(), numbers)

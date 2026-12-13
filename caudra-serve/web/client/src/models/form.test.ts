@@ -5,7 +5,9 @@ import type { Endpoint, Preset } from "@/models/api"
 import {
   asksBaseUrl,
   asksDimensions,
+  automaticUsageProvider,
   CONSENT_NEEDED,
+  defaultUsageProvider,
   draftOf,
   fieldsOf,
   freeName,
@@ -50,7 +52,7 @@ test("a new endpoint from a preset takes the preset's name, or the next free one
 })
 
 test("a custom endpoint starts empty, on the class's first protocol", () => {
-  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false, keyless: false })
+  expect(fieldsOf({ kind: "new", preset: null }, [], ["typesafe", "openai"])).toEqual({ name: "", protocol: "typesafe", baseUrl: "", model: "", dimensions: "", key: "", allowHttp: false, keyless: false, usageProvider: "" })
 })
 
 test.each([
@@ -83,7 +85,7 @@ test("a remote plain HTTP address does not save until the user allows it, and th
   const fields = { ...fieldsOf(target, [], ["openai"]), name: "tunnel", baseUrl: "http://100.64.0.2:8080/v1", model: "decision-1" }
 
   expect(problemsOf(fields, target, [])).toEqual({ allowHttp: CONSENT_NEEDED })
-  expect(draftOf({ ...fields, allowHttp: true }, target, "decisions", PRESETS)).toEqual({ protocol: "openai", base_url: "http://100.64.0.2:8080/v1", model: "decision-1", allow_http: true })
+  expect(draftOf({ ...fields, allowHttp: true }, target, "decisions", PRESETS, false)).toEqual({ protocol: "openai", base_url: "http://100.64.0.2:8080/v1", model: "decision-1", allow_http: true })
 })
 
 test("a new endpoint may not take a name another endpoint holds", () => {
@@ -109,8 +111,34 @@ test("a draft names its preset only when new, sends the key only when typed, and
   const voyage: FormTarget = { kind: "new", preset: VOYAGE }
   const fields = { ...fieldsOf(voyage, [], ["openai"]), dimensions: "256", key: ` ${KEY} ` }
 
-  expect(draftOf(fields, voyage, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" })
-  expect(draftOf(fieldsOf(edit, [], ["openai"]), edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: OPENAI.base_url, model: SAVED.model, dimensions: 512 })
+  expect(draftOf(fields, voyage, "embeddings", PRESETS, false)).toEqual({ protocol: "openai", base_url: VOYAGE.base_url, model: VOYAGE.model, api_key: KEY, preset: "voyage" })
+  expect(draftOf(fieldsOf(edit, [], ["openai"]), edit, "embeddings", PRESETS, false)).toEqual({ protocol: "openai", base_url: OPENAI.base_url, model: SAVED.model, dimensions: 512 })
+})
+
+test("a draft sends Automatic as null to a node that counts usage, and no usage provider to one that does not", () => {
+  const custom: FormTarget = { kind: "new", preset: null }
+  const fields = { ...fieldsOf(custom, [], ["openai"]), baseUrl: "http://127.0.0.1:8080/v1", model: "decision-1" }
+  const named: FormTarget = { kind: "edit", endpoint: { ...SAVED, usage_provider: "ninfer" } }
+
+  expect(draftOf(fields, custom, "decisions", PRESETS, true).usage_provider).toBeNull()
+  expect(draftOf({ ...fields, usageProvider: "ninfer" }, custom, "decisions", PRESETS, true).usage_provider).toBe("ninfer")
+  expect(draftOf({ ...fields, usageProvider: "ninfer" }, custom, "decisions", PRESETS, false)).not.toHaveProperty("usage_provider")
+  expect(fieldsOf(named, [], ["openai"]).usageProvider).toBe("ninfer")
+})
+
+const PROVIDERS = [{ slug: "ninfer", name: "Ninfer 4090" }, { slug: "openai", name: "OpenAI" }]
+const OPENAI_COUNTED = preset("openai", { usage_provider: "openai" })
+const SAVED_COUNTED: FormTarget = { kind: "edit", endpoint: { ...SAVED, preset: null, base_url: "http://127.0.0.1:8080/v1", default_usage_provider: "ninfer" } }
+const SAVED_UNCOUNTED: FormTarget = { kind: "edit", endpoint: { ...SAVED, preset: null, base_url: "http://127.0.0.1:9090/v1", default_usage_provider: null } }
+
+test.each([
+  ["a preset at its own address", { kind: "new", preset: OPENAI_COUNTED } as FormTarget, OPENAI_COUNTED.base_url, "Automatic (OpenAI)"],
+  ["a saved address the node matched", SAVED_COUNTED, "http://127.0.0.1:8080/v1/", "Automatic (Ninfer 4090)"],
+  ["a saved address nothing matched", SAVED_UNCOUNTED, "http://127.0.0.1:9090/v1", "Automatic (Model endpoints)"],
+  ["an address the node has not seen", SAVED_COUNTED, "http://127.0.0.1:7070/v1", "Automatic (by address)"],
+])("the automatic usage provider of %s", (_, target, baseUrl, label) => {
+  const fields = { ...fieldsOf(target, [], ["openai"]), baseUrl }
+  expect(automaticUsageProvider(defaultUsageProvider(fields, target, [OPENAI_COUNTED]), PROVIDERS)).toBe(label)
 })
 
 test("a test of a moved address asks for the key instead of sending the saved one there", () => {
@@ -127,7 +155,7 @@ test("a moved address saved without a key says so, and sends no key", () => {
   const moved = { ...fieldsOf(edit, [], ["openai"]), baseUrl: "https://elsewhere.example/v1", keyless: true }
 
   expect(keyNeededForTest(moved, edit)).toBeNull()
-  expect(draftOf({ ...moved, key: KEY }, edit, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: "https://elsewhere.example/v1", model: SAVED.model, dimensions: 512, keyless: true })
+  expect(draftOf({ ...moved, key: KEY }, edit, "embeddings", PRESETS, false)).toEqual({ protocol: "openai", base_url: "https://elsewhere.example/v1", model: SAVED.model, dimensions: 512, keyless: true })
 })
 
 test("a Copilot endpoint sends the node's sign-in, never a typed key, and asks for none when it moves", () => {
@@ -138,7 +166,7 @@ test("a Copilot endpoint sends the node's sign-in, never a typed key, and asks f
 
   expect(protocolLabel("copilot")).toBe("GitHub Copilot")
   expect(takesKey("copilot")).toBe(false)
-  expect(draftOf(fields, target, "decisions", [copilot])).toEqual({ protocol: "copilot", base_url: copilot.base_url, model: copilot.model, preset: "copilot" })
+  expect(draftOf(fields, target, "decisions", [copilot], false)).toEqual({ protocol: "copilot", base_url: copilot.base_url, model: copilot.model, preset: "copilot" })
   expect(keyNeededForTest({ ...fieldsOf(saved, [], ["copilot"]), baseUrl: "https://api.business.githubcopilot.com" }, saved)).toBeNull()
 })
 

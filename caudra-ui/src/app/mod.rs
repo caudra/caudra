@@ -250,6 +250,7 @@ use caudra_lua::{
     UntrustedInit, WinView,
 };
 use caudra_providers::calibration;
+use caudra_providers::endpoint_usage::endpoint_usage_provider;
 use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::provider::{adjust_model_for_inspection, setup_thinking};
@@ -4730,8 +4731,8 @@ impl App {
         if self.usage_modal.is_open() {
             self.project_usage = None;
             self.warming_summary = None;
-            self.load_lifetime_usage();
             self.reload_usage_provider_accounts();
+            self.load_lifetime_usage();
             vec![Action::RefreshUsage]
         } else {
             vec![]
@@ -7771,7 +7772,7 @@ impl App {
             UsageScope::Project => self.load_project_usage(),
             UsageScope::Lifetime if self.lifetime_usage.is_none() => {
                 match UsageLedger::open(&self.storage).and_then(|ledger| ledger.lifetime()) {
-                    Ok(lifetime) => self.lifetime_usage = Some(lifetime),
+                    Ok(lifetime) => self.lifetime_usage = Some(self.endpoints_nested(lifetime)),
                     Err(error) => tracing::warn!(%error, "lifetime usage unavailable"),
                 }
             }
@@ -7798,13 +7799,20 @@ impl App {
         {
             Ok(usage) => Some(ProjectSpend {
                 root: root.clone(),
-                usage,
+                usage: self.endpoints_nested(usage),
             }),
             Err(error) => {
                 tracing::warn!(%error, project = %root, "project usage unavailable");
                 None
             }
         };
+    }
+
+    /// `usage` with each endpoint's spend under the provider it counts under.
+    fn endpoints_nested(&self, mut usage: LifetimeUsage) -> LifetimeUsage {
+        let providers = &self.usage_providers;
+        usage.nest_endpoints(&|class, name| endpoint_usage_provider(providers, class, name));
+        usage
     }
 
     fn load_warming_summary(&mut self) {
@@ -7837,6 +7845,7 @@ impl App {
         self.lifetime_usage = None;
         self.project_usage = None;
         self.warming_summary = None;
+        self.reload_usage_provider_accounts();
         self.load_lifetime_usage();
         vec![Action::RefreshUsage]
     }

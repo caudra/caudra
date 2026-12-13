@@ -1596,6 +1596,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 api_key_env: None,
                 allow_http,
                 images: endpoint.images,
+                usage_provider: None,
             };
             if def.signs_in() {
                 return Err(REFUSED_DEFINITION);
@@ -1614,6 +1615,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 dimensions: endpoint.dimensions,
                 api_key_env: None,
                 allow_http,
+                usage_provider: None,
             };
             let mut resolved = def
                 .resolve(&endpoint.name)
@@ -3012,6 +3014,7 @@ mod tests {
             api_key_env: None,
             allow_http: None,
             images: None,
+            usage_provider: None,
         }
     }
 

@@ -29,6 +29,7 @@ pub mod decisions;
 pub mod deferred;
 pub mod efficiency;
 pub mod embeddings;
+pub mod endpoint_usage;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
 pub mod fault;
@@ -105,6 +106,7 @@ pub mod tool_outputs;
 pub mod topics;
 pub mod turn_totals;
 pub mod usage_ledger;
+pub mod usage_merge;
 pub mod usage_place;
 pub mod version;
 pub mod view;

@@ -32,12 +32,18 @@ use caudra_config::embeddings::{
 use caudra_config::global_env_value;
 use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::Destination;
-use caudra_config::providers::{EndpointTable, ProvidersFile, ProvidersFileError};
+use caudra_config::providers::{
+    EndpointTable, ProvidersConfig, ProvidersFile, ProvidersFileError, all_builtins, hub_defined,
+};
 use caudra_config::settings::Applies;
 use caudra_link::control::ModelClass;
+use caudra_providers::endpoint_usage::EndpointOwnership;
+use caudra_providers::provider::{provider_known, usage_provider_name};
 use caudra_providers::provider_accounts::hub::lent_endpoints;
 use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
+use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::provider_accounts::list_provider_accounts;
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
 use serde::de::DeserializeOwned;
@@ -117,6 +123,8 @@ const MISSING_REASON: &str = "missing";
 const LEASE_ENDED_REASON: &str = "lease_ended";
 const NAME_TAKEN_REASON: &str = "name_taken";
 const HIDDEN_BASE_URL: &str = "Its base URL holds a user name, password, query or fragment, or does not parse, so it is not shown here. Enter it again.";
+const UNKNOWN_USAGE_PROVIDER: &str =
+    "This node has no provider by that name. Choose one from the list, or Automatic";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Class {
@@ -144,6 +152,13 @@ impl Class {
         match self {
             Self::Decisions => ModelClass::Decisions,
             Self::Embeddings => ModelClass::Embeddings,
+        }
+    }
+
+    const fn usage(self) -> UsageClass {
+        match self {
+            Self::Decisions => UsageClass::Decisions,
+            Self::Embeddings => UsageClass::Embeddings,
         }
     }
 
@@ -201,6 +216,14 @@ struct ModelsReply {
     revision: String,
     decisions: ClassReply,
     embeddings: ClassReply,
+    /// The providers an endpoint's spend can count under.
+    usage_providers: Vec<UsageProvider>,
+}
+
+#[derive(Serialize)]
+struct UsageProvider {
+    slug: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -235,6 +258,10 @@ struct Listed {
     source: EndpointSource,
     /// Why the table does not resolve, so nothing can use it.
     problem: Option<String>,
+    /// The provider its `usage_provider` names, as written.
+    usage_provider: Option<String>,
+    /// The provider its spend counts under without a `usage_provider`.
+    default_usage_provider: Option<String>,
     /// On a hub, the nodes it lends one of its own endpoints to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     lent_to: Vec<String>,
@@ -291,6 +318,8 @@ struct Preset {
     keyless: bool,
     /// Whether the server takes a vector width.
     dimensions: bool,
+    /// The provider an endpoint from it counts its spend under.
+    usage_provider: Option<&'static str>,
 }
 
 /// An endpoint as a form sends it. Never printed: it may hold a key.
@@ -316,6 +345,10 @@ struct Draft {
     /// environment variable.
     #[serde(default)]
     preset: Option<String>,
+    /// The provider its spend counts under, `null` or blank to infer it.
+    /// Absent keeps the saved one, as a client that predates the field sends.
+    #[serde(default, deserialize_with = "sent")]
+    usage_provider: Option<Option<String>>,
 }
 
 impl Draft {
@@ -341,6 +374,11 @@ struct Activate {
 /// An `Option` that must be sent, as `null` when it is `None`.
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     Option::deserialize(deserializer)
+}
+
+/// A field that was sent, as `null` when it is `None`.
+fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]
@@ -449,6 +487,7 @@ impl From<EndpointsError> for Refusal {
             error @ (EndpointsError::Credential { .. }
             | EndpointsError::ActiveRow { .. }
             | EndpointsError::Lending(_)
+            | EndpointsError::Usage { .. }
             | EndpointsError::Pending(_)) => Self::Failed(error.to_string()),
         }
     }
@@ -475,11 +514,112 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
 
 fn models_reply(state_dir: &StateDir, links: Option<&LinkHub>) -> Result<ModelsReply, Refusal> {
     let snapshot = named_endpoints::snapshot(state_dir)?;
+    let config = usage_config(&snapshot.file);
+    let resolved = resolved_usage_config(&snapshot.file, &config);
+    let configs = UsageConfigs {
+        written: &config,
+        resolved: &resolved,
+    };
+    let decisions = class_reply(Class::Decisions, &snapshot, configs, state_dir, links);
+    let embeddings = class_reply(Class::Embeddings, &snapshot, configs, state_dir, links);
+    let named = [&decisions, &embeddings]
+        .into_iter()
+        .flat_map(|reply| &reply.endpoints)
+        .flat_map(|listed| [&listed.usage_provider, &listed.default_usage_provider])
+        .flatten()
+        .cloned();
     Ok(ModelsReply {
-        decisions: class_reply(Class::Decisions, &snapshot, state_dir, links),
-        embeddings: class_reply(Class::Embeddings, &snapshot, state_dir, links),
+        usage_providers: usage_providers(&config, state_dir, named),
+        decisions,
+        embeddings,
         revision: snapshot.revision,
     })
+}
+
+/// The providers `file` writes and the managing hub defines, which a
+/// `usage_provider` may name besides the built-ins.
+fn usage_config(file: &ProvidersFile) -> ProvidersConfig {
+    let mut config = file.written().clone();
+    for (slug, def) in hub_defined() {
+        config.providers.entry(slug).or_insert(def);
+    }
+    config
+}
+
+/// [`usage_config`] with every reference expanded, as usage reports read
+/// it, else `written` while one does not resolve.
+fn resolved_usage_config(file: &ProvidersFile, written: &ProvidersConfig) -> ProvidersConfig {
+    match file.resolved() {
+        Ok(mut config) => {
+            for (slug, def) in hub_defined() {
+                config.providers.entry(slug).or_insert(def);
+            }
+            config
+        }
+        Err(error) => {
+            tracing::debug!(%error, "a providers.toml reference does not resolve, so usage providers are inferred from the file as written");
+            written.clone()
+        }
+    }
+}
+
+/// The providers config as the file writes it, which a listing shows, and
+/// with its references expanded, which says where an address leads.
+#[derive(Clone, Copy)]
+struct UsageConfigs<'a> {
+    written: &'a ProvidersConfig,
+    resolved: &'a ProvidersConfig,
+}
+
+/// The providers `config` defines, each built-in with a saved account, and
+/// the `named` ones, by name.
+fn usage_providers(
+    config: &ProvidersConfig,
+    state_dir: &StateDir,
+    named: impl Iterator<Item = String>,
+) -> Vec<UsageProvider> {
+    let signed_in = all_builtins()
+        .into_iter()
+        .map(|builtin| builtin.slug)
+        .filter(|slug| list_provider_accounts(state_dir, slug).is_ok_and(|saved| !saved.is_empty()))
+        .map(str::to_owned);
+    let slugs: HashSet<String> = config
+        .providers
+        .keys()
+        .cloned()
+        .chain(signed_in)
+        .chain(named)
+        .collect();
+    let mut providers: Vec<UsageProvider> = slugs
+        .into_iter()
+        .map(|slug| UsageProvider {
+            name: usage_provider_name(&slug, config),
+            slug,
+        })
+        .collect();
+    providers.sort_by_cached_key(|provider| (provider.name.to_lowercase(), provider.slug.clone()));
+    providers
+}
+
+/// `listed` with the provider its spend counts under, as written, and as
+/// usage reports infer it from the expanded address.
+fn counted(listed: Listed, class: Class, configs: UsageConfigs) -> Listed {
+    let Some(ownership) = EndpointOwnership::of(configs.written, class.usage(), &listed.name)
+    else {
+        return listed;
+    };
+    Listed {
+        default_usage_provider: EndpointOwnership::of(
+            configs.resolved,
+            class.usage(),
+            &listed.name,
+        )
+        .and_then(|resolved| resolved.inferred(configs.resolved)),
+        usage_provider: ownership
+            .explicit
+            .filter(|_| listed.source == EndpointSource::Own),
+        ..listed
+    }
 }
 
 /// The nodes the hub this node is, when it is one, lends its own endpoint
@@ -558,6 +698,7 @@ async fn rename(
 fn class_reply(
     class: Class,
     snapshot: &Snapshot,
+    configs: UsageConfigs,
     state_dir: &StateDir,
     links: Option<&LinkHub>,
 ) -> ClassReply {
@@ -601,6 +742,8 @@ fn class_reply(
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        usage_provider: None,
+                        default_usage_provider: None,
                         lent_to: lent_to(links, class, name),
                     }
                 })
@@ -616,6 +759,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
+                .map(|listed| counted(listed, class, configs))
                 .collect(),
             presets: DECISION_PRESETS
                 .iter()
@@ -659,6 +803,8 @@ fn class_reply(
                         preset: common.preset,
                         source: EndpointSource::Own,
                         problem: common.problem,
+                        usage_provider: None,
+                        default_usage_provider: None,
                         lent_to: lent_to(links, class, name),
                     }
                 })
@@ -674,6 +820,7 @@ fn class_reply(
                         lent.keyed,
                     )
                 }))
+                .map(|listed| counted(listed, class, configs))
                 .collect(),
             presets: EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
         },
@@ -738,6 +885,8 @@ fn lent_row<C: EndpointClass>(
         preset: None,
         source: EndpointSource::Hub,
         problem: (!leased).then(|| LEASE_ENDED.to_owned()),
+        usage_provider: None,
+        default_usage_provider: None,
         lent_to: Vec::new(),
         name,
     }
@@ -820,6 +969,7 @@ fn decision_preset(preset: &DecisionPreset, base_url: String) -> Preset {
         key_url: preset.key_url.map(str::to_owned),
         keyless: false,
         dimensions: false,
+        usage_provider: preset.usage_provider,
     }
 }
 
@@ -833,6 +983,7 @@ fn embedding_preset(preset: &EmbeddingPreset) -> Preset {
         key_url: preset.key_url.map(str::to_owned),
         keyless: preset.api_key_env.is_none(),
         dimensions: preset.takes_dimensions,
+        usage_provider: preset.usage_provider,
     }
 }
 
@@ -1157,6 +1308,11 @@ fn decision_def(
         ),
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
+        usage_provider: chosen_usage_provider(
+            file,
+            draft,
+            existing.and_then(|existing| existing.usage_provider.as_deref()),
+        )?,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
@@ -1185,9 +1341,39 @@ fn embedding_def(
             |existing| existing.api_key_env.clone(),
         ),
         allow_http: None,
+        usage_provider: chosen_usage_provider(
+            file,
+            draft,
+            existing.and_then(|existing| existing.usage_provider.as_deref()),
+        )?,
     };
     def.allow_http = consent(def.needs_allow_http(), &def.base_url, draft.allow_http)?;
     Ok(def)
+}
+
+/// The provider `draft` counts its spend under, `None` to infer it, and
+/// `kept`, the endpoint's saved one, when the draft sends none. One that
+/// names no provider is refused, unless it is `kept`.
+fn chosen_usage_provider(
+    file: &ProvidersFile,
+    draft: &Draft,
+    kept: Option<&str>,
+) -> Result<Option<String>, Refusal> {
+    let Some(chosen) = &draft.usage_provider else {
+        return Ok(kept.map(str::to_owned));
+    };
+    let Some(slug) = chosen
+        .as_deref()
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+    else {
+        return Ok(None);
+    };
+    if kept == Some(slug) || provider_known(slug, &usage_config(file)) {
+        Ok(Some(slug.to_owned()))
+    } else {
+        Err(Refusal::Invalid(UNKNOWN_USAGE_PROVIDER.to_owned()))
+    }
 }
 
 fn protocol<T: DeserializeOwned>(name: &str) -> Result<T, Refusal> {
@@ -1641,6 +1827,8 @@ mod tests {
                 "preset": null,
                 "source": "own",
                 "problem": null,
+                "usage_provider": null,
+                "default_usage_provider": null,
             })
         );
         println!("{OWN_CONFIG_DONE}");
@@ -1979,6 +2167,70 @@ mod tests {
     }
 
     #[test]
+    fn an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with() {
+        const PROVIDER: &str = "ninfer-4090";
+        const USAGE_PROVIDER: &str = "usage_provider";
+        const ABSENT_KEEPS: &str = "a save without usage_provider must keep the saved one";
+        const NULL_CLEARS: &str = "a save with a null usage_provider must infer it again";
+        if !own_config(
+            "an_endpoint_counts_its_usage_under_the_provider_it_names_or_shares_an_address_with",
+        ) {
+            return;
+        }
+        let (base_url, _requests) = embedding_server(200, VECTOR);
+        write_providers(&format!(
+            "[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n\n[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\nmodel = \"{MODEL}\"\n"
+        ));
+        let node = Node::start();
+        let inferred = node.list();
+        let named = |usage_provider: &str| json!({ "protocol": "openai", "base_url": base_url, "model": MODEL, "keyless": true, USAGE_PROVIDER: usage_provider });
+
+        let (unknown, unknown_body) = node.save(LOCAL, named("nowhere"));
+        let (saved, _) = node.save(LOCAL, named(PROVIDER));
+        let after_named = node.list();
+        let mut without = named(PROVIDER);
+        without.as_object_mut().unwrap().remove(USAGE_PROVIDER);
+        let (resaved, _) = node.save(LOCAL, without);
+        let after_absent = node.list();
+        let mut cleared = named(PROVIDER);
+        cleared[USAGE_PROVIDER] = Value::Null;
+        node.save(LOCAL, cleared);
+        let after_null = node.list();
+
+        assert_eq!(listed(&inferred, LOCAL)[USAGE_PROVIDER], Value::Null);
+        assert_eq!(listed(&inferred, LOCAL)["default_usage_provider"], PROVIDER);
+        assert!(
+            inferred["usage_providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|provider| provider["slug"] == PROVIDER),
+            "{inferred}"
+        );
+        assert_eq!(
+            unknown.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            unknown.body
+        );
+        assert_eq!(unknown_body["error"], UNKNOWN_USAGE_PROVIDER);
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(listed(&after_named, LOCAL)[USAGE_PROVIDER], PROVIDER);
+        assert_eq!(resaved.status, StatusCode::OK, "{}", resaved.body);
+        assert_eq!(
+            listed(&after_absent, LOCAL)[USAGE_PROVIDER],
+            PROVIDER,
+            "{ABSENT_KEEPS}"
+        );
+        assert_eq!(
+            listed(&after_null, LOCAL)[USAGE_PROVIDER],
+            Value::Null,
+            "{NULL_CLEARS}"
+        );
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
     fn a_referenced_endpoint_lists_and_saves_as_written() {
         const VARIABLE: &str = "CAUDRA_TEST_MODELS_BASE_URL";
         if env::var_os(OWN_CONFIG_ENV).is_none() {
@@ -2008,6 +2260,35 @@ mod tests {
         assert!(written.contains(&reference), "{written}");
         assert!(!written.contains(&base_url), "{written}");
         assert!(!written.contains(CANARY), "{written}");
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_referenced_address_counts_under_the_provider_it_expands_to() {
+        const VARIABLE: &str = "CAUDRA_TEST_MODELS_USAGE_BASE_URL";
+        const PROVIDER: &str = "ninfer-4090";
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            let (base_url, _requests) = embedding_server(200, VECTOR);
+            in_own_config(
+                &format!("{MODULE}a_referenced_address_counts_under_the_provider_it_expands_to"),
+                &[(VARIABLE, &base_url)],
+            );
+            return;
+        }
+        let base_url = env::var(VARIABLE).unwrap();
+        let reference = format!("{{env:{VARIABLE}}}");
+        write_providers(&format!(
+            "[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"{base_url}\"\n\n[embeddings.{LOCAL}]\nprotocol = \"openai\"\nbase_url = \"{reference}\"\nmodel = \"{MODEL}\"\n"
+        ));
+
+        let list = Node::start().list();
+
+        assert_eq!(
+            listed(&list, LOCAL)["default_usage_provider"],
+            PROVIDER,
+            "{list}"
+        );
+        assert_eq!(listed(&list, LOCAL)["base_url"], reference.as_str());
         println!("{OWN_CONFIG_DONE}");
     }
 
@@ -2137,6 +2418,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         };
         let mut endpoint = def.resolve(LENT).unwrap();
         endpoint.lent = true;
@@ -2194,6 +2476,7 @@ mod tests {
                 dimensions: None,
                 api_key_env: None,
                 allow_http: None,
+                usage_provider: None,
             }
             .resolve(LENT)
             .unwrap();
@@ -2234,6 +2517,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2277,6 +2561,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: Some(true),
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2323,6 +2608,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: Some(true),
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();
@@ -2514,6 +2800,7 @@ mod tests {
             dimensions: None,
             api_key_env: None,
             allow_http: None,
+            usage_provider: None,
         }
         .resolve(LENT)
         .unwrap();

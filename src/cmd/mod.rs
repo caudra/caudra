@@ -34,6 +34,7 @@ mod speed;
 mod storage;
 mod subcmd;
 mod tui;
+mod usage;
 mod workcell_runtime;
 mod worktree;
 
@@ -899,6 +900,7 @@ pub fn dispatch(
             logs::run(follow, level, lines, json)?;
         }
         Some(Command::Storage { action }) => storage::run(action, &cli)?,
+        Some(Command::Usage { action }) => usage::run(action)?,
         Some(Command::Prompt {
             variant,
             plan,
