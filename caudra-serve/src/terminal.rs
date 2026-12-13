@@ -6435,11 +6435,12 @@ mod tests {
                 bridge(socket, &terminal, &limits, signed_out, None).await;
             }
         });
-        runtime.block_on(async {
+        let _page = runtime.block_on(async {
             let (mut page, _) = page_said_hello(page).await;
             time::timeout(WAIT, read_to_a_frame_larger_than(page.get_mut(), TINY_PIPE))
                 .await
                 .expect("the shell's output never filled the pipe");
+            page
         });
 
         assert!(!served.is_finished(), "{CLOSED_BEFORE_SIGN_OUT}");

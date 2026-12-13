@@ -703,7 +703,10 @@ fn a_command_goes_to_the_server_of_this_machine_while_it_runs() {
 
 #[test]
 fn a_machine_whose_hub_routes_no_mail_has_no_hub() {
-    let rig = Rig::start();
+    let rig = Rig::around(TestServer::start_with_access(Access {
+        idle: true,
+        ..Access::default()
+    }));
     let machine = Machine::linked(&rig);
     let session = machine.register(None);
 

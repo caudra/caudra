@@ -5194,13 +5194,14 @@ fn idle_compact_does_not_snapshot_an_unsuccessful_summary(error: Option<AgentErr
         let request = fixture.compact().await;
         let before = fixture.handles.history.load_full();
         let cancelled = matches!(error, Some(AgentError::Cancelled));
-        request
-            .reply
-            .send(match error {
-                Some(error) => Err(error),
-                None => Ok(StreamResponse::default()),
-            })
-            .unwrap();
+        match error {
+            Some(error) => request.reply.send(Err(error)).unwrap(),
+            None => {
+                request.reply.send(Ok(StreamResponse::default())).unwrap();
+                let trimmed = fixture.requests.recv_async().await.unwrap();
+                trimmed.reply.send(Ok(StreamResponse::default())).unwrap();
+            }
+        }
         loop {
             let envelope = fixture.handles.agent_rx.recv_async().await.unwrap();
             let ended = envelope.subagent.is_none()
