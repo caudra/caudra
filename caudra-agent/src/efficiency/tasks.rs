@@ -440,6 +440,7 @@ impl<'a> OpenTask<'a> {
             cache_write: 0,
             output: 0,
             reasoning: 0,
+            reasoning_estimated: Some(false),
             cost: runs.cost,
             unpriced: runs.unpriced,
             subscription: runs.subscription,
@@ -461,6 +462,10 @@ impl<'a> OpenTask<'a> {
             task.cache_write += used.cache_write;
             task.output += used.output;
             task.reasoning += used.reasoning;
+            task.reasoning_estimated = task
+                .reasoning_estimated
+                .zip(used.reasoning_estimated)
+                .map(|(task, used)| task || used);
             task.cost += used.cost;
             task.unpriced += used.unpriced;
             task.subscription |= used.subscription;
@@ -619,6 +624,7 @@ mod tests {
             cache_write: 5,
             output,
             reasoning: 0,
+            reasoning_estimated: Some(false),
             cost: COST,
             unpriced: 0,
         }
@@ -810,6 +816,29 @@ mod tests {
         );
         assert_eq!(closed[0].0.steps, 4);
         assert_eq!(closed[0].0.cost, 2.0 * COST);
+    }
+
+    #[test_case(Some(false), Some(false), Some(false) ; "reported_by_every_turn")]
+    #[test_case(Some(false), Some(true), Some(true) ; "estimated_for_one_turn")]
+    #[test_case(Some(true), None, None ; "a_turn_stored_before_estimates")]
+    fn a_task_estimated_its_reasoning_when_any_turn_did_and_knows_it_only_when_every_turn_does(
+        first: Option<bool>,
+        second: Option<bool>,
+        expected: Option<bool>,
+    ) {
+        let estimated = |estimated| {
+            move |turn: &mut StoredTurn| turn.record.models[0].reasoning_estimated = estimated
+        };
+        let turns = Turns::new()
+            .user(TurnEnd::Finished, &judged(CORRECTION, STALLED, SURE))
+            .last(estimated(first))
+            .user(TurnEnd::Finished, &judged(NEW_REQUEST, FINISHED, SURE))
+            .last(estimated(second))
+            .user(TurnEnd::Finished, &[]);
+
+        let closed = assemble(&turns.turns, START, true);
+
+        assert_eq!(closed[0].0.reasoning_estimated, expected);
     }
 
     #[test]

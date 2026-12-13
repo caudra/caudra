@@ -36,10 +36,11 @@ const INSERT_TURN: &str = "INSERT INTO efficiency_turns (session_id, prompt_id, 
     parent_prompt, started_at, ended_at, cwd, origin, end_reason, tool_calls, tool_errors) \
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) RETURNING id";
 const INSERT_MODEL: &str = "INSERT INTO efficiency_turn_models (turn, purpose, provider, model, \
-    effort, subscription, steps, input, cache_read, cache_write, output, reasoning, cost, unpriced) \
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+    effort, subscription, steps, input, cache_read, cache_write, output, reasoning, cost, unpriced, \
+    reasoning_estimated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
 const MODELS_OF: &str = "SELECT purpose, provider, model, effort, subscription, steps, input, \
-    cache_read, cache_write, output, reasoning, cost, unpriced FROM efficiency_turn_models \
+    cache_read, cache_write, output, reasoning, cost, unpriced, reasoning_estimated \
+    FROM efficiency_turn_models \
     WHERE turn = ?1 ORDER BY purpose, provider, model, effort, subscription";
 const LABELS_OF: &str =
     "SELECT question, label, probability FROM efficiency_labels WHERE turn = ?1 ORDER BY question";
@@ -60,8 +61,9 @@ const INSERT_TASK: &str = "INSERT INTO efficiency_tasks (session_id, kind, start
     close_reason, outcome, outcome_source, confirmed, uncertain, turns, corrections, provider, \
     model, effort, mixed, task_type, size, cwd, steps, tool_calls, tool_errors, input, cache_read, \
     cache_write, output, reasoning, cost, unpriced, subscription, subagent_cost, compaction_cost, \
-    duration_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32) RETURNING id";
+    duration_ms, reasoning_estimated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
+    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, \
+    ?32, ?33) RETURNING id";
 const TASKS_IN: &str = "SELECT * FROM efficiency_tasks WHERE closed_at >= ?1 AND closed_at < ?2 \
     AND (?3 IS NULL OR kind = ?3) ORDER BY closed_at DESC, id DESC";
 const AWAITING_JUDGE: &str = "SELECT count(*) FROM efficiency_turns WHERE settled_at IS NULL \
@@ -167,6 +169,14 @@ CREATE TABLE efficiency_labels (
     PRIMARY KEY(turn, question)
 ) STRICT, WITHOUT ROWID;
 "#;
+/// Schema 86. `NULL` marks a row stored before Caudra estimated reasoning a
+/// provider leaves out of its usage.
+pub(crate) const REASONING_ESTIMATED: &str = "
+ALTER TABLE efficiency_turn_models ADD COLUMN reasoning_estimated INTEGER
+    CHECK(reasoning_estimated IN (0, 1));
+ALTER TABLE efficiency_tasks ADD COLUMN reasoning_estimated INTEGER
+    CHECK(reasoning_estimated IN (0, 1));
+";
 
 text_enum! {
     TurnOrigin as "efficiency turn origin" {
@@ -253,6 +263,11 @@ pub struct ModelUse {
     pub cache_write: u64,
     pub output: u64,
     pub reasoning: u64,
+    /// Part of `reasoning` was estimated as the output past the visible
+    /// text and tool calls, the provider counting reasoning only as output.
+    /// `None` for a row stored before Caudra estimated it, whose `reasoning`
+    /// of 0 says nothing.
+    pub reasoning_estimated: Option<bool>,
     /// The cost of the requests that had one.
     pub cost: f64,
     /// Requests with no known cost.
@@ -329,6 +344,11 @@ pub struct TaskRecord {
     pub cache_write: u64,
     pub output: u64,
     pub reasoning: u64,
+    /// Part of `reasoning` was estimated as the output past the visible
+    /// text and tool calls, the provider counting reasoning only as output.
+    /// `None` for a row stored before Caudra estimated it, whose `reasoning`
+    /// of 0 says nothing.
+    pub reasoning_estimated: Option<bool>,
     /// Every priced request, subagent runs and compaction included.
     pub cost: f64,
     pub unpriced: u32,
@@ -629,6 +649,7 @@ pub(crate) fn insert(connection: &Connection, turn: &TurnRecord) -> Result<(), S
             to_i64(model.reasoning, "reasoning")?,
             model.cost,
             model.unpriced,
+            model.reasoning_estimated,
         ])?;
     }
     let oldest = ended - to_i64(MAX_AGE.as_millis(), "ended_at")?;
@@ -706,6 +727,7 @@ fn insert_task(connection: &Connection, task: &TaskRecord) -> Result<i64, Sessio
             task.subagent_cost,
             task.compaction_cost,
             to_i64(task.duration_ms, "duration_ms")?,
+            task.reasoning_estimated,
         ],
         |row| row.get(0),
     )?)
@@ -730,6 +752,7 @@ fn turn_of(connection: &Connection, row: &Row<'_>) -> Result<StoredTurn, Session
             cache_write: unsigned(model, 8, "cache_write")?,
             output: unsigned(model, 9, "output")?,
             reasoning: unsigned(model, 10, "reasoning")?,
+            reasoning_estimated: model.get(13)?,
             cost: model.get(11)?,
             unpriced: model.get(12)?,
         });
@@ -809,6 +832,7 @@ fn task_of(row: &Row<'_>) -> Result<StoredTask, SessionError> {
             cache_write: unsigned(row, 24, "cache_write")?,
             output: unsigned(row, 25, "output")?,
             reasoning: unsigned(row, 26, "reasoning")?,
+            reasoning_estimated: row.get("reasoning_estimated")?,
             cost: row.get("cost")?,
             unpriced: row.get("unpriced")?,
             subscription: row.get("subscription")?,
@@ -908,6 +932,7 @@ mod tests {
             cache_write: 50,
             output: 400,
             reasoning: 120,
+            reasoning_estimated: (purpose == UsagePurpose::Chat).then_some(true),
             cost: COST,
             unpriced: 0,
         }
@@ -970,6 +995,7 @@ mod tests {
             cache_write: 50,
             output: 400,
             reasoning: 120,
+            reasoning_estimated: Some(true),
             cost: COST,
             unpriced: 0,
             subscription: false,

@@ -108,6 +108,9 @@ export function distribution(values: readonly (number | null)[]): Distribution |
   return interval && { median: quantile(sorted, 0.5), p90: quantile(sorted, P90), interval }
 }
 
+/** A task stored before Caudra estimated the reasoning a provider counts only as output, whose 0 says nothing. */
+export const reasoningKnown = (t: EfficiencyTask) => t.reasoning_estimated !== null || t.reasoning > 0
+
 export const METRICS = {
   turns: (t: EfficiencyTask) => t.turns,
   steps: (t: EfficiencyTask) => t.steps,
@@ -116,8 +119,8 @@ export const METRICS = {
   cache_read: (t: EfficiencyTask) => t.cache_read,
   cache_write: (t: EfficiencyTask) => t.cache_write,
   output: (t: EfficiencyTask) => t.output,
-  reasoning: (t: EfficiencyTask) => t.reasoning,
-  reasoning_share: (t: EfficiencyTask) => ratio(t.reasoning, t.output),
+  reasoning: (t: EfficiencyTask) => reasoningKnown(t) ? t.reasoning : null,
+  reasoning_share: (t: EfficiencyTask) => reasoningKnown(t) ? ratio(t.reasoning, t.output) : null,
   duration: (t: EfficiencyTask) => t.duration_ms / MS_PER_SECOND,
 } satisfies Record<string, (task: EfficiencyTask) => number | null>
 export type Metric = keyof typeof METRICS
@@ -171,6 +174,8 @@ export function summarize(tasks: readonly EfficiencyTask[]) {
     firstTry: rate(tasks.filter(firstTry).length, n),
     correctionsPerTask: ratio(sum(tasks.map((t) => t.corrections)), n),
     unpriced: tasks.filter((t) => !priced(t)).length,
+    reasoningEstimated: tasks.filter((t) => t.reasoning_estimated).length,
+    reasoningUnknown: tasks.filter((t) => !reasoningKnown(t)).length,
     subscription: tasks.some((t) => t.subscription),
     cost: costOf(tasks),
   }

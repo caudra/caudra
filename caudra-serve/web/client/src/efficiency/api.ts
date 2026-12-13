@@ -23,7 +23,7 @@ export const efficiencyTaskSchema = z.object({
   turns: z.int().min(1), corrections: count, provider: z.string(), model: z.string(), effort: z.string(), mixed: z.boolean(),
   task_type: z.enum(TASK_TYPES).nullable(), size: z.int().min(MIN_TASK_SIZE).max(MAX_TASK_SIZE).nullable(),
   cwd: z.string(), project: z.string(), steps: count, tool_calls: count, tool_errors: count,
-  input: count, cache_read: count, cache_write: count, output: count, reasoning: count,
+  input: count, cache_read: count, cache_write: count, output: count, reasoning: count, reasoning_estimated: z.boolean().nullable().default(null),
   cost: usd, unpriced: count, subscription: z.boolean(), subagent_cost: usd, compaction_cost: usd, duration_ms: count,
   capabilities: z.record(z.string(), z.boolean().nullable()).default({}), wrote_files: z.boolean().default(false),
 })
