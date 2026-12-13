@@ -102,8 +102,9 @@ const = "HUB_LEASES_VERSION"
 # which an older build reads as unknown and drops the same way. v3 adds the
 # origin of each decision and embedding endpoint the hub lends, by class and
 # name, so a node that was away still follows a rename. A file with no
-# endpoint origins is still written as v2. An older build drops a v3 file's
-# list until the hub tells it again.
+# endpoint origins is still written as v2. An older build refuses a v3 file
+# and opens no link store, so it never writes over the file, which stays as
+# the newer build left it.
 kind = "record"
 
 [[tracked]]
