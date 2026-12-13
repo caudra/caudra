@@ -6,6 +6,8 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 
 const USAGE_PATH = "/manage/usage"
 const SESSIONS_SEGMENT = "/sessions"
+const MERGE_SEGMENT = "/merge"
+const TARGETS_SEGMENT = "/targets"
 export const USAGE_VERSION = 2
 export class OlderUsageVersion extends Error {}
 export const STEPS = ["hour", "day", "week", "month"] as const
@@ -22,6 +24,8 @@ export type UsageFilters = Partial<Record<Dimension, string>>
 export const usagePath = (node: NodeId) => `${nodePrefix(node)}${USAGE_PATH}`
 export const usageSessionsPath = (node: NodeId) => `${usagePath(node)}${SESSIONS_SEGMENT}`
 export const usageSessionPath = (node: NodeId, id: string) => `${usageSessionsPath(node)}/${encodeURIComponent(id)}`
+export const usageMergePath = (node: NodeId) => `${usagePath(node)}${MERGE_SEGMENT}`
+export const usageMergeTargetsPath = (node: NodeId) => `${usageMergePath(node)}${TARGETS_SEGMENT}`
 
 const count = z.number()
 const cost = z.number()
@@ -95,6 +99,9 @@ export const usageReportSchema = z.object({
   places: z.array(z.object({ project: z.string(), worktree: z.string() })),
   /** The name the node shows each provider its rows name by, keyed by slug. Absent from an older node. */
   provider_names: z.record(z.string(), z.string()).optional(),
+  /** The provider, provider account and endpoint rows whose name the node no longer has, by label, with the name a
+   * merge takes for each. Absent from an older node. */
+  stale: z.record(z.string(), z.string()).optional(),
 })
 
 const sessionRowSchema = z.object({
@@ -141,6 +148,28 @@ export const sessionDetailSchema = z.object({
   warming: z.array(warmingSchema),
 })
 
+export const mergeTargetsSchema = z.object({
+  version,
+  from: z.string(),
+  /** Such as `provider account` or `decision model`. */
+  kind: z.string(),
+  /** The likeliest first. */
+  targets: z.array(z.object({ name: z.string(), suggested: z.boolean() })),
+})
+
+const tableMovedSchema = z.object({ table: z.string(), rows: count, tokens: count, cost, turns: count })
+
+export const usageMergedSchema = z.object({
+  version,
+  dry_run: z.boolean(),
+  from: z.string(),
+  into: z.string(),
+  model: z.string().nullable(),
+  tables: z.array(tableMovedSchema),
+  /** Where the node copied every row it changed, null for a dry run. */
+  backup: z.string().nullable(),
+})
+
 export type Totals = z.infer<typeof totalsSchema>
 export type Slice = z.infer<typeof sliceSchema>
 export type Breakdown = z.infer<typeof breakdownSchema>
@@ -153,6 +182,18 @@ export type SessionRow = z.infer<typeof sessionRowSchema>
 export type SessionsReply = z.infer<typeof sessionsReplySchema>
 export type SessionSlice = z.infer<typeof sessionSliceSchema>
 export type SessionDetail = z.infer<typeof sessionDetailSchema>
+export type MergeTargets = z.infer<typeof mergeTargetsSchema>
+export type MergeTarget = MergeTargets["targets"][number]
+export type TableMoved = z.infer<typeof tableMovedSchema>
+export type UsageMerged = z.infer<typeof usageMergedSchema>
+
+/** A move of the usage recorded under `from` into `into`, of the models the glob `model` matches when it is set. */
+export interface UsageMergeRequest {
+  from: string
+  into: string
+  model: string | null
+  dry_run: boolean
+}
 
 /** What one read of the ledger asks a node: a range, the zone and step its buckets follow, what its series splits
  * by, and the filters. A null `from` reads all time. */
@@ -178,6 +219,8 @@ export interface UsageClient {
   report: (node: NodeId, params: UsageParams, signal?: AbortSignal) => Promise<UsageReport>
   sessions: (node: NodeId, params: SessionsParams, signal?: AbortSignal) => Promise<SessionsReply>
   session: (node: NodeId, id: string, signal?: AbortSignal) => Promise<SessionDetail>
+  mergeTargets: (node: NodeId, from: string, signal?: AbortSignal) => Promise<MergeTargets>
+  merge: (node: NodeId, request: UsageMergeRequest, signal?: AbortSignal) => Promise<UsageMerged>
 }
 
 function query(entries: Record<string, string | number | null | undefined>): string {
@@ -191,8 +234,8 @@ export const sessionsQuery = (params: SessionsParams) => query({ ...params })
 
 export function usageClient(fetch: Fetch, storage: TokenStorage): UsageClient {
   const send = signedIn(fetch, storage)
-  const read = async <T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal) => {
-    const body = await (await send(path, { signal })).json()
+  const read = async <T>(path: string, schema: z.ZodType<T>, signal?: AbortSignal, init: RequestInit = {}) => {
+    const body = await (await send(path, { ...init, signal })).json()
     if (typeof body?.version === "number" && body.version < USAGE_VERSION) throw new OlderUsageVersion()
     return schema.parse(body)
   }
@@ -200,5 +243,8 @@ export function usageClient(fetch: Fetch, storage: TokenStorage): UsageClient {
     report: (node, params, signal) => read(`${usagePath(node)}?${reportQuery(params)}`, usageReportSchema, signal),
     sessions: (node, params, signal) => read(`${usageSessionsPath(node)}?${sessionsQuery(params)}`, sessionsReplySchema, signal),
     session: (node, id, signal) => read(usageSessionPath(node, id), sessionDetailSchema, signal),
+    mergeTargets: (node, from, signal) => read(`${usageMergeTargetsPath(node)}?${query({ from })}`, mergeTargetsSchema, signal),
+    merge: (node, request, signal) =>
+      read(usageMergePath(node), usageMergedSchema, signal, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) }),
   }
 }

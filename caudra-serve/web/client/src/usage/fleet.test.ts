@@ -50,9 +50,25 @@ function client(answers: Record<string, () => Promise<UsageReport>>) {
     },
     sessions: async () => ({ version: USAGE_VERSION, sessions: [] }),
     session: async () => { throw new Error("unused") },
+    mergeTargets: async () => { throw new Error("unused") },
+    merge: async () => { throw new Error("unused") },
   }
   return { usageClient, asked }
 }
+
+test("a row each node no longer has a name for carries every such node, with the name a merge on it takes", () => {
+  const account = "anthropic/default"
+  const stale = (label: string) => report({
+    breakdowns: { ...report().breakdowns, provider_account: { rows: [slice(account, 1)], other: null } },
+    stale: label === "" ? {} : { [account]: label },
+  })
+
+  const merged = mergeUsage([usage(SELF_NODE, HUB, stale("anthropic:default")), usage(GPU, "gpu", stale("")), usage(OLD, "old", stale("anthropic:default"))], [], PARAMS, "model")
+
+  expect(merged.breakdowns.provider_account.rows.map((row) => [row.label, row.cost, row.staleOn])).toEqual([
+    [account, 3, [{ node: SELF_NODE, nodeLabel: HUB, subject: "anthropic:default" }, { node: OLD, nodeLabel: "old", subject: "anthropic:default" }]],
+  ])
+})
 
 test("nodes with different keys merge: totals add up, rows of a label add up, and each node's projects stay apart", () => {
   const hub = report({

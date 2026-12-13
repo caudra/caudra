@@ -45,7 +45,17 @@ export interface Coverage {
   problem: ProviderAccountsProblem | null
 }
 
-export type UsageRow = SeriesKey & Slice
+/** A node that recorded a row under a name it no longer has, with the name a merge on it takes. */
+export interface StaleOn {
+  node: NodeId
+  nodeLabel: string
+  subject: string
+}
+
+export type UsageRow = SeriesKey & Slice & {
+  /** Each node whose row this is under a name it no longer has. */
+  staleOn?: StaleOn[]
+}
 
 export interface MergedBreakdown {
   rows: UsageRow[]
@@ -175,9 +185,11 @@ function mergeBreakdown(read: readonly NodeUsage[], dimension: Dimension): Merge
     const local = dimension === "project" || dimension === "worktree"
     for (const slice of breakdown.rows) {
       const key = local ? scoped(node, slice.label) : slice.label
-      const row = rows.get(key)
+      let row = rows.get(key)
       if (row) add(row, slice)
-      else rows.set(key, { ...slice, key, node: local ? node : null, nodeLabel: local ? nodeLabel : null })
+      else rows.set(key, (row = { ...slice, key, node: local ? node : null, nodeLabel: local ? nodeLabel : null }))
+      const subject = report.stale?.[slice.label]
+      if (subject !== undefined) row.staleOn = [...(row.staleOn ?? []), { node, nodeLabel, subject }]
     }
     if (breakdown.other !== null) {
       const { label: _, ...numbers } = breakdown.other

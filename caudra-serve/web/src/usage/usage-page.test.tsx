@@ -11,11 +11,11 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
-import { USAGE_VERSION, usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageReport } from "@/usage/api"
+import { USAGE_VERSION, usageMergePath, usageMergeTargetsPath, usagePath, usageSessionPath, usageSessionsPath, type SessionDetail, type UsageMergeRequest, type UsageReport } from "@/usage/api"
 import { part, report, slice, TOTALS, worktreeSlice } from "@/usage/fixture"
 import { OLDER_NODE, USAGE_OFFLINE } from "@/usage/fleet"
 import { browserZone } from "@/usage/query"
-import { ALL_WORKTREES, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
+import { ALL_WORKTREES, backedUp, CAPPED, CHART_CAPPED, coverageSummary, LOADING_SESSION, LOADING_USAGE, MAIN_CHECKOUT, merged, NO_BILLED_USAGE, NO_PRICED_USAGE, onNode, PERIOD, PROJECT, removeFilter, SCALE_LABELS, SHARES_SUMMARY, TOTAL, WORKTREE } from "@/usage/text"
 
 const HUB = "home"
 const GPU = testNodeId("gpu")
@@ -70,13 +70,16 @@ afterEach(() => {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 
 /** Renders `page` at `path` against a hub that lists `nodes`, or answers that status, answering each node's usage
- * from `reports`, a status for a node that refuses, once `held` settles, and noting each usage read. */
-async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | { version: 1 } | number>>, held?: Promise<unknown>) {
+ * from `reports`, a status for a node that refuses, once `held` settles, any other request `answerOther` answers,
+ * and noting each usage read. */
+async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | number, reports: Partial<Record<NodeId, UsageReport | { version: 1 } | number>>, held?: Promise<unknown>, answerOther?: (url: string, init?: RequestInit) => Response | undefined) {
   const asked: string[] = []
   const sessionsAsked: string[] = []
   const store = createAppStore({
-    fetch: async (requested) => {
+    fetch: async (requested, init) => {
       const url = String(requested)
+      const other = answerOther?.(url, init)
+      if (other !== undefined) return other
       if (url === NODES_PATH) return typeof nodes === "number" ? new Response("failed", { status: nodes }) : Response.json(nodes)
       for (const [node, answered] of Object.entries(reports) as [NodeId, (typeof reports)[NodeId]][]) {
         if (url.startsWith(`${usagePath(node)}?`)) {
@@ -412,4 +415,39 @@ test("the worktree picker drills into its project on the selected node, still of
   await settled()
   expect(router.state.location.search).toEqual({ node: [GPU] })
   expect(shown("usage-worktree")).toBe(false)
+})
+
+test("a row under a name its node no longer has merges into the suggested current name after a dry run", async () => {
+  const OLD_ACCOUNT = "anthropic/default"
+  const FROM = "anthropic:default"
+  const INTO = "anthropic:anthropic"
+  const BACKUP = "/state/backups/usage-merge/usage-merge.json"
+  const TABLES = [{ table: "usage_ledger", rows: 2, tokens: 400, cost: 2, turns: 2 }]
+  const stale = report({
+    ...answer(2, OPUS),
+    breakdowns: { ...answer(2, OPUS).breakdowns, provider_account: { rows: [slice(OLD_ACCOUNT, 2)], other: null } },
+    stale: { [OLD_ACCOUNT]: FROM },
+  })
+  const merges: UsageMergeRequest[] = []
+  await mountAt("/usage?tab=provider_account", <UsagePage />, [], { [SELF_NODE]: stale }, undefined, (url, init) => {
+    if (url === `${usageMergeTargetsPath(SELF_NODE)}?from=${encodeURIComponent(FROM)}`) {
+      return Response.json({ version: USAGE_VERSION, from: FROM, kind: "provider account", targets: [{ name: INTO, suggested: true }] })
+    }
+    if (url !== usageMergePath(SELF_NODE)) return undefined
+    const request = JSON.parse(String(init?.body)) as UsageMergeRequest
+    merges.push(request)
+    return Response.json({ version: USAGE_VERSION, dry_run: request.dry_run, from: FROM, into: request.into, model: request.model, tables: TABLES, backup: request.dry_run ? null : BACKUP })
+  })
+
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-merge-row"]')!.click())
+  await settled()
+  await settled()
+
+  expect(text("usage-merge-plan")).toContain("usage_ledger")
+  await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="usage-merge-submit"]')!.click())
+  await settled()
+
+  expect(merges).toEqual([{ from: FROM, into: INTO, model: null, dry_run: true }, { from: FROM, into: INTO, model: null, dry_run: false }])
+  expect(text("usage-merge-result")).toContain(merged(2))
+  expect(text("usage-merge-result")).toContain(backedUp(BACKUP))
 })

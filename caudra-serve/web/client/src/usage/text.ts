@@ -128,6 +128,28 @@ export const coverageSummary = (included: number, total: number) => `${included}
 export const INCLUDED = "Included"
 export const COVERAGE_DETAIL = "Each machine is read live. One that is offline or cannot report usage stays out of every number on this page."
 
+export const MERGE_INTO = "Merge into…"
+export const MERGE_USAGE = "Merge usage"
+export const mergeDetail = (name: string, kind: string) => `This node no longer has the ${kind} ${name}. Move its recorded usage to a name it has now. The node backs up every row it changes first.`
+export const MERGE_NODE = "Node"
+export const MERGE_TARGET = "Move to"
+export const PICK_TARGET = "Pick a name"
+export const SUGGESTED = "suggested"
+export const NO_TARGETS = "This node has no current name of the same kind to move the usage to."
+export const LOADING_TARGETS = "Loading names…"
+export const MERGE_MODEL = "Only models matching"
+export const MERGE_MODEL_HINT = "Leave empty to move every model. A glob such as claude-* moves only the models it matches."
+export const PLANNING = "Counting what would move…"
+export const WOULD_MOVE = "Would move"
+export const TABLE = "Table"
+export const ROWS = "Rows"
+export const MERGE = "Merge"
+export const MERGING = "Merging…"
+export const CANCEL = "Cancel"
+export const CLOSE = "Close"
+export const merged = (rows: number) => `Moved ${rows} ${rows === 1 ? "row" : "rows"}.`
+export const backedUp = (path: string) => `Backup on the node: ${path}. To undo the merge, run caudra usage undo ${path} on that node.`
+
 export const QUOTA = "Quota"
 export const lowestQuota = (percent: string) => `Lowest quota left: ${percent}`
 export const quotaOf = (providerAccount: string, node: string | null) => (node === null ? providerAccount : `${providerAccount} on ${node}`)
