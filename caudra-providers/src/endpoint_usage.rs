@@ -1,6 +1,9 @@
 //! Which provider a named model endpoint's spend counts under, so usage
 //! views list the endpoint beneath that provider and add it to its total.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use caudra_config::decisions::{DecisionPreset, DecisionProtocol};
 use caudra_config::embeddings::EmbeddingPreset;
 use caudra_config::images::ImageBackendPreset;
@@ -14,6 +17,10 @@ use url::Url;
 use crate::provider::provider_known;
 use crate::provider_accounts::hub::lent_endpoints;
 use crate::provider_rename::renamed_provider;
+
+/// The endpoints and the unknown `usage_provider` each names already warned
+/// about, since every turn and usage report looks the provider up again.
+static UNKNOWN_USAGE_PROVIDERS: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
 /// What this machine knows of one endpoint that decides its provider.
 #[derive(Debug, Default)]
@@ -107,7 +114,7 @@ impl EndpointOwnership {
 /// counts under: its `usage_provider`, followed through a provider rename,
 /// else what [`EndpointOwnership::inferred`] finds. `None` for an endpoint
 /// this machine no longer has, or whose `usage_provider` names no provider,
-/// which logs a warning.
+/// which logs a warning once per process.
 pub fn endpoint_usage_provider(
     config: &ProvidersConfig,
     class: UsageClass,
@@ -118,11 +125,18 @@ pub fn endpoint_usage_provider(
         Some(provider) if provider_known(provider, config) => Some(provider.clone()),
         Some(provider) if let Some(renamed) = renamed_provider(provider) => Some(renamed),
         Some(provider) => {
-            warn!(
-                endpoint = %class.usage_provider(name),
-                provider,
-                "usage_provider names no provider, so the endpoint's usage counts under none"
-            );
+            let endpoint = class.usage_provider(name);
+            if UNKNOWN_USAGE_PROVIDERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((endpoint.clone(), provider.clone()))
+            {
+                warn!(
+                    %endpoint,
+                    provider,
+                    "usage_provider names no provider, so the endpoint's usage counts under none"
+                );
+            }
             None
         }
         None => ownership.inferred(config),

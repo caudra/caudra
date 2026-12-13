@@ -119,11 +119,11 @@ const PROTOCOL_CHOICES: &[&str] = &[
     Protocol::Google.as_str(),
 ];
 
-/// The last `providers.toml` this process parsed, which a broken edit falls
-/// back to.
 /// The slugs holding [`ENDPOINT_SEPARATOR`] already warned about, since the
 /// file is read on every lookup.
 static SKIPPED_SLUGS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// The last `providers.toml` this process parsed, which a broken edit falls
+/// back to.
 static LAST_GOOD: Mutex<LastGood> = Mutex::new(LastGood {
     config: None,
     warned: None,
