@@ -3,17 +3,13 @@ use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use caudra_config::config_file::CONFIG_VERSION;
-use caudra_config::config_version::CONFIG_VERSION_KEY;
 use caudra_config::connect::set_connect_enabled;
-use caudra_config::settings_file::GlobalSettingsFile;
-use caudra_config::{Feature, global_config_path};
+use caudra_config::global_config_path;
 use caudra_serve::{CONNECT_INTERFACE, Instance, PairChoice, pair_lines, pair_screen};
 use caudra_storage::StateDir;
 use color_eyre::Result;
@@ -21,8 +17,6 @@ use color_eyre::eyre::{OptionExt, bail, ensure};
 
 use super::service::{self, Invocation};
 
-const EXPERIMENTAL: &[&str] = &["experimental"];
-const FEATURES: [Feature; 2] = [Feature::Connect, Feature::Push];
 const CLAIM_BUDGET: Duration = Duration::from_secs(5);
 const START_BUDGET: Duration = Duration::from_secs(15);
 const CERT_BUDGET: Duration = Duration::from_secs(120);
@@ -35,27 +29,6 @@ const LAN_SETUP: &str = "A phone cannot reach this computer through loopback. On
 const NO_CONNECT_LINK: &str =
     "The Connect address is no longer ready. Run caudra connect status before pairing.";
 const FOREGROUND_HELP: &str = "Run caudra serve to see the error.";
-
-fn configure(path: &Path, mut ask: impl FnMut(Feature) -> Result<bool>) -> Result<()> {
-    let mut file = GlobalSettingsFile::load(path)?;
-    for feature in FEATURES {
-        if file
-            .get(EXPERIMENTAL, feature.key())
-            .and_then(|value| value.as_bool())
-            == Some(true)
-        {
-            continue;
-        }
-        if !ask(feature)? {
-            continue;
-        }
-        if file.document().as_table().is_empty() {
-            file = file.set(&[], CONFIG_VERSION_KEY, i64::from(CONFIG_VERSION).into())?;
-        }
-        file = file.set(EXPERIMENTAL, feature.key(), true.into())?;
-    }
-    Ok(())
-}
 
 pub(super) fn confirm(yes: bool, question: &str) -> Result<bool> {
     if yes {
@@ -127,9 +100,6 @@ pub(super) fn preferred_phone_link(links: &[PairChoice]) -> Option<&PairChoice> 
 
 pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
     let path = global_config_path().ok_or_eyre("no global config directory")?;
-    configure(&path, |feature| {
-        confirm(yes, &format!("Enable {} in {}?", feature, path.display()))
-    })?;
     let install_at_login = if service::available() {
         confirm(yes, "Install caudra serve as a login service?")?
     } else {
@@ -140,12 +110,8 @@ pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let storage = StateDir::resolve()?;
-    let connect = lan.is_none()
-        && GlobalSettingsFile::load(&path)?
-            .get(EXPERIMENTAL, Feature::Connect.key())
-            .and_then(|val| val.as_bool())
-            == Some(true)
-        && confirm(yes, "Open a private HTTPS address through Caudra Connect?")?;
+    let connect =
+        lan.is_none() && confirm(yes, "Open a private HTTPS address through Caudra Connect?")?;
     if connect {
         set_connect_enabled(&path, true)?;
     } else {
@@ -225,20 +191,12 @@ pub(super) fn setup(yes: bool, lan: Option<IpAddr>) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONNECT_INTERFACE, EXPERIMENTAL, FEATURES, LAN_SETUP, NO_CONNECT_LINK, PairChoice,
-        configure, phone_link, preferred_phone_link,
+        CONNECT_INTERFACE, LAN_SETUP, NO_CONNECT_LINK, PairChoice, phone_link, preferred_phone_link,
     };
-    use caudra_config::Feature;
-    use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
-    use caudra_config::settings_file::GlobalSettingsFile;
-    use std::fs;
     #[cfg(target_os = "linux")]
     use std::process::{Command, Stdio};
-    use tempfile::tempdir;
     use test_case::test_case;
 
-    const OLD_CONFIG: &str = "version = 1\nalways_yolo = false\n";
-    const USER_SETTING: &str = "always_yolo = false # keep this comment\n";
     const LAN: &str = "192.0.2.1";
     const LAN_SOCKET: &str = "192.0.2.1:8080";
     const ETHERNET: &str = "eth0";
@@ -306,53 +264,5 @@ mod tests {
             });
         }
         assert_eq!(preferred_phone_link(&links).unwrap().interface, expected);
-    }
-
-    #[test_case(OLD_CONFIG, false; "pending_migration_is_untouched")]
-    #[test_case(USER_SETTING, true; "current_file_keeps_other_settings")]
-    fn setup_respects_config_version(text: &str, current: bool) {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join(CONFIG_FILE);
-        let before = if current {
-            format!("version = {CONFIG_VERSION}\n{text}")
-        } else {
-            text.to_owned()
-        };
-        fs::write(&path, &before).unwrap();
-        assert_eq!(configure(&path, |_| Ok(true)).is_ok(), current);
-        let after = fs::read_to_string(&path).unwrap();
-        if current {
-            assert!(after.contains(USER_SETTING));
-            let mut asked = Vec::new();
-            configure(&path, |feature| {
-                asked.push(feature);
-                Ok(false)
-            })
-            .unwrap();
-            assert!(asked.is_empty());
-        } else {
-            assert_eq!(after, before);
-        }
-    }
-
-    #[test_case(true; "all_features")]
-    #[test_case(false; "declined_push")]
-    fn setup_preserves_feature_choices(push: bool) {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join(CONFIG_FILE);
-        configure(&path, |feature| Ok(feature != Feature::Push || push)).unwrap();
-        let file = GlobalSettingsFile::load(&path).unwrap();
-        for feature in FEATURES {
-            assert_eq!(
-                file.get(EXPERIMENTAL, feature.key())
-                    .and_then(|item| item.as_bool()),
-                (feature != Feature::Push || push).then_some(true)
-            );
-        }
-        assert!(
-            fs::read_to_string(path)
-                .unwrap()
-                .contains(&format!("version = {CONFIG_VERSION}"))
-        );
     }
 }

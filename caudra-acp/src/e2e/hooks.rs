@@ -1,9 +1,6 @@
 //! Hooks and autopilot in sessions the server spawned itself.
 
-use std::sync::Arc;
-
 use caudra_agent::types::Answerer;
-use caudra_config::{Feature, FeatureFlags};
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
@@ -43,28 +40,6 @@ const PAUSED_BY_USER: &str = "user";
 const NO_NOTICE: &str = "the hook's notice must reach the client";
 const STILL_ASKED: &str = "the client must still be asked while autopilot decides";
 const NOT_ASKED: &str = "an arming that waits on a person must ask the client";
-
-/// `params` whose sessions have hooks switched on.
-fn automating(mut params: AcpParams) -> AcpParams {
-    automate(&mut params);
-    params
-}
-
-/// Switches hooks on for the sessions `params` open.
-pub(super) fn automate(params: &mut AcpParams) {
-    let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd| {
-        let mut runtime = resolve(cwd)?;
-        runtime.config.features = FeatureFlags::NONE.with(Feature::Hooks);
-        Ok(runtime)
-    });
-}
-
-pub(super) fn automating_host() -> Host {
-    Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-        automating(params(SELECTED_SPEC, models))
-    })
-}
 
 /// A connection that reads `_caudra/event`s.
 fn structured(host: &Host) -> Client {
@@ -117,7 +92,7 @@ fn an_armed_hook_tells_the_client_its_notice_then_its_firing() {
         ));
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
             permission_mode: Some(PermissionMode::Yolo),
-            ..automating(params(SELECTED_SPEC, models))
+            ..params(SELECTED_SPEC, models)
         });
         let mut client = structured(&host);
         let (cwd, script) = client.project(PROJECT);
@@ -173,7 +148,7 @@ fn a_clients_arming_that_waits_on_a_person_asks_it(answer: &str, approved: bool)
         ));
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| AcpParams {
             permission_mode: Some(PermissionMode::Ask),
-            ..automating(params(SELECTED_SPEC, models))
+            ..params(SELECTED_SPEC, models)
         });
         let mut client = structured(&host);
         let (cwd, _script) = client.project(PROJECT);
@@ -208,7 +183,7 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
         let (cwd, script) = client.project(PROJECT);
         let (sid, opened) = client.open(&cwd);
         assert!(advertises(&opened, AUTOPILOT_FEATURE), "{opened:#}");
-        assert!(!advertises(&opened, HOOK_FEATURE), "{opened:#}");
+        assert!(advertises(&opened, HOOK_FEATURE), "{opened:#}");
         script.reply(Reply::Tool { id: TOOL_ID });
         script.reply(Reply::Text(REPLY));
         let id = client.prompt(&sid, PROMPT);
@@ -266,7 +241,7 @@ fn an_engaged_autopilot_answers_a_prompt_the_client_answers_otherwise() {
 #[test]
 fn a_cancel_ends_autopilot_and_holds_hooks_as_the_users() {
     isolated(|| {
-        let host = automating_host();
+        let host = Host::start();
         let mut client = structured(&host);
         let (cwd, script) = client.project(PROJECT);
         let (sid, _) = client.open(&cwd);

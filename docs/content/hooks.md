@@ -1,32 +1,17 @@
 ---
 title: "Hooks"
-description: "Prompts and short TypeScript handlers a session arms to act on its own events and schedules (experimental)."
+description: "Prompts and short TypeScript handlers a session arms to act on its own events and schedules."
 ---
 
 A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
 
 A hook is a prompt or a short TypeScript handler that one session registers, together with the events that fire it, such as the session going idle, a goal finishing, or a schedule coming due. When an event fires the hook, Caudra either sends its prompt to the session or runs its handler once with the event in scope. That run is a firing. A handler decides with plain `if` statements whether to act, and acts through a few host functions: it can queue a message for the model, set a goal, or notify you.
 
-Hooks are experimental and off by default.
-
 ## Hook or app
 
 Use a hook when this session should act later on its own: post a reminder every morning, check the branch each time a turn ends, or continue a chain of goals. A hook stops acting when its session closes and picks up again when you resume it.
 
 Use an [app](/docs/apps/) when the work must run with no session open, keep a UI, or answer a webhook. For a single objective, a [completion goal](/docs/commands/#completion-goals) is enough.
-
-## Turn them on
-
-Set `hooks = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra:
-
-```toml
-[experimental]
-hooks = true
-```
-
-The `message_received`, `work_finished`, and `commission_finished` events also need `agent_messaging = true`. See [Experimental features](/docs/configuration/#experimental-features).
-
-While the switch is off, Caudra offers no `/hooks` command or status chip, the `code` tool has no `hooks` module, and no hook fires. Turning the switch off keeps the hooks that sessions registered. The session limits live in the global [`[hooks]`](/docs/configuration/#hooks) table.
 
 ## Arm a hook
 

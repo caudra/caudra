@@ -1,5 +1,5 @@
 import { useId, type ComponentProps } from "react"
-import { CloudOffIcon, ExternalLinkIcon, FlaskConicalIcon, GlobeIcon, LoaderCircleIcon, LockIcon, OctagonXIcon, TriangleAlertIcon, type LucideIcon } from "lucide-react"
+import { CloudOffIcon, ExternalLinkIcon, GlobeIcon, LoaderCircleIcon, LockIcon, OctagonXIcon, TriangleAlertIcon, type LucideIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { CopyButton, ValueBox } from "#web/components/surfaces/copy-value"
@@ -20,7 +20,6 @@ const HTTPS = "https://"
 
 const PHASE_ICONS: Record<ConnectPhase, LucideIcon> = {
   loading: LoaderCircleIcon,
-  unavailable: FlaskConicalIcon,
   off: CloudOffIcon,
   suspended: OctagonXIcon,
   starting: LoaderCircleIcon,
@@ -29,7 +28,6 @@ const PHASE_ICONS: Record<ConnectPhase, LucideIcon> = {
 }
 const PHASE_TONES: Record<ConnectPhase, PillTone> = {
   loading: "muted",
-  unavailable: "muted",
   off: "muted",
   suspended: "error",
   starting: "busy",

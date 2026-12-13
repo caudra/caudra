@@ -4762,7 +4762,6 @@ mod tests {
         ControlError, TaskControl as SessionTaskControl, TaskOperation, TaskTarget,
     };
     use async_lock::Semaphore;
-    use caudra_config::FeatureFlags;
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, HistoryItem, ImageMediaType, ImageSource, Message,
         ModelInfo, ProviderEvent, RequestOptions, Role, StandingReminderKind, StopReason,
@@ -6835,7 +6834,7 @@ mod tests {
             fixture.ctx.session_id = Some(fixture.session.id.into());
             fixture.ctx.tool_output_store = Some(store);
             let read = json!({"output_id": reference.id, "pattern": FULL_OUTCOME_TAIL});
-            native::register(&fixture.ctx.registry, FeatureFlags::all()).unwrap();
+            native::register(&fixture.ctx.registry).unwrap();
             let tool = fixture.ctx.registry.get("tool_output").unwrap().tool;
             let retrieved = tool.parse(&read).unwrap().execute(&fixture.ctx).await;
             assert!(!retrieved.is_error);

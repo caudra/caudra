@@ -20,7 +20,7 @@ In an Orca terminal, interactive Caudra reports its state to Orca in the termina
 
 `caudra --session <id>` opens a local session in the directory it works in, wherever you run the command, so project config, plugins and MCP servers come from that directory. A session left in a removed worktree moves back to a remaining checkout first.
 
-Some flags and subcommands belong to [experimental features](/docs/configuration/#experimental-features), which stay off until the global `caudra.toml` turns them on. While a feature is off, `--help` does not list them. Using one anyway stops Caudra with an error that names the `experimental.*` key to set. `caudra update`, `caudra rollback`, `caudra logs`, and `caudra config` do not read settings, so a broken `caudra.toml` cannot stop them.
+`caudra update`, `caudra rollback`, `caudra logs`, and `caudra config` do not read settings, so a broken `caudra.toml` cannot stop them.
 
 ## caudra decisions
 
@@ -62,7 +62,7 @@ caudra embeddings rename gemini vectors
 
 ## caudra message
 
-Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent. This experimental command needs `experimental.agent_messaging`, except for [`check`](#check-the-setup):
+Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent:
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -132,7 +132,7 @@ A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed
 
 ### Ingress tokens from the shell
 
-`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine with messaging on. On a machine without one, they fail and say to run the command on the hub's machine:
+`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine. On a machine without one, they fail and say to run the command on the hub's machine:
 
 ```bash
 caudra message tokens create --label home-assistant --to @house-agent --topic 'home.*'
@@ -166,7 +166,7 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 
 ### Event subscriptions from the shell
 
-`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine with messaging on:
+`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine:
 
 ```bash
 caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --kind held --kind undelivered
@@ -191,11 +191,11 @@ A refused command, such as a subscription for a token that can send, exits 1 wit
 
 ### Pause the hub
 
-`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents. It keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine with messaging on.
+`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents. It keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine.
 
 ### Check the setup
 
-`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. Unlike the other subcommands, it runs with `experimental.agent_messaging` off. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
+`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
 
 ```bash
 caudra message check
@@ -203,7 +203,7 @@ caudra message check
 
 ## caudra agents
 
-`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine with messaging on. Name an agent by its id or its messaging name:
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name:
 
 ```bash
 caudra agents create --alias release --cwd /home/me/src/app --inbound hold
@@ -242,7 +242,7 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 
 ## caudra commissions
 
-`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/#commissions) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine with messaging on:
+`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/#commissions) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine:
 
 ```bash
 caudra commissions list --awaiting-approval
@@ -310,10 +310,10 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--auto` | Start in [Auto mode](/docs/permissions/#auto-mode). Cannot be combined with `--yolo` |
 | `--exit-on-done` | Exit when the agent finishes (TUI wrapper scripts) |
 | `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs a server running on this machine with this state directory. Not available on Windows. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/#attach-a-tui-to-a-session) |
-| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of one derived from its title or worktree. Caudra adds the `peer_` prefix when you leave it out. Needs `experimental.agent_messaging` |
-| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable). Needs `experimental.agent_messaging` |
-| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts). Needs `experimental.agent_messaging` |
-| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist. Needs `experimental.agent_messaging` |
+| `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of one derived from its title or worktree. Caudra adds the `peer_` prefix when you leave it out |
+| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable) |
+| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts) |
+| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist |
 | `--autopilot` | Engage [autopilot](/docs/autopilot/) in the session Caudra starts with. With `-p`, a `/goal <condition>` prompt becomes the goal autopilot owns. `/reload` and `/cd` keep the engagement and its budget. Refused by `caudra acp` |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
 | `--disallowed-tools <LIST>` | Comma-separated deny list |
@@ -650,7 +650,7 @@ Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand fla
 
 ### `caudra mobile setup`
 
-Configure this computer for the experimental [mobile app](/docs/mobile/#pair-a-server). Setup asks before enabling `serve`, `connect`, and `push` in the global configuration. It can install a login service, restart the server, and print a pairing code. Choose Connect for HTTPS or pass `--lan IP` to listen on a trusted network address. `--yes` accepts all changes, including the restart and login service.
+Configure this computer for the experimental [mobile app](/docs/mobile/#pair-a-server). It can install a login service, restart the server, and print a pairing code. Choose Connect for HTTPS or pass `--lan IP` to listen on a trusted network address. `--yes` accepts all changes, including the restart and login service.
 
 Setup waits for Connect to come online with a valid certificate. A phone cannot use a loopback address. After pairing, use Settings to send a test notification. Once the push service accepts it, your phone should show it shortly.
 

@@ -37,12 +37,12 @@ use crate::permissions::{
     PermissionAuthorityProfile, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     filesystem_permission_resource,
 };
+use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, PlanModeAccess, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
-use crate::tools::native::media_diff_call::{self, DiffCall};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
@@ -1256,7 +1256,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use caudra_config::{Effect, FeatureFlags, PermissionRule, ToolKey};
+    use caudra_config::{Effect, PermissionRule, ToolKey};
     use caudra_providers::{ContentBlock, HistoryItem, Message, Role, expand_message};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionRef;
@@ -1466,7 +1466,7 @@ await Promise.all([
             let root = dir.path().canonicalize().unwrap();
             let state = StateDir::from_path(root.join(STATE));
             let mut ctx = stub_ctx_in(&root, rules);
-            crate::tools::native::register(&ctx.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state.clone())));
             let session = Session {
                 store: MediaStore::new(&state),

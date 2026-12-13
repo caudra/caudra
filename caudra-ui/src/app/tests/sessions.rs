@@ -1120,15 +1120,9 @@ fn invocation_profile_override_does_not_replace_stored_selection() {
     );
 }
 
-#[test_case(false; "experiment_disabled")]
-#[test_case(true; "experiment_enabled")]
-fn peer_controls_survive_checkpoint_and_reload(enabled: bool) {
+#[test]
+fn peer_controls_survive_checkpoint_and_reload() {
     let (_tmp, dir, writer, mut app) = tempdir_app();
-    app.features = if enabled {
-        FeatureFlags::NONE.with(Feature::AgentMessaging)
-    } else {
-        FeatureFlags::NONE
-    };
     app.state.session_mut().meta.peer_controls = Some(stored_peer_controls());
     crate::push_history_message(
         app.state.session_mut(),
@@ -1136,13 +1130,11 @@ fn peer_controls_survive_checkpoint_and_reload(enabled: bool) {
     );
     app.checkpoint_now();
     let id = app.state.session.id;
-    let features = app.features;
     drain_writer(app, writer);
     let loaded = AppSession::load(id, &dir).unwrap();
     assert_eq!(loaded.meta.peer_controls, Some(stored_peer_controls()));
 
     let mut restored = test_app();
-    restored.features = features;
     restored
         .apply_loaded_session(loaded, &test_model())
         .unwrap();
@@ -1197,13 +1189,11 @@ fn peer_controls_survive_conversation_rewind() {
     assert!(app.state.session.meta.automatic_wakes_suppressed);
 }
 
-#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, true, true; "cancelled_process_resume")]
-#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, true, true; "exhausted_process_resume")]
-#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, false, true; "cancelled_loaded_session")]
-#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, false, true; "exhausted_loaded_session")]
-#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, true, false; "disabled_process_resume")]
-#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, false, false; "disabled_loaded_session")]
-fn automatic_wake_suppression_survives_reload(reason: &str, startup: bool, messaging: bool) {
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, true; "cancelled_process_resume")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, true; "exhausted_process_resume")]
+#[test_case(WAKES_SUPPRESSED_RUN_CANCELLED, false; "cancelled_loaded_session")]
+#[test_case(WAKES_SUPPRESSED_RUN_MAX_TURNS, false; "exhausted_loaded_session")]
+fn automatic_wake_suppression_survives_reload(reason: &str, startup: bool) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     crate::push_history_message(
         app.state.session_mut(),
@@ -1218,11 +1208,6 @@ fn automatic_wake_suppression_survives_reload(reason: &str, startup: bool, messa
     assert!(loaded.meta.automatic_wakes_suppressed);
 
     let mut restored = test_app();
-    restored.features = if messaging {
-        FeatureFlags::NONE.with(Feature::AgentMessaging)
-    } else {
-        FeatureFlags::NONE
-    };
     if startup {
         restored.state = SessionState::from_session(
             loaded,

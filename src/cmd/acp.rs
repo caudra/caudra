@@ -19,8 +19,8 @@ use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::control::{ForkedSession, HostImplemented};
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{
-    BrowserConfig, CodeIntelConfig, ConnectConfig, Feature, FeatureFlags, LinkConfig,
-    MessagingConfig, ProviderConfig, PushConfig, ServeConfig, WorktreesConfig, load_permissions,
+    BrowserConfig, CodeIntelConfig, ConnectConfig, LinkConfig, MessagingConfig, ProviderConfig,
+    PushConfig, ServeConfig, WorktreesConfig, load_permissions,
 };
 use caudra_lua::{EventHandle, PluginHost};
 use caudra_providers::Timeouts;
@@ -162,10 +162,10 @@ fn resolve_acp_model(
 
 /// The tools every session registers, by name and kind and with no host to
 /// run them, so a stored session read shows its calls as a running one does.
-fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
+fn stored_tools() -> Result<Arc<ToolRegistry>> {
     let tools = Arc::new(ToolRegistry::default());
     caudra_workcell::register_presentation(&tools)
-        .and_then(|()| caudra_agent::tools::native::register(&tools, features))
+        .and_then(|()| caudra_agent::tools::native::register(&tools))
         .context("register the tools a stored session shows")?;
     Ok(tools)
 }
@@ -186,11 +186,7 @@ fn runtime_resolver(
     Arc::new(move |cwd: PathBuf| {
         let resolve = || -> Result<AcpRuntime> {
             let registry = Arc::new(ToolRegistry::default());
-            let runtime = Arc::new(WorkcellRuntime::initialize_session(
-                &cwd,
-                &registry,
-                startup.features,
-            )?);
+            let runtime = Arc::new(WorkcellRuntime::initialize_session(&cwd, &registry)?);
             super::adopt_checkout_state(&storage, &cwd);
             super::reconcile_worktrees(&storage, &cwd);
             let plugin_host =
@@ -266,13 +262,12 @@ pub(super) struct Served {
     pub code_intel: CodeIntelConfig,
     /// What a hub may do here, for `caudra node`.
     pub link: LinkConfig,
-    /// The relay `caudra serve` connects through, while the experiment is on.
-    pub connect: Option<ConnectConfig>,
-    /// Where `caudra serve` pushes to the mobile apps, while the experiment is on.
-    pub push: Option<PushConfig>,
+    /// The relay `caudra serve` connects through.
+    pub connect: ConnectConfig,
+    /// Where `caudra serve` pushes to the mobile apps.
+    pub push: PushConfig,
     pub forks: HostForks,
-    /// What the sessions message through, while that experiment is on and it
-    /// started.
+    /// What the sessions message through, `None` when it failed to start.
     pub peer_host: Option<Arc<PeerHost>>,
     pub messaging: MessagingConfig,
 }
@@ -369,10 +364,10 @@ pub(super) fn prepare(
         .map(caudra_providers::ThinkingConfig::from);
 
     plugin_host.shutdown_checked()?;
-    let stored_tools = stored_tools(cli.startup.features)?;
+    let stored_tools = stored_tools()?;
     let provider_accounts = provider_accounts(model_arg, &config.provider, &storage);
     let forks = HostForks::default();
-    let peer_host = headless::messaging_host(config.agent.features);
+    let peer_host = headless::messaging_host();
     Ok(Served {
         params: AcpParams {
             model,
@@ -409,16 +404,8 @@ pub(super) fn prepare(
         browser: config.agent.browser.clone(),
         code_intel: config.agent.code_intel.clone(),
         link: config.link,
-        connect: cli
-            .startup
-            .features
-            .enabled(Feature::Connect)
-            .then_some(config.connect),
-        push: cli
-            .startup
-            .features
-            .enabled(Feature::Push)
-            .then_some(config.push),
+        connect: config.connect,
+        push: config.push,
         forks,
         peer_host,
         messaging: config.agent.messaging,
@@ -439,7 +426,7 @@ mod tests {
     #[test_case("file_edit", EDIT_KIND ; "workcell_edit")]
     #[test_case(VIEW_IMAGE_TOOL_NAME, READ_KIND ; "native")]
     fn stored_tools_carry_the_kinds_a_session_registers(name: &str, kind: &str) {
-        let tools = stored_tools(FeatureFlags::all()).unwrap();
+        let tools = stored_tools().unwrap();
         let entry = tools.get(name).expect("registered");
         assert_eq!(entry.tool.tool_kind(), Some(kind));
     }

@@ -12,7 +12,6 @@ import { connectProgress, connectRefreshMs, type ConnectPhase, type ConnectProgr
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { useApp } from "@/store"
 
-export const CONNECT_UNAVAILABLE = "caudra connect is experimental and off on this server. Set connect = true under [experimental] in the global caudra.toml, then restart caudra serve."
 export const MOVE_CONNECT = "Moving gives this device a new address. Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working."
 export const MOVE_BACK_CONNECT = "If the relay still knows the device this server kept at that location, the server returns to that address and its certificate, with no wait for a new certificate. Bookmarks and QR codes for that address then work again. Otherwise the server registers a new name there. Nodes that still reach this server over LAN or a tailnet learn the address automatically."
 export const KEEPS_CURRENT = "This server keeps its current address and certificate, and gets both back if it moves back."
@@ -79,8 +78,7 @@ export function ConnectSection() {
     const timer = window.setInterval(() => void refresh(), every)
     return () => window.clearInterval(timer)
   }, [refresh, every])
-  const available = status && status.state !== "unavailable"
-  const active = available && status.state !== "off"
+  const active = status && status.state !== "off"
   const here = status?.host === pageHost
   const hold = status && addressHold(status, progress, now)
   const coming = progress.phase === "starting" || progress.phase === "error"
@@ -94,7 +92,6 @@ export function ConnectSection() {
         </div>
         <p className="text-xs text-muted-foreground">{CONNECT_SUMMARY}</p>
       </div>
-      {status?.state === "unavailable" && <p className="text-xs text-muted-foreground">{CONNECT_UNAVAILABLE}</p>}
       {status?.host && !status.suspended && <ConnectAddress host={status.host} browsable={progress.browsable} here={here} hold={hold ?? null} />}
       {coming && <ConnectStepsInline steps={progress.steps} />}
       {movedAway && <Notice tone="danger" role="alert" data-testid="connect-rotated-away">{movedAway === "moved" ? ROTATED_AWAY : MAYBE_ROTATED_AWAY}</Notice>}
@@ -105,8 +102,8 @@ export function ConnectSection() {
         </Notice>
       )}
       {error && <Notice tone="danger" role="alert">{error}</Notice>}
-      {available && status.tunnel_error && <Notice tone="danger" role="alert">Tunnel: {status.tunnel_error}</Notice>}
-      {available && status.certificate_error && <Notice tone="danger" role="alert">Certificate: {status.certificate_error}</Notice>}
+      {status?.tunnel_error && <Notice tone="danger" role="alert">Tunnel: {status.tunnel_error}</Notice>}
+      {status?.certificate_error && <Notice tone="danger" role="alert">Certificate: {status.certificate_error}</Notice>}
       {status && <TransparencyWarnings transparency={status.transparency} />}
       {active && !status.suspended && status.label_pending && <Notice tone="info" data-testid="connect-label-pending">{LABEL_PENDING}</Notice>}
       {active && !status.suspended && status.rotation_pending && (
@@ -115,7 +112,7 @@ export function ConnectSection() {
           {here && <Notice tone="danger" role="alert" data-testid="connect-rotation-here">{ROTATION_PENDING_HERE}</Notice>}
         </>
       )}
-      {available && (
+      {status && (
         <div className="flex flex-wrap items-center gap-2">
           {status.suspended ? (
             <ForgetConnect disabled={busy !== null} onForget={() => void change("forget")} />
@@ -135,7 +132,7 @@ export function ConnectSection() {
           )}
         </div>
       )}
-      {available && (
+      {status && (
         <ConnectDetails
           open={details && !status.suspended}
           onOpenChange={setDetails}

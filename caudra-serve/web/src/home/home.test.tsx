@@ -49,8 +49,6 @@ const GRAPH: GitGraph = {
 const PLAN: RecentFile = { node: SELF_NODE, worktree: "main", path: "docs/plan.md", at: 2 }
 const ELSEWHERE: RecentFile = { node: SELF_NODE, worktree: "gone", path: "notes.md", at: 1 }
 
-const NOT_FOUND = 404
-const APPS_OFF = "Apps are experimental and off on the running server."
 const FAILED_RUN = { run: RUN_ID, tool: "post", status: "failed", principal: "trigger", started_at: SEEN - 7_200_000, finished_at: SEEN - 7_200_000 } as const
 const FAILING = summary({ name: "failing", health: "failing", reasons: [{ kind: "run_failed", run: RUN_ID, tool: "post", status: "failed", error: "script", finished_at: SEEN }], last_run: FAILED_RUN })
 const PAUSED = summary({ name: "paused", health: "paused", reasons: [{ kind: "trigger_paused", trigger: "daily", since: SEEN }], paused_triggers: 1 })
@@ -67,13 +65,12 @@ afterEach(() => {
   localStorage.clear()
 })
 
-/** Mounts Home on a server that runs `apps`, or none while apps are off. */
-async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }, recentFiles: RecentFile[] = [], apps: AppSummary[] | null = []): Promise<AppStore> {
+async function mountHome(nodes: LinkedNode[] = [], projects: Project[] = [APP], overview = { commits: [COMMIT], cards: [CARD] }, recentFiles: RecentFile[] = [], apps: AppSummary[] = []): Promise<AppStore> {
   spyOn(globalThis, "fetch").mockImplementation((async (path: RequestInfo | URL) =>
     String(path).includes("/overview") ? Response.json(overview) : String(path).includes("/git/graph") ? Response.json(GRAPH) : Response.json([])) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async (path: RequestInfo | URL) =>
-      String(path) !== APPS_PATH ? Response.json([]) : apps === null ? new Response(APPS_OFF, { status: NOT_FOUND }) : Response.json({ apps })) as unknown as typeof globalThis.fetch,
+      String(path) !== APPS_PATH ? Response.json([]) : Response.json({ apps })) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -283,13 +280,10 @@ test("the apps section links to every app", async () => {
   expect(router.latestLocation.pathname).toBe("/hub/apps")
 })
 
-test("Home shows no apps while the server runs none or has apps off", async () => {
-  for (const apps of [[], null]) {
-    await mountHome([], [APP], undefined, [], apps)
-    expect(document.querySelector('[data-testid="home-apps"], [data-testid="home-app-attention"]')).toBeNull()
-    act(() => mounted.splice(0).forEach((root) => root.unmount()))
-    mock.restore()
-  }
+
+test("Home shows no apps while the server runs none", async () => {
+  await mountHome()
+  expect(document.querySelector('[data-testid="home-apps"], [data-testid="home-app-attention"]')).toBeNull()
 })
 
 test("a worktree a session added indents under the checkout the session works in, and its chip opens the session", async () => {

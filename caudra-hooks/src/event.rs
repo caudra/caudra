@@ -57,7 +57,7 @@ pub enum EventDetail {
 pub struct SessionView {
     pub id: String,
     pub title: Untrusted,
-    /// The session's `@name`, absent while messaging is off.
+    /// The session's `@name`, absent while messaging is unavailable.
     pub name: Option<String>,
     pub mode: String,
     /// As peers see it: held messages count as `needs_input`, a ready plan does not.

@@ -9,8 +9,7 @@ mod peer_tests {
 
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{
-        Effect, Feature, FeatureFlags, InboundPolicy, MessagingConfig, PermissionRule,
-        PermissionsConfig, ToolKey,
+        Effect, InboundPolicy, MessagingConfig, PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -317,7 +316,6 @@ mod peer_tests {
             self.bind(&mut agent);
             agent.peers = Some(self.sender.clone());
             agent.session_id = Some(self.sender.session_id().into());
-            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), SEND_NAME.into()]);
             agent.permissions = Arc::new(PermissionManager::new_nonpersistent(
                 PermissionsConfig {
@@ -332,7 +330,7 @@ mod peer_tests {
                 Arc::default(),
             ));
             agent.permissions.set_session_mode(Some(permission_mode));
-            native::register(&agent.registry, agent.config.features).unwrap();
+            native::register(&agent.registry).unwrap();
             declare_code(&mut agent);
             (agent, events)
         }
@@ -499,9 +497,8 @@ mod peer_tests {
             fixture.bind(&mut agent);
             agent.peers = Some(fixture.sender.clone());
             agent.session_id = Some(fixture.sender.session_id().into());
-            agent.config.features = FeatureFlags::NONE.with(Feature::AgentMessaging);
             agent.tool_filter = ToolFilter::Only(vec![CODE_TOOL_NAME.into(), LIST_NAME.into()]);
-            native::register(&agent.registry, agent.config.features).unwrap();
+            native::register(&agent.registry).unwrap();
             declare_code(&mut agent);
             assert_eq!(agent.run(peer_input()).await.unwrap(), DoneReason::EndTurn);
             let (output, failed) = hosted_result(events.try_iter().map(|event| event.event));

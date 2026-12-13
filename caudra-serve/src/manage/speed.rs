@@ -524,6 +524,7 @@ mod tests {
         }
         let server = TestServer::start_with_access(Access {
             config_path: Some(config_path),
+            idle: true,
             ..Access::default()
         });
 

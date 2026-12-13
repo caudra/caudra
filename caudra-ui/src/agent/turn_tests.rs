@@ -14,7 +14,6 @@ use caudra_agent::tools::{ToolEffect, ToolSource};
 use caudra_agent::{AgentMode, McpPromptRef};
 use caudra_config::ProfileToolExposure;
 use caudra_config::ProfileToolPolicy;
-use caudra_config::{Feature, FeatureFlags};
 use caudra_providers::Message;
 use caudra_providers::{Model, ThinkingConfig};
 use serde_json::json;
@@ -220,7 +219,7 @@ fn input_mode_selects_model_purpose(mode: AgentMode, purpose: ModelPurpose) {
 #[test]
 fn a_code_hosted_tool_stays_callable_without_a_declaration() {
     let registry = ToolRegistry::new();
-    native::register(&registry, FeatureFlags::NONE.with(Feature::Graphs)).unwrap();
+    native::register(&registry).unwrap();
     let definitions = registry.definitions_split(
         &Vars::new(),
         &DescriptionContext {

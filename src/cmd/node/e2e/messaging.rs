@@ -1,4 +1,4 @@
-//! `caudra node` with agent messaging on: its link opens the mail channel its
+//! `caudra node` with agent messaging: its link opens the mail channel its
 //! sessions message the hub's own through, and the hub attests each sender's machine.
 
 use std::fs;
@@ -35,8 +35,7 @@ use crate::cmd::message::tokens::SHOWN_ONCE;
 use crate::setup;
 use crate::startup::Startup;
 
-const MESSAGING_CONFIG: &str =
-    "[experimental]\nagent_messaging = true\n[link]\nauto_local = false\n";
+const LINK_CONFIG: &str = "[link]\nauto_local = false\n";
 const LABEL_FIELD: &str = "label";
 const SESSION_NAME: &str = "reviewer";
 const TEXT: &str = "the nightly build failed";
@@ -99,16 +98,6 @@ fn claimed_machine(session: &PeerSession) -> Option<String> {
     machine
 }
 
-fn messaging_on() -> Access {
-    Access {
-        messaging: Some(Messaging {
-            host: None,
-            config: Default::default(),
-        }),
-        ..Access::default()
-    }
-}
-
 /// Runs `caudra message ARGS` on the machine whose state is `state`, answering
 /// its exit code, stdout, and stderr.
 pub(super) fn message(
@@ -140,7 +129,7 @@ fn caudra_message_commands_reach_the_paired_hub_over_a_link_of_their_own() {
     isolated(|| {
         let hub_state_root = private_dir();
         let hub_state = StateDir::from_path(hub_state_root.path().canonicalize().unwrap());
-        let hub = Hub::serving(&hub_state, ANY_PORT, messaging_on());
+        let hub = Hub::start(&hub_state, ANY_PORT);
         let node_root = private_dir();
         let node_state = StateDir::from_path(node_root.path().canonicalize().unwrap());
         let invitation = hub.json(Method::POST, INVITATIONS_PATH, None);
@@ -181,7 +170,7 @@ fn caudra_message_tokens_show_a_secret_once_on_the_hub_of_this_machine() {
     isolated(|| {
         let state_root = private_dir();
         let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
-        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let _hub = Hub::start(&state, ANY_PORT);
         let link = LinkConfig::default();
 
         let (_, created, warned) = message(
@@ -218,7 +207,7 @@ fn a_script_retry_with_a_key_sends_once() {
     isolated(|| {
         let state_root = private_dir();
         let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
-        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let _hub = Hub::start(&state, ANY_PORT);
         let link = LinkConfig::default();
         let publish = || {
             message(
@@ -254,7 +243,7 @@ fn caudra_message_subscriptions_belong_to_a_subscribe_token() {
     isolated(|| {
         let state_root = private_dir();
         let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
-        let _hub = Hub::serving(&state, ANY_PORT, messaging_on());
+        let _hub = Hub::start(&state, ANY_PORT);
         let link = LinkConfig::default();
         let token = |extra: &[&str]| {
             let args = [
@@ -326,7 +315,7 @@ fn caudra_message_tokens_need_the_server_of_this_machine() {
 }
 
 #[test]
-fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
+fn a_node_mails_the_hubs_sessions_attested_as_its_machine() {
     isolated(|| {
         let hub_state_root = private_dir();
         let hub_state = StateDir::from_path(hub_state_root.path().canonicalize().unwrap());
@@ -337,10 +326,10 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             &hub_state,
             ANY_PORT,
             Access {
-                messaging: Some(Messaging {
+                messaging: Messaging {
                     host: Some(hub_host.clone()),
                     config: Default::default(),
-                }),
+                },
                 ..Access::default()
             },
         );
@@ -348,7 +337,7 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(
             &config,
-            format!("version = {CONFIG_VERSION}\n{MESSAGING_CONFIG}"),
+            format!("version = {CONFIG_VERSION}\n{LINK_CONFIG}"),
         )
         .unwrap();
         let storage = StateDir::resolve().unwrap();
@@ -378,7 +367,6 @@ fn a_node_with_messaging_on_mails_the_hubs_sessions_attested_as_its_machine() {
             vec![cwd.clone()],
             Vec::new(),
             NODE_NAME.parse::<NodeLabel>().ok(),
-            false,
         )
         .unwrap()
         .unwrap();

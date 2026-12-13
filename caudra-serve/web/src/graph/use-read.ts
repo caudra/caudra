@@ -1,13 +1,12 @@
 import { useEffect, useState } from "react"
 
 import { errorMessage } from "@/lib/error-message"
-import { graphsOff } from "@/graph/client"
 
 export type Read<T> =
   | { kind: "idle" }
   | { kind: "loading"; previous: T | null }
   | { kind: "ready"; data: T }
-  | { kind: "failed"; error: string; off: boolean }
+  | { kind: "failed"; error: string }
 
 const IDLE = { kind: "idle" } as const
 
@@ -21,7 +20,7 @@ export function useRead<T>(key: string | null, read: (signal: AbortSignal) => Pr
     setState(current => ({ key, read: { kind: "loading", previous: current.read.kind === "ready" ? current.read.data : current.read.kind === "loading" ? current.read.previous : null } }))
     read(cancel.signal).then(
       data => { if (!cancel.signal.aborted) setState({ key, read: { kind: "ready", data } }) },
-      (error: unknown) => { if (!cancel.signal.aborted) setState({ key, read: { kind: "failed", error: errorMessage(error), off: graphsOff(error) } }) },
+      (error: unknown) => { if (!cancel.signal.aborted) setState({ key, read: { kind: "failed", error: errorMessage(error) } }) },
     )
     return () => cancel.abort()
   }, [key])

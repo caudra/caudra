@@ -1,5 +1,5 @@
 //! The `caudra-hooks` builtin skill: the authoring guide bundled with `caudra-hooks`, offered
-//! through the native `skill` tool while the `hooks` experiment is on.
+//! through the native `skill` tool.
 
 use caudra_hooks::HOOKS_SKILL;
 use caudra_hooks::engine::DECLARATIONS;

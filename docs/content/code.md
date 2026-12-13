@@ -78,17 +78,17 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `history` | `search`, `read`, `sessions`: [past conversations](#search-past-conversations) |
 | `board` | `list`, `read`, `create`, `update`, `move`, `link`, `unlink`: the repository's [board](/docs/board/#agents) |
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
-| `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/), experimental |
+| `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/) |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
 | `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
 | `drawing` | `create`, `read`, `add`, `update`, `delete`, `slides`, `diff`, `render`, `export`: Excalidraw `.excalidraw` drawings and slide decks, as the [`slide-decks` skill](/docs/skills/#slide-decks) teaches |
-| `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs), experimental |
+| `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs) |
 | `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
 | `host` | `environment`: the capabilities of the machine that runs commands |
-| `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules, experimental |
-| `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/), experimental. Each published app is also a namespace of its own, such as `standup` |
+| `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules |
+| `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/). Each published app is also a namespace of its own, such as `standup` |
 | `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
 | `integrations` | `list`, `request`, `issue`, `search`: your saved [integration connections](/docs/integrations/#agent-access) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
@@ -391,7 +391,7 @@ Each call reads the document in a separate process that gets 60 seconds and 2 Gi
 
 ### Graphs
 
-The `graph` calls build and read graph documents, `.cgraph` files of objects, the links between them, and the claims, sources, and notes behind them. They are experimental. Turn them on with `graphs = true` under [`[experimental]`](/docs/configuration/#experimental-features) in the global `caudra.toml`. While the experiment is off, each call throws an `Error` with the code `unavailable`.
+The `graph` calls build and read graph documents, `.cgraph` files of objects, the links between them, and the claims, sources, and notes behind them.
 
 A graph is a text file with one JSON record per line, sorted by id, so git shows a change to one record as a change to its line. It lives in the project at any path ending in `.cgraph`, or in the project's private folder in Caudra's state directory as `private:<name>.cgraph`, which never reaches the repository. A file holds at most 20 MB.
 

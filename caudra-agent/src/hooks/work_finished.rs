@@ -335,7 +335,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    use caudra_config::{FeatureFlags, InboundPolicy, MessagingConfig};
+    use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_hooks::event::{
         Event, EventDetail, PauseReason, WorkFinishedDetail, WorkState as FinishedState,
     };
@@ -691,15 +691,8 @@ mod tests {
         let source = format!(
             "export const meta = {{ name: \"{WATCHER}\", description: \"{DESCRIPTION}\", triggers: [{EVERY_STATE}] }};"
         );
-        let entry = Arc::new(
-            HookEntry::check(
-                WATCHER,
-                HookSpec::source(source),
-                FeatureFlags::all(),
-                Frontend::Tui,
-            )
-            .unwrap(),
-        );
+        let entry =
+            Arc::new(HookEntry::check(WATCHER, HookSpec::source(source), Frontend::Tui).unwrap());
         let mut queue = Queue::default();
         queue.work.arm(WATCHER, &entry, None);
         let (messaging, calls) = FakeMessaging::publishing(group.publisher.clone());

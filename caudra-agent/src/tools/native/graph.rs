@@ -52,7 +52,6 @@ use crate::types::ToolOutput;
 pub const NAME: &str = "graph";
 pub const DESCRIPTION: &str =
     "Creates, reads and patches .cgraph graph files for the `graph` module of the `code` tool.";
-pub const EXPERIMENT_OFF: &str = "graph is unavailable because the `graphs` experiment is off. Set `graphs = true` under [experimental] in caudra.toml to turn it on";
 pub const UNAVAILABLE: &str = "graph is unavailable in this session. It needs the `files` tool group turned on in the profile and `disabled_tools`";
 /// What names a graph in the project's private folder rather than in the project.
 pub const PRIVATE_PREFIX: &str = "private:";
@@ -1295,14 +1294,14 @@ fn graph_error(error: GraphError) -> ToolError {
 mod tests {
     use std::process::Command;
 
-    use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, ToolKey};
+    use caudra_config::{Effect, PermissionRule, ToolKey};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::agent::tool_dispatch::{self, Emit};
-    use crate::code::gateway::{EMPTY_ARRAY_HINT, builtin_modules, called_directly};
+    use crate::code::gateway::{EMPTY_ARRAY_HINT, called_directly};
     use crate::code::hosted::HostedCall;
     use crate::code::js::JsRunner;
     use crate::code::names::GRAPH_MODULE;
@@ -1372,16 +1371,15 @@ return {
 
     impl Project {
         fn new() -> Self {
-            Self::under(Vec::new(), FeatureFlags::NONE.with(Feature::Graphs))
+            Self::under(Vec::new())
         }
 
-        fn under(rules: Vec<PermissionRule>, features: FeatureFlags) -> Self {
+        fn under(rules: Vec<PermissionRule>) -> Self {
             let dir = TempDir::new().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let state = StateDir::from_path(root.join(STATE));
             let mut ctx = stub_ctx_in(&root, rules);
-            ctx.config.features = features;
-            crate::tools::native::register(&ctx.registry, features).unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
             Self {
                 _dir: dir,
@@ -1539,7 +1537,7 @@ return {
     #[test_case(json!({"action": "create", "path": DEPS}) ; "a_create")]
     #[test_case(json!({"action": "open", "graph": DEPS}) ; "an_open")]
     fn a_call_on_a_path_the_rules_deny_is_refused(input: Value) {
-        let project = Project::under(vec![deny(DEPS)], FeatureFlags::NONE.with(Feature::Graphs));
+        let project = Project::under(vec![deny(DEPS)]);
         let existing = input[ACTION_FIELD] != json!("create");
         let blank = graphs::from_preset(DEFAULT_PRESET, None).unwrap();
         if existing {
@@ -1548,32 +1546,6 @@ return {
         let done = project.dispatched(input);
         assert!(done.is_error, "{:?}", done.output);
         assert_eq!(project.root.join(DEPS).exists(), existing);
-    }
-
-    #[test_case(FeatureFlags::NONE, Some(EXPERIMENT_OFF) ; "off")]
-    #[test_case(FeatureFlags::NONE.with(Feature::Graphs), None ; "on")]
-    fn the_graph_module_is_unavailable_while_its_experiment_is_off(
-        features: FeatureFlags,
-        reason: Option<&str>,
-    ) {
-        let project = Project::under(Vec::new(), features);
-        let modules = builtin_modules(&project.ctx);
-        let graph = modules
-            .iter()
-            .find(|module| module.doc().namespace == GRAPH_MODULE)
-            .unwrap();
-        assert_eq!(graph.unavailable().as_deref(), reason);
-    }
-
-    #[test]
-    fn a_call_is_refused_while_the_experiment_is_off() {
-        let project = Project::under(Vec::new(), FeatureFlags::NONE);
-        let done = project.snippet(&format!("return await graph.create({DEPS:?});"));
-        let ToolOutput::Code(run) = &done.output else {
-            panic!("a code card, got {:?}", done.output);
-        };
-        assert_ne!(run.outcome, CodeOutcome::Completed, "{run:?}");
-        assert!(!project.root.join(DEPS).exists());
     }
 
     #[test]

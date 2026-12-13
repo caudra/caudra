@@ -1,4 +1,3 @@
-use caudra_config::Feature;
 use caudra_ui::keybindings::{
     ALT_SEP, KEYBINDS, KeyLabel, KeybindContext, LEADER_PREFIX, all_contexts,
 };
@@ -44,16 +43,6 @@ fn label_str(label: KeyLabel) -> String {
         .join(ALT_SEP)
 }
 
-fn experiment_note(ctx: KeybindContext) -> Option<String> {
-    ctx.feature().map(|feature| {
-        format!(
-            "These keys exist only with `{} = true` under `[experimental]`. See \
-             [Experimental features](/docs/configuration/#experimental-features).\n\n",
-            feature.key()
-        )
-    })
-}
-
 fn write_table_2col(out: &mut String, rows: &[(String, String)]) {
     out.push_str("| Key | Action |\n|-----|--------|\n");
     for (key, desc) in rows {
@@ -63,9 +52,6 @@ fn write_table_2col(out: &mut String, rows: &[(String, String)]) {
 
 fn write_section(out: &mut String, ctx: KeybindContext) {
     out.push_str(&format!("\n## {}\n\n", ctx.label()));
-    if let Some(note) = experiment_note(ctx) {
-        out.push_str(&note);
-    }
     if ctx == KeybindContext::TextFields {
         out.push_str(TEXT_FIELDS_INTRO);
     }
@@ -168,31 +154,13 @@ fn write_context_specific(out: &mut String) {
     out.push_str("Some pickers add extra bindings on top of the defaults:\n\n");
     out.push_str("| Context | Key | Action |\n|---------|-----|--------|\n");
 
-    let mut experimental: Vec<(KeybindContext, Feature)> = Vec::new();
-    for kb in &child_binds {
+    for kb in child_binds {
         let key = label_str(kb.label);
         out.push_str(&format!(
             "| {} | {key} | {} |\n",
             kb.context.label(),
             kb.description
         ));
-        if let Some(feature) = kb.context.feature()
-            && !experimental.iter().any(|(ctx, _)| *ctx == kb.context)
-        {
-            experimental.push((kb.context, feature));
-        }
-    }
-
-    if experimental.is_empty() {
-        return;
-    }
-    out.push_str(
-        "\nSome of these contexts belong to an \
-         [experimental feature](/docs/configuration/#experimental-features) and exist only \
-         while its switch is on:\n\n",
-    );
-    for (ctx, feature) in experimental {
-        out.push_str(&format!("- {}: `{}`\n", ctx.label(), feature.key()));
     }
 }
 

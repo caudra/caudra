@@ -1150,7 +1150,6 @@ pub(crate) mod tests {
     use caudra_agent::session::anchor::HistoryAnchor;
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{ShellOutput, TodoItem, ToolAccounting};
-    use caudra_config::FeatureFlags;
     use caudra_providers::{
         HistoryItem, HistoryItemKind, ImageSource, ReasoningSource, ReasoningTransport,
         expand_message_in,
@@ -1404,7 +1403,7 @@ pub(crate) mod tests {
     #[test_case(false, ToolKind::Other ; "registered_only_elsewhere")]
     fn tool_kind_reads_only_the_given_registry(own: bool, expected: ToolKind) {
         let registered = ToolRegistry::default();
-        native::register(&registered, FeatureFlags::all()).unwrap();
+        native::register(&registered).unwrap();
         let other = ToolRegistry::default();
         let registry = if own { &registered } else { &other };
         assert_eq!(tool_kind(registry, VIEW_IMAGE_TOOL_NAME), expected);

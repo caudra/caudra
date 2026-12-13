@@ -102,6 +102,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::{Listener, ListenerExt, TapIo};
+use caudra_agent::apps::release as release_apps;
 #[cfg(test)]
 use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
@@ -583,7 +584,7 @@ pub struct Server {
     #[cfg(test)]
     links: Option<Arc<LinkHub>>,
     #[cfg(test)]
-    triggers: Option<Arc<Triggers>>,
+    triggers: Arc<Triggers>,
     #[cfg(test)]
     state: Weak<AppState>,
 }
@@ -591,28 +592,25 @@ pub struct Server {
 /// Whom a server answers besides loopback and the addresses it listens on:
 /// more names a browser may reach it under, the origins of pages besides
 /// its own that may send it requests that change something, and the
-/// `caudra connect` relay, `None` while the experiment is off, and how to
-/// reach it, from the environment when `None`, and where the server may push
-/// to the mobile apps, `None` while that experiment is off. With `messaging`,
-/// it routes mail between linked processes too.
+/// `caudra connect` relay and how to reach it, from the environment when
+/// `None`, where the server may push to the mobile apps, and how it routes
+/// mail between linked processes.
 #[derive(Default)]
 pub struct Access {
     /// Resolves the model a new ACP session would use, including startup overrides.
     pub default_model: Option<setup::DefaultModel>,
     pub allowed_hosts: Vec<Host<String>>,
     pub allowed_origins: Vec<String>,
-    pub connect: Option<ConnectConfig>,
+    pub connect: ConnectConfig,
     pub connect_network: Option<RelayNetwork>,
-    pub messaging: Option<Messaging>,
-    pub push: Option<PushConfig>,
+    pub messaging: Messaging,
+    pub push: PushConfig,
     /// Keeps the global memory collections the server shares in step with
     /// its nodes. `caudra serve` always does, and tests that need no memory
     /// database leave it off.
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,
-    /// Serves apps to the web UI: `[experimental] apps` is on.
-    pub apps: bool,
     /// Where app frames read their runtime, in place of the embedded web UI build.
     #[cfg(test)]
     pub(crate) app_frame_runtime: Option<PathBuf>,
@@ -639,11 +637,16 @@ pub struct Access {
     /// the defaults.
     #[cfg(test)]
     pub(crate) node_deadlines: Option<NodeDeadlines>,
+    /// Starts no mail routing, apps scheduler or apps health watch, so
+    /// nothing opens the sessions database until a request does.
+    #[cfg(test)]
+    pub(crate) idle: bool,
 }
 
-/// Agent messaging, while that experiment is on: the server routes
-/// mail between the messaging sessions of the processes linked to it, its
-/// own `host`'s among them once that started.
+/// Agent messaging: the server routes mail between the messaging sessions
+/// of the processes linked to it, its own `host`'s among them once that
+/// started.
+#[derive(Default)]
 pub struct Messaging {
     pub host: Option<PeerHost>,
     pub config: MessagingConfig,
@@ -747,9 +750,15 @@ impl Server {
             tracing::warn!(reason = %unavailable, "the server starts without linking");
             print_warning(format_args!("{WARNING}{unavailable}"));
         });
-        if let (Ok(links), Some(messaging)) = (&links, &access.messaging) {
-            links.route_mail(&messaging.config);
-            if let Some(host) = &messaging.host {
+        #[cfg(not(test))]
+        let idle = false;
+        #[cfg(test)]
+        let idle = access.idle;
+        if let Ok(links) = &links
+            && !idle
+        {
+            links.route_mail(&access.messaging.config);
+            if let Some(host) = &access.messaging.host {
                 links.host_mail(host);
             }
         }
@@ -799,10 +808,12 @@ impl Server {
             .thread_name(THREAD_NAME)
             .enable_all()
             .build()?;
+        // The hub owns the local node. A strong link back through take-overs
+        // would keep the hub's mail store and its database lock past stop.
         let releaser = links
             .as_ref()
             .ok()
-            .map(|links| Arc::clone(links) as Arc<dyn Releaser>);
+            .map(|links| Arc::new(Arc::downgrade(links)) as Arc<dyn Releaser>);
         #[cfg(test)]
         let releaser = access.releaser.clone().or(releaser);
         let take_overs = TakeOvers::new(releaser);
@@ -817,17 +828,14 @@ impl Server {
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
         ));
         let (notices, waiting) = push.as_ref().ok().map(|_| AppNotices::channel()).unzip();
-        let apps = access.apps.then(|| {
-            #[cfg(test)]
-            if let Some(runtime) = access.app_frame_runtime.clone() {
-                return Arc::new(AppFrames::with_runtime(
-                    state_dir.clone(),
-                    runtime,
-                    notices.clone(),
-                ));
-            }
-            Arc::new(AppFrames::new(state_dir.clone(), notices.clone()))
-        });
+        #[cfg(not(test))]
+        let apps = AppFrames::new(state_dir.clone(), notices.clone());
+        #[cfg(test)]
+        let apps = match access.app_frame_runtime.clone() {
+            Some(runtime) => AppFrames::with_runtime(state_dir.clone(), runtime, notices.clone()),
+            None => AppFrames::new(state_dir.clone(), notices.clone()),
+        };
+        let apps = Arc::new(apps);
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -838,7 +846,7 @@ impl Server {
                 hub_name.subscribe(),
                 Arc::clone(&projects),
                 auth.devices().changes(),
-                apps.clone(),
+                Arc::clone(&apps),
                 stop.clone(),
             );
             tokio::spawn(Arc::clone(auth.devices()).expire_when_due(Timestamp::now));
@@ -862,8 +870,8 @@ impl Server {
                 )
                 .start(stop.clone());
             }
-            if let Some(apps) = apps.as_ref().filter(|apps| apps.pushes()) {
-                tokio::spawn(Arc::clone(apps).watch_health(stop.clone()));
+            if apps.pushes() && !idle {
+                tokio::spawn(Arc::clone(&apps).watch_health(stop.clone()));
             }
             let serving = Serving {
                 web: Pool::new(web_listener(TcpListener::from_std(listener)?), limits),
@@ -932,32 +940,31 @@ impl Server {
         if let Some(mail) = &mail {
             runtime.spawn(Arc::clone(mail).sweep_until(stop.clone()));
         }
-        let triggers = apps.as_ref().map(|_| {
-            let host = Arc::clone(&acp);
-            let commissioner = Commissioner::new(
-                move |input, output, controller| {
-                    host.connect(
-                        input,
-                        output,
-                        SOCKET_LIMITS.max_frame_bytes,
-                        Some(controller),
-                    )
-                    .is_some()
-                },
-                runtime.handle().clone(),
-                status,
-            );
-            let triggers = Arc::new(Triggers::new(
-                state_dir.clone(),
-                commissioner,
-                mail.clone(),
-                notices,
-            ));
+        let host = Arc::clone(&acp);
+        let commissioner = Commissioner::new(
+            move |input, output, controller| {
+                host.connect(
+                    input,
+                    output,
+                    SOCKET_LIMITS.max_frame_bytes,
+                    Some(controller),
+                )
+                .is_some()
+            },
+            runtime.handle().clone(),
+            status,
+        );
+        let triggers = Arc::new(Triggers::new(
+            state_dir.clone(),
+            commissioner,
+            mail.clone(),
+            notices,
+        ));
+        if !idle {
             runtime.spawn(Arc::clone(&triggers).run(stop.clone()));
-            triggers
-        });
+        }
         #[cfg(test)]
-        let triggers_held = triggers.clone();
+        let triggers_held = Arc::clone(&triggers);
         let state = Arc::new(AppState {
             default_model: access.default_model,
             host: Arc::clone(&acp),
@@ -1010,6 +1017,7 @@ impl Server {
                 };
                 let stopped =
                     sessions_stopped(sessions, stop_deadline, writer).and(runtime_stopped);
+                release_apps(&state_dir);
                 if let Some(links) = links_at_stop {
                     links.note_seen_at_stop();
                 }
@@ -1049,10 +1057,10 @@ impl Server {
         self.state.upgrade().expect("the server stopped")
     }
 
-    /// The apps' scheduler, unless apps are off.
+    /// The apps' scheduler.
     #[cfg(test)]
-    pub(crate) fn triggers(&self) -> Option<&Arc<Triggers>> {
-        self.triggers.as_ref()
+    pub(crate) fn triggers(&self) -> &Arc<Triggers> {
+        &self.triggers
     }
 
     /// The hub that links nodes, unless linking did not start.

@@ -212,7 +212,7 @@ mod tests {
     use crate::config_version::CONFIG_VERSION_KEY;
 
     const ORIGINAL: &str =
-        "# my settings\nversion = 13\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
+        "# my settings\nversion = 14\n\n[ui]\n# keep this\ntheme = \"dark\" # trailing\n";
     const UI: &str = "ui";
     const SCROLLBAR: &str = "scrollbar";
     const THEME: &str = "theme";

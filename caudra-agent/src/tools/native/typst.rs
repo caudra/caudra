@@ -1730,8 +1730,7 @@ mod tests {
             fs::create_dir(&root).unwrap();
             fs::write(root.join(MAIN), main).unwrap();
             let mut ctx = ctx(&root);
-            crate::tools::native::register(&ctx.registry, caudra_config::FeatureFlags::all())
-                .unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             let state = StateDir::from_path(dir.path().join(STATE));
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
             Self {

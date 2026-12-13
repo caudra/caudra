@@ -303,22 +303,11 @@ mod tests {
     use crate::mail_ingress::PUBLISH_PATH;
     use crate::mail_tokens::{CreatedToken, TOKENS_PATH};
     use crate::test_server::{Reply, TestServer};
-    use crate::{Access, Messaging};
 
     const GROUP: &str = "ci-workers";
     const PATTERN: &str = "ci.*";
     const TOPIC: &str = "ci.failed";
     const BODY: &str = "private-payload";
-
-    fn hub() -> TestServer {
-        TestServer::start_with_access(Access {
-            messaging: Some(Messaging {
-                host: None,
-                config: Default::default(),
-            }),
-            ..Access::default()
-        })
-    }
 
     fn response(reply: Reply, expected: StatusCode) -> Value {
         assert_eq!(reply.status, expected, "{}", reply.body);
@@ -329,20 +318,16 @@ mod tests {
     }
 
     #[test]
-    fn only_a_signed_in_device_can_manage_groups_on_a_mail_hub() {
+    fn only_a_signed_in_device_can_manage_groups() {
         let server = TestServer::start();
         let body = json!({"name":GROUP, "patterns":[PATTERN]});
         let reply = server.send(Method::POST, GROUPS, |request| request.json(&body));
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
-        let reply = server.send(Method::POST, GROUPS, |request| {
-            request.bearer_auth(server.device_token()).json(&body)
-        });
-        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]
     fn group_changes_validate_names_and_recheck_the_confirmation() {
-        let server = hub();
+        let server = TestServer::start();
         let device = server.device_token();
         let send = |method, path: &str, body: Value| {
             server.send(method, path, |request| {
@@ -374,7 +359,7 @@ mod tests {
 
     #[test]
     fn work_pages_hide_message_bodies_and_actions_require_a_fresh_stamp() {
-        let server = hub();
+        let server = TestServer::start();
         let device = server.device_token();
         let post = |path: &str, body: Value| {
             server.send(Method::POST, path, |request| {

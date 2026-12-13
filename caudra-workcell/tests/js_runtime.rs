@@ -14,7 +14,6 @@ use caudra_agent::tools::native as native_tools;
 use caudra_agent::tools::native::code::CodeTool;
 use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
-use caudra_config::FeatureFlags;
 use caudra_storage::StateDir;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_workcell::WorkcellHost;
@@ -81,7 +80,7 @@ pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime(
 fn run_with_native_tools(root: &Path, snippet: &str) -> CodeOutput {
     script_runner::install(Arc::new(JsRunner::default()));
     let registry = ToolRegistry::new();
-    native_tools::register(&registry, FeatureFlags::default()).expect("native registration");
+    native_tools::register(&registry).expect("native registration");
     let mut ctx = cli_tool_ctx(root);
     ctx.registry = Arc::new(registry);
     ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudra_config::{Feature, FeatureFlags, HooksConfig};
+use caudra_config::HooksConfig;
 use caudra_hooks::args;
 use caudra_hooks::engine::{
     ErrorKind, FiringEnd, FiringOutcome, Program, StopKind, called_host_functions, warm,
@@ -113,7 +113,6 @@ pub struct RuntimeDeps {
     pub state_dir: StateDir,
     pub session_id: SessionId,
     pub cwd: PathBuf,
-    pub features: FeatureFlags,
     /// Refuses the hooks this frontend cannot serve.
     pub frontend: Frontend,
     pub config: HooksConfig,
@@ -275,7 +274,6 @@ struct Manager {
     shared: Arc<Shared>,
     state_dir: StateDir,
     cwd: PathBuf,
-    features: FeatureFlags,
     frontend: Frontend,
     /// The most turns a hook's own limit may allow, `[hooks] turns_per_hour`.
     turns_per_hour: u32,
@@ -320,7 +318,7 @@ struct Manager {
 impl HookRuntime {
     /// Opens the store, then boots off the caller: applies the startup rules, arms the resumed
     /// bindings, queues what restore takes back, and starts serving. Commands sent meanwhile
-    /// wait for the boot. Refuses before touching the store while the experiment is off.
+    /// wait for the boot.
     pub async fn spawn(deps: RuntimeDeps) -> Result<Self, HookError> {
         let (manager, boot) = Manager::open(deps).await?;
         Ok(manager.start(boot))
@@ -378,9 +376,6 @@ impl Armed {
 
 impl Manager {
     async fn open(deps: RuntimeDeps) -> Result<(Self, Boot), HookError> {
-        if !deps.features.enabled(Feature::Hooks) {
-            return Err(HookError::Unavailable);
-        }
         let store = HookStore::spawn(deps.state_dir.clone(), deps.session_id)?;
         let restored = restore::load(&store).await?;
         let controls = deps
@@ -405,7 +400,6 @@ impl Manager {
             shared,
             state_dir: deps.state_dir,
             cwd: deps.cwd,
-            features: deps.features,
             frontend: deps.frontend,
             turns_per_hour: deps.config.turns_per_hour,
             max_per_hour: deps.config.max_per_hour,
@@ -735,7 +729,7 @@ impl Manager {
                     name: name.to_owned(),
                     reason: SPEC_GONE.to_owned(),
                 })?;
-        let entry = HookEntry::check(name, spec, self.features, self.frontend)?;
+        let entry = HookEntry::check(name, spec, self.frontend)?;
         self.within_config(name, entry)
     }
 
@@ -941,7 +935,7 @@ impl Manager {
     fn entry_for(&self, name: &str, spec: Option<HookSpec>) -> Result<Arc<HookEntry>, HookError> {
         match spec {
             Some(spec) => {
-                let entry = HookEntry::check(name, spec, self.features, self.frontend)?;
+                let entry = HookEntry::check(name, spec, self.frontend)?;
                 self.within_config(name, entry)
             }
             None => self
@@ -3202,7 +3196,6 @@ state.seen = seen;"#;
         "disarming a hook that needs approval must clear the stop across a restart";
     const NOT_A_TRACE: &str = "a firing request must answer with its trace";
     const SHUTDOWN_WAITS: &str = "shutdown must wait for the held firing";
-    const NO_STORAGE: &str = "a refused runtime must not create its state directory";
     const KEEPS_ITS_PLACE: &str = "a replacement must keep the place of the event it replaced";
     const SESSION_CAP: &str = "a session must run at most four firings at once";
     const ONE_PER_HOOK: &str = "a hook must run one firing at a time";
@@ -3367,7 +3360,6 @@ state.seen = ["late"];"#;
                 state_dir: self.state_dir.clone(),
                 session_id: self.session.id,
                 cwd: self.temp.path().join(PROJECT_DIR),
-                features: FeatureFlags::all(),
                 frontend: Frontend::Tui,
                 config: HooksConfig::default(),
                 controls: None,
@@ -3965,25 +3957,6 @@ state.seen = seen;"#
         trigger: TriggerKind,
     ) -> Disposition {
         disposition(&end, trigger)
-    }
-
-    #[test]
-    fn the_runtime_refuses_while_the_flag_is_off_without_touching_storage() {
-        smol::block_on(async {
-            let fixture = Fixture::unsaved();
-            let deps = RuntimeDeps {
-                features: FeatureFlags::all().without(Feature::Hooks),
-                ..fixture.deps()
-            };
-
-            let refused = HookRuntime::spawn(deps).await.err();
-
-            assert_eq!(refused, Some(HookError::Unavailable));
-            assert!(
-                !fixture.temp.path().join(STATE_DIR).exists(),
-                "{NO_STORAGE}"
-            );
-        });
     }
 
     #[test]
@@ -5792,9 +5765,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             fixture.script(WORKER, &[IDLE], &[], "");
             let (mut manager, boot) = Manager::open(fixture.deps()).await.unwrap();
             for name in [COURIER, WORKER] {
-                let entry =
-                    HookEntry::check(name, fixture.spec(name), FeatureFlags::all(), Frontend::Tui)
-                        .unwrap();
+                let entry = HookEntry::check(name, fixture.spec(name), Frontend::Tui).unwrap();
                 manager
                     .arm_entry(
                         Arc::new(entry),

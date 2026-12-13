@@ -22,7 +22,7 @@ use caudra_apps::{
     AppMeta, Apps, Bundle, Caller, Installed, InvokeError, MAX_RUNS_PAGE, Revision, ToolSpec,
     TrialState, TriggerKind, TriggerSpec, parse_app, run_tests, validate_dir,
 };
-use caudra_config::{Feature, PermissionsConfig, ToolKey};
+use caudra_config::{PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::apps::{AppBinding, Principal, RunRecord, SourceUse};
 use caudra_storage::auth::now_millis;
@@ -37,8 +37,7 @@ use super::args::{bind, count, required_text, text};
 use super::gateway::Permission;
 use super::js::GONE;
 use super::module::{
-    AbsentModule, CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc,
-    ModuleDoc, Prepared,
+    CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
 };
 use super::names::{APPS_MODULE, is_reserved};
 use super::output::CodeCall;
@@ -62,8 +61,6 @@ use crate::tools::native::peers;
 use crate::tools::registry::{PermissionIntent, PermissionScopes};
 use crate::tools::{CODE_TOOL_NAME, ToolContext, ToolFailure, native};
 
-pub const EXPERIMENT_OFF: &str =
-    "apps are off: set `[experimental] apps = true` in the global caudra.toml to use them";
 const NO_STATE: &str = "apps are unavailable: Caudra has no state directory";
 const NO_UI: &str = "has no UI: add ui/index.tsx and publish it again.";
 const URL_FIELD: &str = "url";
@@ -364,12 +361,9 @@ pub struct AppsModule {
     taken: BTreeSet<String>,
 }
 
-/// The `apps` module of a run whose other modules already define `taken`. Off while the
-/// experiment is off. Opening the service reads the disk, so it runs off the executor.
-pub async fn module(ctx: &ToolContext, taken: Vec<String>) -> Arc<dyn HostModule> {
-    if !ctx.config.features.enabled(Feature::Apps) {
-        return Arc::new(AbsentModule::new(&DOC, EXPERIMENT_OFF));
-    }
+/// The `apps` module of a run whose other modules already define `taken`.
+/// Opening the service reads the disk, so it runs off the executor.
+pub async fn module(taken: Vec<String>) -> Arc<dyn HostModule> {
     let taken: BTreeSet<String> = taken.into_iter().collect();
     Arc::new(smol::unblock(move || AppsModule::open(taken)).await)
 }
@@ -2416,8 +2410,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::AgentMode;
-    use crate::tools::test_support::stub_ctx;
 
     const APP: &str = "standup";
     const TOOL: &str = "add_note";
@@ -2937,14 +2929,6 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.message, NO_STATE);
-    }
-
-    #[test]
-    fn the_module_is_absent_while_the_experiment_is_off() {
-        let ctx = stub_ctx(&AgentMode::Build);
-        let module = smol::block_on(super::module(&ctx, Vec::new()));
-        assert_eq!(module.unavailable().as_deref(), Some(EXPERIMENT_OFF));
-        assert_eq!(module.global(APPS_MODULE), Some(ScriptName::Namespace));
     }
 
     #[test]

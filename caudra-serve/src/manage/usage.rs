@@ -328,6 +328,7 @@ mod tests {
     use super::{
         BAD_QUERY, SESSIONS_PATH, UNKNOWN_SESSION, USAGE_PATH, USAGE_VERSION, UTC, warming,
     };
+    use crate::Access;
     use crate::test_server::{Reply, TestServer, self_path};
 
     const PROVIDER: &str = "anthropic";
@@ -401,7 +402,10 @@ mod tests {
     #[test_case(USAGE_PATH ; "report")]
     #[test_case(SESSIONS_PATH ; "sessions")]
     fn first_poll_does_not_create_the_database(path: &str) -> Result<(), Box<dyn Error>> {
-        let server = TestServer::start();
+        let server = TestServer::start_with_access(Access {
+            idle: true,
+            ..Access::default()
+        });
         let database_file = server.state_dir.path().join(SESSIONS_DB_FILE);
         assert!(!database_file.try_exists()?);
         let response = get(&server, path);

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use caudra_agent::peers::{
@@ -289,7 +289,7 @@ impl LinkHub {
     }
 }
 
-impl Releaser for LinkHub {
+impl Releaser for Weak<LinkHub> {
     fn release(
         &self,
         session: SessionId,
@@ -297,8 +297,9 @@ impl Releaser for LinkHub {
         within: Duration,
     ) -> BoxFuture<'_, Result<Option<i64>, ReleaseFailure>> {
         Box::pin(async move {
-            let holding = self.holding(session).ok_or(ReleaseFailure::NotListed)?;
-            self.ask_to_release(holding, session, when, within).await
+            let hub = self.upgrade().ok_or(ReleaseFailure::NotListed)?;
+            let holding = hub.holding(session).ok_or(ReleaseFailure::NotListed)?;
+            hub.ask_to_release(holding, session, when, within).await
         })
     }
 }

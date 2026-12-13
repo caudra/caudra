@@ -16,7 +16,7 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { InboxRefused, SCREENING_LABELS, STALE_REVIEW, type CommissionAction, type CommissionState, type CommissionView, type Decision, type HeldReview, type InboxItem, type ItemKind, type PausedWork, type WorkAction } from "@/inbox/api"
-import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_OFF, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, threadContext, watchable, why } from "@/inbox/model"
+import { awaitsApproval, cancellable, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, guidable, HELD_DECIDED, itemKey, latestNote, MESSAGING_UNAVAILABLE, NO_COMMISSIONS, NO_PAUSED_WORK, WORK_REVIEWED, parties, recipient, sections, senderKind, senderName, STATE_LABELS, threadContext, watchable, why } from "@/inbox/model"
 import { failureText, useApp, type AppState } from "@/store"
 import { CommissionGuide } from "#web/watch/commission-guide"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
@@ -427,7 +427,7 @@ export function InboxReview() {
           {said}
         </p>
       )}
-      {listing?.kind === "off" && <EmptyState icon={InboxIcon}>{MESSAGING_OFF}</EmptyState>}
+      {listing?.kind === "unavailable" && <EmptyState icon={InboxIcon}>{MESSAGING_UNAVAILABLE}</EmptyState>}
       {filter === "everything" && listing?.kind === "listed" && listing.items.length === 0 && <EmptyState icon={InboxIcon}>{EMPTY_INBOX}</EmptyState>}
       {filter === "work" && listing?.kind === "listed" && shown.length === 0 && <EmptyState icon={UsersIcon}>{NO_PAUSED_WORK}</EmptyState>}
       {filter !== "commissions" &&

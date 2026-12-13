@@ -168,7 +168,7 @@ pub struct AcpRuntime {
     pub plugin_rules: Arc<PluginRuleStore>,
     pub registry: Arc<ToolRegistry>,
     pub guard: Option<Box<dyn AcpRuntimeGuard>>,
-    /// The `[hooks]` settings of the session's project, used when its features turn hooks on.
+    /// The `[hooks]` settings of the session's project.
     pub hooks: HooksConfig,
     /// The limits every autopilot engagement of the session runs under.
     pub autopilot: AutopilotConfig,

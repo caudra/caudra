@@ -68,7 +68,6 @@ const STATUS: Record<PushStatus, string> = {
   off: "Notifications off",
   starting: "Registering with the push service…",
   on: "Notifications on",
-  "server-off": "This server has push off. Set push = true under [experimental] in its global caudra.toml, then restart caudra serve.",
   unavailable: "Push could not start on this server. Check its output, then restart caudra serve.",
   permission: Platform.select({
     ios: "Notifications are blocked. Allow them in iOS Settings, then try again.",

@@ -1,5 +1,5 @@
 import { useNavigate } from "@tanstack/react-router"
-import { AppWindowIcon, BlocksIcon, PowerOffIcon } from "lucide-react"
+import { AppWindowIcon, BlocksIcon } from "lucide-react"
 
 import type { AppSummary } from "@/apps/api"
 import { RUN_STATUS } from "@/apps/text"
@@ -19,7 +19,6 @@ import { HealthPill, When } from "./parts"
 
 export const APPS_TITLE = "Apps"
 export const APPS_DETAIL = "Apps the agent published on this server, with how each is doing, its last run and its next trigger."
-export const APPS_OFF = "Apps are off on this server. Set apps = true under [experimental] in the global caudra.toml, then restart caudra serve."
 export const NO_APPS = "No apps yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
 export const HOW_APPS_WORK = "How apps are made"
 export const OPEN_APP = "Open"
@@ -107,15 +106,14 @@ export function AppsPage() {
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
       {error && <Notice tone="danger" role="alert">{error}</Notice>}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
-      {listing?.kind === "off" && <EmptyState icon={PowerOffIcon} data-testid="apps-off">{APPS_OFF}</EmptyState>}
-      {listing?.kind === "listed" && listing.apps.length === 0 && (
+      {listing?.length === 0 && (
         <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
           {NO_APPS}
         </EmptyState>
       )}
-      {listing?.kind === "listed" && listing.apps.length > 0 && (
+      {listing && listing.length > 0 && (
         <ul className="flex flex-col gap-2" data-testid="apps">
-          {listing.apps.map((app) => <AppCard key={app.name} app={app} />)}
+          {listing.map((app) => <AppCard key={app.name} app={app} />)}
         </ul>
       )}
     </>

@@ -1744,7 +1744,6 @@ pub(crate) mod testing {
 mod tests {
     use std::time::Duration;
 
-    use caudra_config::FeatureFlags;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2245,9 +2244,8 @@ mod tests {
     }
 
     fn served_ctx() -> ToolContext {
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.features = FeatureFlags::all();
-        super::super::register(&ctx.registry, ctx.config.features).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+        super::super::register(&ctx.registry).unwrap();
         ctx
     }
 

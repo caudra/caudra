@@ -510,37 +510,31 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::with(TASK_SUBS, &[]),
     ),
     BuiltinCommand::new("/shells", "Browse shell commands and stop running ones", LEAF),
-    BuiltinCommand::new("/peers", "Browse live local messaging peers (experimental)", LEAF)
-        .main_only()
-        .requires(&[Feature::AgentMessaging]),
+    BuiltinCommand::new("/peers", "Browse live local messaging peers", LEAF).main_only(),
     BuiltinCommand::new(
         "/messages",
         "Review held peer messages and manage this session's inbound policy",
         Node::with(MESSAGES_SUBS, &[]),
     )
-    .main_only()
-    .requires(&[Feature::AgentMessaging]),
+    .main_only(),
     BuiltinCommand::new(
         "/topics",
         "Browse peer topic messages, or change this session's topic subscriptions",
         Node::with(TOPICS_SUBS, &[]),
     )
-    .main_only()
-    .requires(&[Feature::AgentMessaging]),
+    .main_only(),
     BuiltinCommand::new(
         "/groups",
         "List consumer groups and this session's work, join or leave a group, or retry, pause, or cancel a work item",
         Node::with(GROUPS_SUBS, &[]),
     )
-    .main_only()
-    .requires(&[Feature::AgentMessaging]),
+    .main_only(),
     BuiltinCommand::new(
         "/hooks",
         "List this session's hooks, pause them, or arm and disarm one",
         Node::with(HOOKS_SUBS, &[]),
     )
-    .main_only()
-    .requires(&[Feature::Hooks]),
+    .main_only(),
     BuiltinCommand::new(
         "/sessions",
         "Browse and switch sessions, or move them to another directory",

@@ -985,8 +985,7 @@ mod tests {
             fs::create_dir(&root).unwrap();
             fs::write(root.join(PDF), pdf).unwrap();
             let mut ctx = stub_ctx_in(&root, rules);
-            crate::tools::native::register(&ctx.registry, caudra_config::FeatureFlags::all())
-                .unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
                 dir.path().join(STATE),
             ))));

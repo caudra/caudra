@@ -131,9 +131,7 @@ fn plain_connect_requires_confirmation_before_moving_a_legacy_device(running: bo
         .join(CONFIG_HOME)
         .join(NAMESPACE)
         .join(CONFIG_FILE);
-    let config = format!(
-        "version = {CONFIG_VERSION}\n[experimental]\nconnect = true\n[connect]\nenabled = false\n"
-    );
+    let config = format!("version = {CONFIG_VERSION}\n[connect]\nenabled = false\n");
     fs::write(&config_path, &config).unwrap();
     let directory = home.state().join("connect");
     fs::create_dir_all(&directory).unwrap();

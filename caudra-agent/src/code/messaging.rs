@@ -666,9 +666,7 @@ mod tests {
     use std::time::Instant;
 
     use caudra_config::decisions::FeatureMode;
-    use caudra_config::{
-        Effect, Feature, FeatureFlags, PermissionRule, PermissionsConfig, ToolKey,
-    };
+    use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::id::{CommissionId, SessionId};
@@ -780,13 +778,12 @@ mod tests {
             &self,
             mode: &AgentMode,
             permission_mode: PermissionMode,
-            features: FeatureFlags,
         ) -> (
             ToolContext,
             Arc<PermissionManager>,
             flume::Receiver<Envelope>,
         ) {
-            let (ctx, permissions, events) = self.restarted(mode, permission_mode, features);
+            let (ctx, permissions, events) = self.restarted(mode, permission_mode);
             ctx.code
                 .mark_read(DOC.read_first().map(|member| DOC.qualified(member)));
             (ctx, permissions, events)
@@ -797,18 +794,12 @@ mod tests {
             &self,
             mode: &AgentMode,
             permission_mode: PermissionMode,
-            features: FeatureFlags,
         ) -> (
             ToolContext,
             Arc<PermissionManager>,
             flume::Receiver<Envelope>,
         ) {
-            self.restarted_under(
-                PermissionsConfig::default(),
-                mode,
-                permission_mode,
-                features,
-            )
+            self.restarted_under(PermissionsConfig::default(), mode, permission_mode)
         }
 
         /// [`Self::restarted`] under the rules `config` sets.
@@ -817,7 +808,6 @@ mod tests {
             config: PermissionsConfig,
             mode: &AgentMode,
             permission_mode: PermissionMode,
-            features: FeatureFlags,
         ) -> (
             ToolContext,
             Arc<PermissionManager>,
@@ -831,16 +821,15 @@ mod tests {
             permissions.set_session_mode(Some(permission_mode));
             let (tx, events) = flume::unbounded();
             let mut ctx = stub_ctx_asking(mode, Arc::clone(&permissions), &EventSender::new(tx, 0));
-            ctx.config.features = features;
             ctx.session_id = Some(self.requester.session_id().into());
             let registry = Arc::new(ToolRegistry::new());
-            native::register(&registry, features).unwrap();
+            native::register(&registry).unwrap();
             ctx.registry = registry;
             (ctx, permissions, events)
         }
 
         fn gateway(&self, mode: &AgentMode, permission_mode: PermissionMode) -> Gateway {
-            let (ctx, ..) = self.ctx(mode, permission_mode, messaging());
+            let (ctx, ..) = self.ctx(mode, permission_mode);
             Gateway::new(
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1017,7 +1006,7 @@ mod tests {
         cancel: CancelToken,
         crash: bool,
     ) -> (Arc<Tapped>, flume::Receiver<Value>) {
-        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
         ctx.cancel = cancel;
         tapped_in(ctx, crash)
     }
@@ -1095,10 +1084,6 @@ mod tests {
             .await
             .output
             .expect("not cancelled")
-    }
-
-    fn messaging() -> FeatureFlags {
-        FeatureFlags::NONE.with(Feature::AgentMessaging)
     }
 
     async fn invoke(gateway: &Gateway, member: &str, args: Vec<Value>) -> ScriptReply {
@@ -1179,7 +1164,7 @@ mod tests {
         assert_eq!(plan.tool, tool);
         assert_eq!(plan.input, expected);
         let registry = ToolRegistry::new();
-        native::register(&registry, messaging()).unwrap();
+        native::register(&registry).unwrap();
         let parsed = registry.get(tool).unwrap().tool.parse(&plan.input);
         assert!(parsed.is_ok(), "{member}: {:?}", parsed.err());
     }
@@ -1189,7 +1174,7 @@ mod tests {
     fn a_disabled_peer_tool_turns_off_only_its_members() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             ctx.tool_filter = ToolFilter::All.excluding(&[LIST_NAME]);
             let module = MessagingModule::for_session(&ctx);
             assert_eq!(module.unavailable(), None);
@@ -1211,7 +1196,7 @@ mod tests {
     #[test]
     fn every_peer_tool_disabled_turns_off_the_module() {
         let fixture = smol::block_on(Fixture::new());
-        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
         ctx.tool_filter = ToolFilter::All.excluding(TOOL_NAMES);
         assert_eq!(
             MessagingModule::for_session(&ctx).unavailable().as_deref(),
@@ -1219,14 +1204,11 @@ mod tests {
         );
     }
 
-    #[test_case(FeatureFlags::NONE, true ; "messaging_off")]
-    #[test_case(messaging(), false ; "messaging_on_without_a_peer_session")]
-    fn messaging_is_absent_without_a_peer_session(features: FeatureFlags, registered: bool) {
+    #[test]
+    fn messaging_is_absent_without_a_peer_session() {
         let fixture = smol::block_on(Fixture::new());
-        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, features);
-        if !registered {
-            ctx.session_id = Some(SessionId::generate().into());
-        }
+        let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
+        ctx.session_id = Some(SessionId::generate().into());
         let module = MessagingModule::for_session(&ctx);
         let reason = module.unavailable().expect("no messaging module");
         assert!(reason.starts_with(UNAVAILABLE_PREFIX), "{reason}");
@@ -1238,7 +1220,7 @@ mod tests {
     #[test]
     fn a_session_with_messaging_reaches_the_module() {
         let fixture = smol::block_on(Fixture::new());
-        let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Ask, messaging());
+        let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Ask);
         assert_eq!(MessagingModule::for_session(&ctx).unavailable(), None);
     }
 
@@ -1297,8 +1279,7 @@ mod tests {
     ) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let (ctx, permissions, _) =
-                fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, permissions, _) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             let module = MessagingModule::for_session(&ctx);
             let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
             let request = fixture
@@ -1345,8 +1326,7 @@ mod tests {
     fn an_answer_cut_without_a_saved_copy_reaches_the_snippet_as_its_preview() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let (mut ctx, permissions, _) =
-                fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (mut ctx, permissions, _) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             ctx.config.max_output_bytes = PREVIEW_BYTES;
             let gateway = Gateway::new(
                 ctx.clone(),
@@ -1518,7 +1498,7 @@ mod tests {
     fn a_direct_peer_tool_call_names_its_module_call() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             let done = tool_dispatch::run(
                 &ctx.registry,
                 None,
@@ -1553,7 +1533,7 @@ mod tests {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             let mode = mode(fixture.directory.path());
-            let (ctx, permissions, events) = fixture.ctx(&mode, permission_mode, messaging());
+            let (ctx, permissions, events) = fixture.ctx(&mode, permission_mode);
             let gateway = Gateway::new(
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1670,7 +1650,7 @@ mod tests {
                 .unwrap();
 
             let (ctx, permissions, events) =
-                fixture.restarted(&AgentMode::Build, PermissionMode::Ask, messaging());
+                fixture.restarted(&AgentMode::Build, PermissionMode::Ask);
             let (decisions, _) =
                 screening(fixture.directory.path(), Some(FeatureMode::Advise), FLAGGED);
             permissions.set_decisions(Some(decisions));
@@ -1722,12 +1702,8 @@ mod tests {
                 }],
                 ..PermissionsConfig::default()
             };
-            let (ctx, _, events) = fixture.restarted_under(
-                config,
-                &AgentMode::Build,
-                PermissionMode::Ask,
-                messaging(),
-            );
+            let (ctx, _, events) =
+                fixture.restarted_under(config, &AgentMode::Build, PermissionMode::Ask);
             let gateway = Gateway::new(
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1756,8 +1732,7 @@ mod tests {
             let key = fixture.requester.commission(id).await.unwrap().key;
             assert_eq!(key, format!("{run_id}:{FIRST_CALL}"), "{CALL_KEYED}");
 
-            let (ctx, _, events) =
-                fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, _, events) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo);
             let gateway = Gateway::new(
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1785,7 +1760,7 @@ mod tests {
             let snippet = format!(
                 "await help({MESSAGING_MODULE:?});\ntry {{ await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch {{}}\ntry {{ await messaging.publish({TEXT:?}, {{ topic: {TOPIC_NAME:?} }}); return null; }} catch (error) {{ return (error as HostError).code; }}"
             );
-            let (ctx, ..) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, ..) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo);
             let (host, reported) = tapped_in(ctx, true);
             let session = fixture.requester.session_id();
             future::or(
@@ -1804,8 +1779,7 @@ mod tests {
                 .try_into()
                 .unwrap();
 
-            let (ctx, _, events) =
-                fixture.restarted(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, _, events) = fixture.restarted(&AgentMode::Build, PermissionMode::Yolo);
             let gateway = Gateway::new(
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
@@ -1821,7 +1795,7 @@ mod tests {
     fn a_resumed_wait_on_a_disabled_member_rejects_with_its_reason() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             ctx.tool_filter = ToolFilter::All.excluding(&[COMMISSION_NAME]);
             let gateway = Gateway::new(
                 ctx.clone(),
@@ -1855,7 +1829,7 @@ mod tests {
                 .id;
             let link = fixture.host.mail_link().expect("linked to the hub");
             fixture.host.detach_mail(&link);
-            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             let waiting = MessagingModule::for_session(&ctx).wait(
                 &ctx,
                 &waited_call(),
@@ -1926,7 +1900,7 @@ mod tests {
                 .decline_commission(id, REASON)
                 .await
                 .unwrap();
-            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             let module = Arc::new(Unlinking {
                 module: MessagingModule::for_session(&ctx),
                 host: fixture.host.clone(),
@@ -2020,7 +1994,7 @@ mod tests {
                 true => fixture.request(KEY).await,
                 false => CommissionId::generate(),
             };
-            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             let module = Arc::new(Rereading::new(&ctx, tool, None));
             let gateway = Gateway::new(ctx, vec![module.clone()]);
             let error = reattached(&gateway, id, None).await.unwrap_err();
@@ -2044,7 +2018,7 @@ mod tests {
             let link = fixture.host.mail_link().expect("linked to the hub");
             fixture.host.detach_mail(&link);
             let (trigger, cancel) = CancelToken::new();
-            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo, messaging());
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
             ctx.cancel = cancel;
             let module = Arc::new(Rereading::new(&ctx, COMMISSION_NAME, cancel_at));
             *module.trigger.lock().unwrap() = Some(trigger);

@@ -2433,11 +2433,11 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
+    use caudra_config::MessagingConfig;
     use caudra_config::{
         CODE_TOOL_NAME, CacheWarmingMode, Effect, HooksConfig, PermissionRule, ToolKey,
     };
-    #[cfg(unix)]
-    use caudra_config::{FeatureFlags, MessagingConfig};
     use caudra_hooks::event::{ArmedReason, EventDetail, StartedBy};
     use caudra_hooks::request::{HookRequest, HookResponse};
     use caudra_hooks::snapshot::{ArmOrigin, FiringStatus};
@@ -6562,7 +6562,7 @@ mod tests {
     fn the_plan_autopilot_chose_runs_in_build_mode_under_its_implement_message() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             for private in [session.state_dir.persistent_path(), &session.project] {
                 std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                     .unwrap();
@@ -6645,7 +6645,7 @@ mod tests {
             let mut session = TestSession::new(false);
             let controller = ControllerId::generate();
             session.tab.controller = Some(controller);
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             for private in [session.state_dir.persistent_path(), &session.project] {
                 std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                     .unwrap();
@@ -6734,7 +6734,7 @@ mod tests {
         smol::block_on(async {
             let mut session = TestSession::new(false);
             session.tab.mode_adoption = AdoptionPolicy::Deferred;
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             for private in [session.state_dir.persistent_path(), &session.project] {
                 std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                     .unwrap();
@@ -6805,7 +6805,7 @@ mod tests {
             let mut session = TestSession::new(false);
             let controller = ControllerId::generate();
             session.tab.controller = Some(controller);
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             for private in [session.state_dir.persistent_path(), &session.project] {
                 std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                     .unwrap();
@@ -6910,7 +6910,7 @@ mod tests {
     fn a_written_plan_is_announced_and_an_attach_sees_it() {
         smol::block_on(async {
             let session = TestSession::new(false);
-            crate::tools::native::register(&session.registry, FeatureFlags::all()).unwrap();
+            crate::tools::native::register(&session.registry).unwrap();
             for private in [session.state_dir.persistent_path(), &session.project] {
                 std::fs::set_permissions(private, Permissions::from_mode(PRIVATE_DIRECTORY_MODE))
                     .unwrap();

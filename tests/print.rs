@@ -61,7 +61,6 @@ const END_TURN: &str = "end_turn";
 const TEXT: &str = "text";
 const JSON: &str = "json";
 const STREAM_JSON: &str = "stream-json";
-const MESSAGING: [&str; 1] = ["agent_messaging"];
 const TYPE: &str = "type";
 const USER: &str = "user";
 const DONE: &str = "done";
@@ -249,7 +248,7 @@ end
 
 #[test]
 fn a_print_run_with_no_hub_finishes_and_its_messaging_tools_say_so() {
-    let home = home_with(&MESSAGING);
+    let home = home_with(&[]);
     write_cassette(
         home.path(),
         &[

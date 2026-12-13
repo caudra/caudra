@@ -1,16 +1,13 @@
 import type { z } from "zod"
-import { WorkbenchError, type workbenchClient } from "@/workbench/client"
+import type { workbenchClient } from "@/workbench/client"
 import {
-  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, GRAPHS_OFF_REASON, hitsSchema, outlineSchema, queueSchema, recordsSchema,
+  attachmentSchema, batchesSchema, changesSchema, evidenceSchema, factsSchema, focusSchema, hitsSchema, outlineSchema, queueSchema, recordsSchema,
   reviewedSchema, revisionsSchema, routesSchema, rowsSchema,
   type Decision, type DiffQuery, type EvidenceQuery, type FocusQuery, type GraphTarget, type QueueQuery, type RoutesQuery, type RowsQuery, type SearchQuery, type View,
   type Window,
 } from "./schema"
 
 type Reads = { signal?: AbortSignal }
-
-/** Whether `error` is the server saying graph documents are off. */
-export const graphsOff = (error: unknown) => error instanceof WorkbenchError && error.reason === GRAPHS_OFF_REASON
 
 /** The graph tab's reads of one worktree, through the workbench's node, instance and device. */
 export function graphClient(client: ReturnType<typeof workbenchClient>) {

@@ -571,7 +571,6 @@ impl Reader {
 mod tests {
     use std::time::Duration;
 
-    use caudra_storage::id::{MailTokenId, SubscriptionId};
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
     use http::header::HeaderName;
     use http::{Method, StatusCode};
@@ -587,10 +586,9 @@ mod tests {
         SubscriptionView, TOO_MANY_SUBSCRIPTIONS,
     };
     use crate::link::now_ms;
-    use crate::mail_ingress::{OUT_OF_SCOPE, PUBLISH_PATH, UNAVAILABLE};
+    use crate::mail_ingress::{OUT_OF_SCOPE, PUBLISH_PATH};
     use crate::mail_tokens::{CreatedToken, TOKEN_PATH, TOKENS_PATH};
     use crate::test_server::{Reply, TestServer};
-    use crate::{Access, Messaging};
 
     const WAIT: Duration = Duration::from_secs(20);
     const EVENT_FIELD: &str = "event: ";
@@ -604,16 +602,6 @@ mod tests {
     const NEVER_TOLD: &str = "the stream never told the event";
     const MAX_SUBSCRIPTIONS: usize = 4;
     const BACKLOG: usize = MAX_UNACKED + 44;
-
-    fn messaging() -> Access {
-        Access {
-            messaging: Some(Messaging {
-                host: None,
-                config: Default::default(),
-            }),
-            ..Access::default()
-        }
-    }
 
     fn create_token(server: &TestServer, subscribe: bool) -> CreatedToken {
         let scopes = if subscribe {
@@ -774,7 +762,7 @@ mod tests {
     #[test_case(None; "without_last_event_id")]
     #[test_case(Some(2); "last_event_id_is_never_an_ack")]
     fn a_stream_resumes_after_the_stored_ack(last_event_id: Option<usize>) {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let seqs = publish(&server, 3);
@@ -800,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_new_stream_supersedes_the_one_before() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let seqs = publish(&server, 1);
@@ -849,7 +837,7 @@ mod tests {
 
     #[test]
     fn a_stream_holds_back_past_the_unacked_window() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let seqs = publish(&server, BACKLOG);
@@ -872,7 +860,7 @@ mod tests {
 
     #[test]
     fn events_the_filter_skips_end_in_a_checkpoint() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({"kinds": ["held"]}));
         let seqs = publish(&server, 2);
@@ -892,7 +880,7 @@ mod tests {
 
     #[test]
     fn a_stream_past_pruned_events_ends_with_cursor_expired() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let seqs = publish(&server, 3);
@@ -911,7 +899,7 @@ mod tests {
 
     #[test]
     fn revoking_the_token_ends_its_stream() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let mut stream = Stream::open(&server, &token, &subscription, None);
@@ -926,7 +914,7 @@ mod tests {
 
     #[test]
     fn scopes_keep_sending_and_subscribing_apart() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let subscriber = create_token(&server, true);
         let sender = create_token(&server, false);
         let subscription = subscribe(&server, &subscriber, json!({}));
@@ -968,7 +956,7 @@ mod tests {
 
     #[test]
     fn a_token_holds_at_most_four_subscriptions() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         for _ in 0..MAX_SUBSCRIPTIONS {
             subscribe(&server, &token, json!({}));
@@ -991,7 +979,7 @@ mod tests {
     #[test_case(json!({"agents": ["not a name"]}); "bad_agent")]
     #[test_case(json!({"since": 1}); "unknown_field")]
     fn invalid_filters_are_refused(filter: Value) {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         refused(
             try_subscribe(&server, &token, &filter),
@@ -1002,7 +990,7 @@ mod tests {
 
     #[test]
     fn an_unknown_subscription_is_not_found() {
-        let server = TestServer::start_with_access(messaging());
+        let server = TestServer::start();
         let token = create_token(&server, true);
         let subscription = subscribe(&server, &token, json!({}));
         let other = create_token(&server, true);
@@ -1013,22 +1001,5 @@ mod tests {
             StatusCode::NOT_FOUND,
             SUBSCRIPTION_NOT_FOUND,
         );
-    }
-
-    #[test]
-    fn without_messaging_the_stream_answers_like_other_mail_routes() {
-        let server = TestServer::start();
-        for path in [
-            format!("{STREAM_PATH}?subscription={}", SubscriptionId::generate()),
-            SUBSCRIPTIONS_PATH.replace("{id}", &MailTokenId::generate().to_string()),
-        ] {
-            refused(
-                server.send(Method::GET, &path, |request| {
-                    request.bearer_auth(server.device_token())
-                }),
-                StatusCode::SERVICE_UNAVAILABLE,
-                UNAVAILABLE,
-            );
-        }
     }
 }

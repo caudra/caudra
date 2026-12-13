@@ -118,7 +118,7 @@ mod tests {
     #[test_case(UI, "theme", ApplyTiming::Reload; "a_ui_key")]
     #[test_case(MESSAGING, "inbound", ApplyTiming::NextTurn; "a_nested_agent_table")]
     #[test_case(&[], "always_yolo", ApplyTiming::Reload; "a_top_level_key")]
-    #[test_case(&["experimental"], "serve", ApplyTiming::Restart; "a_startup_switch")]
+    #[test_case(&["experimental"], "lua_plugins", ApplyTiming::Restart; "a_startup_switch")]
     fn timing_follows_the_table(table: &[&str], key: &str, expected: ApplyTiming) {
         assert_eq!(timing_of(table, key), expected);
     }

@@ -63,7 +63,7 @@ pub struct Located {
 pub const CAUDRA: ConfigFile = ConfigFile {
     name: CONFIG_FILE,
     scopes: GLOBAL_AND_PROJECT,
-    holds: "settings, and in the global file the [experimental] switches",
+    holds: "settings, and in the global file the switch for Lua plugins",
     separate_because: "It is the main file, and only you write it",
     feature: None,
     docs: "/docs/configuration/",

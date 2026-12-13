@@ -695,8 +695,7 @@ mod tests {
             fs::create_dir(&root).unwrap();
             fs::write(root.join(DOCUMENT), document).unwrap();
             let ctx = stub_ctx_in(&root, rules);
-            crate::tools::native::register(&ctx.registry, caudra_config::FeatureFlags::all())
-                .unwrap();
+            crate::tools::native::register(&ctx.registry).unwrap();
             Self {
                 _dir: dir,
                 root,

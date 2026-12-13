@@ -25,7 +25,7 @@ import { useApp } from "@/store"
 import type { Snapshot } from "@/store/messaging"
 
 export const MESSAGING_DETAIL = "What the agents on this hub and its nodes send each other, and what waits on you."
-export const MESSAGING_OFF = "This hub routes no messages. Turn on agent messaging to use this page."
+export const MESSAGING_UNAVAILABLE = "Messaging is unavailable on this hub."
 export const READING = "Reading messaging…"
 export const LOADING_VIEW = "Loading…"
 export const ALL_MACHINES = "All machines"
@@ -191,14 +191,14 @@ function useScrollMemory(root: RefObject<HTMLElement | null>) {
 export function MessagingPage() {
   const router = useRouter()
   const address = useRouterState({ select: (state) => messagingSearch(state.location.search), structuralSharing: true })
-  const { data, error, refresh, updated, off } = useMessaging(address)
+  const { data, error, refresh, updated, unavailable } = useMessaging(address)
   const search = resolvedSearch(address, data)
   const view = viewOf(search)
   const counts = inboxCounts(useApp((state) => state.inboxListing))
   const [composing, setComposing] = useState<{ kind: Audience; target: string } | null>(null)
   const [editingTopic, setEditingTopic] = useState(false)
   const root = useRef<HTMLDivElement>(null)
-  useFollowedInbox(!off)
+  useFollowedInbox(!unavailable)
   useScrollMemory(root)
   const go = (change: MessagingSearch) => void router.navigate({ to: MESSAGING_PATH, search: (previous) => nextSearch(previous, change) })
   const props: MessagingProps | null = data && {
@@ -209,7 +209,7 @@ export function MessagingPage() {
     compose: (kind = "direct", target = "") => setComposing({ kind, target }),
     newTopic: () => setEditingTopic(true),
   }
-  const actions = props && !off && (
+  const actions = props && !unavailable && (
     <>
       <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" onClick={props.newTopic} data-testid="messaging-new-topic">
         <HashIcon />
@@ -226,8 +226,8 @@ export function MessagingPage() {
   return (
     <div ref={root} className="flex flex-col gap-4" data-testid="messaging" data-view={view}>
       <PageHeader title={MESSAGING} topic="messaging" description={MESSAGING_DETAIL} actions={actions} />
-      {off ? (
-        <EmptyState icon={MessagesSquareIcon} data-testid="messaging-off">{MESSAGING_OFF}</EmptyState>
+      {unavailable ? (
+        <EmptyState icon={MessagesSquareIcon} data-testid="messaging-unavailable">{MESSAGING_UNAVAILABLE}</EmptyState>
       ) : props === null ? (
         error ? (
           <Notice tone="danger" role="alert" action={<Button size="sm" variant="outline" onClick={refresh} data-testid="messaging-retry">{RETRY}</Button>} data-testid="messaging-error">{error}</Notice>

@@ -53,7 +53,7 @@ const OTHER_MAIL_HOLDER: &str =
 /// and one for each TUI it carries the mail of, which no machine runs this
 /// many of, while a link that opens channels without end holds no more.
 pub(super) const MAX_MAIL_CHANNELS_PER_LINK: usize = 16;
-const MAIL_OFF: &str = "agent messaging is off on this server";
+const MAIL_OFF: &str = "this server routes no mail";
 const MAIL_STORE_CLOSED: &str = "the server's mail store did not open";
 const MAIL_UNLINKED: &str = "the process is not linked";
 pub(super) const MAIL_CHANNELS_FULL: &str = "the link holds as many mail channels as it may";
@@ -74,7 +74,7 @@ fn open_store(state: &StateDir) -> Result<HubMailStore, String> {
 
 impl LinkHub {
     /// Routes mail between the messaging sessions of linked processes, as
-    /// the server does while agent messaging is on. A store that
+    /// the server does once its links open. A store that
     /// does not open leaves every mail channel refused, and the rest of the
     /// server unaffected.
     pub(crate) fn route_mail(&self, config: &MessagingConfig) {

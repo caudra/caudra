@@ -29,7 +29,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -38,7 +38,7 @@ use caudra_config::connect::{
     ConnectWriteError, LocationChoice, OWN_LOCATION_CONFLICT, RelayChoice, set_connect_enabled,
     set_connect_location,
 };
-use caudra_connect::api::{DEFAULT_DEVICE_ZONE, ErrorCode, SuspensionReason};
+use caudra_connect::api::{ErrorCode, SuspensionReason};
 use caudra_connect::label::{Label, LabelError, LabelHash};
 use caudra_connect::location::{HOSTED_LOCATIONS, Location, NoLocation, fastest, probe};
 use caudra_connect::{ConnectError, DeviceKey, RelayClient};
@@ -162,7 +162,6 @@ const REGISTRATION_CLOSED: &str = "This relay location is closed to new devices.
 pub const STALE_CONNECT: &str =
     "The connect device changed since confirmation. Refresh its status and confirm the move again.";
 const WRONG_DEVICE_HOST: &str = "the relay returned a device host outside the configured device zone or inconsistent with its name";
-const UNAVAILABLE: &str = "caudra connect is experimental and off on the running server. Set `connect = true` under [experimental] in the global caudra.toml, then restart caudra serve.\n";
 const ROTATION_OFF: &str =
     "caudra connect is off. Turn it on with caudra connect before you rotate its address.";
 const ROTATION_WITHOUT_ADDRESS: &str = "This server has no connect address yet. Rotate it once the relay has registered it and accepted its address.";
@@ -277,8 +276,6 @@ pub(crate) enum ConnectRefusal {
     Stale,
     #[error("{OWN_LOCATION_CONFLICT}")]
     OwnLocation,
-    #[error("{UNAVAILABLE}")]
-    Unavailable,
     #[error("{0}")]
     Suspended(Suspension),
     #[error("{ROTATION_OFF}")]
@@ -299,7 +296,6 @@ pub(crate) enum RefusalReason {
     /// The device moved since the change was confirmed.
     Stale,
     OwnLocation,
-    Unavailable,
     Suspended,
     Off,
     NoAddress,
@@ -313,7 +309,6 @@ impl ConnectRefusal {
         match self {
             Self::Stale => RefusalReason::Stale,
             Self::OwnLocation => RefusalReason::OwnLocation,
-            Self::Unavailable => RefusalReason::Unavailable,
             Self::Suspended(_) => RefusalReason::Suspended,
             Self::Off => RefusalReason::Off,
             Self::NoAddress => RefusalReason::NoAddress,
@@ -328,7 +323,6 @@ impl ConnectRefusal {
                 StatusCode::CONFLICT
             }
             Self::OwnLocation => StatusCode::BAD_REQUEST,
-            Self::Unavailable => StatusCode::CONFLICT,
             Self::Failed(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -337,8 +331,6 @@ impl ConnectRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ConnectState {
-    /// `[experimental] connect` was off when the server started.
-    Unavailable,
     Off,
     Registering,
     Connecting,
@@ -723,7 +715,7 @@ impl CertificateWaits {
 /// What the tunnel serves with: the server's router, on its runtime, until
 /// it stops.
 struct Serving {
-    router: Router,
+    router: Weak<Router>,
     stop: CancellationToken,
     runtime: Handle,
 }
@@ -871,7 +863,7 @@ impl Session {
 /// The server's connect: off, or a task that keeps the device registered,
 /// its certificate current, and its tunnel open.
 pub(crate) struct Connect {
-    config: Option<ConnectConfig>,
+    config: ConnectConfig,
     choice: Mutex<RelayChoice>,
     locations: Vec<Location>,
     config_path: Option<PathBuf>,
@@ -920,10 +912,9 @@ struct RunningConnect {
 
 impl Connect {
     /// Connect over the state in `state`, reaching the relay over
-    /// `network`. `config` is `None` when the experiment is off. A
-    /// certificate kept from before is presented at once.
+    /// `network`. A certificate kept from before is presented at once.
     pub(crate) fn new(
-        config: Option<ConnectConfig>,
+        config: ConnectConfig,
         network: RelayNetwork,
         state: &Path,
         links: Option<Arc<LinkHub>>,
@@ -932,7 +923,7 @@ impl Connect {
     }
 
     pub(crate) fn with_locations(
-        config: Option<ConnectConfig>,
+        config: ConnectConfig,
         network: RelayNetwork,
         state: &Path,
         links: Option<Arc<LinkHub>>,
@@ -944,30 +935,19 @@ impl Connect {
         let config_path = Some(state.join(caudra_config::config_file::CONFIG_FILE));
         #[cfg(not(test))]
         let config_path = caudra_config::global_config_path();
-        let state = if config.is_some() {
-            ConnectState::Off
-        } else {
-            ConnectState::Unavailable
-        };
         let mut status = ConnectStatus {
-            state,
+            state: ConnectState::Off,
             retirement_queued: false,
-            hosted: config
-                .as_ref()
-                .is_some_and(|config| matches!(config.relay, RelayChoice::Hosted(_))),
+            hosted: matches!(config.relay, RelayChoice::Hosted(_)),
             device_id: None,
             device_location: None,
             move_required: false,
-            relay: config.as_ref().and_then(|config| match &config.relay {
+            relay: match &config.relay {
                 RelayChoice::Own(url) => Some(url.to_string()),
                 RelayChoice::Hosted(_) => None,
-            }),
-            location: config
-                .as_ref()
-                .and_then(|config| choice_status(&config.relay, &locations)),
-            location_auto: config
-                .as_ref()
-                .is_some_and(|config| config.relay == RelayChoice::Hosted(LocationChoice::Auto)),
+            },
+            location: choice_status(&config.relay, &locations),
+            location_auto: config.relay == RelayChoice::Hosted(LocationChoice::Auto),
             host: None,
             device_host: None,
             certificate_valid_until: None,
@@ -981,78 +961,75 @@ impl Connect {
             transparency: TransparencyStatus::default(),
             tunnel_transport: None,
             http3: None,
-            direct: config.as_ref().is_some_and(|config| config.direct),
+            direct: config.direct,
             direct_candidates: Vec::new(),
             direct_missing: Vec::new(),
             peers: None,
-            kept: Vec::new(),
+            kept: kept_devices(&store, &locations),
         };
-        if let Some(config) = &config {
-            status.kept = kept_devices(&store, &locations);
-            if let Err(error) = certificate::record_keys(&store, now()) {
-                tracing::warn!(%error, "could not add the kept TLS keys to the key history");
-            }
-            status.suspended = store.suspension();
-            let mut host = None;
-            let kept = store
-                .finish_retirement()
-                .and_then(|()| store.device())
-                .and_then(|device| {
-                    if let Some(mut device) = device {
-                        if adopt_location(&mut device, &locations) {
-                            store.save_device(&device)?;
-                        }
-                        validate_device(&device, &config.device_zone)?;
-                        status.relay = Some(device.relay.to_string());
-                        status.move_required = !device_fits(&device, &config.relay, &locations);
-                        if !status.move_required {
-                            status.location = location_status(&device, &locations);
-                        }
-                        status.rotation_pending = store
-                            .settle_rotation(device.label_hash.as_ref())?
-                            .map(|_| ROTATION_WAITING.to_owned());
-                        status.rotation_refused = store.rotation_refusal()?;
-                        let label = store.saved_label()?;
-                        let accepted = label
-                            .as_ref()
-                            .filter(|label| device.label_hash.as_ref() == Some(&label.hash()));
-                        status.label_pending = label.is_some() && accepted.is_none();
-                        status.host = accepted.map(|label| label.address(&device.host));
-                        status.transparency = transparency::kept_status(&store, &device.host);
-                        status.device_host = Some(device.host.clone());
-                        status.device_id = Some(device.id);
-                        status.device_location = device.location;
-                        host = Some(device.host);
-                    } else if let Some(pending) = store.registration()? {
-                        status.device_id = Some(store.device_key()?.device_id());
-                        status.device_location = pending.location.clone();
-                        status.relay = Some(pending.relay.to_string());
-                        status.move_required = !registration_fits(
-                            &pending.relay,
-                            pending.location.as_deref(),
-                            &config.relay,
-                            &locations,
-                        );
-                    }
-                    Ok(())
-                })
-                .and_then(|()| store.certificate())
-                .and_then(|kept| match (kept, &host) {
-                    (Some(kept), Some(host))
-                        if status.suspended.is_none()
-                            && now() < kept.not_after
-                            && certificate::names_only_the_wildcard(&kept, host) =>
-                    {
-                        certificates.install(&kept)
-                    }
-                    _ => Ok(()),
-                });
-            if let Err(error) = kept {
-                tracing::warn!(%error, "connect starts without its kept state");
-                status.certificate_error = Some(error.to_string());
-            }
-            status.certificate_valid_until = certificates.valid_until().map(milliseconds);
+        if let Err(error) = certificate::record_keys(&store, now()) {
+            tracing::warn!(%error, "could not add the kept TLS keys to the key history");
         }
+        status.suspended = store.suspension();
+        let mut host = None;
+        let kept = store
+            .finish_retirement()
+            .and_then(|()| store.device())
+            .and_then(|device| {
+                if let Some(mut device) = device {
+                    if adopt_location(&mut device, &locations) {
+                        store.save_device(&device)?;
+                    }
+                    validate_device(&device, &config.device_zone)?;
+                    status.relay = Some(device.relay.to_string());
+                    status.move_required = !device_fits(&device, &config.relay, &locations);
+                    if !status.move_required {
+                        status.location = location_status(&device, &locations);
+                    }
+                    status.rotation_pending = store
+                        .settle_rotation(device.label_hash.as_ref())?
+                        .map(|_| ROTATION_WAITING.to_owned());
+                    status.rotation_refused = store.rotation_refusal()?;
+                    let label = store.saved_label()?;
+                    let accepted = label
+                        .as_ref()
+                        .filter(|label| device.label_hash.as_ref() == Some(&label.hash()));
+                    status.label_pending = label.is_some() && accepted.is_none();
+                    status.host = accepted.map(|label| label.address(&device.host));
+                    status.transparency = transparency::kept_status(&store, &device.host);
+                    status.device_host = Some(device.host.clone());
+                    status.device_id = Some(device.id);
+                    status.device_location = device.location;
+                    host = Some(device.host);
+                } else if let Some(pending) = store.registration()? {
+                    status.device_id = Some(store.device_key()?.device_id());
+                    status.device_location = pending.location.clone();
+                    status.relay = Some(pending.relay.to_string());
+                    status.move_required = !registration_fits(
+                        &pending.relay,
+                        pending.location.as_deref(),
+                        &config.relay,
+                        &locations,
+                    );
+                }
+                Ok(())
+            })
+            .and_then(|()| store.certificate())
+            .and_then(|kept| match (kept, &host) {
+                (Some(kept), Some(host))
+                    if status.suspended.is_none()
+                        && now() < kept.not_after
+                        && certificate::names_only_the_wildcard(&kept, host) =>
+                {
+                    certificates.install(&kept)
+                }
+                _ => Ok(()),
+            });
+        if let Err(error) = kept {
+            tracing::warn!(%error, "connect starts without its kept state");
+            status.certificate_error = Some(error.to_string());
+        }
+        status.certificate_valid_until = certificates.valid_until().map(milliseconds);
         let direct = links.as_ref().map_or_else(
             || watch::Sender::new(Vec::new()),
             |links| links.direct_candidates().clone(),
@@ -1061,13 +1038,7 @@ impl Connect {
             .as_ref()
             .map_or_else(Arc::default, |links| Arc::clone(links.punches()));
         Self {
-            choice: Mutex::new(
-                config
-                    .as_ref()
-                    .map_or(RelayChoice::Hosted(LocationChoice::Auto), |config| {
-                        config.relay.clone()
-                    }),
-            ),
+            choice: Mutex::new(config.relay.clone()),
             locations,
             config,
             config_path,
@@ -1100,18 +1071,26 @@ impl Connect {
         stop: CancellationToken,
         runtime: Handle,
     ) {
+        // The router owns Connect through AppState. Let the runtime hold it
+        // until stop instead of keeping the entire server alive in a cycle.
+        let router = Arc::new(router);
         let serving = Serving {
-            router,
+            router: Arc::downgrade(&router),
             stop,
             runtime,
         };
         if self.serving.set(serving).is_ok()
             && let Some(serving) = self.serving.get()
         {
+            let stopped = serving.stop.clone();
+            serving.runtime.spawn(async move {
+                stopped.cancelled().await;
+                drop(router);
+            });
             serving
                 .runtime
                 .spawn(Arc::clone(self).maintain_retirements(serving.stop.clone()));
-            if self.config.as_ref().is_some_and(|config| config.enabled) {
+            if self.config.enabled {
                 self.start();
             }
         }
@@ -1212,9 +1191,6 @@ impl Connect {
         expected_device_id: Option<String>,
     ) -> Result<(), ConnectRefusal> {
         let control = Arc::clone(&self.control).lock_owned().await;
-        if self.config.is_none() {
-            return Err(ConnectRefusal::Unavailable);
-        }
         if let Some(suspension) = self.status().suspended.or_else(|| self.store.suspension()) {
             self.status
                 .send_modify(|status| status.suspended = Some(suspension.clone()));
@@ -1347,9 +1323,6 @@ impl Connect {
     /// Closes the tunnel and withdraws the connect address, keeping the
     /// registration and the certificate.
     pub(crate) async fn disable(&self) -> Result<ConnectStatus, ConnectRefusal> {
-        if self.config.is_none() {
-            return Err(ConnectRefusal::Unavailable);
-        }
         let control = self.stopped_under_control().await;
         let locations = self.locations.clone();
         let (control, kept) = self
@@ -1362,9 +1335,6 @@ impl Connect {
 
     /// Retires the device durably, then clears its active slot.
     pub(crate) async fn forget(&self) -> Result<ConnectStatus, ConnectRefusal> {
-        if self.config.is_none() {
-            return Err(ConnectRefusal::Unavailable);
-        }
         let control = self.stopped_under_control().await;
         let control = self.persist_enabled(control, false).await?;
         let (_control, retired) = self
@@ -1406,9 +1376,6 @@ impl Connect {
     /// keeps working until then, through a relay at its daily limit of label
     /// changes as well, and a later device poll sends the pending label again.
     pub(crate) async fn rotate(&self) -> Result<ConnectStatus, ConnectRefusal> {
-        if self.config.is_none() {
-            return Err(ConnectRefusal::Unavailable);
-        }
         let control = time::timeout(ROTATE_CONTROL_WAIT, Arc::clone(&self.control).lock_owned())
             .await
             .map_err(|_| ConnectRefusal::Busy)?;
@@ -1665,7 +1632,7 @@ impl Connect {
         if self.status().suspended.is_some() {
             return;
         }
-        let (Some(serving), Some(_)) = (self.serving.get(), &self.config) else {
+        let Some(serving) = self.serving.get() else {
             return;
         };
         let mut running = self.running();
@@ -2331,11 +2298,7 @@ impl Connect {
         relay: &Url,
     ) -> Result<(OwnedMutexGuard<()>, Slot), ConnectFailure> {
         let location = location.to_owned();
-        let zone = self
-            .config
-            .as_ref()
-            .map_or(DEFAULT_DEVICE_ZONE, |config| &config.device_zone)
-            .to_owned();
+        let zone = self.config.device_zone.clone();
         let (control, kept) = self
             .store_work(control, move |store| {
                 let slot = store.kept(&location);
@@ -2515,11 +2478,7 @@ impl Connect {
     }
 
     fn validate_device(&self, device: &StoredDevice) -> Result<(), ConnectFailure> {
-        let zone = self
-            .config
-            .as_ref()
-            .map_or(DEFAULT_DEVICE_ZONE, |config| &config.device_zone);
-        validate_device(device, zone)
+        validate_device(device, &self.config.device_zone)
     }
 
     async fn maintain_certificate(
@@ -2772,7 +2731,7 @@ mod tests {
     use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
-    use tokio::runtime::{Builder, Handle};
+    use tokio::runtime::Handle;
     use tokio::sync::mpsc;
     use tokio::sync::oneshot;
     use tokio::task::{JoinHandle, spawn_blocking};
@@ -3130,11 +3089,12 @@ mod tests {
             });
             let connect = Arc::new(connect);
             let stop = CancellationToken::new();
+            let router = Arc::new(Router::new());
             assert!(
                 connect
                     .serving
                     .set(Serving {
-                        router: Router::new(),
+                        router: Arc::downgrade(&router),
                         stop: stop.clone(),
                         runtime: Handle::current()
                     })
@@ -3395,13 +3355,13 @@ mod tests {
 
         fn open(state: &Path, relay: &Url, links: &Arc<LinkHub>) -> Connect {
             Connect::new(
-                Some(ConnectConfig {
+                ConnectConfig {
                     enabled: true,
                     relay: RelayChoice::Own(relay.clone()),
                     device_zone: DEFAULT_DEVICE_ZONE.to_owned(),
                     http3: true,
                     direct: false,
-                }),
+                },
                 RelayNetwork::default(),
                 state,
                 Some(Arc::clone(links)),
@@ -3774,7 +3734,6 @@ mod tests {
     }
 
     enum RotationState {
-        Unavailable,
         Off,
         Registering,
         Suspended,
@@ -3782,19 +3741,12 @@ mod tests {
 
     /// Rotation needs connect on, a device the relay registered with an address, and no
     /// suspension, and refuses before it makes a pending label.
-    #[test_case(RotationState::Unavailable ; "experiment_off")]
     #[test_case(RotationState::Off ; "connect_off")]
     #[test_case(RotationState::Registering ; "unregistered")]
     #[test_case(RotationState::Suspended ; "suspended")]
     #[tokio::test]
     async fn rotation_refuses_without_an_address_to_replace(state: RotationState) {
-        let (directory, connect) = connect(ConnectState::Off);
-        let connect = match state {
-            RotationState::Unavailable => {
-                Connect::new(None, RelayNetwork::default(), directory.path(), None)
-            }
-            _ => connect,
-        };
+        let (_directory, connect) = connect(ConnectState::Off);
         match state {
             RotationState::Registering => {
                 *connect.running() = Some(Arc::new(RunningConnect {
@@ -3810,7 +3762,7 @@ mod tests {
                     time: NOW,
                 });
             }),
-            RotationState::Unavailable | RotationState::Off => {}
+            RotationState::Off => {}
         }
 
         let refusal = connect.rotate().await.unwrap_err();
@@ -3818,8 +3770,7 @@ mod tests {
         assert!(
             matches!(
                 (&state, &refusal),
-                (RotationState::Unavailable, ConnectRefusal::Unavailable)
-                    | (RotationState::Off, ConnectRefusal::Off)
+                (RotationState::Off, ConnectRefusal::Off)
                     | (RotationState::Registering, ConnectRefusal::NoAddress)
                     | (RotationState::Suspended, ConnectRefusal::Suspended(_))
             ),
@@ -3890,7 +3841,7 @@ mod tests {
         let relay = StdTcpListener::bind(LOOPBACK).unwrap();
         let state = private_state();
         let connect = Arc::new(Connect::new(
-            Some(ConnectConfig {
+            ConnectConfig {
                 enabled: true,
                 relay: RelayChoice::Own(
                     format!("http://{}", relay.local_addr().unwrap())
@@ -3900,7 +3851,7 @@ mod tests {
                 device_zone: DEFAULT_DEVICE_ZONE.into(),
                 http3: true,
                 direct: false,
-            }),
+            },
             RelayNetwork::default(),
             state.path(),
             None,
@@ -4878,13 +4829,13 @@ mod tests {
             let choice = RelayChoice::Hosted(LocationChoice::Auto);
             let make = || {
                 Connect::with_locations(
-                    Some(ConnectConfig {
+                    ConnectConfig {
                         enabled: false,
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
                         direct: false,
-                    }),
+                    },
                     RelayNetwork::default(),
                     state.path(),
                     None,
@@ -4921,13 +4872,13 @@ mod tests {
             let state = private_state();
             let make = || {
                 Connect::with_locations(
-                    Some(ConnectConfig {
+                    ConnectConfig {
                         enabled: false,
                         relay: RelayChoice::Hosted(choice.clone()),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
                         direct: false,
-                    }),
+                    },
                     RelayNetwork::default(),
                     state.path(),
                     None,
@@ -4973,13 +4924,13 @@ mod tests {
     /// Hosted connect over `state`, at the locations `eu` and `us` serve.
     fn hosted(state: &Path, eu: &RegistrationRelay, us: &RegistrationRelay) -> Connect {
         Connect::with_locations(
-            Some(ConnectConfig {
+            ConnectConfig {
                 enabled: false,
                 relay: RelayChoice::Hosted(LocationChoice::Auto),
                 device_zone: DEFAULT_DEVICE_ZONE.into(),
                 http3: true,
                 direct: false,
-            }),
+            },
             RelayNetwork::default(),
             state,
             None,
@@ -5200,13 +5151,13 @@ mod tests {
             let choice = RelayChoice::Hosted(LocationChoice::Us);
             let make = || {
                 Connect::with_locations(
-                    Some(ConnectConfig {
+                    ConnectConfig {
                         enabled: false,
                         relay: choice.clone(),
                         device_zone: DEFAULT_DEVICE_ZONE.into(),
                         http3: true,
                         direct: false,
-                    }),
+                    },
                     RelayNetwork::default(),
                     state.path(),
                     None,
@@ -5235,7 +5186,7 @@ mod tests {
     #[tokio::test]
     async fn retirements_run_while_connect_is_off(_: ()) {
         let (_state, mut connect) = connect(ConnectState::Off);
-        connect.config.as_mut().unwrap().enabled = false;
+        connect.config.enabled = false;
         let connect = Arc::new(connect);
         let listener = TcpListener::bind(LOOPBACK).await.unwrap();
         let key = connect.store.device_key().unwrap();
@@ -5421,7 +5372,7 @@ mod tests {
             direct: false,
         };
         let connect = Arc::new(Connect::new(
-            Some(config),
+            config,
             RelayNetwork::default(),
             state.path(),
             None,
@@ -5473,7 +5424,7 @@ mod tests {
             direct: false,
         };
         let connect = Arc::new(Connect::new(
-            Some(config),
+            config,
             RelayNetwork::default(),
             state.path(),
             None,
@@ -5508,12 +5459,7 @@ mod tests {
             http3: true,
             direct: false,
         };
-        let seed = Connect::new(
-            Some(config.clone()),
-            RelayNetwork::default(),
-            state.path(),
-            None,
-        );
+        let seed = Connect::new(config.clone(), RelayNetwork::default(), state.path(), None);
         let key = seed.store.device_key().unwrap();
         seed.store
             .save_device(&StoredDevice {
@@ -5525,7 +5471,7 @@ mod tests {
                 label_hash: Some(seed.store.label().unwrap().hash()),
             })
             .unwrap();
-        let connect = Connect::new(Some(config), RelayNetwork::default(), state.path(), None);
+        let connect = Connect::new(config, RelayNetwork::default(), state.path(), None);
         assert!(connect.forget().await.unwrap().retirement_queued);
         assert_eq!(
             connect.store.retirements().unwrap()[0].location.as_deref(),
@@ -5665,12 +5611,7 @@ mod tests {
             http3: true,
             direct: false,
         };
-        let connect = Connect::new(
-            Some(config),
-            RelayNetwork::default(),
-            directory.path(),
-            None,
-        );
+        let connect = Connect::new(config, RelayNetwork::default(), directory.path(), None);
         connect.status.send_modify(|status| {
             status.state = state;
             status.host = Some(ADDRESS.to_owned());
@@ -5756,34 +5697,6 @@ mod tests {
                 certified: false,
             })
         );
-    }
-
-    #[test]
-    fn a_server_without_the_experiment_refuses_every_change() {
-        let directory = private_state();
-        let connect = Arc::new(Connect::new(
-            None,
-            RelayNetwork::default(),
-            directory.path(),
-            None,
-        ));
-        let runtime = Builder::new_current_thread().build().unwrap();
-
-        runtime.block_on(async {
-            assert!(matches!(
-                connect.enable().await,
-                Err(ConnectRefusal::Unavailable)
-            ));
-            assert!(matches!(
-                connect.disable().await,
-                Err(ConnectRefusal::Unavailable)
-            ));
-            assert!(matches!(
-                connect.forget().await,
-                Err(ConnectRefusal::Unavailable)
-            ));
-        });
-        assert_eq!(connect.status().state, ConnectState::Unavailable);
     }
 
     #[tokio::test]

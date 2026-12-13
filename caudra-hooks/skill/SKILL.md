@@ -9,7 +9,7 @@ A hook belongs to one session and acts only while that session is open. An app r
 
 Use a hook when this session should act on its own later, such as posting a reminder every morning, checking the branch each time a turn ends, or continuing a goal chain. Use an app (the `caudra-app-dev` skill) when the work must run with no session open, keep a UI, or answer a webhook.
 
-Hooks need `hooks = true` under `[experimental]` in the global `caudra.toml`. The `code` tool reaches them as the `hooks` module, and only the session's main agent has one.
+Only the session's main agent can use the `hooks` module of the `code` tool.
 
 ## 1. Arming a hook
 

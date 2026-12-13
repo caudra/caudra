@@ -23,7 +23,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tab
 import { PageHeader } from "#web/fleet/layout"
 import { useAppParam, useLeaveFleet } from "#web/router"
 import { APP_TABS, useAppAddress, type AppTab } from "./address"
-import { APPS_OFF, useOpenAppTab } from "./apps-page"
+import { useOpenAppTab } from "./apps-page"
 import { HealthPill, OPEN_INTEGRATIONS, ReasonList, When } from "./parts"
 import { RevisionsSection } from "./revisions"
 import { RunSheet, RunsSection, type RunsFeed } from "./runs"
@@ -269,7 +269,6 @@ export function AppDetailPage({ name }: { name: string }) {
         {ALL_APPS}
       </Link>
       {view.state === "loading" && <p role="status" className="text-sm text-muted-foreground">{LOADING_APP}</p>}
-      {view.state === "off" && <EmptyState data-testid="apps-off">{APPS_OFF}</EmptyState>}
       {view.state === "missing" && <EmptyState data-testid="app-missing">{noApp(name)}</EmptyState>}
       {view.state === "failed" && <Notice tone="danger" role="alert">{view.message}</Notice>}
       {view.state === "ready" && <Detail detail={view.detail} runs={runs} reload={reload} setPaused={setPaused} />}

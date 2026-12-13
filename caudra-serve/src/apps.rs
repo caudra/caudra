@@ -1,4 +1,4 @@
-//! Apps in the web UI (experimental): the installed apps, their tools called from a page, and
+//! Apps in the web UI: the installed apps, their tools called from a page, and
 //! the sandboxed frame an app's UI runs in.
 //!
 //! A frame opens in two steps. A signed-in page asks for a frame ticket for the revision it
@@ -138,7 +138,6 @@ const INPUT_KIND: &str = "input";
 const STATE_KIND: &str = "state";
 /// The kind of a call the user's permission rules refuse, as a chat call's refusal names it.
 const DENIED_KIND: &str = "denied";
-pub(crate) const APPS_OFF: &str = "Apps are experimental and off on the running server. Set `apps = true` under [experimental] in the global caudra.toml, then restart caudra serve.\n";
 pub(crate) const NO_RUNTIME: &str = "This build of Caudra has no app frame runtime: build it with the web UI (the web-ui feature).\n";
 pub(crate) const BROKEN_RUNTIME: &str =
     "The app frame runtime's manifest.json does not read; rebuild the web UI.\n";
@@ -242,7 +241,7 @@ impl Grant {
     }
 }
 
-/// The apps half of the server's state, while `[experimental] apps` is on.
+/// The apps half of the server's state.
 pub(crate) struct AppFrames {
     state_dir: StateDir,
     runtime: Runtime,
@@ -582,13 +581,6 @@ enum Confirm {
     Remember,
 }
 
-fn frames(state: &AppState) -> Result<&Arc<AppFrames>, Box<Response>> {
-    state
-        .apps
-        .as_ref()
-        .ok_or_else(|| Box::new((StatusCode::NOT_FOUND, APPS_OFF).into_response()))
-}
-
 /// Runs `work` off the runtime, as every call of [`Apps`] blocks.
 async fn blocking(work: impl FnOnce() -> Response + Send + 'static) -> Response {
     task::spawn_blocking(work).await.unwrap_or_else(|error| {
@@ -605,10 +597,7 @@ async fn list(
     if matches!(principal, Principal::Hub(_)) {
         return (StatusCode::FORBIDDEN, NOT_A_BROWSER).into_response();
     }
-    let frames = match frames(&state) {
-        Ok(frames) => Arc::clone(frames),
-        Err(refusal) => return *refusal,
-    };
+    let frames = Arc::clone(&state.apps);
     let apps = match frames.apps() {
         Ok(apps) => apps,
         Err(refusal) => return *refusal,
@@ -654,10 +643,7 @@ async fn frame_ticket(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let frames = match frames(&state) {
-        Ok(frames) => Arc::clone(frames),
-        Err(refusal) => return *refusal,
-    };
+    let frames = Arc::clone(&state.apps);
     if matches!(principal, Principal::Hub(_)) {
         return (StatusCode::FORBIDDEN, NOT_A_BROWSER).into_response();
     }
@@ -745,19 +731,13 @@ async fn release(
     Extension(principal): Extension<Principal>,
     Path((name, frame)): Path<(String, String)>,
 ) -> Response {
-    match frames(&state) {
-        Ok(frames) => frames.release(&name, &frame, &principal),
-        Err(refusal) => return *refusal,
-    }
+    state.apps.release(&name, &frame, &principal);
     StatusCode::NO_CONTENT.into_response()
 }
 
 /// `GET /apps/frame/{ticket}`: the frame document, once per ticket.
 async fn frame(State(state): State<Arc<AppState>>, Path(ticket): Path<String>) -> Response {
-    let frames = match frames(&state) {
-        Ok(frames) => frames,
-        Err(refusal) => return *refusal,
-    };
+    let frames = &state.apps;
     let manifest = match frames.manifest() {
         Ok(manifest) => manifest,
         Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
@@ -861,10 +841,7 @@ async fn file(
     Path((cap, path)): Path<(String, String)>,
 ) -> Response {
     let not_found = || StatusCode::NOT_FOUND.into_response();
-    let frames = match frames(&state) {
-        Ok(frames) => Arc::clone(frames),
-        Err(refusal) => return *refusal,
-    };
+    let frames = Arc::clone(&state.apps);
     let Some(grant) = frames.cap(&cap) else {
         return not_found();
     };
@@ -929,10 +906,7 @@ async fn call(
     Path(name): Path<String>,
     body: Result<Json<CallRequest>, JsonRejection>,
 ) -> Response {
-    let frames = match frames(&state) {
-        Ok(frames) => Arc::clone(frames),
-        Err(refusal) => return *refusal,
-    };
+    let frames = Arc::clone(&state.apps);
     let (run_principal, device) = match &principal {
         Principal::Device(device) => (RunPrincipal::Device, Some(device.to_string())),
         Principal::Cli => (RunPrincipal::CommandLine, None),
@@ -1087,7 +1061,7 @@ mod tests {
     use url::Url;
 
     use super::{
-        ANY_ORIGIN, APP_SEGMENT, APPS_OFF, APPS_PATH, AppFrames, Apps, CAP_IDLE, CAP_LIFETIME, CSS,
+        ANY_ORIGIN, APP_SEGMENT, APPS_PATH, AppFrames, Apps, CAP_IDLE, CAP_LIFETIME, CSS,
         DENIED_KIND, ENTRY_SPECIFIER, FILES_PREFIX, Grant, JAVASCRIPT, MANIFEST_FILE,
         MAX_GRANTS_PER_HOLDER, NO_APP, NO_RUNTIME, NO_UI, RUNTIME_IMPORTS, RUNTIME_SEGMENT,
         SPENT_TICKET, TICKET_LIFETIME, UI_ENTRY_MODULE, shared,
@@ -1158,7 +1132,7 @@ mod tests {
         })
     }
 
-    /// A server with apps on, whose frames read the runtime from a directory of the test's,
+    /// A server whose frames read the runtime from a directory of the test's,
     /// and a browser's token.
     struct Rig {
         server: TestServer,
@@ -1188,7 +1162,6 @@ mod tests {
                 fs::write(runtime.path().join(STYLE), STYLE_SOURCE).unwrap();
             }
             let server = TestServer::start_with_access(Access {
-                apps: true,
                 app_frame_runtime: Some(runtime.path().to_owned()),
                 ..Access::default()
             });
@@ -1383,17 +1356,6 @@ mod tests {
             .unwrap();
         assert_eq!(add_note["read_only"], false);
         assert_eq!(add_note["destructive"], false);
-    }
-
-    #[test]
-    fn apps_off_answer_why() {
-        let server = TestServer::start();
-        let token = server.device_token();
-
-        let reply = server.send(Method::GET, APPS_PATH, |request| request.bearer_auth(token));
-
-        assert_eq!(reply.status, StatusCode::NOT_FOUND);
-        assert_eq!(reply.body, APPS_OFF);
     }
 
     #[test]

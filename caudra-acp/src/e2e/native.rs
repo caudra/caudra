@@ -22,9 +22,9 @@ use caudra_agent::session::control::{ControlError, ControlReply, QueueRequest, S
 use caudra_agent::session::turn::{PromptSlotSource, SlotContext};
 use caudra_agent::types::{AgentEvent, Answerer};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
+use caudra_config::InboundPolicy;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-use caudra_config::{Feature, InboundPolicy};
 use caudra_link::Channel;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
@@ -36,17 +36,14 @@ use test_case::test_case;
 
 use super::joins::{ask, joined_across_a_link, next_frame};
 use super::{
-    Host, PRIVATE_DIR_MODE, REQUEST_PERMISSION, Reply, is_response, methods, params, update_kind,
-    updates,
+    Host, PRIVATE_DIR_MODE, REQUEST_PERMISSION, Reply, is_response, methods, update_kind, updates,
 };
-use crate::AcpParams;
 use crate::asks::NATIVE_PERMISSION_RESOLVED;
 use crate::locked;
 use crate::native::{WireChannelFrame, WireOperation, WireOutcome};
 use crate::owner::NativeAttachment;
 use crate::server::{
-    ALREADY_OPEN, CONNECTION_BUDGET_BYTES, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart,
-    TabMcp, TabParams,
+    ALREADY_OPEN, FOREIGN_LEASE, NO_TABS, Open, SharedMcp, SharedMcpStart, TabMcp, TabParams,
 };
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, history_items};
 
@@ -609,17 +606,6 @@ fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
     });
 }
 
-/// `params` whose sessions take part in agent messaging.
-fn messaging(mut params: AcpParams) -> AcpParams {
-    let resolve = Arc::clone(&params.runtime_resolver);
-    params.runtime_resolver = Arc::new(move |cwd| {
-        let mut runtime = resolve(cwd)?;
-        runtime.config.features = runtime.config.features.with(Feature::AgentMessaging);
-        Ok(runtime)
-    });
-    params
-}
-
 /// A peer of `session`, working in `cwd`, as another process would register it.
 fn peer(session: SessionId, cwd: PathBuf) -> PeerDescriptor {
     PeerDescriptor {
@@ -639,9 +625,7 @@ fn peer(session: SessionId, cwd: PathBuf) -> PeerDescriptor {
 #[test]
 fn a_tab_session_registers_with_the_tabs_peer_host() {
     super::isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            messaging(params(SELECTED_SPEC, models))
-        });
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let directory = tempfile::Builder::new()
@@ -683,9 +667,7 @@ fn next_peer_inbound(hub: &mut Channel) -> InboundPolicy {
 #[test]
 fn a_link_follows_its_sessions_peer_registration_as_it_changes() {
     super::isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            messaging(params(SELECTED_SPEC, models))
-        });
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let directory = tempfile::Builder::new()
@@ -741,9 +723,7 @@ fn directory_titles(hub: &mut Channel, named: bool) -> Result<Vec<String>, Strin
 #[test_case(false; "listed")]
 fn a_link_s_peer_directory_leaves_out_private_sessions(named: bool) {
     super::isolated(|| {
-        let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
-            messaging(params(SELECTED_SPEC, models))
-        });
+        let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
         let directory = tempfile::Builder::new()

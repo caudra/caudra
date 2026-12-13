@@ -60,7 +60,6 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
   const keep = useApp(state => state.keepCenterTab)
   const setShownLanguage = useApp(state => state.setShownLanguage)
   const sourceOpen = useApp(state => state.sourceOpen[id] ?? false)
-  const setSourceOpen = useApp(state => state.setSourceOpen)
   const find = useApp(state => state.find[id])
   const media = documentMedia(path, document, client)
   const sheet = media?.kind === "sheet" && document?.snapshot?.kind === "binary" ? fileSheet(media, worktree.root, document.snapshot.hash) : null
@@ -129,7 +128,7 @@ function FileEditor({ id, tab, shown, focused, hosted: { workbench, client, work
     open.file(tab, target, { keep: true, side: false })
   }
   if (isGraphFile(path) && !sourceOpen) return <Suspense fallback={<p className="wb-empty">Loading graph…</p>}>
-    <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} openSource={() => setSourceOpen(id, true)} source={sendSource} />
+    <GraphView tab={id} path={graphPath(worktree.root, path)} client={client} version={document?.snapshot?.kind === "text" ? document.snapshot.hash : undefined} focused={focused} source={sendSource} />
   </Suspense>
   const editing = document?.snapshot?.kind === "text" && <><Suspense fallback={null}><Breadcrumbs id={id} tab={tab} shown={shown} /></Suspense><CodeEditor path={path} intel={binding ?? undefined} problems={typstMarks} language={tab.language} onLanguage={name => setShownLanguage(id, name)} line={reveal.line} column={reveal.column} reveal={reveal.nonce} find={find} value={document.draft} onChange={readOnly ? undefined : draft => workbench.update(path, current => ({ ...current, draft }))} save={() => { void save() }} compare={conflicted ? index => open.merge(tab, path, index) : undefined} changes={changes} onTopLine={split ? scroll.onTopLine : undefined} scrollTo={split ? scroll.scrollTo : undefined} /></>
   const viewed = media && document && shown && <PreviewFragment value={fragment}>

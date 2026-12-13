@@ -373,7 +373,6 @@ mod tests {
     use caudra_browser::render::{
         Frame, MAX_FULL_PAGE_HEIGHT, MAX_SIDE, MIN_SIDE, SIZE_REFUSED, Theme,
     };
-    use caudra_config::FeatureFlags;
     use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::media::{MediaHash, MediaStore};
@@ -451,7 +450,7 @@ mod tests {
     fn module_requires_a_host(host: bool) {
         let temp = TempDir::new().unwrap();
         let mut ctx = stub_ctx(&AgentMode::Build);
-        super::super::register(&ctx.registry, FeatureFlags::default()).unwrap();
+        super::super::register(&ctx.registry).unwrap();
         let session = SessionId::generate();
         ctx.session_id = Some(SessionRef::from(session));
         ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(

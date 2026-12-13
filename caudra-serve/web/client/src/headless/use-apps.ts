@@ -36,7 +36,7 @@ export function useAppsListing(shown = true) {
   const error = useApp((state) => state.appsError)
   const refresh = useApp((state) => state.refreshApps)
   const moved = useApp((state) => Object.entries(state.appChanges).map(([app, change]) => `${app} ${activityKey(change)}`).sort().join("\n"))
-  const changesAt = listing?.kind === "listed" ? soonest(listing.apps.map((app) => app.changes_at)) : null
+  const changesAt = listing ? soonest(listing.map((app) => app.changes_at)) : null
   useEffect(() => {
     if (shown) void refresh()
   }, [refresh, moved, shown])
@@ -49,23 +49,17 @@ function soonest(times: (number | null)[]): number | null {
   return set.length === 0 ? null : Math.min(...set)
 }
 
-export type AppDetailView = { state: "loading" } | { state: "ready"; detail: AppDetail } | { state: "missing" } | { state: "off" } | { state: "failed"; message: string }
+export type AppDetailView = { state: "loading" } | { state: "ready"; detail: AppDetail } | { state: "missing" } | { state: "failed"; message: string }
 
 /** App `name` as the server reads it, read again as its revision, activity or state moves, and as its health
  * changes with time. The page shows what it read last while the next read runs. */
 export function useAppDetail(name: string) {
   const api = useApp((state) => state.appsApi)
-  const off = useApp((state) => state.appsListing?.kind === "off")
-  const listed = useApp((state) => state.appsListing !== null)
-  const refreshApps = useApp((state) => state.refreshApps)
   const change = useApp((state) => state.appChanges[name])
   const moved = `${activityKey(change)} ${change?.state_clock ?? ""}`
   const [view, setView] = useState<AppDetailView>({ state: "loading" })
   const [generation, setGeneration] = useState(0)
 
-  useEffect(() => {
-    if (!listed) void refreshApps()
-  }, [listed, refreshApps])
   useEffect(() => {
     const cancel = new AbortController()
     api.detail(name, cancel.signal).then(
@@ -81,7 +75,7 @@ export function useAppDetail(name: string) {
   const reload = () => setGeneration((current) => current + 1)
   useRefreshAt(view.state === "ready" ? view.detail.changes_at : null, reload)
   return {
-    view: off ? ({ state: "off" } as const) : view,
+    view,
     reload,
     /** Pauses or resumes `trigger`, or every trigger without one. */
     setPaused: async (paused: boolean, trigger?: string) => {

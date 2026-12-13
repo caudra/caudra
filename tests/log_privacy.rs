@@ -32,7 +32,7 @@ use caudra_agent::{
     SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::config_file::CONFIG_FILE;
-use caudra_config::{DefaultEffect, FeatureFlags, ModelPolicy, TelemetryConfig};
+use caudra_config::{DefaultEffect, ModelPolicy, TelemetryConfig};
 use caudra_otel::emit::{self, ToolResult};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -392,7 +392,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
     stored.save(&state).expect("session row");
 
     let registry = Arc::new(ToolRegistry::new());
-    native::register(&registry, FeatureFlags::default()).expect("native tools");
+    native::register(&registry).expect("native tools");
     let host = WorkcellHost::new(project.path()).expect("Workcell host");
     host.register(&registry).expect("Workcell tools");
     let model = Arc::new(ScriptedModel {

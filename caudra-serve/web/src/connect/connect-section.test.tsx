@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { CAP_NOTICE, CONNECT_DISABLE_PATH, CONNECT_PATH, CONNECT_ROTATE_PATH, DIRECT_MISSING, DIRECT_NONE, DIRECT_OFF, DIRECT_WAITING, FLOODED_LOG, FOREIGN_CERTIFICATE, HTTP3_STATES, LABEL_PENDING, LABEL_PENDING_STATUS, MAYBE_ROTATED_AWAY, MORE_FOREIGN, MOVED_REFUSAL, ROTATE_HERE, ROTATE_LABEL, ROTATED_AWAY, ROTATING_LABEL, ROTATION_PENDING_HERE, ROTATION_PENDING_LABEL, SUSPENDED_CONNECT, SUSPENDED_LABEL, TRANSPARENCY_CHECKED, TRANSPARENCY_UNKNOWN, TRUST_MODEL_URL, TUNNEL_TRANSPORTS, connectApi, connectChangeSchema, connectStatusSchema, type ConnectStatus } from "@/connect/api"
 import { FOREIGN_HOLD, WAITING_FOR_CERTIFICATE, WAITING_FOR_TUNNEL } from "#web/connect/connect-parts"
-import { ConnectSection, CONNECT_UNAVAILABLE, KEEPS_CURRENT, MOVE_BACK_CONNECT, MOVE_CONNECT } from "#web/connect/connect-section"
+import { ConnectSection, KEEPS_CURRENT, MOVE_BACK_CONNECT, MOVE_CONNECT } from "#web/connect/connect-section"
 import { REFRESH_MS, STARTING_REFRESH_MS, STEP_LABELS, STEP_STATES } from "@/connect/progress"
 import { DIRECT_VIA, ROUTE_PATHS } from "@/lib/route"
 import { createAppStore, DEVICE_TOKEN, StoreContext } from "@/store"
@@ -135,13 +135,6 @@ async function details() {
   await act(async () => (document.querySelector('[data-testid="connect-open-details"]') as HTMLElement).click())
   return document.querySelector('[data-testid="connect-details"]')!
 }
-
-test("an unavailable experiment explains how to enable it and offers no actions", async () => {
-  const { store } = server({ ...OFF, state: "unavailable" })
-  const container = await mount(store)
-  expect(container.textContent).toContain(CONNECT_UNAVAILABLE)
-  expect(container.querySelectorAll("button")).toHaveLength(0)
-})
 
 test("a suspension survives a refresh and must be forgotten before enabling", async () => {
   const { store, asked } = server({ ...OFF, host: HOST, suspended: SUSPENSION })

@@ -2,10 +2,8 @@ use caudra_agent::code::hosted::module_call;
 use caudra_agent::template::Vars;
 use caudra_agent::tools::profile_policy::PLAN_REQUIRED;
 use caudra_agent::tools::report::REASON_CODE_MODULE;
-use caudra_agent::tools::{
-    DescriptionContext, ToolAudience, ToolFilter, ToolRegistry, ToolSource, feature_exclusions,
-};
-use caudra_config::{CODE_HOSTED_TOOLS, Feature, FeatureFlags, ProfileToolPolicy};
+use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry, ToolSource};
+use caudra_config::{CODE_HOSTED_TOOLS, ProfileToolPolicy};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -121,7 +119,7 @@ fn write_disabling_section(out: &mut String) {
          eligible tools eager or disabled for one actor. Pass \
          `--system-prompt-profile NAME` to `caudra tools` or `caudra prompt --tools` to inspect \
          that profile. A profile cannot re-enable tools excluded by config, CLI flags, \
-         experimental feature gates, mode, or runtime requirements."
+         mode, or runtime requirements."
     )
     .unwrap();
 }
@@ -248,13 +246,6 @@ fn write_param_table(out: &mut String, params: &[Param]) {
     }
 }
 
-/// The experiment that keeps `name` out of every catalog while it is off.
-fn experiment(name: &str) -> Option<Feature> {
-    Feature::ALL.into_iter().find(|&feature| {
-        feature_exclusions(FeatureFlags::all().without(feature)).any(|excluded| excluded == name)
-    })
-}
-
 fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo) {
     let description = info
         .def
@@ -264,15 +255,11 @@ fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo) {
     let schema = info.def.get("input_schema").cloned().unwrap_or(Value::Null);
     let params = extract_params(&schema);
     let summary = first_paragraph(description);
-    let experiment = experiment(name);
 
     writeln!(out).unwrap();
     let mut badges = String::new();
     if matches!(info.source, ToolSource::Mcp { .. }) {
         badges.push_str(" <span class=\"badge\">mcp</span>");
-    }
-    if experiment.is_some() {
-        badges.push_str(" <span class=\"badge\">experimental</span>");
     }
     if CODE_HOSTED_TOOLS.contains(&name) {
         badges.push_str(" <span class=\"badge\">via code</span>");
@@ -281,15 +268,6 @@ fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo) {
     writeln!(out).unwrap();
     writeln!(out, "{summary}").unwrap();
     writeln!(out).unwrap();
-    if let Some(feature) = experiment {
-        writeln!(
-            out,
-            "Experimental and off by default. Turn it on with `{} = true` under `[experimental]` in the global `caudra.toml`. See [Experimental features](/docs/configuration/#experimental-features).",
-            feature.key()
-        )
-        .unwrap();
-        writeln!(out).unwrap();
-    }
     for note in tool_notes(name) {
         writeln!(out, "{note}").unwrap();
         writeln!(out).unwrap();
@@ -401,8 +379,7 @@ fn load_builtin_registry() -> Arc<ToolRegistry> {
     let registry = Arc::new(ToolRegistry::new());
     let workcell = caudra_workcell::WorkcellHost::new(repository_path("")).expect("Workcell host");
     workcell.register(&registry).expect("Workcell tools");
-    caudra_agent::tools::native::register(&registry, FeatureFlags::all())
-        .expect("native Caudra tools");
+    caudra_agent::tools::native::register(&registry).expect("native Caudra tools");
     registry
 }
 

@@ -1,9 +1,6 @@
 import type { Direction, Queue, QueueEntry, Verdict } from "@/graph/schema"
 import type { GraphPane, GraphState } from "@/graph/link"
 
-export const GRAPHS_OFF_TITLE = "Graph documents are off on this server"
-export const GRAPHS_OFF_STEPS = "Set graphs = true under [experimental] in the global caudra.toml, then restart Caudra."
-export const OPEN_AS_TEXT = "Open as text"
 export const TRY_AGAIN = "Try again"
 export const LOADING_GRAPH = "Reading the graph…"
 
