@@ -1,4 +1,4 @@
-//! `resolve`: which objects a label may name (`adr/graph-documents.md` §8). Only a label, alias
+//! `resolve`: which objects a label may name. Only a label, alias
 //! or identifier equal to the label, as written or normalised, names an object. Shared words and
 //! the context's mentions of neighbours rank candidates, so a resolution never takes similarity
 //! for identity: without exactly one such match it abstains.

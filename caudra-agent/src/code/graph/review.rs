@@ -1,4 +1,4 @@
-//! Review writes (`adr/graph-documents.md` §8). A decision gives a queued record a status
+//! Review writes. A decision gives a queued record a status
 //! through a new `review` record, which a later decision can reverse. A decision model's
 //! judgement goes into a review that keeps the status `proposed`, so it informs the reviewer and
 //! decides nothing.

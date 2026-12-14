@@ -1,6 +1,6 @@
 //! Patches, applied in the process that writes the file: typed upserts and removals on a
-//! document, stamped as `adr/graph-documents.md` §5 asks of every record the host writes, then checked by the
-//! validator against what the file held before.
+//! document, stamped as every record the host writes must be, then checked by the validator
+//! against what the file held before.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ pub(super) const BATCH: &str = "batch";
 const BATCH_PREFIX: &str = "b";
 /// Records the file keeps once written: their changes are `review` records.
 const IMMUTABLE: [Kind; 3] = [Kind::Claim, Kind::Review, Kind::Note];
-/// Crockford's base 32 in lowercase, which generated ids write a ULID in (`adr/graph-documents.md` §4).
+/// Crockford's base 32 in lowercase, which generated ids write a ULID in.
 const ULID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 const ULID_CHARS: u32 = 26;
 const ULID_TIME_BITS: u32 = 48;

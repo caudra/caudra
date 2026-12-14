@@ -1,5 +1,5 @@
 //! Graph documents as the web's graph tab reads them: every view through the graph engine the
-//! agent shares, never the file parsed in the browser (`adr/graph-documents.md` §9). A read opens
+//! agent shares, never the file parsed in the browser. A read opens
 //! the worktree's `.cgraph` file, or the version a commit holds, which it keeps under the state
 //! directory by its SHA-256 so the engine loads it as it loads any file. A review writes the
 //! worktree's file through the same engine.

@@ -1,4 +1,4 @@
-//! Screening (`adr/graph-documents.md` §8): a decision model's first read of new queue entries.
+//! Screening: a decision model's first read of new queue entries.
 //! It runs in this process, as the graph engine has no network. Its three closed judgements:
 //! whether a proposed object and an object outside the queue with its label are the same, whether
 //! a claim's quote supports it or states its reverse, and which link type a link's quote reads

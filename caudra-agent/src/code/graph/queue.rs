@@ -1,4 +1,4 @@
-//! The review queue (`adr/graph-documents.md` §8): the objects, links and claims whose latest
+//! The review queue: the objects, links and claims whose latest
 //! status is `proposed`, oldest receipt first, each with what a reviewer reads to decide on it
 //! and the judgement a decision model left in one of its reviews.
 
