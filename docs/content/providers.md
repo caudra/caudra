@@ -132,11 +132,10 @@ Ollama reads `OLLAMA_HOST` and llama.cpp reads `LLAMA_CPP_HOST`. Neither reads `
 |---------|--------|-------------------------------|---------|
 | Fast | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 372K ctx / 128K out |
 | Small | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
-|  | claude-sonnet-4-5 (retires 2026-11-30) | $3.00 / $15.00 | 200K ctx / 64K out |
 |  | claude-sonnet-4-6 | $3.00 / $15.00 | 372K ctx / 128K out |
 |  | claude-sonnet-5-5 | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | claude-sonnet-5 | $2.00 / $10.00 | 372K ctx / 128K out |
-|  | claude-opus-4-5 | $5.00 / $25.00 | 200K ctx / 64K out |
+|  | claude-opus-4-5 (retires 2027-01-22) | $5.00 / $25.00 | 200K ctx / 64K out |
 |  | claude-opus-4-6 | $5.00 / $25.00 | 372K ctx / 128K out |
 |  | claude-opus-4-7 | $5.00 / $25.00 | 372K ctx / 128K out |
 |  | claude-opus-4-8 | $5.00 / $25.00 | 372K ctx / 128K out |
@@ -180,27 +179,28 @@ You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROP
 | Fast | **gpt-5.6-luna** (gpt-5.6 default) | $0.20 / $1.20 | 372K ctx / 128K out |
 | Small | gpt-5.4-nano (retires 2027-04-01) | $0.20 / $1.25 | 400K ctx / 128K out |
 | Small | gpt-5.4-mini | $0.75 / $4.50 | 400K ctx / 128K out |
-| Best | **gpt-6-astra** (gpt-6 default) | $10.00 / $50.00 | 372K ctx / 128K out |
+| Best | **gpt-6.3-astra** (gpt-6 default) | $8.00 / $40.00 | 372K ctx / 128K out |
+|  | gpt-6.2-astra | $8.00 / $40.00 | 372K ctx / 128K out |
+|  | gpt-6-astra | $10.00 / $50.00 | 372K ctx / 128K out |
+|  | gpt-6.2-sol | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | gpt-6.1-sol | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | gpt-6.1-terra | $1.00 / $5.00 | 372K ctx / 128K out |
 |  | gpt-6-sol | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | gpt-5.6-terra | $2.00 / $12.00 | 372K ctx / 128K out |
-| Best | **gpt-5.6-sol, gpt-5.6** (gpt-5.6 default) | $4.00 / $20.00 | 372K ctx / 128K out |
+| Best | **gpt-5.6-sol, gpt-5.6** (gpt-5.6 default) | $5.00 / $30.00 | 372K ctx / 128K out |
 |  | gpt-4.1-mini (retires 2027-01-14) | $0.40 / $1.60 | 1047K ctx / 32K out |
 |  | gpt-4.1 (retires 2027-01-14) | $2.00 / $8.00 | 1047K ctx / 32K out |
 |  | gpt-5.5-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
 |  | gpt-5.5 | $5.00 / $30.00 | 1050K ctx / 128K out |
 |  | gpt-5.4-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
 |  | gpt-5.4 | $2.50 / $15.00 | 1050K ctx / 128K out |
-|  | o3-pro (retires 2026-12-11) | $20.00 / $80.00 | 200K ctx / 100K out |
-|  | o3 (retires 2026-12-11) | $2.00 / $8.00 | 200K ctx / 100K out |
 |  | gpt-5.3-codex (retires 2027-04-01) | $1.75 / $14.00 | 400K ctx / 128K out |
 |  | gpt-5.2-pro | $21.00 / $168.00 | 400K ctx / 128K out |
 |  | gpt-5.2 | $1.75 / $14.00 | 400K ctx / 128K out |
 
-Routing defaults: gpt-6-luna (Fast), gpt-6-astra (Best)
+Routing defaults: gpt-6-luna (Fast), gpt-6.3-astra (Best)
 
-A lane answers inside the release line you are on. On gpt-6 that is gpt-6-luna (Fast) and gpt-6-astra (Best). On gpt-5.6 that is gpt-5.6-luna (Fast) and gpt-5.6-sol (Best).
+A lane answers inside the release line you are on. On gpt-6 that is gpt-6-luna (Fast) and gpt-6.3-astra (Best). On gpt-5.6 that is gpt-5.6-luna (Fast) and gpt-5.6-sol (Best).
 
 ### Google
 
@@ -211,11 +211,14 @@ A lane answers inside the release line you are on. On gpt-6 that is gpt-6-luna (
 | Marker | Models | Pricing (in/out per 1M tokens) | Context |
 |---------|--------|-------------------------------|---------|
 | Fast | **gemini-3.5-flash-lite** (default) | $0.30 / $2.50 | 1048K ctx / 65K out |
-| Best | **gemini-4-argon** (default) | $2.00 / $10.00, then $4.00 / $20.00 from 2026-12-01 | 1048K ctx / 65K out |
+| Best | **gemini-4-carbon** (default) | $4.00 / $20.00, then $4.00 / $20.00 from 2027-01-12 | 1048K ctx / 65K out |
+|  | gemini-4-neon | $3.00 / $15.00, then $3.00 / $15.00 from 2027-01-12 | 1048K ctx / 65K out |
+|  | gemini-4-hydrogen | $1.50 / $7.50, then $1.50 / $7.50 from 2027-01-12 | 1048K ctx / 65K out |
+|  | gemini-4-argon (retires 2026-12-15) | $2.00 / $10.00, then $4.00 / $20.00 from 2026-12-01 | 1048K ctx / 65K out |
 |  | gemini-3.8-flash | $0.75 / $3.75, then $1.50 / $7.50 from 2027-01-01 | 1048K ctx / 65K out |
 |  | gemini-3.6-flash | $0.75 / $3.75, then $1.50 / $7.50 from 2027-01-01 | 1048K ctx / 65K out |
 
-Routing defaults: gemini-3.5-flash-lite (Fast), gemini-4-argon (Best)
+Routing defaults: gemini-3.5-flash-lite (Fast), gemini-4-carbon (Best)
 
 Create a `GEMINI_API_KEY` in [Google AI Studio](https://aistudio.google.com/apikey). `gemini-4-argon` needs a key on a project with billing enabled, because the free tier does not serve it. On the free tier, pick `google/gemini-3.8-flash` instead. Where a price above names a date, Caudra bills the first price until that day and the second from 00:00 UTC on it, so an introductory price ends on time without an update. Gemini 4 and Gemini 3 models always think, so thinking `off` runs at the lowest level the model accepts.
 
@@ -232,32 +235,33 @@ A Google AI Pro or Ultra plan covers AI Studio in the browser. Google bills API 
 | Small | gpt-5.4-nano | $0.20 / $1.25 | 200K ctx / 100K out |
 | Small | claude-haiku-4.5 | $1.00 / $5.00 | 200K ctx / 64K out |
 | Small | claude-haiku-5.5 | $0.10 / $0.50 | 200K ctx / 100K out |
-| Small | mai-code-1.1-flash | $0.20 / $1.20 | 200K ctx / 100K out |
+| Small | mai-code-1.1-flash (retires 2026-12-18) | $0.20 / $1.20 | 200K ctx / 100K out |
+| Small | mai-code-2-flash | $0.05 / $0.25 | 200K ctx / 100K out |
 | Small | gpt-6-luna | $0.10 / $0.50 | 200K ctx / 100K out |
 | Fast | **gpt-5.6-luna** (default) | $0.20 / $1.20 | 200K ctx / 100K out |
-|  | gemini-3.8-flash | $0.75 / $3.75 | 200K ctx / 65K out |
+|  | mai-code-2 | $0.50 / $2.50 | 200K ctx / 100K out |
 |  | claude-sonnet-4.6 | $3.00 / $15.00 | 200K ctx / 64K out |
 |  | claude-sonnet-5.5 | $2.00 / $10.00 | 200K ctx / 100K out |
 |  | claude-sonnet-5 | $2.00 / $10.00 | 200K ctx / 100K out |
-|  | kimi-k3 | $3.00 / $15.00 | 200K ctx / 100K out |
-|  | gemini-4-argon | $2.00 / $10.00 | 200K ctx / 65K out |
+|  | gemini-4-carbon | $4.00 / $20.00 | 200K ctx / 65K out |
+|  | gemini-4-neon | $3.00 / $15.00 | 200K ctx / 65K out |
+|  | gemini-4-hydrogen | $1.50 / $7.50 | 200K ctx / 65K out |
+|  | gpt-6.2-sol | $2.00 / $10.00 | 200K ctx / 100K out |
 |  | gpt-6.1-sol | $2.00 / $10.00 | 200K ctx / 100K out |
 |  | gpt-6.1-terra | $1.00 / $5.00 | 200K ctx / 100K out |
 |  | gpt-6-sol | $2.00 / $10.00 | 200K ctx / 100K out |
 |  | gpt-5.6-sol | $4.00 / $20.00 | 200K ctx / 100K out |
-|  | gpt-5.6-terra (retires 2026-11-16) | $2.00 / $12.00 | 200K ctx / 100K out |
 |  | gpt-5.3-codex | $1.75 / $14.00 | 200K ctx / 100K out |
-| Best | **claude-opus-5** (default, retires 2026-11-16) | $5.00 / $25.00 | 200K ctx / 64K out |
 | Best | **claude-opus-5.5** (default) | $4.00 / $20.00 | 200K ctx / 128K out |
 |  | claude-opus-4.8 | $5.00 / $25.00 | 200K ctx / 64K out |
-|  | claude-opus-4.8-fast, claude-fable-5 | $10.00 / $50.00 | 200K ctx / 100K out |
 |  | claude-fable-5.2 | $8.00 / $40.00 | 200K ctx / 100K out |
 |  | claude-fable-5.1 | $10.00 / $50.00 | 200K ctx / 100K out |
+|  | gpt-6.3-astra | $8.00 / $40.00 | 200K ctx / 100K out |
+|  | gpt-6.2-astra | $8.00 / $40.00 | 200K ctx / 100K out |
 |  | gpt-6-astra | $10.00 / $50.00 | 200K ctx / 100K out |
-|  | grok-4.6 | $2.00 / $6.00 | 200K ctx / 100K out |
 |  | grok-4.7 | $2.00 / $6.00 | 200K ctx / 100K out |
 
-Routing defaults: gpt-5.6-luna (Fast), claude-opus-5 (Best) until 2026-11-16, then claude-opus-5.5 (Best)
+Routing defaults: gpt-5.6-luna (Fast), claude-opus-5.5 (Best)
 
 Run `caudra auth login copilot` to sign in with GitHub. Caudra prints a URL and a one-time code, opens the browser when it can, and waits until you approve the code on GitHub. The login uses the same public GitHub OAuth app as OpenCode and asks only for the `read:user` scope. GitHub issues a token that does not expire, so there is no refresh. When GitHub revokes it, run the login again.
 
@@ -301,12 +305,13 @@ Connects to any OpenAI-compatible `/v1` endpoint. Set `LLAMA_CPP_HOST` to your s
 | Marker | Models | Pricing (in/out per 1M tokens) | Context |
 |---------|--------|-------------------------------|---------|
 | Small | zai-glm-5-3-flash | $0.15 / $0.50 | 1000K ctx |
-| Fast | **ministral-14b-latest, ministral-14b-2512** (default) | $0.20 / $0.20 | 262K ctx |
+| Fast | **ministral-14b-latest, ministral-14b-2512, ministral-3-14b-25-12** (default) | $0.20 / $0.20 | 262K ctx |
 | Best | **mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium-3** (default, retires 2027-04-30) | $1.50 / $7.50 | 262K ctx |
-| Best | **mistral-large-4** (default) | $0.70 / $2.10, then $1.36 / $4.18 from 2026-10-20 until 2026-11-05, then $0.70 / $2.10 | 1000K ctx |
-|  | mistral-medium-latest | $1.50 / $7.50 | 262K ctx |
+| Best | **mistral-large-4** (default) | $0.70 / $2.10, then $1.36 / $4.18 from 2026-10-20 until 2026-10-29, then $0.70 / $2.10 | 1000K ctx |
+|  | mistral-medium-latest (retires 2027-04-30) | $1.50 / $7.50 | 262K ctx |
 |  | mistral-large-2512 (retires 2027-04-30) | $0.50 / $1.50 | 262K ctx |
-|  | mistral-large-latest | $0.50 / $1.50 | 262K ctx |
+|  | mistral-large-latest | $0.70 / $2.10 | 1000K ctx |
+|  | zai-glm-5-4 | $1.40 / $4.40 | 1000K ctx |
 |  | glm-5-3, zai-glm-5-3, zai-glm-5, zai-glm-latest | $1.40 / $4.40 | 1000K ctx |
 |  | deepseek-v4-1-flash-1017 | $0.30 / $1.20 | 1000K ctx |
 |  | mistral-small-latest, mistral-small-2603 | $0.15 / $0.60 | 262K ctx |
@@ -332,7 +337,8 @@ Routing defaults: ministral-14b-latest (Fast), mistral-medium-3.5 (Best) until 2
 | Small | glm-4.5-flash | $0.00 / $0.00 | 131K ctx / 98K out |
 | Small | glm-4.5-air | $0.20 / $1.10 | 131K ctx / 98K out |
 | Small | glm-4.5-airx | $1.10 / $4.50 | 131K ctx / 98K out |
-| Best | **glm-5.3** (default) | $1.40 / $4.40 | 1000K ctx / 131K out |
+| Best | **glm-5.4** (default) | $1.40 / $4.40 | 1000K ctx / 131K out |
+|  | glm-5.3 | $1.40 / $4.40 | 1000K ctx / 131K out |
 |  | glm-5.2 | $1.40 / $4.40 | 1000K ctx / 131K out |
 |  | glm-5.1 | $1.40 / $4.40 | 200K ctx / 131K out |
 |  | glm-5 | $1.00 / $3.20 | 200K ctx / 131K out |
@@ -341,7 +347,7 @@ Routing defaults: ministral-14b-latest (Fast), mistral-medium-3.5 (Best) until 2
 |  | glm-4.5-x | $2.20 / $8.90 | 131K ctx / 98K out |
 |  | glm-4.5 | $0.60 / $2.20 | 131K ctx / 98K out |
 
-Routing defaults: glm-4.7-flash (Fast), glm-5.3 (Best)
+Routing defaults: glm-4.7-flash (Fast), glm-5.4 (Best)
 
 ### DeepSeek
 
@@ -376,14 +382,14 @@ OpenRouter aggregates models from many providers behind a single API key. Browse
 | Fast | **hf:zai-org/GLM-4.7-Flash** (default) | $0.10 / $0.50 | 196K ctx / 65K out |
 | Small | hf:zai-org/GLM-5.3-Flash | $0.15 / $0.50 | 524K ctx / 65K out |
 | Small | hf:Qwen/Qwen3.8-27B | $0.45 / $2.20 | 262K ctx / 65K out |
-| Best | **hf:moonshotai/Kimi-K3** (default) | $3.00 / $15.00 | 524K ctx / 65K out |
+| Small | hf:thinkingmachines/Inkling-2-Mini | $0.08 / $0.40 | 1024K ctx / 65K out |
+| Best | **hf:moonshotai/Kimi-K3.1-Pro** (default) | $2.00 / $10.00 | 524K ctx / 65K out |
 |  | hf:zai-org/GLM-5.3 | $1.40 / $4.40 | 524K ctx / 65K out |
+|  | hf:Amazon-FMR/Ergo | $1.00 / $3.00 | 524K ctx / 65K out |
 |  | hf:deepseek-ai/DeepSeek-V4.1-Flash-1017 | $0.60 / $1.20 | 524K ctx / 65K out |
-|  | hf:deepseek-ai/DeepSeek-V4.1-Flash | $0.60 / $1.20 | 524K ctx / 65K out |
-|  | hf:nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 | $0.30 / $1.00 | 262K ctx / 65K out |
 |  | hf:openai/gpt-oss-120b | $0.10 / $0.10 | 131K ctx / 65K out |
 
-Routing defaults: hf:zai-org/GLM-4.7-Flash (Fast), hf:moonshotai/Kimi-K3 (Best)
+Routing defaults: hf:zai-org/GLM-4.7-Flash (Fast), hf:moonshotai/Kimi-K3.1-Pro (Best)
 
 ### TensorX
 
@@ -422,7 +428,7 @@ The default is `false`.
 |---------|--------|-------------------------------|---------|
 | Best | **grok-4.7** (default) | $2.00 / $6.00 | 500K ctx / 131K out |
 |  | grok-4.6 | $2.00 / $6.00 | 500K ctx / 131K out |
-|  | grok-4.5 | $2.00 / $6.00 | 500K ctx / 131K out |
+|  | grok-4.5, grok-build-latest | $2.00 / $6.00 | 500K ctx / 131K out |
 |  | grok-4.3 | $1.25 / $2.50 | 1000K ctx / 131K out |
 
 Routing defaults: grok-4.7 (Best)
