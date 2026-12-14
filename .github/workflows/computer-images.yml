@@ -1,0 +1,76 @@
+name: Computer images
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "computer-images/**"
+      - ".github/workflows/computer-images.yml"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "computer-images/**"
+      - ".github/workflows/computer-images.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: Build the catalog's images
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.catalog.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: catalog
+        run: |
+          set -euo pipefail
+          matrix=$(jq -c '[.images[] | {id, platforms: ([.arch[] | "linux/" + .] | join(","))}]' computer-images/catalog.json)
+          for id in $(jq -r '.[].id' <<<"$matrix"); do
+            test -f "computer-images/$id/Dockerfile"
+          done
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.image.id }}
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJson(needs.images.outputs.matrix) }}
+    env:
+      IMAGE: ghcr.io/caudra/computer-${{ matrix.image.id }}
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          docker buildx create --use
+          push=()
+          if [ "$PUBLISH" = true ]; then
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            push=(--push --tag "$IMAGE:latest" --tag "$IMAGE:${GITHUB_SHA::12}")
+          fi
+          docker buildx build "computer-images/${{ matrix.image.id }}" \
+            --platform "${{ matrix.image.platforms }}" --provenance=false \
+            --metadata-file "$RUNNER_TEMP/image.json" "${push[@]}"
+          if [ "$PUBLISH" = true ]; then
+            digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            echo "\`$IMAGE@$digest\`: set it as the digest of \`${{ matrix.image.id }}\` in computer-images/catalog.json" >> "$GITHUB_STEP_SUMMARY"
+          fi

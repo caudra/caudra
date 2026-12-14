@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "images": [
+    {
+      "id": "desktop-ubuntu",
+      "ref": "ghcr.io/caudra/computer-desktop-ubuntu:latest",
+      "digest": null,
+      "title": "Ubuntu desktop",
+      "description": "Ubuntu 24.04 with XFCE, Chromium, a terminal and a text editor, shared over VNC",
+      "desktop": true,
+      "arch": ["amd64"],
+      "size_bytes": 1071830139
+    },
+    {
+      "id": "dev-ubuntu",
+      "ref": "ghcr.io/caudra/computer-dev-ubuntu:latest",
+      "digest": null,
+      "title": "Ubuntu for development",
+      "description": "Ubuntu 24.04 with build tools, git, Python, Node.js and Bun, and no desktop",
+      "desktop": false,
+      "arch": ["amd64", "arm64"],
+      "size_bytes": 804243365
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+#!/bin/bash
+set -eu
+if [ "$(id -u)" = 0 ]; then
+    install -d /run/dbus
+    install -d -m700 -o ubuntu -g ubuntu "$XDG_RUNTIME_DIR"
+    install -d -m1777 /tmp/.X11-unix
+    [ -s /etc/machine-id ] || dbus-uuidgen >/etc/machine-id
+    rm -f /run/dbus/pid
+    env -u VNC_PASSWORD dbus-daemon --system --fork
+    if [ -n "${VNC_PASSWORD_FILE:-}" ]; then VNC_PASSWORD=$(cat "$VNC_PASSWORD_FILE"); fi
+    printf '%s\n' "${VNC_PASSWORD:?need VNC_PASSWORD or VNC_PASSWORD_FILE}" | tigervncpasswd -f > "$XDG_RUNTIME_DIR/passwd"
+    unset VNC_PASSWORD VNC_PASSWORD_FILE
+    chmod 600 "$XDG_RUNTIME_DIR/passwd"
+    chown ubuntu:ubuntu "$XDG_RUNTIME_DIR/passwd"
+    exec runuser -u ubuntu -- "$0"
+fi
+cd "$HOME"
+touch .Xauthority
+chmod 600 .Xauthority
+xauth add :1 . "$(mcookie)"
+dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork
+Xvnc :1 -geometry 1280x800 -depth 24 -AlwaysShared -rfbport 5901 -localhost no \
+  -SecurityTypes VncAuth -PasswordFile "$XDG_RUNTIME_DIR/passwd" -auth "$HOME/.Xauthority" \
+  -nolisten tcp -s 0 -dpms &
+for _ in {1..100}; do xset q >/dev/null 2>&1 && break; sleep .03; done
+xset s off
+dbus-update-activation-environment DISPLAY XDG_RUNTIME_DIR GTK_MODULES NO_AT_BRIDGE QT_ACCESSIBILITY ACCESSIBILITY_ENABLED
+gsettings set org.gnome.desktop.interface toolkit-accessibility true
+exec startxfce4

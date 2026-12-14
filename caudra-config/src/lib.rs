@@ -131,6 +131,7 @@ pub mod apps;
 pub mod atomic_file;
 pub mod browser;
 pub mod code_intel;
+pub mod computers;
 pub mod config_file;
 pub mod config_version;
 pub mod connect;
@@ -169,6 +170,7 @@ pub use apps::{AppsConfig, AppsFileConfig};
 pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute, client, user_agent};
 pub use code_intel::{CodeIntelConfig, CodeIntelFileConfig, EditFeedback};
+pub use computers::ComputersConfig;
 pub use connect::{ConnectConfig, ConnectFileConfig};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
@@ -907,6 +909,15 @@ pub enum ConfigError {
     )]
     ProjectBrowser,
     #[error(
+        "invalid project config: [computers] is global-only because it decides what this machine runs; move it to the global caudra.toml"
+    )]
+    ProjectComputers,
+    #[error("invalid [computers] {field}: {message}")]
+    Computers {
+        field: &'static str,
+        message: &'static str,
+    },
+    #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
     ProjectShellEnv,
@@ -1102,6 +1113,9 @@ pub struct RawConfig {
     pub project_browser_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_computers_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -1125,6 +1139,9 @@ pub struct RawConfig {
     /// `Some` for any `[browser]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub browser: Option<BrowserConfig>,
+    /// `Some` for any `[computers]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub computers: Option<ComputersConfig>,
     /// `Some` for any `[hooks]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub hooks: Option<HooksFileConfig>,
@@ -1187,6 +1204,8 @@ impl RawConfig {
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
             overlay.project_browser_override || overlay.browser.take().is_some();
+        self.project_computers_override |=
+            overlay.project_computers_override || overlay.computers.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -1259,6 +1278,7 @@ impl RawConfig {
         self.project_projects_override |= overlay.project_projects_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
+        self.project_computers_override |= overlay.project_computers_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -1301,6 +1321,9 @@ impl RawConfig {
         }
         if let Some(browser) = overlay.browser.take() {
             self.browser.get_or_insert_default().merge(browser);
+        }
+        if let Some(computers) = overlay.computers.take() {
+            self.computers = Some(computers);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -1378,6 +1401,9 @@ impl RawConfig {
         if self.project_browser_override {
             return Err(ConfigError::ProjectBrowser);
         }
+        if self.project_computers_override {
+            return Err(ConfigError::ProjectComputers);
+        }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
         }
@@ -1415,6 +1441,7 @@ impl RawConfig {
                     .take()
                     .map(BrowserConfig::from_file)
                     .unwrap_or_default(),
+                computers: self.computers.take().unwrap_or_default().validated()?,
                 code_intel: CodeIntelConfig::from_file(mem::take(&mut self.code_intel))?,
                 ..AgentConfig::from_file(
                     self.agent,
@@ -3560,6 +3587,10 @@ pub struct AgentConfig {
     #[config(skip, default = "BrowserConfig::default()")]
     pub browser: BrowserConfig,
 
+    /// `[computers]`, which `caudra serve` and the `computer` tool read through the agent config.
+    #[config(skip, default = "ComputersConfig::default()")]
+    pub computers: ComputersConfig,
+
     /// `[code_intel]`, which the file tools, the `code_intel` tool and `caudra serve` read
     /// through the agent config.
     #[config(skip, default = "CodeIntelConfig::default()")]
@@ -3736,6 +3767,7 @@ impl AgentConfig {
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
             images: ImagesConfig::default(),
             browser: BrowserConfig::default(),
+            computers: ComputersConfig::default(),
             code_intel: CodeIntelConfig::default(),
             memory: MemoryConfig::default(),
             projects: ProjectsConfig::default(),
@@ -6608,6 +6640,17 @@ mod tests {
         global.merge(toml::from_str(project).unwrap());
         let error = global.into_config(false).err().unwrap();
         assert!(matches!(error, ConfigError::ProjectBrowser), "{error}");
+    }
+
+    #[test]
+    fn a_project_computers_table_is_refused_and_a_global_one_is_read() {
+        let mut global: RawConfig = toml::from_str("[computers]\ncpus = 6\n").unwrap();
+        global.merge(toml::from_str("[computers]\n").unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectComputers), "{error}");
+
+        let global: RawConfig = toml::from_str("[computers]\ncpus = 6\n").unwrap();
+        assert_eq!(global.into_config(false).unwrap().agent.computers.cpus, 6);
     }
 
     #[test]

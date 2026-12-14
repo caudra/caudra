@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+import json
+import time
+import pyatspi as spi
+from gi.repository import GLib
+
+MAX_NODES, MAX_DEPTH = 2000, 32
+STATES = {s: getattr(spi, 'STATE_' + s.upper()) for s in
+          ('focused', 'enabled', 'visible', 'showing', 'editable', 'checked')}
+ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError, AttributeError)
+result = dict(apps=[], visited=0, nodes=0, truncated=False, errors=0)
+
+
+def optional(fn, default=None):
+    try:
+        return fn()
+    except ERRORS:
+        return default
+
+
+def bounds(obj):
+    r = obj.queryComponent().getExtents(spi.DESKTOP_COORDS)
+    if r.width > 0 and r.height > 0 and min(r.x, r.y) > -2**30:
+        return dict(x=r.x, y=r.y, w=r.width, h=r.height)
+
+
+def actions(obj):
+    a = obj.queryAction()
+    return [a.getName(i) for i in range(min(32, a.nActions))]
+
+
+def children(parent, prefix='', depth=0):
+    output = []
+    for i in range(parent.childCount):
+        if result['visited'] >= MAX_NODES or depth > MAX_DEPTH:
+            result['truncated'] = True
+            break
+        result['visited'] += 1
+        try:
+            obj = parent[i]
+            role = obj.getRoleName()
+            st = obj.getState()
+            states = [s for s, flag in STATES.items() if st.contains(flag)]
+            path = f'{prefix}/{i}' if depth else f'pid:{obj.get_process_id()}'
+            if role in ('frame', 'dialog', 'window') and st.contains(spi.STATE_ICONIFIED):
+                continue
+            kids = children(obj, path, depth+1)
+            if not kids and not ('focused' in states or 'showing' in states and 'visible' in states):
+                continue
+            node = dict(id=path, role=role, name=(obj.name or '')[:512], states=states,
+                        bounds=optional(lambda: bounds(obj)), actions=optional(lambda: actions(obj), []),
+                        children=kids)
+            if 'editable' in states and role != 'password text':
+                node['value'] = optional(lambda: obj.queryText().getText(0, 2048))
+            result['nodes'] += 1
+            output.append(node)
+        except ERRORS:
+            result['errors'] += 1
+    return output
+
+
+start = time.monotonic()
+result['apps'] = children(spi.Registry.getDesktop(0))
+result['walk_ms'] = round((time.monotonic()-start)*1000, 1)
+print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))

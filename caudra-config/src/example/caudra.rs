@@ -1,6 +1,7 @@
 use crate::apps::{APPS_TABLE, AppsConfig};
 use crate::browser::{BROWSER_TABLE, BrowserConfig};
 use crate::code_intel::{CODE_INTEL_TABLE, CodeIntelConfig};
+use crate::computers::{COMPUTERS_TABLE, ComputersConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use crate::connect::{CONNECT_TABLE, ConnectConfig};
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, FeatureMode};
@@ -94,6 +95,8 @@ const PROJECTS_ABOUT: &str = "How this machine ties its folders to projects that
 const CODE_INTEL_ABOUT: &str = "Syntax diagnostics and name-based navigation, built in and \
      always local. The web editor uses them unless `web` is off. Agents get them only when \
      `edit_feedback` or `tool` asks.";
+const COMPUTERS_ABOUT: &str = "The computers `caudra serve` starts from OCI images. Only the global \
+     caudra.toml may hold this table, because it decides what this machine runs.";
 const BROWSER_ABOUT: &str = "The browser `caudra serve` runs for each project. Only the global \
      caudra.toml may hold this table, because it names a program Caudra runs, and a change \
      applies when the server starts.";
@@ -210,6 +213,11 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed(PROJECTS_TABLE.into()), ProjectsConfig::FIELDS)
             .about(PROJECTS_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
+        Table::of(
+            Header::Fixed(COMPUTERS_TABLE.into()),
+            ComputersConfig::FIELDS,
+        )
+        .about(COMPUTERS_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),
     ]);

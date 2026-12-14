@@ -1666,6 +1666,54 @@ version = 14
 # Type: string.
 # user_agent = "auto"
 
+[computers]
+# The computers `caudra serve` starts from OCI images. Only the global
+# caudra.toml may hold this table, because it decides what this machine runs.
+
+# Virtual CPUs a new computer gets when its request names none.
+# Type: u32, at least 1.
+# cpus = 2
+
+# Memory in MiB a new computer gets when its request names none.
+# Type: u32, at least 256.
+# memory_mib = 4096
+
+# Size in GiB of a new computer's writable disk when its request names none.
+# Where the file system cannot share blocks between files, each computer's disk
+# is a full copy.
+# Type: u32, at least 1.
+# disk_gib = 16
+
+# Computers that may run at once on this machine. Caudra refuses to start one
+# more until another stops.
+# Type: u32, at least 1.
+# max_running = 4
+
+# Caudra stops a computer after this many minutes in which no command,
+# terminal, desktop viewer or agent call used it. 0 keeps it running.
+# Type: u32.
+# idle_stop_minutes = 60
+
+# What a new computer may reach when its request says nothing: `public` reaches
+# the internet but not this machine or its private networks, `none` reaches
+# nothing.
+# Type: string.
+# network = "public"
+
+# Images the catalog offers beside Caudra's own, each a `[[computers.images]]`
+# table with `id`, `ref` (an OCI image reference), and optional `title` and
+# `description`. An image declares a desktop and accessibility support with its
+# `ai.caudra.computer.*` labels.
+# Type: table.
+# images = []
+
+# Who drives `computer.run` when the call names no `driver`: `decisions` has
+# the decision engine pick each action, `agent` hands the screen back to the
+# calling agent, and `auto` uses the engine while a decision endpoint is
+# active.
+# Type: string.
+# driver = "auto"
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where
