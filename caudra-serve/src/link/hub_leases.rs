@@ -52,6 +52,7 @@ use super::hub_provider_accounts::{LEASE_BUSY, LEASE_NOT_LEASABLE, adopt_retired
 use super::hub_providers::{received, references};
 use crate::manage::Managers;
 
+mod endpoints;
 mod follows;
 mod mcp;
 mod variables;
@@ -672,6 +673,7 @@ impl HubLeases {
     /// Its MCP servers go too, as they run only while its link is up: the
     /// hub tells them again when it links again.
     fn unlinked(&self, hub: &str, token: u64) {
+        let _endpoints = self.endpoints_notice();
         let providers = {
             let mut leasing = self.leasing();
             if leasing
@@ -717,6 +719,7 @@ impl HubLeases {
         mcp: Vec<HubMcpServer>,
         variables: Vec<HubVariable>,
     ) {
+        let _endpoints = self.endpoints_notice();
         let told_definitions = !defined.is_empty()
             || !endpoints.is_empty()
             || !mcp.is_empty()
@@ -941,6 +944,7 @@ impl HubLeases {
             Some(lent) if lent.stamp != stamp => lent.all.clone(),
             _ => return,
         };
+        let _endpoints = self.endpoints_notice();
         let (taken, refused) = screen_endpoints(all.clone());
         let (hub, control, message, asking) = {
             let mut leasing = self.leasing();
@@ -1030,6 +1034,7 @@ impl HubLeases {
     /// withdraws every lease and every provider a hub defined, with the
     /// provider accounts of those, which need no lease, and keeps the rest listed.
     pub(super) fn recheck_management(&self) {
+        let _endpoints = self.endpoints_notice();
         let providers = {
             let mut leasing = self.leasing();
             let mcp_before = leasing.mcp_servers().to_vec();
@@ -1171,6 +1176,7 @@ impl HubLeases {
             }
             LeaseOutcome::Refused { .. } => None,
         };
+        let _endpoints = self.endpoints_notice();
         let provider = {
             let mut leasing = self.leasing();
             let Some(asked) = leasing.asked.remove(request) else {
@@ -1255,6 +1261,7 @@ impl HubLeases {
     /// while the provider account is still the node's, as after the hub replaced
     /// its key.
     pub(super) fn revoked(&self, hub: &str, provider: &str, provider_account: &str) {
+        let endpoints = self.endpoints_notice();
         let (providers, control) = {
             let mut leasing = self.leasing();
             let mut providers = leasing.withdraw(hub, |held_provider, held_provider_account| {
@@ -1268,6 +1275,7 @@ impl HubLeases {
                 .map(|(_, control)| control.clone());
             (providers, control)
         };
+        drop(endpoints);
         refresh_pools(providers);
         if let Some(control) = control
             && let Err(error) = self.ask(hub, &control, provider, provider_account, None, None)
@@ -1279,6 +1287,7 @@ impl HubLeases {
     /// Asks `hub` for what is [`Leasing::due`] at `now_ms`, and drops each
     /// lease whose term ended.
     fn renew(&self, hub: &str, now_ms: u64) {
+        let endpoints = self.endpoints_notice();
         let (expired, due, control) = {
             let mut leasing = self.leasing();
             let mut expired = HashSet::new();
@@ -1296,6 +1305,7 @@ impl HubLeases {
                 leasing.links.get(hub).map(|(_, control)| control.clone()),
             )
         };
+        drop(endpoints);
         if !expired.is_empty() {
             tracing::info!(%hub, "dropped hub leases whose term ended");
         }
@@ -1878,8 +1888,10 @@ mod tests {
     use std::io::{self, ErrorKind};
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
 
+    use caudra_agent::decisions::follow;
     use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
     use caudra_config::named_endpoint::ModelClass as EndpointClass;
     use caudra_config::providers::{ProvidersConfig, ProvidersFile};
@@ -1929,6 +1941,7 @@ mod tests {
     const ORIGIN_SUFFIX: &str = "-origin";
     const KEY: &str = "sk-canary-key";
     const REQUEST: &str = "request-one";
+    const NOT_HEARD: &str = "a change of the lent endpoints or keys must reach sessions once";
     const NOW_MS: u64 = 1_800_000_000_000;
     const CHANGED_OUTPUT: u32 = 16_384;
     /// A level above any the hub's models declare.
@@ -3060,6 +3073,38 @@ mod tests {
 
         assert_eq!(node.leases.lent_endpoints().decisions.len(), 1);
         assert!(refused().is_empty());
+    }
+
+    /// Sessions hear once for each change of what the hub lends or of an
+    /// endpoint's key, and never for a change that leaves both as they were.
+    #[test]
+    fn sessions_hear_each_change_of_the_lent_endpoints_and_keys() {
+        let heard = Arc::new(AtomicUsize::new(0));
+        let _listener = follow::listen({
+            let heard = Arc::clone(&heard);
+            move || {
+                heard.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let count = || heard.load(Ordering::SeqCst);
+        let node = Node::managed();
+        let endpoint = lent(ModelClass::Decisions, LENT, true);
+
+        node.told_endpoints(vec![endpoint.clone()]);
+        assert_eq!(count(), 1, "{NOT_HEARD}");
+        node.told_endpoints(vec![endpoint]);
+        assert_eq!(count(), 1, "{NOT_HEARD}");
+
+        node.asking_for(ModelClass::Decisions.as_str(), LENT);
+        node.answered(0, node.granted());
+        assert_eq!(count(), 2, "{NOT_HEARD}");
+
+        node.leases
+            .revoked(&node.hub, ModelClass::Decisions.as_str(), LENT);
+        assert_eq!(count(), 3, "{NOT_HEARD}");
+
+        node.told_endpoints(Vec::new());
+        assert_eq!(count(), 4, "{NOT_HEARD}");
     }
 
     /// A hub endpoint under a name an endpoint of the node's own class

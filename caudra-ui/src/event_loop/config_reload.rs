@@ -11,6 +11,7 @@ use std::sync::Arc;
 use caudra_agent::McpConfigErrors;
 use caudra_agent::command::{CustomCommand, discover_commands};
 use caudra_agent::config_watch::{ConfigSource, ConfigWatcher, WatchRoots, source_files};
+use caudra_agent::decisions::follow::{self, EndpointsListener, rebuilt_decisions};
 use caudra_agent::decisions::{Decisions, PERMISSION_QUESTION_FILE, resolve_active_decisions};
 use caudra_agent::library::{self, LibraryListener};
 use caudra_agent::mcp::config::try_load_config;
@@ -34,7 +35,7 @@ use super::replies::flash_refusal;
 use super::root_mcp::RootMcp;
 use super::{EventLoop, SessionRuntime, canonical_cwd, same_directory};
 use crate::agent::Settings;
-use crate::app::decisions::rebuilt_decisions;
+use crate::app::decisions::switched;
 
 const SEPARATOR: &str = " · ";
 const LIST_SEPARATOR: &str = ", ";
@@ -291,6 +292,8 @@ pub(super) struct ConfigReload {
     tables: SettingsTables,
     /// Hears the library writes this process makes itself, ahead of the watch.
     _library: LibraryListener,
+    /// Hears what the hub lends this process change, which no file records.
+    _endpoints: EndpointsListener,
 }
 
 /// Sources that changed, under the process's own directory or, with `root`,
@@ -313,6 +316,7 @@ impl ConfigReload {
         Self {
             reloader,
             _library: follow_library(&changed_tx),
+            _endpoints: follow_endpoints(&changed_tx),
             changed_tx,
             changed_rx,
             watcher,
@@ -427,6 +431,18 @@ fn follow_library(changed: &flume::Sender<ConfigChange>) -> LibraryListener {
         let _ = changed.send(ConfigChange {
             root: None,
             sources: sources.clone(),
+        });
+    })
+}
+
+/// Hands each change of the endpoints the hub lends this process to the reload as a change
+/// to its own directory.
+fn follow_endpoints(changed: &flume::Sender<ConfigChange>) -> EndpointsListener {
+    let changed = changed.clone();
+    follow::listen(move || {
+        let _ = changed.send(ConfigChange {
+            root: None,
+            sources: BTreeSet::from([ConfigSource::Endpoints]),
         });
     })
 }
@@ -594,14 +610,25 @@ impl EventLoop<'_> {
                 }
             }
             ConfigSource::Providers => {
-                if self.check_providers(report) {
-                    self.reload_decision_endpoint(report);
+                if self.check_providers(report)
+                    && let Some(decisions) = self.reload_decision_endpoint(report)
+                    && decisions.endpoint().is_none()
+                {
+                    report.note(DECISIONS_TURNED_OFF);
+                }
+            }
+            ConfigSource::Endpoints => {
+                if let Some(decisions) = self.reload_decision_endpoint(report) {
+                    report.note(switched(&decisions));
                 }
             }
             ConfigSource::DecisionQuestions => {
                 let current = self.ctx.permissions.decisions();
                 let config = running_decisions(current.as_ref());
-                if self.rebuild_decisions(current, config, true, report) {
+                if self
+                    .rebuild_decisions(current, config, true, report)
+                    .is_some()
+                {
                     report.reloaded.push(PERMISSION_QUESTION_FILE);
                 }
             }
@@ -689,49 +716,45 @@ impl EventLoop<'_> {
         }
     }
 
-    /// The active endpoint as `providers.toml` defines it now. A table that is gone turns
-    /// decisions off, as at startup; one that does not resolve keeps the running engine.
-    fn reload_decision_endpoint(&mut self, report: &mut Report) {
+    /// The active endpoint as it resolves now, the hub's as it lends it. A table that is
+    /// gone turns decisions off, as at startup; one that does not resolve keeps the running
+    /// engine. The engine every session switched to, if they switched.
+    fn reload_decision_endpoint(&mut self, report: &mut Report) -> Option<Decisions> {
         let current = self.ctx.permissions.decisions();
         let running = running_decisions(current.as_ref());
         match resolve_active_decisions(&running, &self.ctx.storage, ProvidersConfig::load) {
-            Ok(config) => {
-                let turned_off = running.endpoint.is_some() && config.endpoint.is_none();
-                if self.rebuild_decisions(current, config, false, report) && turned_off {
-                    report.note(DECISIONS_TURNED_OFF);
-                }
-            }
+            Ok(config) => self.rebuild_decisions(current, config, false, report),
             Err(error) => {
                 warn!(%error, "active decision endpoint does not resolve");
                 report
                     .problems
                     .push(format!("{error}; {DECISION_ENGINE_KEPT}"));
+                None
             }
         }
     }
 
     /// Every session screens with an engine built from `config`, unless the running one
-    /// already is and nothing asks to `reread` its files. Whether it was rebuilt; a failure
-    /// keeps the running engine.
+    /// already is, with the key it reads now, and nothing asks to `reread` its files. The
+    /// engine built, if one was; a failure keeps the running engine.
     fn rebuild_decisions(
         &mut self,
         current: Option<Decisions>,
         config: DecisionsConfig,
         reread: bool,
         report: &mut Report,
-    ) -> bool {
-        match rebuilt_decisions(current.as_ref(), config, reread, &self.ctx.storage) {
-            None => false,
-            Some(Ok(decisions)) => {
+    ) -> Option<Decisions> {
+        match rebuilt_decisions(current.as_ref(), config, reread, &self.ctx.storage)? {
+            Ok(decisions) => {
                 self.ctx.config_problems.clear(DECISION_ENGINE);
                 self.install_decisions(&decisions);
                 info!(
                     endpoint = decisions.endpoint().map(|endpoint| endpoint.name.as_str()),
                     reread, "decision engine rebuilt"
                 );
-                true
+                Some(decisions)
             }
-            Some(Err(error)) => {
+            Err(error) => {
                 warn!(%error, "decision engine rebuild failed");
                 report
                     .problems
@@ -741,7 +764,7 @@ impl EventLoop<'_> {
                     error.to_string(),
                     DECISION_ENGINE_KEPT,
                 );
-                false
+                None
             }
         }
     }
@@ -1119,6 +1142,7 @@ pub(super) mod tests {
 
     use caudra_agent::code::drawing::skill::slide_decks_skill;
     use caudra_agent::config_watch::{ConfigSource, LIBRARY_SOURCES, WatchRoots};
+    use caudra_agent::decisions::follow;
     use caudra_agent::library;
     use caudra_agent::prompt::profile::{PROFILE_DIR, PROFILE_EXTENSION, PromptProfileCatalog};
     use caudra_agent::session::turn::ModelSlot;
@@ -1133,10 +1157,13 @@ pub(super) mod tests {
     };
     use caudra_config::{Effect, PROJECT_DIR, RawConfig};
     use caudra_providers::provider::{BoxFuture, CacheWarm, Provider};
+    use caudra_providers::provider_accounts::hub::install_hub_leases;
     use caudra_providers::{
         AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent,
         RequestOptions, Role, StopReason, StreamResponse,
     };
+    use caudra_storage::active_endpoint::EndpointSelection;
+    use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
     use caudra_workcell::{WebsearchControl, WorkcellHost};
     use ratatui::DefaultTerminal;
     use serde_json::Value;
@@ -1149,10 +1176,11 @@ pub(super) mod tests {
     use super::{
         ApplyTiming, Change, ConfigChange, ConfigReload, EventLoop, Fingerprints, LIST_SEPARATOR,
         RELOADED, Report, SEPARATOR, SETTINGS_FILE, SettingsReloader, SettingsTables, TabRootWatch,
-        apply_websearch, canonical_cwd, follow_library, profile_problem, settings_note,
-        websearch_env_changed,
+        apply_websearch, canonical_cwd, follow_endpoints, follow_library, profile_problem,
+        settings_note, websearch_env_changed,
     };
     use crate::AppSession;
+    use crate::app::decisions::tests::{LENDER, LENT_ENDPOINT, LendingHub, MODEL};
     use crate::components::{register_native_tools, test_model};
 
     const WEBSEARCH_TABLE: &str = "websearch";
@@ -1198,15 +1226,16 @@ pub(super) mod tests {
     const PROMPT: &str = "Warm the cache.";
     const ANSWER: &str = "Warmed.";
     const LIBRARY_UNHEARD: &str = "a library notice never reached the process's reload";
+    const ENDPOINTS_UNHEARD: &str = "an endpoints notice never reached the process's reload";
+    const LENT_NOT_TAKEN: &str = "the tab must screen with the endpoint the hub lends now";
+    const SWITCH_REPEATED: &str = "a notice that changed nothing must say nothing";
     const WARMER_UNREACHED: &str =
         "the tab's next turn must warm as the reloaded settings say, never as it opened";
 
     fn roots(global: &Path) -> WatchRoots {
         WatchRoots {
             global: Some(global.to_path_buf()),
-            home: None,
-            project: Vec::new(),
-            hub_managed: None,
+            ..WatchRoots::default()
         }
     }
 
@@ -1228,6 +1257,7 @@ pub(super) mod tests {
         ConfigReload {
             reloader,
             _library: follow_library(&changed_tx),
+            _endpoints: follow_endpoints(&changed_tx),
             changed_tx,
             changed_rx,
             watcher: None,
@@ -1254,6 +1284,57 @@ pub(super) mod tests {
             change.sources,
             LIBRARY_SOURCES.iter().copied().collect::<BTreeSet<_>>()
         );
+    }
+
+    /// A TUI that started before the hub lent the endpoint chosen for decisions takes it once
+    /// the lending reaches the process, says so once, and keeps it on a notice that changed
+    /// nothing.
+    #[test]
+    fn a_lent_endpoint_chosen_before_it_arrived_is_taken_once_lent() {
+        let mut terminal = undrawn_terminal();
+        let (tab, ctx) = idle_runtime_with_context();
+        let chosen = EndpointSelection::Hub {
+            hub: LENDER.to_owned(),
+            name: LENT_ENDPOINT.to_owned(),
+        };
+        ACTIVE_DECISION_ENDPOINT
+            .persist_selection(&ctx.storage, Some(&chosen))
+            .unwrap();
+        let reload = tab_roots_only(&ctx.permissions.project_cwd());
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![tab], ctx, reload);
+        let notice = |event_loop: &mut EventLoop<'_>| {
+            follow::notify_endpoints_changed();
+            let change = event_loop
+                .config_reload
+                .changes()
+                .try_recv()
+                .expect(ENDPOINTS_UNHEARD);
+            event_loop.apply_config_change(change);
+        };
+
+        install_hub_leases(Arc::new(LendingHub));
+        notice(&mut event_loop);
+        let flashed = event_loop.sessions[0]
+            .app
+            .status_bar
+            .flash_text()
+            .map(str::to_owned);
+        event_loop.sessions[0].app.status_bar.clear_flash();
+        notice(&mut event_loop);
+        let reflashed = event_loop.sessions[0].app.status_bar.flash_text().is_some();
+        let in_tab = event_loop.sessions[0].app.active_decision_endpoint();
+        cancel_tabs(&mut event_loop);
+
+        assert_eq!(
+            in_tab.map(|endpoint| endpoint.name).as_deref(),
+            Some(LENT_ENDPOINT),
+            "{LENT_NOT_TAKEN}"
+        );
+        assert_eq!(
+            flashed.as_deref(),
+            Some(format!("Decisions: {LENT_ENDPOINT} · {MODEL}").as_str())
+        );
+        assert!(!reflashed, "{SWITCH_REPEATED}");
     }
 
     #[test]
