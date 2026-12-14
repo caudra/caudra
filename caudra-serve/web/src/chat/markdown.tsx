@@ -352,12 +352,13 @@ export function Markdown({
   streaming?: boolean
   html?: boolean
   /** For a file's preview with `html`: the prefix of every id in it, headings given GitHub's
-   * anchors under it, and each element marked with where its source starts. */
+   * anchors under it, and each element marked with where its source starts. The file shows
+   * whole, never a page at a time. */
   page?: string
   onTaskToggle?: (offset: number) => void
 }) {
   const [pages, setPages] = useState(1)
-  const { shown: clipped, hidden, uncounted } = clipText(text, pages)
+  const { shown: clipped, hidden, uncounted } = page === undefined ? clipText(text, pages) : { shown: text, hidden: 0, uncounted: false }
   const shown = useMemo(() => {
     const math = mathDelimiters(clipped)
     return streaming ? streamingText(math) : math
