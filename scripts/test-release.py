@@ -633,7 +633,11 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(RELEASE.validate_workspace_versions(self.root), TAG[1:])
 
     def test_source_rejects_independent_package_versions_even_when_labels_match(self):
-        for member in (".", "workcell/crates/workcell", "workcell/crates/tool-contract"):
+        for member in (
+            ".",
+            "workcell/crates/workcell",
+            "workcell/crates/tool-contract",
+        ):
             path = Path(member) / "Cargo.toml"
             manifest = self.root / path
             original = manifest.read_text()
@@ -1223,6 +1227,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             {
                 "changes",
                 "web-assets",
+                "mobile",
                 "fmt",
                 "fmt-lua",
                 "lint",

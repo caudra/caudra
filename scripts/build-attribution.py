@@ -1612,9 +1612,7 @@ ORIGINAL INVENTORY (all file paths below are relative to the companion root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest-path", type=Path, required=True)
-    parser.add_argument(
-        "--package", choices=("caudra", MOBILE_PACKAGE), required=True
-    )
+    parser.add_argument("--package", choices=("caudra", MOBILE_PACKAGE), required=True)
     parser.add_argument("--target", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--layout", choices=("compact", "expanded"), default="compact")

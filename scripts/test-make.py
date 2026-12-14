@@ -52,6 +52,8 @@ UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
 MISSING_SCCACHE = "sccache not found"
 SWEEP = "sweep"
+DEV_DYLIB = "dev-dylib"
+SETUP_KINDS = (SWEEP, DEV_DYLIB)
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
 FULL_SUITE = "running the full suite"
@@ -70,13 +72,15 @@ is_guest_lint = kind == 'python' and args == ['scripts/build-js-guest.py', '--li
 is_syntax_guest = kind == 'python' and args == ['scripts/build-syntax-guest.py']
 is_syntax_guest_lint = kind == 'python' and args == ['scripts/build-syntax-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-target.py']
+is_dev_dylib = kind == 'python' and args == ['scripts/dev-dylib.py']
 is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
     json.dump({{'kind': 'guest' if is_guest
         else 'guest-lint' if is_guest_lint
         else {SYNTAX_GUEST!r} if is_syntax_guest
-        else {SYNTAX_GUEST_LINT!r} if is_syntax_guest_lint else 'sweep' if is_sweep
+        else {SYNTAX_GUEST_LINT!r} if is_syntax_guest_lint else {SWEEP!r} if is_sweep
+        else {DEV_DYLIB!r} if is_dev_dylib
         else {JOBSERVER!r} if is_jobserver else kind,
         'args': args, 'guest': guest, 'syntax_guest': syntax_guest,
         'jobserver': os.environ.get('CARGO_MAKEFLAGS'),
@@ -176,7 +180,9 @@ class MakeTests(unittest.TestCase):
         ]
 
     def records(self):
-        return [record for record in self.all_records() if record["kind"] != SWEEP]
+        return [
+            record for record in self.all_records() if record["kind"] not in SETUP_KINDS
+        ]
 
     def test_default_help_does_not_build(self):
         result = self.run_make()
@@ -227,14 +233,17 @@ class MakeTests(unittest.TestCase):
                         self.root / "target/syntax-guest/syntax-guest.wasm",
                     )
 
-    def test_compiling_targets_sweep_the_target_once(self):
+    def test_compiling_targets_run_each_setup_once(self):
         result = self.run_make("-j4", "build", "check", "test-all", "workcell-doc-test")
         self.assertEqual(result.returncode, 0, result.stderr)
-        sweeps = [r for r in self.all_records() if r["kind"] == SWEEP]
-        self.assertEqual(len(sweeps), 1)
+        kinds = [r["kind"] for r in self.all_records()]
+        for kind in SETUP_KINDS:
+            self.assertEqual(kinds.count(kind), 1, kind)
         result = self.run_make("machete")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(SWEEP, [r["kind"] for r in self.all_records()])
+        kinds = [r["kind"] for r in self.all_records()]
+        for kind in SETUP_KINDS:
+            self.assertNotIn(kind, kinds)
 
     def test_parallel_targets_share_one_completed_guest_preparation(self):
         result = self.run_make("-j4", "build", "check", "test-all", "workcell-doc-test")
