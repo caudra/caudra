@@ -1059,6 +1059,11 @@ impl Chat {
         self.messages_panel.set_tool_progress(tool_id, report);
     }
 
+    pub fn task_result_delta(&mut self, tool_id: &str, call_id: &str, body: &str) {
+        self.messages_panel
+            .task_result_delta(tool_id, call_id, body);
+    }
+
     pub(crate) fn task_card_update(&mut self, card: TaskCard) -> bool {
         self.messages_panel.task_card_update(card)
     }

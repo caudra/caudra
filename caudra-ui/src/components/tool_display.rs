@@ -6,8 +6,8 @@ pub(crate) use caudra_agent::card::{
     WRITING_REPORT, WRITING_SCRIPT,
 };
 use caudra_agent::card::{
-    SUBCOMMANDS, compact_row, compact_tool, drafting_label, draws_live_markdown, live_script,
-    renders_as_markdown, same_key,
+    LiveBody, SUBCOMMANDS, compact_row, compact_tool, drafting_label, live_body, live_script,
+    output_schema, renders_as_markdown, same_key, schema_fields,
 };
 pub(crate) use caudra_agent::card::{Tense, draws_live_script};
 
@@ -16,6 +16,7 @@ use super::code_view;
 use super::command_text::{command_spans, overlay};
 use super::mcp_card::{McpCall, OUTPUT_DIVIDER as CODE_OUTPUT_DIVIDER, script_argument};
 use super::status_bar::collapse_home;
+use super::{json_text, json_tree};
 use crate::animation::{live_elapsed, spinner_frame, spinner_str};
 use crate::chat::batch_child_id;
 use crate::theme;
@@ -77,6 +78,17 @@ const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const REPORT_BLOCKED: &str = "Blocked";
 const REPORT_TITLE_MAX_CHARS: usize = 80;
 const FIELD_LIST_SEPARATOR: &str = ", ";
+/// How much of a result being returned a task's card follows: its tail, so
+/// the card grows to this height once and then holds still.
+const LIVE_RESULT_ROWS: usize = 8;
+/// Says beside a task's header that it returns a result in a schema's shape.
+const STRUCTURED_BADGE: &str = "structured";
+const OUTPUT_SCHEMA_LABEL: &str = "Output schema";
+/// A task card's schema is its second tree, after the one a returned result
+/// would draw.
+const SCHEMA_TREE: usize = 1;
+/// Hangs the schema's tree under the row that opened it.
+const SCHEMA_INDENT: &str = "  ";
 
 pub(crate) fn task_details(task: &TaskCard) -> String {
     let mut lines = Vec::new();
@@ -607,7 +619,28 @@ pub(super) fn progress_lines(
             lines.push(Line::from(clamp_to_row(row, width)));
         }
     }
+    if let Some(result) = progress.live_result() {
+        lines.extend(live_result_lines(result, continuation, width));
+    }
     lines
+}
+
+/// The tail of the result a structured task is returning, under the row that
+/// says it is returning one.
+fn live_result_lines(result: &str, continuation: &str, width: u16) -> Vec<Line<'static>> {
+    let theme = theme::current();
+    let rows: Vec<&str> = result.lines().collect();
+    rows[rows.len().saturating_sub(LIVE_RESULT_ROWS)..]
+        .iter()
+        .map(|row| {
+            let mut spans = vec![Span::styled(
+                format!("{continuation}{TREE_GAP}"),
+                theme.tool_dim,
+            )];
+            spans.extend(json_text::themed_line(row).spans);
+            Line::from(clamp_to_row(spans, width))
+        })
+        .collect()
 }
 
 /// Spans cut to a single row of `width` columns, with an ellipsis standing
@@ -1956,6 +1989,60 @@ impl ToolLineBuilder {
         self.search_text.push_str(&chips.text);
     }
 
+    /// A structured task's contract under its header: the fields its result
+    /// carries, on a row that opens the schema they come from beneath it.
+    fn push_output_schema(&mut self, schema: &Value) {
+        let theme = theme::current();
+        let folded = self
+            .limits
+            .views
+            .tree_folds(STANDALONE_CHILD)
+            .folded(SCHEMA_TREE, true);
+        let open = !folded.contains(&json_tree::ROOT);
+        let target = Some(RowTarget::Node {
+            child: STANDALONE_CHILD,
+            tree: SCHEMA_TREE,
+            node: json_tree::ROOT,
+        });
+        let mark = match open {
+            true => json_tree::OPEN_MARK,
+            false => json_tree::CLOSED_MARK,
+        };
+        let mut spans = vec![
+            Span::styled(self.body_indent, theme.tool_dim),
+            Span::styled(format!("{mark}{OUTPUT_SCHEMA_LABEL}"), theme.tool_prefix),
+        ];
+        if let Some(fields) = schema_fields(schema) {
+            spans.push(Span::styled(
+                format!("{ACTIVITY_SEPARATOR}{fields}"),
+                theme.tool_dim,
+            ));
+        }
+        self.rows.resize(self.lines.len(), None);
+        self.rows.push(target);
+        self.lines.push(Line::from(clamp_to_row(spans, self.width)));
+        if !open {
+            return;
+        }
+        let indent = format!("{}{SCHEMA_INDENT}", self.body_indent);
+        let width = self
+            .body_width()
+            .saturating_sub(u16::try_from(SCHEMA_INDENT.width()).unwrap_or(u16::MAX));
+        let Some((lines, _, nodes)) = code_view::tree_body(schema, &folded, width) else {
+            return;
+        };
+        for (mut line, node) in lines.into_iter().zip(nodes) {
+            line.spans
+                .insert(0, Span::styled(indent.clone(), theme.tool_dim));
+            self.rows.push(node.map(|node| RowTarget::Node {
+                child: STANDALONE_CHILD,
+                tree: SCHEMA_TREE,
+                node,
+            }));
+            self.lines.push(line);
+        }
+    }
+
     /// Row 0, straight after the annotation, so the badge reads beside the
     /// change's size rather than after the chips and the clock.
     fn insert_badge(&mut self, badge: &str) {
@@ -2261,18 +2348,23 @@ impl ToolLineBuilder {
     /// change is the card's window: a write 800 lines long does not push the
     /// transcript down 800 rows on its way past.
     ///
-    /// `markdown` is [`draws_live_markdown`], decided by the caller because a
-    /// body is drawn the way its settled card will draw it and only the caller
-    /// knows which tool is writing.
-    fn push_live_body(&mut self, body: &str, markdown: bool) {
+    /// `kind` is [`live_body`], decided by the caller because a body is drawn
+    /// the way its settled card will draw it and only the caller knows which
+    /// tool is writing. `None` draws numbered lines, as a written file
+    /// settles; a returned result is coloured as JSON until its tree
+    /// replaces it.
+    fn push_live_body(&mut self, body: &str, kind: Option<LiveBody>) {
         self.source.abandon();
         let start = self.lines.len();
         let limit = self.limits.scroll.map_or(RowLimit::WHOLE, RowLimit::Scroll);
-        let scrolled = if markdown {
+        let scrolled = if kind == Some(LiveBody::Markdown) {
             self.push_markdown_body(body, limit)
         } else {
-            let (rows, scrolled) =
-                limit.apply(code_view::render_live_body(body, self.body_width()));
+            let rows = match kind {
+                Some(LiveBody::Json) => code_view::json_rows(body, self.body_width()),
+                _ => code_view::render_live_body(body, self.body_width()),
+            };
+            let (rows, scrolled) = limit.apply(rows);
             for mut line in rows {
                 line.spans
                     .insert(0, Span::styled(self.body_indent, theme::current().tool_dim));
@@ -2998,6 +3090,10 @@ pub fn build_tool_lines(
     if let Some(timeout) = header_timeout(tool_name, msg.tool_raw_input.as_deref()) {
         append_annotation(&mut report, &timeout_annotation(timeout));
     }
+    let schema = output_schema(tool_name, msg.tool_raw_input.as_deref());
+    if schema.is_some() {
+        append_annotation(&mut report, STRUCTURED_BADGE);
+    }
     let workdir = header_workdir(
         tool_name,
         msg.tool_raw_input.as_deref(),
@@ -3043,6 +3139,9 @@ pub fn build_tool_lines(
     }
     if rctx.decisions_open {
         b.push_decisions(card_decisions::about(decisions, call_id));
+    }
+    if let Some(schema) = schema.filter(|_| expansion.is_some()) {
+        b.push_output_schema(schema);
     }
     let progress_body = msg.progress.as_ref().filter(follows).map(|progress| {
         if b.is_in_progress() {
@@ -3094,7 +3193,7 @@ pub fn build_tool_lines(
             b.content_range = (start, b.lines.len());
             b.push_search_text(message);
         } else if let Some(live) = live {
-            b.push_live_body(live, true);
+            b.push_live_body(live, Some(LiveBody::Markdown));
             b.push_search_text(live);
         }
         let resolved = resolve_output(
@@ -3143,8 +3242,10 @@ pub fn build_tool_lines(
         .and_then(script_argument);
     let script_input = script.as_ref().map(|script| Arc::new(script.input.clone()));
     match live {
-        Some(live) if draws_live_script(tool_name) => b.push_live_script(live),
-        Some(live) => b.push_live_body(live, draws_live_markdown(tool_name, header)),
+        Some(live) => match live_body(tool_name, header) {
+            Some(LiveBody::Script) => b.push_live_script(live),
+            kind => b.push_live_body(live, kind),
+        },
         // The script is what ran, so it always leads. At rest the rest of the
         // budget goes to the answer; the other arguments are there for a
         // reader who opened the card whole, or while there is no answer.
@@ -4299,6 +4400,163 @@ mod tests {
             Some(exp(false)),
         ));
         assert!(!text.contains(RESULT_SUMMARY), "{text}");
+    }
+
+    const RESULT_KEY: &str = "\"summary\"";
+    const STREAMED_RESULT_MSG: &str = "a result still arriving is drawn as JSON, its keys coloured as the settled tree colours them";
+
+    fn styled(card: &ToolLines, text: &str) -> Option<Style> {
+        card.lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content == text)
+            .map(|span| span.style)
+    }
+
+    #[test]
+    fn a_returned_result_streams_as_json() {
+        let msg = DisplayMessage {
+            tool_raw_input: None,
+            live_body: Some(format!("{{\n  {RESULT_KEY}: \"{RESULT_SUMMARY}")),
+            ..result_msg(ToolStatus::InProgress)
+        };
+        let card = build_tool_lines(
+            &msg,
+            ToolStatus::InProgress,
+            &test_rctx(UNBROKEN),
+            Some(exp(false)),
+        );
+        assert_eq!(
+            styled(&card, RESULT_KEY),
+            Some(theme::current().accent),
+            "{STREAMED_RESULT_MSG}: {}",
+            lines_text(&card)
+        );
+        assert!(
+            lines_text(&card).contains(RESULT_SUMMARY),
+            "{STREAMED_RESULT_MSG}"
+        );
+    }
+
+    const LIVE_RESULT_MSG: &str =
+        "a running task draws the tail of the result its subagent is returning under its activity";
+    const RESULT_CALL: &str = "r1";
+
+    fn returning_task(result: &str) -> DisplayMessage {
+        let mut msg = bash_msg(
+            "find the auth middleware",
+            ToolStatus::InProgress,
+            None,
+            None,
+        );
+        let mut progress = ToolProgress::live(report(
+            SubagentActivity::tool(Arc::from(STRUCTURED_OUTPUT_TOOL), ""),
+            1,
+        ));
+        progress.stream_result(RESULT_CALL, result);
+        msg.progress = Some(progress);
+        msg
+    }
+
+    #[test]
+    fn a_running_task_follows_the_result_it_is_returning() {
+        let fields: Vec<String> = (0..LIVE_RESULT_ROWS * 2)
+            .map(|index| format!("  \"field{index}\": {index},"))
+            .collect();
+        let result = format!("{{\n{}", fields.join("\n"));
+        let card = build_tool_lines(
+            &returning_task(&result),
+            ToolStatus::InProgress,
+            &test_rctx(UNBROKEN),
+            Some(exp(false)),
+        );
+        let text = lines_text(&card);
+        assert!(
+            text.contains(fields.last().unwrap().trim()),
+            "{LIVE_RESULT_MSG}: {text}"
+        );
+        assert!(!text.contains("\"field0\""), "{LIVE_RESULT_MSG}: {text}");
+        assert_eq!(
+            styled(&card, "\"field8\""),
+            Some(theme::current().accent),
+            "{LIVE_RESULT_MSG}"
+        );
+    }
+
+    #[test]
+    fn a_retried_result_starts_over() {
+        let mut progress = ToolProgress::live(report(SubagentActivity::Responding, 1));
+        progress.stream_result(RESULT_CALL, "{\"stale\"");
+        progress.stream_result("r2", "{\"fresh\"");
+        assert_eq!(progress.live_result(), Some("{\"fresh\""));
+        progress.settle();
+        assert_eq!(progress.live_result(), None);
+    }
+
+    const SCHEMA_FIELDS_ROW: &str = "Output schema · answer*, files[]";
+    const SCHEMA_DETAIL: &str = "\"properties\"";
+    const STRUCTURED_TASK_MSG: &str = "a structured task says so in its header and names its fields on a row that opens its schema";
+
+    fn structured_task() -> DisplayMessage {
+        DisplayMessage {
+            tool_raw_input: Some(Arc::new(serde_json::json!({
+                "description": "Find auth",
+                "prompt": "Find it",
+                "output_schema": {
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}, "files": {"type": "array"}},
+                    "required": ["answer"],
+                },
+            }))),
+            ..task_msg(String::new())
+        }
+    }
+
+    #[test_case(BatchViews::default(), false ; "rests_folded")]
+    #[test_case(BatchViews::default().node_toggled(STANDALONE_CHILD, SCHEMA_TREE, json_tree::ROOT), true ; "a_click_opens_it")]
+    fn a_structured_task_names_its_schema(views: BatchViews, open: bool) {
+        let views = HashMap::from([("t1".into(), views)]);
+        let card = build_tool_lines(
+            &structured_task(),
+            ToolStatus::Success,
+            &RenderCtx {
+                batch_views: &views,
+                ..test_rctx(UNBROKEN)
+            },
+            Some(exp(false)),
+        );
+        let header = line_text(&card.lines[0]);
+        let text = lines_text(&card);
+        assert!(
+            header.contains(STRUCTURED_BADGE),
+            "{STRUCTURED_TASK_MSG}: {header}"
+        );
+        assert!(
+            text.contains(SCHEMA_FIELDS_ROW),
+            "{STRUCTURED_TASK_MSG}: {text}"
+        );
+        assert_eq!(
+            text.contains(SCHEMA_DETAIL),
+            open,
+            "{STRUCTURED_TASK_MSG}: {text}"
+        );
+        assert!(card.rows.contains(&Some(RowTarget::Node {
+            child: STANDALONE_CHILD,
+            tree: SCHEMA_TREE,
+            node: json_tree::ROOT,
+        })));
+    }
+
+    #[test]
+    fn a_plain_task_has_no_schema() {
+        let text = lines_text(&build_tool_lines(
+            &task_msg(String::new()),
+            ToolStatus::Success,
+            &test_rctx(UNBROKEN),
+            Some(exp(false)),
+        ));
+        assert!(!text.contains(STRUCTURED_BADGE), "{text}");
+        assert!(!text.contains(OUTPUT_SCHEMA_LABEL), "{text}");
     }
 
     #[test_case(false, ToolStatus::Success, "Reported", REPORT_ACK; "normal_success")]
@@ -8069,8 +8327,9 @@ mod tests {
     #[test_case(plan::NAME ; "a_plan")]
     #[test_case(REPORT_TOOL_NAME ; "a_report")]
     fn a_document_body_is_drawn_as_one_before_it_settles(tool: &str) {
-        assert!(
-            draws_live_markdown(tool, HEADERLESS_EXTENSION),
+        assert_eq!(
+            live_body(tool, HEADERLESS_EXTENSION),
+            Some(LiveBody::Markdown),
             "{LIVE_DOCUMENT_MSG}: {tool}"
         );
     }

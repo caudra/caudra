@@ -1367,6 +1367,10 @@ pub struct ToolProgress {
     since: Option<Instant>,
     history: Vec<SubagentActivity>,
     current_activity: Option<usize>,
+    /// The call a structured task is returning its result through, and that
+    /// result laid out as far as it has arrived. A retry is a new call and
+    /// starts over.
+    result: Option<(String, String)>,
 }
 
 impl ToolProgress {
@@ -1378,7 +1382,23 @@ impl ToolProgress {
             report,
             since: Some(Instant::now()),
             current_activity: Some(0),
+            result: None,
         }
+    }
+
+    pub fn stream_result(&mut self, call_id: &str, text: &str) {
+        match &mut self.result {
+            Some((id, result)) if id == call_id => result.push_str(text),
+            _ => self.result = Some((call_id.to_owned(), text.to_owned())),
+        }
+    }
+
+    /// The result being returned, while the run is live to return it.
+    pub fn live_result(&self) -> Option<&str> {
+        self.result
+            .as_ref()
+            .filter(|_| self.is_live())
+            .map(|(_, result)| result.as_str())
     }
 
     pub fn update(&mut self, mut report: SubagentProgress) {
@@ -1444,6 +1464,7 @@ impl ToolProgress {
         self.since = None;
         self.history = Vec::new();
         self.current_activity = None;
+        self.result = None;
     }
 
     pub fn elapsed(&self) -> Duration {

@@ -746,6 +746,61 @@ fn a_finished_subagent_keeps_the_tally_it_ended_on() {
     );
 }
 
+const RESULT_CALL: &str = "result-call";
+const RESULT_HEAD: &str = "{\n  \"answer\": ";
+const RESULT_TAIL: &str = "\"42\"\n}";
+const RESULT_ON_TASK_CARD: &str =
+    "the result a subagent returns streams onto its task's card and clears once the task ends";
+
+fn returned_result(body: &str) -> AgentEvent {
+    AgentEvent::ToolInputDelta {
+        id: RESULT_CALL.into(),
+        name: STRUCTURED_OUTPUT_TOOL.into(),
+        delta: String::new(),
+        preview: None,
+        size: None,
+        body: Some(body.into()),
+        roster: None,
+        todos: None,
+        patch: None,
+        delegations: Vec::new(),
+        complete: false,
+    }
+}
+
+#[test]
+fn a_returned_result_streams_onto_its_task_card() {
+    let mut app = streaming_app();
+    app.update(agent_msg(tool_start(TASK_ID, "task")));
+    app.update(subagent_msg(
+        progress_event(SubagentActivity::Responding, 1),
+        TASK_ID,
+        Some(SUBAGENT_NAME),
+    ));
+    let live_result = |app: &App| {
+        app.chats[0]
+            .message_at(0)
+            .and_then(|msg| msg.progress.as_ref())
+            .and_then(|progress| progress.live_result().map(str::to_owned))
+    };
+
+    for body in [RESULT_HEAD, RESULT_TAIL] {
+        app.update(subagent_msg(
+            returned_result(body),
+            TASK_ID,
+            Some(SUBAGENT_NAME),
+        ));
+    }
+    assert_eq!(
+        live_result(&app),
+        Some(format!("{RESULT_HEAD}{RESULT_TAIL}")),
+        "{RESULT_ON_TASK_CARD}"
+    );
+
+    finish_subagent(&mut app, TASK_ID, false);
+    assert_eq!(live_result(&app), None, "{RESULT_ON_TASK_CARD}");
+}
+
 /// An id that names neither a header nor a roster still has to fall through
 /// quietly rather than stamp the main chat.
 #[test]
