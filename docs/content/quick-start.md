@@ -87,12 +87,12 @@ After an update, the first interactive start shows what changed since the releas
 
 ```bash
 caudra auth login                           # choose a provider and auth method
-caudra auth login anthropic                 # Claude subscription OAuth (experimental)
+caudra auth login anthropic                 # Claude subscription OAuth
 caudra auth login openai                    # ChatGPT/Codex subscription OAuth
 caudra auth login anthropic --method api-key
 ```
 
-Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
+Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
 Open `/login` inside the TUI for the same OAuth and API-key choices. You can also set provider environment variables such as `ANTHROPIC_API_KEY`. [Providers](/docs/providers/) lists every environment variable and model catalog. To use more than one subscription or key of a provider, see [Provider accounts](/docs/accounts/).
 

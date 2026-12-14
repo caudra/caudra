@@ -61,7 +61,7 @@ caudra auth rename <provider> <FROM> <TO>
 
 `use` pins an account or turns Auto on. `rename` changes its name. `logout` signs out of one account, or of all of a provider's accounts with `--all`. You can omit the name when the provider has only one signed-in account.
 
-Anthropic OAuth is experimental. The command explains the Anthropic terms limitation before opening the browser. OpenAI uses a device authorization flow. xAI uses the browser or a device code, as the Grok CLI does. Other providers prompt for an API key and a plan when more than one plan exists. The interactive picker can also create custom providers.
+Before opening the browser for Anthropic OAuth, the command explains the Anthropic terms limitation. OpenAI uses a device authorization flow. xAI uses the browser or a device code, as the Grok CLI does. Other providers prompt for an API key and a plan when more than one plan exists. The interactive picker can also create custom providers.
 
 `login --decision` sets up a [decision endpoint](/docs/providers/#decision-endpoints) instead of a chat provider. `typesafe`, `openai`, and `google` are the presets, `custom` asks for a name, protocol, base URL, and model, and a configured name replaces that endpoint's key. Without a name, it shows the decision menu, which the plain `login` menu also lists. Before it saves plain HTTP to a non-loopback host, it asks for confirmation and sets `allow_http = true`. It saves the key under the state directory, writes the `[decisions.<name>]` table, and makes a new endpoint active. An empty key keeps the saved one, or falls back to the variable that `api_key_env` names. `logout --decision <name>` deletes the key and the table, and turns decisions off when that endpoint was active.
 

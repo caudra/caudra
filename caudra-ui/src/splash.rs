@@ -8,7 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use std::time::{Duration, Instant};
 
 const LOGO: &str = "caudra";
-pub(crate) const TAGLINE: &str = "the complete coding agent";
+pub(crate) const TAGLINE: &str = "the agent harness and meta harness";
 const HELP_SEGMENTS: &[(&str, bool)] = &[
     (key::HELP.label, true),
     (" help", false),

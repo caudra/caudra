@@ -26,4 +26,4 @@ body:
     attributes:
       label: Caudra version
       description: If you read the page in `/docs`, the output of `caudra --version`.
-      placeholder: caudra 0.2.0-preview.4
+      placeholder: caudra 0.3.0-preview.1

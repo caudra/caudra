@@ -49,7 +49,6 @@ export function BrowserMenu({ tab, sendTo, choose, view, chooseView, actions, ch
         <DropdownMenuLabel className="flex min-w-0 items-center gap-1">
           <span className="truncate">{sendTo.place?.name ?? tab.project}</span>
           <MachineName node={tab.node} />
-          <span className="ml-auto shrink-0">Experimental</span>
         </DropdownMenuLabel>
         <AddToSessionMenu sendTo={sendTo} choose={choose} heading={SENDS_HERE} />
         {children}

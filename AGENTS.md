@@ -1,4 +1,4 @@
-Caudra is the complete coding agent: steerable subagents, built-in token savings, a workbench, and a history you can revert, designed together in one native terminal binary. It coordinates models, tools, plugins, and subagents while keeping execution visible and under user control. Caudra is an independent fork at `github.com/caudra/caudra`; the hard-break release line starts at `0.1.0`.
+Caudra is an agent harness and meta harness for developers, knowledge workers, and agents: steerable subagents, built-in token savings, a workbench, and a history you can revert, plus a web workspace, a phone app, linked machines, and agents that hand each other work, designed together in one native binary. It coordinates models, tools, plugins, and subagents while keeping execution visible and under user control. Caudra is an independent fork at `github.com/caudra/caudra`; the hard-break release line starts at `0.1.0`.
 
 ## Code guidelines
 

@@ -101,7 +101,7 @@ impl From<LogLevel> for caudra_storage::log::record::Level {
 #[command(
     name = "caudra",
     version,
-    about = "The complete coding agent for your terminal"
+    about = "The agent harness and meta harness for developers, knowledge workers, and agents"
 )]
 pub struct Cli {
     #[command(subcommand)]

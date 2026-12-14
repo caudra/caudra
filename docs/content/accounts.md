@@ -20,7 +20,7 @@ Each login adds an account. Signing in again as an account Caudra already has re
 
 A new account is named after who it signs in as: the part of its email address before the `@`, or its organization. Without either, it is `default`, then `account-2`, `account-3`, and so on. `--name` sets the name, and a name that already exists has its sign-in replaced. A login without `--name` fills the first account that [`providers.toml`](#configuration) lists as signed out.
 
-Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
+Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
 When a provider already has accounts, `caudra auth login` in a terminal and `/login` in the TUI ask whether to add an account or to sign in again as one of them. The terminal asks you to confirm the name of a new account.
 

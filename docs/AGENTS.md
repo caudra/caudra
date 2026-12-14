@@ -58,8 +58,9 @@ A *provider account* is a named entry Caudra uses for provider requests: a subsc
 
 ## Product identity
 
-- The brand line "The complete coding agent" serves titles and metadata. The README headline is "Stop assembling your coding agent." Never show the two side by side.
-- Own the word "complete". Lead with what arrives in one native binary, designed, tested, and released together: steerable subagents, built-in token savings, a workbench, and a history you can revert, kept under user control. Prove completeness with built-in capabilities and the way they connect, rather than adjectives. Prefer concrete actions and outcomes over claims about intelligence. Never imply the agent always knows the right answer.
+- The brand line "The agent harness and meta harness for developers, knowledge workers, and agents" serves titles and metadata. The README's built-in-breadth headline is "Stop assembling your harness." Never show the two side by side.
+- Caudra is more than a coding agent. The harness is what turns a model into an agent in one session: the loop, tools, permissions, context, and memory. The meta harness runs many sessions and agents across machines, lets agents hand each other work, and gives one place to watch and steer them. Name all three audiences when positioning: developers, knowledge workers, and agents.
+- Lead with what arrives in one native binary, designed, tested, and released together: steerable subagents, built-in token savings, a workbench, and a history you can revert, kept under user control. Prove completeness with built-in capabilities and the way they connect, rather than adjectives. Prefer concrete actions and outcomes over claims about intelligence. Never imply the agent always knows the right answer.
 - "Complete" describes what ships in the binary. It never claims correctness or an advantage over a named product. Do not use "batteries included", "just works", "ever need", or "ultimate", and never call Caudra or a part of it "the best". Never claim that Caudra has no plugins, because Lua extensions, MCP servers, and skills exist. Say there are no plugins to assemble, or that a capability is built in.
 - Brain references belong only in the name story (README "Why the name"), which cites its sources. The analogy is limited: never imply consciousness, biological equivalence, or goals of its own.
 - State that Caudra is an independent fork when project provenance is relevant.
@@ -68,5 +69,5 @@ A *provider account* is a named entry Caudra uses for provider requests: a subsc
 - Use `github.com/caudra/caudra` for source. Link configuration examples to `https://caudra.ai/docs/reference-configs/`. Workcell source lives at `https://github.com/caudra/caudra/tree/main/workcell`.
 - Telemetry names use the `caudra.*` namespace.
 - Mark every experimental capability as experimental. Never present one as a default.
-- Wherever Claude subscription sign-in appears, show that it is experimental and that Anthropic's terms limit Pro and Max subscriptions to official clients. Present ChatGPT, Copilot, and xAI sign-in plainly.
+- Claude subscription sign-in is not experimental. Wherever it appears, show that Anthropic's terms limit Pro and Max subscriptions to official clients. Present ChatGPT, Copilot, and xAI sign-in plainly.
 - Never call the `code` tool's JavaScript runtime a sandbox. Tool claims follow the generated Tools page.

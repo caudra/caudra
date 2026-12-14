@@ -62,7 +62,7 @@ body:
     attributes:
       label: Caudra version
       description: The output of `caudra --version`.
-      placeholder: caudra 0.2.0-preview.4
+      placeholder: caudra 0.3.0-preview.1
     validations:
       required: true
   - type: input

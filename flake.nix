@@ -1,5 +1,5 @@
 {
-  description = "Caudra - the complete coding agent for your terminal";
+  description = "Caudra - the agent harness and meta harness for developers, knowledge workers, and agents";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

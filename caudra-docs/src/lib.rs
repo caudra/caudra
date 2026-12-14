@@ -745,14 +745,14 @@ mod tests {
     #[test]
     fn canonical_overview_is_searchable() {
         let library = site::library();
-        let search = library.search("complete coding agent", SEARCH_LIMIT);
+        let search = library.search("agent harness and meta harness", SEARCH_LIMIT);
         assert!(
             search
                 .hits
                 .iter()
                 .any(|hit| library.pages()[hit.page].slug == "index")
         );
-        assert!(library.load("/index").unwrap().contains("independent fork"));
+        assert!(library.load("/index").unwrap().contains("written in Rust"));
     }
 
     #[test]
