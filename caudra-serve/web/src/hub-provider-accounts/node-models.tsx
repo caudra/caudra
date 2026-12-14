@@ -15,7 +15,7 @@ import type { NodeId } from "@/lib/node"
 import { KEY_LABELS, protocolLabel } from "@/models/form"
 
 export const HUB_MODELS_SECTION = "Hub models"
-export const HUB_MODELS_DETAIL = "Decision and embedding models this server lends the node. The node keeps each one and its key in memory only while this server manages it, and sends only to the address shown. Choose one to use above."
+export const HUB_MODELS_DETAIL = "Decision and embedding models this server lends the node. The node keeps each one and its key in memory only while this server manages it, and sends only to the address shown. Once the node lists a model you lend here, the page offers it above."
 export const NO_MODELS_TO_LEND = "This server has no decision or embedding models to lend. Add one on its own Models tab."
 export const LOADING_HUB_MODELS = "Loading hub models…"
 export const MODELS_NOT_MANAGED = "This server does not manage the node, so it lends it no models. Run caudra link manage on the node to hand it to this one."

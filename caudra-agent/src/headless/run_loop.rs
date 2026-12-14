@@ -514,7 +514,8 @@ pub(super) async fn spawn_prepared_session(
             )
         })
     });
-    let permissions = session_permissions(&mut params, &mut store, autopilot.as_ref())?;
+    let (permissions, decisions_follow) =
+        session_permissions(&mut params, &mut store, autopilot.as_ref())?;
     let hook_launch = params
         .hooks
         .take()
@@ -992,6 +993,7 @@ pub(super) async fn spawn_prepared_session(
             let _answers = CloseAnswers(Arc::clone(&answer_rx));
             let _swaps_ended = SwapsEnded(Arc::clone(&swap_ledger));
             let _render_host = render_host;
+            let _decisions_follow = decisions_follow;
             let queue_rx = Arc::new(queue_rx);
             let event_forwarder = smol::spawn({
                 let store = Arc::clone(&store);

@@ -3,21 +3,32 @@
 //! one of this machine's own, or `hub:<hub>/<name>` for one a hub lends.
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, ErrorKind};
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::auth::{AUTH_DIR, AUTH_FILE_MODE, read_private_credential, save_auth, validate_name};
+use crate::id::OperationId;
 use crate::state::{self, SCOPE_GLOBAL, StateKey};
 use crate::{
-    StateClass, StateDir, StorageError, exclusive_state_lock, lock_until, sync_parent_dir,
-    try_exclusive_state_lock, try_shared_state_lock,
+    StateClass, StateDir, StorageError, atomic_write_volatile, exclusive_state_lock, lock_until,
+    sync_parent_dir, try_exclusive_state_lock, try_shared_state_lock,
 };
 
+/// Holds only [`ENDPOINTS_CHANGED_FILE`], so a watch on it never wakes for
+/// the database writes the state directory itself sees all the time.
+pub const ENDPOINT_CHANGES_DIR: &str = "endpoint-changes";
+/// Rewritten with fresh bytes each time an active row or a key changes, so
+/// every other process on the state directory can watch for it.
+pub const ENDPOINTS_CHANGED_FILE: &str = "changed";
+#[cfg(unix)]
+const ENDPOINT_CHANGES_DIR_MODE: u32 = 0o700;
 const ENDPOINTS_LOCK: &str = "endpoints.lock";
 /// How long a reader waits for an edit of the endpoints to finish.
 const ENDPOINTS_SHARE_WAIT: Duration = Duration::from_secs(2);
@@ -71,7 +82,44 @@ pub fn key_generation(dir: &StateDir) -> u64 {
 pub fn advance_key_generation(dir: &StateDir) -> Result<(), StorageError> {
     state::update(dir, SCOPE_GLOBAL, KEY_GENERATION, |generation: &mut u64| {
         *generation = generation.wrapping_add(1);
-    })
+    })?;
+    mark_endpoints_changed(dir);
+    Ok(())
+}
+
+/// Where [`ENDPOINTS_CHANGED_FILE`] lives under the state directory `dir`.
+pub fn endpoint_changes_dir(dir: &StateDir) -> PathBuf {
+    dir.persistent_path().join(ENDPOINT_CHANGES_DIR)
+}
+
+/// Creates `root`, and each parent it lacks, as directories only their
+/// owner may enter, so a watch can be placed before the first change.
+pub fn create_endpoint_changes_dir(root: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(ENDPOINT_CHANGES_DIR_MODE);
+    builder.create(root)
+}
+
+/// Tells every process watching `dir` that an active endpoint or a key may
+/// have changed. The change itself is made, so a failure here only delays
+/// the others until their next reason to look.
+fn mark_endpoints_changed(dir: &StateDir) {
+    let root = endpoint_changes_dir(dir);
+    let nonce = OperationId::generate().to_string();
+    let marked = create_endpoint_changes_dir(&root)
+        .map_err(StorageError::from)
+        .and_then(|()| {
+            atomic_write_volatile(
+                &root.join(ENDPOINTS_CHANGED_FILE),
+                nonce.as_bytes(),
+                AUTH_FILE_MODE,
+            )
+        });
+    if let Err(error) = marked {
+        warn!(path = %root.display(), %error, "could not tell other processes the model endpoints changed");
+    }
 }
 
 /// A rename of a named endpoint that began and has not finished every step,
@@ -242,7 +290,9 @@ impl ActiveEndpoint {
         match selection {
             Some(selection) => state::set(dir, SCOPE_GLOBAL, self.key, &selection.to_string()),
             None => state::delete(dir, SCOPE_GLOBAL, self.key).map(drop),
-        }
+        }?;
+        mark_endpoints_changed(dir);
+        Ok(())
     }
 }
 
@@ -260,6 +310,7 @@ mod tests {
     const UNREADABLE_ROW: u64 = 7;
     const FIRST: ActiveEndpoint = ActiveEndpoint::new("test.first", "first");
     const SECOND: ActiveEndpoint = ActiveEndpoint::new("test.second", "second");
+    const NO_MARKER: &str = "the change wrote no marker for other processes";
 
     #[test_case(&[Some(TYPESAFE)], Some(TYPESAFE); "set")]
     #[test_case(&[Some(TYPESAFE), Some(TUNNEL)], Some(TUNNEL); "replace")]
@@ -336,6 +387,24 @@ mod tests {
 
         assert!(FIRST.try_selection(&dir).is_err());
         assert_eq!(FIRST.selection(&dir), None);
+    }
+
+    fn marker(dir: &StateDir) -> Option<Vec<u8>> {
+        fs::read(endpoint_changes_dir(dir).join(ENDPOINTS_CHANGED_FILE)).ok()
+    }
+
+    #[test_case(|dir| FIRST.persist(dir, Some(TUNNEL)); "a_row_set")]
+    #[test_case(|dir| FIRST.persist(dir, None); "a_row_cleared")]
+    #[test_case(advance_key_generation; "a_key_changed")]
+    fn each_change_rewrites_the_marker_others_watch(
+        change: fn(&StateDir) -> Result<(), StorageError>,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        change(&dir).unwrap();
+        let first = marker(&dir).expect(NO_MARKER);
+        change(&dir).unwrap();
+        assert_ne!(marker(&dir), Some(first));
     }
 
     #[test]

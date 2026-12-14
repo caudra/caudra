@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import { MODEL_CLASSES, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
-import { changedNotice, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, RENAMED, SAVED, TURNED_OFF, type TestState } from "@/models/form"
+import { changedNotice, inUse, isChosen, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, RENAMED, SAVED, TURNED_OFF, usableLent, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
 /** A node's models as the page shows them: not read yet, not served by the node, unreadable, or read, with
@@ -22,10 +22,20 @@ export const testKey = (kind: ModelClass, name: string) => `${kind}/${name}`
 export const LENT_POLL_MS = 500
 export const LENT_POLL_TRIES = 10
 
+/** The hub's endpoints `reply` lists, each as `class/name`. */
+const listedLent = (reply: ModelsReply) => MODEL_CLASSES.flatMap((kind) => reply[kind].endpoints.filter((endpoint) => endpoint.source === "hub").map((endpoint) => testKey(kind, endpoint.name)))
+
 /** Whether the hub's endpoints `reply` lists are exactly `lent`, each as `class/name`. */
 const lists = (reply: ModelsReply, lent: ReadonlySet<string>) => {
-  const listed = MODEL_CLASSES.flatMap((kind) => reply[kind].endpoints.filter((endpoint) => endpoint.source === "hub").map((endpoint) => testKey(kind, endpoint.name)))
+  const listed = listedLent(reply)
   return listed.length === lent.size && listed.every((key) => lent.has(key))
+}
+
+/** A model the hub began to lend from this page while the node used another of its class. */
+export interface SwitchOffer {
+  kind: ModelClass
+  name: string
+  current: string
 }
 
 /** The decision and embedding models of `node`. Every write goes against the revision the page read, and the
@@ -39,7 +49,8 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
   const [busy, setBusy] = useState(false)
   const [tests, setTests] = useState<Record<string, TestState>>({})
   const [generation, setGeneration] = useState(0)
-  const [awaited, setAwaited] = useState<{ lent: ReadonlySet<string>; tries: number } | null>(null)
+  const [awaited, setAwaited] = useState<{ lent: ReadonlySet<string>; before: ReadonlySet<string>; tries: number } | null>(null)
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(new Set())
 
   useEffect(() => {
     const cancel = new AbortController()
@@ -61,6 +72,7 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
   useEffect(() => {
     if (awaited === null || view.state !== "ready") return
     if (lists(view.reply, awaited.lent) || awaited.tries >= LENT_POLL_TRIES) {
+      setFresh(new Set([...awaited.lent].filter((key) => !awaited.before.has(key))))
       setAwaited(null)
       return
     }
@@ -73,9 +85,21 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
 
   /** Reads the list again until it holds just `lent`, the hub's endpoints as `class/name`, or a few reads pass. */
   const awaitLent = useCallback((lent: ReadonlySet<string>) => {
-    setAwaited({ lent, tries: 0 })
+    setAwaited({ lent, before: new Set(view.state === "ready" ? listedLent(view.reply) : []), tries: 0 })
     reread()
-  }, [reread])
+  }, [reread, view])
+  /** Drops the offer to switch to `name`. */
+  const dismiss = (kind: ModelClass, name: string) => setFresh((current) => new Set([...current].filter((key) => key !== testKey(kind, name))))
+  /** The models the hub began to lend from this page that the node lists and could use in place of the one it
+   * uses now. */
+  const switchOffers: SwitchOffer[] = view.state !== "ready" ? [] : MODEL_CLASSES.flatMap((kind) => {
+    const reply = view.reply[kind]
+    const current = inUse(reply)
+    if (current === null) return []
+    return reply.endpoints
+      .filter((endpoint) => fresh.has(testKey(kind, endpoint.name)) && usableLent(endpoint) && !isChosen(reply, endpoint))
+      .map((endpoint) => ({ kind, name: endpoint.name, current }))
+  })
   /** Drops a test result that no longer describes the endpoint. */
   const forget = (kind: ModelClass, name: string) => setTests((current) => Object.fromEntries(Object.entries(current).filter(([key]) => key !== testKey(kind, name))))
   const revision = view.state === "ready" ? view.reply.revision : null
@@ -147,7 +171,7 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
 
   const canWrite = view.state === "ready" && view.canWrite
   const canTest = view.state === "ready" && view.canTest
-  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, rename, save, test, testSaved, reread, awaitLent }
+  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, rename, save, test, testSaved, reread, awaitLent, switchOffers, dismiss }
 }
 
 export type NodeModels = ReturnType<typeof useNodeModels>
