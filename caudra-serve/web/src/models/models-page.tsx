@@ -18,7 +18,7 @@ import { NodeHubModels } from "#web/hub-provider-accounts/node-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
-import { CHOSEN_BUT_OFF, CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, isChosen, KEY_LABELS, LAPSED_NOTICES, MODELS_DETAIL, OFF, protocolLabel, type FormTarget } from "@/models/form"
+import { CHOSEN_BUT_OFF, CLASS_DETAILS, CLASS_EMPTY, CLASS_TITLES, FROM_HUB, hostOf, IN_USE, isChosen, keepLabel, KEY_LABELS, LAPSED_NOTICES, LENT_OFFERS, lentOffers, lentUseLabel, MODELS_DETAIL, OFF, protocolLabel, switchOffer, type FormTarget } from "@/models/form"
 
 export const LOADING_MODELS = "Loading models…"
 export const MODELS_UNSUPPORTED = "This node runs a Caudra that does not serve its models to this page. Update it to manage them here."
@@ -123,6 +123,47 @@ function EndpointCard({ kind, reply, endpoint, models, edit, rename, remove }: {
   )
 }
 
+/** What the hub lends that the class could use: each usable model while none is chosen, and a switch to each one a
+ * lend from this page just brought while another is in use. */
+function LentOffers({ kind, reply, models }: { kind: ModelClass; reply: ClassReply; models: NodeModels }) {
+  const offered = lentOffers(reply)
+  const use = (name: string) => void models.activate(kind, { name, source: "hub" })
+  return (
+    <>
+      {offered.length > 0 && (
+        <Notice
+          tone="info"
+          role="status"
+          action={offered.map((endpoint) => (
+            <Button key={endpoint.name} size="sm" variant="outline" disabled={models.busy} onClick={() => use(endpoint.name)} className="pointer-coarse:min-h-11" data-testid="models-use-lent">
+              {lentUseLabel(endpoint.name)}
+            </Button>
+          ))}
+          data-testid={`models-lent-${kind}`}
+        >
+          {LENT_OFFERS[kind]}
+        </Notice>
+      )}
+      {models.switchOffers.filter((offer) => offer.kind === kind).map((offer) => (
+        <Notice
+          key={offer.name}
+          tone="info"
+          role="status"
+          action={
+            <>
+              <Button size="sm" disabled={models.busy} onClick={() => { models.dismiss(kind, offer.name); use(offer.name) }} className="pointer-coarse:min-h-11" data-testid="models-switch-use">{lentUseLabel(offer.name)}</Button>
+              <Button size="sm" variant="outline" onClick={() => models.dismiss(kind, offer.name)} className="pointer-coarse:min-h-11" data-testid="models-switch-keep">{keepLabel(offer.current)}</Button>
+            </>
+          }
+          data-testid={`models-switch-${kind}`}
+        >
+          {switchOffer(offer.current, offer.name)}
+        </Notice>
+      ))}
+    </>
+  )
+}
+
 /** One class of endpoints: which one is in use, a card for each, and a way to add another. */
 function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: ModelClass; reply: ClassReply; models: NodeModels }) {
   const heading = useId()
@@ -152,6 +193,7 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
         )}
       </p>
       {reply.lapsed && <Notice tone="warning" role="status" data-testid={`models-lapsed-${kind}`}>{LAPSED_NOTICES[reply.lapsed.reason](reply.lapsed.name)}</Notice>}
+      {models.canWrite && <LentOffers kind={kind} reply={reply} models={models} />}
       {reply.endpoints.length === 0 ? (
         <EmptyState icon={CLASS_ICONS[kind]} data-testid={`models-empty-${kind}`}>{CLASS_EMPTY[kind]}</EmptyState>
       ) : (

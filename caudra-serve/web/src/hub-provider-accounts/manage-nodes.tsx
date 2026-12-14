@@ -12,8 +12,9 @@ import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { DialogHelpTitle } from "#web/docs/help-button"
 import { changeable, matching, switchesOf, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan, type Sibling } from "@/headless/use-hub-assignments"
+import { useLentOffer, type LentUse } from "@/headless/use-lent-offer"
 import type { HubResource, NodeOutcome } from "@/hub-provider-accounts/api"
-import { nodeRefused, OUTCOME_LABELS, outcomeReason, switchOutcome } from "@/hub-provider-accounts/text"
+import { LENT_IN_USE, LENT_NOT_LISTED, lentOfferLabel, nodeRefused, OPEN_MODELS_TAB, OUTCOME_LABELS, outcomeReason, PUTTING_IN_USE, switchOutcome } from "@/hub-provider-accounts/text"
 import { sameNameWarning } from "@/library/text"
 import { SELF_NODE } from "@/lib/node"
 import { OFFLINE, ONLINE } from "@/store"
@@ -158,6 +159,7 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
           {flow.reply !== null && flow.step === "targets" && <Targets flow={flow} resource={resource} name={name} lendable={lendable} unlendable={unlendable} hub={hub} allNodes={allNodes} />}
           {flow.step === "review" && <Review flow={flow} hub={hub} name={name} warning={sharingWarning !== undefined && sharersAfter > 1 ? sharingWarning : undefined} />}
           {flow.step === "results" && <Results results={flow.results} switched={flow.switched} siblings={siblings ?? []} hubResult={flow.hubResult} hub={hub} label={flow.label} />}
+          {flow.step === "results" && resource.kind === "endpoint" && <LentOffer resource={resource} name={name} results={flow.results} online={flow.online} label={flow.label} />}
           {flow.step === "results" && flow.sameNames.length > 0 && (
             <Notice tone="warning" data-testid="manage-nodes-same-name">
               {flow.sameNames.flatMap((same) => same.nodes.map((node) => <p key={`${same.id}-${node}`}>{sameNameWarning(node === SELF_NODE ? THIS_HUB : flow.label(node), same.name)}</p>))}
@@ -334,6 +336,42 @@ function HubOutcomeRow({ outcome, hub, testId }: { outcome: HubOutcome; hub: Hub
       </div>
       {outcome.refused && <p className="text-xs text-muted-foreground">{outcome.refused}</p>}
     </div>
+  )
+}
+
+const LENT_USE_TEXT: Record<Exclude<LentUse["state"], "refused">, string> = { used: LENT_IN_USE, unlisted: LENT_NOT_LISTED }
+
+/** Offers to put a model just lent in use on the nodes it went to whose class of models is off, then says what
+ * that did on each, with a way to each node's Models tab where it did not. */
+function LentOffer({ resource, name, results, online, label }: { resource: HubResource; name: string; results: readonly NodeOutcome[]; online: (node: string) => boolean; label: (node: string) => string }) {
+  const offer = useLentOffer(resource, results, online)
+  if (offer.kind === null) return null
+  if (offer.outcomes === null) {
+    if (offer.offNodes.length === 0) return null
+    return (
+      <Button variant="outline" disabled={offer.using} onClick={() => void offer.putInUse()} className="self-start pointer-coarse:min-h-11" data-testid="manage-nodes-use-lent">
+        {offer.using ? PUTTING_IN_USE : lentOfferLabel(name, offer.offNodes.length, offer.kind)}
+      </Button>
+    )
+  }
+  return (
+    <ul className="flex flex-col gap-1" data-testid="manage-nodes-lent-uses">
+      {offer.outcomes.map((outcome) => (
+        <li key={outcome.node} className="flex flex-col" data-testid="manage-nodes-lent-use" data-node={outcome.node} data-state={outcome.state}>
+          <span className="font-medium break-words">{label(outcome.node)}</span>
+          <span className="text-xs text-muted-foreground">
+            {outcome.state === "refused" ? outcome.message : LENT_USE_TEXT[outcome.state]}
+            {outcome.state !== "used" && (
+              <>
+                {" "}
+                <Link to="/nodes/$node/models" params={{ node: outcome.node }} className="text-primary underline-offset-2 hover:underline">{OPEN_MODELS_TAB}</Link>
+                .
+              </>
+            )}
+          </span>
+        </li>
+      ))}
+    </ul>
   )
 }
 
