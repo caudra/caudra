@@ -308,7 +308,7 @@ fn file_spend(events: &EventSender, decisions: &Decisions) -> (Option<f64>, u64)
 }
 
 /// The labels an answer gives, `None` when the engine gave none.
-fn labels_of(outcome: &DecisionOutcome) -> Option<Vec<Label>> {
+pub(crate) fn labels_of(outcome: &DecisionOutcome) -> Option<Vec<Label>> {
     let response = outcome.result.as_ref().ok()?;
     let labels: Vec<Label> = response
         .answers
@@ -356,22 +356,19 @@ fn question(
         None => (session.messages(), TASK_OUTCOME.as_ref()?),
     };
     let seen = TurnSeen::of(items, turn, turn.invocation_id.is_none())?;
-    EXCERPT_BYTES
-        .iter()
-        .find_map(|limit| DecisionState::new(&seen.state(*limit)).ok())
-        .map(|state| (state, questions))
+    seen.decision_state().map(|state| (state, questions))
 }
 
 /// What the judge reads of a turn: the prompt that started it, its last
 /// reply, the tools it called and how many failed, and, for a main turn, the
 /// next prompt a person wrote.
 #[derive(Debug, PartialEq)]
-struct TurnSeen<'a> {
-    prompt: &'a str,
-    reply: &'a str,
-    tools: Vec<&'a str>,
-    tool_errors: u32,
-    next_prompt: Option<Option<&'a str>>,
+pub(crate) struct TurnSeen<'a> {
+    pub(crate) prompt: &'a str,
+    pub(crate) reply: &'a str,
+    pub(crate) tools: Vec<&'a str>,
+    pub(crate) tool_errors: u32,
+    pub(crate) next_prompt: Option<Option<&'a str>>,
 }
 
 impl<'a> TurnSeen<'a> {
@@ -433,6 +430,13 @@ impl<'a> TurnSeen<'a> {
             tool_errors,
             next_prompt,
         })
+    }
+
+    /// The state with the longest excerpts that fit the decision state's bounds.
+    pub(crate) fn decision_state(&self) -> Option<DecisionState> {
+        EXCERPT_BYTES
+            .iter()
+            .find_map(|limit| DecisionState::new(&self.state(*limit)).ok())
     }
 
     /// The state with each text cut to `limit` bytes.

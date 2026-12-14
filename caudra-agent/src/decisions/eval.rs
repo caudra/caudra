@@ -19,7 +19,7 @@
 //! match its accuracy.
 //! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fmt::Debug;
 use std::future::Future;
@@ -35,6 +35,7 @@ use caudra_config::decisions::{
 use caudra_decision::{Answer, QuestionSet};
 use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
+use caudra_storage::efficiency::{NO, YES};
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
 use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::memory_collections::Collection;
@@ -69,6 +70,8 @@ use crate::agent::{
     suggestion_state,
 };
 use crate::code::{MODULE_DOCS, pstack};
+use crate::efficiency::judge::{SIZES, TurnSeen, labels_of};
+use crate::efficiency::tasks::{CAPABILITIES, CONFIDENT, ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
 use crate::history::{self, PoolJudgement};
 use crate::learning::dream::index::{IndexGround, IndexNote, validate as index_validate};
 use crate::learning::dream::prompt as dream_prompt;
@@ -101,6 +104,7 @@ const SERVICE_INVALID: &str = "the evaluation decision service could not be buil
 const SET_INVALID: &str = "a built-in question set is invalid";
 const FEATURE_DISABLED: &str = "the evaluation service has the feature disabled";
 const UNREACHED: &str = "this case never reaches the engine";
+const TASK_OUTCOME_INVALID: &str = "a task_outcome case expects an answer its question cannot give";
 const REGRESSED: &str = "a feature scored fewer right or more wrong actions than its baseline";
 const BELOW_BASELINE: &str = "scored below its baseline";
 /// Baselines hold metrics to three decimals, as the report prints them.
@@ -436,6 +440,19 @@ struct TodoNudgeCase {
     warranted: bool,
 }
 
+/// A turn as the efficiency judge reads it, with the labels two reviewers
+/// agreed on. A question left out of `expect` is not scored.
+#[derive(Deserialize)]
+struct TaskOutcomeCase {
+    label: String,
+    prompt: String,
+    reply: String,
+    tools: Vec<String>,
+    tool_errors: u32,
+    next_prompt: Option<String>,
+    expect: BTreeMap<String, Value>,
+}
+
 /// One hand-labelled reranking fixture: candidates in their lexical order,
 /// and which of them are relevant to the query.
 #[derive(Deserialize)]
@@ -704,6 +721,12 @@ fn decision_eval() {
                 |case| todo_nudge_case(decisions, case),
             ),
             suite!(
+                run,
+                "task_outcome",
+                include_str!("eval/task_outcome.json"),
+                |case| task_outcome_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -865,6 +888,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.source_code_context = FeatureMode::Enforce;
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
+    features.task_outcome = FeatureMode::Enforce;
     Decisions::new(config, &state_dir).expect(SERVICE_INVALID)
 }
 
@@ -1345,6 +1369,105 @@ async fn todo_nudge_case(decisions: &Decisions, case: TodoNudgeCase) -> Scored {
         case.warranted.then_some(true),
     );
     scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+/// Scores each label the case expects as the Efficiency view would count it:
+/// a next prompt, an ending or a capability below `CONFIDENT` is uncertain,
+/// so undecided here, while the view takes any task type and size.
+async fn task_outcome_case(decisions: &Decisions, case: TaskOutcomeCase) -> Scored {
+    let questions = questions::TASK_OUTCOME.as_ref().expect(SET_INVALID);
+    let state = task_outcome_turn(&case).decision_state().expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::TaskOutcome,
+        state.value(),
+        questions,
+    )
+    .await;
+    let labels = labels_of(&outcome).unwrap_or_default();
+    let (verdicts, answered): (Vec<_>, Vec<_>) = case
+        .expect
+        .iter()
+        .map(|(question, expected)| {
+            let expected = expected_label(question, expected).expect(TASK_OUTCOME_INVALID);
+            let label = labels.iter().find(|label| label.question == *question);
+            let cutoff = match question.as_str() {
+                TASK_TYPE | SIZE => 0.0,
+                _ => CONFIDENT,
+            };
+            let verdict = match label {
+                Some(label) if label.probability >= cutoff && label.label == expected => {
+                    Verdict::Right
+                }
+                Some(label) if label.probability >= cutoff => Verdict::Wrong,
+                _ => Verdict::Undecided,
+            };
+            let got = label.map(|label| (label.label.clone(), label.probability));
+            (verdict, (question.as_str(), got, expected))
+        })
+        .unzip();
+    scored(&case.label, answered, verdicts, outcome.latency_ms)
+}
+
+fn task_outcome_turn(case: &TaskOutcomeCase) -> TurnSeen<'_> {
+    TurnSeen {
+        prompt: &case.prompt,
+        reply: &case.reply,
+        tools: case.tools.iter().map(String::as_str).collect(),
+        tool_errors: case.tool_errors,
+        next_prompt: Some(case.next_prompt.as_deref()),
+    }
+}
+
+/// The label the judge stores for `expected`: yes or no for a capability, a
+/// size's rank from 1, and the choice itself for the other questions.
+fn expected_label(question: &str, expected: &Value) -> Option<String> {
+    match expected {
+        Value::Bool(true) => Some(YES.into()),
+        Value::Bool(false) => Some(NO.into()),
+        Value::String(size) if question == SIZE => SIZES
+            .iter()
+            .position(|known| known == size)
+            .map(|rank| (rank + 1).to_string()),
+        Value::String(choice) => Some(choice.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn task_outcome_fixture_states_fit_and_expectations_are_answers() {
+    let fixture: Fixture<TaskOutcomeCase> =
+        serde_json::from_str(include_str!("eval/task_outcome.json")).unwrap();
+    let set: Value = serde_json::from_str(include_str!("questions/task_outcome.json")).unwrap();
+    unique_labels(fixture.cases.iter().map(|case| &case.label));
+    let mut asked = BTreeSet::new();
+    for case in &fixture.cases {
+        assert!(
+            task_outcome_turn(case).decision_state().is_some(),
+            "{}",
+            case.label
+        );
+        for (question, expected) in &case.expect {
+            match expected {
+                Value::Bool(_) => assert_eq!(set[question]["type"], "noul", "{}", case.label),
+                Value::String(choice) => {
+                    assert!(
+                        set[question]["criteria"].get(choice).is_some(),
+                        "{}",
+                        case.label
+                    )
+                }
+                _ => panic!("{}: {TASK_OUTCOME_INVALID}", case.label),
+            }
+            assert!(expected_label(question, expected).is_some());
+            asked.insert(question.as_str());
+        }
+    }
+    let questions: BTreeSet<_> = [NEXT_PROMPT, ENDING, TASK_TYPE, SIZE]
+        .into_iter()
+        .chain(CAPABILITIES)
+        .collect();
+    assert_eq!(asked, questions);
 }
 
 #[test]
