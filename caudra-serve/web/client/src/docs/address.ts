@@ -2,7 +2,7 @@ import type { DocsHeading } from "@/docs/api"
 
 const SITE_DOCS = "https://caudra.ai/docs/"
 const DOCS_PATH = "/docs/"
-const SLUG = /^[a-z0-9][a-z0-9-]*$/
+const SLUG = /^[a-z0-9][a-z0-9-]*(\/[a-z0-9][a-z0-9-]*)?$/
 const RELEASE_NOTES = "release-notes"
 const RELEASE_TAG_PREFIX = "v"
 const NOT_ALPHANUMERIC = /[^a-z0-9]+/g

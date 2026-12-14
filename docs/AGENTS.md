@@ -36,6 +36,11 @@ A *provider account* is a named entry Caudra uses for provider requests: a subsc
 
 - [Diátaxis](https://diataxis.fr/): guides for goals, reference for lookup, concepts for understanding.
 - One canonical home per topic; link instead of duplicating.
+- Keep a page under about 8,000 words. Give a section that runs past about 1,500 words H3s. Split a larger page into subpages.
+- A subpage lives at `content/<parent>/<child>.md`, and its slug and URL are `<parent>/<child>`. Nesting goes one level deep, and `<parent>.md` must exist. `navigation.json` lists each subpage as `"<parent>/<child>"` directly after its parent and its earlier subpages, in the parent's group.
+- The parent page is the overview. When an H2 moves to a subpage, the parent keeps a short H2 under the same anchor, with one or two sentences and a link to the subpage, so old `/docs/<parent>/#<anchor>` links still land on the topic. H3 anchors move with their text, so update the links that point at them.
+- A subpage title stands on its own, such as "Built-in browser" rather than "Serve: browser".
+- A product surface with its own command takes the title "Caudra <Name>": Caudra Serve, Caudra Connect, Caudra Mobile.
 - The docs are for people who use Caudra. How to build, test, or develop Caudra itself (Cargo features, `make` targets, bun, source paths, dev servers) belongs in `README.md` or `CONTRIBUTING.md`; a page may link there in one sentence.
 - Generated pages (tools, providers, configuration, reference-configs, lua-api, plugins, keybindings, commands) come from `caudra-docgen`: edit the source, run `make gen-docs`, never edit output by hand. The release-notes page is not checked in: Caudra builds it from `release-notes/*.md` at load time, and the website builds its own from the same files. Edit the notes, never a page.
 - Hand-written pages can hold generated regions between `<!-- caudra-docgen:NAME -->` and `<!-- /caudra-docgen:NAME -->`. Write around the markers, never between them. The `*.example.toml` files in `examples/` are generated too.

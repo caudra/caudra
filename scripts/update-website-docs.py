@@ -24,7 +24,7 @@ BRANCH = "automation/docs-source"
 MANIFEST = "apps/site/docs-source.json"
 SHA = re.compile(r"[0-9a-f]{40}")
 INPUT = re.compile(
-    r"docs/content/[^/]+\.md|docs/examples/[^/]+\.example\.toml|release-notes/[^/]+\.md"
+    r"docs/content/[^/]+(?:/[^/]+)?\.md|docs/examples/[^/]+\.example\.toml|release-notes/[^/]+\.md"
 )
 SAFE_PATH = re.compile(r"[a-zA-Z0-9_./-]+")
 REQUIRED_INPUTS = {"docs/navigation.json", "install.sh", "install.ps1"}

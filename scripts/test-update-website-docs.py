@@ -361,7 +361,7 @@ class UpdateTests(unittest.TestCase):
             for path in (
                 "src/main.rs",
                 "docs/AGENTS.md",
-                "docs/content/nested/page.md",
+                "docs/content/nested/deeper/page.md",
                 "docs/content/page.mdx",
                 "docs/examples/not-an-example.toml",
                 "release-notes/nested/0.2.0.md",
@@ -645,6 +645,13 @@ class UpdateTests(unittest.TestCase):
         for path in ("install.ps1", "docs/content/deleted.md", "docs/content/added.md"):
             self.assertIn(path, body)
         self.assertNotIn("docs/content/index.md", body)
+
+    def test_subpage_change_advances_the_pin(self):
+        self.source.trees[NEW] = copy.deepcopy(self.source.trees[OLD]) + [
+            entry("docs/content/serve/chat.md", NEW)
+        ]
+        self.update()
+        self.assertIn("docs/content/serve/chat.md", self.website.prs[0]["body"])
 
     def test_already_merged_branch_can_advance_without_duplicate_parents(self):
         self.website.branch = MAIN

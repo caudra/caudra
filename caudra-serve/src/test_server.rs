@@ -110,10 +110,14 @@ pub(crate) const RAW_MODE: &str = "raw";
 pub(crate) const SYNC_MODE: &str = "sync";
 pub(crate) const DOCS_GUIDE_SLUG: &str = "guide";
 const DOCS_GUIDE_FILE: &str = "guide.md";
+pub(crate) const DOCS_SUBPAGE_SLUG: &str = "guide/more";
+const DOCS_SUBPAGE_FILE: &str = "guide/more.md";
+const DOCS_SUBPAGE: &str =
+    "---\ntitle: More\ndescription: Further along.\n---\n\nA subpage of the guide.\n";
 pub(crate) const DOCS_SECTION: &str = "Shell timeout";
 pub(crate) const DOCS_SECTION_ANCHOR: &str = "shell-timeout";
 pub(crate) const DOCS_TERM: &str = "timeout";
-const DOCS_NAVIGATION: &str = r#"{"groups":[{"label":"Start","pages":["guide"]}]}"#;
+const DOCS_NAVIGATION: &str = r#"{"groups":[{"label":"Start","pages":["guide","guide/more"]}]}"#;
 const DOCS_OVERVIEW: &str =
     "---\ntitle: Overview\ndescription: The manual.\n---\n\nIntroduction.\n";
 const OFFLINE: &str = "a test server reaches no service";
@@ -1051,8 +1055,8 @@ pub(crate) fn no_status() -> StatusFeed {
     StatusFeed::default()
 }
 
-/// A manual of an overview and a guide whose one section holds [`DOCS_TERM`]
-/// and links to the overview.
+/// A manual of an overview, a guide whose one section holds [`DOCS_TERM`]
+/// and links to the overview, and a subpage of the guide.
 pub(crate) fn docs() -> &'static Library {
     static GUIDE: LazyLock<String> = LazyLock::new(|| {
         format!(
@@ -1064,6 +1068,7 @@ pub(crate) fn docs() -> &'static Library {
             [
                 ("index.md", DOCS_OVERVIEW),
                 (DOCS_GUIDE_FILE, GUIDE.as_str()),
+                (DOCS_SUBPAGE_FILE, DOCS_SUBPAGE),
             ],
             DOCS_NAVIGATION,
         )

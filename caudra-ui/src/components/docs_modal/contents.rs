@@ -25,6 +25,8 @@ use crate::theme::Theme;
 const MARK: &str = "▸ ";
 const NO_MARK: &str = "  ";
 const SECTION_INDENT: &str = "  ";
+const SUBPAGE_INDENT: &str = "  ";
+const SUBPAGE_SECTION_INDENT: &str = "    ";
 const FILTER_ROWS: u16 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -330,6 +332,7 @@ fn row_line(
     theme: &Theme,
 ) -> Line<'static> {
     let pages = library.pages();
+    let subpage = |page: usize| pages[page].parent().is_some();
     let (indent, title, here) = match row.entry {
         Entry::Group(page) => {
             return Line::from(Span::styled(
@@ -337,9 +340,17 @@ fn row_line(
                 theme.keybind_section,
             ));
         }
-        Entry::Page(page) => ("", &pages[page].title, current.page == Some(page)),
+        Entry::Page(page) => (
+            if subpage(page) { SUBPAGE_INDENT } else { "" },
+            &pages[page].title,
+            current.page == Some(page),
+        ),
         Entry::Section { page, heading } => (
-            SECTION_INDENT,
+            if subpage(page) {
+                SUBPAGE_SECTION_INDENT
+            } else {
+                SECTION_INDENT
+            },
             &pages[page].headings[heading].title,
             current.section == Some(heading),
         ),
