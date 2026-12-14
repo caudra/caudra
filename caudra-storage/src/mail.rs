@@ -18,7 +18,7 @@ use crate::StateDir;
 use crate::agents::{self, AgentError, NewAgent, agent_id};
 use crate::chains::{self, ChainError, ChainStamp, LinkRecipient, MailLink, chain_stamp};
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::AgentId;
+use crate::id::{AgentId, SessionId};
 use crate::mail_events::EventKind;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, from_i64_usize, to_i64};
 
@@ -83,6 +83,7 @@ const QUEUE_COLUMNS: &str = "id, agent_id, sender_route, message_id, delivery, c
 const OUTCOME_COLUMNS: &str = "id, agent_id, sender_route, message_id, outcome, reason, \
      delivery, created_ms, finished_ms, attempts, chain_id, hop";
 const TIME_FIELD: &str = "mail time";
+const HOLDER_FIELD: &str = "agents.holder_session";
 const COUNT_FIELD: &str = "mail count";
 const ADMISSION_FIELD: &str = "mail_queue.admission";
 const OUTCOME_FIELD: &str = "mail_outcomes.outcome";
@@ -294,6 +295,38 @@ impl MailQueue {
         )?;
         agents::bind_on(&transaction, &pin.alias, &pin.agent, pin.created_ms)?;
         transaction.commit()?;
+        Ok(())
+    }
+
+    /// The session that last held `agent`'s alias, when the hub recorded one.
+    pub fn holder(&self, agent: &AgentId) -> Result<Option<SessionId>, SessionError> {
+        let holder: Option<Option<String>> = self
+            .database
+            .connection()
+            .query_row(
+                "SELECT holder_session FROM agents WHERE agent_id = ?1",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        holder
+            .flatten()
+            .map(|session| {
+                session
+                    .parse()
+                    .map_err(|error| SessionError::CorruptDatabaseValue {
+                        field: HOLDER_FIELD,
+                        reason: format!("{error}"),
+                    })
+            })
+            .transpose()
+    }
+
+    pub fn hold(&self, agent: &AgentId, session: SessionId) -> Result<(), SessionError> {
+        self.database.connection().execute(
+            "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
+            params![agent.to_string(), session.to_string()],
+        )?;
         Ok(())
     }
 

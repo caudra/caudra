@@ -166,6 +166,7 @@ async fn linked_commands_have_hub_history(publish: bool) {
             text: TEXT.to_owned(),
             from: CONTROLLER.to_owned(),
             key: None,
+            quiet: false,
         }
     } else {
         MailCommand::Log {
@@ -571,6 +572,7 @@ fn mail_to_an_unlinked_alias_waits_at_the_hub_until_it_links_again() {
         &handle_address(ALIAS),
         TEXT,
         None,
+        false,
         RequestIdentity::Call(REQUEST.into()),
     ))
     .unwrap();
@@ -622,6 +624,7 @@ fn mail_queued_for_an_alias_reaches_it_once_it_links_to_the_restarted_hub() {
         &handle_address(ALIAS),
         TEXT,
         None,
+        false,
         RequestIdentity::Call(REQUEST.into()),
     ))
     .unwrap();
@@ -669,6 +672,7 @@ fn a_command_from_outside_every_session_reaches_the_only_paired_hub() {
         topic: TOPIC.to_owned(),
         text: TEXT.to_owned(),
         key: None,
+        quiet: false,
     })
     .unwrap();
     let logged = send(log_of(TOPIC)).unwrap();

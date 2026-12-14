@@ -59,6 +59,8 @@ const DAILY_MESSAGES: &str = "daily_messages";
 const DAILY_BYTES: &str = "daily_bytes";
 pub(crate) const UNAVAILABLE: &str = "mail_unavailable";
 const NOT_FOUND: &str = "token_not_found";
+/// Appended only for a quiet request, so the digests of earlier requests stay the same.
+const QUIET_MARK: u8 = 2;
 
 pub(crate) struct MailIngress {
     pub(crate) state: StateDir,
@@ -170,6 +172,7 @@ impl MailIngress {
             node: self.node.clone(),
             hold: token.policy != TokenPolicy::Accept,
             app: false,
+            quiet: request.quiet,
         };
         let reservation = IngressRequest {
             token: token.id,
@@ -236,6 +239,7 @@ impl MailIngress {
             node: self.node.clone(),
             hold: false,
             app: true,
+            quiet: false,
         };
         let receipt = self
             .router
@@ -269,6 +273,8 @@ struct MailRequest {
     request_id: String,
     timestamp_ms: u64,
     label: Option<String>,
+    #[serde(default)]
+    quiet: bool,
 }
 
 impl MailRequest {
@@ -287,8 +293,8 @@ impl MailRequest {
     }
 
     /// What makes two requests under one `request_id` the same: the
-    /// operation, the destination as written, the text and the label, never
-    /// the timestamp or how the JSON was written.
+    /// operation, the destination as written, the text, the label and
+    /// whether it is quiet, never the timestamp or how the JSON was written.
     fn digest(&self, publish: bool) -> [u8; DIGEST_BYTES] {
         let mut hash = Sha256::new();
         hash.update([u8::from(publish)]);
@@ -306,6 +312,9 @@ impl MailRequest {
                 }
                 None => hash.update([0]),
             }
+        }
+        if self.quiet {
+            hash.update([QUIET_MARK]);
         }
         hash.finalize().into()
     }

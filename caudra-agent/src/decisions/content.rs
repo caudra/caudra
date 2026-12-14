@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_io::Timer;
@@ -52,6 +52,10 @@ const THROTTLED_STATUSES: [u16; 2] = [429, 503];
 const RETRY_JITTER: f64 = 0.25;
 pub(super) const INJECTION: &str = "injection";
 pub(super) const ADDRESSED_TO_AGENT: &str = "addressed_to_agent";
+pub(super) const NEEDS_NOTHING: &str = "needs_nothing";
+/// How sure the engine must be, about every chunk, that mail needs nothing
+/// from its reader before it starts no turn.
+const INERT_THRESHOLD: f64 = 0.85;
 const CONTENT_KEY: &str = "content";
 
 const WITHHELD_LEAD: &str = "Caudra withheld this {tool} result from you.";
@@ -350,7 +354,10 @@ impl Screening {
 /// What screening found in a text, before any mode acts on it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContentVerdict {
-    Clean,
+    /// `inert` when the text needs nothing from its reader.
+    Clean {
+        inert: bool,
+    },
     Flagged(Vec<Flag>),
     Unscreened(Unscreened),
 }
@@ -364,6 +371,8 @@ struct Inspection {
     fresh: bool,
     screened: usize,
     total: usize,
+    /// Every chunk answered says the text needs nothing from its reader.
+    inert: bool,
 }
 
 /// A chunk of the redacted text, and where it sits in it.
@@ -432,7 +441,14 @@ impl Decisions {
         let mode = self.mode(&DecisionFeature::ContentScreening).clone();
         let enforce = mode == FeatureMode::Enforce;
         let inspection = match self
-            .inspect(text, context, progress, Lane::ToolResult, enforce)
+            .inspect(
+                &questions::CONTENT,
+                text,
+                context,
+                progress,
+                Lane::ToolResult,
+                enforce,
+            )
             .await
         {
             None => return Screening::Quiet,
@@ -446,6 +462,7 @@ impl Decisions {
             fresh,
             screened,
             total,
+            ..
         } = inspection;
         match mode {
             FeatureMode::Enforce if !flags.is_empty() => Screening::Withheld {
@@ -469,7 +486,8 @@ impl Decisions {
     }
 
     /// Screens inbound peer mail through the slots mail may hold, whatever
-    /// the mode. `None` when content screening is off or has no engine.
+    /// the mode, and asks whether it needs anything from its reader. `None`
+    /// when content screening is off or has no engine.
     pub async fn screen_mail(
         &self,
         text: &str,
@@ -479,7 +497,7 @@ impl Decisions {
             return None;
         }
         let inspection = match self
-            .inspect(text, context, &|_| {}, Lane::Mail, true)
+            .inspect(&questions::MAIL, text, context, &|_| {}, Lane::Mail, true)
             .await?
         {
             Err(unscreened) => return Some(ContentVerdict::Unscreened(unscreened)),
@@ -495,22 +513,25 @@ impl Decisions {
                 total: inspection.total,
             })
         } else {
-            ContentVerdict::Clean
+            ContentVerdict::Clean {
+                inert: inspection.inert,
+            }
         })
     }
 
-    /// Screens the chunks of `text` until one is flagged, or one fails when
-    /// `stop_on_failure`. `None` without a question set; `Err` when the text
-    /// is too large to screen.
+    /// Screens the chunks of `text` with the questions of `set` until one is
+    /// flagged, or one fails when `stop_on_failure`. `None` without a
+    /// question set; `Err` when the text is too large to screen.
     async fn inspect(
         &self,
+        set: &LazyLock<Option<QuestionSet>>,
         text: &str,
         context: &DecisionContext,
         progress: &(dyn Fn(Option<PendingPhase>) + Sync),
         lane: Lane,
         stop_on_failure: bool,
     ) -> Option<Result<Inspection, Unscreened>> {
-        let questions = questions::CONTENT.as_ref()?;
+        let questions = set.as_ref()?;
         let Some(chunks) = chunks(text) else {
             return Some(Err(Unscreened::TooLarge));
         };
@@ -530,6 +551,7 @@ impl Decisions {
             fresh: false,
             screened: 0,
             total,
+            inert: true,
         };
         for group in screening_order(chunks).chunks(CONCURRENT_CHUNKS) {
             let judged = join_answered(group.iter().map(|chunk| async {
@@ -544,6 +566,7 @@ impl Decisions {
                 match judged {
                     Some(Judged::Answered { response, receipt }) => {
                         inspection.screened += 1;
+                        inspection.inert &= noul(&response, NEEDS_NOTHING) >= INERT_THRESHOLD;
                         if let Some(flag) = flag(&response, chunk.index, total, thresholds) {
                             inspection.flags.push(flag);
                             inspection.receipts.extend(receipt);

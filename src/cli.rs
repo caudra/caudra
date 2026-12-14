@@ -1505,6 +1505,10 @@ pub struct MessageArgs {
     /// receipt instead of sending again, for a day
     #[arg(long, value_name = "KEY", value_parser = parse_request_key)]
     pub key: Option<String>,
+    /// The message needs nothing from its readers: it goes to their message
+    /// history and starts no turn
+    #[arg(long)]
+    pub quiet: bool,
     /// The message text; read from stdin when omitted
     #[arg(value_name = "TEXT")]
     pub text: Option<String>,

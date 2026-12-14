@@ -223,6 +223,7 @@ fn execute(
                 topic,
                 text,
                 key: message.key.clone(),
+                quiet: message.quiet,
             };
             (message, command)
         }
@@ -232,6 +233,7 @@ fn execute(
                 from: message.from.clone(),
                 text,
                 key: message.key.clone(),
+                quiet: message.quiet,
             };
             (message, command)
         }
@@ -241,13 +243,14 @@ fn execute(
             message,
         } => {
             let text = message_text(&message)?;
-            let (from, key) = (message.from.clone(), message.key.clone());
+            let (from, key, quiet) = (message.from.clone(), message.key.clone(), message.quiet);
             let command = match (to, to_session) {
                 (Some(to), _) => MailCommand::Send {
                     from,
                     to,
                     text,
                     key,
+                    quiet,
                 },
                 (None, Some(session)) => MailCommand::SendToSession {
                     from,
@@ -255,6 +258,7 @@ fn execute(
                     saved_name,
                     text,
                     key,
+                    quiet,
                 },
                 (None, None) => bail!(NO_RECIPIENT),
             };

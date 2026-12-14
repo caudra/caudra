@@ -290,6 +290,7 @@ mod tests {
         database
             .connection
             .execute_batch(concat!(
+                agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
                 provider_account_tables_downgrade!(),

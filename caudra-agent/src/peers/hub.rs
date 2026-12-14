@@ -92,6 +92,8 @@ pub const ALIAS_RETIRED: &str = "This messaging name was retired";
 pub const ALIAS_AGENT_REQUIRED: &str = "This messaging name was reclaimed; send to @name#agt_id";
 pub const AGENT_BINDING_REQUIRED: &str =
     "This messaging name belongs to a persistent agent's bound conversation";
+pub const ALIAS_KEPT_FOR_HOLDER: &str =
+    "Mail waits under this messaging name for the session that held it before";
 pub const INVALID_SETTLEMENT: &str = "The settlement does not belong to this endpoint or delivery";
 const DEAD_LETTER: &str =
     "The recipient did not admit the message within the delivery attempt limit";
@@ -181,6 +183,9 @@ pub trait MailStore: Send + 'static {
     fn pin(&mut self, alias: &str) -> Result<Option<AgentPin>, String>;
     fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), String>;
     fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String>;
+    /// The session that last held `agent`'s alias, when one was recorded.
+    fn holder(&mut self, agent: &AgentId) -> Result<Option<SessionId>, String>;
+    fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String>;
     /// Drops pins of generated names last seen before `seen_before_ms` that
     /// hold no mail, answering how many.
     fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String>;
@@ -277,6 +282,7 @@ pub struct MemoryMailStore {
     queue: BTreeMap<i64, QueuedMail>,
     next_id: i64,
     agents: HashMap<AgentId, Agent>,
+    holders: HashMap<AgentId, SessionId>,
     aliases: HashMap<String, Vec<AliasBinding>>,
     revisions: HashMap<AgentId, Revision>,
     conversations: HashMap<AgentId, ConversationBinding>,
@@ -373,6 +379,17 @@ impl MailStore for MemoryMailStore {
         Ok(())
     }
 
+    fn holder(&mut self, agent: &AgentId) -> Result<Option<SessionId>, String> {
+        Ok(self.holders.get(agent).copied())
+    }
+
+    fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String> {
+        if self.agents.contains_key(agent) {
+            self.holders.insert(*agent, session);
+        }
+        Ok(())
+    }
+
     fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
         let before = self.agents.len();
         let queue = &self.queue;
@@ -391,6 +408,8 @@ impl MailStore for MemoryMailStore {
             bindings.retain(|binding| self.agents.contains_key(&binding.agent));
             !bindings.is_empty()
         });
+        self.holders
+            .retain(|agent, _| self.agents.contains_key(agent));
         Ok(before - self.agents.len())
     }
 
@@ -1890,6 +1909,15 @@ impl<S: MailStore> RouterState<S> {
                 Err(Refusal::Held(holder))
             }
             owner => {
+                let holder = self.store.holder(&pin.agent).map_err(Refusal::Store)?;
+                if owner.is_none() && self.kept_for(&pin, holder, session)? {
+                    return Err(Refusal::Policy(ALIAS_KEPT_FOR_HOLDER));
+                }
+                if holder != Some(session) {
+                    self.store
+                        .hold(&pin.agent, session)
+                        .map_err(Refusal::Store)?;
+                }
                 self.owners.insert(
                     alias.to_owned(),
                     Owner {
@@ -1901,6 +1929,22 @@ impl<S: MailStore> RouterState<S> {
                 Ok(pin)
             }
         }
+    }
+
+    /// Whether `pin`'s generated name keeps mail waiting for `holder`, a
+    /// session other than `session`, so that a session that derives the
+    /// same name later never reads it.
+    fn kept_for(
+        &mut self,
+        pin: &AgentPin,
+        holder: Option<SessionId>,
+        session: SessionId,
+    ) -> Result<bool, Refusal> {
+        if !pin.generated || holder == Some(session) {
+            return Ok(false);
+        }
+        let counts = self.store.counts(&pin.agent).map_err(Refusal::Store)?;
+        Ok(counts.agent > 0)
     }
 
     /// Reserves `alias` for `session` of `endpoint` before its roster shows
@@ -1947,6 +1991,13 @@ impl<S: MailStore> RouterState<S> {
             .and_then(|peer| peer.agent);
         if !self.binding_allows(&pin.agent, session, advertised).ok()? {
             return None;
+        }
+        let holder = self.store.holder(&pin.agent).ok()?;
+        if self.kept_for(&pin, holder, session).ok()? {
+            return None;
+        }
+        if holder != Some(session) {
+            self.store.hold(&pin.agent, session).ok()?;
         }
         self.owners.insert(
             alias.to_owned(),
@@ -2511,10 +2562,24 @@ impl<S: MailStore> RouterState<S> {
     fn route(
         &mut self,
         target: &str,
+        delivery: Delivery,
+        stamp: ChainStamp,
+        now: u64,
+        options: &RouterOptions,
+    ) -> Admission {
+        self.route_for(target, delivery, stamp, now, options, None)
+    }
+
+    /// Routes `delivery` as [`Self::route`] does. Mail for a generated name
+    /// whose session is not live queues only when `session` held it last.
+    fn route_for(
+        &mut self,
+        target: &str,
         mut delivery: Delivery,
         stamp: ChainStamp,
         now: u64,
         options: &RouterOptions,
+        session: Option<SessionId>,
     ) -> Admission {
         let message_id = delivery.message_id.clone();
         let answer =
@@ -2583,7 +2648,13 @@ impl<S: MailStore> RouterState<S> {
             return answer(STATUS_REFUSED, INVALID_HANDLE);
         };
         self.expire(now);
-        match self.queue(&alias, agent.as_ref(), delivery, &stamp, now, options) {
+        match self.queue(
+            (&alias, agent.as_ref()),
+            delivery,
+            &stamp,
+            (now, session),
+            options,
+        ) {
             Ok(Some(_)) if self.paused => answer(STATUS_QUEUED, MAIL_PAUSED),
             Ok(Some((pin, row))) => {
                 let (waiting, waiter) = flume::bounded(1);
@@ -2603,14 +2674,16 @@ impl<S: MailStore> RouterState<S> {
     }
 
     /// Queues `delivery` for `alias`'s agent, or finds it queued by an
-    /// earlier attempt. `None` when no machine ever showed the alias.
+    /// earlier attempt. `None` when no machine ever showed the alias, or
+    /// when Caudra generated it and no session holds it live: such a name
+    /// keeps mail only for commissions and for `session`, when it held the
+    /// name last, so a guessed name never queues.
     fn queue(
         &mut self,
-        alias: &str,
-        agent: Option<&AgentId>,
+        (alias, agent): (&str, Option<&AgentId>),
         delivery: Delivery,
         stamp: &ChainStamp,
-        now: u64,
+        (now, session): (u64, Option<SessionId>),
         options: &RouterOptions,
     ) -> Result<Option<(AgentPin, i64)>, QueueRefusal> {
         let sender_route = delivery.sender.route.target();
@@ -2630,6 +2703,14 @@ impl<S: MailStore> RouterState<S> {
             .map_err(QueueRefusal::Store)?
         {
             return Ok(Some((pin, row)));
+        }
+        if pin.generated
+            && delivery.commission.is_none()
+            && self.holder(&pin).is_none()
+            && (session.is_none()
+                || self.store.holder(&pin.agent).map_err(QueueRefusal::Store)? != session)
+        {
+            return Ok(None);
         }
         self.check_hops(Some(&pin.agent), stamp)?;
         self.check_send(
@@ -2840,12 +2921,12 @@ mod tests {
     use super::directory::directory_frame;
     use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
-        ALIAS_HELD, AgentPin, CHAIN_STOPPED, ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME,
-        HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory, INVALID_CAUSE, MAIL_RETENTION,
-        MAX_AGENT_MAIL, MAX_DIRECTORY, MAX_HUB_MAIL, MailConnection, MailCounts, MailRouter,
-        MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED, NewMail, QUEUED_AT_HUB,
-        QueuedMail, RECIPIENT_BACKLOG, REQUEST_CONFLICT, REQUEST_IN_FLIGHT, RouterOptions,
-        SqliteMailStore, root,
+        ALIAS_HELD, ALIAS_KEPT_FOR_HOLDER, Admission, AgentPin, CHAIN_STOPPED, ExternalSender,
+        HELLO_FIRST, HOP_LIMIT, HUB_FRAME, HUB_FULL, HUB_RATE_LIMITED, HUB_STORE, HubHistory,
+        INVALID_CAUSE, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_DIRECTORY, MAX_HUB_MAIL, MailConnection,
+        MailCounts, MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER, NOT_ATTESTED,
+        NewMail, QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG, REQUEST_CONFLICT, REQUEST_IN_FLIGHT,
+        RouterOptions, SqliteMailStore, root,
     };
     use super::{
         AdmissionRefusal, AdmissionRequest, Budgets, MAIL_PAUSED, NODE_RATE_LIMITED,
@@ -3111,6 +3192,12 @@ mod tests {
         fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String> {
             self.store.touch(agent, seen_ms)
         }
+        fn holder(&mut self, agent: &AgentId) -> Result<Option<SessionId>, String> {
+            self.store.holder(agent)
+        }
+        fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String> {
+            self.store.hold(agent, session)
+        }
         fn prune(&mut self, seen_before_ms: u64) -> Result<usize, String> {
             self.store.prune(seen_before_ms)
         }
@@ -3269,6 +3356,7 @@ mod tests {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         }
     }
 
@@ -3304,6 +3392,19 @@ mod tests {
             linked.receive(MailFrame::Hello { host });
             assert!(matches!(linked.next(), MailFrame::Welcome { node, .. } if node == id));
             linked.roster(handle);
+            linked
+        }
+
+        /// Links the instance whose one session at `route` answers to
+        /// `handle`, a name Caudra derived for it.
+        fn link_derived(hub: &Hub<S>, id: &str, route: Route, handle: &str) -> Self {
+            let linked = Self::link_as(hub, id, route, None);
+            linked.receive(MailFrame::Roster {
+                peers: vec![PeerInfo {
+                    derived: true,
+                    ..peer(&linked.route, Some(handle))
+                }],
+            });
             linked
         }
 
@@ -3445,6 +3546,14 @@ mod tests {
 
     fn reason(receipt: &SendReceipt) -> (&str, Option<&str>) {
         (receipt.status.as_str(), receipt.reason.as_deref())
+    }
+
+    fn reason_of(receipt: &PublishReceipt) -> Vec<(&str, Option<&str>)> {
+        receipt
+            .recipients
+            .iter()
+            .map(|recipient| (recipient.status.as_str(), recipient.reason.as_deref()))
+            .collect()
     }
 
     #[test]
@@ -4115,6 +4224,7 @@ mod tests {
             node: node(HUB),
             hold,
             app: false,
+            quiet: false,
         };
         let router = hub.router.clone();
         let admitted = smol::spawn(async move {
@@ -4164,6 +4274,7 @@ mod tests {
             to: handle_address(ALIAS),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         });
         assert_eq!(answer, CommandAnswer::refused(NO_HUB_HISTORY));
     }
@@ -4179,6 +4290,7 @@ mod tests {
             to: handle_address(ALIAS),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }));
         assert_eq!(
             receipt
@@ -4217,6 +4329,7 @@ mod tests {
             saved_name: saved_name.map(str::to_owned),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }
     }
 
@@ -4292,6 +4405,7 @@ mod tests {
             topic: TOPIC.into(),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }));
         assert_eq!(receipt.queued.len(), 1);
         let CommandAnswer::Work { items } = client.command(MailCommand::Work {
@@ -4327,6 +4441,109 @@ mod tests {
         let (id, received) = back.delivered();
         back.answer(id, &received);
         assert_eq!(reason(&sender.sent()), (STATUS_QUEUED, None));
+    }
+
+    #[test]
+    fn mail_to_a_generated_name_no_live_session_holds_is_refused() {
+        let hub = Hub::default();
+        drop(Node::link_derived(
+            &hub,
+            NODE,
+            route(&token().unwrap()),
+            ALIAS,
+        ));
+        let mut sender = Node::link(&hub, OTHER_NODE, None);
+        sender.send(&handle_address(ALIAS), delivery(&sender.route));
+        assert_eq!(
+            reason(&sender.sent()),
+            (STATUS_REFUSED, Some(UNKNOWN_HANDLE))
+        );
+    }
+
+    #[test]
+    fn commission_mail_to_a_generated_name_waits_for_its_session() {
+        let hub = Hub::default();
+        let at = route(&token().unwrap());
+        drop(Node::link_derived(&hub, NODE, at.clone(), ALIAS));
+        let mut outcome = delivery(&at);
+        outcome.commission = Some(CommissionTag {
+            id: CommissionId::generate(),
+            deadline_ms: None,
+            outcome: None,
+            report: None,
+            approved: true,
+            finish: None,
+            guidance: None,
+        });
+        let stamp = root(&outcome);
+        let now = hub.clock.load(Ordering::Relaxed);
+        let admission = lock(&hub.router.0.state).route(
+            &handle_address(ALIAS),
+            outcome,
+            stamp,
+            now,
+            &hub.router.0.options,
+        );
+        assert!(matches!(admission, Admission::Queued { .. }));
+    }
+
+    #[test_case(true; "mail_waits_for_the_session_that_held_it")]
+    #[test_case(false; "without_mail_it_passes")]
+    fn a_generated_name_passes_to_another_session_only_without_mail(waiting: bool) {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let at = route(&token().unwrap());
+        drop(Node::link_derived(&hub, NODE, at.clone(), ALIAS));
+        let client = Node::link(&hub, OTHER_NODE, None);
+        if waiting {
+            let receipt = receipt_of(client.command(to_session(at.session, Some(ALIAS))));
+            assert_eq!(reason_of(&receipt), [(STATUS_QUEUED, Some(QUEUED_AT_HUB))]);
+        }
+
+        let newcomer = Node::link_derived(&hub, NODE, route(&token().unwrap()), ALIAS);
+        if waiting {
+            assert!(matches!(
+                newcomer.next(),
+                MailFrame::Conflict { handle, holder, .. }
+                    if handle == ALIAS && holder == ALIAS_KEPT_FOR_HOLDER
+            ));
+        }
+        let held = (!waiting).then(|| ALIAS.to_owned());
+        assert!(
+            newcomer
+                .handles()
+                .contains(&(newcomer.route.target(), held))
+        );
+        if !waiting {
+            return;
+        }
+        drop(newcomer);
+        let back = Node::link_derived(&hub, NODE, at, ALIAS);
+        let (id, received) = back.delivered();
+        assert_eq!(received.text, TEXT);
+        back.answer(id, &received);
+    }
+
+    #[test]
+    fn a_command_to_an_offline_session_skips_a_name_another_session_held_since() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let at = route(&token().unwrap());
+        drop(Node::link_derived(&hub, NODE, at.clone(), ALIAS));
+        drop(Node::link_derived(
+            &hub,
+            NODE,
+            route(&token().unwrap()),
+            ALIAS,
+        ));
+        let client = Node::link(&hub, OTHER_NODE, None);
+
+        let receipt = receipt_of(client.command(to_session(at.session, Some(ALIAS))));
+
+        assert_eq!(
+            reason_of(&receipt),
+            [(STATUS_REFUSED, Some(UNKNOWN_HANDLE))]
+        );
     }
 
     #[test]
@@ -5159,6 +5376,7 @@ mod tests {
             node: node(HUB),
             hold,
             app: false,
+            quiet: false,
         };
         smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT, None)).unwrap();
         let log = MessageLog::open(
@@ -5709,6 +5927,7 @@ mod tests {
             node: node(HUB),
             hold: false,
             app: false,
+            quiet: false,
         };
 
         let receipt = smol::block_on(hub.router.admit_external(
@@ -5854,6 +6073,7 @@ mod tests {
                 to: handle_address(ALIAS),
                 text: TEXT.into(),
                 key: Some(RETRY_KEY.into()),
+                quiet: false,
             }) {
                 CommandAnswer::Receipt { receipt, replay } => (receipt.message_id, replay),
                 answer => panic!("expected a receipt, got {answer:?}"),

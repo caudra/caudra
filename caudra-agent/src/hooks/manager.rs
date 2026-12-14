@@ -6681,6 +6681,7 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                         &target,
                         QUESTION,
                         None,
+                        false,
                         RequestIdentity::call(QUESTION_REQUEST),
                     )
                     .await

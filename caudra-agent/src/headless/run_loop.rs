@@ -8153,13 +8153,23 @@ mod tests {
     const PEER_QUEUED: &str = "queued";
 
     #[cfg(unix)]
+    const PEER_DELIVERED: &str = "delivered";
+
+    #[cfg(unix)]
     const PEER_WOKEN_ONCE: &str = "a peer message must wake an idle session once";
 
     /// A peer message to an idle session starts one run, which reaches the model once, and
-    /// the next prompt's run carries it as history alone.
+    /// the next prompt's run carries it as history alone. A quiet one starts no run and never
+    /// reaches the model.
     #[cfg(unix)]
-    #[test]
-    fn a_peer_message_wakes_an_idle_session_once() {
+    #[test_case(false, PEER_QUEUED, &[true, false], &[1, 1]; "wakes_once")]
+    #[test_case(true, PEER_DELIVERED, &[false], &[0]; "quiet_never_wakes")]
+    fn a_peer_message_wakes_an_idle_session_once(
+        quiet: bool,
+        status: &str,
+        automatic: &[bool],
+        mentioned: &[usize],
+    ) {
         smol::block_on(async {
             let directory = tempfile::Builder::new()
                 .permissions(Permissions::from_mode(PEER_DIRECTORY_MODE))
@@ -8197,24 +8207,32 @@ mod tests {
                 .expect(PEER_WOKEN_ONCE)
                 .target;
             let receipt = sender
-                .send_named(&target, PEERED, None, RequestIdentity::call(PEER_REQUEST))
+                .send_named(
+                    &target,
+                    PEERED,
+                    None,
+                    quiet,
+                    RequestIdentity::call(PEER_REQUEST),
+                )
                 .await
                 .unwrap();
-            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            if !quiet {
+                within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            }
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
             let runs: Vec<_> = handle.run_rx.try_iter().map(|run| run.automatic).collect();
             shutdown_interactive(handle).await;
 
-            assert_eq!(receipt.status, PEER_QUEUED, "{PEER_WOKEN_ONCE}");
-            assert_eq!(runs, [true, false], "{PEER_WOKEN_ONCE}");
+            assert_eq!(receipt.status, status, "{PEER_WOKEN_ONCE}");
+            assert_eq!(runs, automatic, "{PEER_WOKEN_ONCE}");
             let requests = session.provider.requests.lock().unwrap();
             assert_eq!(
                 requests
                     .iter()
                     .map(|request| mentions(request, PEERED))
                     .collect::<Vec<_>>(),
-                [1, 1],
+                mentioned,
                 "{PEER_WOKEN_ONCE}"
             );
         });
@@ -14695,7 +14713,13 @@ mod tests {
                 .expect(PICKED_AS_PEER)
                 .target;
             sender
-                .send_named(&target, PEERED, None, RequestIdentity::call(PEER_REQUEST))
+                .send_named(
+                    &target,
+                    PEERED,
+                    None,
+                    false,
+                    RequestIdentity::call(PEER_REQUEST),
+                )
                 .await
                 .unwrap();
             within(TURN_NEVER_ENDED, held.recv_async()).await.unwrap();

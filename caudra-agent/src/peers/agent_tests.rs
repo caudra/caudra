@@ -124,6 +124,7 @@ impl Receiver {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         }
     }
 

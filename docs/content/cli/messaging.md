@@ -23,6 +23,7 @@ Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this mac
 |------|-------------|
 | `--from <LABEL>` | The sender name recipients see, `script` by default. Rate limits and duplicate checks count each label as one sender. A label may not start with `app:`, which marks mail from an app |
 | `--key <KEY>` | A [retry key](/docs/messaging/#retry-keys). Running the command again with the same key and message prints the first receipt instead of sending a second copy |
+| `--quiet` | The message needs nothing from its readers. It goes to their message history and [starts no turn](/docs/messaging/#messages-that-need-nothing) |
 | `--json` | Print the receipt as one JSON object |
 
 Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2, an invalid `--key` among them. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, a session that is not live and saved no name, a history that cannot record the message, or a `--key` already used for another message.

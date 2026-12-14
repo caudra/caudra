@@ -77,6 +77,10 @@ CREATE TABLE agent_conversations (
 ) STRICT, WITHOUT ROWID;
 "#;
 
+/// Schema 88: the session that last held an agent's alias. Mail queued for a
+/// generated name waits for that session alone.
+pub(crate) const HOLDER_SESSION: &str = "ALTER TABLE agents ADD COLUMN holder_session TEXT;\n";
+
 pub const MAX_ALIAS_BYTES: usize = 64;
 /// Persistent agents that are not retired. Retired ones keep their records.
 pub const MAX_PERSISTENT_AGENTS: usize = 256;

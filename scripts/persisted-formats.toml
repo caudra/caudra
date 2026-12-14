@@ -285,6 +285,8 @@ const = "MAIL_VERSION"
 # welcome's `control`, which says whether the hub grants `mail:control`. It
 # also adds the `send_to_session` script command, which names a session by its
 # id and the messaging name it saved.
+# v8 adds `quiet` to deliveries and to script sends, publications and
+# broadcasts, for a message that needs nothing and starts no turn.
 kind = "protocol"
 
 [[tracked]]
@@ -622,6 +624,11 @@ reason = "The caudra.db schema version whose step renames the provider account t
 path = "caudra-storage/src/sessions/database.rs"
 const = "ENDPOINT_USAGE_VERSION"
 reason = "The caudra.db schema version whose step files each named endpoint's spend under its class, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "AGENT_HOLDER_VERSION"
+reason = "The caudra.db schema version whose step records the session holding each agent's alias, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-serve/src/link/wake.rs"

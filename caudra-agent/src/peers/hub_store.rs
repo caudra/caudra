@@ -5,7 +5,7 @@ use caudra_storage::agents::{
     Agent, AgentError, AgentRegistry, ConversationBinding, Resolution, Revision,
 };
 use caudra_storage::chains::{Chain, Chains, Charge, LinkRecipient, MailLink, Spend, SpendReport};
-use caudra_storage::id::MailTokenId;
+use caudra_storage::id::{MailTokenId, SessionId};
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::mail_ingress::IngressTokens;
 use caudra_storage::{StateDir, id::AgentId, mail};
@@ -123,6 +123,16 @@ impl MailStore for SqliteMailStore {
     fn touch(&mut self, agent: &AgentId, seen_ms: u64) -> Result<(), String> {
         self.queue
             .touch(agent, seen_ms)
+            .map_err(|error| error.to_string())
+    }
+
+    fn holder(&mut self, agent: &AgentId) -> Result<Option<SessionId>, String> {
+        self.queue.holder(agent).map_err(|error| error.to_string())
+    }
+
+    fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String> {
+        self.queue
+            .hold(agent, session)
             .map_err(|error| error.to_string())
     }
 
@@ -302,10 +312,11 @@ impl MailStore for SqliteMailStore {
 #[cfg(test)]
 mod tests {
     use crate::peers::mail::SettlementToken;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{AgentId, SessionId};
     use caudra_storage::mail::{
         Admission, AdmissionStatus, InboxKind, InboxQuery, OutcomeKind, Settlement,
     };
-    use caudra_storage::{StateDir, id::AgentId};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -621,6 +632,19 @@ mod tests {
             store.prune(NOW + 1).unwrap(),
             usize::from(generated && queued)
         );
+    }
+
+    #[test_case(false; "memory")]
+    #[test_case(true; "sqlite")]
+    fn a_pin_keeps_the_session_that_held_it_last(sqlite: bool) {
+        let (_temp, mut store) = store(sqlite);
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        assert_eq!(store.holder(&pin.agent).unwrap(), None);
+        let (first, last) = (SessionId::generate(), SessionId::generate());
+        store.hold(&pin.agent, first).unwrap();
+        store.hold(&pin.agent, last).unwrap();
+        assert_eq!(store.holder(&pin.agent).unwrap(), Some(last));
     }
 
     #[test_case(AdmissionStatus::Queued; "queued")]

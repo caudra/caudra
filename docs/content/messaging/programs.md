@@ -19,7 +19,7 @@ The `--from` label names the sender, `script` by default. Recipients see the mes
 
 The [message history](/docs/messaging/#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
-Under the `auto` [inbound policy](/docs/messaging/#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`.
+Under the `auto` [inbound policy](/docs/messaging/#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. A message that only records an event, such as a heartbeat, can pass `--quiet` so that it goes to the message history and starts [no turn](/docs/messaging/#messages-that-need-nothing).
 
 ### Notify the session that started a script
 
@@ -31,7 +31,7 @@ tmux new-session -d "make release; caudra message send --to-session $CAUDRA_SESS
 
 The tmux server runs the command with its own environment, which may not hold `CAUDRA_SESSION_ID`. The double quotes expand the variable when you start the command, and the escaped `\$?` expands when the command runs.
 
-The message reaches the session under the messaging name it holds when the message goes out, so a rename does not break it. While no copy of the session is live, the message queues at the hub under the name the session saved, and the session receives it when you resume it. If the session is not live and saved no name, the command fails. An agent finds its own id and messaging name in the `self` entry of `messaging.sessions()`.
+The message reaches the session under the messaging name it holds when the message goes out, so a rename does not break it. While no copy of the session is live, the message queues at the hub under the name the session saved, and the session receives it when you resume it. If the session is not live and saved no name, or another session has held that name since, the command fails. An agent finds its own id and messaging name in the `self` entry of `messaging.sessions()`, so a test message is never needed. A script that sends with `--to` to a derived name instead fails while no session holds that name.
 
 The notice is a script message, so the session's inbound policy applies as described above. Set the policy to `accept` when the notice must start a turn.
 
@@ -62,10 +62,11 @@ curl http://localhost:22837/mail/send \
 | `request_id` | A [retry key](/docs/messaging/#retry-keys), new for each message the token sends |
 | `timestamp_ms` | When the request was made, in Unix milliseconds, within 5 minutes of the hub's clock |
 | `label` | Optional. The sender name recipients see instead of the token's label, under the same rules as `--from` |
+| `quiet` | Optional. `true` files the message in the recipients' message history without starting a turn, as `--quiet` does |
 
 The hub refuses any other field, and a body over 40 KiB. It answers an admitted request with the receipt as JSON: `message_id`, and `recipients` with each one's [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). A send to a name whose session is not linked waits at the hub, as any other send does. A publication reaches the live sessions subscribed to the topic and queues work for its [consumer groups](/docs/messaging/topics/#consumer-groups).
 
-A retry with the same `request_id` and the same `alias` or `topic`, `text`, and `label` within 24 hours gets the first receipt, even after the hub restarts, and sends again only as [Retry keys](/docs/messaging/#retry-keys) describes. The next retry recovers a request that a crash left unfinished and never sends it twice. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
+A retry with the same `request_id` and the same `alias` or `topic`, `text`, `label`, and `quiet` within 24 hours gets the first receipt, even after the hub restarts, and sends again only as [Retry keys](/docs/messaging/#retry-keys) describes. The next retry recovers a request that a crash left unfinished and never sends it twice. A retry may carry a new `timestamp_ms` and signature. Each new request counts against the token's limits: 60 requests a minute, 1,000 messages a day, and 32 MiB of text a day by default. `caudra message tokens change` sets other limits, and `--daily-usd` caps what the agent turns the token's messages start may spend in a UTC day.
 
 Recipients see the message as coming from `<label> (webhook)`, with no reply target. A token made with `--policy hold`, the default, has every message held for review. With `--policy accept`, the recipient's [inbound policy](/docs/messaging/#inbound-policy-and-screening) decides, and `auto` delivers it only once [content screening](/docs/permissions/#screening-received-messages) finds it clean, as it does a script's message. With `--signed`, each request also needs an `X-Caudra-Signature: sha256=<hex>` header, the HMAC-SHA256 of the raw body under the token's signing key. Signed tokens need a hub on Linux or macOS. The hub refuses a request whose `Origin` header names a site it does not admit, so a web page elsewhere cannot post.
 

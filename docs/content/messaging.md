@@ -41,7 +41,7 @@ A process that links to several hubs sends its mail through one of them: the hub
 
 The hub names the machine each message comes from by the keys of its link, never by what the sender claims. The transcript, the peer manager, and the model show that machine's name for a message from another machine. Under the `auto` [inbound policy](#inbound-policy-and-screening), a session on another machine reaches you as one on this machine does.
 
-A message to a [messaging name](#messaging-names) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. The hub keeps such messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
+A message to a [chosen messaging name](#messaging-names) or a [persistent agent](#persistent-agents) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. A derived name reaches only the live session that holds it, so the hub refuses other mail to it with `No live session has this messaging name`. Two kinds of mail to a derived name still wait for its session: a [commission](/docs/messaging/commissions/) outcome, and a [message to a session id](/docs/messaging/programs/#notify-the-session-that-started-a-script). The hub keeps queued messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
 
 The hub is the only way sessions reach each other, so two sessions on one machine message through it too. Discovery lists the sessions linked to the hub that take messages.
 
@@ -57,7 +57,7 @@ Caudra derives a name from what the session is about:
 2. After its first run under a real title, the session takes a name from that title once, such as `@peer_fix-login-bug` for "Fix the login bug". Filler words drop out, and the name keeps at most 24 characters of the title.
 3. The session saves that name and keeps it. `/rename` and later titles change only the title, and a resumed session answers to the same name.
 
-When another session already holds a derived name, the session adds a number, such as `@peer_fix-login-bug-2`. This also happens when a session on another machine holds the name at the hub. A title and a worktree that spell nothing usable give a three-word name from the session id, such as `@peer_calm-proud-otter`. A fork derives a name from its own title.
+When another session already holds a derived name, the session adds a number, such as `@peer_fix-login-bug-2`. This also happens when a session on another machine holds the name at the hub, and while mail waits at the hub for the session that held the name before. A title and a worktree that spell nothing usable give a three-word name from the session id, such as `@peer_calm-proud-otter`. A fork derives a name from its own title.
 
 Start a TUI session with `--name` to choose its name:
 
@@ -135,11 +135,11 @@ Press `p` outside filter editing to open This session. It shows the messaging na
 
 You can also ask the agent to find a session and send it a message. It calls the `messaging` module from the [`code`](/docs/code/#modules) tool: `messaging.sessions()` for discovery and `messaging.send` for delivery. It reaches many sessions at once through [topics and broadcasts](/docs/messaging/topics/#topics-and-broadcasts), and reads earlier topic messages from the [message history](#message-history). Discovery cards show session labels, [messaging names](#messaging-names), subscriptions, workspaces, and availability, without transcript previews. A title is not a unique address.
 
-Agents address a session by the messaging name that discovery and incoming messages show. A peer without a name, such as a session from an older Caudra build, gets a word-based target instead. That target belongs to your current live registration and is never reassigned to a replacement peer, so discover again after restarting or replacing your session. Message names use generated words after a `pmsg_` prefix, such as `pmsg_quiet-amber-otter`, including the names shown by `/messages` for approval or rejection.
+Agents address a session by the messaging name that discovery and incoming messages show. An agent learns its own name from the `self` entry of `messaging.sessions()` and never sends a message to find a name or to test delivery. A peer without a name, such as a session from an older Caudra build, gets a word-based target instead. That target belongs to your current live registration and is never reassigned to a replacement peer, so discover again after restarting or replacing your session. Message names use generated words after a `pmsg_` prefix, such as `pmsg_quiet-amber-otter`, including the names shown by `/messages` for approval or rejection.
 
 A live session remembers up to 4,096 word-based targets and 3,072 message names. Beyond that, it forgets the least recently used ones, except those cited by messages still in its inbox. A forgotten target or message name is refused as unknown and is never given to another session or message. Discover the session again, or send without replying to the old message.
 
-Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn. They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
+Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn, unless they [need nothing](#messages-that-need-nothing). They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
 
 Caudra presents an accepted message to the agent as a request from its sender. The agent is asked to answer it, or to do the work it asks for within its own mode and permissions, unless that conflicts with your instructions. It replies to a session with `messaging.send`. A script cannot receive replies, so the agent answers a script's message in its own response. Topic and broadcast messages get a reply only when the sender asks for one, and the agent is told to skip replies that only acknowledge or thank. The transcript shows each received message as a card with its sender, audience, and message name above the literal text. [Agent messages](/docs/permissions/#cross-session-messages) lists what a message cannot do.
 
@@ -161,6 +161,15 @@ Each receiving session decides what it does with a message through its inbound p
 | `refuse` | Is refused |
 
 With a decision endpoint and `content_screening` on, the receiving machine screens every message before its session sees it: direct and topic messages, commission requests, reports, outcomes, and guidance from a requester, and group work. Under `enforce`, a message that screening flags or could not check in full waits for your review whatever the policy. [Agent messages](/docs/permissions/#cross-session-messages) and [Screening received messages](/docs/permissions/#screening-received-messages) give the full rules and the trust each policy assumes.
+
+### Messages that need nothing
+
+A message that needs nothing from its reader goes to the [message history](#message-history) and starts no turn. It never enters the transcript. Hooks still see it, and the Messages view, the web UI, and `caudra message log` show it. Its sender's receipt reads `delivered`, with the reason `Filed in message history without a turn, because it asked for nothing`. A message counts as needing nothing in two cases:
+
+- Its sender marks it quiet: `messaging.send` or `messaging.publish` with `quiet: true`, `caudra message --quiet`, or `"quiet": true` in a [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) request.
+- It comes from a script, a webhook, or an app, carries no commission, and [content screening](/docs/permissions/#screening-received-messages) under `advise` or `enforce` judges that it needs nothing, as with a delivery test or a greeting. A report of a result, a failure, or a finished job still starts a turn. Without a verdict, such as with no decision endpoint or when screening fails, the message arrives as any other.
+
+A message that waits for review starts a turn once you approve it, even a quiet one.
 
 ## Topics and broadcasts
 
