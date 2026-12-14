@@ -2334,6 +2334,23 @@ impl MessagesPanel {
         self.mark_card_dirty(tool_id);
     }
 
+    /// What the subagent behind task `tool_id` added to the result it is
+    /// returning through call `call_id`, drawn under its activity once per
+    /// frame like a live body.
+    pub fn task_result_delta(&mut self, tool_id: &str, call_id: &str, body: &str) {
+        if !self.tool_in_progress(tool_id) {
+            return;
+        }
+        let Some(progress) = self
+            .find_tool_msg_mut(tool_id)
+            .and_then(|msg| msg.progress.as_mut())
+        else {
+            return;
+        };
+        progress.stream_result(call_id, body);
+        self.mark_card_dirty(tool_id);
+    }
+
     /// Owes `tool_id` a redraw at the next frame. The message itself is always
     /// written as the event lands; only the lines derived from it wait, so
     /// everything that reads the transcript still sees the latest state.

@@ -6,12 +6,14 @@ import { DeferredBody } from "#web/chat/deferred-output"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
 import { LiveOutput, NotApplied, Unstarted } from "#web/chat/tools/bodies/kit"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { OutputBody } from "#web/chat/tools/bodies/output"
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { CallOutputBox, type OutputBoxHold } from "#web/chat/tools/output-box"
 import { boxesOutput } from "@/chat/output-box"
 import { shownCommand, type Tier } from "@/chat/tools/model"
 import { COMMAND_LANGUAGE, PLAIN, SCRIPT_LANGUAGES, shownOf } from "@/chat/tools/output"
+import { returnedResult } from "@/chat/tools/output-schema"
 import { toolEntry } from "@/chat/tools/registry"
 import { LiveWindow } from "#web/chat/tools/window"
 import type { ToolItem } from "@/chat/types"
@@ -28,7 +30,9 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
   const entry = toolEntry(structured?.card?.family, call.toolName)
   const drafting = call.execution === "drafting"
   const command = shownCommand(call)
-  const shown = useMemo(() => shownOf(structured, entry.drafts), [structured, entry.drafts])
+  const result = returnedResult(call)
+  const preview = useMemo(() => shownOf(structured, entry.drafts), [structured, entry.drafts])
+  const shown = result && preview?.kind === "script" ? null : preview
   const ended = !isOpen(call.execution) && call.execution !== "unknown"
   const proposed = shown?.kind === "output" && shown.proposed
   const boxes = boxesOutput(call)
@@ -42,7 +46,7 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
       {box.held ? (
         <CallOutputBox ref={box.ref} item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
       ) : (
-        <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && call.content.length === 0}>
+        <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && !result && call.content.length === 0}>
           {shown?.kind === "deferred" ? (
             <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
           ) : shown?.kind === "output" ? (
@@ -62,6 +66,7 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
           ) : (
             call.content.map((content, index) => <ToolContent key={index} content={content} />)
           )}
+          {result && <JsonTree value={result} opened />}
         </LiveWindow>
       )}
     </CallDecisionContext>

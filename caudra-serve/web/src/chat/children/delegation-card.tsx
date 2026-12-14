@@ -1,8 +1,12 @@
-import { BotIcon, BrainIcon, MessagesSquareIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { BotIcon, BracesIcon, BrainIcon, MessagesSquareIcon, SquareIcon, type LucideIcon } from "lucide-react"
 import { memo, useContext, useMemo, useState, type ComponentProps, type ReactNode } from "react"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
+import { CodeBlock } from "#web/chat/code-block"
+import { Streaming } from "@/chat/streaming"
+import { JsonTree } from "#web/chat/tools/bodies/json-tree"
+import { outputSchemaOf, returningTail, schemaFields } from "@/chat/tools/output-schema"
 import { Markdown } from "#web/chat/markdown"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
@@ -33,7 +37,7 @@ import { openChildOf, returnedOf, useApp } from "@/store"
 import { childSessionOf } from "@/chat/children/session"
 import { ParentContext, useDelegatedAt, useParent, useStanding, useSubagent } from "./source"
 import { childEnding, DELEGATING_TOOL, type Standing } from "@/chat/children/standing"
-import { BRIEF, CHILD_DETAILS, earlierSteps, ENDINGS, OPEN_CONVERSATION, SUBAGENT } from "@/chat/children/words"
+import { BRIEF, CHILD_DETAILS, earlierSteps, ENDINGS, OPEN_CONVERSATION, OUTPUT_SCHEMA, returnsText, STRUCTURED, STRUCTURED_OUTPUT, SUBAGENT } from "@/chat/children/words"
 import "./children.css"
 
 /** How many of a child's latest steps its card lists; the rest it counts. */
@@ -42,6 +46,9 @@ export const SHOWN_STEPS = 6
 export const NESTED_DEPTH = 2
 /** Names the button that opened a child's conversation, for focus to return to. */
 export const OPENS_CHILD = "data-opens-child"
+/** How many of the latest lines of a result its card shows while the child writes it. */
+export const RETURNING_LINES = 8
+const JSON_LANGUAGE = "json"
 const NO_CALLS: readonly NestedCall[] = []
 
 /** A line of facts about a child or a task, leaving out the ones it does not know. */
@@ -312,10 +319,10 @@ export function OpenConversation({ sessionId, subagentId }: { sessionId: string;
   )
 }
 
-/** What a child's card folds under Details, `steps` after its brief and
- * `children` before what it runs on, unless its summary says that. A blocker
- * stays open above the fold. */
-export function ChildDetails({ subagent, steps, meta, children }: { subagent: Subagent; steps: ReactNode; meta: boolean; children?: ReactNode }) {
+/** What a child's card folds under Details, `steps` after its brief and the
+ * `schema` its result follows, and `children` before what it runs on, unless
+ * its summary says that. A blocker stays open above the fold. */
+export function ChildDetails({ subagent, schema, steps, meta, children }: { subagent: Subagent; schema?: Record<string, unknown> | null; steps: ReactNode; meta: boolean; children?: ReactNode }) {
   const blocked = subagent.state === "completed" && subagent.blocked === true
   return (
     <>
@@ -328,6 +335,13 @@ export function ChildDetails({ subagent, steps, meta, children }: { subagent: Su
             </Details>
           </div>
         )}
+        {schema && (
+          <div className="delegation-brief" data-testid="output-schema">
+            <Details title={OUTPUT_SCHEMA}>
+              <JsonTree value={schema} opened />
+            </Details>
+          </div>
+        )}
         {steps}
         {!blocked && <Ending subagent={subagent} />}
         {children}
@@ -337,16 +351,43 @@ export function ChildDetails({ subagent, steps, meta, children }: { subagent: Su
   )
 }
 
-/** What the child `subagentId` does now, while it works: what it says it does, else its latest call. */
-function useActivity(subagentId: string, subagent: Subagent | undefined): string | null {
-  const call = useParent((session) => {
+/** The latest call of the child `subagentId`. */
+function useLastCall(subagentId: string): ToolCallState | undefined {
+  return useParent((session) => {
     const shown = session?.childConversations[subagentId]?.shown
     const item = shown?.entities[historyOf(shown).lastCall ?? ""]
     return item?.type === "tool" ? item.call : undefined
   })
+}
+
+/** What the child does now, while it works: what it says it does, else its latest `call`. */
+function useActivity(call: ToolCallState | undefined, subagent: Subagent | undefined): string | null {
   const working = subagent === undefined || subagent.state === "working"
   const said = subagent?.activity
   return useMemo(() => (working ? said || (call === undefined ? null : stepText(call)) : null), [working, said, call])
+}
+
+/** The result the child's latest `call` returns, its last lines as they arrive, while that call is open. */
+function Returning({ call }: { call: ToolCallState | undefined }) {
+  const tail = call ? returningTail(call, RETURNING_LINES) : null
+  if (!tail) return null
+  return (
+    <div className="delegation-returning" data-testid="delegation-returning">
+      <Streaming value={call?.execution === "drafting"}>
+        <CodeBlock text={tail} language={JSON_LANGUAGE} />
+      </Streaming>
+    </div>
+  )
+}
+
+/** The badge of a child asked to return its result in a set shape. */
+function StructuredBadge() {
+  return (
+    <span className="tool-chip" data-chip={STRUCTURED} title={STRUCTURED_OUTPUT}>
+      <BracesIcon className="size-3" aria-hidden />
+      {STRUCTURED}
+    </span>
+  )
 }
 
 /** A child's summary line: what it does now, else what it runs on and used. */
@@ -373,11 +414,15 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
   const menu = useRowDetailsKey(details, !!item)
   const [said, say] = useState<string | null>(null)
   const { actions, confirm } = useChildMenu({ sessionId: parent?.sessionId, id: subagentId, kind: "subagent", active: working && !subagent?.stopping }, say)
-  const activity = useActivity(subagentId, subagent)
+  const lastCall = useLastCall(subagentId)
+  const activity = useActivity(lastCall, subagent)
+  const schema = item ? outputSchemaOf(item.call) : null
+  const fields = schema && schemaFields(schema)
   return (
     <ChildFrame {...(item ? menu.row : {})} ref={held} data-testid="delegation-card" data-tool={item?.call.toolName ?? undefined} data-status={item?.call.execution} data-state={subagent?.state ?? "working"} data-standing={standing.word} data-child={subagentId} aria-current={shown || undefined} tone={standing.tone} head={
       <>
         <CardTitle icon={BotIcon} kind={SUBAGENT} label={label} status={standing.word} tone={standingTone(standing, subagent?.state ?? "working")} live={standing.execution === "running"} />
+        {schema && <StructuredBadge />}
         {item && <DecisionChips decisions={headerDecisions(item)} />}
         {subagent && <ChildTime subagent={subagent} />}
         {item ? (
@@ -395,7 +440,9 @@ export const DelegationCard = memo(function DelegationCard({ subagentId, item }:
         )}
         {parent && <OpenConversation sessionId={parent.sessionId} subagentId={subagentId} />}
       </ChildSummary>
-      {subagent && <ChildDetails subagent={subagent} steps={<Steps subagentId={subagentId} depth={0} />} meta={activity !== null} />}
+      {working && <Returning call={lastCall} />}
+      {fields && <p className="delegation-returns font-mono" data-testid="delegation-returns">{returnsText(fields)}</p>}
+      {subagent && <ChildDetails subagent={subagent} schema={schema} steps={<Steps subagentId={subagentId} depth={0} />} meta={activity !== null} />}
       {confirm}
     </ChildFrame>
   )

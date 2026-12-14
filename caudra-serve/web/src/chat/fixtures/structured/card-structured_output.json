@@ -1,0 +1,17 @@
+{
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": false,
+    "live": "json",
+    "label": "Returning result",
+    "family": "structured_output",
+    "verbs": {
+      "plain": "Return result",
+      "present": "Returning result",
+      "past": "Returned result"
+    },
+    "window": false
+  }
+}

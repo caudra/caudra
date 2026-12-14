@@ -202,7 +202,7 @@ export const deferredOutputSchema = z.strictObject({ deferred: z.literal(true), 
 const verbsSchema = z.strictObject({ plain: z.string(), present: z.string(), past: z.string() })
 export const cardHintsSchema = z.strictObject({
   collapsed: z.boolean(), compact: z.boolean(), write: z.boolean(), row: z.boolean(),
-  live: z.enum(["script", "markdown"]).nullable(), label: z.string(),
+  live: z.enum(["script", "markdown", "json"]).nullable(), label: z.string(),
   family: z.string().nullable().optional(), verbs: verbsSchema.nullable().optional(), window: z.boolean().optional(),
 })
 export const toolStageSchema = z.enum(["drafting", "awaitingApproval"])

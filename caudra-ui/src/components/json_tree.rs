@@ -19,8 +19,8 @@ use crate::theme;
 /// The name the walk gives the value itself, which is the first node it meets.
 pub(crate) const ROOT: usize = 0;
 const INDENT: &str = "  ";
-const OPEN_MARK: &str = "\u{25be} ";
-const CLOSED_MARK: &str = "\u{25b8} ";
+pub(crate) const OPEN_MARK: &str = "\u{25be} ";
+pub(crate) const CLOSED_MARK: &str = "\u{25b8} ";
 const NO_MARK: &str = "  ";
 const OBJECT_OPEN: &str = "{";
 const OBJECT_CLOSE: &str = "}";

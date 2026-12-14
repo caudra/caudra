@@ -274,6 +274,20 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
     expect(render("shell", "succeeded")).not.toContain("data-has-action")
   })
 
+  /** The JSON viewer, or what stands in for it until it loads. */
+  const JSON_TREE = /Loading JSON…|json-leaf/
+  test.each<[string, Execution, unknown, boolean]>([
+    ["a result being written draws as JSON", "drafting", null, false],
+    ["a returned result draws as a tree", "succeeded", { answer: "42" }, true],
+  ])("%s on a card", (_, execution, rawInput, tree) => {
+    const structured: StructuredTool = { ...hintsOf("structured_output"), preview: { preview: null, size: null, body: '{\n  "answer": "4', roster: null, todos: null, patch: null, delegations: [], complete: false } }
+    const markup = renderToStaticMarkup(<ToolView item={{ type: "tool", key: `tool:returned:${execution}`, id: "returned", early: null, call: { ...BASE, toolName: "structured_output", execution, rawInput, structured } }} />)
+
+    expect(markup).toContain(`data-tier="card"`)
+    expect(markup.includes(`data-language="json"`)).toBe(!tree)
+    expect(JSON_TREE.test(markup)).toBe(tree)
+  })
+
   test("a running call draws a spinner and a settled one its glyph, in the same slot", () => {
     expect(render("shell", "running")).toContain('class="tool-spinner"')
     expect(render("shell", "succeeded")).not.toContain('class="tool-spinner"')

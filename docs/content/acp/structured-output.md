@@ -11,7 +11,7 @@ Opted-in clients receive these fields under `_meta.caudra` on `tool_call` and `t
 | --- | --- |
 | `output` | The structured tool result, such as `{"Diff":{"path":"a.rs","before":"old","after":"new","summary":"changed"}}`. The single outer key names the result variant. It is present when the tool supplies output, including a start preview and the final result. |
 | `preview` | Decoded argument previews with `preview`, `size`, `body`, `roster`, `todos`, `patch`, `delegations`, and `complete`. A null field means no change. `body` and delegation prompts append text. Rosters, todo lists, and patches replace their previous values. Caudra never includes raw argument fragments. |
-| `card` | `{collapsed, compact, write, row, live, label}`. `live` is `"script"`, `"markdown"`, or null. The other flags are booleans. The label names the current action. These hints use the TUI policy and the user's `ui.always_collapsed` settings, including read-only action entries. |
+| `card` | `{collapsed, compact, write, row, live, label}`. `live` is `"script"`, `"markdown"`, `"json"`, or null. The other flags are booleans. The label names the current action. These hints use the TUI policy and the user's `ui.always_collapsed` settings, including read-only action entries. |
 | `annotation` | The tool's annotation, or null to clear it. Shell start annotations include the ETA when available. |
 | `resultTokens` | On a finished call, the estimated number of tokens its result costs the context, the same number as the `~N tokens` the TUI card shows. Absent when the card shows no estimate. |
 | `structuredOnly` | `true` on an update that exists only to carry these fields. Clients without the capability never receive it. |

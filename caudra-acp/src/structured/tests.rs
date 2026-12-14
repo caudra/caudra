@@ -718,6 +718,7 @@ fn oversized_runtime_event_is_readable(_: ()) {
 #[test_case("task", ToolEffect::Mutating, true; "task")]
 #[test_case("memory", ToolEffect::ReadOnly, false; "memory_read")]
 #[test_case("view_image", ToolEffect::ReadOnly, false; "image")]
+#[test_case("structured_output", ToolEffect::ReadOnly, true; "returned_result")]
 fn structured_card_contract(tool: &str, effect: ToolEffect, drafting: bool) {
     transports(|wire| {
         let policy = CardPolicy::from(&UiConfig::default());

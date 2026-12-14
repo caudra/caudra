@@ -14,6 +14,10 @@ export const DELEGATING = "Delegating"
 export const SUBAGENT = "Subagent"
 export const BRIEF = "Brief"
 export const CHILD_DETAILS = "Details"
+/** The badge of a child asked to return its result in a shape, and what the badge says in full. */
+export const STRUCTURED = "structured"
+export const STRUCTURED_OUTPUT = "Structured output"
+export const OUTPUT_SCHEMA = "Output schema"
 /** What a child's Details call each phase that is not a call, as the TUI's
  * history does: while it is the one the child is in, then once it is done. */
 export const PHASE_WORDS = {
@@ -77,6 +81,11 @@ export function subagentOf(label: string): string {
 /** Who asked, where `label` or one of several children it started may have. */
 export function itOrSubagentOf(label: string): string {
   return `${label} or a subagent of it`
+}
+
+/** The fields a child's result carries, as `schemaFields` names them. */
+export function returnsText(fields: string): string {
+  return `returns ${fields}`
 }
 
 export function earlierSteps(count: number): string {
