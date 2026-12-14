@@ -29,6 +29,8 @@ use super::{MailRouter, MailStore, RouterState, root};
 pub const NO_HUB_HISTORY: &str =
     "This hub keeps no message history, so it takes no mail from outside a session";
 pub const NOT_BOUND_HOLDER: &str = "the session the app was bound to no longer holds";
+pub const SAVED_NAME_TAKEN: &str =
+    "Another session now holds the messaging name this session saved:";
 pub const SESSION_UNREACHABLE: &str = "No live session has this id and it saved no messaging name, so nothing can receive the message";
 /// The most messages or work items one command answers with.
 pub const MAX_COMMAND_ROWS: usize = 500;
@@ -84,6 +86,18 @@ pub struct ExternalSender {
     pub app: bool,
 }
 
+/// Which session an external message to a messaging name may reach.
+#[derive(Clone, Copy)]
+enum Bound<'a> {
+    /// The session holding the name, or the name's queue.
+    Any,
+    /// Only the session of this id while it holds the name; no queue keeps it.
+    Live(&'a str),
+    /// Only this session: live under the name, else from the queue of the
+    /// name it held last.
+    Saved(SessionId),
+}
+
 impl<S: MailStore> MailRouter<S> {
     /// Sends `text` from `sender` to the session holding `alias`, or queues
     /// it until one does. With `bound`, only the session of that id while it
@@ -96,6 +110,18 @@ impl<S: MailStore> MailRouter<S> {
         sender: &ExternalSender,
         alias: &str,
         bound: Option<&str>,
+        text: &str,
+        key: Option<String>,
+    ) -> Result<Answered<PublishReceipt>, String> {
+        let bound = bound.map_or(Bound::Any, Bound::Live);
+        self.admit_bound(sender, alias, bound, text, key).await
+    }
+
+    async fn admit_bound(
+        &self,
+        sender: &ExternalSender,
+        alias: &str,
+        bound: Bound<'_>,
         text: &str,
         key: Option<String>,
     ) -> Result<Answered<PublishReceipt>, String> {
@@ -149,18 +175,30 @@ impl<S: MailStore> MailRouter<S> {
         let (holder, frozen, node) = {
             let mut state = lock(&router.state);
             let holder = state.alias_holder(&handle);
-            let node = match (&bound, &holder) {
-                (Some(_), Some(peer)) => state.recipient_node(&peer.target),
+            let node = match (bound, &holder) {
+                (Bound::Live(_) | Bound::Saved(_), Some(peer)) => {
+                    state.recipient_node(&peer.target)
+                }
                 _ => state.recipient_node(&target),
             };
             (holder, state.qualified(&target), node)
         };
         let route = match (bound, &holder) {
-            (None, _) => target.clone(),
-            (Some(bound), Some(peer)) if peer.session_id.to_string() == bound => {
+            (Bound::Any, _) | (Bound::Saved(_), None) => target.clone(),
+            (Bound::Live(bound), Some(peer)) if peer.session_id.to_string() == bound => {
                 peer.target.clone()
             }
-            (Some(_), _) => return Err(format!("{NOT_BOUND_HOLDER} {}", handle_address(&handle))),
+            (Bound::Saved(session), Some(peer)) if peer.session_id == session => {
+                peer.target.clone()
+            }
+            (Bound::Saved(_), Some(_)) => {
+                return Err(format!("{SAVED_NAME_TAKEN} {}", handle_address(&handle)));
+            }
+            _ => return Err(format!("{NOT_BOUND_HOLDER} {}", handle_address(&handle))),
+        };
+        let saved = match bound {
+            Bound::Saved(session) => Some(session),
+            Bound::Any | Bound::Live(_) => None,
         };
         let destination = Destination {
             target: target.clone(),
@@ -227,7 +265,8 @@ impl<S: MailStore> MailRouter<S> {
             .map_err(|refusal| refusal.reason().to_owned())?;
         let (sender_route, message_id) =
             (delivery.sender.route.target(), delivery.message_id.clone());
-        let admission = lock(&router.state).route(&route, delivery, stamp, now, &router.options);
+        let admission =
+            lock(&router.state).route_for(&route, delivery, stamp, now, &router.options, saved);
         let sent = Arc::clone(router).settle(admission).await;
         history.history.receipt(
             sender_route,
@@ -342,7 +381,7 @@ impl<S: MailStore> MailRouter<S> {
                         .await?
                     }
                     (None, Some(name)) => {
-                        self.admit_external(&script(from), &name, None, &text, key)
+                        self.admit_bound(&script(from), &name, Bound::Saved(session), &text, key)
                             .await?
                     }
                     (None, None) => return Err(SESSION_UNREACHABLE.into()),
