@@ -619,7 +619,6 @@ fn an_endpoint_lent_without_its_key_stays_keyless() {
         base_url: EMBEDDING_URL.to_owned(),
         model: EMBEDDING_MODEL.to_owned(),
         dimensions: None,
-        api_key_env: None,
         api_key: None,
         allow_http: None,
         usage_provider: None,

@@ -2,7 +2,7 @@
 //! stand, which one it uses, the name a login lands under, and signing out.
 
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
@@ -477,16 +477,21 @@ fn login_name(
 
 /// Hidden at a terminal; read as a line otherwise, so a key can be piped in.
 pub(super) fn read_key(prompt: &str) -> Result<String> {
-    let key = if io::stdin().is_terminal() {
-        rpassword::prompt_password(prompt).context("read hidden API key")?
-    } else {
-        print!("{prompt}");
-        io::stdout().flush()?;
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        line
-    };
-    Ok(key.trim().to_owned())
+    if io::stdin().is_terminal() {
+        let key = rpassword::prompt_password(prompt).context("read hidden API key")?;
+        return Ok(key.trim().to_owned());
+    }
+    print!("{prompt}");
+    io::stdout().flush()?;
+    Ok(read_key_line(&mut io::stdin().lock())?)
+}
+
+/// One trimmed line, where input that has ended reads as an empty line,
+/// the same as Enter.
+fn read_key_line(input: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(line.trim().to_owned())
 }
 
 #[cfg(test)]
@@ -507,6 +512,7 @@ mod tests {
     const EMAIL: &str = "me@example.com";
     const MASKED: &str = "sk-…a1b2";
     const ENV_VAR: &str = "ANTHROPIC_API_KEY";
+    const KEY_LINE: &str = "sk-key";
 
     fn provider_account(name: &str, kind: ProviderAccountKind) -> ProviderAccountStatus {
         ProviderAccountStatus {
@@ -529,6 +535,21 @@ mod tests {
             left_percent: None,
             tightest_window: None,
         }
+    }
+
+    #[test_case(b"" ; "input_that_has_ended")]
+    #[test_case(b"\n" ; "an_empty_line")]
+    #[test_case(b"  \n" ; "a_blank_line")]
+    fn a_missing_key_reads_as_enter(input: &[u8]) {
+        assert_eq!(read_key_line(&mut &input[..]).unwrap(), "");
+    }
+
+    #[test]
+    fn a_key_line_reads_trimmed() {
+        assert_eq!(
+            read_key_line(&mut &b"  sk-key  \nmore\n"[..]).unwrap(),
+            KEY_LINE
+        );
     }
 
     fn pool(

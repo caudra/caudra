@@ -25,7 +25,7 @@ use caudra_config::providers::{
     ApiKeyState, BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, KeyEdit, ProviderDef, ProviderForm,
     ProviderSchema, ProviderTextError, ProvidersCheckError, ProvidersFile, ProvidersFileError,
     SetAside, all_builtins, custom_provider_slug, hub_defined, ignored_builtin_fields,
-    moves_origin, provider_schema, resolve_api_key_env, resolve_display_name,
+    moves_origin, provider_key_env, provider_schema, resolve_display_name,
 };
 use caudra_link::control::{
     MAX_HUB_PROVIDER_SLUG_CHARS, MAX_HUB_PROVIDER_URL_CHARS, REFUSED_SLUG, base_url_takes,
@@ -66,7 +66,6 @@ const SAVE_ATTEMPTS: usize = 3;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const DISPLAY_NAME_FIELD: &str = "display_name";
 const BASE_URL_FIELD: &str = "base_url";
-const API_KEY_ENV_FIELD: &str = "api_key_env";
 const DEFAULT_MODEL_FIELD: &str = "default_model";
 const MODEL_DEFAULTS_FIELD: &str = "model_defaults";
 const MODELS_FIELD: &str = "models";
@@ -581,7 +580,6 @@ fn references(def: &ProviderDef) -> Vec<&'static str> {
     [
         (DISPLAY_NAME_FIELD, &def.display_name),
         (BASE_URL_FIELD, &def.base_url),
-        (API_KEY_ENV_FIELD, &def.api_key_env),
         (DEFAULT_MODEL_FIELD, &def.default_model),
     ]
     .into_iter()
@@ -796,8 +794,8 @@ async fn save_text(
 /// Refuses moving `slug`'s base URL from `previous`'s to another origin
 /// while a key meant for the old one would follow it: the key written,
 /// which the save kept, or, unless `keep_elsewhere` lets them follow, a
-/// provider account saved for `slug` or the variable it reads a key from, which
-/// a built-in always has and a custom provider kept.
+/// provider account saved for `slug` or the variable it read a key from and
+/// still reads, a fallback included until `api_key = ""` turns it off.
 fn keys_stay(
     slug: &str,
     previous: Option<&ProviderDef>,
@@ -810,14 +808,17 @@ fn keys_stay(
     if !moves_origin(before, def.base_url.as_deref()) {
         return Ok(());
     }
-    let written_key = key_edit == KeyEdit::Kept && def.api_key.is_some();
-    let read_key = if built_in(slug) {
-        !resolve_api_key_env(slug, None).is_empty()
-    } else {
-        def.api_key_env.is_some()
-            && def.api_key_env.as_deref()
-                == previous.and_then(|previous| previous.api_key_env.as_deref())
+    let written_key = key_edit == KeyEdit::Kept
+        && def
+            .api_key
+            .as_ref()
+            .is_some_and(|api_key| !api_key.is_disabled() && api_key.env_name().is_none());
+    let read_before = match previous {
+        Some(previous) => provider_key_env(slug, Some(previous)),
+        None if built_in(slug) => provider_key_env(slug, None),
+        None => None,
     };
+    let read_key = read_before.is_some() && provider_key_env(slug, Some(def)) == read_before;
     let keys_elsewhere = !keep_elsewhere && (read_key || has_saved(state_dir, slug)?);
     if written_key || keys_elsewhere {
         Err(Refusal::KeyForOldOrigin {
@@ -1271,7 +1272,7 @@ mod tests {
 
     use caudra_config::config_file::CONFIG_FILE;
     use caudra_config::providers::{
-        HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT, RESERVED_KEYS,
+        HIDDEN_API_KEY, PROVIDERS_FILE, PROVIDERS_FORMAT, RESERVED_KEYS, custom_api_key_env,
     };
     use caudra_link::control::{
         MAX_HUB_EFFORT_VALUE_CHARS, MAX_HUB_EFFORT_VALUES, MAX_HUB_MODEL_ID_CHARS,
@@ -1304,7 +1305,6 @@ mod tests {
 display_name = "Custom (ninfer-4090)"
 protocol = "openai-responses"
 base_url = "http://127.0.0.1:8080/v1"
-api_key_env = "NINFER_4090_API_KEY"
 discover_models = true
 
 # Under model_defaults rather than a per-id entry so these survive the served
@@ -1348,7 +1348,7 @@ strategy = "drain"
     const NINFER_EFFORTS: [&str; 4] = ["none", "low", "medium", "xhigh"];
     const KEEP_CREDENTIALS_FIELD: &str = "keep_credentials_for_new_origin";
     const API_KEY_FIELD: &str = "api_key";
-    const KEY_ENV_LINE: &str = "api_key_env = \"NINFER_4090_API_KEY\"\n";
+    const KEYLESS_LINE: &str = "api_key = \"\"\n";
     const NEW_KEY: &str = "sk-new-key";
     const URL: &str = "http://127.0.0.1:8080/v1";
     const SAME_ORIGIN_URL: &str = "http://127.0.0.1:8080/v2";
@@ -1834,7 +1834,15 @@ strategy = "drain"
 
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         assert_eq!(body["slug"], RENAMED_SLUG);
-        assert_eq!(body["warnings"], json!([]));
+        assert_eq!(
+            body["warnings"],
+            json!([{
+                "kind": "env_name",
+                "from": custom_api_key_env(SLUG),
+                "to": custom_api_key_env(RENAMED_SLUG),
+                "set": false,
+            }])
+        );
         assert_eq!(
             reply.headers[ETAG],
             format!("\"{}\"", body[REVISION_FIELD].as_str().unwrap())
@@ -2111,7 +2119,7 @@ strategy = "drain"
     #[test_case(MOVED_URL, r#"{"keep_credentials_for_new_origin": true}"#, Some((true, false)) ; "keeping_the_written_key")]
     #[test_case(MOVED_URL, r#"{"api_key": "sk-new-key"}"#, Some((false, true)) ; "a_new_key_but_the_variable_kept")]
     #[test_case(MOVED_URL, r#"{"api_key": "sk-new-key", "keep_credentials_for_new_origin": true}"#, None ; "a_new_key_and_the_variable_allowed")]
-    #[test_case(MOVED_URL, r#"{"api_key": null, "api_key_env": null}"#, None ; "keyless")]
+    #[test_case(MOVED_URL, r#"{"api_key": null, "api_key_env": null}"#, Some((false, true)) ; "no_key_written_but_the_variable_kept")]
     #[test_case(SAME_ORIGIN_URL, "{}", None ; "another_path_at_the_same_origin")]
     fn a_base_url_at_another_origin_takes_a_key_only_when_told(
         base_url: &str,
@@ -2147,7 +2155,7 @@ strategy = "drain"
         if !own_config() {
             return;
         }
-        write_providers(&NINFER.replace(KEY_ENV_LINE, ""));
+        write_providers(&NINFER.replace(DISCOVER, &format!("{DISCOVER}{KEYLESS_LINE}")));
         let node = Node::start();
         save_key(&node.server.state_dir);
         let text = listed(&node.list(), SLUG)["toml"]
@@ -2176,7 +2184,7 @@ strategy = "drain"
         if !own_config() {
             return;
         }
-        write_providers(&keyed().replace(KEY_ENV_LINE, ""));
+        write_providers(&keyed());
         let before = written();
         let node = Node::start();
         let text = listed(&node.list(), SLUG)["toml"]
@@ -2185,10 +2193,19 @@ strategy = "drain"
             .replace(URL, MOVED_URL);
 
         let (kept, kept_body) = node.save_text(SLUG, &text);
-        let (given, _) = node.save_text(SLUG, &text.replace(HIDDEN_API_KEY, NEW_KEY));
+        let (given, _) = node.write(
+            Method::PUT,
+            &TEXT_PATH.replace("{slug}", SLUG),
+            Some(&node.revision()),
+            Some(json!({
+                "toml": text.replace(HIDDEN_API_KEY, NEW_KEY),
+                KEEP_CREDENTIALS_FIELD: true,
+            })),
+        );
 
         assert_refused(&kept, &kept_body, KEY_FOR_OLD_ORIGIN_KIND);
         assert_eq!(kept_body[WRITTEN_KEY_FIELD], true);
+        assert_eq!(kept_body[KEYS_ELSEWHERE_FIELD], true);
         assert_eq!(given.status, StatusCode::OK, "{}", given.body);
         assert_ne!(written(), before);
         assert!(!written().contains(KEY));

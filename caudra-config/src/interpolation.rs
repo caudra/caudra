@@ -162,9 +162,8 @@ pub fn from_str<T: DeserializeOwned>(text: &str, lookup: Lookup<'_>) -> Result<T
 }
 
 /// [`from_str`], except that a string under a key named in `deferred`, at any
-/// depth, stays as written when it is one whole reference, for its reader to
-/// resolve when it needs the value. A reference with text around it still
-/// expands.
+/// depth, stays as written when it holds a reference, for its reader to
+/// resolve when it needs the value. A malformed reference still fails.
 pub fn from_str_deferring<T: DeserializeOwned>(
     text: &str,
     lookup: Lookup<'_>,
@@ -340,12 +339,33 @@ fn expand_table(
 ) -> Result<(), InterpolationError> {
     table.iter_mut().try_for_each(|(key, value)| {
         if deferred.contains(&key.get_ref().as_ref())
-            && matches!(value.get_ref(), DeValue::String(string) if is_whole_reference(string))
+            && let DeValue::String(string) = value.get_ref()
+            && references(string).map_err(|fault| fault.at(line_of(text, value.span().start)))?
         {
             return Ok(());
         }
         expand_value(value, text, deferred, resolve)
     })
+}
+
+/// Whether `value` holds a reference that reading it would expand, one
+/// written `${...}` aside, without reading any. Fails on a malformed one.
+fn references(value: &str) -> Result<bool, Fault> {
+    let mut found = false;
+    substitute(value, Kind::ALL, &mut |reference| {
+        found = true;
+        if reference.kind == Kind::File {
+            substitute(reference.inner, &[Kind::Env], &mut |_| Ok(String::new()))?;
+        }
+        Ok(String::new())
+    })?;
+    Ok(found)
+}
+
+/// Whether `value` holds a well-formed reference that reading it would
+/// expand, so its value is not the text written.
+pub fn has_reference(value: &str) -> bool {
+    holds_reference(value) && references(value).unwrap_or(false)
 }
 
 fn expand_value(
@@ -691,7 +711,10 @@ mod tests {
 
     #[test_case("[a]\nkey = '{env:MISSING}'\n", "{env:MISSING}"; "variable")]
     #[test_case("[[a]]\nkey = '{file:missing}'\n", "{file:missing}"; "file_in_an_array_of_tables")]
-    fn deferred_whole_references_stay_as_written(source: &str, expected: &str) {
+    #[test_case("[a]\nkey = 'sk-{env:MISSING}'\n", "sk-{env:MISSING}"; "reference_inside_a_value")]
+    #[test_case("[a]\nkey = '{env:TOKEN}{file:missing}'\n", "{env:TOKEN}{file:missing}"; "two_references")]
+    #[test_case("[a]\nkey = 'x ${env:MISSING} {env:MISSING}'\n", "x ${env:MISSING} {env:MISSING}"; "an_escape_beside_a_reference")]
+    fn deferred_references_stay_as_written(source: &str, expected: &str) {
         let dir = global_dir("");
         let table = from_str_deferring::<Table>(
             source,
@@ -703,9 +726,9 @@ mod tests {
         assert!(rendered.contains(expected), "{rendered}");
     }
 
-    #[test_case("[a]\nkey = 'sk-{env:MISSING}'\n"; "reference_inside_a_value")]
     #[test_case("[a]\nother = '{env:MISSING}'\n"; "another_key")]
-    fn only_deferred_whole_references_wait(source: &str) {
+    #[test_case("[a]\nother = 'sk-{env:MISSING}'\n"; "another_key_inside_a_value")]
+    fn only_deferred_keys_wait(source: &str) {
         let dir = global_dir("");
         let error = from_str_deferring::<Table>(
             source,
@@ -720,6 +743,35 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test_case("[a]\nkey = 'sk-{env:}'\n", InterpolationError::MalformedEnv { line: 2 }; "empty_name")]
+    #[test_case("[a]\nkey = '{file:}'\n", InterpolationError::MalformedFile { line: 2 }; "empty_path")]
+    #[test_case("[a]\nkey = '{file:{env:}/key}'\n", InterpolationError::MalformedFile { line: 2 }; "malformed_variable_in_a_path")]
+    fn deferred_malformed_references_fail(source: &str, expected: InterpolationError) {
+        let dir = global_dir("");
+        let error = from_str_deferring::<Table>(
+            source,
+            Lookup::Global(&dir.path().join(CONFIG)),
+            &[DEFERRED],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&error, ConfigTextError::Reference(found) if *found == expected),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn deferred_escapes_alone_expand() {
+        let dir = global_dir("");
+        let table = from_str_deferring::<Table>(
+            "[a]\nkey = '${env:MISSING}'\n",
+            Lookup::Global(&dir.path().join(CONFIG)),
+            &[DEFERRED],
+        )
+        .unwrap();
+        assert_eq!(table["a"]["key"].as_str(), Some("${env:MISSING}"));
     }
 
     #[test]

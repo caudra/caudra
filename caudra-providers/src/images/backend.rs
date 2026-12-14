@@ -2,6 +2,7 @@
 //! backends reuse the chat providers' provider accounts where they can; a custom
 //! `[images.<name>]` endpoint has a key of its own or none.
 
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::global_env_value;
 use caudra_config::images::{
     IMAGE_BACKENDS, ImageBackendPreset, ImageCredential, ImageEndpoint as ConfiguredEndpoint,
@@ -56,15 +57,19 @@ impl ImageBackend {
     pub fn login_hint(&self) -> String {
         match self {
             Self::Preset(preset) => preset.login_hint.to_owned(),
-            Self::Custom(endpoint) => endpoint.api_key_env.as_ref().map_or_else(
-                || format!("run `caudra auth login --image {}`", endpoint.name),
-                |variable| {
-                    format!(
-                        "run `caudra auth login --image {}`, or set {variable}",
-                        endpoint.name
-                    )
-                },
-            ),
+            Self::Custom(endpoint) => endpoint
+                .api_key
+                .as_ref()
+                .and_then(ApiKeySetting::env_name)
+                .map_or_else(
+                    || format!("run `caudra auth login --image {}`", endpoint.name),
+                    |variable| {
+                        format!(
+                            "run `caudra auth login --image {}`, or set {variable}",
+                            endpoint.name
+                        )
+                    },
+                ),
         }
     }
 
@@ -136,10 +141,8 @@ impl ImageBackend {
             },
             Self::Custom(endpoint) => {
                 stored_key(dir, &endpoint.name).is_some()
-                    || endpoint
-                        .api_key_env
-                        .as_deref()
-                        .is_none_or(|variable| env_key(variable).is_some())
+                    || !endpoint.expects_key()
+                    || endpoint.configured_key().is_ok_and(|key| key.is_some())
             }
         }
     }
@@ -199,9 +202,15 @@ pub fn resolve_backend(
                 .ok_or_else(missing),
         },
         ImageBackend::Custom(configured) => {
-            let key = stored_key(dir, &configured.name)
-                .or_else(|| configured.api_key_env.as_deref().and_then(env_key));
-            if key.is_none() && configured.api_key_env.is_some() {
+            let key = match stored_key(dir, &configured.name) {
+                Some(key) => Some(key),
+                None => configured
+                    .configured_key()
+                    .map_err(|error| AgentError::Config {
+                        message: format!("image backend `{}`: {error}", configured.name),
+                    })?,
+            };
+            if key.is_none() && configured.expects_key() {
                 return Err(missing());
             }
             Ok(endpoint(
@@ -454,7 +463,7 @@ mod tests {
     fn a_custom_endpoint_without_its_key_is_refused() {
         let (_tmp, dir) = state();
         let providers = providers(
-            "[images.together]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key_env = \"CAUDRA_TEST_UNSET_IMAGE_KEY\"\n",
+            "[images.together]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key = \"{env:CAUDRA_TEST_UNSET_IMAGE_KEY}\"\n",
         );
         let backend = ImageBackend::find("together", &providers).unwrap();
         assert!(!backend.ready(&dir));
@@ -463,5 +472,18 @@ mod tests {
             error.to_string().contains("CAUDRA_TEST_UNSET_IMAGE_KEY"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_unreadable_key_file_is_named() {
+        let (tmp, dir) = state();
+        let path = tmp.path().display().to_string();
+        let providers = providers(&format!(
+            "[images.together]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key = \"{{file:{path}}}\"\n"
+        ));
+        let backend = ImageBackend::find("together", &providers).unwrap();
+        assert!(!backend.ready(&dir));
+        let error = resolve_backend(&dir, &backend).unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
     }
 }

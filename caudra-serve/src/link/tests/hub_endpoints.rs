@@ -6,6 +6,7 @@ use std::env;
 use std::fs;
 use std::sync::Arc;
 
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::decisions::{COPILOT_BASE_URL, DecisionEndpointDef, DecisionProtocol};
 use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
 use caudra_config::providers::{PROVIDERS_FILE, ProvidersFile};
@@ -144,7 +145,6 @@ fn move_keyed(rig: &Rig) {
         protocol: DecisionProtocol::OpenAI,
         base_url: MOVED_URL.to_owned(),
         model: Some(MODEL.to_owned()),
-        api_key_env: None,
         api_key: None,
         allow_http: None,
         images: None,
@@ -174,7 +174,6 @@ fn write_endpoints(rig: &Rig) {
         protocol: DecisionProtocol::OpenAI,
         base_url: KEYED_URL.to_owned(),
         model: Some(MODEL.to_owned()),
-        api_key_env: None,
         api_key: None,
         allow_http: None,
         images: None,
@@ -185,7 +184,6 @@ fn write_endpoints(rig: &Rig) {
         base_url: KEYLESS_URL.to_owned(),
         model: MODEL.to_owned(),
         dimensions: None,
-        api_key_env: None,
         api_key: None,
         allow_http: None,
         usage_provider: None,
@@ -408,8 +406,7 @@ fn an_endpoint_key_from_a_hub_variable_is_lent_as_the_hub_reads_it() {
             protocol: DecisionProtocol::OpenAI,
             base_url: KEYED_URL.to_owned(),
             model: Some(MODEL.to_owned()),
-            api_key_env: Some(variable.to_owned()),
-            api_key: None,
+            api_key: Some(ApiKeySetting::env(variable)),
             allow_http: None,
             images: None,
             usage_provider: None,
@@ -676,7 +673,6 @@ fn write_keyless(names: &[&str]) {
             protocol: DecisionProtocol::OpenAI,
             base_url: KEYED_URL.to_owned(),
             model: Some(MODEL.to_owned()),
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             images: None,

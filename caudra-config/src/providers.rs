@@ -23,15 +23,16 @@ use caudra_storage::thinking::ReasoningOptions;
 use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting, DEFERRED_KEYS};
 use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
-use crate::decisions::{DECISION_PRESETS, DECISIONS_TABLE, DecisionEndpointDef, DecisionProtocol};
-use crate::embeddings::{EMBEDDING_PRESETS, EMBEDDINGS_TABLE, EmbeddingEndpointDef};
+use crate::decisions::{DECISIONS_TABLE, DecisionEndpointDef, DecisionPreset, DecisionProtocol};
+use crate::embeddings::{EMBEDDINGS_TABLE, EmbeddingEndpointDef, EmbeddingPreset};
 use crate::images::{IMAGES_TABLE, ImageEndpointDef};
 use crate::interpolation::{self, ConfigTextError, Lookup};
 use crate::migration::{self, ConfigFormat, MigrationError, ReadError, Step, Upgrade};
-use crate::named_endpoint::Destination;
+use crate::named_endpoint::{self, Destination, KeyOrigin};
 use crate::toml_document::{merge_item, to_table};
 use crate::{ConfigField, ConfigValue};
 
+mod api_key_upgrade;
 mod editor;
 mod hub_defined;
 mod provider_accounts;
@@ -53,7 +54,7 @@ pub use provider_accounts::{
 };
 
 pub const PROVIDERS_FILE: &str = "providers.toml";
-pub(crate) const PROVIDERS_VERSION: u32 = 5;
+pub(crate) const PROVIDERS_VERSION: u32 = 6;
 pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
     file: PROVIDERS_FILE,
     latest: PROVIDERS_VERSION,
@@ -78,6 +79,11 @@ pub const PROVIDERS_FORMAT: ConfigFormat = ConfigFormat {
             why: Some(ACCOUNTS_WHY),
             apply: upgrade_from_4,
         },
+        Step {
+            from: 5,
+            why: Some(api_key_upgrade::API_KEY_WHY),
+            apply: api_key_upgrade::upgrade_from_5,
+        },
     ],
     requires_version: false,
 };
@@ -101,12 +107,7 @@ const BAD_CONFIG_EXIT_CODE: i32 = 2;
 const OPENCODE_SLUG: &str = "opencode";
 /// Keys a built-in slug ignores, because built-ins keep their compiled
 /// protocol, model catalog and auth wiring. Opencode reads the last one.
-pub const BUILTIN_IGNORED_FIELDS: [&str; 4] = [
-    "protocol",
-    "api_key_env",
-    "discover_models",
-    "enable_free_models",
-];
+pub const BUILTIN_IGNORED_FIELDS: [&str; 3] = ["protocol", "discover_models", "enable_free_models"];
 /// The model keys a built-in slug reads from `model_defaults` and `models`.
 /// The rest describe what the built-in already knows about its models.
 pub const BUILTIN_MODEL_FIELDS: [&str; 2] = ["context_window", "max_output_tokens"];
@@ -713,17 +714,16 @@ pub fn custom_provider_slug(name: &str) -> Result<String, ProviderSlugError> {
     }
 }
 
-/// The variable a keyed custom provider reads its key from: `<SLUG>_API_KEY`.
+/// The variable a custom provider falls back to for its key: `<SLUG>_API_KEY`.
 pub fn custom_api_key_env(slug: &str) -> String {
     format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"))
 }
 
 /// A new custom provider as `caudra auth login` and a hub's Accounts page
 /// add it: `models` declared, or discovered from the endpoint when it lists
-/// none. A `keyed` one reads [`custom_api_key_env`] too, and any other runs
-/// with no key.
+/// none. A `keyed` one falls back to [`custom_api_key_env`], and any other
+/// writes `api_key = ""` to run with no key.
 pub fn custom_provider_def(
-    slug: &str,
     display_name: String,
     protocol: Protocol,
     base_url: String,
@@ -734,7 +734,7 @@ pub fn custom_provider_def(
         display_name: Some(display_name),
         protocol: Some(protocol),
         base_url: Some(base_url),
-        api_key_env: keyed.then(|| custom_api_key_env(slug)),
+        api_key: (!keyed).then_some(ApiKeySetting::Disabled),
         discover_models: models.is_empty(),
         models: models
             .into_iter()
@@ -946,8 +946,6 @@ pub struct ProviderDef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ApiKeySetting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
@@ -1027,17 +1025,6 @@ impl ProviderDef {
             env: None,
             choices: &[],
             description: "A built-in plan key, which sets the base URL and the default model",
-            ..ConfigField::GLOBAL
-        },
-        ConfigField {
-            name: "api_key_env",
-            ty: "string",
-            default: ConfigValue::Varies("`<SLUG>_API_KEY`"),
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "The environment variable that holds the API key",
             ..ConfigField::GLOBAL
         },
         API_KEY_CONFIG_FIELD,
@@ -1151,7 +1138,6 @@ impl ProviderDef {
             protocol,
             base_url,
             plan,
-            api_key_env,
             api_key,
             default_model,
             discover_models,
@@ -1167,7 +1153,6 @@ impl ProviderDef {
             && protocol.is_none()
             && base_url.is_none()
             && plan.is_none()
-            && api_key_env.is_none()
             && api_key.is_none()
             && default_model.is_none()
             && !discover_models
@@ -1721,17 +1706,40 @@ pub trait EndpointTable: Serialize + DeserializeOwned + Clone {
 
     fn destination(&self) -> Destination<'_>;
 
-    fn api_key_env(&self) -> Option<&str>;
+    fn api_key(&self) -> Option<&ApiKeySetting>;
 
-    fn set_api_key_env(&mut self, variable: Option<String>);
+    fn set_api_key(&mut self, key: Option<ApiKeySetting>);
 
-    /// Each preset's destination and the variable its key comes from, which
-    /// applies only to an endpoint at that preset's own server.
-    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)>;
+    /// The variable its key falls back to: that of the preset whose server
+    /// it reaches, if any.
+    fn fallback_env(&self) -> Option<&'static str>;
 
     /// Whether the endpoint sends an account sign-in and never takes a key.
     fn signs_in(&self) -> bool {
         false
+    }
+
+    /// The variable a key may come from: the one its `api_key` names, else
+    /// the fallback, which `api_key = ""` and a key written out leave unread.
+    fn key_env(&self) -> Option<&str> {
+        match self.api_key() {
+            None | Some(ApiKeySetting::Reference(_)) => self
+                .api_key()
+                .and_then(ApiKeySetting::env_name)
+                .or(self.fallback_env()),
+            Some(ApiKeySetting::Literal(_) | ApiKeySetting::Disabled) => None,
+        }
+    }
+
+    /// Whether it takes a key, so going without one is a problem: an
+    /// `api_key` other than `""`, or a fallback that applies.
+    fn expects_key(&self) -> bool {
+        named_endpoint::expects_key(self.api_key(), self.fallback_env())
+    }
+
+    /// See [`named_endpoint::key_origin`].
+    fn key_origin(&self) -> Option<KeyOrigin<'_>> {
+        named_endpoint::key_origin(self.api_key(), self.fallback_env())
     }
 }
 
@@ -1753,25 +1761,16 @@ impl EndpointTable for DecisionEndpointDef {
         }
     }
 
-    fn api_key_env(&self) -> Option<&str> {
-        self.api_key_env.as_deref()
+    fn api_key(&self) -> Option<&ApiKeySetting> {
+        self.api_key.as_ref()
     }
 
-    fn set_api_key_env(&mut self, variable: Option<String>) {
-        self.api_key_env = variable;
+    fn set_api_key(&mut self, key: Option<ApiKeySetting>) {
+        self.api_key = key;
     }
 
-    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)> {
-        DECISION_PRESETS.iter().filter_map(|preset| {
-            let variable = preset.api_key_env?;
-            Some((
-                Destination {
-                    protocol: preset.protocol.as_str(),
-                    base_url: preset.base_url,
-                },
-                variable,
-            ))
-        })
+    fn fallback_env(&self) -> Option<&'static str> {
+        DecisionPreset::serving(&self.protocol, &self.base_url)?.fallback_env
     }
 
     fn signs_in(&self) -> bool {
@@ -1797,25 +1796,16 @@ impl EndpointTable for EmbeddingEndpointDef {
         }
     }
 
-    fn api_key_env(&self) -> Option<&str> {
-        self.api_key_env.as_deref()
+    fn api_key(&self) -> Option<&ApiKeySetting> {
+        self.api_key.as_ref()
     }
 
-    fn set_api_key_env(&mut self, variable: Option<String>) {
-        self.api_key_env = variable;
+    fn set_api_key(&mut self, key: Option<ApiKeySetting>) {
+        self.api_key = key;
     }
 
-    fn preset_keys() -> impl Iterator<Item = (Destination<'static>, &'static str)> {
-        EMBEDDING_PRESETS.iter().filter_map(|preset| {
-            let variable = preset.api_key_env?;
-            Some((
-                Destination {
-                    protocol: preset.protocol.as_str(),
-                    base_url: preset.base_url,
-                },
-                variable,
-            ))
-        })
+    fn fallback_env(&self) -> Option<&'static str> {
+        EmbeddingPreset::serving(self.protocol, &self.base_url)?.fallback_env
     }
 }
 
@@ -1893,16 +1883,21 @@ pub fn all_builtins() -> Vec<&'static BuiltInProvider> {
     builtins
 }
 
-pub fn resolve_api_key_env(slug: &str, def: Option<&ProviderDef>) -> String {
-    if let Some(d) = def
-        && let Some(env) = &d.api_key_env
-    {
-        return env.clone();
+/// The variable a provider reads a key from: the one a whole
+/// `api_key = "{env:NAME}"` names, else the fallback, which its pool reads
+/// after any other `api_key`. `None` when `api_key = ""` turns it off.
+pub fn provider_key_env(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
+    let api_key = def.and_then(|def| def.api_key.as_ref());
+    if api_key.is_some_and(ApiKeySetting::is_disabled) {
+        return None;
     }
-    if let Some(builtin) = builtin_provider(slug) {
-        return builtin.default_api_key_env.to_string();
+    if let Some(name) = api_key.and_then(ApiKeySetting::env_name) {
+        return Some(name.to_owned());
     }
-    format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"))
+    match builtin_provider(slug) {
+        Some(builtin) => Some(builtin.default_api_key_env.to_owned()).filter(|env| !env.is_empty()),
+        None => Some(custom_api_key_env(slug)),
+    }
 }
 
 /// The `<SLUG>_BASE_URL` env var name (e.g. `anthropic` -> `ANTHROPIC_BASE_URL`,
@@ -1949,10 +1944,9 @@ pub fn resolve_base_url(slug: &str, def: Option<&ProviderDef>) -> Option<String>
 /// Callers decide what counts as built-in (the inventory misses the `opencode`
 /// slugs) and when to report it.
 pub fn ignored_builtin_fields(slug: &str, def: &ProviderDef) -> Vec<&'static str> {
-    let [protocol, api_key_env, discover_models, enable_free_models] = BUILTIN_IGNORED_FIELDS;
+    let [protocol, discover_models, enable_free_models] = BUILTIN_IGNORED_FIELDS;
     let provider_fields = [
         (protocol, def.protocol.is_some()),
-        (api_key_env, def.api_key_env.is_some()),
         (discover_models, def.discover_models),
         (
             enable_free_models,
@@ -2241,7 +2235,7 @@ context_window = 8192
             ProviderDef {
                 protocol: Some(Protocol::Openai),
                 base_url: Some("https://api.example.com/v1".into()),
-                api_key_env: Some("MY_API_KEY".into()),
+                api_key: Some(ApiKeySetting::env("MY_API_KEY")),
                 discover_models: true,
                 enable_free_models: Some(false),
                 ..Default::default()
@@ -2426,10 +2420,21 @@ best = "gpt-4.1"
         assert!("weak".parse::<ModelPurpose>().is_err());
     }
 
-    #[test_case("anthropic", None => "ANTHROPIC_API_KEY".to_string(); "builtin_default")]
-    #[test_case("my-custom", None => "MY_CUSTOM_API_KEY".to_string(); "custom_default")]
-    fn resolve_api_key_env_tests(slug: &str, def: Option<&ProviderDef>) -> String {
-        resolve_api_key_env(slug, def)
+    #[test_case("anthropic", None => Some("ANTHROPIC_API_KEY".to_string()); "builtin_default")]
+    #[test_case("my-custom", None => Some("MY_CUSTOM_API_KEY".to_string()); "custom_default")]
+    #[test_case("my-custom", Some("{env:OWN_KEY}") => Some("OWN_KEY".to_string()); "named_variable")]
+    #[test_case("my-custom", Some("sk-{env:OWN_KEY}") => Some("MY_CUSTOM_API_KEY".to_string()); "partial_reference_falls_back")]
+    #[test_case("my-custom", Some("sk-literal") => Some("MY_CUSTOM_API_KEY".to_string()); "written_key_falls_back")]
+    #[test_case("my-custom", Some("") => None; "keyless")]
+    fn provider_key_env_names_the_variable_read(
+        slug: &str,
+        api_key: Option<&str>,
+    ) -> Option<String> {
+        let def = ProviderDef {
+            api_key: api_key.map(ApiKeySetting::from),
+            ..Default::default()
+        };
+        provider_key_env(slug, Some(&def))
     }
 
     #[test]
@@ -2498,13 +2503,12 @@ best = "gpt-4.1"
         let def = ProviderDef {
             base_url: Some("http://proxy.local/v1".into()),
             protocol: Some(Protocol::Openai),
-            api_key_env: Some("MY_KEY".into()),
             discover_models: true,
             ..Default::default()
         };
         assert_eq!(
             ignored_builtin_fields("anthropic", &def),
-            ["protocol", "api_key_env", "discover_models"]
+            ["protocol", "discover_models"]
         );
     }
 
@@ -2663,7 +2667,7 @@ best = "gpt-4.1"
     }
 
     const EDITED_FILE: &str = r#"# providers I use
-version = 5
+version = 6
 
 # my proxy, keep this note
 [proxy]
@@ -2762,13 +2766,13 @@ protocol = "anthropic"
     }
 
     #[test_case(
-        "version = 5\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
-        "version = 5\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
+        "version = 6\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\n",
+        "version = 6\n[proxy]\nprotocol = 'openai' # inline note\nbase_url = \"https://{env:PROXY_HOST}/v1\"\ndefault_model = \"model\"\n";
         "table"
     )]
     #[test_case(
-        "version = 5\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
-        "version = 5\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
+        "version = 6\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1' } # inline note\n",
+        "version = 6\nproxy = { protocol = 'openai', base_url = 'https://example.test/v1', default_model = \"model\" } # inline note\n";
         "inline_table"
     )]
     fn a_provider_edit_changes_only_the_edited_key(source: &str, expected: &str) {
@@ -2858,7 +2862,7 @@ protocol = "anthropic"
     #[test]
     fn decision_endpoint_upsert_into_an_empty_file() {
         let preset = &DECISION_PRESETS[0];
-        let mut file = ProvidersFile::default();
+        let mut file = ProvidersFile::parse(&format!("version = {PROVIDERS_VERSION}\n")).unwrap();
 
         file.upsert_endpoint(preset.name, &preset.def()).unwrap();
 
@@ -2945,18 +2949,24 @@ protocol = "anthropic"
     }
 
     #[test]
-    fn a_reference_inside_a_key_still_expands_at_load() {
+    fn a_reference_inside_a_key_waits_for_the_lookup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
+        let written = format!("sk-{UNSET_KEY_REFERENCE}");
         fs::write(
             &path,
             format!(
-                "[{KEPT_SLUG}]\nprotocol = \"openai\"\napi_key = \"sk-{UNSET_KEY_REFERENCE}\"\n"
+                "version = {PROVIDERS_VERSION}\n[{KEPT_SLUG}]\nprotocol = \"openai\"\napi_key = \"{written}\"\n"
             ),
         )
         .unwrap();
 
-        assert!(ProvidersConfig::parse_file(&path).is_err());
+        let config = ProvidersConfig::parse_file(&path).unwrap();
+        let api_key = config.get(KEPT_SLUG).unwrap().api_key.as_ref().unwrap();
+
+        assert_eq!(api_key.as_written(), written);
+        assert_eq!(api_key.env_name(), None);
+        assert_eq!(api_key.resolve(&path).unwrap(), None);
     }
 
     #[test]
@@ -3042,7 +3052,7 @@ protocol = "anthropic"
     /// is refused rather than writing over the first.
     #[test]
     fn a_save_after_another_edit_since_the_read_is_refused() {
-        const ON_DISK: &str = "version = 5\n";
+        const ON_DISK: &str = "version = 6\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -3102,7 +3112,7 @@ protocol = "anthropic"
 
     #[test]
     fn a_save_over_a_file_behind_its_format_is_refused() {
-        const ON_DISK: &str = "version = 5\n[local]\nprotocol = \"openai\"\n";
+        const ON_DISK: &str = "version = 6\n[local]\nprotocol = \"openai\"\n";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROVIDERS_FILE);
         fs::write(&path, ON_DISK).unwrap();
@@ -3132,7 +3142,7 @@ protocol = "anthropic"
 
     #[test]
     fn an_endpoint_in_an_inline_table_is_removed() {
-        const INLINE: &str = "version = 5\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
+        const INLINE: &str = "version = 6\nembeddings = { local = { protocol = \"openai\", base_url = \"http://127.0.0.1:11434/v1\", model = \"a\" }, other = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"b\" } }\n";
         let mut file = ProvidersFile::parse(INLINE).unwrap();
 
         assert!(file.remove_endpoint::<EmbeddingEndpointDef>("local"));
@@ -3157,7 +3167,7 @@ protocol = "anthropic"
         const UNSET: &str = "TEST_CAUDRA_PROVIDERS_UNSET_KEY";
         const BASE_URL: &str = "http://127.0.0.1:11434/v1";
         let text = format!(
-            "version = 5\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
+            "version = 6\n[local]\nprotocol = \"openai\"\napi_key = \"{{env:{UNSET}}}\"\n[embeddings.ollama]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\nmodel = \"m\"\n"
         );
         unsafe { std::env::set_var(VARIABLE, BASE_URL) };
         let file = ProvidersFile::parse(&text).unwrap();

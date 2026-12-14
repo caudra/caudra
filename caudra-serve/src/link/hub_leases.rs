@@ -1593,7 +1593,6 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 protocol: protocol(&endpoint.protocol)?,
                 base_url: endpoint.base_url.clone(),
                 model: Some(model),
-                api_key_env: None,
                 api_key: None,
                 allow_http,
                 images: endpoint.images,
@@ -1614,7 +1613,6 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 base_url: endpoint.base_url.clone(),
                 model,
                 dimensions: endpoint.dimensions,
-                api_key_env: None,
                 api_key: None,
                 allow_http,
                 usage_provider: None,
@@ -2519,7 +2517,7 @@ mod tests {
         assert_eq!(changed.max_output_tokens, Some(CHANGED_OUTPUT));
         let held = ProvidersConfig::load();
         assert!(held.is_hub_defined(NINFER));
-        assert!(held.get(NINFER).unwrap().api_key_env.is_none());
+        assert!(held.get(NINFER).unwrap().api_key.is_none());
     }
 
     /// A definition that none of the provider accounts told with it belongs to is
@@ -3013,7 +3011,6 @@ mod tests {
             protocol: DecisionProtocol::OpenAI,
             base_url: OWN_URL.to_owned(),
             model: Some(LENT_MODEL.to_owned()),
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             images: None,

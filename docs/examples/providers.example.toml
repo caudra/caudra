@@ -15,14 +15,14 @@
 #
 # Full reference: https://caudra.ai/docs/providers/#providers-toml
 
-version = 5
+version = 6
 
 # [my-provider]
 # Each top-level table is one provider, named by its slug. A new slug, such as
 # my-provider here, adds a custom provider whose models are
 # `my-provider/MODEL`. A built-in slug, such as [anthropic], changes that
-# provider and ignores `protocol`, `api_key_env`, `discover_models`,
-# `enable_free_models`, except that opencode reads `enable_free_models`. From
+# provider and ignores `protocol`, `discover_models`, `enable_free_models`,
+# except that opencode reads `enable_free_models`. From
 # [anthropic.model_defaults] and [[anthropic.models]], a built-in reads only
 # these model keys: `context_window`, `max_output_tokens`. In an environment
 # variable name, `<SLUG>` is the slug in capitals with `_` for `-`.
@@ -44,16 +44,12 @@ version = 5
 # Type: string. Default: unset.
 # plan = <string>
 
-# The environment variable that holds the API key.
-# Type: string. Default: `<SLUG>_API_KEY`.
-# api_key_env = <string>
-
-# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
-# Caudra reads a reference each time it needs the key, and an unset variable or
-# a missing file gives no key. A reference with other text around it is read
-# when the file loads. Caudra uses a key saved by `caudra auth login` first,
-# then this one, then the variable it reads by default, such as
-# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}`
+# references. Caudra reads the references each time it needs the key, and an
+# unset variable or a missing file anywhere in it gives no key. Caudra uses a
+# key saved by `caudra auth login` first, then this one, then the variable it
+# reads by default, such as `OPENAI_API_KEY`. `""` turns off this key and that
+# variable.
 # Type: string. Default: unset.
 # api_key = <string>
 
@@ -283,14 +279,10 @@ version = 5
 # Type: string. Required.
 # name = "personal"
 
-# The environment variable that holds this account's API key. Leave it out to
-# use the key `caudra auth login` saved.
-# Type: string. Default: unset.
-# api_key_env = <string>
-
-# This account's API key, as plain text or as one `{env:NAME}` or `{file:PATH}`
-# reference that Caudra reads each time it needs the key. It takes the place of
-# the key `caudra auth login` saved under the account's name.
+# This account's API key, as plain text or as text holding `{env:NAME}` or
+# `{file:PATH}` references that Caudra reads each time it needs the key. It
+# takes the place of the key `caudra auth login` saved under the account's
+# name.
 # Type: string. Default: unset.
 # api_key = <string>
 
@@ -374,19 +366,12 @@ version = 5
 # `gemini-decision-1` for google, `gpt-6-luna-decisions` for copilot.
 # model = <string>
 
-# Environment variable holding the credential when no key is saved for this
-# endpoint, never the credential itself. Project environment values are
-# excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and
-# `GEMINI_API_KEY`. Copilot takes none.
-# Type: string. Default: unset.
-# api_key_env = <string>
-
-# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
-# Caudra reads a reference each time it needs the key, and an unset variable or
-# a missing file gives no key. A reference with other text around it is read
-# when the file loads. Caudra uses a key saved by `caudra auth login` first,
-# then this one, then the variable it reads by default, such as
-# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}`
+# references. Caudra reads the references each time it needs the key, and an
+# unset variable or a missing file anywhere in it gives no key. Caudra uses a
+# key saved by `caudra auth login` first, then this one, then the variable it
+# reads by default, such as `OPENAI_API_KEY`. `""` turns off this key and that
+# variable.
 # Type: string. Default: unset.
 # api_key = <string>
 
@@ -442,18 +427,12 @@ version = 5
 # Type: integer, 1 to 65536. Default: unset.
 # dimensions = <integer>
 
-# Environment variable holding the key when none is saved for this endpoint,
-# never the key itself. Project environment values are excluded. A keyless
-# endpoint, such as a local server, leaves it unset.
-# Type: string. Default: unset.
-# api_key_env = <string>
-
-# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
-# Caudra reads a reference each time it needs the key, and an unset variable or
-# a missing file gives no key. A reference with other text around it is read
-# when the file loads. Caudra uses a key saved by `caudra auth login` first,
-# then this one, then the variable it reads by default, such as
-# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}`
+# references. Caudra reads the references each time it needs the key, and an
+# unset variable or a missing file anywhere in it gives no key. Caudra uses a
+# key saved by `caudra auth login` first, then this one, then the variable it
+# reads by default, such as `OPENAI_API_KEY`. `""` turns off this key and that
+# variable.
 # Type: string. Default: unset.
 # api_key = <string>
 
@@ -487,18 +466,12 @@ version = 5
 # Type: string. Required.
 # base_url = "https://api.together.xyz/v1"
 
-# Environment variable holding the key when none is saved for this endpoint,
-# never the key itself. A keyless endpoint, such as a local server, leaves it
-# unset.
-# Type: string. Default: unset.
-# api_key_env = <string>
-
-# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
-# Caudra reads a reference each time it needs the key, and an unset variable or
-# a missing file gives no key. A reference with other text around it is read
-# when the file loads. Caudra uses a key saved by `caudra auth login` first,
-# then this one, then the variable it reads by default, such as
-# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}`
+# references. Caudra reads the references each time it needs the key, and an
+# unset variable or a missing file anywhere in it gives no key. Caudra uses a
+# key saved by `caudra auth login` first, then this one, then the variable it
+# reads by default, such as `OPENAI_API_KEY`. `""` turns off this key and that
+# variable.
 # Type: string. Default: unset.
 # api_key = <string>
 

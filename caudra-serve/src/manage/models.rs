@@ -29,9 +29,8 @@ use caudra_config::decisions::{
 use caudra_config::embeddings::{
     EMBEDDING_PRESETS, EmbeddingEndpointDef, EmbeddingPreset, EmbeddingProtocol,
 };
-use caudra_config::global_env_value;
 use caudra_config::migration::MigrationError;
-use caudra_config::named_endpoint::Destination;
+use caudra_config::named_endpoint::{Destination, KeyOrigin};
 use caudra_config::providers::{
     EndpointTable, ProvidersConfig, ProvidersFile, ProvidersFileError, all_builtins, hub_defined,
 };
@@ -46,7 +45,7 @@ use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::provider_accounts::list_provider_accounts;
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::task;
@@ -338,13 +337,15 @@ struct Draft {
     /// Blank keeps the stored key while the address stays.
     #[serde(default)]
     api_key: Option<String>,
-    /// Drops the stored key and the variable, for a server that takes none.
+    /// Drops the stored key and writes `api_key = ""`, for a server that
+    /// takes none.
     #[serde(default)]
     keyless: bool,
-    /// The preset a new endpoint starts from, which names its key's
-    /// environment variable.
+    /// The preset a new endpoint starts from. A preset's variable applies at
+    /// its own server unwritten, so only older clients' requests name it.
     #[serde(default)]
-    preset: Option<String>,
+    #[expect(dead_code, reason = "accepted from clients that still send it")]
+    preset: Option<IgnoredAny>,
     /// The provider its spend counts under, `null` or blank to infer it.
     /// Absent keeps the saved one, as a client that predates the field sends.
     #[serde(default, deserialize_with = "sent")]
@@ -916,14 +917,8 @@ fn common<C: EndpointClass>(
     };
     let key = if C::load_key(state_dir, name).ok().flatten().is_some() {
         KeyState::Stored
-    } else if def
-        .api_key_env()
-        .and_then(|variable| global_env_value(variable).ok().flatten())
-        .is_some_and(|value| !value.is_empty())
-    {
-        KeyState::Env
     } else {
-        KeyState::None
+        configured_key(def)
     };
     Common {
         preset: presets
@@ -934,6 +929,17 @@ fn common<C: EndpointClass>(
         base_url,
         key,
         problem,
+    }
+}
+
+/// Where `def` takes its key from when none is saved: a key `api_key`
+/// writes out or reads from a file shows as saved, one a variable holds as
+/// the environment's.
+fn configured_key(def: &impl EndpointTable) -> KeyState {
+    match def.key_origin() {
+        Some(KeyOrigin::Written) => KeyState::Stored,
+        Some(KeyOrigin::Variable(_)) => KeyState::Env,
+        None => KeyState::None,
     }
 }
 
@@ -981,7 +987,7 @@ fn embedding_preset(preset: &EmbeddingPreset) -> Preset {
         base_url: preset.base_url.to_owned(),
         model: preset.model.to_owned(),
         key_url: preset.key_url.map(str::to_owned),
-        keyless: preset.api_key_env.is_none(),
+        keyless: preset.fallback_env.is_none(),
         dimensions: preset.takes_dimensions,
         usage_provider: preset.usage_provider,
     }
@@ -1283,8 +1289,8 @@ fn millis(latency: Duration) -> u64 {
 }
 
 /// The decision table `draft` asks for under `name`: the image setting it
-/// held before stays, and so may its key's variable, or a new one's
-/// preset's, which the save binds to its address.
+/// held before stays, and so may its `api_key`, which the save binds to its
+/// address. A preset's variable applies at its own server unwritten.
 fn decision_def(
     file: &ProvidersFile,
     name: &str,
@@ -1296,16 +1302,6 @@ fn decision_def(
         protocol: protocol(&draft.protocol)?,
         base_url: draft.base_url.trim().to_owned(),
         model: (!model.is_empty()).then(|| model.to_owned()),
-        api_key_env: existing.map_or_else(
-            || {
-                draft
-                    .preset
-                    .as_deref()
-                    .and_then(DecisionPreset::find)
-                    .and_then(|preset| preset.api_key_env.map(str::to_owned))
-            },
-            |existing| existing.api_key_env.clone(),
-        ),
         api_key: existing.and_then(|existing| existing.api_key.clone()),
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
@@ -1330,17 +1326,6 @@ fn embedding_def(
         base_url: draft.base_url.trim().to_owned(),
         model: draft.model.trim().to_owned(),
         dimensions: draft.dimensions,
-        api_key_env: existing.map_or_else(
-            || {
-                draft
-                    .preset
-                    .as_deref()
-                    .and_then(EmbeddingPreset::find)
-                    .and_then(|preset| preset.api_key_env)
-                    .map(str::to_owned)
-            },
-            |existing| existing.api_key_env.clone(),
-        ),
         api_key: existing.and_then(|existing| existing.api_key.clone()),
         allow_http: None,
         usage_provider: chosen_usage_provider(
@@ -2046,7 +2031,7 @@ mod tests {
     #[test]
     fn a_presets_variable_never_follows_a_new_endpoint_to_another_server() {
         let preset = EmbeddingPreset::find(OPENAI_PRESET).unwrap();
-        let variable = preset.api_key_env.unwrap();
+        let variable = preset.fallback_env.unwrap();
         if env::var_os(OWN_CONFIG_ENV).is_none() {
             in_own_config(
                 &format!(
@@ -2418,7 +2403,6 @@ mod tests {
             base_url: base_url.clone(),
             model: MODEL.to_owned(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             usage_provider: None,
@@ -2477,7 +2461,6 @@ mod tests {
                 base_url: base_url.to_owned(),
                 model: MODEL.to_owned(),
                 dimensions: None,
-                api_key_env: None,
                 api_key: None,
                 allow_http: None,
                 usage_provider: None,
@@ -2519,7 +2502,6 @@ mod tests {
             base_url: lent_url,
             model: MODEL.to_owned(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             usage_provider: None,
@@ -2564,7 +2546,6 @@ mod tests {
             base_url: REMOTE_HTTP.to_owned(),
             model: MODEL.to_owned(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: Some(true),
             usage_provider: None,
@@ -2612,7 +2593,6 @@ mod tests {
             base_url: REMOTE_HTTP.to_owned(),
             model: MODEL.to_owned(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: Some(true),
             usage_provider: None,
@@ -2805,7 +2785,6 @@ mod tests {
             base_url: base_url.clone(),
             model: MODEL.to_owned(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             usage_provider: None,

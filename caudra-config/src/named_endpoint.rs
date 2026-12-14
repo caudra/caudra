@@ -1,19 +1,19 @@
 //! What every named endpoint table of `providers.toml` shares: its
-//! `base_url` and `api_key_env` rules and the key it resolves.
+//! `base_url` rules and the key it resolves.
 
 use std::fmt;
 
+use thiserror::Error;
 use url::{Host, Url};
 
+use crate::api_key::{ApiKeyError, ApiKeySetting, env_key};
+use crate::providers::{API_KEY_FIELD, global_providers_path};
 use crate::{ConfigField, ConfigValue};
 
 const MAX_BASE_URL_BYTES: usize = 2048;
 pub(crate) const INVALID_BASE_URL_MESSAGE: &str = "must be an absolute HTTP(S) URL without credentials, query, fragment, whitespace or control characters";
 pub(crate) const INVALID_CREDENTIAL_MESSAGE: &str =
     "credential must be nonempty and contain no control characters";
-const NOT_UTF8_MESSAGE: &str = "credential must be UTF-8";
-const STORED_KEY_FIELD: &str = "api_key";
-const API_KEY_ENV_FIELD: &str = "api_key_env";
 
 /// The `usage_provider` key every named endpoint table takes.
 pub(crate) const USAGE_PROVIDER_FIELD: ConfigField = ConfigField {
@@ -126,7 +126,10 @@ pub(crate) fn is_env_name(variable: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
     Stored,
+    /// An environment variable: an `{env:NAME}` `api_key`, or the fallback.
     Environment,
+    /// An `api_key` written as the key or as a `{file:PATH}` reference.
+    Config,
     /// Leased by the hub that manages this machine, in memory only.
     Hub,
 }
@@ -140,22 +143,26 @@ pub enum ModelClass {
 
 impl KeySource {
     /// Where an endpoint's key comes from as listings show it: `saved`,
-    /// `env`, or `none` for a keyless endpoint.
+    /// `env`, `config`, or `none` for a keyless endpoint.
     pub const fn label(source: Option<Self>) -> &'static str {
         match source {
             Some(Self::Stored) => "saved",
             Some(Self::Environment) => "env",
+            Some(Self::Config) => "config",
             Some(Self::Hub) => "hub",
             None => "none",
         }
     }
+}
 
-    const fn field(self) -> &'static str {
-        match self {
-            Self::Stored | Self::Hub => STORED_KEY_FIELD,
-            Self::Environment => API_KEY_ENV_FIELD,
-        }
-    }
+/// Where an endpoint's key comes from when none is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOrigin<'a> {
+    /// Written in `api_key`, as the key or as references other than one
+    /// whole `{env:NAME}`.
+    Written,
+    /// The variable that holds it.
+    Variable(&'a str),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -174,53 +181,112 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// Why a key cannot be used: the field it came from and what is wrong.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct KeyError {
-    pub field: &'static str,
-    pub message: &'static str,
+/// Why a key cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub(crate) enum KeyError {
+    #[error("{API_KEY_FIELD} {message}")]
+    Invalid { message: &'static str },
+    #[error(transparent)]
+    Unreadable(#[from] ApiKeyError),
 }
 
-/// The saved key wins; otherwise the global value of `api_key_env`. A
-/// keyless endpoint, such as a loopback server, answers `None`.
+/// The first of the saved key, `api_key` and the `fallback` variable that
+/// yields a key, the variable read from the global environment only.
+/// `api_key = ""` drops `fallback`. A keyless endpoint, such as a loopback
+/// server, answers `None`.
 pub(crate) fn resolve_api_key(
     stored: Option<String>,
-    api_key_env: Option<&str>,
+    api_key: Option<&ApiKeySetting>,
+    fallback: Option<&str>,
 ) -> Result<Option<ApiKey>, KeyError> {
-    let key = match (stored, api_key_env) {
-        (Some(value), _) => Some(ApiKey {
+    let key = match stored {
+        Some(value) => Some(ApiKey {
             value,
             source: KeySource::Stored,
         }),
-        (None, Some(variable)) => crate::global_env_value(variable)
-            .map_err(|_| KeyError {
-                field: API_KEY_ENV_FIELD,
-                message: NOT_UTF8_MESSAGE,
-            })?
-            .map(|value| ApiKey {
-                value,
-                source: KeySource::Environment,
-            }),
-        (None, None) => None,
+        None => configured_key(api_key, fallback)?,
     };
     if let Some(key) = &key
         && (key.value.is_empty() || key.value.chars().any(char::is_control))
     {
-        return Err(KeyError {
-            field: key.source.field(),
+        return Err(KeyError::Invalid {
             message: INVALID_CREDENTIAL_MESSAGE,
         });
     }
     Ok(key)
 }
 
+/// Whether an endpoint with `api_key` and `fallback` looks for a key, so
+/// going without one is an error rather than a keyless call.
+pub(crate) fn expects_key(api_key: Option<&ApiKeySetting>, fallback: Option<&str>) -> bool {
+    api_key.map_or(fallback.is_some(), |key| !key.is_disabled())
+}
+
+/// Where the key of an endpoint with `api_key` and `fallback` comes from
+/// when none is saved: the first that yields one, as at runtime, or `None`
+/// when none does. A reference that cannot be read yields none.
+pub fn key_origin<'a>(
+    api_key: Option<&'a ApiKeySetting>,
+    fallback: Option<&'a str>,
+) -> Option<KeyOrigin<'a>> {
+    match api_key {
+        Some(ApiKeySetting::Disabled) => return None,
+        Some(key)
+            if key.env_name().is_none()
+                && key
+                    .resolve(&global_providers_path())
+                    .is_ok_and(|key| key.is_some()) =>
+        {
+            return Some(KeyOrigin::Written);
+        }
+        _ => {}
+    }
+    api_key
+        .and_then(ApiKeySetting::env_name)
+        .into_iter()
+        .chain(fallback)
+        .find(|variable| env_key(variable).is_ok_and(|key| key.is_some()))
+        .map(KeyOrigin::Variable)
+}
+
+fn configured_key(
+    api_key: Option<&ApiKeySetting>,
+    fallback: Option<&str>,
+) -> Result<Option<ApiKey>, KeyError> {
+    if let Some(setting) = api_key
+        && let Some(value) = setting.resolve(&global_providers_path())?
+    {
+        let source = match setting.env_name() {
+            Some(_) => KeySource::Environment,
+            None => KeySource::Config,
+        };
+        return Ok(Some(ApiKey { value, source }));
+    }
+    if api_key.is_some_and(ApiKeySetting::is_disabled) {
+        return Ok(None);
+    }
+    Ok(fallback
+        .map(env_key)
+        .transpose()?
+        .flatten()
+        .map(|value| ApiKey {
+            value,
+            source: KeySource::Environment,
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{BaseUrlError, Destination, needs_allow_http, parse_base_url};
+    use super::{
+        ApiKeySetting, BaseUrlError, Destination, KeyOrigin, key_origin, needs_allow_http,
+        parse_base_url,
+    };
 
     const OPENAI: &str = "openai";
+    const UNSET: &str = "TEST_CAUDRA_KEY_ORIGIN_UNSET";
+    const KEY: &str = "sk-written";
     const TYPESAFE: &str = "typesafe";
 
     #[test_case(OPENAI, "https://api.example.com/v1", OPENAI, "https://API.example.com:443/v1/", true ; "trailing_slash_case_and_default_port")]
@@ -264,5 +330,18 @@ mod tests {
     #[test_case("ftp://192.0.2.1", false ; "invalid")]
     fn consent_is_asked_only_for_remote_http(base_url: &str, expected: bool) {
         assert_eq!(needs_allow_http(base_url), expected);
+    }
+
+    #[test_case(Some(KEY), Some(UNSET), Some(KeyOrigin::Written) ; "a_key_written_out")]
+    #[test_case(Some(""), Some(UNSET), None ; "no_key")]
+    #[test_case(Some("sk-{env:TEST_CAUDRA_KEY_ORIGIN_UNSET}"), None, None ; "a_partial_reference_to_an_unset_variable")]
+    #[test_case(None, None, None ; "nothing_to_read")]
+    fn where_a_key_comes_from(
+        api_key: Option<&str>,
+        fallback: Option<&str>,
+        expected: Option<KeyOrigin<'_>>,
+    ) {
+        let api_key = api_key.map(|key| ApiKeySetting::from(key.to_owned()));
+        assert_eq!(key_origin(api_key.as_ref(), fallback), expected);
     }
 }

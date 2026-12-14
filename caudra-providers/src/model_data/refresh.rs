@@ -10,7 +10,7 @@ use std::time::Duration;
 use caudra_config::client::{self, ClientError};
 use caudra_config::decisions::DECISION_PRESETS;
 use caudra_config::models::{ModelsConfig, ModelsConfigError};
-use caudra_config::providers::{ProvidersConfig, all_builtins, resolve_api_key_env};
+use caudra_config::providers::{EndpointTable, ProvidersConfig, all_builtins, provider_key_env};
 use caudra_config::websearch::WebsearchBackendName;
 use caudra_models::sign::{Signature, SignatureError, verify};
 use caudra_models::{
@@ -534,7 +534,7 @@ impl ProtectedRouting {
         env.extend(
             DECISION_PRESETS
                 .iter()
-                .filter_map(|preset| preset.api_key_env.map(str::to_owned)),
+                .filter_map(|preset| preset.fallback_env.map(str::to_owned)),
         );
         env.extend(WebsearchBackendName::ALL.into_iter().flat_map(|backend| {
             backend
@@ -616,12 +616,12 @@ impl ProtectedRouting {
         let custom_env: HashSet<_> = config
             .providers
             .iter()
-            .map(|(slug, provider)| resolve_api_key_env(slug, Some(provider)))
+            .filter_map(|(slug, provider)| provider_key_env(slug, Some(provider)))
             .chain(
                 config
                     .decisions
                     .values()
-                    .filter_map(|endpoint| endpoint.api_key_env.clone()),
+                    .filter_map(|endpoint| endpoint.key_env().map(str::to_owned)),
             )
             .collect();
         snapshot.payload.catalog.retain(|slug, provider| {
@@ -910,7 +910,7 @@ mod tests {
         config.upsert(
             "custom".into(),
             caudra_config::providers::ProviderDef {
-                api_key_env: Some(CUSTOM_KEY.into()),
+                api_key: Some(caudra_config::api_key::ApiKeySetting::env(CUSTOM_KEY)),
                 ..Default::default()
             },
         );

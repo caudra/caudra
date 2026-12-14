@@ -45,7 +45,7 @@ test("a renamed provider keeps its account, usage, favorite and default model un
   const slug = `e2e-provider-rename-${info.project.name}`
   const to = `${slug}-renamed`
   try {
-    await writeFile(providersFile, `${providers}\n[${slug}]\ndisplay_name = "${name}"\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\ndiscover_models = false\n[[${slug}.models]]\nid = "${MODEL}"\n[[${slug}.accounts]]\nname = "${ACCOUNT}"\napi_key_env = "E2E_PROVIDER_RENAME_KEY"\n`)
+    await writeFile(providersFile, `${providers}\n[${slug}]\ndisplay_name = "${name}"\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\ndiscover_models = false\n[[${slug}.models]]\nid = "${MODEL}"\n[[${slug}.accounts]]\nname = "${ACCOUNT}"\napi_key = "{env:E2E_PROVIDER_RENAME_KEY}"\n`)
     await signIn(page, hub)
     await page.goto("/nodes/self/providers")
     const card = (provider: string) => page.locator(`[data-testid="provider-pool"][data-provider="${provider}"]`)

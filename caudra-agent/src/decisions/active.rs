@@ -137,6 +137,7 @@ pub fn use_decision_endpoint(
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::api_key::ApiKeySetting;
     use caudra_config::decisions::DECISION_PRESETS;
     use caudra_config::named_endpoint::KeySource;
     use caudra_storage::auth::save_decision_credentials;
@@ -162,7 +163,7 @@ mod tests {
         let mut providers = ProvidersConfig::default();
         for preset in &DECISION_PRESETS {
             let mut def = preset.def();
-            def.api_key_env = Some(KEY_VARIABLE.into());
+            def.api_key = Some(ApiKeySetting::env(KEY_VARIABLE));
             providers.decisions.insert(preset.name.into(), def);
         }
         providers

@@ -9,6 +9,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::decisions::DecisionEndpoint;
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::named_endpoint::ModelClass;
@@ -487,8 +488,10 @@ pub fn vault(dir: &StateDir) -> Result<Vec<VaultProviderAccount>, AgentError> {
         .providers
         .iter()
         .filter(|(slug, definition)| {
-            definition.api_key.is_none()
-                && definition.api_key_env.is_none()
+            definition
+                .api_key
+                .as_ref()
+                .is_some_and(ApiKeySetting::is_disabled)
                 && definition.accounts.is_empty()
                 && !stored.contains(slug)
                 && custom::own_definition(slug, &config).is_some()
@@ -992,7 +995,6 @@ mod tests {
             return;
         }
         let defined = custom_provider_def(
-            HUB_SLUG,
             HUB_SLUG.into(),
             Protocol::Openai,
             HUB_URL.into(),
@@ -1036,7 +1038,6 @@ mod tests {
         save_custom_provider(
             HUB_SLUG.into(),
             custom_provider_def(
-                HUB_SLUG,
                 HUB_SLUG.into(),
                 Protocol::Openai,
                 OWN_URL.into(),

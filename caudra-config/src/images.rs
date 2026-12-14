@@ -11,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeyError, ApiKeySetting};
 use crate::named_endpoint::{
-    self, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
+    self, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD,
 };
+use crate::providers::global_providers_path;
 use crate::{ConfigError, ConfigField, ConfigValue, FieldScope};
 
 /// The `providers.toml` table holding named image endpoints.
@@ -22,9 +23,7 @@ pub const IMAGES_TABLE: &str = "images";
 const SPEC_SEPARATOR: char = '/';
 const SPEC_MESSAGE: &str = "must be `<backend>/<model>`, such as `openai/gpt-image-2.5-sunburst`";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send prompts and credentials without TLS; set allow_http = true on this endpoint to opt in";
-const API_KEY_ENV_MESSAGE: &str = "must be an environment variable name, not a credential";
 const RESERVED_MESSAGE: &str = "is a built-in image backend; choose another name";
-const API_KEY_ENV_FIELD: &str = "api_key_env";
 const BASE_URL_FIELD: &str = "base_url";
 
 /// How an image backend is spoken to.
@@ -275,8 +274,6 @@ pub struct ImageEndpointDef {
     pub wire: ImageWire,
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ApiKeySetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
@@ -293,7 +290,6 @@ pub struct ImageEndpoint {
     pub name: String,
     pub wire: ImageWire,
     pub base_url: Url,
-    pub api_key_env: Option<String>,
     pub api_key: Option<ApiKeySetting>,
     pub models: Vec<String>,
 }
@@ -307,23 +303,17 @@ impl ImageEndpointDef {
         if ImageBackendPreset::find(name).is_some() {
             return Err(ImageEndpointError::Reserved { name: name.into() });
         }
-        let invalid = |field, message| ImageEndpointError::Invalid {
-            name: name.into(),
-            field,
-            message,
-        };
-        if let Some(variable) = &self.api_key_env
-            && !is_env_name(variable)
-        {
-            return Err(invalid(API_KEY_ENV_FIELD, API_KEY_ENV_MESSAGE));
-        }
-        let base_url = parse_base_url(&self.base_url, self.allow_http.unwrap_or(false))
-            .map_err(|message| invalid(BASE_URL_FIELD, message))?;
+        let base_url = parse_base_url(&self.base_url, self.allow_http.unwrap_or(false)).map_err(
+            |message| ImageEndpointError::Invalid {
+                name: name.into(),
+                field: BASE_URL_FIELD,
+                message,
+            },
+        )?;
         Ok(ImageEndpoint {
             name: name.into(),
             wire: self.wire,
             base_url,
-            api_key_env: self.api_key_env.clone(),
             api_key: self.api_key.clone(),
             models: self.models.clone(),
         })
@@ -331,6 +321,19 @@ impl ImageEndpointDef {
 }
 
 impl ImageEndpoint {
+    /// Whether it writes a key to send, so going without one is an error.
+    pub fn expects_key(&self) -> bool {
+        named_endpoint::expects_key(self.api_key.as_ref(), None)
+    }
+
+    /// Its `api_key`, a reference read now. An image endpoint has no
+    /// fallback variable.
+    pub fn configured_key(&self) -> Result<Option<String>, ApiKeyError> {
+        self.api_key
+            .as_ref()
+            .map_or(Ok(None), |key| key.resolve(&global_providers_path()))
+    }
+
     pub const FIELDS: &[ConfigField] = &[
         ConfigField {
             name: "wire",
@@ -353,17 +356,6 @@ impl ImageEndpoint {
             choices: &[],
             description: "API base URL, such as `https://api.together.xyz/v1`. HTTPS is required, except for numeric loopback HTTP or with `allow_http`.",
             secret: true,
-            ..ConfigField::GLOBAL
-        },
-        ConfigField {
-            name: "api_key_env",
-            ty: "string",
-            default: ConfigValue::Unset,
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "Environment variable holding the key when none is saved for this endpoint, never the key itself. A keyless endpoint, such as a local server, leaves it unset.",
             ..ConfigField::GLOBAL
         },
         API_KEY_CONFIG_FIELD,
@@ -405,8 +397,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        API_KEY_ENV_MESSAGE, IMAGE_BACKENDS, ImageBackendPreset, ImageEndpointDef,
-        ImageEndpointError, ImageSpec, ImageWire, PLAIN_HTTP_MESSAGE,
+        IMAGE_BACKENDS, ImageBackendPreset, ImageEndpointDef, ImageEndpointError, ImageSpec,
+        ImageWire, PLAIN_HTTP_MESSAGE,
     };
 
     const TOGETHER: &str = "https://api.together.xyz/v1";
@@ -415,7 +407,6 @@ mod tests {
         ImageEndpointDef {
             wire: ImageWire::Openai,
             base_url: base_url.into(),
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             models: Vec::new(),
@@ -472,14 +463,6 @@ mod tests {
             def(TOGETHER).resolve("openai"),
             Err(ImageEndpointError::Reserved { .. })
         ));
-    }
-
-    #[test]
-    fn api_key_env_must_name_a_variable() {
-        let mut endpoint = def(TOGETHER);
-        endpoint.api_key_env = Some("sk-live-123".into());
-        let error = endpoint.resolve("together").unwrap_err();
-        assert!(error.to_string().contains(API_KEY_ENV_MESSAGE), "{error}");
     }
 
     #[test_case("chatgpt", Some("openai") ; "subscription")]

@@ -1017,7 +1017,6 @@ mod tests {
     #[test]
     fn a_provider_the_hub_defined_offers_no_login() {
         let defined = custom_provider_def(
-            HUB_SLUG,
             HUB_SLUG.to_owned(),
             Protocol::Openai,
             HUB_URL.to_owned(),

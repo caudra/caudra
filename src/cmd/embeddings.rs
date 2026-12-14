@@ -9,9 +9,9 @@ use caudra_agent::named_endpoints::EmbeddingEndpoints;
 use caudra_config::embeddings::{
     EMBEDDING_PRESETS, EmbeddingEndpoint, EmbeddingEndpointDef, EmbeddingPreset, EmbeddingProtocol,
 };
-use caudra_config::providers::{ProvidersConfig, ProvidersFile};
+use caudra_config::providers::{EndpointTable, ProvidersConfig, ProvidersFile};
 use caudra_storage::StateDir;
-use caudra_storage::auth::{load_embedding_credentials, validate_name};
+use caudra_storage::auth::{ProviderCredentials, load_embedding_credentials, validate_name};
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 
 use super::endpoints::{
@@ -171,7 +171,7 @@ pub(super) fn render_status(storage: &StateDir, providers: &ProvidersConfig) -> 
             Ok((
                 name,
                 summary(&def.model, def.dimensions),
-                stored_key(storage, name, def.api_key_env.as_deref())?,
+                stored_key(storage, name, def)?,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -205,7 +205,7 @@ fn render_list(storage: &StateDir, providers: &ProvidersConfig) -> Result<String
                     |_| INVALID_HOST.to_owned(),
                     |endpoint| endpoint.base_url.authority().to_owned(),
                 ),
-                stored_key(storage, name, def.api_key_env.as_deref())?.column(),
+                stored_key(storage, name, def)?.column(),
                 active_column(active.as_deref() == Some(name.as_str())),
             ])
         })
@@ -221,13 +221,24 @@ fn summary(model: &str, dimensions: Option<u32>) -> String {
 }
 
 fn key(storage: &StateDir, endpoint: &EmbeddingEndpoint) -> Result<EndpointKey> {
-    stored_key(storage, &endpoint.name, endpoint.api_key_env.as_deref())
+    Ok(EndpointKey::of(
+        load_stored(storage, &endpoint.name)?,
+        endpoint.api_key.as_ref(),
+        endpoint.fallback_env(),
+    ))
 }
 
-fn stored_key(storage: &StateDir, name: &str, api_key_env: Option<&str>) -> Result<EndpointKey> {
-    let stored = load_embedding_credentials(storage, name)
-        .with_context(|| format!("load the key for embedding endpoint '{name}'"))?;
-    Ok(EndpointKey::of(stored, api_key_env))
+fn stored_key(storage: &StateDir, name: &str, def: &EmbeddingEndpointDef) -> Result<EndpointKey> {
+    Ok(EndpointKey::of(
+        load_stored(storage, name)?,
+        def.api_key.as_ref(),
+        def.fallback_env(),
+    ))
+}
+
+fn load_stored(storage: &StateDir, name: &str) -> Result<Option<ProviderCredentials>> {
+    load_embedding_credentials(storage, name)
+        .with_context(|| format!("load the key for embedding endpoint '{name}'"))
 }
 
 fn entries(providers: &ProvidersConfig) -> Vec<Entry> {
@@ -267,7 +278,7 @@ fn pick(entries: &[Entry], storage: &StateDir) -> Result<usize> {
     println!("  {MENU_HEADING}");
     println!();
     for (number, entry) in (1..).zip(entries) {
-        let badge = stored_key(storage, &entry.name, entry.def.api_key_env.as_deref())?.badge();
+        let badge = stored_key(storage, &entry.name, &entry.def)?.badge();
         let marker = if active.as_deref() == Some(entry.name.as_str()) {
             endpoints::ACTIVE_MARKER
         } else {
@@ -286,10 +297,8 @@ fn prompt_key(storage: &StateDir, name: &str, def: &EmbeddingEndpointDef) -> Res
     if let Some(key_url) = EmbeddingPreset::find(name).and_then(|preset| preset.key_url) {
         println!("  Get a key at {key_url}");
     }
-    let stored = load_embedding_credentials(storage, name)
-        .with_context(|| format!("load the key for embedding endpoint '{name}'"))?
-        .is_some();
-    let hint = match (&def.api_key_env, stored) {
+    let stored = load_stored(storage, name)?.is_some();
+    let hint = match (def.key_env(), stored) {
         (_, true) => "Enter keeps the saved key".to_owned(),
         (Some(variable), false) => format!("Enter falls back to {variable}"),
         (None, false) => "Enter to skip".to_owned(),
@@ -312,7 +321,6 @@ fn prompt_custom() -> Result<(String, EmbeddingEndpointDef)> {
         base_url: String::new(),
         model: String::new(),
         dimensions: None,
-        api_key_env: None,
         api_key: None,
         allow_http: None,
         usage_provider: None,
@@ -364,6 +372,7 @@ fn prompt_custom() -> Result<(String, EmbeddingEndpointDef)> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::api_key::ApiKeySetting;
     use caudra_storage::auth::save_embedding_credentials;
     use tempfile::TempDir;
 
@@ -374,7 +383,6 @@ mod tests {
     const TUNNEL_MODEL: &str = "embedder-1";
     const WIDTH: u32 = 768;
     const STORED_KEY: &str = "stored-embedding-key";
-    const UNSET_VARIABLE: &str = "TEST_CAUDRA_EMBEDDING_LIST_UNSET_KEY";
     const EXPECTED_LIST: &str = "\
 NAME    MODEL                   DIMENSIONS   HOST             KEY    ACTIVE
 openai  text-embedding-3-small  model's own  api.openai.com   none
@@ -384,7 +392,7 @@ tunnel  embedder-1              768          100.64.0.2:8080  saved  active
     fn providers() -> ProvidersConfig {
         let mut providers = ProvidersConfig::default();
         let mut openai = EMBEDDING_PRESETS[0].def();
-        openai.api_key_env = Some(UNSET_VARIABLE.into());
+        openai.api_key = Some(ApiKeySetting::Disabled);
         providers
             .embeddings
             .insert(EMBEDDING_PRESETS[0].name.into(), openai);
@@ -395,7 +403,6 @@ tunnel  embedder-1              768          100.64.0.2:8080  saved  active
                 base_url: TUNNEL_BASE_URL.into(),
                 model: TUNNEL_MODEL.into(),
                 dimensions: Some(WIDTH),
-                api_key_env: None,
                 api_key: None,
                 allow_http: Some(true),
                 usage_provider: None,

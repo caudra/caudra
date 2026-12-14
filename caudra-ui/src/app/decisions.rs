@@ -726,7 +726,6 @@ mod tests {
             protocol: DecisionProtocol::OpenAI,
             base_url: base_url.into(),
             model: Some(MODEL.into()),
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             images: None,

@@ -1,5 +1,5 @@
-//! The `api_key` a `providers.toml` table writes: a key, one whole
-//! `{env:NAME}` or `{file:PATH}` reference read only when the key is needed,
+//! The `api_key` a `providers.toml` table writes: a key, text holding
+//! `{env:NAME}` or `{file:PATH}` references read only when the key is needed,
 //! or `""`, which takes no key from config or fallbacks.
 
 use std::fmt;
@@ -9,13 +9,13 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::interpolation::{
-    self, ENV_OPEN, FileProblem, InterpolationError, Lookup, REFERENCE_CLOSE, is_whole_reference,
+    self, ENV_OPEN, FileProblem, InterpolationError, Lookup, REFERENCE_CLOSE, has_reference,
+    is_whole_reference,
 };
 use crate::providers::API_KEY_FIELD;
-use crate::{ConfigField, ConfigValue};
+use crate::{ConfigField, ConfigValue, global_env_value};
 
-/// The keys `providers.toml` keeps unexpanded while they hold one whole
-/// reference.
+/// The keys `providers.toml` keeps unexpanded while they hold a reference.
 pub const DEFERRED_KEYS: &[&str] = &[API_KEY_FIELD];
 const REDACTED: &str = "<redacted>";
 /// The `api_key` of a provider and of every named endpoint table.
@@ -23,13 +23,13 @@ pub(crate) const API_KEY_CONFIG_FIELD: ConfigField = ConfigField {
     name: API_KEY_FIELD,
     ty: "string",
     default: ConfigValue::Unset,
-    description: "The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference. Caudra reads a reference each time it needs the key, and an unset variable or a missing file gives no key. A reference with other text around it is read when the file loads. Caudra uses a key saved by `caudra auth login` first, then this one, then the variable it reads by default, such as `OPENAI_API_KEY`. `\"\"` turns off this key and that variable",
+    description: "The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}` references. Caudra reads the references each time it needs the key, and an unset variable or a missing file anywhere in it gives no key. Caudra uses a key saved by `caudra auth login` first, then this one, then the variable it reads by default, such as `OPENAI_API_KEY`. `\"\"` turns off this key and that variable",
     secret: true,
     ..ConfigField::GLOBAL
 };
 /// The `api_key` of a `[[<slug>.accounts]]` entry.
 pub(crate) const ACCOUNT_API_KEY_CONFIG_FIELD: ConfigField = ConfigField {
-    description: "This account's API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference that Caudra reads each time it needs the key. It takes the place of the key `caudra auth login` saved under the account's name",
+    description: "This account's API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}` references that Caudra reads each time it needs the key. It takes the place of the key `caudra auth login` saved under the account's name",
     ..API_KEY_CONFIG_FIELD
 };
 
@@ -37,7 +37,8 @@ pub(crate) const ACCOUNT_API_KEY_CONFIG_FIELD: ConfigField = ConfigField {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ApiKeySetting {
     Literal(String),
-    /// One whole `{env:NAME}` or `{file:PATH}` reference.
+    /// Text holding `{env:NAME}` or `{file:PATH}` references, such as
+    /// `{env:OPENAI_API_KEY}` or `sk-{file:key}`.
     Reference(String),
     /// `""`: no key from config or fallbacks.
     Disabled,
@@ -80,16 +81,16 @@ impl ApiKeySetting {
     /// `NAME` of a whole `{env:NAME}`.
     pub fn env_name(&self) -> Option<&str> {
         match self {
-            Self::Reference(text) => text
+            Self::Reference(text) if is_whole_reference(text) => text
                 .strip_prefix(ENV_OPEN)
                 .and_then(|rest| rest.strip_suffix(REFERENCE_CLOSE)),
-            Self::Literal(_) | Self::Disabled => None,
+            Self::Reference(_) | Self::Literal(_) | Self::Disabled => None,
         }
     }
 
-    /// The key, a reference read now as `providers_file` reads it. `None`
-    /// when there is none: `""`, an unset or empty variable, or a missing or
-    /// empty file.
+    /// The key, its references read now as `providers_file` reads them.
+    /// `None` when there is none: `""`, or a reference to an unset variable
+    /// or a missing file anywhere in it, or an empty result.
     pub fn resolve(&self, providers_file: &Path) -> Result<Option<String>, ApiKeyError> {
         let reference = match self {
             Self::Literal(key) => return Ok(Some(key.clone())),
@@ -116,11 +117,22 @@ impl ApiKeySetting {
     }
 }
 
+/// The fallback variable `name` as the global environment sets it: the
+/// process's own or the global `.env`, never a project's. `None` when it is
+/// unset or empty.
+pub fn env_key(name: &str) -> Result<Option<String>, ApiKeyError> {
+    global_env_value(name)
+        .map(|value| value.filter(|value| !value.is_empty()))
+        .map_err(|_| ApiKeyError::NotUnicode {
+            name: name.to_owned(),
+        })
+}
+
 impl From<String> for ApiKeySetting {
     fn from(text: String) -> Self {
         match text.as_str() {
             "" => Self::Disabled,
-            written if is_whole_reference(written) => Self::Reference(text),
+            written if has_reference(written) => Self::Reference(text),
             _ => Self::Literal(text),
         }
     }
@@ -136,9 +148,10 @@ impl fmt::Debug for ApiKeySetting {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(_) => formatter.debug_tuple("Literal").field(&REDACTED).finish(),
-            Self::Reference(reference) => {
+            Self::Reference(reference) if is_whole_reference(reference) => {
                 formatter.debug_tuple("Reference").field(reference).finish()
             }
+            Self::Reference(_) => formatter.debug_tuple("Reference").field(&REDACTED).finish(),
             Self::Disabled => formatter.write_str("Disabled"),
         }
     }
@@ -171,6 +184,7 @@ mod tests {
     const PROVIDERS: &str = "providers.toml";
     const KEY: &str = "sk-canary-api-key-3f9a";
     const KEY_FILE: &str = "key";
+    const PREFIX: &str = "Bearer ";
     /// Unique to these tests, so neither the process nor a developer sets it.
     const SET: &str = "CAUDRA_TEST_API_KEY_SET";
     const UNSET: &str = "CAUDRA_TEST_API_KEY_UNSET";
@@ -185,6 +199,11 @@ mod tests {
     #[test_case("{file:missing}", None ; "missing_file")]
     #[test_case(&format!("{{env:{SET}}}"), Some(KEY) ; "set_variable")]
     #[test_case(&format!("{{file:{KEY_FILE}}}"), Some(KEY) ; "present_file")]
+    #[test_case(&format!("{PREFIX}{{env:{SET}}}"), Some(&format!("{PREFIX}{KEY}")) ; "partial_set_variable")]
+    #[test_case(&format!("{PREFIX}{{env:{UNSET}}}"), None ; "partial_unset_variable")]
+    #[test_case(&format!("{PREFIX}{{file:{KEY_FILE}}}"), Some(&format!("{PREFIX}{KEY}")) ; "partial_present_file")]
+    #[test_case(&format!("{{env:{SET}}}{{env:{UNSET}}}"), None ; "one_of_two_unset")]
+    #[test_case(&format!("{PREFIX}{{file:missing}}"), None ; "partial_missing_file")]
     fn keys_resolve(written: &str, expected: Option<&str>) {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(KEY_FILE), format!("{KEY}\n")).unwrap();
@@ -216,7 +235,8 @@ mod tests {
     #[test_case("", ApiKeySetting::Disabled ; "empty")]
     #[test_case("{env:OPENAI_API_KEY}", ApiKeySetting::Reference("{env:OPENAI_API_KEY}".into()) ; "variable")]
     #[test_case("{file:~/keys/openai}", ApiKeySetting::Reference("{file:~/keys/openai}".into()) ; "file")]
-    #[test_case("sk-{env:OPENAI_API_KEY}", ApiKeySetting::Literal("sk-{env:OPENAI_API_KEY}".into()) ; "partial_reference")]
+    #[test_case("sk-{env:OPENAI_API_KEY}", ApiKeySetting::Reference("sk-{env:OPENAI_API_KEY}".into()) ; "partial_reference")]
+    #[test_case("sk-${env:OPENAI_API_KEY}", ApiKeySetting::Literal("sk-${env:OPENAI_API_KEY}".into()) ; "escaped_reference")]
     fn keys_round_trip_as_written(written: &str, expected: ApiKeySetting) {
         let setting = ApiKeySetting::from(written);
         assert_eq!(setting, expected);
@@ -230,6 +250,8 @@ mod tests {
     #[test_case("{file:key}", None ; "file")]
     #[test_case(KEY, None ; "literal")]
     #[test_case("", None ; "disabled")]
+    #[test_case("sk-{env:OPENAI_API_KEY}", None ; "partial")]
+    #[test_case("{env:OPENAI_API_KEY}{env:OPENAI_API_KEY}", None ; "two_variables")]
     fn env_names(written: &str, expected: Option<&str>) {
         assert_eq!(ApiKeySetting::from(written).env_name(), expected);
     }
@@ -239,9 +261,10 @@ mod tests {
         assert_eq!(ApiKeySetting::env(SET).env_name(), Some(SET));
     }
 
-    #[test]
-    fn debug_hides_a_literal_key() {
-        let printed = format!("{:?}", ApiKeySetting::from(KEY));
+    #[test_case(KEY ; "literal")]
+    #[test_case(&format!("{KEY}{{env:{SET}}}") ; "partial_reference")]
+    fn debug_hides_a_written_key(written: &str) {
+        let printed = format!("{:?}", ApiKeySetting::from(written));
         assert!(!printed.contains(KEY), "{printed}");
     }
 }

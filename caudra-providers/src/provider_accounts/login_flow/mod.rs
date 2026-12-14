@@ -18,7 +18,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use caudra_config::providers::{ProvidersConfig, resolve_api_key_env};
+use caudra_config::providers::{ProvidersConfig, provider_key_env};
 use caudra_storage::auth::ProviderCredentials;
 use caudra_storage::provider_accounts::{AccountIdentity, StoredSecret};
 
@@ -500,7 +500,8 @@ pub fn begin(request: LoginRequest, options: &LoginOptions) -> Result<PendingLog
         }
         LoginRequest::ApiKey { provider } => {
             let (deadline, expires_at) = expiry(API_KEY_LIFETIME);
-            let env_hint = resolve_api_key_env(provider, ProvidersConfig::load().get(provider));
+            let env_hint = provider_key_env(provider, ProvidersConfig::load().get(provider))
+                .unwrap_or_default();
             (
                 Challenge::ApiKey {
                     env_hint,

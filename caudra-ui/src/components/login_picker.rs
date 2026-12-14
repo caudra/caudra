@@ -10,6 +10,7 @@ use caudra_agent::decisions::{
     DecisionsError, SavedDecisionEndpoint, preset_def, save_decision_endpoint,
 };
 use caudra_agent::embeddings::{EmbeddingsError, SavedEmbeddingEndpoint, save_embedding_endpoint};
+use caudra_config::api_key::env_key;
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfigError,
 };
@@ -19,7 +20,7 @@ use caudra_config::embeddings::{
 };
 use caudra_config::providers::{
     self, EndpointTable, Protocol, ProviderDef, ProviderSlugError, ProvidersConfig, ProvidersFile,
-    custom_provider_slug,
+    custom_provider_def, custom_provider_slug, provider_key_env,
 };
 use caudra_grab::grab_scope;
 use caudra_providers::catalog_providers;
@@ -252,7 +253,6 @@ impl EndpointDraft {
                 protocol,
                 base_url: String::new(),
                 model: None,
-                api_key_env: None,
                 api_key: None,
                 allow_http: None,
                 images: None,
@@ -269,7 +269,6 @@ impl EndpointDraft {
                 base_url: String::new(),
                 model: String::new(),
                 dimensions: None,
-                api_key_env: None,
                 api_key: None,
                 allow_http: None,
                 usage_provider: None,
@@ -291,10 +290,10 @@ impl EndpointDraft {
         }
     }
 
-    fn api_key_env(&self) -> Option<&str> {
+    fn key_env(&self) -> Option<&str> {
         match &self.def {
-            EndpointDef::Decision(def) => def.api_key_env.as_deref(),
-            EndpointDef::Embedding(def) => def.api_key_env.as_deref(),
+            EndpointDef::Decision(def) => def.key_env(),
+            EndpointDef::Embedding(def) => def.key_env(),
         }
     }
 
@@ -740,7 +739,9 @@ impl LoginPicker {
                 let stored_auth = stored_kind(&storage, b.slug);
                 let has_env = match CopilotIdentity::from_slug(b.slug) {
                     Some(identity) => copilot_auth::env_override(identity).is_some(),
-                    None => std::env::var(b.default_api_key_env).is_ok(),
+                    None => {
+                        provider_key_env(b.slug, config.get(b.slug)).is_some_and(|v| holds_key(&v))
+                    }
                 };
                 let configured = stored_auth.is_none()
                     && !has_env
@@ -765,10 +766,7 @@ impl LoginPicker {
                 continue;
             }
             let stored_auth = stored_kind(&storage, slug);
-            let has_env = def
-                .api_key_env
-                .as_deref()
-                .is_some_and(|e| std::env::var(e).is_ok());
+            let has_env = provider_key_env(slug, Some(def)).is_some_and(|v| holds_key(&v));
             items.push(ProviderItem {
                 slug: slug.clone(),
                 display_name: def.display_name.clone().unwrap_or_else(|| slug.clone()),
@@ -1800,7 +1798,7 @@ fn provider_account_choices(
     let signed_out = def
         .into_iter()
         .flat_map(|def| &def.accounts)
-        .filter(|entry| entry.api_key_env.is_none())
+        .filter(|entry| entry.api_key.is_none())
         .filter(|entry| stored.iter().all(|(name, _)| name.as_str() != entry.name))
         .filter_map(|entry| ProviderAccountName::new(&entry.name).ok())
         .map(|name| (name, SIGNED_OUT_DETAIL.to_owned()));
@@ -1883,19 +1881,15 @@ fn save_provider_key(
 
     let needs_url = providers::builtin_provider(&slug).is_some_and(|b| b.needs_url);
     if let Some(info) = &custom {
-        let api_key_env = format!("{}_API_KEY", slug.to_uppercase().replace('-', "_"));
-        let provider_def = ProviderDef {
-            display_name: Some(display_name.clone()),
-            protocol: Some(
-                info.protocol
-                    .parse::<Protocol>()
-                    .unwrap_or(Protocol::Openai),
-            ),
-            base_url: Some(info.base_url.clone()),
-            api_key_env: Some(api_key_env),
-            discover_models: true,
-            ..Default::default()
-        };
+        let provider_def = custom_provider_def(
+            display_name.clone(),
+            info.protocol
+                .parse::<Protocol>()
+                .unwrap_or(Protocol::Openai),
+            info.base_url.clone(),
+            Vec::new(),
+            true,
+        );
         if let Err(e) = config
             .upsert(slug.clone(), provider_def)
             .and_then(|()| config.save())
@@ -2005,6 +1999,11 @@ fn endpoint_items(config: &ProvidersConfig, storage: &StateDir) -> Vec<ProviderI
     items
 }
 
+/// Whether `variable` holds a key in the global environment.
+fn holds_key(variable: &str) -> bool {
+    matches!(env_key(variable), Ok(Some(_)))
+}
+
 fn endpoint_rows(
     class: EndpointClass,
     drafts: impl Iterator<Item = EndpointDraft>,
@@ -2024,9 +2023,7 @@ fn endpoint_rows(
                     .stored_key(storage, &draft.name)
                     .then_some(ProviderAuthKind::ApiKey)
             },
-            has_env: draft
-                .api_key_env()
-                .is_some_and(|variable| std::env::var_os(variable).is_some()),
+            has_env: draft.key_env().is_some_and(holds_key),
             configured: configured(&draft),
             section: Some(labels.section),
             kind: ItemKind::Endpoint {
@@ -2049,7 +2046,7 @@ fn endpoint_rows(
 /// Where to get a key, and what a blank one does.
 fn endpoint_key_hint(storage: Option<&StateDir>, draft: &EndpointDraft) -> String {
     let stored = storage.is_some_and(|storage| draft.class().stored_key(storage, &draft.name));
-    let blank = match (draft.api_key_env(), stored) {
+    let blank = match (draft.key_env(), stored) {
         (_, true) => KEEPS_SAVED_KEY.to_owned(),
         (Some(variable), false) => format!("Enter falls back to {variable}"),
         (None, false) => SKIPS_KEY.to_owned(),
@@ -2664,7 +2661,6 @@ mod tests {
                 .iter()
                 .map(|name| providers::ProviderAccountDef {
                     name: (*name).into(),
-                    api_key_env: None,
                     api_key: None,
                     fallback: false,
                     lend_only: false,

@@ -9,6 +9,7 @@ use std::fmt::Write;
 use std::fs::File;
 use std::sync::{Arc, PoisonError, RwLock};
 
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::atomic_file::Locking;
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
@@ -151,7 +152,8 @@ pub trait EndpointClass {
 
     fn resolve(def: &Self::Def, name: &str) -> Result<Self::Endpoint, String>;
 
-    /// `stored`, else the value of the endpoint's `api_key_env`.
+    /// The first of `stored`, the endpoint's `api_key` and its fallback
+    /// variable that yields a key.
     fn api_key(endpoint: &Self::Endpoint, stored: Option<String>)
     -> Result<Option<ApiKey>, String>;
 
@@ -306,7 +308,8 @@ pub enum KeyInput<'a> {
     /// for.
     Keep,
     Given(&'a str),
-    /// Drops the saved key and the variable, for a server that takes none.
+    /// Drops the saved key and writes `api_key = ""`, for a server that
+    /// takes none.
     Keyless,
 }
 
@@ -1165,11 +1168,13 @@ fn remove_in<C: EndpointClass>(
     })
 }
 
-/// Binds the key to `def`'s destination: sets the variable `def` may use,
-/// which is the one it had while its destination stays, or a preset's at
-/// that preset's own server, and says what becomes of the saved key. A
-/// changed destination with a key or variable bound to the old one needs a
-/// new key or `Keyless`.
+/// Binds the key to `def`'s destination: keeps the `api_key` `def` writes
+/// only while it is the one it had and its destination stays, so a key or
+/// variable never follows the endpoint to another server, and says what
+/// becomes of the saved key. The fallback of a preset applies at that
+/// preset's own server unwritten. A changed destination with a key or
+/// variable bound to the old one needs a new key or `Keyless`, which writes
+/// `api_key = ""`.
 fn bind<'a, C: EndpointClass>(
     existing: Option<&C::Def>,
     stored: bool,
@@ -1180,16 +1185,17 @@ fn bind<'a, C: EndpointClass>(
     let moved = existing.map_or(stored, |existing| {
         !existing.destination().same_as(&destination)
     });
-    let bound = existing.is_some_and(|existing| existing.api_key_env().is_some()) || stored;
-    let variable = def
-        .api_key_env()
-        .filter(|variable| {
-            (!moved && existing.and_then(EndpointTable::api_key_env) == Some(*variable))
-                || C::Def::preset_keys().any(|(preset, preset_variable)| {
-                    preset_variable == *variable && preset.same_as(&destination)
-                })
-        })
-        .map(str::to_owned);
+    let bound = stored
+        || existing.is_some_and(|existing| {
+            existing.key_env().is_some()
+                || existing
+                    .api_key()
+                    .is_some_and(|api_key| !api_key.is_disabled())
+        });
+    let written = def
+        .api_key()
+        .filter(|api_key| !moved && existing.and_then(EndpointTable::api_key) == Some(*api_key))
+        .cloned();
     let action = match key {
         KeyInput::Given(_) if def.signs_in() => {
             return Err(EndpointsError::Invalid(SIGNS_IN_MESSAGE.into()));
@@ -1200,9 +1206,11 @@ fn bind<'a, C: EndpointClass>(
         KeyInput::Keep if moved && bound => return Err(EndpointsError::KeyRequired),
         KeyInput::Keep => KeyAction::Keep,
     };
-    def.set_api_key_env(match action {
-        KeyAction::Delete => None,
-        KeyAction::Keep | KeyAction::Store(_) => variable,
+    def.set_api_key(match (&action, key) {
+        _ if def.signs_in() => None,
+        (_, KeyInput::Keyless) => Some(ApiKeySetting::Disabled),
+        (KeyAction::Store(_), _) => written.filter(|api_key| !api_key.is_disabled()),
+        _ => written,
     });
     Ok(action)
 }
@@ -1449,7 +1457,6 @@ mod tests {
             base_url: base_url.into(),
             model: "embedder".into(),
             dimensions: None,
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             usage_provider: None,
@@ -1647,8 +1654,8 @@ mod tests {
         .unwrap();
         assert_eq!(stored(&dir, OPENAI), None);
         assert_eq!(
-            file.endpoints::<EmbeddingEndpointDef>()[OPENAI].api_key_env,
-            None
+            file.endpoints::<EmbeddingEndpointDef>()[OPENAI].api_key,
+            Some(ApiKeySetting::Disabled)
         );
         assert_ne!(key_generation(&dir), generation);
     }
@@ -1664,11 +1671,11 @@ mod tests {
             ..preset.def()
         };
         saved(&mut file, &dir, TUNNEL, def, KeyInput::Keep).unwrap();
+        let saved = &file.endpoints::<EmbeddingEndpointDef>()[TUNNEL];
+        assert_eq!(saved.api_key, None);
         assert_eq!(
-            file.endpoints::<EmbeddingEndpointDef>()[TUNNEL]
-                .api_key_env
-                .as_deref(),
-            kept.then_some(preset.api_key_env.unwrap())
+            saved.key_env(),
+            kept.then_some(preset.fallback_env.unwrap())
         );
     }
 
@@ -2397,7 +2404,7 @@ mod tests {
         let (_tmp, dir) = state_dir();
         let file = ProvidersFile::default();
         let draft = EmbeddingEndpointDef {
-            api_key_env: Some(VARIABLE.into()),
+            api_key: Some(ApiKeySetting::env(VARIABLE)),
             ..tunnel(MOVED_BASE_URL)
         };
         unsafe { env::set_var(VARIABLE, ENV_CANARY) };

@@ -5,12 +5,12 @@ use std::path::Path;
 
 use toml_edit::{DocumentMut, Item, Key, Table, Value};
 
-use super::{EndpointTable, MIN_PROVIDER_ORDER, ProvidersFile, ProvidersFileError};
+use super::{API_KEY_FIELD, EndpointTable, MIN_PROVIDER_ORDER, ProvidersFile, ProvidersFileError};
+use crate::api_key::ApiKeySetting;
 use crate::global_file::{GlobalDocument, GlobalFileError};
 use crate::model_glob;
 use crate::toml_document::set_value;
 
-const API_KEY_ENV_KEY: &str = "api_key_env";
 const SPEC_SEPARATOR: char = '/';
 const PROVIDER_TABLE: &str = "provider";
 const DEFAULT_MODEL_KEY: &str = "default_model";
@@ -35,8 +35,8 @@ impl ProvidersFile {
     /// Moves `[from]`, its accounts and switching with it, to `[to]` where it
     /// stands, its own `default_model` from `from/<model>` to `to/<model>`,
     /// and `from` in the provider order to `to`. `key_env` is written as the
-    /// provider's `api_key_env` when it names none, for a key read from the
-    /// variable its old slug implied. The order follows even without a
+    /// provider's `api_key = "{env:<key_env>}"` when it has none, for a key
+    /// read from the variable its old slug fell back to. The order follows even without a
     /// `[from]`, as for a provider the managing hub defines. False when
     /// nothing in the file names `from`, as after the same rename.
     pub fn rename_provider(
@@ -71,10 +71,11 @@ impl ProvidersFile {
         if let Some((key, mut item)) = table.remove_entry(from) {
             if let Some(provider) = item.as_table_like_mut() {
                 if let Some(env) = key_env
-                    && def.api_key_env.is_none()
+                    && def.api_key.is_none()
                 {
-                    set_value(provider, API_KEY_ENV_KEY, Value::from(env));
-                    def.api_key_env = Some(env.to_owned());
+                    let key = ApiKeySetting::env(env);
+                    set_value(provider, API_KEY_FIELD, Value::from(key.as_written()));
+                    def.api_key = Some(key);
                 }
                 if let Some(model) = provider
                     .get(DEFAULT_MODEL_KEY)
@@ -234,7 +235,7 @@ mod tests {
     const OTHER: &str = "openai";
     const KEY_ENV: &str = "NINFER_4090_API_KEY";
     const PROVIDERS: &str = r#"# my providers
-version = 5
+version = 6
 
 [openai]
 base_url = "https://openai.example/v1"
@@ -331,7 +332,12 @@ enabled = false
         let reparsed = ProvidersFile::parse(&file.render()).unwrap();
 
         assert_eq!(
-            reparsed.get(TO).unwrap().api_key_env.as_deref(),
+            reparsed
+                .get(TO)
+                .unwrap()
+                .api_key
+                .as_ref()
+                .and_then(ApiKeySetting::env_name),
             Some(KEY_ENV)
         );
     }
@@ -350,7 +356,7 @@ enabled = false
     #[test_case(&[FROM, TO], &[] ; "nothing_else_listed")]
     fn the_order_follows_a_provider_the_file_has_no_table_for(listed: &[&str], followed: &[&str]) {
         let order: Vec<String> = listed.iter().map(|slug| (*slug).to_owned()).collect();
-        let mut file = ProvidersFile::parse("version = 5\n").unwrap();
+        let mut file = ProvidersFile::parse("version = 6\n").unwrap();
         file.set_provider_order(&order).unwrap();
 
         assert!(file.rename_provider(FROM, TO, None).unwrap());
@@ -441,7 +447,7 @@ enabled = false
 
     #[test]
     fn an_endpoint_table_moves_in_place_with_its_comments() {
-        const ENDPOINTS: &str = r#"version = 5
+        const ENDPOINTS: &str = r#"version = 6
 
 # local box
 [decisions.ninfer-4090]
@@ -487,7 +493,7 @@ base_url = "https://typesafe.example/v1"
     #[test]
     fn an_inline_endpoint_table_is_written_anew() {
         let mut file = ProvidersFile::parse(&format!(
-            "version = 5\nembeddings = {{ {FROM} = {{ protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"embedder\" }} }}\n"
+            "version = 6\nembeddings = {{ {FROM} = {{ protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\", model = \"embedder\" }} }}\n"
         ))
         .unwrap();
 

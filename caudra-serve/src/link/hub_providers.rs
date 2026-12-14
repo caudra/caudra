@@ -105,7 +105,7 @@ pub(super) async fn add(
             REFUSED_PROTOCOL,
         );
     };
-    let definition = custom_provider_def(&slug, name, protocol, base_url, models, asked.keyed);
+    let definition = custom_provider_def(name, protocol, base_url, models, asked.keyed);
     if let Err(code) =
         CustomProvider::of(&slug, &definition).map_or(Err(INVALID_BODY_KIND), exported)
     {
@@ -381,7 +381,6 @@ pub(super) mod tests {
     pub(in crate::link) const NINFER_OUTPUT: u32 = 32_768;
     const NINFER_NAME: &str = "Custom (ninfer-4090)";
     const NINFER_URL: &str = "https://ninfer.example.com/v1";
-    const NINFER_KEY_ENV: &str = "NINFER_4090_API_KEY";
     const NINFER_KEY: &str = "sk-canary-ninfer";
     const FAST_MODEL: &str = "qwen3.8-4b";
     const FALLBACK_MODEL: &str = "qwen3.8-14b";
@@ -392,7 +391,7 @@ pub(super) mod tests {
     const REFERENCE_TEXT: &str = "{env:NINFER_4090_API_KEY}";
 
     /// The `ninfer-4090` table of a hub's `providers.toml`: every field it
-    /// lends set, and the key and variable it never lends.
+    /// lends set, and the key it never lends.
     pub(in crate::link) fn ninfer() -> ProviderDef {
         let purpose = |models: &[&str]| {
             PurposeModels::new(models.iter().map(|model| (*model).to_owned()).collect()).unwrap()
@@ -401,7 +400,6 @@ pub(super) mod tests {
             display_name: Some(NINFER_NAME.to_owned()),
             protocol: Some(Protocol::OpenaiResponses),
             base_url: Some(NINFER_URL.to_owned()),
-            api_key_env: Some(NINFER_KEY_ENV.to_owned()),
             api_key: Some(NINFER_KEY.into()),
             default_model: Some(format!("{NINFER}/{NINFER_MODEL}")),
             discover_models: true,
@@ -454,7 +452,7 @@ pub(super) mod tests {
     }
 
     /// Every field the hub lends reaches the node as the hub wrote it, and
-    /// neither the key nor the variable that holds it leaves the hub.
+    /// the key never leaves the hub.
     #[test]
     fn a_definition_crosses_the_link_whole_but_for_how_it_signs_in() {
         let wire = serde_json::to_string(&told(&ninfer()).unwrap()).unwrap();
@@ -464,7 +462,6 @@ pub(super) mod tests {
             .definition();
 
         let expected = ProviderDef {
-            api_key_env: None,
             api_key: None,
             ..ninfer()
         };
@@ -472,9 +469,7 @@ pub(super) mod tests {
             serde_json::to_value(held).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
-        for secret in [NINFER_KEY_ENV, NINFER_KEY] {
-            assert!(!wire.contains(secret), "{secret} in {wire}");
-        }
+        assert!(!wire.contains(NINFER_KEY), "{NINFER_KEY} in {wire}");
     }
 
     #[test]

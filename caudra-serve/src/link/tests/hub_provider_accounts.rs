@@ -2028,7 +2028,6 @@ fn a_lend_only_provider_account_is_still_lent_to_its_node() {
     let mut file = ProvidersFile::load().unwrap();
     let entry = ProviderAccountDef {
         name: WORK.to_owned(),
-        api_key_env: None,
         api_key: None,
         fallback: false,
         lend_only: true,

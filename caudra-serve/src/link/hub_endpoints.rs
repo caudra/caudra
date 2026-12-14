@@ -58,7 +58,7 @@ const REMOVED: &str = "The hub no longer defines this endpoint, so the node cann
 pub(crate) const SIGNS_IN_KIND: &str = "signs_in";
 const SIGNS_IN: &str = "It signs in with the hub's own Copilot account, which never leaves the hub";
 const REFERENCE: &str = "Its base URL or model reads a variable or a file, which never leaves the hub. Write them out in providers.toml to lend it";
-const KEY_UNSET: &str = "Its key comes from a variable that is not set where the hub runs. Set it there, or save the key on the hub's Models page, to lend it";
+const KEY_UNSET: &str = "It expects a key, and none is saved, written in providers.toml, or set in its variable where the hub runs. Save the key on the hub's Models page, or set the variable there, to lend it";
 const KEY_UNREADABLE: &str = "The hub could not read its key; see the server's log";
 const KEY_TOO_LARGE: &str = "Its key is too long to lend in one message to a node";
 const UNSAFE: &str = "Its base URL or model is not one a node takes: the base URL must be http or https with no user name, password, query, or fragment";
@@ -214,8 +214,9 @@ fn exported<C: EndpointClass>(
 
 /// What a node gets of `def`, the table `name` as written, with its key,
 /// or why it stays on the hub: a reference, a shape a node refuses, or a
-/// key the hub cannot read now. The key is the one saved on the hub, else
-/// the value its `api_key_env` names, read on the hub each time.
+/// key the hub cannot read now. The key is the first of the one saved on
+/// the hub, its `api_key` and its fallback variable that yields one, read on
+/// the hub each time.
 fn lent<C: EndpointClass>(
     class: ModelClass,
     name: &str,
@@ -258,7 +259,7 @@ fn lent<C: EndpointClass>(
         tracing::warn!(class = class.as_str(), endpoint = %name, %error, "a model endpoint's key on the hub is not one it sends");
         KEY_UNREADABLE_KIND
     })?;
-    if key.is_none() && def.api_key_env().is_some() {
+    if key.is_none() && def.expects_key() {
         return Err(KEY_UNSET_KIND);
     }
     if key
@@ -670,7 +671,6 @@ mod tests {
             protocol: DecisionProtocol::OpenAI,
             base_url: BASE_URL.to_owned(),
             model: Some(MODEL.to_owned()),
-            api_key_env: None,
             api_key: None,
             allow_http: None,
             images: None,

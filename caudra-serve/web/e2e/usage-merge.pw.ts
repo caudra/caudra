@@ -41,7 +41,7 @@ test("usage left under an account the node no longer has merges into a current a
   const name = `E2E usage merge ${info.project.name}`
   const slug = `e2e-usage-merge-${info.project.name}`
   try {
-    await writeFile(providersFile, `${providers}\n[${slug}]\ndisplay_name = "${name}"\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\ndiscover_models = false\n[[${slug}.models]]\nid = "${MODEL}"\n[[${slug}.accounts]]\nname = "${ACCOUNT}"\napi_key_env = "E2E_USAGE_MERGE_KEY"\n`)
+    await writeFile(providersFile, `${providers}\n[${slug}]\ndisplay_name = "${name}"\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\ndiscover_models = false\n[[${slug}.models]]\nid = "${MODEL}"\n[[${slug}.accounts]]\nname = "${ACCOUNT}"\napi_key = "{env:E2E_USAGE_MERGE_KEY}"\n`)
     await signIn(page, hub)
     await page.goto("/nodes/self/providers")
     await expect(page.locator(`[data-testid="provider-pool"][data-provider="${slug}"]`)).toContainText(ACCOUNT)

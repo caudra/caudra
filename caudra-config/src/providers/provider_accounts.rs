@@ -26,7 +26,6 @@ pub const MIN_PROVIDER_ORDER: usize = 2;
 pub(super) const ACCOUNTS_KEY: &str = "accounts";
 const NAME_KEY: &str = "name";
 const DUPLICATE_ACCOUNT_MESSAGE: &str = "account names must be unique per provider";
-const EMPTY_API_KEY_ENV_MESSAGE: &str = "must name an environment variable";
 const THRESHOLDS_MESSAGE: &str = "needs 0 <= switch_below < prefer_below <= 100";
 const EMPTY_WINDOWS_MESSAGE: &str =
     "must list at least one window, or be left out to watch every window";
@@ -49,8 +48,6 @@ pub enum ProviderAccountsConfigError {
     },
     #[error("{provider}.accounts lists `{name}` more than once, and {DUPLICATE_ACCOUNT_MESSAGE}")]
     DuplicateName { provider: String, name: String },
-    #[error("{provider}.accounts: the api_key_env of `{name}` {EMPTY_API_KEY_ENV_MESSAGE}")]
-    EmptyApiKeyEnv { provider: String, name: String },
     #[error(
         "{provider}.switching {THRESHOLDS_MESSAGE}, but switch_below is {switch_below} and prefer_below is {prefer_below}"
     )]
@@ -78,10 +75,6 @@ pub enum ProviderAccountsConfigError {
 #[serde(deny_unknown_fields)]
 pub struct ProviderAccountDef {
     pub name: String,
-    /// Where an API-key account reads its key, in place of the key
-    /// `caudra auth login` saved.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
     /// This account's key, in place of the key `caudra auth login` saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ApiKeySetting>,
@@ -106,17 +99,6 @@ impl ProviderAccountDef {
             env: None,
             choices: &[],
             description: "The account name, which `caudra auth login --name` saves an account under and `caudra auth use` selects. It takes lowercase letters, digits, `-`, and `_`, and `auto` is reserved",
-            ..ConfigField::GLOBAL
-        },
-        ConfigField {
-            name: "api_key_env",
-            ty: "string",
-            default: ConfigValue::Unset,
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "The environment variable that holds this account's API key. Leave it out to use the key `caudra auth login` saved",
             ..ConfigField::GLOBAL
         },
         ACCOUNT_API_KEY_CONFIG_FIELD,
@@ -152,16 +134,6 @@ impl ProviderAccountDef {
                 source,
             }
         })?;
-        if self
-            .api_key_env
-            .as_deref()
-            .is_some_and(|env| env.trim().is_empty())
-        {
-            return Err(ProviderAccountsConfigError::EmptyApiKeyEnv {
-                provider: provider.into(),
-                name: self.name.clone(),
-            });
-        }
         Ok(())
     }
 }
@@ -729,7 +701,7 @@ mod tests {
     const CREDENTIALS_TABLE: &str = "[[anthropic.credentials]]";
     const ACCOUNTS_TABLE: &str = "[[anthropic.accounts]]";
     const EDITED_FILE: &str = r#"# providers I use
-version = 5
+version = 6
 
 # my anthropic setup
 [anthropic]
@@ -750,7 +722,7 @@ name = "team"
 # api note
 [[anthropic.accounts]]
 name = "api"
-api_key_env = "ANTHROPIC_API_KEY"
+api_key = "{env:ANTHROPIC_API_KEY}"
 fallback = true
 
 [openai]
@@ -792,7 +764,6 @@ base_url = "https://openai.example/v1"
     fn provider_account(name: &str) -> ProviderAccountDef {
         ProviderAccountDef {
             name: name.into(),
-            api_key_env: None,
             api_key: None,
             fallback: false,
             lend_only: false,
@@ -813,8 +784,7 @@ base_url = "https://openai.example/v1"
             def.accounts[2],
             ProviderAccountDef {
                 name: API.into(),
-                api_key_env: Some(API_KEY_ENV.into()),
-                api_key: None,
+                api_key: Some(ApiKeySetting::env(API_KEY_ENV)),
                 fallback: true,
                 lend_only: false,
             }
@@ -891,7 +861,6 @@ base_url = "https://openai.example/v1"
     #[test_case("[[anthropic.accounts]]\nname = \"Personal\"\n", INVALID_START_MESSAGE ; "invalid_name")]
     #[test_case("[[anthropic.accounts]]\nname = \"auto\"\n", RESERVED_NAME_MESSAGE ; "reserved_name")]
     #[test_case("[[anthropic.accounts]]\nname = \"team\"\n[[anthropic.accounts]]\nname = \"team\"\n", DUPLICATE_ACCOUNT_MESSAGE ; "duplicate_name")]
-    #[test_case("[[anthropic.accounts]]\nname = \"api\"\napi_key_env = \" \"\n", EMPTY_API_KEY_ENV_MESSAGE ; "blank_api_key_env")]
     #[test_case("[anthropic.switching]\nswitch_below = 20\n", THRESHOLDS_MESSAGE ; "switch_not_below_prefer")]
     #[test_case("[anthropic.switching]\nprefer_below = 101\n", THRESHOLDS_MESSAGE ; "prefer_above_100")]
     #[test_case("[anthropic.switching]\nwindows = []\n", EMPTY_WINDOWS_MESSAGE ; "no_windows")]
@@ -936,7 +905,7 @@ base_url = "https://openai.example/v1"
     fn upserting_an_existing_account_replaces_it_in_place() {
         let mut file = edited();
         let changed = ProviderAccountDef {
-            api_key_env: Some(API_KEY_ENV.into()),
+            api_key: Some(ApiKeySetting::env(API_KEY_ENV)),
             ..provider_account(PERSONAL)
         };
 
