@@ -191,7 +191,7 @@ fn resolve(state: &StateDir) -> Result<Resolved, DecisionFailure> {
         ));
     };
     let key = endpoint_api_key(endpoint, state).map_err(unavailable)?;
-    if endpoint.api_key_env.is_some() && key.is_none() {
+    if endpoint.expects_key() && key.is_none() {
         return Err(failure(
             FailureKind::Unavailable,
             NO_CREDENTIAL,

@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::named_endpoint::{
-    self, ApiKey, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
-    resolve_api_key,
+    self, ApiKey, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, resolve_api_key,
 };
+use crate::providers::API_KEY_FIELD;
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -32,8 +33,7 @@ const COPILOT_DOMAIN: &str = "githubcopilot.com";
 const COPILOT_ENTERPRISE_PREFIX: &str = "copilot-api.";
 const COPILOT_HOST_MESSAGE: &str = "copilot takes https://api.githubcopilot.com, another githubcopilot.com host, or https://copilot-api.<enterprise host>, with no port or path";
 const COPILOT_HTTP_MESSAGE: &str = "copilot takes HTTPS only";
-const COPILOT_API_KEY_ENV_MESSAGE: &str =
-    "copilot signs in with your Copilot account and takes no key";
+const COPILOT_KEY_MESSAGE: &str = "copilot signs in with your Copilot account and takes no key";
 const COPILOT_TEXT_ONLY_MESSAGE: &str = "microsoft-decision models take text only";
 const HTTPS_SCHEME: &str = "https";
 const ROOT_PATH: &str = "/";
@@ -54,7 +54,6 @@ const FULL_ENDPOINT_MESSAGE: &str =
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
 const GOOGLE_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://generativelanguage.googleapis.com/v1beta";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send data and credentials without TLS; set allow_http = true on this endpoint to opt in";
-const API_KEY_ENV_FIELD: &str = "api_key_env";
 const IMAGES_FIELD: &str = "images";
 
 /// A ready-made endpoint the login flows offer by name.
@@ -65,8 +64,10 @@ pub struct DecisionPreset {
     pub protocol: DecisionProtocol,
     pub base_url: &'static str,
     pub model: &'static str,
-    /// `None` for Copilot, which signs in with the Copilot account.
-    pub api_key_env: Option<&'static str>,
+    /// The variable an endpoint at this preset's server reads its key from
+    /// when it has neither a saved key nor an `api_key`. `None` for Copilot,
+    /// which signs in with the Copilot account.
+    pub fallback_env: Option<&'static str>,
     /// Where to get a key for it.
     pub key_url: Option<&'static str>,
     /// The provider whose usage the endpoint's spend counts under.
@@ -80,7 +81,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         protocol: DecisionProtocol::TypeSafe,
         base_url: "https://api.typesafe.ai",
         model: DEFAULT_MODEL,
-        api_key_env: Some(DEFAULT_API_KEY_ENV),
+        fallback_env: Some(DEFAULT_API_KEY_ENV),
         key_url: Some("https://console.typesafe.ai"),
         usage_provider: None,
     },
@@ -90,7 +91,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         protocol: DecisionProtocol::OpenAI,
         base_url: "https://api.openai.com/v1",
         model: OPENAI_DEFAULT_MODEL,
-        api_key_env: Some(OPENAI_DEFAULT_API_KEY_ENV),
+        fallback_env: Some(OPENAI_DEFAULT_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
         usage_provider: Some("openai"),
     },
@@ -100,7 +101,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         protocol: DecisionProtocol::Google,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         model: GOOGLE_DEFAULT_MODEL,
-        api_key_env: Some(GOOGLE_DEFAULT_API_KEY_ENV),
+        fallback_env: Some(GOOGLE_DEFAULT_API_KEY_ENV),
         key_url: Some("https://aistudio.google.com/apikey"),
         usage_provider: Some("google"),
     },
@@ -110,7 +111,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         protocol: DecisionProtocol::Copilot,
         base_url: COPILOT_BASE_URL,
         model: COPILOT_DEFAULT_MODEL,
-        api_key_env: None,
+        fallback_env: None,
         key_url: None,
         usage_provider: Some(COPILOT_PRESET),
     },
@@ -120,7 +121,7 @@ pub static DECISION_PRESETS: [DecisionPreset; 5] = [
         protocol: DecisionProtocol::Copilot,
         base_url: "",
         model: COPILOT_DEFAULT_MODEL,
-        api_key_env: None,
+        fallback_env: None,
         key_url: None,
         usage_provider: Some(COPILOT_ENTERPRISE_PRESET),
     },
@@ -160,7 +161,7 @@ impl DecisionPreset {
             protocol: self.protocol.clone(),
             base_url: self.base_url.into(),
             model: Some(self.model.into()),
-            api_key_env: self.api_key_env.map(Into::into),
+            api_key: None,
             allow_http: None,
             images: None,
             usage_provider: None,
@@ -208,16 +209,6 @@ impl DecisionProtocol {
             Self::OpenAI => OPENAI_DEFAULT_MODEL,
             Self::Google => GOOGLE_DEFAULT_MODEL,
             Self::Copilot => COPILOT_DEFAULT_MODEL,
-        }
-    }
-
-    /// `None` for Copilot, which takes no key.
-    pub const fn default_api_key_env(&self) -> Option<&'static str> {
-        match self {
-            Self::TypeSafe => Some(DEFAULT_API_KEY_ENV),
-            Self::OpenAI => Some(OPENAI_DEFAULT_API_KEY_ENV),
-            Self::Google => Some(GOOGLE_DEFAULT_API_KEY_ENV),
-            Self::Copilot => None,
         }
     }
 
@@ -290,6 +281,8 @@ pub enum DecisionsConfigError {
     },
     #[error("invalid providers.toml: decisions.{name}: {source}")]
     EndpointName { name: String, source: NameError },
+    #[error("providers.toml: decisions.{name}: {message}")]
+    EndpointKey { name: String, message: String },
     #[error(
         "invalid config: [decisions] no longer takes {keys}; decision endpoints are named tables in the global providers.toml now. Remove them from caudra.toml and add this to providers.toml:\n\n{table}\nor run `caudra auth login --decision` to set one up"
     )]
@@ -842,10 +835,7 @@ impl RawDecisionsConfig {
                 .clone()
                 .unwrap_or_else(|| preset.base_url.into()),
             model: self.legacy_model.clone(),
-            api_key_env: self
-                .legacy_api_key_env
-                .clone()
-                .or_else(|| protocol.default_api_key_env().map(Into::into)),
+            api_key: self.legacy_api_key_env.as_deref().map(ApiKeySetting::env),
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
             images: None,
@@ -1023,7 +1013,7 @@ pub struct DecisionEndpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1047,7 +1037,7 @@ impl DecisionEndpointDef {
                 .model
                 .clone()
                 .unwrap_or_else(|| self.protocol.default_model().into()),
-            api_key_env: self.api_key_env.clone(),
+            api_key: self.api_key.clone(),
             protocol: self.protocol.clone(),
             allow_http,
             images: self.images,
@@ -1082,7 +1072,7 @@ pub struct DecisionEndpoint {
     pub protocol: DecisionProtocol,
     pub base_url: Url,
     pub model: String,
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     pub allow_http: bool,
     /// `None` sends images when the protocol takes them.
     pub images: Option<bool>,
@@ -1129,17 +1119,7 @@ impl DecisionEndpoint {
             description: "Decision model identifier, nonblank and without control characters.",
             ..ConfigField::GLOBAL
         },
-        ConfigField {
-            name: "api_key_env",
-            ty: "string",
-            default: ConfigValue::Unset,
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. Copilot takes none.",
-            ..ConfigField::GLOBAL
-        },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "allow_http",
             ty: "boolean",
@@ -1174,7 +1154,7 @@ impl DecisionEndpoint {
             model: protocol.default_model().into(),
             protocol,
             base_url,
-            api_key_env: None,
+            api_key: None,
             allow_http: false,
             images: None,
             lent: false,
@@ -1223,14 +1203,6 @@ impl DecisionEndpoint {
 
     fn check(&self) -> Result<(), DecisionsConfigError> {
         parse_base_url(self.base_url.as_str(), &self.protocol, self.allow_http)?;
-        if let Some(variable) = &self.api_key_env
-            && !is_env_name(variable)
-        {
-            return Err(invalid(
-                API_KEY_ENV_FIELD,
-                "must be an environment variable name, not a credential",
-            ));
-        }
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(invalid(
                 "model",
@@ -1245,8 +1217,8 @@ impl DecisionEndpoint {
             return Err(invalid(IMAGES_FIELD, message));
         }
         if self.protocol == DecisionProtocol::Copilot {
-            if self.api_key_env.is_some() {
-                return Err(invalid(API_KEY_ENV_FIELD, COPILOT_API_KEY_ENV_MESSAGE));
+            if self.api_key.is_some() {
+                return Err(invalid(API_KEY_FIELD, COPILOT_KEY_MESSAGE));
             }
             if self.allow_http {
                 return Err(invalid("allow_http", COPILOT_HTTP_MESSAGE));
@@ -1255,12 +1227,27 @@ impl DecisionEndpoint {
         Ok(())
     }
 
-    /// The saved key wins; otherwise the global value of `api_key_env`. A
-    /// keyless endpoint, such as a loopback server, answers `None`.
+    /// The variable the key falls back to: the preset's at its server.
+    pub fn fallback_env(&self) -> Option<&'static str> {
+        DecisionPreset::serving(&self.protocol, self.base_url.as_str())?.fallback_env
+    }
+
+    /// Whether it looks for a key, so going without one is an error.
+    pub fn expects_key(&self) -> bool {
+        named_endpoint::expects_key(self.api_key.as_ref(), self.fallback_env())
+    }
+
+    /// The first of the saved key, `api_key` and [`Self::fallback_env`]
+    /// that yields one. A keyless endpoint, such as a loopback server,
+    /// answers `None`.
     pub fn api_key(&self, stored: Option<String>) -> Result<Option<ApiKey>, DecisionsConfigError> {
         self.validate()?;
-        resolve_api_key(stored, self.api_key_env.as_deref())
-            .map_err(|error| invalid(error.field, error.message).for_endpoint(&self.name))
+        resolve_api_key(stored, self.api_key.as_ref(), self.fallback_env()).map_err(|error| {
+            DecisionsConfigError::EndpointKey {
+                name: self.name.clone(),
+                message: error.to_string(),
+            }
+        })
     }
 }
 
@@ -1322,9 +1309,10 @@ mod tests {
         DECISION_PRESETS, DEFAULT_RELEVANCE_FLOOR, DEFAULT_RERANK_TIMEOUT_MS, DecisionEndpoint,
         DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfig,
         DecisionsConfigError, FULL_ENDPOINT_MESSAGE, FeatureMode, GOOGLE_FULL_ENDPOINT_MESSAGE,
-        IMAGES_FIELD, INVALID_BASE_URL_MESSAGE, OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE,
-        RawDecisionsConfig,
+        IMAGES_FIELD, INVALID_BASE_URL_MESSAGE, OPENAI_DEFAULT_API_KEY_ENV,
+        OPENAI_FULL_ENDPOINT_MESSAGE, PLAIN_HTTP_MESSAGE, RawDecisionsConfig,
     };
+    use crate::api_key::ApiKeySetting;
     use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
     use crate::{ConfigError, RawConfig};
     use caudra_storage::auth::NameError;
@@ -1355,13 +1343,22 @@ mod tests {
     const CUSTOM_RERANK_TIMEOUT_MS: u64 = 4_000;
     const STORED_KEY: &str = "stored-test-credential";
     const ENV_KEY: &str = "env-test-credential";
+    const CONFIG_KEY: &str = "config-test-credential";
+    const FALLBACK_KEY: &str = "fallback-test-credential";
+    const OPENAI_PRESET: &str = "openai";
+    /// Unique to these tests, so neither the process nor a developer sets them.
+    const VARIABLE: &str = "TEST_CAUDRA_DECISION_ENDPOINT_KEY";
+    const UNSET_VARIABLE: &str = "TEST_CAUDRA_DECISION_ENDPOINT_UNSET";
+    const VARIABLE_REFERENCE: &str = "{env:TEST_CAUDRA_DECISION_ENDPOINT_KEY}";
+    const UNSET_REFERENCE: &str = "{env:TEST_CAUDRA_DECISION_ENDPOINT_UNSET}";
+    const LEGACY_API_KEY_ENV: &str = "api_key_env";
 
     fn def(protocol: DecisionProtocol, base_url: &str, allow_http: bool) -> DecisionEndpointDef {
         DecisionEndpointDef {
             protocol,
             base_url: base_url.into(),
             model: None,
-            api_key_env: None,
+            api_key: None,
             allow_http: allow_http.then_some(true),
             images: None,
             usage_provider: None,
@@ -1434,7 +1431,7 @@ mod tests {
         assert_eq!(resolved.name, NAME);
         assert_eq!(resolved.protocol, protocol);
         assert_eq!(resolved.model, model);
-        assert_eq!(resolved.api_key_env, None);
+        assert_eq!(resolved.api_key, None);
         assert!(!resolved.allow_http);
         assert_eq!(resolved.endpoint().as_str(), endpoint);
         assert_eq!(serde_json::to_value(&protocol).unwrap(), protocol.as_str());
@@ -1447,14 +1444,15 @@ mod tests {
     fn presets_resolve_to_their_hosted_endpoints(
         name: &str,
         endpoint: &str,
-        api_key_env: Option<&str>,
+        fallback_env: Option<&str>,
     ) {
         let preset = DecisionPreset::find(name).unwrap();
         assert_eq!(preset.protocol.preset(), preset);
         let resolved = preset.def().resolve(name).unwrap();
         assert_eq!(resolved.endpoint().as_str(), endpoint);
         assert_eq!(resolved.model, preset.protocol.default_model());
-        assert_eq!(resolved.api_key_env.as_deref(), api_key_env);
+        assert_eq!(resolved.api_key, None);
+        assert_eq!(resolved.fallback_env(), fallback_env);
         let table: toml::Table = toml::from_str(&preset.def().to_table(name)).unwrap();
         let reparsed: DecisionEndpointDef = table[super::DECISIONS_TABLE][name]
             .clone()
@@ -1468,12 +1466,16 @@ mod tests {
     #[test_case("google"; "google")]
     fn endpoint_def_preserves_explicit_model_and_credential_name(protocol: &str) {
         let parsed: DecisionEndpointDef = toml::from_str(&format!(
-            "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\nmodel = '{CUSTOM_MODEL}'\napi_key_env = '{CUSTOM_API_KEY_ENV}'"
+            "protocol = '{protocol}'\nbase_url = '{REMOTE_BASE_URL}'\nmodel = '{CUSTOM_MODEL}'\napi_key = '{{env:{CUSTOM_API_KEY_ENV}}}'"
         ))
         .unwrap();
         let resolved = parsed.resolve(NAME).unwrap();
         assert_eq!(resolved.model, CUSTOM_MODEL);
-        assert_eq!(resolved.api_key_env.as_deref(), Some(CUSTOM_API_KEY_ENV));
+        assert_eq!(
+            resolved.api_key.as_ref().and_then(ApiKeySetting::env_name),
+            Some(CUSTOM_API_KEY_ENV)
+        );
+        assert_eq!(resolved.fallback_env(), None);
     }
 
     #[test_case("openai", "", Ok((None, true)); "openai_default")]
@@ -1552,7 +1554,7 @@ mod tests {
         assert_eq!(endpoint.takes_images(), images);
     }
 
-    #[test_case("api_key_env = 'GH_TOKEN'", "api_key_env"; "key_variable")]
+    #[test_case("api_key = '{env:GH_TOKEN}'", "api_key"; "key")]
     #[test_case("allow_http = true", "allow_http"; "plain_http_consent")]
     #[test_case("model = 'microsoft-decision-1'\nimages = true", IMAGES_FIELD; "images_over_system_one")]
     fn copilot_refuses_what_it_cannot_honour(extra: &str, field: &'static str) {
@@ -1574,7 +1576,8 @@ mod tests {
         def.base_url = ENTERPRISE_BASE_URL.into();
         let endpoint = def.resolve(NAME).unwrap();
         assert_eq!(endpoint.model, DecisionProtocol::Copilot.default_model());
-        assert_eq!(endpoint.api_key_env, None);
+        assert_eq!(endpoint.api_key, None);
+        assert_eq!(endpoint.fallback_env(), None);
     }
 
     #[test]
@@ -1780,10 +1783,6 @@ mod tests {
         );
     }
 
-    #[test_case("api_key_env = 'Bearer secret'", "api_key_env"; "spaced_env")]
-    #[test_case("api_key_env = 'KEY=secret'", "api_key_env"; "assignment_env")]
-    #[test_case("api_key_env = '9KEY'", "api_key_env"; "digit_env")]
-    #[test_case("api_key_env = ''", "api_key_env"; "empty_env")]
     #[test_case("model = ''", "model"; "empty_model")]
     #[test_case("model = \"a\\u0007b\"", "model"; "control_model")]
     fn invalid_endpoint_settings_are_rejected(setting: &str, field: &str) {
@@ -1797,28 +1796,30 @@ mod tests {
         );
     }
 
-    #[test_case(Some(STORED_KEY), Some(ENV_KEY), Some((STORED_KEY, KeySource::Stored)); "stored_over_env")]
-    #[test_case(None, Some(ENV_KEY), Some((ENV_KEY, KeySource::Environment)); "env_fallback")]
-    #[test_case(Some(STORED_KEY), None, Some((STORED_KEY, KeySource::Stored)); "stored_only")]
-    #[test_case(None, None, None; "keyless")]
-    fn stored_key_wins_over_the_environment(
+    #[test_case(Some(STORED_KEY), Some(CONFIG_KEY), Some((STORED_KEY, KeySource::Stored)); "stored_over_api_key")]
+    #[test_case(Some(STORED_KEY), Some(""), Some((STORED_KEY, KeySource::Stored)); "stored_over_disabled")]
+    #[test_case(None, Some(CONFIG_KEY), Some((CONFIG_KEY, KeySource::Config)); "literal_api_key")]
+    #[test_case(None, Some(VARIABLE_REFERENCE), Some((ENV_KEY, KeySource::Environment)); "variable_api_key")]
+    #[test_case(None, Some(UNSET_REFERENCE), None; "unset_variable_reads_no_fallback")]
+    #[test_case(None, None, Some((FALLBACK_KEY, KeySource::Environment)); "fallback")]
+    #[test_case(None, Some(""), None; "disabled_drops_the_fallback")]
+    fn keys_take_the_first_that_yields(
         stored: Option<&str>,
-        environment: Option<&str>,
+        api_key: Option<&str>,
         expected: Option<(&str, KeySource)>,
     ) {
-        const VARIABLE: &str = "TEST_CAUDRA_DECISION_ENDPOINT_KEY";
-        match environment {
-            Some(value) => unsafe { std::env::set_var(VARIABLE, value) },
-            None => unsafe { std::env::remove_var(VARIABLE) },
+        unsafe {
+            std::env::set_var(VARIABLE, ENV_KEY);
+            std::env::set_var(OPENAI_DEFAULT_API_KEY_ENV, FALLBACK_KEY);
+            std::env::remove_var(UNSET_VARIABLE);
         }
         let endpoint = DecisionEndpointDef {
-            api_key_env: Some(VARIABLE.into()),
-            ..def(DecisionProtocol::OpenAI, REMOTE_BASE_URL, false)
+            api_key: api_key.map(ApiKeySetting::from),
+            ..DecisionPreset::find(OPENAI_PRESET).unwrap().def()
         }
         .resolve(NAME)
         .unwrap();
         let key = endpoint.api_key(stored.map(Into::into)).unwrap();
-        unsafe { std::env::remove_var(VARIABLE) };
         assert_eq!(
             key,
             expected.map(|(value, source)| ApiKey {
@@ -1828,15 +1829,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_custom_address_has_no_fallback() {
+        unsafe { std::env::set_var(OPENAI_DEFAULT_API_KEY_ENV, FALLBACK_KEY) };
+        let endpoint = def(DecisionProtocol::OpenAI, REMOTE_BASE_URL, false)
+            .resolve(NAME)
+            .unwrap();
+        assert_eq!(endpoint.fallback_env(), None);
+        assert_eq!(endpoint.api_key(None), Ok(None));
+    }
+
+    #[test]
+    fn an_unreadable_key_file_names_its_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().display().to_string();
+        let endpoint = DecisionEndpointDef {
+            api_key: Some(ApiKeySetting::from(format!("{{file:{path}}}"))),
+            ..def(DecisionProtocol::OpenAI, REMOTE_BASE_URL, false)
+        }
+        .resolve(NAME)
+        .unwrap();
+        let error = endpoint.api_key(None).unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
+    }
+
     #[test_case(""; "empty")]
     #[test_case("invalid\r\nheader"; "header_injection")]
     fn stored_keys_are_validated(stored: &str) {
         let endpoint = def(DecisionProtocol::TypeSafe, REMOTE_BASE_URL, false)
             .resolve(NAME)
             .unwrap();
-        assert_eq!(
-            endpoint.api_key(Some(stored.into())),
-            Err(invalid_endpoint("api_key", INVALID_CREDENTIAL_MESSAGE))
+        let error = endpoint.api_key(Some(stored.into())).unwrap_err();
+        assert!(
+            matches!(&error, DecisionsConfigError::EndpointKey { name, .. } if name == NAME),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(INVALID_CREDENTIAL_MESSAGE),
+            "{error}"
         );
     }
 
@@ -1873,7 +1903,10 @@ mod tests {
             .try_into()
             .unwrap();
         assert_eq!(migrated.base_url, base_url);
-        assert!(migrated.api_key_env.is_some());
+        assert_eq!(
+            migrated.api_key.is_some(),
+            source.contains(LEGACY_API_KEY_ENV)
+        );
         assert!(migrated.resolve(name).is_ok());
     }
 

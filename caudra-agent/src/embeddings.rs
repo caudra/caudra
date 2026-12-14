@@ -274,7 +274,6 @@ mod tests {
         let (base_url, requests) = embedding_server();
         let endpoint = EmbeddingEndpointDef {
             base_url,
-            api_key_env: None,
             ..EMBEDDING_PRESETS[0].def()
         }
         .resolve(EMBEDDING_PRESETS[0].name)

@@ -7,14 +7,15 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::hash::{Hash, Hasher};
 use std::mem;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use caudra_config::api_key::{ApiKeySetting, env_key};
 use caudra_config::providers::{
-    ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy, SwitchingDef,
+    ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy,
+    SwitchingDef, global_providers_path,
 };
 use caudra_storage::auth::now_millis;
 use caudra_storage::provider_accounts::{
@@ -44,6 +45,7 @@ use crate::model::Billing;
 use crate::model_data::{Current, current};
 use crate::provider::{
     CredentialSpec, Provider, create_for_provider_account, credential_spec, credential_spec_in,
+    unreadable_api_key,
 };
 use crate::provider_rename::finish_stopped_provider_rename;
 use crate::providers::{Timeouts, custom};
@@ -66,6 +68,8 @@ const OVERRIDE_LIST_SEPARATOR: char = ',';
 const HUB_SUFFIX: &str = "-hub";
 /// How many numbered pool names a hub provider account tries before it is left out.
 const MAX_HUB_NAME_TRIES: usize = 16;
+const UNREADABLE_ACCOUNT_KEY_WARNING: &str =
+    "the account's api_key cannot be read, so the account sends no key";
 
 #[cfg(test)]
 pub(crate) type ProviderFactory = Arc<
@@ -852,19 +856,20 @@ fn union(
         let Ok(name) = ProviderAccountName::new(definition.name.as_str()) else {
             continue;
         };
-        let provider_account = match &definition.api_key_env {
-            Some(var) => {
-                used_env.insert(var.clone());
-                stored.retain(|(stored_name, _)| stored_name != &name);
-                env_keys(var).into_iter().next().map(|key| {
-                    keyed_provider_account(slug, &name, key, CredentialSource::Env(var.clone()))
-                })
-            }
-            None => stored
-                .iter()
-                .position(|(stored_name, _)| stored_name == &name)
-                .map(|index| stored_provider_account(slug, stored.remove(index))),
-        };
+        let written = definition
+            .api_key
+            .as_ref()
+            .filter(|api_key| !api_key.is_disabled());
+        if let Some(var) = written.and_then(ApiKeySetting::env_name) {
+            used_env.insert(var.to_owned());
+        }
+        let stored_login = stored
+            .iter()
+            .position(|(stored_name, _)| stored_name == &name)
+            .map(|index| stored.remove(index));
+        let provider_account = written
+            .and_then(|api_key| account_key(slug, &name, api_key))
+            .or_else(|| stored_login.map(|login| stored_provider_account(slug, login)));
         if provider_account
             .as_ref()
             .is_some_and(|provider_account| definition.fallback && provider_account.is_oauth())
@@ -1180,8 +1185,12 @@ fn takes_source(slot: &ProviderAccountSlot, allowed: Option<&[SourceKind]>) -> b
     }
 }
 
+/// The keys `var` holds in the global environment, never a project's
+/// `.env`, split at [`ENV_KEY_SEPARATOR`].
 fn env_keys(var: &str) -> Vec<String> {
-    env::var(var)
+    env_key(var)
+        .ok()
+        .flatten()
         .map(|raw| {
             raw.split(ENV_KEY_SEPARATOR)
                 .map(str::trim)
@@ -1190,6 +1199,29 @@ fn env_keys(var: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The key a configured account's `api_key` yields now: the first one a
+/// whole `{env:NAME}` holds, else what the text reads to.
+fn account_key(
+    slug: &str,
+    name: &ProviderAccountName,
+    api_key: &ApiKeySetting,
+) -> Option<ResolvedProviderAccount> {
+    let (key, source) = match api_key.env_name() {
+        Some(var) => (
+            env_keys(var).into_iter().next()?,
+            CredentialSource::Env(var.to_owned()),
+        ),
+        None => match api_key.resolve(&global_providers_path()) {
+            Ok(key) => (key?, CredentialSource::Config),
+            Err(error) => {
+                warn!(provider = slug, provider_account = %name, %error, "{UNREADABLE_ACCOUNT_KEY_WARNING}");
+                return None;
+            }
+        },
+    };
+    Some(keyed_provider_account(slug, name, key, source))
 }
 
 fn keyed_provider_account(
@@ -1251,6 +1283,11 @@ pub(crate) fn no_local_provider_account_error(
 }
 
 pub(crate) fn no_provider_account_error(slug: &str) -> AgentError {
+    if let Some(error) = unreadable_api_key(slug) {
+        return AgentError::Config {
+            message: format!("no usable credentials for '{slug}': {error}"),
+        };
+    }
     let env_var = credential_spec(slug)
         .ok()
         .and_then(|spec| spec.env_vars.into_iter().next());
@@ -1810,6 +1847,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1841,10 +1880,10 @@ mod tests {
         }
     }
 
-    fn definition(name: &str, api_key_env: Option<&str>) -> ProviderAccountDef {
+    fn definition(name: &str, variable: Option<&str>) -> ProviderAccountDef {
         ProviderAccountDef {
             name: name.to_owned(),
-            api_key_env: api_key_env.map(str::to_owned),
+            api_key: variable.map(ApiKeySetting::env),
             fallback: false,
             lend_only: false,
         }
@@ -1954,6 +1993,40 @@ mod tests {
         assert_eq!(names(&slots), vec![(WORK.into(), true)]);
         let refused = check_local_provider_account(SLUG, &pool(slots)).unwrap_err();
         assert!(refused.to_string().contains(EVERY_LEND_ONLY), "{refused}");
+    }
+
+    #[test]
+    fn an_entry_whose_variable_is_unset_signs_in_with_its_saved_login() {
+        let var = unique_var("UNSET");
+        let slots = union(
+            SLUG,
+            &spec(&[], false, None),
+            &[definition(WORK, Some(&var))],
+            vec![stored(WORK, OTHER_KEY, 1)],
+        );
+
+        assert_eq!(names(&slots), vec![(WORK.into(), true)]);
+        assert_eq!(
+            slots[0].provider_account.as_ref().unwrap().source,
+            CredentialSource::Stored
+        );
+    }
+
+    #[test_case("", CredentialSource::Stored ; "disabled_keeps_the_login")]
+    #[test_case(KEY, CredentialSource::Config ; "written_key_wins")]
+    fn an_entry_key_takes_the_place_of_its_saved_login(api_key: &str, source: CredentialSource) {
+        let slots = union(
+            SLUG,
+            &spec(&[], false, None),
+            &[ProviderAccountDef {
+                api_key: Some(ApiKeySetting::from(api_key.to_owned())),
+                ..definition(WORK, None)
+            }],
+            vec![stored(WORK, OTHER_KEY, 1)],
+        );
+
+        assert_eq!(names(&slots), vec![(WORK.into(), true)]);
+        assert_eq!(slots[0].provider_account.as_ref().unwrap().source, source);
     }
 
     #[test_case(true, vec![("default".into(), true)] ; "keyless_provider")]

@@ -22,13 +22,14 @@ use caudra_agent::tools::{
     DescriptionContext, ToolAudience, ToolFilter, ToolRegistry, ToolState, builtin_report,
     execution, is_tool_enabled,
 };
+use caudra_config::api_key::env_key;
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol,
 };
 use caudra_config::providers::{
     EndpointTable, Protocol, ProviderDef, ProvidersConfig, ProvidersFile, all_builtins,
     builtin_provider, custom_api_key_env, custom_provider_def, custom_provider_slug,
-    resolve_api_key_env, resolve_base_url, resolve_default_model, resolve_display_name,
+    provider_key_env, resolve_base_url, resolve_default_model, resolve_display_name,
     resolve_login_url, save_custom_provider, slugify,
 };
 use caudra_config::{
@@ -227,10 +228,12 @@ fn prompt_enterprise_host() -> Result<EnterpriseHost> {
     Ok(EnterpriseHost::parse(&input)?)
 }
 
-fn env_credential(slug: &str, default_env: &'static str) -> Option<&'static str> {
+/// Whether the environment holds `slug`'s credential.
+fn env_credential(slug: &str, def: Option<&ProviderDef>) -> bool {
     match CopilotIdentity::from_slug(slug) {
-        Some(identity) => copilot_auth::env_override(identity),
-        None => env::var(default_env).is_ok().then_some(default_env),
+        Some(identity) => copilot_auth::env_override(identity).is_some(),
+        None => provider_key_env(slug, def)
+            .is_some_and(|variable| matches!(env_key(&variable), Ok(Some(_)))),
     }
 }
 
@@ -345,12 +348,8 @@ fn login_provider(slug: &str, name: Option<ProviderAccountName>, storage: &State
     if let Some(model) = &default_model {
         println!("  Default model: {}", model);
     }
-    if !has_key {
-        let env_var = resolve_api_key_env(slug, config.get(slug));
-        println!(
-            "  Set API key via: {} or run: caudra auth login {}",
-            env_var, slug
-        );
+    if !has_key && let Some(env_var) = provider_key_env(slug, config.get(slug)) {
+        println!("  Set API key via: {env_var} or run: caudra auth login {slug}");
     }
 
     Ok(())
@@ -390,7 +389,7 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
     println!();
     for (i, b) in builtins.iter().enumerate() {
         let status = stored_badge(storage, b.slug)
-            .or_else(|| env_credential(b.slug, b.default_api_key_env).map(|_| AUTH_STATUS_ENV))
+            .or_else(|| env_credential(b.slug, config.get(b.slug)).then_some(AUTH_STATUS_ENV))
             .unwrap_or(AUTH_STATUS_EMPTY);
         let number = i + 1;
         let slug = b.slug;
@@ -682,7 +681,7 @@ fn configure_decision(
         storage,
         &name,
         &DecisionEndpointDef {
-            api_key_env: endpoint.api_key_env.clone(),
+            api_key: endpoint.api_key.clone(),
             ..def
         },
     )?;
@@ -720,12 +719,12 @@ fn prompt_decision_key(
     let stored = load_decision_credentials(storage, name)
         .with_context(|| format!("load the key for decision endpoint '{name}'"))?
         .is_some();
-    let hint = match (&def.api_key_env, stored) {
+    let hint = match (def.key_env(), stored) {
         (_, true) => "Enter keeps the saved key".to_owned(),
         (Some(variable), false) => format!("Enter falls back to {variable}"),
         (None, false) => "Enter to skip".to_owned(),
     };
-    prompt_line(&format!("  {name} API key ({hint}): "))
+    provider_accounts::read_key(&format!("  {name} API key ({hint}): "))
 }
 
 fn decision_protocol(input: &str) -> Option<DecisionProtocol> {
@@ -774,7 +773,7 @@ fn prompt_custom_decision() -> Result<(String, DecisionEndpointDef)> {
     let mut def = DecisionEndpointDef {
         base_url: String::new(),
         model: None,
-        api_key_env: None,
+        api_key: None,
         allow_http: None,
         protocol,
         images: None,
@@ -894,12 +893,9 @@ fn login_custom(storage: &StateDir) -> Result<()> {
         bail!("base URL cannot be empty");
     }
 
-    let api_key_env = custom_api_key_env(&slug);
-
     let api_key = provider_accounts::read_key("  API key (or Enter to skip): ")?;
 
     let provider_def = custom_provider_def(
-        &slug,
         format!("Custom ({slug})"),
         protocol,
         base_url.clone(),
@@ -918,8 +914,8 @@ fn login_custom(storage: &StateDir) -> Result<()> {
     println!("  Endpoint: {}", base_url);
     if !has_key {
         println!(
-            "  Set API key via: {} or run: caudra auth login {}",
-            api_key_env, slug
+            "  Set API key via: {} or run: caudra auth login {slug}",
+            custom_api_key_env(&slug)
         );
     }
     println!("  Use with: caudra -m {}/<model>", slug);
@@ -2123,7 +2119,7 @@ mod auth_tests {
                 protocol: DecisionProtocol::OpenAI,
                 base_url: TUNNEL_BASE_URL.into(),
                 model: Some(TUNNEL_MODEL.into()),
-                api_key_env: None,
+                api_key: None,
                 allow_http: Some(true),
                 images: None,
                 usage_provider: None,

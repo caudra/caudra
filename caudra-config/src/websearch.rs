@@ -502,6 +502,8 @@ mod tests {
     const SECRET: &str = "secret-canary";
     const KEY_REFERENCE: &str = "{env:PATH}";
     const EXTERNAL_EDIT: &str = "# edited elsewhere\n";
+    /// Unique to these tests, so neither the process nor a developer sets it.
+    const UNSET_VARIABLE: &str = "CAUDRA_TEST_WEBSEARCH_UNSET_KEY";
 
     fn written(contents: &str) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
@@ -559,6 +561,16 @@ mod tests {
     #[test_case("[websearch.brave]\ntoken = \"x\"\n"; "unknown_backend_key")]
     fn an_unknown_setting_is_refused(source: &str) {
         assert!(toml::from_str::<RawConfig>(source).is_err());
+    }
+
+    #[test]
+    fn an_unset_key_reference_still_fails_the_load() {
+        let (_dir, path) = written(&format!(
+            "[websearch.brave]\napi_key = \"{{env:{UNSET_VARIABLE}}}\"\n"
+        ));
+
+        let message = load_global_config(&path).unwrap_err().to_string();
+        assert!(message.contains(UNSET_VARIABLE), "{message}");
     }
 
     #[test]

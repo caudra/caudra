@@ -214,7 +214,7 @@ mod tests {
                 protocol: DecisionProtocol::OpenAI,
                 base_url: endpoint_url.to_owned(),
                 model: None,
-                api_key_env: None,
+                api_key: None,
                 allow_http: Some(true),
                 images: None,
                 usage_provider: usage_provider.map(str::to_owned),

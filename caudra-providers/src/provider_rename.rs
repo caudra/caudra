@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::env;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use caudra_config::api_key::env_key;
 use caudra_config::atomic_file::Locking;
 use caudra_config::global_config_path;
 use caudra_config::global_file::GlobalFileError;
@@ -98,7 +99,7 @@ pub enum ProviderRenameWarning {
     /// `set` when `from` holds a value in this process.
     EnvName { from: String, to: String, set: bool },
     /// The provider read its key from `name`, its old slug's variable, which
-    /// the rename wrote as its `api_key_env`.
+    /// the rename wrote as its `api_key = "{env:NAME}"`.
     KeyEnvWritten { name: String },
     /// A `[provider]` model filter of the global `caudra.toml` matches the
     /// old slug and not the new one, and a rename never rewrites a pattern.
@@ -177,7 +178,7 @@ pub fn rename_provider(
     let rename = PendingProviderRename {
         from: from.to_owned(),
         to: to.to_owned(),
-        kept_key_env: (reads_implicit_key(&def) && is_set(&key_env)).then_some(key_env),
+        kept_key_env: (reads_implicit_key(&def) && holds_key(&key_env)).then_some(key_env),
         from_hub: false,
     };
     begin_provider_rename(dir, &rename)?;
@@ -339,7 +340,13 @@ fn taken(file: &ProvidersFile, slug: &str) -> bool {
 }
 
 fn reads_implicit_key(def: &ProviderDef) -> bool {
-    def.api_key.is_none() && def.api_key_env.is_none()
+    def.api_key.is_none()
+}
+
+/// Whether `variable` holds a key where the provider reads it: in the
+/// global environment, never a project's `.env`.
+fn holds_key(variable: &str) -> bool {
+    env_key(variable).is_ok_and(|key| key.is_some())
 }
 
 fn is_set(variable: &str) -> bool {
@@ -479,7 +486,7 @@ fn warnings(
     } else if def.is_some_and(reads_implicit_key) {
         let from = custom_api_key_env(from);
         warnings.push(ProviderRenameWarning::EnvName {
-            set: is_set(&from),
+            set: holds_key(&from),
             from,
             to: custom_api_key_env(to),
         });
@@ -539,6 +546,7 @@ mod tests {
 
     use super::*;
     use crate::Model;
+    use caudra_config::api_key::ApiKeySetting;
 
     const CHILD_ENV: &str = "CAUDRA_TEST_PROVIDER_RENAME";
     /// What the child's test harness prints once it ran the one test it
@@ -601,7 +609,7 @@ mod tests {
             FROM,
             &ProviderAccountDef {
                 name: ACCOUNT.to_owned(),
-                api_key_env: Some(ACCOUNT_KEY_ENV.to_owned()),
+                api_key: Some(ApiKeySetting::env(ACCOUNT_KEY_ENV)),
                 fallback: false,
                 lend_only: false,
             },
@@ -746,7 +754,11 @@ mod tests {
 
             let file = ProvidersFile::load().unwrap();
             assert_eq!(
-                file.get(TO).unwrap().api_key_env.as_deref(),
+                file.get(TO)
+                    .unwrap()
+                    .api_key
+                    .as_ref()
+                    .and_then(ApiKeySetting::env_name),
                 Some(OLD_KEY_ENV)
             );
             assert_eq!(

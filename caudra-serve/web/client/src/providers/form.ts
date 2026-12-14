@@ -1,5 +1,10 @@
 import { HIDDEN_API_KEY, type FormBody, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
 
+const ENV_REFERENCE = /^\{env:([^{}]+)\}$/
+const ENV_NAME = String.raw`[^\s{}=\0]+`
+const WHOLE_ENV_REFERENCE = new RegExp(String.raw`^\{env:${ENV_NAME}\}$`)
+const WHOLE_FILE_REFERENCE = new RegExp(String.raw`^\{file:((?:[^{}\0]|\{env:${ENV_NAME}\})+)\}$`)
+
 export type Value = string | boolean | number | Reasoning[]
 export type Values = Record<string, unknown> & { reasoning_options?: Reasoning[] }
 export interface ProviderDraft {
@@ -31,6 +36,38 @@ export function fieldValue(values: Values, name: string): Value | undefined {
 export const effective = (model: Values, defaults: Values, name: string) => fieldValue(model, name) ?? fieldValue(defaults, name)
 export const keyChange = (text: string) => !text.trim() || text.trim() === HIDDEN_API_KEY ? undefined : text
 
+/** `NAME` of a whole `{env:NAME}`, else null. */
+export const envName = (key: string) => ENV_REFERENCE.exec(key.trim())?.[1] ?? null
+/** Whether `text` is one whole `{env:NAME}` or `{file:PATH}` and nothing else, as the node reads one, so showing it
+ * shows no part of a key. */
+export function isWholeReference(text: string) {
+  const key = text.trim()
+  const path = WHOLE_FILE_REFERENCE.exec(key)?.[1]
+  return WHOLE_ENV_REFERENCE.test(key) || (path !== undefined && path.trim() === path)
+}
+
+export type KeyState = Provider["api_key"] | "none"
+/** What `entry` writes as its `api_key`. `none` is `""`, which nodes answer as unset with an empty `api_key_text`. */
+export const keyState = (entry: Provider): KeyState => entry.api_key_text === "" ? "none" : entry.api_key
+
+/** Whether `entry` still reads a variable after the draft's key change, as the node counts it: the same whole
+ * `{env:NAME}` as before, or its fallback, which a built-in reads beside any key but `""` and a custom provider only
+ * with no `api_key`. An older node, which answers no `api_key_text`, names the variable in `api_key_env`, and a
+ * built-in there always reads one. */
+function readsVariable(entry: Provider, draft: ProviderDraft) {
+  if (entry.api_key_text === undefined) {
+    const variable = draft.fields.api_key_env
+    return entry.kind === "builtin" || (typeof variable === "string" && variable === entry.definition?.api_key_env)
+  }
+  const before = entry.api_key_text
+  const after = draft.key === undefined ? before : draft.key
+  const none = draft.key === undefined ? entry.api_key === "unset" && before === null : draft.key === null
+  const named = before === null ? null : envName(before)
+  const kept = named !== null && after !== null && envName(after) === named
+  const fallback = entry.kind === "builtin" ? after?.trim() !== "" : none
+  return kept || fallback
+}
+
 function origin(url: unknown) {
   if (typeof url !== "string") return null
   try { return new URL(url).origin } catch { return null }
@@ -39,10 +76,9 @@ function origin(url: unknown) {
 export function originReview(entry: Provider, draft: ProviderDraft) {
   const address = origin(draft.fields.base_url)
   const changed = address !== null && address !== origin(entry.definition?.base_url)
-  const key = changed && entry.api_key === "set"
-  const keyVariable = draft.fields.api_key_env
-  const readsVariable = entry.kind === "builtin" || (typeof keyVariable === "string" && keyVariable === entry.definition?.api_key_env)
-  const credentials = changed && (entry.saved_provider_accounts || readsVariable)
+  const written = entry.api_key === "set" || (entry.api_key === "reference" && typeof entry.api_key_text === "string" && envName(entry.api_key_text) === null)
+  const key = changed && written
+  const credentials = changed && (entry.saved_provider_accounts || readsVariable(entry, draft))
   const confirmed = credentials && address === draft.credentialsOrigin
   return { address, key, credentials, confirmed, blocked: (key && draft.key === undefined) || (credentials && !confirmed) }
 }

@@ -32,17 +32,19 @@ Each sign-in is a file of its own under the state directory, `auth/accounts/<pro
 
 ### Keys from the environment
 
-A provider's key variable, such as `ANTHROPIC_API_KEY`, gives an account named `env`. A variable that holds several keys separated by commas gives `env-1`, `env-2`, and so on, one account per key. Auto treats them like any other accounts. A key that `caudra auth login` saved is tried before the variable.
+A provider's key variable, such as `ANTHROPIC_API_KEY`, gives an account named `env`. A variable that holds several keys separated by commas gives `env-1`, `env-2`, and so on, one account per key. The variable is the one that the provider's [`api_key`](/docs/providers/#provider-fields) names when it is one whole `{env:NAME}`. Without that, it is the provider's default variable: a built-in's own, or `<SLUG>_API_KEY` for a custom provider that writes no `api_key`. Any other `api_key`, such as plain text, a `{file:PATH}` reference, or `sk-{env:NAME}`, gives one account named `config`. Auto treats them like any other accounts. A key that `caudra auth login` saved is tried before them, and `api_key = ""` turns off both `config` and `env`.
 
-To give a variable's key a name of its own, list it with `api_key_env`:
+Caudra reads these variables from its own environment and the global `.env`. A project `.env` never supplies a key.
+
+To give a key a name of its own, list it with `api_key`:
 
 ```toml
 [[anthropic.accounts]]
 name = "ci"
-api_key_env = "ANTHROPIC_API_KEY"
+api_key = "{env:ANTHROPIC_API_KEY}"
 ```
 
-An entry that reads the variable replaces the `env` account.
+An entry that reads the variable replaces the `env` account. An entry takes only the first key of a variable that holds several.
 
 ### Rename and sign out
 

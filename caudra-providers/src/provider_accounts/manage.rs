@@ -1007,7 +1007,7 @@ fn list_saved_provider_accounts(
     {
         let entry = ProviderAccountDef {
             name: provider_account.name.clone(),
-            api_key_env: None,
+            api_key: None,
             fallback: false,
             lend_only: false,
         };
@@ -1402,6 +1402,7 @@ mod tests {
         use std::sync::Mutex;
         use std::thread;
 
+        use caudra_config::api_key::ApiKeySetting;
         use caudra_storage::auth::ProviderCredentials;
         use caudra_storage::paths;
         use caudra_storage::provider_accounts::{
@@ -1452,7 +1453,7 @@ mod tests {
             for name in [WORK, PERSONAL] {
                 let entry = ProviderAccountDef {
                     name: name.to_owned(),
-                    api_key_env: Some(KEY_ENV.to_owned()),
+                    api_key: Some(ApiKeySetting::env(KEY_ENV)),
                     fallback: false,
                     lend_only: false,
                 };
@@ -1793,7 +1794,7 @@ mod tests {
                         PROVIDER,
                         &ProviderAccountDef {
                             name: RENAMED.to_owned(),
-                            api_key_env: None,
+                            api_key: None,
                             fallback: false,
                             lend_only: false,
                         },

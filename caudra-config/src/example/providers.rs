@@ -266,7 +266,7 @@ mod tests {
         };
         let provider_account = ProviderAccountDef {
             name: ACCOUNT_NAME.into(),
-            api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             fallback: true,
             lend_only: true,
         };
@@ -275,7 +275,6 @@ mod tests {
             protocol: Some(Protocol::Openai),
             base_url: Some(TEXT.into()),
             plan: Some(TEXT.into()),
-            api_key_env: Some(TEXT.into()),
             api_key: Some(TEXT.into()),
             default_model: Some(TEXT.into()),
             discover_models: true,
@@ -295,7 +294,7 @@ mod tests {
             protocol: DecisionProtocol::OpenAI,
             base_url: TEXT.into(),
             model: Some(TEXT.into()),
-            api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             images: Some(true),
             usage_provider: Some(TEXT.into()),
@@ -305,14 +304,14 @@ mod tests {
             base_url: TEXT.into(),
             model: TEXT.into(),
             dimensions: Some(NUMBER),
-            api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             usage_provider: Some(TEXT.into()),
         };
         let image_endpoint = ImageEndpointDef {
             wire: ImageWire::Openai,
             base_url: TEXT.into(),
-            api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             models: vec![TEXT.into()],
             usage_provider: Some(TEXT.into()),

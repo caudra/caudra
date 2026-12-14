@@ -126,6 +126,7 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+pub mod api_key;
 pub mod apps;
 pub mod atomic_file;
 pub mod browser;
@@ -5514,9 +5515,10 @@ pub fn global_config_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_key::env_key;
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
     use crate::connect::RelayChoice;
-    use crate::decisions::{DecisionEndpoint, DecisionProtocol};
+    use crate::named_endpoint::resolve_api_key;
     use std::{env, fs};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5575,8 +5577,6 @@ mod tests {
         "invalid project config: [serve] is global-only; move it to the global caudra.toml";
     const CUSTOM_AUTOPILOT_CONTINUATIONS: u32 = 40;
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
-    const DECISION_ENDPOINT_NAME: &str = "typesafe";
-    const DECISION_BASE_URL: &str = "https://decisions.example.test";
     const PLUGIN_TOOL: &str = "probe_tool";
 
     #[test_case(b"", EMPTY_SOURCE_DIGEST; "empty_source")]
@@ -8432,19 +8432,8 @@ allow = [\"list_issues\"]
         }
     }
 
-    fn decision_endpoint(api_key_env: &str) -> DecisionEndpoint {
-        DecisionEndpoint {
-            api_key_env: Some(api_key_env.into()),
-            ..DecisionEndpoint::new(
-                DECISION_ENDPOINT_NAME,
-                DecisionProtocol::TypeSafe,
-                DECISION_BASE_URL.parse().unwrap(),
-            )
-        }
-    }
-
-    fn decision_env_key(endpoint: &DecisionEndpoint) -> Option<String> {
-        endpoint.api_key(None).unwrap().map(|key| key.value)
+    fn decision_env_key(key: &str) -> Option<String> {
+        env_key(key).unwrap()
     }
 
     #[test]
@@ -8465,24 +8454,17 @@ allow = [\"list_issues\"]
             format!("{KEY}={PROJECT_CREDENTIAL}"),
         )
         .unwrap();
-        let endpoint = decision_endpoint(KEY);
         unsafe { env::set_var(KEY, PROCESS_CREDENTIAL) };
         load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(
-            decision_env_key(&endpoint).as_deref(),
-            Some(PROCESS_CREDENTIAL)
-        );
+        assert_eq!(decision_env_key(KEY).as_deref(), Some(PROCESS_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
         load_env_files_scoped(dir.path(), Some(&global), true);
         assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
-        assert_eq!(
-            decision_env_key(&endpoint).as_deref(),
-            Some(GLOBAL_CREDENTIAL)
-        );
+        assert_eq!(decision_env_key(KEY).as_deref(), Some(GLOBAL_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
         load_env_files_scoped(dir.path(), None, true);
         assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
-        assert_eq!(decision_env_key(&endpoint), None);
+        assert_eq!(decision_env_key(KEY), None);
         unsafe { env::remove_var(KEY) };
     }
 
@@ -8564,7 +8546,7 @@ allow = [\"list_issues\"]
         fs::write(project.join(".env"), format!("{KEY}={VALUE}")).unwrap();
         load_env_files_scoped(dir.path(), None, true);
         assert_eq!(std::env::var(KEY).unwrap(), VALUE);
-        assert_eq!(decision_env_key(&decision_endpoint(KEY)), None);
+        assert_eq!(decision_env_key(KEY), None);
         unsafe { std::env::remove_var(KEY) };
     }
 
@@ -8622,10 +8604,9 @@ allow = [\"list_issues\"]
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(".env"), format!("{KEY}={VALUE}")).unwrap();
         load_env_files_scoped(dir.path(), Some(dir.path()), false);
-        let endpoint = decision_endpoint(KEY);
-        assert_eq!(decision_env_key(&endpoint).as_deref(), Some(VALUE));
+        assert_eq!(decision_env_key(KEY).as_deref(), Some(VALUE));
         unsafe { std::env::set_var(KEY, "invalid\r\nheader") };
-        assert!(endpoint.api_key(None).is_err());
+        assert!(resolve_api_key(None, None, Some(KEY)).is_err());
         unsafe { std::env::remove_var(KEY) };
     }
 

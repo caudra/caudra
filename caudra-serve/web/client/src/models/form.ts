@@ -74,6 +74,7 @@ export const MODEL_EMPTY = "Enter the model's name."
 export const URL_EMPTY = "Enter the address its API answers at."
 export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."
 export const DIMENSIONS_INVALID = `Enter a whole number from 1 to ${MAX_DIMENSIONS}, or leave it empty.`
+export const referenceHint = (reference: string) => `Reads ${reference} on the node. Leave empty to keep it.`
 export const KEY_FOR_NEW_ADDRESS = "Enter the key for this address, or check that it takes none. The saved key only goes to the address it was saved for."
 export const CONSENT_NEEDED = "Check this box to use an http:// address on another machine."
 export const STALE_MODELS = "This node's models changed since this page read them, so nothing was saved. The page now shows them as they are."
@@ -171,7 +172,7 @@ export function freeName(base: string, taken: readonly string[]): string {
 export function fieldsOf(target: FormTarget, taken: readonly string[], protocols: readonly string[]): EndpointFields {
   if (target.kind === "edit") {
     const { endpoint } = target
-    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: false, usageProvider: endpoint.usage_provider ?? "" }
+    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: endpoint.api_key_text === "" && endpoint.key === "none", usageProvider: endpoint.usage_provider ?? "" }
   }
   const { preset } = target
   return {

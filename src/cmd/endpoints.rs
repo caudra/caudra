@@ -5,8 +5,9 @@ use std::array;
 use std::fmt::Write as _;
 
 use caudra_agent::named_endpoints::{self, EndpointClass};
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::atomic_file::Locking;
-use caudra_config::global_env_value;
+use caudra_config::named_endpoint::{KeyOrigin, key_origin};
 use caudra_storage::StateDir;
 use caudra_storage::auth::ProviderCredentials;
 use color_eyre::Result;
@@ -18,6 +19,9 @@ use super::subcmd::{
 pub(super) const INVALID_HOST: &str = "(invalid)";
 pub(super) const ENDPOINTS_OFF: &str = "off";
 const KEY_SAVED: &str = "saved";
+const KEY_WRITTEN: &str = "config";
+const WRITTEN_SUMMARY: &str = "Key: in providers.toml";
+const WRITTEN_DETAIL: &str = "key in providers.toml";
 const KEY_ENV_PREFIX: &str = "env:";
 const KEY_NONE: &str = "none";
 const ACTIVE_COLUMN: &str = "active";
@@ -33,6 +37,8 @@ pub(super) const BADGE_CONFIGURED: &str = "\x1b[34m●\x1b[0m";
 pub(super) enum EndpointKey {
     /// The masked stored key.
     Saved(String),
+    /// Written in `providers.toml`, or read from the file it names.
+    Written,
     /// The environment variable that holds it.
     Env(String),
     /// The account a Copilot endpoint signs in with.
@@ -41,22 +47,27 @@ pub(super) enum EndpointKey {
 }
 
 impl EndpointKey {
-    /// The stored key wins over `api_key_env`, as at runtime.
-    pub(super) fn of(stored: Option<ProviderCredentials>, api_key_env: Option<&str>) -> Self {
+    /// The stored key, then `api_key`, then the `fallback` variable, as at
+    /// runtime.
+    pub(super) fn of(
+        stored: Option<ProviderCredentials>,
+        api_key: Option<&ApiKeySetting>,
+        fallback: Option<&str>,
+    ) -> Self {
         if let Some(credentials) = stored {
             return Self::Saved(credentials.masked_api_key());
         }
-        match api_key_env {
-            Some(variable) if global_env_value(variable).ok().flatten().is_some() => {
-                Self::Env(variable.into())
-            }
-            _ => Self::Missing,
+        match key_origin(api_key, fallback) {
+            Some(KeyOrigin::Written) => Self::Written,
+            Some(KeyOrigin::Variable(variable)) => Self::Env(variable.into()),
+            None => Self::Missing,
         }
     }
 
     pub(super) fn column(&self) -> String {
         match self {
             Self::Saved(_) => KEY_SAVED.to_owned(),
+            Self::Written => KEY_WRITTEN.to_owned(),
             Self::Env(variable) => format!("{KEY_ENV_PREFIX}{variable}"),
             Self::SignIn(account) => account.clone(),
             Self::Missing => KEY_NONE.to_owned(),
@@ -66,7 +77,7 @@ impl EndpointKey {
     /// The badge an `auth login` menu shows beside the endpoint.
     pub(super) fn badge(&self) -> &'static str {
         match self {
-            Self::Saved(_) => AUTH_STATUS_KEY,
+            Self::Saved(_) | Self::Written => AUTH_STATUS_KEY,
             Self::SignIn(_) => AUTH_STATUS_TOKEN,
             Self::Env(_) => AUTH_STATUS_ENV,
             Self::Missing => AUTH_STATUS_EMPTY,
@@ -77,6 +88,7 @@ impl EndpointKey {
     pub(super) fn summary(&self) -> String {
         match self {
             Self::Saved(masked) => format!("Key: saved ({masked})"),
+            Self::Written => WRITTEN_SUMMARY.to_owned(),
             Self::Env(variable) => format!("Key: via {variable}"),
             Self::SignIn(account) => format!("Signs in with: {account}"),
             Self::Missing => "Key: none".to_owned(),
@@ -107,6 +119,7 @@ pub(super) fn render_status<'a>(
     for line in lines {
         let (badge, detail) = match line.key {
             EndpointKey::Saved(masked) => (BADGE_SAVED, format!("key: {masked}")),
+            EndpointKey::Written => (BADGE_SAVED, WRITTEN_DETAIL.to_owned()),
             EndpointKey::Env(variable) => (BADGE_ENV, format!("via {variable}")),
             EndpointKey::SignIn(account) => (BADGE_SAVED, format!("signs in with {account}")),
             EndpointKey::Missing => (BADGE_CONFIGURED, "configured".to_owned()),

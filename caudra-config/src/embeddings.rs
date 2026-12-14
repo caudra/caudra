@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::named_endpoint::{
     self, ApiKey, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD,
-    is_env_name, resolve_api_key,
+    resolve_api_key,
 };
 use crate::{ConfigField, ConfigValue};
 
@@ -20,13 +21,11 @@ pub const MAX_DIMENSIONS: u32 = 65_536;
 const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
 const FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /embeddings; set base_url to the versioned API base, such as https://api.openai.com/v1";
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send text and credentials without TLS; set allow_http = true on this endpoint to opt in";
-const API_KEY_ENV_MESSAGE: &str = "must be an environment variable name, not a credential";
 const MODEL_MESSAGE: &str = "must be nonempty and contain no control characters";
 const DIMENSIONS_MESSAGE: &str = "must be between 1 and 65536";
 const NO_DIMENSIONS_MESSAGE: &str = "is not taken at this address: the server reads its width from a field of its own, which Caudra does not send, so remove dimensions to get the model's own width";
 const BASE_URL_FIELD: &str = "base_url";
 const ALLOW_HTTP_FIELD: &str = "allow_http";
-const API_KEY_ENV_FIELD: &str = "api_key_env";
 const MODEL_FIELD: &str = "model";
 const DIMENSIONS_FIELD: &str = "dimensions";
 
@@ -65,8 +64,10 @@ pub struct EmbeddingPreset {
     pub protocol: EmbeddingProtocol,
     pub base_url: &'static str,
     pub model: &'static str,
-    /// `None` for a keyless local server.
-    pub api_key_env: Option<&'static str>,
+    /// The variable an endpoint at this preset's server reads its key from
+    /// when it has neither a saved key nor an `api_key`. `None` for a
+    /// keyless local server.
+    pub fallback_env: Option<&'static str>,
     /// Where to get a key for it.
     pub key_url: Option<&'static str>,
     /// Whether the server takes `dimensions`, so a form offers a width.
@@ -82,7 +83,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "https://api.openai.com/v1",
         model: "text-embedding-3-small",
-        api_key_env: Some(OPENAI_API_KEY_ENV),
+        fallback_env: Some(OPENAI_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
         takes_dimensions: true,
         usage_provider: Some("openai"),
@@ -93,7 +94,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         model: "gemini-embedding-2",
-        api_key_env: Some("GEMINI_API_KEY"),
+        fallback_env: Some("GEMINI_API_KEY"),
         key_url: Some("https://aistudio.google.com/apikey"),
         takes_dimensions: true,
         usage_provider: Some("google"),
@@ -104,7 +105,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "https://api.mistral.ai/v1",
         model: "mistral-embed",
-        api_key_env: Some("MISTRAL_API_KEY"),
+        fallback_env: Some("MISTRAL_API_KEY"),
         key_url: Some("https://console.mistral.ai"),
         takes_dimensions: true,
         usage_provider: Some("mistral"),
@@ -115,7 +116,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "https://api.voyageai.com/v1",
         model: "voyage-4",
-        api_key_env: Some("VOYAGE_API_KEY"),
+        fallback_env: Some("VOYAGE_API_KEY"),
         key_url: Some("https://docs.voyageai.com/docs/api-key-and-installation"),
         takes_dimensions: false,
         usage_provider: None,
@@ -126,7 +127,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "https://api.jina.ai/v1",
         model: "jina-embeddings-v5-text-small",
-        api_key_env: Some("JINA_API_KEY"),
+        fallback_env: Some("JINA_API_KEY"),
         key_url: Some("https://jina.ai/api-dashboard/key-manager"),
         takes_dimensions: true,
         usage_provider: None,
@@ -137,7 +138,7 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         protocol: EmbeddingProtocol::OpenAI,
         base_url: "http://127.0.0.1:11434/v1",
         model: "embeddinggemma",
-        api_key_env: None,
+        fallback_env: None,
         key_url: None,
         takes_dimensions: true,
         usage_provider: Some("ollama"),
@@ -171,7 +172,7 @@ impl EmbeddingPreset {
             base_url: self.base_url.into(),
             model: self.model.into(),
             dimensions: None,
-            api_key_env: self.api_key_env.map(Into::into),
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }
@@ -192,6 +193,8 @@ pub enum EmbeddingEndpointError {
         field: &'static str,
         message: &'static str,
     },
+    #[error("[{EMBEDDINGS_TABLE}.{name}]: {message}")]
+    Key { name: String, message: String },
 }
 
 /// One `[embeddings.<name>]` table of the global `providers.toml`, as
@@ -205,7 +208,7 @@ pub struct EmbeddingEndpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dimensions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -221,7 +224,7 @@ pub struct EmbeddingEndpoint {
     pub model: String,
     /// The vector width to ask for; `None` takes the model's own.
     pub dimensions: Option<u32>,
-    pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     pub allow_http: bool,
     /// Lent by the hub that manages this machine, so its key comes only
     /// from the hub's lease, never from this machine's keys or variables.
@@ -240,11 +243,6 @@ impl EmbeddingEndpointDef {
             field,
             message,
         };
-        if let Some(variable) = &self.api_key_env
-            && !is_env_name(variable)
-        {
-            return Err(invalid(API_KEY_ENV_FIELD, API_KEY_ENV_MESSAGE));
-        }
         if self.model.trim().is_empty() || self.model.chars().any(char::is_control) {
             return Err(invalid(MODEL_FIELD, MODEL_MESSAGE));
         }
@@ -263,7 +261,7 @@ impl EmbeddingEndpointDef {
             base_url,
             model: self.model.clone(),
             dimensions: self.dimensions,
-            api_key_env: self.api_key_env.clone(),
+            api_key: self.api_key.clone(),
             allow_http: self.allow_http.unwrap_or(false),
             lent: false,
         })
@@ -355,17 +353,7 @@ impl EmbeddingEndpoint {
             description: "Vector width to ask for, sent as `dimensions` and checked against each answer. Unset takes the model's own width. Set it only for a model that takes it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address refuses it, because Voyage AI reads its width from a field Caudra does not send.",
             ..ConfigField::GLOBAL
         },
-        ConfigField {
-            name: "api_key_env",
-            ty: "string",
-            default: ConfigValue::Unset,
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "Environment variable holding the key when none is saved for this endpoint, never the key itself. Project environment values are excluded. A keyless endpoint, such as a local server, leaves it unset.",
-            ..ConfigField::GLOBAL
-        },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "allow_http",
             ty: "boolean",
@@ -391,17 +379,27 @@ impl EmbeddingEndpoint {
         endpoint
     }
 
-    /// The saved key wins; otherwise the global value of `api_key_env`. A
-    /// keyless endpoint, such as a loopback server, answers `None`.
+    /// The variable the key falls back to: the preset's at its server.
+    pub fn fallback_env(&self) -> Option<&'static str> {
+        EmbeddingPreset::serving(self.protocol, self.base_url.as_str())?.fallback_env
+    }
+
+    /// Whether it looks for a key, so going without one is an error.
+    pub fn expects_key(&self) -> bool {
+        named_endpoint::expects_key(self.api_key.as_ref(), self.fallback_env())
+    }
+
+    /// The first of the saved key, `api_key` and [`Self::fallback_env`]
+    /// that yields one. A keyless endpoint, such as a loopback server,
+    /// answers `None`.
     pub fn api_key(
         &self,
         stored: Option<String>,
     ) -> Result<Option<ApiKey>, EmbeddingEndpointError> {
-        resolve_api_key(stored, self.api_key_env.as_deref()).map_err(|error| {
-            EmbeddingEndpointError::Invalid {
+        resolve_api_key(stored, self.api_key.as_ref(), self.fallback_env()).map_err(|error| {
+            EmbeddingEndpointError::Key {
                 name: self.name.clone(),
-                field: error.field,
-                message: error.message,
+                message: error.to_string(),
             }
         })
     }
@@ -436,6 +434,7 @@ mod tests {
         EmbeddingPreset, EmbeddingProtocol, FULL_ENDPOINT_MESSAGE, MODEL_MESSAGE,
         NO_DIMENSIONS_MESSAGE, PLAIN_HTTP_MESSAGE,
     };
+    use crate::api_key::ApiKeySetting;
     use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
 
     const NAME: &str = "local";
@@ -449,7 +448,7 @@ mod tests {
             base_url: base_url.into(),
             model: "text-embedding-3-small".into(),
             dimensions: None,
-            api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }
@@ -459,6 +458,7 @@ mod tests {
         match error {
             EmbeddingEndpointError::Invalid { message, .. } => message,
             EmbeddingEndpointError::Name { .. } => "name",
+            EmbeddingEndpointError::Key { .. } => "key",
         }
     }
 
@@ -541,7 +541,7 @@ mod tests {
     #[test_case(None, None ; "keyless")]
     fn the_stored_key_wins(stored: Option<&str>, expected: Option<(&str, KeySource)>) {
         let mut def = EmbeddingPreset::find("ollama").unwrap().def();
-        def.api_key_env = Some(KEY_VARIABLE.into());
+        def.api_key = Some(ApiKeySetting::env(KEY_VARIABLE));
         let endpoint = def.resolve(NAME).unwrap();
         let key = endpoint.api_key(stored.map(Into::into)).unwrap();
         assert_eq!(
@@ -554,7 +554,10 @@ mod tests {
     fn a_blank_stored_key_is_refused() {
         let endpoint = def(OPENAI_BASE).resolve(NAME).unwrap();
         let error = endpoint.api_key(Some(String::new())).unwrap_err();
-        assert_eq!(message(error), INVALID_CREDENTIAL_MESSAGE);
+        assert!(
+            matches!(&error, EmbeddingEndpointError::Key { message, .. } if message.ends_with(INVALID_CREDENTIAL_MESSAGE)),
+            "{error}"
+        );
     }
 
     #[test_case("https://generativelanguage.googleapis.com/v1beta/openai", Some("google") ; "gemini")]

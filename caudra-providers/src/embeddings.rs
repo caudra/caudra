@@ -285,7 +285,7 @@ mod tests {
             base_url: base_url.into(),
             model: MODEL.into(),
             dimensions,
-            api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }

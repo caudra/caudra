@@ -11,6 +11,7 @@ import { DialogHelpTitle, type HelpTopic } from "#web/docs/help-button"
 import { TestLine } from "#web/models/test-line"
 import type { NodeModels } from "@/headless/use-models"
 import type { ClassReply, ModelClass, Preset } from "@/models/api"
+import { isWholeReference } from "@/providers/form"
 import {
   asksBaseUrl,
   asksDimensions,
@@ -21,11 +22,11 @@ import {
   hostOf,
   keyNeededForTest,
   matchingPresets,
-  movesKeyedEndpoint,
   needsConsent,
   presetOf,
   problemsOf,
   protocolLabel,
+  referenceHint,
   STALE_FORM,
   takesKey,
   USAGE_PROVIDER_HINT,
@@ -58,6 +59,7 @@ export const KEY_LABEL = "API key"
 export const GET_KEY = "Get a key"
 export const KEY_HINTS = {
   new: "Saved on the node, never shown again.",
+  newOrReference: "Saved on the node, never shown again. To read it on the node instead, enter {env:NAME} or {file:PATH}.",
   keyless: "Optional. A server on your own machine often needs none.",
   stored: "Leave empty to keep the saved key.",
   env: "Leave empty to use the key from the node's environment.",
@@ -65,7 +67,7 @@ export const KEY_HINTS = {
 export const SIGN_IN_LABEL = "Sign-in"
 export const SIGN_IN_HINT = "Sends the node's Copilot sign-in, not a key. Sign in on the node with caudra auth login copilot, or copilot-enterprise."
 export const KEYLESS_LABEL = "This address takes no key"
-export const KEYLESS_DETAIL = "Saving deletes the saved key."
+export const KEYLESS_DETAIL = "Saving deletes the saved key, and the node then sends none."
 export const PLAIN_HTTP_LABEL = "Allow plain HTTP"
 export const PLAIN_HTTP_DETAIL = "Text and the key cross the network unencrypted. Allow it only over a network you trust, such as an encrypted tunnel."
 export const TEST = "Test"
@@ -133,9 +135,13 @@ function PresetPicker({ presets, choose }: { presets: readonly Preset[]; choose:
   )
 }
 
-function keyHint(target: FormTarget, preset: Preset | null) {
+/** The key field's hint. `references` says the node writes a typed reference as one, which an older node saves as the
+ * key, so only then does it offer them. */
+export function keyHint(target: FormTarget, preset: Preset | null, references: boolean) {
+  if (target.kind === "edit" && target.endpoint.api_key_text) return referenceHint(target.endpoint.api_key_text)
   if (target.kind === "edit" && (target.endpoint.key === "stored" || target.endpoint.key === "env")) return KEY_HINTS[target.endpoint.key]
-  return preset?.keyless ? KEY_HINTS.keyless : KEY_HINTS.new
+  if (preset?.keyless) return KEY_HINTS.keyless
+  return references ? KEY_HINTS.newOrReference : KEY_HINTS.new
 }
 
 /** The short form of one endpoint: only the fields its preset leaves open, a test of what it holds, and a save.
@@ -277,7 +283,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
         <Field
           id={`${id}-key`}
           label={KEY_LABEL}
-          hint={keyHint(target, preset)}
+          hint={keyHint(target, preset, reply.key_references === true)}
           aside={preset?.key_url && (
             <a className="ml-auto inline-flex items-center gap-1 text-xs text-primary underline-offset-2 hover:underline" href={preset.key_url} target="_blank" rel="noreferrer" data-dense data-testid="model-get-key">
               {GET_KEY}
@@ -285,7 +291,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
             </a>
           )}
         >
-          <Input id={`${id}-key`} type="password" autoComplete="off" spellCheck={false} value={fields.key} disabled={fields.keyless} onChange={(event) => set({ key: event.target.value })} aria-describedby={`${id}-key-hint`} className={FIELD_CLASS} data-testid="model-key" />
+          <Input id={`${id}-key`} type={isWholeReference(fields.key) ? "text" : "password"} autoComplete="off" spellCheck={false} value={fields.key} disabled={fields.keyless} onChange={(event) => set({ key: event.target.value })} aria-describedby={`${id}-key-hint`} className={FIELD_CLASS} data-testid="model-key" />
         </Field>
         ) : (
           <div className="flex flex-col gap-1 text-sm" data-testid="model-sign-in">
@@ -293,7 +299,7 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
             <span className="text-xs text-muted-foreground">{SIGN_IN_HINT}</span>
           </div>
         )}
-        {takesKey(fields.protocol) && movesKeyedEndpoint(fields, target) && (
+        {takesKey(fields.protocol) && (
           <div className="flex items-start gap-2 text-sm" data-testid="model-keyless">
             <Checkbox id={`${id}-keyless`} checked={fields.keyless} onCheckedChange={(keyless) => set({ keyless: keyless === true, key: "" })} aria-describedby={`${id}-keyless-detail`} className="mt-0.5 pointer-coarse:mt-0" data-testid="model-keyless-check" />
             <div className="flex flex-col gap-0.5">

@@ -3,7 +3,9 @@
 //! and every table of an array of tables. An edit whose source is missing does
 //! nothing, and one that would overwrite a key the file already sets fails.
 
-use toml_edit::{Array, Decor, InlineTable, Item, Key, RawString, Table, TableLike, Value};
+use toml_edit::{
+    Array, ArrayOfTables, Decor, InlineTable, Item, Key, RawString, Table, TableLike, Value,
+};
 
 use super::{MigrationError, Upgrade, note};
 use crate::config_version::CONFIG_VERSION_KEY;
@@ -366,10 +368,130 @@ impl Upgrade<'_> {
         self.document.set_trailing(format!("{retired}{trailing}"));
     }
 
+    /// Replaces the line `old = <value>` with `new = <mapped>` in each table
+    /// at `path` for which `map` makes a value of that table. The line keeps
+    /// its place and comments.
+    pub fn replace_key(
+        &mut self,
+        path: &[&str],
+        old: &str,
+        new: &str,
+        map: impl Fn(&dyn TableLike) -> Option<Value>,
+    ) -> Result<(), MigrationError> {
+        for at in self.locate(path) {
+            let conflict = self.conflict(path, old, path, new);
+            let Some(parent) = self.parent_mut(&at) else {
+                continue;
+            };
+            let Some(mut mapped) = map(parent.as_table_like()) else {
+                continue;
+            };
+            if parent.contains(new) {
+                return Err(conflict);
+            }
+            let Some(value) = parent.value_mut(old) else {
+                continue;
+            };
+            let was = bare(value);
+            *mapped.decor_mut() = value.decor().clone();
+            *value = mapped;
+            let now = bare(value);
+            if let Some(mut parent) = self.parent_mut(&at) {
+                parent.rename(old, Key::new(new));
+            }
+            let note = self.record(format!(
+                "replaced `{} = {was}` with `{} = {now}`",
+                dotted(path, old),
+                dotted(&[], new)
+            ));
+            self.annotate(&at, new, &note, None);
+        }
+        Ok(())
+    }
+
+    /// Adds `key = value` to each table at `path` that lacks `key`.
+    pub fn insert_key(&mut self, path: &[&str], key: &str, value: &Value) {
+        for at in self.locate(path) {
+            let Some(mut parent) = self.parent_mut(&at) else {
+                continue;
+            };
+            if parent.contains(key) {
+                continue;
+            }
+            parent.put(Key::new(key), Item::Value(value.clone()));
+            let note = self.record(format!("added `{} = {}`", dotted(path, key), bare(value)));
+            self.annotate(&at, key, &note, None);
+        }
+    }
+
+    /// Appends `entry` to the array of tables at `key` in each table at
+    /// `path`, or to the array of inline tables written there, starting an
+    /// array of tables where `key` is missing. The note goes above its
+    /// `first` key.
+    pub fn append_table(&mut self, path: &[&str], key: &str, entry: &Table, first: &str) {
+        for at in self.locate(path) {
+            let appended = match self.parent_mut(&at) {
+                Some(Parent::Table(table)) => match table.get_mut(key) {
+                    None => {
+                        let mut array = ArrayOfTables::new();
+                        array.push(entry.clone());
+                        table.insert(key, Item::ArrayOfTables(array));
+                        Some((at.clone().enter(key, Some(0), false), first))
+                    }
+                    Some(Item::ArrayOfTables(array)) => {
+                        array.push(entry.clone());
+                        Some((at.clone().enter(key, Some(array.len() - 1), false), first))
+                    }
+                    Some(Item::Value(Value::Array(array))) => {
+                        push_inline(array, entry);
+                        Some((at.clone(), key))
+                    }
+                    Some(_) => None,
+                },
+                Some(Parent::Inline(table)) => {
+                    if !table.contains_key(key) {
+                        keeping_closing_space(table, |table| {
+                            table.insert(key, spaced(Array::new()));
+                        });
+                    }
+                    match table.get_mut(key) {
+                        Some(Value::Array(array)) => {
+                            push_inline(array, entry);
+                            Some((at.clone(), key))
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            let Some((added, line)) = appended else {
+                continue;
+            };
+            let note = self.record(format!("added an entry to `{}`", dotted(path, key)));
+            self.annotate(&added, line, &note, None);
+        }
+    }
+
     /// Comments out the value at `key` below a note. A table under `key` is
     /// left as it is.
     pub fn retire_key(&mut self, path: &[&str], key: &str) {
+        self.retire_key_where(path, key, |_| true);
+    }
+
+    /// [`Self::retire_key`] in the tables at `path` that `which` picks.
+    pub fn retire_key_where(
+        &mut self,
+        path: &[&str],
+        key: &str,
+        which: impl Fn(&dyn TableLike) -> bool,
+    ) {
         for at in self.locate(path) {
+            if !self
+                .parent_mut(&at)
+                .is_some_and(|parent| which(parent.as_table_like()))
+            {
+                continue;
+            }
             let what = format!("retired `{}`", dotted(path, key));
             if at.inline_from.is_some() {
                 self.retire_inline(&at, key, what);
@@ -566,14 +688,14 @@ impl Upgrade<'_> {
                         Parent::Table(child)
                     }
                     Item::Value(Value::InlineTable(child)) => {
-                        at = at.enter_inline(key);
+                        at = at.enter_inline(key, None);
                         Parent::Inline(child)
                     }
                     _ => return None,
                 },
                 Parent::Inline(table) => match table.get_mut(key)? {
                     Value::InlineTable(child) => {
-                        at = at.enter_inline(key);
+                        at = at.enter_inline(key, None);
                         Parent::Inline(child)
                     }
                     _ => return None,
@@ -626,10 +748,10 @@ impl Location {
         self
     }
 
-    fn enter_inline(mut self, key: &str) -> Self {
+    fn enter_inline(mut self, key: &str, index: Option<usize>) -> Self {
         self.segments.push(Segment {
             key: key.to_owned(),
-            index: None,
+            index,
         });
         self.inline_from.get_or_insert(self.segments.len() - 1);
         self
@@ -754,7 +876,19 @@ fn walk(table: &dyn TableLike, path: &[&str], at: Location, found: &mut Vec<Loca
             }
         }
         Some(Item::Value(Value::InlineTable(child))) => {
-            walk(child, rest, at.enter_inline(key), found)
+            walk(child, rest, at.enter_inline(key, None), found)
+        }
+        Some(Item::Value(Value::Array(array))) => {
+            for (index, child) in array.iter().enumerate() {
+                if let Value::InlineTable(child) = child {
+                    walk(
+                        child,
+                        rest,
+                        at.clone().enter_inline(key, Some(index)),
+                        found,
+                    );
+                }
+            }
         }
         _ => {}
     }
@@ -772,10 +906,12 @@ fn parent_mut<'a>(root: &'a mut Table, segments: &[Segment]) -> Option<Parent<'a
                         array.get_mut(index).map(Parent::Table)
                     }
                     (Item::Value(Value::InlineTable(child)), None) => Some(Parent::Inline(child)),
+                    (Item::Value(Value::Array(array)), Some(index)) => inline_entry(array, index),
                     _ => None,
                 },
                 Parent::Inline(table) => match (table.get_mut(key)?, segment.index) {
                     (Value::InlineTable(child), None) => Some(Parent::Inline(child)),
+                    (Value::Array(array), Some(index)) => inline_entry(array, index),
                     _ => None,
                 },
             }
@@ -930,6 +1066,21 @@ fn visit_tables(
             path.pop();
         }
     }
+}
+
+/// The inline table at `index` of `array`.
+fn inline_entry(array: &mut Array, index: usize) -> Option<Parent<'_>> {
+    match array.get_mut(index)? {
+        Value::InlineTable(entry) => Some(Parent::Inline(entry)),
+        _ => None,
+    }
+}
+
+/// Appends `entry` to `array` as an inline table.
+fn push_inline(array: &mut Array, entry: &Table) {
+    let mut inline = entry.clone().into_inline_table();
+    inline.fmt();
+    array.push(inline);
 }
 
 /// Removes `index`, giving its spacing to the element that takes its place

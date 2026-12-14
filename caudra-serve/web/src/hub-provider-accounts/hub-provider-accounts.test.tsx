@@ -13,7 +13,7 @@ import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, type FleetHubE
 import { signedInAs } from "#web/hub-provider-accounts/login-dialog"
 import { BASE_URL_SECRET, ENTERPRISE_HOST_PUBLIC, refusedBecause, sendsTo, usedBy } from "@/hub-provider-accounts/text"
 import { LEND_ONLY } from "@/provider-accounts/usage"
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, shortNodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { NODES_PATH, type LinkedNode } from "@/nodes/api"
 import { appRouter } from "#web/router"
@@ -32,6 +32,7 @@ const WARNING = "Sharing a consumer subscription across machines may break the p
 const STALE_STATUS = 412
 const ACCEPTED = 202
 const NOTICE_STATUS = 409
+const HOUR_MS = 3_600_000
 const READING = { observed_at_ms: Date.now(), windows: [{ label: "5h", used_percent: 40 }] }
 const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 const FLEET: FleetHubProviderAccount[] = [{
@@ -141,15 +142,27 @@ async function type(text: string, id = "login-secret") {
   })
 }
 
-test("the vault lists each node's quota reading on its own line, never added up", async () => {
-  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply(FLEET)) : undefined))
+const nodeReadingTexts = () => [...document.querySelectorAll('[data-testid="hub-provider-account-reading"]')].map((reading) => reading.textContent)
 
-  const readings = [...document.querySelectorAll('[data-testid="hub-provider-account-reading"]')].map((reading) => reading.textContent)
-  expect(readings).toHaveLength(2)
-  expect(readings[0]).toContain("gpu")
-  expect(readings[0]).toContain("40% used")
-  expect(readings[1]).toContain("70% used")
-  expect(testId("hub-provider-account")?.textContent).toContain(usedBy(null, ["gpu"]))
+test("the vault shows an account lent to several nodes with only the newest node's quota reading", async () => {
+  const account = { ...FLEET[0]!, readings: [{ node: GPU, ...READING, observed_at_ms: READING.observed_at_ms - HOUR_MS }, FLEET[0]!.readings[1]!] }
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([account])) : undefined))
+
+  const readings = nodeReadingTexts()
+  expect(readings).toHaveLength(1)
+  expect(readings[0]).toContain(shortNodeId(NAS))
+  expect(readings[0]).toContain("70% used")
+  expect(readings[0]).not.toContain("40% used")
+  expect(testId("hub-provider-account")?.textContent).toContain(usedBy(null, ["gpu", shortNodeId(NAS)]))
+})
+
+test("the vault shows the hub's own quota reading alone when it is newer than every node's", async () => {
+  const hub_reading = { state: "read" as const, reading: false, stale: false, observed_at_ms: READING.observed_at_ms + HOUR_MS, windows: [{ label: "5h", used_percent: 55 }] }
+  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH ? Response.json(fleetReply([{ ...FLEET[0]!, hub_reading }])) : undefined))
+
+  expect(nodeReadingTexts()).toEqual([])
+  expect(testId("hub-own-reading")?.textContent).toContain("55% used")
+  expect(document.querySelectorAll('[role="progressbar"]')).toHaveLength(1)
 })
 
 test("the vault names a provider as the hub does, not by its slug", async () => {

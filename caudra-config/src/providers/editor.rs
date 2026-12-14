@@ -21,6 +21,7 @@ use super::{
     ProvidersFileError, ProvidersParseError, PurposeModels, RESERVED_KEYS, deserialize_providers,
     deserialize_purposes, providers_file_path,
 };
+use crate::api_key::ApiKeySetting;
 use crate::interpolation::is_whole_reference;
 use crate::toml_document::{reposition, set_value};
 use crate::{ConfigField, atomic_file, migration};
@@ -157,10 +158,13 @@ pub struct ProviderForm {
     pub protocol: Option<Protocol>,
     #[serde(default)]
     pub base_url: Option<String>,
-    #[serde(default)]
-    pub api_key_env: Option<String>,
-    /// Write only: absent or [`HIDDEN_API_KEY`] keeps the key written, `null`
-    /// or blank removes it.
+    /// What older clients send for the variable the key comes from: `"X"`
+    /// writes `api_key = "{env:X}"`, and `null` or blank drops such a key.
+    /// Answers name `X` while the key is exactly `{env:X}`.
+    #[serde(default, deserialize_with = "sent_variable")]
+    pub api_key_env: Option<Option<String>>,
+    /// Write only: absent or [`HIDDEN_API_KEY`] keeps the key written,
+    /// `null` removes it, and blank writes `api_key = ""`, no key.
     #[serde(default, skip_serializing, deserialize_with = "sent")]
     pub api_key: SentKey,
     #[serde(default)]
@@ -178,6 +182,12 @@ pub struct ProviderForm {
 /// A value that was sent, `null` included.
 fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SentKey, D::Error> {
     Option::deserialize(deserializer).map(|sent| SentKey(Some(sent)))
+}
+
+fn sent_variable<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 /// The `api_key` a form sent: `None` when it sent none, `Some(None)` for
@@ -235,7 +245,12 @@ impl ProviderForm {
             display_name: def.display_name.clone(),
             protocol: def.protocol,
             base_url: def.base_url.clone(),
-            api_key_env: def.api_key_env.clone(),
+            api_key_env: Some(
+                def.api_key
+                    .as_ref()
+                    .and_then(ApiKeySetting::env_name)
+                    .map(str::to_owned),
+            ),
             api_key: SentKey::default(),
             default_model: def.default_model.clone(),
             discover_models: def.discover_models,
@@ -250,8 +265,8 @@ impl ProviderForm {
         match &self.api_key.0 {
             None => KeyEdit::Kept,
             Some(Some(key)) if key == HIDDEN_API_KEY => KeyEdit::Kept,
-            Some(Some(key)) if !key.trim().is_empty() => KeyEdit::Given,
-            Some(_) => KeyEdit::Removed,
+            Some(Some(_)) => KeyEdit::Given,
+            Some(None) => KeyEdit::Removed,
         }
     }
 
@@ -262,7 +277,8 @@ impl ProviderForm {
 
     /// `existing` with the form's keys in place of its own: the keys the form
     /// leaves out stay as written, and so does the key unless the form sent
-    /// one other than [`HIDDEN_API_KEY`]. A blank text counts as none.
+    /// one other than [`HIDDEN_API_KEY`]. A blank key writes `api_key = ""`,
+    /// and any other blank text counts as none.
     pub fn apply(self, existing: Option<&ProviderDef>) -> ProviderDef {
         let key_edit = self.key_edit();
         let ProviderDef {
@@ -270,7 +286,6 @@ impl ProviderForm {
             protocol: _,
             base_url: _,
             plan,
-            api_key_env: _,
             api_key,
             default_model: _,
             discover_models: _,
@@ -287,10 +302,13 @@ impl ProviderForm {
             protocol: self.protocol,
             base_url: filled(self.base_url),
             plan,
-            api_key_env: filled(self.api_key_env),
             api_key: match key_edit {
-                KeyEdit::Kept => api_key,
-                KeyEdit::Given | KeyEdit::Removed => self.api_key.0.and_then(filled),
+                KeyEdit::Kept => variable_key(api_key, self.api_key_env),
+                KeyEdit::Given | KeyEdit::Removed => self
+                    .api_key
+                    .0
+                    .flatten()
+                    .map(|key| ApiKeySetting::from(key.trim())),
             },
             default_model: filled(self.default_model),
             discover_models: self.discover_models,
@@ -302,6 +320,24 @@ impl ProviderForm {
             switching,
             accounts,
         }
+    }
+}
+
+/// `written`, the key a save keeps, as an older client's `api_key_env`
+/// changes it: a variable other than the one `written` names replaces it,
+/// and none drops a key that names one.
+fn variable_key(
+    written: Option<ApiKeySetting>,
+    sent: Option<Option<String>>,
+) -> Option<ApiKeySetting> {
+    let Some(sent) = sent else {
+        return written;
+    };
+    let named = written.as_ref().and_then(ApiKeySetting::env_name);
+    match filled(sent) {
+        Some(variable) if Some(variable.as_str()) != named => Some(ApiKeySetting::env(&variable)),
+        None if named.is_some() => None,
+        _ => written,
     }
 }
 
@@ -366,21 +402,33 @@ pub enum ApiKeyState {
     Unset,
     /// One whole `{env:}` or `{file:}` reference, shown as written.
     Reference,
+    /// `""`: no key. Answered as unset, the value older clients know.
+    #[serde(rename = "unset")]
+    Disabled,
 }
 
 impl ApiKeyState {
-    /// What `key`, as written, is. Only a whole reference shows: anything
-    /// else may hold a key.
+    /// What `key`, as written, is. Only a whole reference and `""` show:
+    /// anything else may hold a key.
     pub fn of(key: Option<&str>) -> Self {
         match key {
             None => Self::Unset,
+            Some("") => Self::Disabled,
             Some(key) if is_whole_reference(key) => Self::Reference,
             Some(_) => Self::Set,
         }
     }
 
+    /// `key` as written when it holds no key to hide: one whole reference,
+    /// or `""`.
+    pub fn shown(key: Option<&str>) -> Option<&str> {
+        key.filter(|key| matches!(Self::of(Some(key)), Self::Reference | Self::Disabled))
+    }
+
     fn of_item(key: Option<&Item>) -> Self {
-        Self::of(key.map(|key| key.as_str().unwrap_or_default()))
+        key.map_or(Self::Unset, |key| {
+            key.as_str().map_or(Self::Set, |key| Self::of(Some(key)))
+        })
     }
 }
 
@@ -507,11 +555,18 @@ impl ProvidersFile {
     /// What `slug`'s table writes as its `api_key`, read from the document
     /// so a table set aside answers too.
     pub fn api_key_state(&self, slug: &str) -> ApiKeyState {
-        ApiKeyState::of_item(
-            self.document
-                .get(slug)
-                .and_then(|table| table.get(API_KEY_FIELD)),
-        )
+        ApiKeyState::of_item(self.written_api_key(slug))
+    }
+
+    /// `slug`'s `api_key` as written when [`ApiKeyState::shown`] shows it.
+    pub fn shown_api_key(&self, slug: &str) -> Option<&str> {
+        ApiKeyState::shown(self.written_api_key(slug).and_then(Item::as_str))
+    }
+
+    fn written_api_key(&self, slug: &str) -> Option<&Item> {
+        self.document
+            .get(slug)
+            .and_then(|table| table.get(API_KEY_FIELD))
     }
 
     /// `slug`'s provider as far as its table loads: each key, each key of
@@ -938,7 +993,7 @@ mod tests {
 
     const SLUG: &str = "ninfer-4090";
     const KEY: &str = "sk-written-key";
-    const NINFER: &str = r#"version = 5
+    const NINFER: &str = r#"version = 6
 
 [other]
 protocol = "openai"
@@ -948,7 +1003,6 @@ base_url = "http://127.0.0.1:9000/v1"
 display_name = "Custom (ninfer-4090)"
 protocol = "openai-responses"
 base_url = "http://127.0.0.1:8080/v1"
-api_key_env = "NINFER_4090_API_KEY"
 discover_models = true
 
 # Under model_defaults rather than a per-id entry so these survive the served
@@ -979,7 +1033,6 @@ base_url = "http://127.0.0.1:9001/v1"
     const NINFER_TEXT: &str = r#"display_name = "Custom (ninfer-4090)"
 protocol = "openai-responses"
 base_url = "http://127.0.0.1:8080/v1"
-api_key_env = "NINFER_4090_API_KEY"
 discover_models = true
 
 # Under model_defaults rather than a per-id entry so these survive the served
@@ -997,7 +1050,7 @@ supports_cache_breakpoints = true
 type = "effort"
 values = ["none", "low", "medium", "xhigh"]
 "#;
-    const MODELS: &str = r#"version = 5
+    const MODELS: &str = r#"version = 6
 
 [ninfer-4090]
 protocol = "openai"
@@ -1018,8 +1071,8 @@ context_window = 2000
     const SECOND_MODEL: &str = "second";
     const ADDED_MODEL: &str = "added";
     const INLINE_URL: &str = "http://127.0.0.1:8080/v1";
-    const INLINE: &str = "version = 5\nninfer-4090 = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\" }\n";
-    const DOTTED: &str = "version = 5\nninfer-4090.protocol = \"openai\"\nninfer-4090.base_url = \"http://127.0.0.1:8080/v1\"\n";
+    const INLINE: &str = "version = 6\nninfer-4090 = { protocol = \"openai\", base_url = \"http://127.0.0.1:8080/v1\" }\n";
+    const DOTTED: &str = "version = 6\nninfer-4090.protocol = \"openai\"\nninfer-4090.base_url = \"http://127.0.0.1:8080/v1\"\n";
     const LAST: &str = "last";
     const DISCOVER: &str = "discover_models = true\n";
     const HIDDEN_KEY_LINE: &str = "api_key = \"<hidden>\"";
@@ -1043,15 +1096,18 @@ context_window = 2000
         assert_eq!(text, format!("{}{NINFER_TEXT}", header()));
     }
 
-    #[test_case(&format!("api_key = \"{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "written_out")]
-    #[test_case("api_key = \"{env:NINFER_KEY}\"", "api_key = \"{env:NINFER_KEY}\"", ApiKeyState::Reference ; "a_reference")]
-    #[test_case(&format!("api_key = \"{KEY}{{env:NINFER_KEY}}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_key_before_a_reference")]
-    #[test_case(&format!("api_key = \"{{env:NINFER_KEY}}{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_key_after_a_reference")]
-    #[test_case(&format!("api_key = \"{{env:NINFER_KEY {KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_malformed_reference")]
-    fn the_text_shows_a_key_only_as_one_whole_reference(
+    #[test_case(&format!("api_key = \"{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "written_out")]
+    #[test_case("api_key = \"{env:NINFER_KEY}\"", "api_key = \"{env:NINFER_KEY}\"", ApiKeyState::Reference, Some("{env:NINFER_KEY}") ; "a_reference")]
+    #[test_case("api_key = \"{file:~/ninfer.key}\"", "api_key = \"{file:~/ninfer.key}\"", ApiKeyState::Reference, Some("{file:~/ninfer.key}") ; "a_file_reference")]
+    #[test_case("api_key = \"\"", "api_key = \"\"", ApiKeyState::Disabled, Some("") ; "no_key")]
+    #[test_case(&format!("api_key = \"{KEY}{{env:NINFER_KEY}}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_key_before_a_reference")]
+    #[test_case(&format!("api_key = \"{{env:NINFER_KEY}}{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_key_after_a_reference")]
+    #[test_case(&format!("api_key = \"{{env:NINFER_KEY {KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_malformed_reference")]
+    fn the_text_shows_a_key_only_as_one_whole_reference_or_none(
         written: &str,
         shown: &str,
         state: ApiKeyState,
+        shown_key: Option<&str>,
     ) {
         let source = NINFER.replace(DISCOVER, &format!("{DISCOVER}{written}\n"));
         let file = file(&source);
@@ -1061,6 +1117,7 @@ context_window = 2000
         assert!(text.contains(shown), "{text}");
         assert!(!text.contains(KEY), "{text}");
         assert_eq!(file.api_key_state(SLUG), state);
+        assert_eq!(file.shown_api_key(SLUG), shown_key);
     }
 
     #[test]
@@ -1300,7 +1357,15 @@ context_window = 2000
         edited.replace_provider_text(SLUG, &text).unwrap();
 
         assert_eq!(edited.render(), source);
-        assert_eq!(edited.get(SLUG).unwrap().api_key.as_deref(), Some(KEY));
+        assert_eq!(
+            edited
+                .get(SLUG)
+                .unwrap()
+                .api_key
+                .as_ref()
+                .map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
     }
 
     #[test]
@@ -1357,12 +1422,85 @@ context_window = 2000
         let hidden = hidden.apply(Some(&written));
         let removed = removed.apply(Some(&written));
 
-        assert_eq!(kept.api_key.as_deref(), Some(KEY));
-        assert_eq!(hidden.api_key.as_deref(), Some(KEY));
+        assert_eq!(
+            kept.api_key.as_ref().map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
+        assert_eq!(
+            hidden.api_key.as_ref().map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
         assert_eq!(kept.accounts.len(), 1);
         assert!(kept.switching.is_some());
         assert_eq!(removed.api_key, None);
         assert_eq!(removed.display_name, None);
+    }
+
+    #[test_case(None, None ; "null_removes_it")]
+    #[test_case(Some(""), Some("") ; "blank_writes_no_key")]
+    #[test_case(Some("  "), Some("") ; "spaces_write_no_key")]
+    #[test_case(Some(" {file:~/ninfer.key} "), Some("{file:~/ninfer.key}") ; "a_reference_is_written_as_sent")]
+    fn a_sent_key_replaces_the_written_one(sent: Option<&str>, expected: Option<&str>) {
+        let written = ProviderDef {
+            api_key: Some(ApiKeySetting::from(KEY)),
+            ..ProviderDef::default()
+        };
+        let form = ProviderForm {
+            api_key: SentKey(Some(sent.map(str::to_owned))),
+            ..ProviderForm::of(&written)
+        };
+
+        let applied = form.apply(Some(&written));
+
+        assert_eq!(
+            applied.api_key.as_ref().map(ApiKeySetting::as_written),
+            expected
+        );
+    }
+
+    #[test_case(Some("{env:OLD}"), Some(Some("NEW")), Some("{env:NEW}") ; "another_variable_replaces_the_reference")]
+    #[test_case(None, Some(Some("NEW")), Some("{env:NEW}") ; "a_variable_writes_a_reference")]
+    #[test_case(Some("{env:OLD}"), Some(None), None ; "null_drops_the_reference")]
+    #[test_case(Some("{env:OLD}"), Some(Some(" ")), None ; "blank_drops_the_reference")]
+    #[test_case(Some("{env:OLD}"), Some(Some("OLD")), Some("{env:OLD}") ; "the_same_variable_keeps_it")]
+    #[test_case(Some("sk-{env:OLD}"), Some(None), Some("sk-{env:OLD}") ; "null_keeps_a_partial_reference")]
+    #[test_case(Some(KEY), Some(None), Some(KEY) ; "null_keeps_a_key_written_out")]
+    #[test_case(Some("{env:OLD}"), None, Some("{env:OLD}") ; "nothing_sent_keeps_it")]
+    fn an_older_clients_variable_edits_the_kept_key(
+        written: Option<&str>,
+        sent: Option<Option<&str>>,
+        expected: Option<&str>,
+    ) {
+        let written = ProviderDef {
+            api_key: written.map(|key| ApiKeySetting::from(key.to_owned())),
+            ..ProviderDef::default()
+        };
+        let form = ProviderForm {
+            api_key_env: sent.map(|sent| sent.map(str::to_owned)),
+            ..ProviderForm::of(&written)
+        };
+
+        let applied = form.apply(Some(&written));
+
+        assert_eq!(
+            applied.api_key.as_ref().map(ApiKeySetting::as_written),
+            expected
+        );
+    }
+
+    #[test_case("{env:NINFER_KEY}", Some("NINFER_KEY") ; "a_whole_reference")]
+    #[test_case("sk-{env:NINFER_KEY}", None ; "a_partial_reference")]
+    #[test_case(KEY, None ; "a_key_written_out")]
+    fn the_form_names_the_variable_only_of_a_whole_reference(key: &str, expected: Option<&str>) {
+        let def = ProviderDef {
+            api_key: Some(ApiKeySetting::from(key.to_owned())),
+            ..ProviderDef::default()
+        };
+
+        assert_eq!(
+            ProviderForm::of(&def).api_key_env,
+            Some(expected.map(str::to_owned))
+        );
     }
 
     #[test]

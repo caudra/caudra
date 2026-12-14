@@ -12,7 +12,10 @@ use strum::{Display, EnumIter, EnumString};
 use tracing::{debug, warn};
 
 use caudra_config::ModelPolicy;
-use caudra_config::providers::{ProvidersConfig, builtin_provider};
+use caudra_config::api_key::{ApiKeyError, ApiKeySetting};
+use caudra_config::providers::{
+    ProvidersConfig, builtin_provider, custom_api_key_env, global_providers_path,
+};
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
@@ -51,6 +54,8 @@ use crate::{
 };
 
 const STATIC_FALLBACK_NOTE: &str = "using static fallback";
+const UNREADABLE_API_KEY_WARNING: &str =
+    "the provider's api_key cannot be read, so it sends neither that key nor its fallback variable";
 const NO_FALLBACK_NOTE: &str = "no models listed";
 const NO_WIRE_BODY: &str = "this provider does not describe its wire body";
 const POST: &str = "POST";
@@ -75,13 +80,15 @@ pub const PROVIDER_PRIORITY: &[&str] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialSpec {
     /// The environment variables an implicit provider account may come from, the
-    /// first set one winning.
+    /// first set one winning: the one a whole `api_key = "{env:NAME}"` names,
+    /// then the provider's fallback.
     pub env_vars: Vec<String>,
     /// The provider runs with no credential at all.
     pub keyless: bool,
     /// `caudra auth login` signs in instead of only storing a key.
     pub oauth: bool,
-    /// The provider-level `api_key` in `providers.toml`.
+    /// The provider-level `api_key` in `providers.toml`, unless it is a
+    /// whole `{env:NAME}`, which [`Self::env_vars`] reads instead.
     pub config_key: Option<String>,
 }
 
@@ -368,55 +375,108 @@ pub fn credential_spec(slug: &str) -> Result<CredentialSpec, AgentError> {
 pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<CredentialSpec, AgentError> {
     let config = ProvidersConfig::load();
     let definition = config.get(slug);
-    let config_key = definition.and_then(|definition| definition.api_key.clone());
+    let api_key = definition.and_then(|definition| definition.api_key.as_ref());
+    let disabled = api_key.is_some_and(ApiKeySetting::is_disabled);
+    let (written_key, unreadable) = match api_key.map(config_key).transpose() {
+        Ok(key) => (key.flatten(), false),
+        Err(error) => {
+            warn!(provider = slug, %error, "{UNREADABLE_API_KEY_WARNING}");
+            (None, true)
+        }
+    };
+    let spec = |fallback: Vec<String>, keyless: bool, oauth: bool| CredentialSpec {
+        env_vars: key_env_vars(api_key, fallback, unreadable),
+        keyless: (keyless && !unreadable) || disabled,
+        oauth,
+        config_key: written_key.clone(),
+    };
     if let Ok(kind) = ProviderKind::from_str(slug) {
-        return Ok(CredentialSpec {
-            env_vars: if kind == ProviderKind::Opencode {
-                data.catalog
-                    .provider(slug)
-                    .map(|provider| provider.env_keys)
-                    .unwrap_or_default()
-            } else {
-                kind.credential_env_vars(slug)
-            },
-            keyless: kind.keyless(),
-            oauth: kind.signs_in(),
-            config_key,
-        });
+        let fallback = if kind == ProviderKind::Opencode {
+            data.catalog
+                .provider(slug)
+                .map(|provider| provider.env_keys)
+                .unwrap_or_default()
+        } else {
+            kind.credential_env_vars(slug)
+        };
+        return Ok(spec(fallback, kind.keyless(), kind.signs_in()));
     }
     if dynamic::display_name(slug).is_some() {
-        return Ok(CredentialSpec {
-            keyless: true,
-            config_key,
-            ..CredentialSpec::default()
-        });
+        return Ok(spec(Vec::new(), true, false));
     }
     if config.is_hub_defined(slug) {
         return Ok(CredentialSpec::default());
     }
-    if let Some(definition) = definition.filter(|_| custom::base_kind(slug).is_some()) {
-        return Ok(CredentialSpec {
-            env_vars: definition.api_key_env.iter().cloned().collect(),
-            keyless: definition.api_key.is_none() && definition.api_key_env.is_none(),
-            oauth: false,
-            config_key,
-        });
+    if definition.is_some() && custom::base_kind(slug).is_some() {
+        return Ok(spec(custom_fallback(slug, api_key), false, false));
     }
     match data
         .catalog
         .provider(slug)
         .map(|provider| provider.env_keys)
     {
-        Some(env_vars) => Ok(CredentialSpec {
-            env_vars,
-            keyless: OPENCODE_FAMILY_SLUGS.contains(&slug),
-            oauth: false,
-            config_key,
-        }),
+        Some(env_vars) => Ok(spec(env_vars, OPENCODE_FAMILY_SLUGS.contains(&slug), false)),
         None => Err(AgentError::Config {
             message: catalog::unresolved_slug_reason(slug),
         }),
     }
+}
+
+/// The variable a whole `api_key = "{env:NAME}"` names, then `fallback`.
+/// `api_key = ""` reads none, and an `api_key` that cannot be read reads
+/// no fallback in its place.
+fn key_env_vars(
+    api_key: Option<&ApiKeySetting>,
+    fallback: Vec<String>,
+    unreadable: bool,
+) -> Vec<String> {
+    match api_key {
+        Some(ApiKeySetting::Disabled) => Vec::new(),
+        Some(api_key) => api_key
+            .env_name()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(fallback.into_iter().filter(|_| !unreadable))
+            .collect(),
+        None => fallback,
+    }
+}
+
+/// `<SLUG>_API_KEY`, which a custom provider reads only when it writes no
+/// `api_key`, as before version 6 it read no variable beside one.
+fn custom_fallback(slug: &str, api_key: Option<&ApiKeySetting>) -> Vec<String> {
+    match api_key {
+        Some(_) => Vec::new(),
+        None => vec![custom_api_key_env(slug)],
+    }
+}
+
+/// The key a provider-level `api_key` other than a whole `{env:NAME}`
+/// holds, its references read now. One that cannot be read fails, so the
+/// provider sends no fallback in its place, and [`unreadable_api_key`]
+/// names it when no other account signs in.
+fn config_key(api_key: &ApiKeySetting) -> Result<Option<String>, ApiKeyError> {
+    if api_key.env_name().is_some() {
+        return Ok(None);
+    }
+    api_key.resolve(&global_providers_path())
+}
+
+/// Why an `api_key` of `slug`, its own or an account's, cannot be read.
+pub(crate) fn unreadable_api_key(slug: &str) -> Option<ApiKeyError> {
+    let config = ProvidersConfig::load();
+    let definition = config.get(slug)?;
+    let path = global_providers_path();
+    definition
+        .api_key
+        .iter()
+        .chain(
+            definition
+                .accounts
+                .iter()
+                .filter_map(|account| account.api_key.as_ref()),
+        )
+        .find_map(|api_key| api_key.resolve(&path).err())
 }
 
 /// The provider for `slug` signing in as `provider_account`.
@@ -1102,12 +1162,45 @@ mod tests {
 
     const LISTED_ONCE: &str =
         "a model both declared and discovered must reach the picker once, not twice";
+    const FALLBACK_ENV: &str = "FALLBACK_KEY";
+    const OWN_ENV: &str = "OWN_KEY";
     const LAST_DAY_OF_OPUS_5: &str = "2026-11-15T23:59:59Z";
     const OPUS_5_RETIRED: &str = "2026-11-16T00:00:00Z";
     const RETIRING_SPEC: &str = "copilot/claude-opus-5";
     const STAYING_SPEC: &str = "copilot/claude-opus-4.8";
     const RETIRED_LEAVES_THE_LIST: &str =
         "a model past its shutdown day must leave the static listing, and only that model";
+
+    #[test_case(None, false, &[FALLBACK_ENV] ; "fallback")]
+    #[test_case(Some("{env:OWN_KEY}"), false, &[OWN_ENV, FALLBACK_ENV] ; "named_then_fallback")]
+    #[test_case(Some("sk-{env:OWN_KEY}"), false, &[FALLBACK_ENV] ; "partial_reference_names_none")]
+    #[test_case(Some("sk-written"), false, &[FALLBACK_ENV] ; "written_key")]
+    #[test_case(Some(""), false, &[] ; "disabled_reads_none")]
+    #[test_case(Some("{file:key}"), true, &[] ; "unreadable_reads_no_fallback")]
+    fn key_variables_put_the_named_one_first(
+        api_key: Option<&str>,
+        unreadable: bool,
+        expected: &[&str],
+    ) {
+        let api_key = api_key.map(|text| ApiKeySetting::from(text.to_owned()));
+        assert_eq!(
+            key_env_vars(api_key.as_ref(), vec![FALLBACK_ENV.to_owned()], unreadable),
+            expected
+        );
+    }
+
+    #[test_case(None, &[CUSTOM_FALLBACK_ENV] ; "no_api_key")]
+    #[test_case(Some("sk-written"), &[] ; "written_key")]
+    #[test_case(Some("{env:OWN_KEY}"), &[] ; "named_variable")]
+    #[test_case(Some("{file:key}"), &[] ; "file")]
+    #[test_case(Some(""), &[] ; "disabled")]
+    fn a_custom_provider_falls_back_only_without_an_api_key(
+        api_key: Option<&str>,
+        expected: &[&str],
+    ) {
+        let api_key = api_key.map(ApiKeySetting::from);
+        assert_eq!(custom_fallback(CUSTOM_SLUG, api_key.as_ref()), expected);
+    }
 
     #[test_case(LAST_DAY_OF_OPUS_5, true ; "listed_until_the_day")]
     #[test_case(OPUS_5_RETIRED, false    ; "gone_on_the_day")]
@@ -1160,6 +1253,7 @@ mod tests {
     }
 
     const CUSTOM_SLUG: &str = "ninfer-4090";
+    const CUSTOM_FALLBACK_ENV: &str = "NINFER_4090_API_KEY";
     const CUSTOM_NAME: &str = "Ninfer 4090";
     const CUSTOM_URL: &str = "http://localhost:9000/v1";
     const BUILTIN_SLUG: &str = "anthropic";

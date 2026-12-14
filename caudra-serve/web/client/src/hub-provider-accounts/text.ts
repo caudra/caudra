@@ -1,5 +1,5 @@
 import { LEND_ONLY, readingAge } from "@/provider-accounts/usage"
-import type { HubProviderAccountKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaNote, QuotaReading } from "@/hub-provider-accounts/api"
+import type { FleetHubProviderAccount, HubProviderAccountKind, HubReading, HubResource, Login, LoginChoice, LoginMethod, NodeOutcome, QuotaNote, QuotaReading } from "@/hub-provider-accounts/api"
 import { heldConflict, variableRefused } from "@/env/text"
 import { nodeRefusedMcp, unlendableText } from "@/mcp-servers/text"
 import type { ModelClass } from "@/models/api"
@@ -8,6 +8,9 @@ const MS_PER_SECOND = 1000
 
 export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
 export const KEY_OPTIONAL = "Key optional"
+/** Where a key a login saves stands among the provider's keys. `variable` is the one it falls back to, empty for none. */
+export const apiKeyHint = (variable: string) =>
+  `A saved key comes before the api_key in providers.toml${variable ? ` and the ${variable} variable` : ""}.`
 export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
 export const KIND_LABELS: Record<HubProviderAccountKind, string> = { subscription: "Subscription", api_key: "API key", keyless: "No key" }
 export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progress" | "done">, string> = {
@@ -233,6 +236,19 @@ export const noteText = (note: QuotaNote) => `${note.label} · ${note.detail}`
 
 export function readingAgeOf(reading: Pick<QuotaReading, "observed_at_ms">, now = Date.now()): string {
   return readingAge(Math.max(0, (now - reading.observed_at_ms) / MS_PER_SECOND))
+}
+
+type HubRead = Extract<HubReading, { state: "read" }>
+export type FreshestReading = { reader: "hub"; reading: HubRead } | { reader: "node"; reading: QuotaReading }
+
+/** The newest reading of one account, from this server's own read or a borrowing node's. Every reading is of the same
+ * account and comes whole from the provider, so the newest one stands for all of them. A tie goes to this server. */
+export function freshestReading({ readings, hub_reading }: Pick<FleetHubProviderAccount, "readings" | "hub_reading">): FreshestReading | null {
+  let freshest: FreshestReading | null = hub_reading?.state === "read" ? { reader: "hub", reading: hub_reading } : null
+  for (const reading of readings) {
+    if (!freshest || reading.observed_at_ms > freshest.reading.observed_at_ms) freshest = { reader: "node", reading }
+  }
+  return freshest
 }
 
 export function sharedWith(others: number): string | null {

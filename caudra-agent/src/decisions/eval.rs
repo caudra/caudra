@@ -20,6 +20,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::decisions::{
     DecisionEndpointDef, DecisionProtocol, FeatureMode, RawDecisionsConfig,
 };
@@ -803,7 +804,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
     let endpoint = DecisionEndpointDef {
-        api_key_env: protocol.default_api_key_env().map(Into::into),
+        api_key: protocol.preset().fallback_env.map(ApiKeySetting::env),
         model: env::var(MODEL_ENV).ok(),
         allow_http: Some(true),
         base_url: url.into(),

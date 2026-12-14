@@ -373,6 +373,7 @@ allow_unsandboxed = true
 [fixture]
 protocol = "openai"
 base_url = "{provider}"
+api_key = ""
 default_model = "model"
 [[fixture.models]]
 id = "model"

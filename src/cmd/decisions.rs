@@ -173,7 +173,11 @@ pub(super) fn decision_key(
     }
     let stored = load_decision_credentials(storage, name)
         .with_context(|| format!("load the key for decision endpoint '{name}'"))?;
-    Ok(EndpointKey::of(stored, def.api_key_env.as_deref()))
+    Ok(EndpointKey::of(
+        stored,
+        def.api_key.as_ref(),
+        def.fallback_env(),
+    ))
 }
 
 /// Every configured endpoint. One that does not resolve still lists, with
@@ -246,6 +250,7 @@ fn status(decisions: &DecisionsConfig) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::api_key::ApiKeySetting;
     use caudra_config::decisions::{
         DECISION_PRESETS, DecisionEndpoint, DecisionEndpointDef, DecisionProtocol, DecisionsConfig,
     };
@@ -264,7 +269,6 @@ mod tests {
     const TUNNEL_HOST: &str = "100.64.0.2:8080";
     const TUNNEL_MODEL: &str = "decision-1";
     const STORED_KEY: &str = "stored-decision-key";
-    const UNSET_VARIABLE: &str = "TEST_CAUDRA_DECISION_LIST_UNSET_KEY";
     const EXPECTED_LIST: &str = "\
 NAME      PROTOCOL  MODEL              HOST                               KEY    ACTIVE
 google    google    gemini-decision-1  generativelanguage.googleapis.com  none
@@ -280,7 +284,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
             .filter(|preset| preset.protocol != DecisionProtocol::Copilot)
         {
             let mut def = preset.def();
-            def.api_key_env = Some(UNSET_VARIABLE.into());
+            def.api_key = Some(ApiKeySetting::Disabled);
             providers.decisions.insert(preset.name.into(), def);
         }
         providers
@@ -294,7 +298,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
                 protocol: DecisionProtocol::OpenAI,
                 base_url: TUNNEL_BASE_URL.into(),
                 model: Some(TUNNEL_MODEL.into()),
-                api_key_env: None,
+                api_key: None,
                 allow_http: Some(true),
                 images: None,
                 usage_provider: None,

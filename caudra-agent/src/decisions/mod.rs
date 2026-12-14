@@ -1518,6 +1518,7 @@ mod tests {
     use async_io::{Async, Timer};
     use async_trait::async_trait;
     use caudra_config::PermissionsConfig;
+    use caudra_config::api_key::ApiKeySetting;
     use caudra_config::decisions::{
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionThresholds, DecisionsConfig,
         FeatureMode, RawDecisionsConfig,
@@ -1884,7 +1885,7 @@ mod tests {
                 let state_dir = StateDir::from_path(root.path().into());
                 let mut config = config(true);
                 config.endpoint = Some(DecisionEndpoint {
-                    api_key_env: Some(HTTP_TEST_CREDENTIAL_ENV.into()),
+                    api_key: Some(ApiKeySetting::env(HTTP_TEST_CREDENTIAL_ENV)),
                     ..DecisionEndpoint::new(
                         ENDPOINT_NAME,
                         DecisionProtocol::OpenAI,

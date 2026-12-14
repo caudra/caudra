@@ -609,6 +609,8 @@ pub(crate) struct TestProviderAccounts {
     found: Mutex<Option<&'static str>>,
     /// Holds the next read of the models until the test lets it go.
     held: Mutex<Option<Receiver<()>>>,
+    /// What a read of the models answers once set, the offline model before.
+    listed: Mutex<Option<Vec<String>>>,
 }
 
 impl TestProviderAccounts {
@@ -617,7 +619,13 @@ impl TestProviderAccounts {
             signed_in: AtomicBool::new(signed_in),
             found: Mutex::new(None),
             held: Mutex::new(None),
+            listed: Mutex::new(None),
         })
+    }
+
+    /// Makes `specs` what each read of the models answers from now on.
+    pub(crate) fn list(&self, specs: &[&str]) {
+        *locked(&self.listed) = Some(specs.iter().map(|spec| (*spec).to_owned()).collect());
     }
 
     /// Holds the next read of the models until the returned sender sends.
@@ -655,7 +663,9 @@ impl AcpProviderAccounts for TestProviderAccounts {
         if let Some(held) = held {
             let _ = held.recv();
         }
-        vec![OFFLINE_SPEC.to_owned()]
+        locked(&self.listed)
+            .clone()
+            .unwrap_or_else(|| vec![OFFLINE_SPEC.to_owned()])
     }
 }
 

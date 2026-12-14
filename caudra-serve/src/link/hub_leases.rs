@@ -6,7 +6,7 @@
 //! [`LEASE_TERM`], ends with the link it came over, and is asked for again
 //! over the next one. [`HubLeases`] implements [`hub::HubLeases`] for the process.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::named_endpoint::ModelClass as EndpointClass;
-use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile};
+use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, hub_defined};
 use caudra_link::LinkError;
 use caudra_link::control::{
     Control, HubEndpoint, HubMcpServer, HubProvider, HubProviderAccount,
@@ -31,7 +31,7 @@ use caudra_providers::AgentError;
 use caudra_providers::provider_accounts::hub::{
     self, CustomProvider, HubAssignment, HubProviderAccountKind, HubRename, Lease, Lent,
     LentEndpoints, LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers,
-    names_own_provider,
+    names_own_provider, notify_hub_providers_changed,
 };
 use caudra_providers::provider_accounts::{follow_hub_rename, invalidate, lent_slot_name};
 use caudra_storage::StateDir;
@@ -280,6 +280,23 @@ impl Leasing {
         hubs.iter()
             .flat_map(|hub| self.withdraw(hub, |_, _| true))
             .collect()
+    }
+
+    fn listable(&self, hub: &str) -> Listable {
+        Listable {
+            provider_accounts: self
+                .assigned
+                .get(hub)
+                .map(|told| told.provider_accounts.clone())
+                .unwrap_or_default(),
+            held: self
+                .held
+                .keys()
+                .filter(|(lender, provider, _)| lender == hub && ModelClass::of(provider).is_none())
+                .map(|(_, provider, provider_account)| (provider.clone(), provider_account.clone()))
+                .collect(),
+            defined: serde_json::to_value(hub_defined()).ok(),
+        }
     }
 
     fn defined_by(&self, hub: &str) -> bool {
@@ -730,8 +747,9 @@ impl HubLeases {
         let (taken, refused) = screen(defined);
         let (lent, refused_endpoints) = screen_endpoints(endpoints);
         let mcp = McpScreen::of(mcp);
-        let (providers, control, asking, answer, renames) = {
+        let (providers, control, asking, answer, renames, relist) = {
             let mut leasing = self.leasing();
+            let listable = leasing.listable(hub);
             let mcp_before = leasing.mcp_servers().to_vec();
             let tenure = self
                 .tenure(hub)
@@ -915,9 +933,10 @@ impl HubLeases {
                 asking,
                 answer,
                 renames,
+                Relist::when(leasing.listable(hub) != listable),
             )
         };
-        refresh_pools_following(renames, providers);
+        spawn_refresh(renames, providers, relist);
         let Some(control) = control else {
             return;
         };
@@ -1177,7 +1196,7 @@ impl HubLeases {
             LeaseOutcome::Refused { .. } => None,
         };
         let _endpoints = self.endpoints_notice();
-        let provider = {
+        let (provider, held_changed) = {
             let mut leasing = self.leasing();
             let Some(asked) = leasing.asked.remove(request) else {
                 return;
@@ -1187,6 +1206,7 @@ impl HubLeases {
                 asked.provider.clone(),
                 asked.provider_account.clone(),
             );
+            let was_held = leasing.held.contains_key(&key);
             let current = asked.hub == hub
                 && asked.link == link
                 && asked.generation == leasing.generation(hub)
@@ -1207,7 +1227,7 @@ impl HubLeases {
                             tracing::trace!(%hub, provider = %asked.provider, provider_account = %asked.provider_account, "holding what a hub lent");
                             leasing.busy.remove(&key);
                             leasing.held.insert(
-                                key,
+                                key.clone(),
                                 Held {
                                     lease,
                                     until_ms: now_ms.saturating_add(millis(LEASE_TERM)),
@@ -1244,7 +1264,9 @@ impl HubLeases {
                             .get(&key)
                             .map_or(1, |backoff| backoff.refusals.saturating_add(1));
                         tracing::info!(%hub, class = %asked.provider, endpoint = %asked.provider_account, refusals, "a busy hub refused a model endpoint's key; asking again later");
-                        leasing.busy.insert(key, Backoff::after(refusals, now_ms));
+                        leasing
+                            .busy
+                            .insert(key.clone(), Backoff::after(refusals, now_ms));
                     }
                     LeaseOutcome::Refused { code }
                 }
@@ -1252,9 +1274,14 @@ impl HubLeases {
             if let Some(waiter) = asked.waiter {
                 let _ = waiter.try_send(outcome);
             }
-            asked.provider
+            (asked.provider, was_held != leasing.held.contains_key(&key))
         };
-        refresh_pools(HashSet::from([provider]));
+        let providers = HashSet::from([provider]);
+        if held_changed {
+            refresh_pools(providers);
+        } else {
+            refresh_pools_quietly(providers);
+        }
     }
 
     /// Drops what `hub` lent for `provider`'s `provider_account`, and asks again
@@ -1412,6 +1439,27 @@ fn take_held(leasing: &mut Leasing, drops: impl Fn(&Key, &Held) -> bool) -> Hash
     providers
 }
 
+#[derive(PartialEq, Eq)]
+enum Relist {
+    Yes,
+    No,
+}
+
+impl Relist {
+    fn when(changed: bool) -> Self {
+        if changed { Self::Yes } else { Self::No }
+    }
+}
+
+/// What of a hub's the models this node lists hang on: the provider
+/// accounts it told, the leases held of them, and the providers it defines.
+#[derive(PartialEq)]
+struct Listable {
+    provider_accounts: Vec<HubProviderAccount>,
+    held: BTreeSet<(String, String)>,
+    defined: Option<Value>,
+}
+
 fn withdrawn() -> LeaseOutcome {
     LeaseOutcome::Refused {
         code: LEASE_WITHDRAWN.to_owned(),
@@ -1427,15 +1475,26 @@ fn millis(duration: Duration) -> u64 {
 /// thread since it reads storage, and with or without a runtime, as a
 /// link's end may come while the runtime stops.
 fn refresh_pools(providers: HashSet<String>) {
-    refresh_pools_following(Vec::new(), providers);
+    spawn_refresh(Vec::new(), providers, Relist::Yes);
+}
+
+/// Like [`refresh_pools`], for a renewed lease, which leaves the models
+/// the node can list as they were.
+fn refresh_pools_quietly(providers: HashSet<String>) {
+    spawn_refresh(Vec::new(), providers, Relist::No);
 }
 
 /// Follows each of `renames` on this node, then makes `providers`' pools
-/// read what the hub lends again, off the caller's thread.
-fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<String>) {
+/// read what the hub lends again, off the caller's thread, and with
+/// [`Relist::Yes`] tells whoever lists models to list them again.
+fn spawn_refresh(renames: Vec<HubRename>, mut providers: HashSet<String>, relist: Relist) {
     providers.retain(|provider| ModelClass::of(provider).is_none());
     if providers.is_empty() {
         return;
+    }
+    #[cfg(test)]
+    if relist == Relist::Yes {
+        tests::RELISTS_ASKED.with(|asked| asked.set(asked.get() + 1));
     }
     let spawned = thread::Builder::new()
         .name(REFRESH_THREAD.to_owned())
@@ -1445,6 +1504,9 @@ fn refresh_pools_following(renames: Vec<HubRename>, mut providers: HashSet<Strin
             }
             for provider in providers {
                 invalidate(Some(&provider));
+            }
+            if relist == Relist::Yes {
+                notify_hub_providers_changed();
             }
         });
     if let Err(error) = spawned {
@@ -1603,7 +1665,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 protocol: protocol(&endpoint.protocol)?,
                 base_url: endpoint.base_url.clone(),
                 model: Some(model),
-                api_key_env: None,
+                api_key: None,
                 allow_http,
                 images: endpoint.images,
                 usage_provider: None,
@@ -1623,7 +1685,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 base_url: endpoint.base_url.clone(),
                 model,
                 dimensions: endpoint.dimensions,
-                api_key_env: None,
+                api_key: None,
                 allow_http,
                 usage_provider: None,
             };
@@ -1883,15 +1945,19 @@ impl hub::HubLeases for HubLeases {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
-    use std::fs;
+    use std::convert::identity;
     use std::io::{self, ErrorKind};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
+    use std::time::Duration;
+    use std::{fs, iter, thread};
 
     use caudra_agent::decisions::follow;
+    use caudra_config::ModelPolicy;
     use caudra_config::decisions::{DecisionEndpointDef, DecisionProtocol};
     use caudra_config::named_endpoint::ModelClass as EndpointClass;
     use caudra_config::providers::{ProvidersConfig, ProvidersFile};
@@ -1907,7 +1973,8 @@ mod tests {
         AddressKind, HubPin, HubTrust, LinkError, Management, NodeIdentity, TrustState,
     };
     use caudra_providers::Model;
-    use caudra_providers::provider_accounts::hub::HubLeases as _;
+    use caudra_providers::provider::available_model_specs;
+    use caudra_providers::provider_accounts::hub::{HubLeases as _, follow_hub_providers};
     use caudra_storage::StateDir;
     use caudra_storage::active_endpoint::{ActiveEndpoint, EndpointSelection};
     use caudra_storage::decisions::ACTIVE_DECISION_ENDPOINT;
@@ -1915,6 +1982,7 @@ mod tests {
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::provider_accounts::ProviderAccountName;
     use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
+    use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1976,6 +2044,16 @@ mod tests {
     const MOVED_TWIN: &str = "hub-twin";
     const LEGACY_HUB: &str = "aLRxlCJBsQD_nG7nv3s6O5meCw9QWEyLt6OaKRAMFo0";
     const HUB_ID: &str = "node_38phrs88j1p40fz73ewyzqpehv";
+    const HEARD_WITHIN: Duration = Duration::from_secs(10);
+
+    thread_local! {
+        /// How many times this thread told whoever lists models to list them again.
+        pub(super) static RELISTS_ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn relists_asked() -> usize {
+        RELISTS_ASKED.with(Cell::get)
+    }
 
     #[test]
     fn a_v1_file_keys_its_hubs_by_node_ids() {
@@ -2530,7 +2608,59 @@ mod tests {
         assert_eq!(changed.max_output_tokens, Some(CHANGED_OUTPUT));
         let held = ProvidersConfig::load();
         assert!(held.is_hub_defined(NINFER));
-        assert!(held.get(NINFER).unwrap().api_key_env.is_none());
+        assert!(held.get(NINFER).unwrap().api_key.is_none());
+    }
+
+    /// Whoever lists models hears that the hub defined a provider, and the
+    /// listing it runs then finds the provider's models.
+    #[test]
+    fn a_hub_provider_wakes_whoever_lists_models() {
+        let node = Node::managed();
+        let definition = ninfer();
+        let spec = format!("{NINFER}/{}", definition.models[0].id);
+        let (heard, hears) = mpsc::channel();
+        let following = follow_hub_providers(move || {
+            heard
+                .send(available_model_specs(&ModelPolicy::default()).contains(&spec))
+                .is_ok()
+        });
+        thread::spawn(move || future::block_on(following));
+
+        node.told_defined(vec![keyless(NINFER)], vec![told(&definition).unwrap()]);
+
+        assert!(iter::from_fn(|| hears.recv_timeout(HEARD_WITHIN).ok()).any(identity));
+    }
+
+    /// A hub telling again what it told changes nothing this node lists, so
+    /// only what changed it relists the models.
+    #[test_case(vec![provider_account(WORK)], 0 ; "told_again")]
+    #[test_case(vec![provider_account(WORK), provider_account(SPARE)], 1 ; "told_another_account")]
+    #[test_case(Vec::new(), 1 ; "told_none")]
+    fn only_a_change_to_the_lent_accounts_relists(told: Vec<HubProviderAccount>, relists: usize) {
+        let node = Node::leased();
+        let before = relists_asked();
+
+        node.told(told);
+
+        assert_eq!(relists_asked() - before, relists);
+    }
+
+    #[test_case(DEFINED_URL, 0 ; "defined_again")]
+    #[test_case(MOVED_URL, 1 ; "defined_anew")]
+    fn only_a_change_to_a_definition_relists(base_url: &str, relists: usize) {
+        let node = Node::managed();
+        node.told_defined(vec![keyless(DEFINED)], vec![defined(DEFINED)]);
+        let before = relists_asked();
+
+        node.told_defined(
+            vec![keyless(DEFINED)],
+            vec![HubProvider {
+                base_url: base_url.to_owned(),
+                ..defined(DEFINED)
+            }],
+        );
+
+        assert_eq!(relists_asked() - before, relists);
     }
 
     /// A definition that none of the provider accounts told with it belongs to is
@@ -3024,7 +3154,7 @@ mod tests {
             protocol: DecisionProtocol::OpenAI,
             base_url: OWN_URL.to_owned(),
             model: Some(LENT_MODEL.to_owned()),
-            api_key_env: None,
+            api_key: None,
             allow_http: None,
             images: None,
             usage_provider: None,

@@ -17,7 +17,7 @@ import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-account
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
 import type { FleetHubProviderAccount, FleetHubEndpoint, HubReading, QuotaReading } from "@/hub-provider-accounts/api"
-import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
+import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, freshestReading, HUB_PROVIDER_ACCOUNT_WORDS, HUB_READER, HUB_READING_STATES, hubModelWords, hubOwnProviderAccountsFailed, hubOwnModelsFailed, isCopilot, KIND_LABELS, NEVER_LENT, NO_READING, noteText, READING_NOW, readingAgeOf, resetsAt, sendsTo, STALE, STALE_DETAIL, unlendableDetail, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
@@ -25,7 +25,7 @@ import { PROVIDERS } from "@/providers/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_PROVIDERS_DETAIL =
-  "This server keeps these accounts and lends each one to the nodes you choose under Manage nodes or on a node's Providers page. This server and each node report quota separately."
+  "This server keeps these accounts and lends each one to the nodes you choose under Manage nodes or on a node's Providers page. Each account shows its newest quota reading, from this server or a node that borrows it."
 const ACCOUNTS = "Accounts"
 export const NO_HUB_PROVIDER_ACCOUNTS = "No accounts yet. Sign in to a provider to add one."
 export const LOADING_HUB_PROVIDER_ACCOUNTS = "Loading accounts…"
@@ -96,18 +96,20 @@ export function ReadingLines({ reading, label, providerAccount, thresholds }: { 
   )
 }
 
-/** What this server read itself of a subscription it stores. */
-function HubOwnReading({ reading, providerAccount, thresholds }: { reading: HubReading; providerAccount: string; thresholds: Thresholds }) {
+/** What this server read itself of a subscription it stores. Its windows show only while no node read them since, and
+ * it shows nothing once a node's newer reading leaves it no status or note to add. */
+function HubOwnReading({ reading, freshest, providerAccount, thresholds }: { reading: HubReading; freshest: boolean; providerAccount: string; thresholds: Thresholds }) {
   const read = reading.state === "read" ? reading : null
+  if (read && !freshest && !reading.reading && !read.notes?.length) return null
   return (
-    <Reading icon={ServerIcon} reader={HUB_READER} age={read ? readingAgeOf(read) : undefined} stale={read?.stale} data-testid="hub-own-reading">
+    <Reading icon={ServerIcon} reader={HUB_READER} age={read ? readingAgeOf(read) : undefined} stale={freshest && read?.stale} data-testid="hub-own-reading">
       {reading.reading && (
         <p role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <LoaderCircleIcon aria-hidden className="size-3.5 animate-spin motion-reduce:animate-none" />
           {READING_NOW}
         </p>
       )}
-      {read && <Windows providerAccount={providerAccount} windows={read.windows} thresholds={thresholds} />}
+      {read && freshest && <Windows providerAccount={providerAccount} windows={read.windows} thresholds={thresholds} />}
       {read?.notes?.map((note) => <p key={note.label} className="text-xs" data-testid="hub-reading-note">{noteText(note)}</p>)}
       {reading.state === "failed" && <p className="text-xs text-destructive">{reading.reason}</p>}
       {!reading.reading && (reading.state === "not_read" || reading.state === "unsupported") && <p className="text-xs text-muted-foreground">{HUB_READING_STATES[reading.state]}</p>}
@@ -126,6 +128,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
     </>
   )
   const nodeReadings = providerAccount.readings.length > 0 || providerAccount.nodes.length > 0
+  const freshest = freshestReading(providerAccount)
   const meta = (
     <>
       <span>{usedBy(on, providerAccount.nodes.map(label))}</span>
@@ -151,9 +154,9 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
     <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={pills} meta={meta} aside={manage} data-testid="hub-provider-account">
       {(providerAccount.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
-          {providerAccount.hub_reading && <HubOwnReading reading={providerAccount.hub_reading} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
-          {providerAccount.readings.map((reading) => <ReadingLines key={reading.node} reading={reading} label={label(reading.node)} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />)}
-          {nodeReadings && providerAccount.readings.length === 0 && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
+          {providerAccount.hub_reading && <HubOwnReading reading={providerAccount.hub_reading} freshest={freshest?.reader === "hub"} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
+          {freshest?.reader === "node" && <ReadingLines reading={freshest.reading} label={label(freshest.reading.node)} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
+          {nodeReadings && freshest === null && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
         </div>
       )}
     </ListCard>
@@ -216,8 +219,8 @@ function FleetModels({ label }: { label: (node: string) => string }) {
   )
 }
 
-/** The hub's providers: every account it stores under each, which nodes borrow each, what the hub and each node read
- * of its quota, and the custom providers it defines. */
+/** The hub's providers: every account it stores under each, which nodes borrow each, the newest reading of its quota
+ * by the hub or a node, and the custom providers it defines. */
 export function HubProvidersPage() {
   const [added, setAdded] = useState<string | null>(null)
   const { providerAccounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubProviderAccounts()
