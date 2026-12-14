@@ -4,7 +4,7 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
+import { KEY_HINTS, keyHint, SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ModelsReply, type Preset } from "@/models/api"
@@ -516,4 +516,11 @@ test("an endpoint given without its key stays keyless when another box is saved,
     { assigned: [{ class: "decisions", name: "judge", keyless: true }, { class: "embeddings", name: "local-embed", keyless: true }] },
     { assigned: [{ class: "decisions", name: "judge" }] },
   ])
+})
+
+test.each([
+  [true, KEY_HINTS.newOrReference],
+  [false, KEY_HINTS.new],
+])("a new endpoint's key hint offers references only on a node that reads them: %p", (references, hint) => {
+  expect(keyHint({ kind: "new", preset: VOYAGE }, VOYAGE, references)).toBe(hint)
 })

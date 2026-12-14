@@ -1800,7 +1800,7 @@ mod tests {
     #[test_case(Some(STORED_KEY), Some(""), Some((STORED_KEY, KeySource::Stored)); "stored_over_disabled")]
     #[test_case(None, Some(CONFIG_KEY), Some((CONFIG_KEY, KeySource::Config)); "literal_api_key")]
     #[test_case(None, Some(VARIABLE_REFERENCE), Some((ENV_KEY, KeySource::Environment)); "variable_api_key")]
-    #[test_case(None, Some(UNSET_REFERENCE), Some((FALLBACK_KEY, KeySource::Environment)); "unset_variable_falls_back")]
+    #[test_case(None, Some(UNSET_REFERENCE), None; "unset_variable_reads_no_fallback")]
     #[test_case(None, None, Some((FALLBACK_KEY, KeySource::Environment)); "fallback")]
     #[test_case(None, Some(""), None; "disabled_drops_the_fallback")]
     fn keys_take_the_first_that_yields(

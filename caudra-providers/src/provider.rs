@@ -54,6 +54,8 @@ use crate::{
 };
 
 const STATIC_FALLBACK_NOTE: &str = "using static fallback";
+const UNREADABLE_API_KEY_WARNING: &str =
+    "the provider's api_key cannot be read, so it sends neither that key nor its fallback variable";
 const NO_FALLBACK_NOTE: &str = "no models listed";
 const NO_WIRE_BODY: &str = "this provider does not describe its wire body";
 const POST: &str = "POST";
@@ -375,11 +377,18 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
     let definition = config.get(slug);
     let api_key = definition.and_then(|definition| definition.api_key.as_ref());
     let disabled = api_key.is_some_and(ApiKeySetting::is_disabled);
+    let (written_key, unreadable) = match api_key.map(config_key).transpose() {
+        Ok(key) => (key.flatten(), false),
+        Err(error) => {
+            warn!(provider = slug, %error, "{UNREADABLE_API_KEY_WARNING}");
+            (None, true)
+        }
+    };
     let spec = |fallback: Vec<String>, keyless: bool, oauth: bool| CredentialSpec {
-        env_vars: key_env_vars(api_key, fallback),
-        keyless: keyless || disabled,
+        env_vars: key_env_vars(api_key, fallback, unreadable),
+        keyless: (keyless && !unreadable) || disabled,
         oauth,
-        config_key: api_key.and_then(config_key),
+        config_key: written_key.clone(),
     };
     if let Ok(kind) = ProviderKind::from_str(slug) {
         let fallback = if kind == ProviderKind::Opencode {
@@ -399,7 +408,7 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
         return Ok(CredentialSpec::default());
     }
     if definition.is_some() && custom::base_kind(slug).is_some() {
-        return Ok(spec(vec![custom_api_key_env(slug)], false, false));
+        return Ok(spec(custom_fallback(slug, api_key), false, false));
     }
     match data
         .catalog
@@ -414,29 +423,43 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
 }
 
 /// The variable a whole `api_key = "{env:NAME}"` names, then `fallback`.
-/// `api_key = ""` reads none.
-fn key_env_vars(api_key: Option<&ApiKeySetting>, fallback: Vec<String>) -> Vec<String> {
+/// `api_key = ""` reads none, and an `api_key` that cannot be read reads
+/// no fallback in its place.
+fn key_env_vars(
+    api_key: Option<&ApiKeySetting>,
+    fallback: Vec<String>,
+    unreadable: bool,
+) -> Vec<String> {
     match api_key {
         Some(ApiKeySetting::Disabled) => Vec::new(),
         Some(api_key) => api_key
             .env_name()
             .map(str::to_owned)
             .into_iter()
-            .chain(fallback)
+            .chain(fallback.into_iter().filter(|_| !unreadable))
             .collect(),
         None => fallback,
     }
 }
 
-/// The key a provider-level `api_key` other than a whole `{env:NAME}`
-/// holds, its references read now. One that cannot be read gives no key, so
-/// the provider's other accounts still sign in, and
-/// [`unreadable_api_key`] names it when none does.
-fn config_key(api_key: &ApiKeySetting) -> Option<String> {
-    if api_key.env_name().is_some() {
-        return None;
+/// `<SLUG>_API_KEY`, which a custom provider reads only when it writes no
+/// `api_key`, as before version 6 it read no variable beside one.
+fn custom_fallback(slug: &str, api_key: Option<&ApiKeySetting>) -> Vec<String> {
+    match api_key {
+        Some(_) => Vec::new(),
+        None => vec![custom_api_key_env(slug)],
     }
-    api_key.resolve(&global_providers_path()).ok().flatten()
+}
+
+/// The key a provider-level `api_key` other than a whole `{env:NAME}`
+/// holds, its references read now. One that cannot be read fails, so the
+/// provider sends no fallback in its place, and [`unreadable_api_key`]
+/// names it when no other account signs in.
+fn config_key(api_key: &ApiKeySetting) -> Result<Option<String>, ApiKeyError> {
+    if api_key.env_name().is_some() {
+        return Ok(None);
+    }
+    api_key.resolve(&global_providers_path())
 }
 
 /// Why an `api_key` of `slug`, its own or an account's, cannot be read.
@@ -1148,17 +1171,35 @@ mod tests {
     const RETIRED_LEAVES_THE_LIST: &str =
         "a model past its shutdown day must leave the static listing, and only that model";
 
-    #[test_case(None, &[FALLBACK_ENV] ; "fallback")]
-    #[test_case(Some("{env:OWN_KEY}"), &[OWN_ENV, FALLBACK_ENV] ; "named_then_fallback")]
-    #[test_case(Some("sk-{env:OWN_KEY}"), &[FALLBACK_ENV] ; "partial_reference_names_none")]
-    #[test_case(Some("sk-written"), &[FALLBACK_ENV] ; "written_key")]
-    #[test_case(Some(""), &[] ; "disabled_reads_none")]
-    fn key_variables_put_the_named_one_first(api_key: Option<&str>, expected: &[&str]) {
+    #[test_case(None, false, &[FALLBACK_ENV] ; "fallback")]
+    #[test_case(Some("{env:OWN_KEY}"), false, &[OWN_ENV, FALLBACK_ENV] ; "named_then_fallback")]
+    #[test_case(Some("sk-{env:OWN_KEY}"), false, &[FALLBACK_ENV] ; "partial_reference_names_none")]
+    #[test_case(Some("sk-written"), false, &[FALLBACK_ENV] ; "written_key")]
+    #[test_case(Some(""), false, &[] ; "disabled_reads_none")]
+    #[test_case(Some("{file:key}"), true, &[] ; "unreadable_reads_no_fallback")]
+    fn key_variables_put_the_named_one_first(
+        api_key: Option<&str>,
+        unreadable: bool,
+        expected: &[&str],
+    ) {
         let api_key = api_key.map(|text| ApiKeySetting::from(text.to_owned()));
         assert_eq!(
-            key_env_vars(api_key.as_ref(), vec![FALLBACK_ENV.to_owned()]),
+            key_env_vars(api_key.as_ref(), vec![FALLBACK_ENV.to_owned()], unreadable),
             expected
         );
+    }
+
+    #[test_case(None, &[CUSTOM_FALLBACK_ENV] ; "no_api_key")]
+    #[test_case(Some("sk-written"), &[] ; "written_key")]
+    #[test_case(Some("{env:OWN_KEY}"), &[] ; "named_variable")]
+    #[test_case(Some("{file:key}"), &[] ; "file")]
+    #[test_case(Some(""), &[] ; "disabled")]
+    fn a_custom_provider_falls_back_only_without_an_api_key(
+        api_key: Option<&str>,
+        expected: &[&str],
+    ) {
+        let api_key = api_key.map(ApiKeySetting::from);
+        assert_eq!(custom_fallback(CUSTOM_SLUG, api_key.as_ref()), expected);
     }
 
     #[test_case(LAST_DAY_OF_OPUS_5, true ; "listed_until_the_day")]
@@ -1212,6 +1253,7 @@ mod tests {
     }
 
     const CUSTOM_SLUG: &str = "ninfer-4090";
+    const CUSTOM_FALLBACK_ENV: &str = "NINFER_4090_API_KEY";
     const CUSTOM_NAME: &str = "Ninfer 4090";
     const CUSTOM_URL: &str = "http://localhost:9000/v1";
     const BUILTIN_SLUG: &str = "anthropic";

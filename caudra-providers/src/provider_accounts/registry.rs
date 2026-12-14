@@ -68,6 +68,8 @@ const OVERRIDE_LIST_SEPARATOR: char = ',';
 const HUB_SUFFIX: &str = "-hub";
 /// How many numbered pool names a hub provider account tries before it is left out.
 const MAX_HUB_NAME_TRIES: usize = 16;
+const UNREADABLE_ACCOUNT_KEY_WARNING: &str =
+    "the account's api_key cannot be read, so the account sends no key";
 
 #[cfg(test)]
 pub(crate) type ProviderFactory = Arc<
@@ -1211,10 +1213,13 @@ fn account_key(
             env_keys(var).into_iter().next()?,
             CredentialSource::Env(var.to_owned()),
         ),
-        None => (
-            api_key.resolve(&global_providers_path()).ok().flatten()?,
-            CredentialSource::Config,
-        ),
+        None => match api_key.resolve(&global_providers_path()) {
+            Ok(key) => (key?, CredentialSource::Config),
+            Err(error) => {
+                warn!(provider = slug, provider_account = %name, %error, "{UNREADABLE_ACCOUNT_KEY_WARNING}");
+                return None;
+            }
+        },
     };
     Some(keyed_provider_account(slug, name, key, source))
 }

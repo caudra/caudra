@@ -159,7 +159,7 @@ export function freeName(base: string, taken: readonly string[]): string {
 export function fieldsOf(target: FormTarget, taken: readonly string[], protocols: readonly string[]): EndpointFields {
   if (target.kind === "edit") {
     const { endpoint } = target
-    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: endpoint.api_key_text === "", usageProvider: endpoint.usage_provider ?? "" }
+    return { name: endpoint.name, protocol: endpoint.protocol, baseUrl: endpoint.base_url ?? "", model: endpoint.model, dimensions: endpoint.dimensions?.toString() ?? "", key: "", allowHttp: endpoint.allow_http, keyless: endpoint.api_key_text === "" && endpoint.key === "none", usageProvider: endpoint.usage_provider ?? "" }
   }
   const { preset } = target
   return {

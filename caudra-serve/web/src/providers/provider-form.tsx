@@ -5,7 +5,7 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import type { Provider, ProviderField, ProviderSchema, Reasoning } from "@/providers/api"
-import { applicable, effective, fieldValue, keyChange, keyState, looksLikeReference, originReview, type ProviderDraft, type Value, type Values } from "@/providers/form"
+import { applicable, effective, fieldValue, isWholeReference, keyChange, keyState, originReview, type ProviderDraft, type Value, type Values } from "@/providers/form"
 import { fieldLabel, keyStatus, P, reasoningLabel, removeItem } from "@/providers/text"
 
 const GRID = "grid gap-3 sm:grid-cols-2"
@@ -80,7 +80,7 @@ function KeyField({ field, entry, draft, change, readOnly, newKey }: { field: Pr
   /** An older node, which answers no `api_key_text`, reads a blank key as removing it. */
   const takesNoKey = state !== "none" && entry.api_key_text !== undefined
   return <div className="space-y-1">
-    <label>{fieldLabel(field.name)}<Input type={looksLikeReference(value) ? "text" : "password"} autoComplete="new-password" spellCheck={false} disabled={draft.key === null || draft.key === ""} value={value} placeholder={placeholder} onChange={(e) => change({ ...draft, key: keyChange(e.target.value) })} /></label>
+    <label>{fieldLabel(field.name)}<Input type={isWholeReference(value) ? "text" : "password"} autoComplete="new-password" spellCheck={false} disabled={draft.key === null || draft.key === ""} value={value} placeholder={placeholder} onChange={(e) => change({ ...draft, key: keyChange(e.target.value) })} /></label>
     <p className="text-xs text-muted-foreground">{field.description}</p><span>{status}</span>
     {!readOnly && <div className="flex flex-wrap gap-1">{draft.key === null || draft.key === ""
       ? <Button size="sm" variant="ghost" onClick={() => change({ ...draft, key: undefined })}>{P.keepKey}</Button>

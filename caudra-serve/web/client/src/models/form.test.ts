@@ -166,6 +166,14 @@ test("a saved endpoint with no key opens with no key chosen, and a typed referen
   expect(draftOf({ ...fieldsOf(edit, [], ["openai"]), key: " {env:OPENAI_KEY} " }, edit, "embeddings", PRESETS, false).api_key).toBe("{env:OPENAI_KEY}")
 })
 
+test("a saved key beside api_key = \"\" opens as keyed, and an untouched save keeps it", () => {
+  const stored: FormTarget = { kind: "edit", endpoint: { ...SAVED, key: "stored", api_key_text: "" } }
+  const fields = fieldsOf(stored, [], ["openai"])
+
+  expect(fields.keyless).toBe(false)
+  expect(draftOf(fields, stored, "embeddings", PRESETS, false)).not.toHaveProperty("keyless")
+})
+
 test("a Copilot endpoint sends the node's sign-in, never a typed key, and asks for none when it moves", () => {
   const copilot = preset("copilot", { protocol: "copilot", base_url: "https://api.githubcopilot.com", model: "gpt-6-luna-decisions" })
   const target: FormTarget = { kind: "new", preset: copilot }

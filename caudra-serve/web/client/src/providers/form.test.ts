@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { HIDDEN_API_KEY, providersClient, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
-import { effective, envName, fromDefinition, keyChange, keyState, looksLikeReference, originReview, rebaseDraft, toBody } from "@/providers/form"
+import { effective, envName, fromDefinition, isWholeReference, keyChange, keyState, originReview, rebaseDraft, toBody } from "@/providers/form"
 import { providerRefusal } from "@/providers/text"
 import { testNodeId } from "@/test/ids"
 
@@ -96,13 +96,17 @@ test.each([
 
 test.each<[string, Provider, string | null | undefined, boolean]>([
   ["a custom provider reading its default variable", { ...entry, api_key_text: null }, undefined, true],
-  ["a custom provider with a key written, which still reads its default variable", { ...entry, api_key: "set", api_key_text: null }, "replacement", true],
+  ["a custom provider with a key written, which reads no variable", { ...entry, api_key: "set", api_key_text: null }, "replacement", false],
+  ["a custom provider keeping its written key, which reads no variable", { ...entry, api_key: "set", api_key_text: null }, undefined, false],
   ["a custom provider with no key", { ...entry, api_key_text: "" }, undefined, false],
   ["a built-in with no key", { ...entry, kind: "builtin", api_key_text: "" }, undefined, false],
   ["a provider keeping its variable reference", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, undefined, true],
   ["a provider naming another variable", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, "{env:OTHER_KEY}", false],
-  ["a provider removing its variable reference for the default one", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, null, false],
+  ["a provider removing its variable reference for the default one", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, null, true],
   ["a provider choosing no key", { ...entry, api_key_text: null }, "", false],
+  ["a custom provider with no key taking its default variable", { ...entry, api_key_text: "" }, null, true],
+  ["a built-in naming another variable, which still reads its own", { ...entry, kind: "builtin", api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, "{env:OTHER_KEY}", true],
+  ["a built-in with a key written, which still reads its own variable", { ...entry, kind: "builtin", api_key: "set", api_key_text: null }, "replacement", true],
 ])("moving %s to a new origin asks for consent as the node does", (_name, loaded, key, asks) => {
   const draft = { ...fromDefinition(loaded.definition), key }
   draft.fields.base_url = "https://new.example/v1"
@@ -134,9 +138,13 @@ test.each<[string, string | null, boolean]>([
   [" {file:~/gateway.key}", null, true],
   ["sk-{env:GATEWAY_KEY}", null, false],
   ["sk-test", null, false],
+  ["{env:GATEWAY_KEY}secret-suffix", null, false],
+  ["{file:~/gateway.key}{env:GATEWAY_KEY}", null, false],
+  ["{file: gateway.key}", null, false],
+  ["{file:~/{env:USER}/gateway.key}", null, true],
 ])("%p names the variable %p and shows as a reference: %p", (text, variable, shown) => {
   expect(envName(text)).toBe(variable)
-  expect(looksLikeReference(text)).toBe(shown)
+  expect(isWholeReference(text)).toBe(shown)
 })
 
 test("saved credentials require consent for this origin even with a replacement key", () => {

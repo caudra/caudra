@@ -86,6 +86,9 @@ export const classReplySchema = z.object({
   protocols: z.array(z.string()),
   endpoints: z.array(endpointSchema),
   presets: z.array(presetSchema),
+  /** Whether a typed `{env:NAME}` or `{file:PATH}` key is written as a reference. Absent from older nodes, which save
+   * it as the key. */
+  key_references: z.boolean().optional(),
 })
 export type ClassReply = z.infer<typeof classReplySchema>
 

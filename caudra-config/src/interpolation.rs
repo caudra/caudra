@@ -228,6 +228,24 @@ pub fn expand_str(value: &str, lookup: Lookup<'_>) -> Result<String, Interpolati
         .map_err(|fault| fault.at(VALUE_LINE))
 }
 
+/// [`expand_str`], or `None` when a reference reads only whitespace, so no
+/// value is built around a part that holds nothing.
+pub fn expand_str_unless_blank(
+    value: &str,
+    lookup: Lookup<'_>,
+) -> Result<Option<String>, InterpolationError> {
+    let mut blank = false;
+    resolving(lookup, |resolve| {
+        substitute(value, Kind::ALL, &mut |reference| {
+            let text = resolve(reference)?;
+            blank |= text.trim().is_empty();
+            Ok(text)
+        })
+    })
+    .map(|expanded| (!blank).then(|| expanded.unwrap_or_else(|| value.to_owned())))
+    .map_err(|fault| fault.at(VALUE_LINE))
+}
+
 fn resolving<T>(lookup: Lookup<'_>, run: impl FnOnce(&mut Resolve<'_>) -> T) -> T {
     match lookup {
         Lookup::Global(file) => {

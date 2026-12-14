@@ -241,6 +241,9 @@ struct ClassReply {
     protocols: Vec<String>,
     endpoints: Vec<Listed>,
     presets: Vec<Preset>,
+    /// Whether a typed key that is an `{env:NAME}` or `{file:PATH}`
+    /// reference is written as one, which older nodes save as the key.
+    key_references: bool,
 }
 
 /// An endpoint as `providers.toml` writes it, its references unexpanded.
@@ -778,6 +781,7 @@ fn class_reply(
                     Some(decision_preset(preset, preset_def(preset).ok()?.base_url))
                 })
                 .collect(),
+            key_references: true,
         },
         Class::Embeddings => ClassReply {
             active: snapshot
@@ -835,6 +839,7 @@ fn class_reply(
                 .map(|listed| counted(listed, class, configs))
                 .collect(),
             presets: EMBEDDING_PRESETS.iter().map(embedding_preset).collect(),
+            key_references: true,
         },
     }
 }

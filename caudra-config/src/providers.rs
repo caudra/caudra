@@ -1719,15 +1719,12 @@ pub trait EndpointTable: Serialize + DeserializeOwned + Clone {
         false
     }
 
-    /// The variable a key may come from: the one its `api_key` names, else
-    /// the fallback, which `api_key = ""` and a key written out leave unread.
+    /// The variable a key may come from: the one its `api_key` names, or
+    /// without an `api_key` the fallback.
     fn key_env(&self) -> Option<&str> {
         match self.api_key() {
-            None | Some(ApiKeySetting::Reference(_)) => self
-                .api_key()
-                .and_then(ApiKeySetting::env_name)
-                .or(self.fallback_env()),
-            Some(ApiKeySetting::Literal(_) | ApiKeySetting::Disabled) => None,
+            None => self.fallback_env(),
+            Some(api_key) => api_key.env_name(),
         }
     }
 
@@ -1884,19 +1881,22 @@ pub fn all_builtins() -> Vec<&'static BuiltInProvider> {
 }
 
 /// The variable a provider reads a key from: the one a whole
-/// `api_key = "{env:NAME}"` names, else the fallback, which its pool reads
-/// after any other `api_key`. `None` when `api_key = ""` turns it off.
+/// `api_key = "{env:NAME}"` names, else [`provider_fallback_env`].
 pub fn provider_key_env(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
+    def.and_then(|def| def.api_key.as_ref())
+        .and_then(ApiKeySetting::env_name)
+        .map(str::to_owned)
+        .or_else(|| provider_fallback_env(slug, def))
+}
+
+/// The variable a provider falls back to, where it applies: a built-in's
+/// beside any `api_key` but `""`, and a custom provider's only without one.
+pub fn provider_fallback_env(slug: &str, def: Option<&ProviderDef>) -> Option<String> {
     let api_key = def.and_then(|def| def.api_key.as_ref());
-    if api_key.is_some_and(ApiKeySetting::is_disabled) {
-        return None;
-    }
-    if let Some(name) = api_key.and_then(ApiKeySetting::env_name) {
-        return Some(name.to_owned());
-    }
     match builtin_provider(slug) {
-        Some(builtin) => Some(builtin.default_api_key_env.to_owned()).filter(|env| !env.is_empty()),
-        None => Some(custom_api_key_env(slug)),
+        Some(builtin) => Some(builtin.default_api_key_env.to_owned())
+            .filter(|env| !env.is_empty() && !api_key.is_some_and(ApiKeySetting::is_disabled)),
+        None => api_key.is_none().then(|| custom_api_key_env(slug)),
     }
 }
 
@@ -2423,8 +2423,8 @@ best = "gpt-4.1"
     #[test_case("anthropic", None => Some("ANTHROPIC_API_KEY".to_string()); "builtin_default")]
     #[test_case("my-custom", None => Some("MY_CUSTOM_API_KEY".to_string()); "custom_default")]
     #[test_case("my-custom", Some("{env:OWN_KEY}") => Some("OWN_KEY".to_string()); "named_variable")]
-    #[test_case("my-custom", Some("sk-{env:OWN_KEY}") => Some("MY_CUSTOM_API_KEY".to_string()); "partial_reference_falls_back")]
-    #[test_case("my-custom", Some("sk-literal") => Some("MY_CUSTOM_API_KEY".to_string()); "written_key_falls_back")]
+    #[test_case("my-custom", Some("sk-{env:OWN_KEY}") => None; "partial_reference_reads_no_fallback")]
+    #[test_case("my-custom", Some("sk-literal") => None; "written_key_reads_no_fallback")]
     #[test_case("my-custom", Some("") => None; "keyless")]
     fn provider_key_env_names_the_variable_read(
         slug: &str,

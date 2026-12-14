@@ -190,10 +190,9 @@ pub(crate) enum KeyError {
     Unreadable(#[from] ApiKeyError),
 }
 
-/// The first of the saved key, `api_key` and the `fallback` variable that
-/// yields a key, the variable read from the global environment only.
-/// `api_key = ""` drops `fallback`. A keyless endpoint, such as a loopback
-/// server, answers `None`.
+/// The saved key, else the one `api_key` yields, else, when there is no
+/// `api_key`, the `fallback` variable's, read from the global environment
+/// only. A keyless endpoint, such as a loopback server, answers `None`.
 pub(crate) fn resolve_api_key(
     stored: Option<String>,
     api_key: Option<&ApiKeySetting>,
@@ -223,56 +222,48 @@ pub(crate) fn expects_key(api_key: Option<&ApiKeySetting>, fallback: Option<&str
 }
 
 /// Where the key of an endpoint with `api_key` and `fallback` comes from
-/// when none is saved: the first that yields one, as at runtime, or `None`
-/// when none does. A reference that cannot be read yields none.
+/// when none is saved, as at runtime, or `None` when it has none. The
+/// fallback applies only without an `api_key`, and a reference that cannot
+/// be read yields none.
 pub fn key_origin<'a>(
     api_key: Option<&'a ApiKeySetting>,
     fallback: Option<&'a str>,
 ) -> Option<KeyOrigin<'a>> {
-    match api_key {
-        Some(ApiKeySetting::Disabled) => return None,
-        Some(key)
-            if key.env_name().is_none()
-                && key
-                    .resolve(&global_providers_path())
-                    .is_ok_and(|key| key.is_some()) =>
-        {
-            return Some(KeyOrigin::Written);
-        }
-        _ => {}
+    let variable_set = |variable: &&str| env_key(variable).is_ok_and(|key| key.is_some());
+    let Some(api_key) = api_key else {
+        return fallback.filter(variable_set).map(KeyOrigin::Variable);
+    };
+    match api_key.env_name() {
+        Some(variable) => Some(variable).filter(variable_set).map(KeyOrigin::Variable),
+        None => api_key
+            .resolve(&global_providers_path())
+            .is_ok_and(|key| key.is_some())
+            .then_some(KeyOrigin::Written),
     }
-    api_key
-        .and_then(ApiKeySetting::env_name)
-        .into_iter()
-        .chain(fallback)
-        .find(|variable| env_key(variable).is_ok_and(|key| key.is_some()))
-        .map(KeyOrigin::Variable)
 }
 
+/// The key `api_key` yields, or without one the `fallback` variable's.
 fn configured_key(
     api_key: Option<&ApiKeySetting>,
     fallback: Option<&str>,
 ) -> Result<Option<ApiKey>, KeyError> {
-    if let Some(setting) = api_key
-        && let Some(value) = setting.resolve(&global_providers_path())?
-    {
-        let source = match setting.env_name() {
-            Some(_) => KeySource::Environment,
-            None => KeySource::Config,
-        };
-        return Ok(Some(ApiKey { value, source }));
-    }
-    if api_key.is_some_and(ApiKeySetting::is_disabled) {
-        return Ok(None);
-    }
-    Ok(fallback
-        .map(env_key)
-        .transpose()?
-        .flatten()
-        .map(|value| ApiKey {
-            value,
-            source: KeySource::Environment,
-        }))
+    let Some(setting) = api_key else {
+        return Ok(fallback
+            .map(env_key)
+            .transpose()?
+            .flatten()
+            .map(|value| ApiKey {
+                value,
+                source: KeySource::Environment,
+            }));
+    };
+    let source = match setting.env_name() {
+        Some(_) => KeySource::Environment,
+        None => KeySource::Config,
+    };
+    Ok(setting
+        .resolve(&global_providers_path())?
+        .map(|value| ApiKey { value, source }))
 }
 
 #[cfg(test)]
@@ -281,11 +272,14 @@ mod tests {
 
     use super::{
         ApiKeySetting, BaseUrlError, Destination, KeyOrigin, key_origin, needs_allow_http,
-        parse_base_url,
+        parse_base_url, resolve_api_key,
     };
 
     const OPENAI: &str = "openai";
     const UNSET: &str = "TEST_CAUDRA_KEY_ORIGIN_UNSET";
+    /// Unique to these tests, so neither the process nor a developer sets it.
+    const SET: &str = "TEST_CAUDRA_KEY_ORIGIN_SET";
+    const UNSET_REFERENCE: &str = "{env:TEST_CAUDRA_KEY_ORIGIN_UNSET}";
     const KEY: &str = "sk-written";
     const TYPESAFE: &str = "typesafe";
 
@@ -336,12 +330,27 @@ mod tests {
     #[test_case(Some(""), Some(UNSET), None ; "no_key")]
     #[test_case(Some("sk-{env:TEST_CAUDRA_KEY_ORIGIN_UNSET}"), None, None ; "a_partial_reference_to_an_unset_variable")]
     #[test_case(None, None, None ; "nothing_to_read")]
+    #[test_case(None, Some(SET), Some(KeyOrigin::Variable(SET)) ; "the_fallback")]
+    #[test_case(Some(UNSET_REFERENCE), Some(SET), None ; "an_unset_named_variable_reads_no_fallback")]
+    #[test_case(Some("{file:missing}"), Some(SET), None ; "a_missing_file_reads_no_fallback")]
     fn where_a_key_comes_from(
         api_key: Option<&str>,
         fallback: Option<&str>,
         expected: Option<KeyOrigin<'_>>,
     ) {
+        unsafe { std::env::set_var(SET, KEY) };
         let api_key = api_key.map(|key| ApiKeySetting::from(key.to_owned()));
         assert_eq!(key_origin(api_key.as_ref(), fallback), expected);
+    }
+
+    #[test_case(None, Some(KEY) ; "the_fallback")]
+    #[test_case(Some(UNSET_REFERENCE), None ; "an_unset_named_variable")]
+    #[test_case(Some("sk-{env:TEST_CAUDRA_KEY_ORIGIN_UNSET}"), None ; "a_partial_reference")]
+    #[test_case(Some(""), None ; "no_key")]
+    fn the_fallback_applies_only_without_an_api_key(api_key: Option<&str>, expected: Option<&str>) {
+        unsafe { std::env::set_var(SET, KEY) };
+        let api_key = api_key.map(ApiKeySetting::from);
+        let key = resolve_api_key(None, api_key.as_ref(), Some(SET)).unwrap();
+        assert_eq!(key.map(|key| key.value).as_deref(), expected);
     }
 }

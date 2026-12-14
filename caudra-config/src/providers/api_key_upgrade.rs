@@ -10,6 +10,7 @@ use crate::api_key::ApiKeySetting;
 use crate::decisions::{DECISIONS_TABLE, DecisionPreset, DecisionProtocol};
 use crate::embeddings::{EMBEDDINGS_TABLE, EmbeddingPreset, EmbeddingProtocol};
 use crate::images::IMAGES_TABLE;
+use crate::interpolation::has_reference;
 use crate::migration::{MigrationError, Upgrade};
 use crate::named_endpoint::is_env_name;
 
@@ -19,17 +20,37 @@ const API_KEY_ENV_KEY: &str = "api_key_env";
 const PROTOCOL_KEY: &str = "protocol";
 const BASE_URL_KEY: &str = "base_url";
 const NAME_KEY: &str = "name";
-/// The account that takes a provider's `api_key_env` when it writes an
-/// `api_key` too, as the pool named that key's variable.
-const ENV_ACCOUNT: &str = "env";
+/// The account that takes a provider's written key when it sets
+/// `api_key_env` too, as the pool named that key.
+const CONFIG_ACCOUNT: &str = "config";
+/// The slugs version 5 served itself, which read neither `protocol` nor
+/// `api_key_env`.
+const VERSION_5_BUILTINS: [&str; 16] = [
+    "anthropic",
+    "openai",
+    "google",
+    "copilot",
+    "copilot-enterprise",
+    "ollama",
+    "llama-cpp",
+    "mistral",
+    "zai",
+    "deepseek",
+    "openrouter",
+    "synthetic",
+    "tensorx",
+    "opencode",
+    "xai",
+    "aperture",
+];
 const BUILTIN_WHY: &str = "a built-in provider never read `api_key_env`; set `api_key = \"{env:NAME}\"` to read a variable";
 const FALLBACK_WHY: &str =
     "Caudra reads this variable when no key is saved or written, so it needs no line";
 const INVALID_WHY: &str = "it names no environment variable, so it never held a key";
 const SHADOWED_WHY: &str = "`api_key` is set too, and it takes the place of this variable";
-const BOTH_WHY: &str = "the variable is now an account of its own, which Auto tries first";
+const BOTH_WHY: &str = "the written key moves to an account named `config`, as Caudra already called it, so `api_key` can read the variable";
 const KEYLESS_WHY: &str = "`\"\"` keeps it keyless now that it would read a variable by default";
-const ENV_ACCOUNT_REFUSED: &str = "a provider that sets both `api_key` and `api_key_env` gets an account named `env` for the variable, but it already has one: rename that account, or remove `api_key_env` or `api_key`, and start Caudra again";
+const CONFIG_ACCOUNT_REFUSED: &str = "a provider that sets both `api_key` and `api_key_env` gets an account named `config` for the written key, but it already has one: rename that account, or remove `api_key_env` or `api_key`, and start Caudra again";
 
 /// Rewrites each provider, account and endpoint that sets `api_key_env`,
 /// and writes `api_key = ""` where a fallback would start sending a key
@@ -70,11 +91,11 @@ fn upgrade_provider(upgrade: &mut Upgrade<'_>, slug: &str) -> Result<(), Migrati
     let Some(provider) = upgrade.document().get(slug).and_then(Item::as_table_like) else {
         return Ok(());
     };
-    let custom = provider.contains_key(PROTOCOL_KEY);
+    let custom = provider.contains_key(PROTOCOL_KEY) && !VERSION_5_BUILTINS.contains(&slug);
+    let written = string(provider, API_KEY_FIELD);
     let keyed = provider.contains_key(API_KEY_FIELD);
-    let accounts = account_names(provider);
     let Some(variable) = string(provider, API_KEY_ENV_KEY) else {
-        if custom && !keyed && accounts.is_empty() {
+        if custom && !keyed {
             upgrade
                 .because(KEYLESS_WHY)
                 .insert_key(&path, API_KEY_FIELD, &Value::from(""));
@@ -89,20 +110,28 @@ fn upgrade_provider(upgrade: &mut Upgrade<'_>, slug: &str) -> Result<(), Migrati
         upgrade
             .because(INVALID_WHY)
             .retire_key(&path, API_KEY_ENV_KEY);
-    } else if keyed {
-        if accounts.iter().any(|name| name == ENV_ACCOUNT) {
+    } else if let Some(written) = written {
+        if account_names(provider)
+            .iter()
+            .any(|name| name == CONFIG_ACCOUNT)
+        {
             return Err(MigrationError::Refused {
                 file: PROVIDERS_FILE,
-                reason: ENV_ACCOUNT_REFUSED,
+                reason: CONFIG_ACCOUNT_REFUSED,
             });
         }
         let mut account = Table::new();
-        account.insert(NAME_KEY, toml_edit::value(ENV_ACCOUNT));
-        account.insert(API_KEY_FIELD, toml_edit::value(env_reference(&variable)));
+        account.insert(NAME_KEY, toml_edit::value(CONFIG_ACCOUNT));
+        account.insert(API_KEY_FIELD, toml_edit::value(written));
         upgrade
             .because(BOTH_WHY)
             .append_table(&path, ACCOUNTS_KEY, &account, NAME_KEY);
-        upgrade.retire_key(&path, API_KEY_ENV_KEY);
+        upgrade.retire_key(&path, API_KEY_FIELD);
+        upgrade
+            .because(API_KEY_WHY)
+            .replace_key(&path, API_KEY_ENV_KEY, API_KEY_FIELD, |_| {
+                Some(Value::from(env_reference(&variable)))
+            })?;
     } else if variable == custom_api_key_env(slug) {
         upgrade
             .because(FALLBACK_WHY)
@@ -155,7 +184,7 @@ fn upgrade_endpoint(
     let fallback = fallback_env(section, endpoint);
     let keyed = endpoint.contains_key(API_KEY_FIELD);
     let Some(variable) = string(endpoint, API_KEY_ENV_KEY) else {
-        if fallback.is_some() && !keyed {
+        if (fallback.is_some() || address_unknown(section, endpoint)) && !keyed {
             upgrade
                 .because(KEYLESS_WHY)
                 .insert_key(&path, API_KEY_FIELD, &Value::from(""));
@@ -206,6 +235,13 @@ fn fallback_env(section: &str, endpoint: &dyn TableLike) -> Option<&'static str>
     }
 }
 
+/// Whether the endpoint at `endpoint` takes its address from a reference,
+/// so the upgrade cannot tell whether it reaches a preset's server.
+fn address_unknown(section: &str, endpoint: &dyn TableLike) -> bool {
+    [DECISIONS_TABLE, EMBEDDINGS_TABLE].contains(&section)
+        && string(endpoint, BASE_URL_KEY).is_some_and(|base_url| has_reference(&base_url))
+}
+
 fn account_names(provider: &dyn TableLike) -> Vec<String> {
     let names = |entries: Vec<&dyn TableLike>| {
         entries
@@ -241,8 +277,12 @@ mod tests {
     use std::fs;
 
     use test_case::test_case;
+    use toml_edit::{DocumentMut, Item};
 
-    use super::{ENV_ACCOUNT, ENV_ACCOUNT_REFUSED};
+    use super::{API_KEY_FIELD, CONFIG_ACCOUNT, CONFIG_ACCOUNT_REFUSED};
+    use crate::decisions::DECISIONS_TABLE;
+    use crate::embeddings::EMBEDDINGS_TABLE;
+    use crate::images::IMAGES_TABLE;
     use crate::migration::{self, MigrationError};
     use crate::providers::tests::parse_config;
     use crate::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT, PROVIDERS_VERSION, ProvidersConfig};
@@ -252,7 +292,12 @@ version = 5
 
 # built-in, which never read it
 [anthropic]
+protocol = "anthropic"
 api_key_env = "MY_ANTHROPIC_KEY"
+
+# built-in that ignores its protocol
+[ollama]
+protocol = "openai"
 
 # own variable
 [proxy]
@@ -286,6 +331,14 @@ api_key_env = "sk-live-123"
 [local]
 protocol = "openai"
 base_url = "http://127.0.0.1:8080/v1"
+
+# keyless but for its accounts
+[team]
+protocol = "openai"
+base_url = "https://team.example/v1"
+
+[[team.accounts]]
+name = "work"
 
 [[openai.accounts]]
 name = "work"
@@ -332,8 +385,13 @@ version = 6
 
 # built-in, which never read it
 [anthropic]
+protocol = "anthropic"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: retired `anthropic.api_key_env`, because a built-in provider never read `api_key_env`; set `api_key = "{env:NAME}"` to read a variable.
 # api_key_env = "MY_ANTHROPIC_KEY"
+
+# built-in that ignores its protocol
+[ollama]
+protocol = "openai"
 
 # own variable
 [proxy]
@@ -353,17 +411,18 @@ base_url = "http://10.0.0.2/v1"
 [both]
 protocol = "openai"
 base_url = "https://both.example/v1"
-api_key = "sk-written"
-# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `both.api_key_env`, because the variable is now an account of its own, which Auto tries first.
-# api_key_env = "BOTH_TOKEN"
+# Upgraded by Caudra 9.9.9 on 2026-10-20: retired `both.api_key`, because the written key moves to an account named `config`, as Caudra already called it, so `api_key` can read the variable.
+# api_key = "sk-written"
+# Upgraded by Caudra 9.9.9 on 2026-10-20: replaced `both.api_key_env = "BOTH_TOKEN"` with `api_key = "{env:BOTH_TOKEN}"`, because `api_key` replaces `api_key_env`, and takes `{env:NAME}` to read a variable.
+api_key = "{env:BOTH_TOKEN}"
 
 [[both.accounts]]
 name = "work"
 
 [[both.accounts]]
-# Upgraded by Caudra 9.9.9 on 2026-10-20: added an entry to `both.accounts`, because the variable is now an account of its own, which Auto tries first.
-name = "env"
-api_key = "{env:BOTH_TOKEN}"
+# Upgraded by Caudra 9.9.9 on 2026-10-20: added an entry to `both.accounts`, because the written key moves to an account named `config`, as Caudra already called it, so `api_key` can read the variable.
+name = "config"
+api_key = "sk-written"
 
 # not a variable
 [typo]
@@ -378,6 +437,16 @@ protocol = "openai"
 base_url = "http://127.0.0.1:8080/v1"
 # Upgraded by Caudra 9.9.9 on 2026-10-20: added `local.api_key = ""`, because `""` keeps it keyless now that it would read a variable by default.
 api_key = ""
+
+# keyless but for its accounts
+[team]
+protocol = "openai"
+base_url = "https://team.example/v1"
+# Upgraded by Caudra 9.9.9 on 2026-10-20: added `team.api_key = ""`, because `""` keeps it keyless now that it would read a variable by default.
+api_key = ""
+
+[[team.accounts]]
+name = "work"
 
 [[openai.accounts]]
 name = "work"
@@ -454,9 +523,37 @@ models = ["x"]
             .collect()
     }
 
+    fn upgraded_api_key(text: &str, path: &[&str]) -> Option<String> {
+        let document: DocumentMut = upgraded(text).parse().unwrap();
+        path.iter()
+            .try_fold(document.as_item(), |item, key| item.get(key))
+            .and_then(|table| table.get(API_KEY_FIELD))
+            .and_then(Item::as_str)
+            .map(str::to_owned)
+    }
+
     #[test]
     fn every_api_key_env_becomes_api_key_with_a_note() {
         assert_eq!(upgraded(VERSION_5), UPGRADED);
+    }
+
+    #[test_case(DECISIONS_TABLE, "", Some("") ; "decisions_keyless")]
+    #[test_case(EMBEDDINGS_TABLE, "", Some("") ; "embeddings_keyless")]
+    #[test_case(DECISIONS_TABLE, "api_key_env = \"OPENAI_API_KEY\"\n", Some("{env:OPENAI_API_KEY}") ; "preset_variable_kept")]
+    #[test_case(IMAGES_TABLE, "", None ; "images_read_no_variable")]
+    fn an_endpoint_whose_address_is_a_reference_keeps_its_key(
+        section: &str,
+        key_line: &str,
+        expected: Option<&str>,
+    ) {
+        let text = format!(
+            "version = 5\n[{section}.{TEAM}]\nprotocol = \"openai\"\nbase_url = \"{{env:{VARIABLE}}}\"\n{key_line}"
+        );
+
+        assert_eq!(
+            upgraded_api_key(&text, &[section, TEAM]).as_deref(),
+            expected
+        );
     }
 
     #[test]
@@ -477,13 +574,16 @@ models = ["x"]
 
         assert_eq!(written(PROVIDER).as_deref(), Some("{env:PROXY_TOKEN}"));
         assert_eq!(written("lan"), None);
-        assert_eq!(written("both").as_deref(), Some("sk-written"));
+        assert_eq!(written("both").as_deref(), Some("{env:BOTH_TOKEN}"));
         assert_eq!(written("local").as_deref(), Some(""));
+        assert_eq!(written("team").as_deref(), Some(""));
+        assert_eq!(written("anthropic"), None);
+        assert_eq!(written("ollama"), None);
         assert_eq!(
             written_keys(&config, "both"),
             [
                 ("work".to_owned(), None),
-                (ENV_ACCOUNT.to_owned(), Some("{env:BOTH_TOKEN}".to_owned())),
+                (CONFIG_ACCOUNT.to_owned(), Some("sk-written".to_owned())),
             ]
         );
         assert_eq!(
@@ -537,16 +637,16 @@ models = ["x"]
     }
 
     #[test]
-    fn both_keys_beside_an_env_account_are_refused() {
+    fn both_keys_beside_a_config_account_are_refused() {
         let text = format!(
-            "version = 5\n[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"https://proxy.example/v1\"\napi_key = \"sk-written\"\napi_key_env = \"{VARIABLE}\"\n\n[[{PROVIDER}.accounts]]\nname = \"{ENV_ACCOUNT}\"\n"
+            "version = 5\n[{PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"https://proxy.example/v1\"\napi_key = \"sk-written\"\napi_key_env = \"{VARIABLE}\"\n\n[[{PROVIDER}.accounts]]\nname = \"{CONFIG_ACCOUNT}\"\n"
         );
 
         assert_eq!(
             migration::upgrade_text(text, &PROVIDERS_FORMAT).unwrap_err(),
             MigrationError::Refused {
                 file: PROVIDERS_FILE,
-                reason: ENV_ACCOUNT_REFUSED,
+                reason: CONFIG_ACCOUNT_REFUSED,
             }
         );
     }

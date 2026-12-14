@@ -1,9 +1,9 @@
 import { HIDDEN_API_KEY, type FormBody, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
 
 const ENV_REFERENCE = /^\{env:([^{}]+)\}$/
-const REFERENCE_STARTS = ["{env:", "{file:"]
-/** Stands for the variable a provider reads with no `api_key` that names one: `<SLUG>_API_KEY`, or a built-in's own. */
-const FALLBACK_VARIABLE = "{fallback}"
+const ENV_NAME = String.raw`[^\s{}=\0]+`
+const WHOLE_ENV_REFERENCE = new RegExp(String.raw`^\{env:${ENV_NAME}\}$`)
+const WHOLE_FILE_REFERENCE = new RegExp(String.raw`^\{file:((?:[^{}\0]|\{env:${ENV_NAME}\})+)\}$`)
 
 export type Value = string | boolean | number | Reasoning[]
 export type Values = Record<string, unknown> & { reasoning_options?: Reasoning[] }
@@ -38,29 +38,34 @@ export const keyChange = (text: string) => !text.trim() || text.trim() === HIDDE
 
 /** `NAME` of a whole `{env:NAME}`, else null. */
 export const envName = (key: string) => ENV_REFERENCE.exec(key.trim())?.[1] ?? null
-/** Whether `text` starts as a reference, which the form shows rather than hides. */
-export const looksLikeReference = (text: string) => REFERENCE_STARTS.some((start) => text.trimStart().startsWith(start))
+/** Whether `text` is one whole `{env:NAME}` or `{file:PATH}` and nothing else, as the node reads one, so showing it
+ * shows no part of a key. */
+export function isWholeReference(text: string) {
+  const key = text.trim()
+  const path = WHOLE_FILE_REFERENCE.exec(key)?.[1]
+  return WHOLE_ENV_REFERENCE.test(key) || (path !== undefined && path.trim() === path)
+}
 
 export type KeyState = Provider["api_key"] | "none"
 /** What `entry` writes as its `api_key`. `none` is `""`, which nodes answer as unset with an empty `api_key_text`. */
 export const keyState = (entry: Provider): KeyState => entry.api_key_text === "" ? "none" : entry.api_key
 
-/** The variable a provider with `key` written reads: the name of a whole `{env:NAME}`, `FALLBACK_VARIABLE` for its
- * default one, and null for `""`, which reads none. */
-function keyVariable(key: string | null): string | null {
-  if (key === "") return null
-  return (key === null ? null : envName(key)) ?? FALLBACK_VARIABLE
-}
-
-/** Whether `entry` reads its key from the same variable after the draft's key change as before. An older node,
- * which answers no `api_key_text`, names the variable in `api_key_env`, and a built-in there always reads one. */
+/** Whether `entry` still reads a variable after the draft's key change, as the node counts it: the same whole
+ * `{env:NAME}` as before, or its fallback, which a built-in reads beside any key but `""` and a custom provider only
+ * with no `api_key`. An older node, which answers no `api_key_text`, names the variable in `api_key_env`, and a
+ * built-in there always reads one. */
 function readsVariable(entry: Provider, draft: ProviderDraft) {
   if (entry.api_key_text === undefined) {
     const variable = draft.fields.api_key_env
     return entry.kind === "builtin" || (typeof variable === "string" && variable === entry.definition?.api_key_env)
   }
-  const before = keyVariable(entry.api_key_text)
-  return before !== null && before === (draft.key === undefined ? before : keyVariable(draft.key))
+  const before = entry.api_key_text
+  const after = draft.key === undefined ? before : draft.key
+  const none = draft.key === undefined ? entry.api_key === "unset" && before === null : draft.key === null
+  const named = before === null ? null : envName(before)
+  const kept = named !== null && after !== null && envName(after) === named
+  const fallback = entry.kind === "builtin" ? after?.trim() !== "" : none
+  return kept || fallback
 }
 
 function origin(url: unknown) {
