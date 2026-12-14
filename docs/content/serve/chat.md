@@ -67,7 +67,7 @@ The head's **⋯** menu copies the command or its output and opens a background 
 
 **Review passages** in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
 
-What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
+What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
 
 A filtered shell result says how much smaller its output got. Point at or tap that line to see the printed and read sizes in bytes and the filters that ran. While the provider reads a long prompt, the line above the composer shows **Processing prompt** with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts. Guiding or replacing a subagent is not available from timeline controls.
 

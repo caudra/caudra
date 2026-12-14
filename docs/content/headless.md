@@ -551,7 +551,7 @@ Both lists run newest first. `engagements` holds the session's engagements, and 
 
 ### Decision rows
 
-When a [decision feature](/docs/permissions/#decision-rows-in-the-transcript) changes what happens, would have changed it in `shadow` mode, or falls back because the engine failed, a stream-json session sends a `system` message with subtype `decision`. It carries the same row the transcript shows:
+When a [decision feature](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) changes what happens, would have changed it in `shadow` mode, or falls back because the engine failed, a stream-json session sends a `system` message with subtype `decision`. It carries the same row the transcript shows:
 
 ```json
 {"type":"system","subtype":"decision",

@@ -133,7 +133,7 @@ Caudra asks a decision model small typed questions where a judgement helps. Is t
 
 - **Screening that can withhold a result.** [Content screening](https://caudra.ai/docs/configuration/#decisions-features) reads web, MCP, and `code` output for text that tries to instruct the agent. In `advise` mode a flagged result carries a caution. In `enforce` mode the model receives a notice in its place, and you still see the result on its card. A result that cannot be screened in full is withheld too, and its chip says why, such as `screening timed out`.
 - **Reranking where the agent searches.** Memory search and history search keep the matches judged relevant, best first. `source_code_context` keeps the code rows that fit the task and sends no source text. Compaction keeps the results that matter to the goal, and [output pointers](https://caudra.ai/docs/configuration/#reranking) name omitted lines worth reading.
-- **Advice on every prompt.** [Permission advice](https://caudra.ai/docs/permissions/#decision-engine-advice) adds warnings to a prompt without delaying it. Auto mode turns a flagged call into a prompt, and autopilot approves nothing while screening restricts the session.
+- **Advice on every prompt.** [Permission advice](https://caudra.ai/docs/permissions/auto-mode/#decision-engine-advice) adds warnings to a prompt without delaying it. Auto mode turns a flagged call into a prompt, and autopilot approves nothing while screening restricts the session.
 - **One endpoint you choose.** Add [TypeSafe Jev, OpenAI Luna, Google Gemini Decision, or a server of your own](https://caudra.ai/docs/providers/#decision-endpoints) in `/login`, and switch it in `/model`. A local server on a loopback address needs no key.
 
 Every feature is off until you turn it on in `/decisions`, and each needs an active decision endpoint. `shadow` mode only collects predictions. The transcript shows what each feature changed, and a decision about a tool call shows on its card. Predictions add to deterministic permission rules and can miss risks. `enforce` never grants a permission, and redaction of what is sent is best effort.
@@ -356,13 +356,13 @@ Each one links to its documentation. Experimental items are marked and stay off 
 <details>
 <summary><b>Safety</b> (11)</summary>
 
-- [Parsed shell permissions](https://caudra.ai/docs/permissions/#shell-parsing)
-- [Scoped approvals, down to a folder](https://caudra.ai/docs/permissions/#per-command-scopes)
-- [Patterns suggested from history](https://caudra.ai/docs/permissions/#suggested-patterns)
+- [Parsed shell permissions](https://caudra.ai/docs/permissions/shell/)
+- [Scoped approvals, down to a folder](https://caudra.ai/docs/permissions/patterns/#per-command-scopes)
+- [Patterns suggested from history](https://caudra.ai/docs/permissions/patterns/#suggested-patterns)
 - [Plan mode](https://caudra.ai/docs/permissions/#plan-mode)
 - [No tracking, opt-in telemetry](https://caudra.ai/docs/telemetry/)
-- [Auto mode with decision screening](https://caudra.ai/docs/permissions/#auto-mode)
-- [Content screening that can withhold a result](https://caudra.ai/docs/permissions/#decision-engine-advice)
+- [Auto mode with decision screening](https://caudra.ai/docs/permissions/auto-mode/)
+- [Content screening that can withhold a result](https://caudra.ai/docs/permissions/auto-mode/#decision-engine-advice)
 - [Every request through your proxy](https://caudra.ai/docs/cli/#network-proxies)
 - [Secrets for shell commands on a private card](https://caudra.ai/docs/secrets/)
 - [JEV decision engine](https://caudra.ai/docs/providers/#decision-endpoints)

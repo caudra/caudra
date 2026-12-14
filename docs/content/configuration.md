@@ -28,7 +28,7 @@ Settings apply in this order, and each layer overrides the ones before it:
 | File | Scope | Holds | Kept separate because | Reference |
 |------|-------|-------|-----------------------|-----------|
 | [`caudra.toml`](/docs/configuration/) | global, project | settings, and in the global file the switch for Lua plugins | It is the main file, and only you write it | [`caudra config example caudra`](/docs/reference-configs/#caudra-toml) |
-| [`permissions.toml`](/docs/permissions/#toml-policy) | global, project | permission rules for tools and MCP servers | It has its own error rule: a file that fails to load denies every tool call | [`caudra config example permissions`](/docs/reference-configs/#permissions-toml) |
+| [`permissions.toml`](/docs/permissions/rules/#toml-policy) | global, project | permission rules for tools and MCP servers | It has its own error rule: a file that fails to load denies every tool call | [`caudra config example permissions`](/docs/reference-configs/#permissions-toml) |
 | [`mcp.toml`](/docs/mcp/) | global, project | MCP servers | Caudra writes it when `/mcp` turns a server on or off, and it starts processes | [`caudra config example mcp`](/docs/reference-configs/#mcp-toml) |
 | [`providers.toml`](/docs/providers/#providers-toml) | global | model providers, their models, and their accounts | `caudra auth login` and `caudra auth logout` write it, and it can hold API keys | [`caudra config example providers`](/docs/reference-configs/#providers-toml) |
 | [`init.lua`](/docs/plugins/) | global, project | Lua code that sets up plugins (needs `experimental.lua_plugins`) | It is a program, not settings | - |
@@ -180,7 +180,7 @@ An edit that fails to load keeps the last valid version in force, and the footer
 
 ### Project files that grant access
 
-The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
+The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/rules/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
 
 ### Examples
 
@@ -798,7 +798,7 @@ Caudra retries HTTP 408, 429, and 5xx responses at most twice. Each retry waits 
 
 Tool search and the [reranking features](#reranking) judge up to 64 candidates in one request and use `rerank_timeout_ms` (default 10000 ms) for every 16 of them instead. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from an MCP snippet may ask for up to the larger of the two. The browser feature waits `browser_timeout_ms` (default 15000 ms), since a step can carry screenshots.
 
-Redaction is best effort. Decision context can include commands, task text, tool output, and candidate descriptions. Review what you send and any exports before sharing them. See [decision advice and logging](/docs/permissions/#decision-engine-advice).
+Redaction is best effort. Decision context can include commands, task text, tool output, and candidate descriptions. Review what you send and any exports before sharing them. See [decision advice and logging](/docs/permissions/auto-mode/#decision-engine-advice).
 
 #### `decisions.features`
 

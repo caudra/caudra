@@ -465,7 +465,7 @@ The machine refuses a built-in provider and a provider the managing hub defines 
 
 ### Decision endpoints
 
-The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
+The optional typed decision engine behind [Auto mode](/docs/permissions/auto-mode/) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
 
 The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer five presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), **Google Gemini Decision** (`google`), **GitHub Copilot Luna Decisions** (`copilot`), and **GitHub Copilot Enterprise** (`copilot-enterprise`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
 

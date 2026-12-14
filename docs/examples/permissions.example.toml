@@ -17,7 +17,7 @@
 # A file that is unreadable, malformed, or newer than this build fails closed:
 # Caudra denies tool calls until you fix it.
 #
-# Full reference: https://caudra.ai/docs/permissions/#toml-policy
+# Full reference: https://caudra.ai/docs/permissions/rules/#toml-policy
 
 version = 4
 

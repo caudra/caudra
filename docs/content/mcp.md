@@ -176,7 +176,7 @@ Server names are ASCII letters, digits, and hyphens, with no dots, and cannot be
 
 In `code`, a server is a namespace and its tools are its methods. Each character other than an ASCII letter, digit, or `_` becomes `_`, so the `my-server` server is `my_server`, and a name that starts with a digit gets a leading `_`. A server name that is a JavaScript or TypeScript keyword gets a trailing `_`, such as `class_`. A namespace also gets a trailing `_` when it would hide a JavaScript global such as `JSON` or `Math`, a name earlier versions used such as `search` or `rerank`, `help`, `store`, `load`, `console`, or a module of the `code` tool such as `history` or `image`. So a server named `delete` is `delete_`. A tool keeps its name as a method even when it is a keyword, as in `github.delete`. When two names come out the same, the later one in name order gets `_2`, then `_3`, so names stay the same whatever order servers connect in. The server list and `mcp.search()` always show the names to call.
 
-See [Permissions](/docs/permissions/#mcp-tool-calls) for MCP call review and remembered decisions.
+See [Permissions](/docs/permissions/rules/#mcp-tool-calls) for MCP call review and remembered decisions.
 
 Tool-call approval binds to the configured server authority, the discovered tool contract, and one transport snapshot. Reconnects and contract changes cannot inherit an approval by reusing the same display name.
 
@@ -237,7 +237,7 @@ A server can describe how its tools should be used. Caudra puts each server's in
 
 ## Recognised servers
 
-Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/#mcp-tool-calls).
+Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/rules/#mcp-tool-calls).
 
 Any server could report one of these names. A server that does gains only its read-only tools in plan mode, and they still go through your rules.
 

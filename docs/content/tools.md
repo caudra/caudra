@@ -247,7 +247,7 @@ A snippet has no file system, network, environment variables, timers, or subproc
 
 Caudra records each call a snippet makes, and what `Date.now()` and `Math.random()` return. When Caudra stops during a run, the next load of its session resumes the run from that record instead of repeating the calls it finished, and the result arrives as a report.
 
-Enabled servers and their tools reach the model in a `# MCP servers` reminder, so a server connecting or changing its tools never changes the tool definitions. Each server call a snippet makes goes through [permissions](/docs/permissions/#mcp-tool-calls) on its own, and reading a resource asks first.
+Enabled servers and their tools reach the model in a `# MCP servers` reminder, so a server connecting or changing its tools never changes the tool definitions. Each server call a snippet makes goes through [permissions](/docs/permissions/rules/#mcp-tool-calls) on its own, and reading a resource asks first.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

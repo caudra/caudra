@@ -121,7 +121,7 @@ A folder that does not exist yet is left out until it does.
 
 The section starts folded. Click its header, or press `Enter` on it, to unfold it. Once there is more than one section, the project has a header as well, and every section folds, resizes, and scrolls on its own. Drag a header to resize the section above it, the way [source control](#source-control) works, or press `Ctrl+X ↑` and `Ctrl+X ↓` to resize the section the cursor is in. `Up` and `Down` walk from the last row of one section onto the next header, and `Left` and `Right` on a header fold and unfold it. `C` and `FOLD` fold only the section the cursor is in.
 
-A policy file Caudra has loaded opens in the editor that checks it, as [Edit source](/docs/permissions/#editing-policy-sources) does. This session's plan opens in a tab named `Plan`, and a note in a tab named after the note, as they do from `Ctrl+O` and `/memory`. Anything else opens as an ordinary file. These folders are watched like the project, so a change made elsewhere reaches the tree and any open tab.
+A policy file Caudra has loaded opens in the editor that checks it, as [Edit source](/docs/permissions/rules/#editing-policy-sources) does. This session's plan opens in a tab named `Plan`, and a note in a tab named after the note, as they do from `Ctrl+O` and `/memory`. Anything else opens as an ordinary file. These folders are watched like the project, so a change made elsewhere reaches the tree and any open tab.
 
 A folder at the top of the section cannot be renamed or deleted, because Caudra decides where it is. Search, `Ctrl+P`, and source control cover only the project.
 

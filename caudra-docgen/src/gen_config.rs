@@ -913,7 +913,7 @@ fn write_decisions_section(out: &mut String) {
          `browser_timeout_ms` (default {browser_timeout_ms} ms), since a step can carry screenshots.\n\n\
          Redaction is best effort. Decision context can include commands, task text, tool output, \
          and candidate descriptions. Review what you send and any exports before sharing them. \
-         See [decision advice and logging](/docs/permissions/#decision-engine-advice).\n\n\
+         See [decision advice and logging](/docs/permissions/auto-mode/#decision-engine-advice).\n\n\
          #### `decisions.features`\n\n\
          `off` disables the feature. `shadow` collects predictions without applying them. \
          `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior \
@@ -1177,7 +1177,7 @@ An edit that fails to load keeps the last valid version in force, and the footer
 
 ### Project files that grant access
 
-The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
+The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/rules/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
 
 ### Examples
 

@@ -219,7 +219,7 @@ const ranked = await ctx.decisions.rerank("reports of a crash at startup", title
 
 `decide` and `rerank` take the same arguments and give the same answers as the `code` tool's [`decisions` module](/docs/code/#decisions-and-reranking). `rerank` judges at most 256 candidates. Tools, `read_only` ones included, and handlers may call them, and they never ask you.
 
-The publish prompt shows `+ decisions` with the engine's host, or with `(not configured)`, for a revision that adds the declaration. Calls go to the decision endpoint active in your global config, whichever session or server runs the app. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under the `app` purpose. When the [decision log](/docs/permissions/#decision-engine-advice) is on, it records each call with the app and the tool or trigger that asked.
+The publish prompt shows `+ decisions` with the engine's host, or with `(not configured)`, for a revision that adds the declaration. Calls go to the decision endpoint active in your global config, whichever session or server runs the app. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under the `app` purpose. When the [decision log](/docs/permissions/auto-mode/#decision-engine-advice) is on, it records each call with the app and the tool or trigger that asked.
 
 A run makes at most 16 calls, and a 17th stops it. With no engine set up, or no key for it, a call fails with `unavailable`, which the tool can catch. A call still waiting when the run's time runs out fails with `timeout`. When the engine refuses its key, Caudra remembers that for 10 minutes, and the app's [health](#health) shows **Needs setup**. The run log records each call and how many questions or candidates it held, never what was judged.
 

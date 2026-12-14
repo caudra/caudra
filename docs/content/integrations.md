@@ -195,7 +195,7 @@ deny = ["integration:jira:*"]
 
 GET and HEAD requests, `issue()`, and `search()` are reads at low risk, and plan mode and [read-only agents](/docs/permissions/#read-only-agents) allow them. Every other method changes the service. POST, PUT, and PATCH are medium risk, DELETE is high risk, and plan mode refuses all four. A write prompt shows the method, the path, and the start of what the call sends, or the GraphQL operation it runs. A write never runs again when a session resumes. When a write times out after Caudra sent it, the error says it may have taken effect, so check the service before the agent tries again.
 
-Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/#decision-engine-advice) like any other.
+Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/auto-mode/#decision-engine-advice) like any other.
 
 ## GitHub
 

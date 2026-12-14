@@ -89,7 +89,7 @@ impl DocsTopic {
             Self::ShellEnv => "cli#forwarding-more-variables",
             Self::Secrets => "secrets",
             Self::HubSecrets => "secrets#secrets-from-the-hub",
-            Self::Permissions => "permissions#stored-rules",
+            Self::Permissions => "permissions/rules#stored-rules",
             Self::Stash => "commands#stash",
             Self::Memory => "memory#the-inspector",
             Self::Learning => "learning#reviewing-what-it-learned",
