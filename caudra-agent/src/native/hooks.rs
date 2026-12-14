@@ -205,16 +205,12 @@ mod tests {
     const NOT_RELAYED: &str = "the first runtime never announced its firing";
     const DISARMS: &str = "the first runtime must disarm its hook";
     const NO_FRAME: &str = "the replaced runtime's mirror never went out";
+    const NOT_RESTORED: &str = "the replaced runtime never announced the hook it restored";
 
-    /// The mirror of a runtime started from `deps` once it booted and announced what it restored.
+    /// The mirror of a runtime started from `deps` once it booted.
     async fn boot(work: &SessionRuntimes, deps: RuntimeDeps) -> Arc<HookState> {
         let hooks = work.start_hooks(deps).await.expect(NO_RUNTIME);
         hooks.handle().booted().await;
-        hooks
-            .handle()
-            .request(HookRequest::List)
-            .await
-            .expect(NO_RUNTIME);
         hooks.handle().state()
     }
 
@@ -247,7 +243,12 @@ mod tests {
             feed.snapshot_taken();
 
             work.stop_hooks().await;
+            let restored = work.subscribe();
             let replaced = boot(&work, fixture.deps(session_id)).await;
+            while !matches!(
+                restored.recv_async().await.expect(NOT_RESTORED),
+                HookEvent::Hook(hook) if hook.name == GREETER
+            ) {}
 
             let frame = feed.frame().expect(NO_FRAME);
             assert_eq!(frame.state.as_ref(), Some(&*replaced));
