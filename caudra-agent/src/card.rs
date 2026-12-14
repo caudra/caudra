@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use caudra_config::{READ_ENTRIES, UiConfig};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::BatchToolStatus;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
@@ -25,6 +26,14 @@ const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
 
 const EDIT_KEYS: &[&str] = &["file_path", "old_string", "new_string"];
+
+const OUTPUT_SCHEMA_KEY: &str = "output_schema";
+/// How many of a schema's fields its summary names before counting the rest.
+const SCHEMA_FIELDS_SHOWN: usize = 6;
+const REQUIRED_MARK: &str = "*";
+const ARRAY_MARK: &str = "[]";
+const OBJECT_MARK: &str = "{}";
+const SCHEMA_FIELD_SEPARATOR: &str = ", ";
 
 /// The tools whose streaming body is a source the call carries entire rather
 /// than a file it names, and whether the header is a summary of that same
@@ -392,11 +401,26 @@ pub fn is_write(effect: ToolEffect, tool: &str) -> bool {
     effect == ToolEffect::Mutating && !is_collapsible(effect, tool)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LiveBody {
     Script,
     Markdown,
+    /// A returned result, which the agent lays out as JSON while it arrives.
+    Json,
+}
+
+/// How a still-arriving body is drawn, `None` for numbered lines.
+pub fn live_body(tool: &str, header: &str) -> Option<LiveBody> {
+    if draws_live_script(tool) {
+        Some(LiveBody::Script)
+    } else if names_tool(STRUCTURED_OUTPUT_TOOL, tool) {
+        Some(LiveBody::Json)
+    } else if draws_live_markdown(tool, header) {
+        Some(LiveBody::Markdown)
+    } else {
+        None
+    }
 }
 
 /// A tabled tool's verb in each form a card's header takes.
@@ -495,13 +519,7 @@ impl CardPolicy {
         tense: Tense,
         drafting: bool,
     ) -> CardHints<'a> {
-        let live = if draws_live_script(tool) {
-            Some(LiveBody::Script)
-        } else if draws_live_markdown(tool, header) {
-            Some(LiveBody::Markdown)
-        } else {
-            None
-        };
+        let live = live_body(tool, header);
         let tabled = compact_row(tool);
         CardHints {
             collapsed: self.stays_collapsed(tool, effect),
@@ -584,6 +602,51 @@ impl ScrollWindow {
     }
 }
 
+/// The schema a `task` call asked its result in, when it asked for one.
+pub fn output_schema<'a>(tool: &str, raw_input: Option<&'a Value>) -> Option<&'a Value> {
+    raw_input
+        .filter(|_| names_tool(TASK_TOOL_NAME, tool))?
+        .get(OUTPUT_SCHEMA_KEY)
+        .filter(|schema| schema.is_object())
+}
+
+/// The fields a schema's result carries, in the order it declares them:
+/// `answer*, files[], meta{}`, a required one starred, a list or an object
+/// marked by its brackets, and the rest counted past the first few. `None`
+/// for a schema that names no fields.
+pub fn schema_fields(schema: &Value) -> Option<String> {
+    let properties = schema
+        .get("properties")?
+        .as_object()
+        .filter(|properties| !properties.is_empty())?;
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut fields: Vec<String> = properties
+        .iter()
+        .take(SCHEMA_FIELDS_SHOWN)
+        .map(|(name, field)| {
+            let shape = match field.get("type").and_then(Value::as_str) {
+                Some("array") => ARRAY_MARK,
+                Some("object") => OBJECT_MARK,
+                _ => "",
+            };
+            let mark = match required.contains(&name.as_str()) {
+                true => REQUIRED_MARK,
+                false => "",
+            };
+            format!("{name}{shape}{mark}")
+        })
+        .collect();
+    let hidden = properties.len().saturating_sub(SCHEMA_FIELDS_SHOWN);
+    if hidden > 0 {
+        fields.push(format!("+{hidden} more"));
+    }
+    Some(fields.join(SCHEMA_FIELD_SEPARATOR))
+}
+
 /// The tools whose card is a row with its picture under it, folded and opened
 /// from that row the way a read's is, rather than a card that rests open with
 /// no row to fold back to.
@@ -592,9 +655,13 @@ const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME, html_render::NAME];
 #[cfg(test)]
 mod tests {
     use caudra_config::UiConfig;
+    use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{CardPolicy, Inflection, READ, RUN, Tense, WRITING_COMMAND};
+    use super::{
+        CardPolicy, Inflection, LiveBody, READ, RUN, STRUCTURED_OUTPUT_TOOL, TASK_TOOL_NAME, Tense,
+        WRITING_COMMAND,
+    };
     use crate::tools::ToolEffect;
 
     const UNTABLED_TOOL: &str = "render_chart";
@@ -660,6 +727,30 @@ mod tests {
             verbs
         );
         assert_eq!(hints.window, window);
+    }
+
+    #[test_case(json!({"properties": {"answer": {"type": "string"}, "files": {"type": "array"}, "meta": {"type": "object"}}, "required": ["answer", "files"]}) => Some("answer*, files[]*, meta{}".to_owned()) ; "required_lists_and_objects_are_marked")]
+    #[test_case(json!({"properties": {"a": {}, "b": {}, "c": {}, "d": {}, "e": {}, "f": {}, "g": {}, "h": {}}}) => Some("a, b, c, d, e, f, +2 more".to_owned()) ; "the_rest_are_counted")]
+    #[test_case(json!({"type": "object"}) => None ; "no_fields")]
+    #[test_case(json!({"properties": {}}) => None ; "empty_fields")]
+    fn a_schema_is_summed_up_by_its_fields(schema: Value) -> Option<String> {
+        super::schema_fields(&schema)
+    }
+
+    #[test_case(TASK_TOOL_NAME, json!({"output_schema": {"type": "object"}}) => true ; "a_structured_task")]
+    #[test_case(TASK_TOOL_NAME, json!({"output_schema": "object"}) => false ; "a_schema_that_is_not_one")]
+    #[test_case(TASK_TOOL_NAME, json!({"prompt": "p"}) => false ; "a_plain_task")]
+    #[test_case("shell", json!({"output_schema": {}}) => false ; "another_tool")]
+    fn only_a_task_asks_for_an_output_schema(tool: &str, raw: Value) -> bool {
+        super::output_schema(tool, Some(&raw)).is_some()
+    }
+
+    #[test_case(STRUCTURED_OUTPUT_TOOL => Some(LiveBody::Json) ; "a_returned_result_is_json")]
+    #[test_case("shell" => Some(LiveBody::Script) ; "a_command_is_a_script")]
+    #[test_case(TASK_TOOL_NAME => Some(LiveBody::Markdown) ; "a_brief_is_markdown")]
+    #[test_case("file_write" => None ; "a_file_is_numbered_lines")]
+    fn a_live_body_is_drawn_as_its_card_settles(tool: &str) -> Option<LiveBody> {
+        super::live_body(tool, "")
     }
 
     #[test_case("shell", Tense::Present, true, WRITING_COMMAND; "what_a_drafted_call_is_writing")]
