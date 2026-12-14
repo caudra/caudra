@@ -43,10 +43,7 @@ pub enum WorkbenchAction {
     /// [`open_host_file`](crate::Workbench::open_host_file) for the rest.
     /// `preview` is set for a single click, which shows the file without
     /// keeping its tab.
-    OpenHostFile {
-        path: PathBuf,
-        preview: bool,
-    },
+    OpenHostFile { path: PathBuf, preview: bool },
     /// Put text on the system clipboard.
     Copy(String),
     /// Say something in the status bar.

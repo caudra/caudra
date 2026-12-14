@@ -3,9 +3,9 @@ use std::fs;
 
 use crate::terminal;
 use arboard::Clipboard;
-use caudra_terminal_host::terminal_detect::inside_web_terminal;
 #[cfg(target_os = "linux")]
 use arboard::{LinuxClipboardKind, SetExtLinux};
+use caudra_terminal_host::terminal_detect::inside_web_terminal;
 
 const WSL_DISTRO_NAME: &str = "WSL_DISTRO_NAME";
 const WSL_INTEROP: &str = "WSL_INTEROP";

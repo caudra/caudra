@@ -156,7 +156,13 @@ async fn preview_profile_cookies(
 ) -> Result<Json<CookieReport>, ApiError> {
     reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     let target = CookieTarget::Profile(&name);
-    Ok(Json(state.projects.browsers().preview_cookies(target, request).await?))
+    Ok(Json(
+        state
+            .projects
+            .browsers()
+            .preview_cookies(target, request)
+            .await?,
+    ))
 }
 
 /// Imports the cookies the body names into named profile `name`.
@@ -167,7 +173,13 @@ async fn import_profile_cookies(
 ) -> Result<Json<CookieReport>, ApiError> {
     reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     let target = CookieTarget::Profile(&name);
-    Ok(Json(state.projects.browsers().import_cookies(target, request).await?))
+    Ok(Json(
+        state
+            .projects
+            .browsers()
+            .import_cookies(target, request)
+            .await?,
+    ))
 }
 
 /// What importing the cookies the body names into the profile project `project` uses would
@@ -180,7 +192,13 @@ async fn preview_project_cookies(
     reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     known(&state, &project).await?;
     let target = CookieTarget::Project(&project);
-    Ok(Json(state.projects.browsers().preview_cookies(target, request).await?))
+    Ok(Json(
+        state
+            .projects
+            .browsers()
+            .preview_cookies(target, request)
+            .await?,
+    ))
 }
 
 /// Imports the cookies the body names into the profile project `project` uses.
@@ -192,7 +210,13 @@ async fn import_project_cookies(
     reads_any_file(&state, COOKIES_OUTSIDE_ROOTS)?;
     known(&state, &project).await?;
     let target = CookieTarget::Project(&project);
-    Ok(Json(state.projects.browsers().import_cookies(target, request).await?))
+    Ok(Json(
+        state
+            .projects
+            .browsers()
+            .import_cookies(target, request)
+            .await?,
+    ))
 }
 
 /// Makes project `project` use the profile the body names, or its own.

@@ -246,9 +246,21 @@ fn checkpoint(dir: &StateDir, key: &Path) {
             let logged = result.frames.map(|frames| frames.logged);
             let checkpointed = result.frames.map(|frames| frames.checkpointed);
             if started.elapsed() >= SLOW_WRITE_THRESHOLD {
-                warn!(elapsed_ms, busy = result.busy, logged, checkpointed, "WAL checkpoint was slow");
+                warn!(
+                    elapsed_ms,
+                    busy = result.busy,
+                    logged,
+                    checkpointed,
+                    "WAL checkpoint was slow"
+                );
             } else {
-                debug!(elapsed_ms, busy = result.busy, logged, checkpointed, "WAL checkpointed");
+                debug!(
+                    elapsed_ms,
+                    busy = result.busy,
+                    logged,
+                    checkpointed,
+                    "WAL checkpointed"
+                );
             }
         }
         Err(error) => warn!(%error, elapsed_ms, "WAL checkpoint failed"),
@@ -278,7 +290,9 @@ mod tests {
     }
 
     fn database_bytes(dir: &StateDir) -> u64 {
-        fs::metadata(dir.path().join(SESSIONS_DB_FILE)).unwrap().len()
+        fs::metadata(dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .len()
     }
 
     /// Commits more than [`CHECKPOINT_FRAMES`] pages in one transaction.
@@ -312,7 +326,13 @@ mod tests {
         let database = SessionDatabase::open(&dir).unwrap();
         let before = database_bytes(&dir);
         let (sender, receiver) = flume::bounded(1);
-        checkpointers().insert(dir.path().to_path_buf(), Handle { id: u64::MAX, sender });
+        checkpointers().insert(
+            dir.path().to_path_buf(),
+            Handle {
+                id: u64::MAX,
+                sender,
+            },
+        );
         fill(&database);
         checkpointers().remove(dir.path());
         assert_eq!(receiver.try_recv(), Ok(()));
@@ -324,14 +344,23 @@ mod tests {
         let (_root, dir) = state_dir();
         let database = SessionDatabase::open(&dir).unwrap();
         let (sender, receiver) = flume::bounded(1);
-        checkpointers().insert(dir.path().to_path_buf(), Handle { id: u64::MAX, sender });
+        checkpointers().insert(
+            dir.path().to_path_buf(),
+            Handle {
+                id: u64::MAX,
+                sender,
+            },
+        );
         fill(&database);
         let first = receiver.try_recv();
         write_small(&database, "small");
         let after_small = receiver.try_recv();
         database
             .connection
-            .execute("DELETE FROM state WHERE scope = 'test' AND key != 'small'", [])
+            .execute(
+                "DELETE FROM state WHERE scope = 'test' AND key != 'small'",
+                [],
+            )
             .unwrap();
         fill(&database);
         let after_fill = receiver.try_recv();
@@ -348,7 +377,13 @@ mod tests {
         let database = SessionDatabase::open(&dir).unwrap();
         let checkpointer = SessionDatabase::open(&dir).unwrap();
         let (sender, _receiver) = flume::bounded(1);
-        checkpointers().insert(dir.path().to_path_buf(), Handle { id: u64::MAX, sender });
+        checkpointers().insert(
+            dir.path().to_path_buf(),
+            Handle {
+                id: u64::MAX,
+                sender,
+            },
+        );
         fill(&database);
         let reading = checkpointer.connection.unchecked_transaction().unwrap();
         reading
@@ -363,8 +398,16 @@ mod tests {
         write_small(&database, "starts over");
         checkpointers().remove(dir.path());
 
-        let logged = checkpointer.checkpoint(false).unwrap().frames.unwrap().logged;
-        assert!(logged < CHECKPOINT_FRAMES, "{logged} frames: the WAL kept growing");
+        let logged = checkpointer
+            .checkpoint(false)
+            .unwrap()
+            .frames
+            .unwrap()
+            .logged;
+        assert!(
+            logged < CHECKPOINT_FRAMES,
+            "{logged} frames: the WAL kept growing"
+        );
     }
 
     #[test]
@@ -411,9 +454,19 @@ mod tests {
         let again = take_checkpoint_stall(&dir);
 
         assert_eq!(early, None);
-        assert_eq!(reported, Some(CheckpointStall { frames: stalled.frames }));
+        assert_eq!(
+            reported,
+            Some(CheckpointStall {
+                frames: stalled.frames
+            })
+        );
         assert_eq!(repeated, None);
-        assert_eq!(again, Some(CheckpointStall { frames: stalled.frames }));
+        assert_eq!(
+            again,
+            Some(CheckpointStall {
+                frames: stalled.frames
+            })
+        );
     }
 
     #[test]

@@ -43,7 +43,10 @@ const PROGRAM_H3: [&str; 5] = [
 /// Each marker with the older spellings a plan written before it may still use.
 const PROGRAM_MARKERS: [&[&str]; 3] = [
     &["git show origin/main:"],
-    &["`schedule` event every hour", "`schedule` trigger every hour"],
+    &[
+        "`schedule` event every hour",
+        "`schedule` trigger every hour",
+    ],
     &["status message"],
 ];
 const HOW_TO_READ_MARKERS: [&str; 5] = [

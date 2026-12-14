@@ -166,7 +166,15 @@ impl Node for LinkedNode {
         let link = self.link.clone();
         async move {
             let _held = lifetime.as_ref().map(Lifetime::hold_open);
-            match open(&link.link, ChannelKind::Http, controller, on_behalf_of, None).await {
+            match open(
+                &link.link,
+                ChannelKind::Http,
+                controller,
+                on_behalf_of,
+                None,
+            )
+            .await
+            {
                 Ok(channel) => exchange(channel, request, link, socket_held, signed_out).await,
                 Err(error) => refused(&link.ended(error.close_code())),
             }

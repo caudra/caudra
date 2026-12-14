@@ -45,13 +45,13 @@ use caudra_browser::supervisor::RETIRED;
 use caudra_browser::wire::{
     ApprovalOp, AssignProfile, BlockedRequest, BrowserOp, BrowserStatus, CURSOR_KEYWORDS,
     ClientMessage, ConsoleEntry, CookieFormat, CookieImport, CookieReport, CreateProfile,
-    DevtoolsTicketReply,
-    DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest,
-    DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies, Download, DownloadState,
-    FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress, InstallRequest, KeyEvent,
-    KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption, ProfileView, RegionHeader,
-    STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea,
-    TabApproval, TabHold, TabSummary, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
+    DevtoolsTicketReply, DevtoolsTicketRequest, Dialog, DomFallbackReason, DomFrameTicketReply,
+    DomFrameTicketRequest, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
+    Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress,
+    InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption,
+    ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions,
+    SetFilterLists, Shot, ShotArea, TabApproval, TabHold, TabSummary, TouchEvent, TouchPoint,
+    UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;

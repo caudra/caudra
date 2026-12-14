@@ -150,7 +150,10 @@ impl ShownMedia {
             }
             ToolOutput::Drawing(drawing) => {
                 self.file(&drawing.media);
-                drawing.before_media.iter().for_each(|media| self.file(media));
+                drawing
+                    .before_media
+                    .iter()
+                    .for_each(|media| self.file(media));
             }
             ToolOutput::Graph(graph) => graph
                 .media

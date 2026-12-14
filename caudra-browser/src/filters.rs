@@ -411,7 +411,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|metadata| metadata.modified()).ok()
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
 }
 
 fn read_list(path: &Path) -> Result<String, FilterError> {
@@ -648,7 +650,12 @@ news.example##.sponsored
         let kept: Vec<_> = fs::read_dir(fixture.state.path().join(ENGINES_DIRECTORY))
             .unwrap()
             .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == ENGINE_EXTENSION))
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == ENGINE_EXTENSION)
+            })
             .collect();
         assert_eq!(kept.len(), 1);
     }
@@ -716,9 +723,15 @@ news.example##.sponsored
         let first = cosmetic_answer(Some(&engine), &report(true, &["ad-box", "story"])).unwrap();
         let later = cosmetic_answer(Some(&engine), &report(false, &["ad-box"])).unwrap();
 
-        assert!(first.contains(".sponsored") && first.contains(".ad-box"), "{first}");
+        assert!(
+            first.contains(".sponsored") && first.contains(".ad-box"),
+            "{first}"
+        );
         assert!(first.ends_with(", true)"), "{first}");
-        assert!(!later.contains(".sponsored") && later.contains(".ad-box"), "{later}");
+        assert!(
+            !later.contains(".sponsored") && later.contains(".ad-box"),
+            "{later}"
+        );
         assert_eq!(
             cosmetic_answer(Some(&engine), &report(false, &["story"])),
             None

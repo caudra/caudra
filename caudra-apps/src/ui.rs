@@ -243,7 +243,11 @@ fn problems(source: &Source<'_>, emit: &ModuleEmit, sources: &[Source<'_>]) -> V
             },
         };
         if let Some(refusal) = refusal {
-            found.push(Diagnostic::at(source.path, import.location.as_ref(), refusal));
+            found.push(Diagnostic::at(
+                source.path,
+                import.location.as_ref(),
+                refusal,
+            ));
         }
     }
     if source.path == UI_ENTRY && !emit.default_export {

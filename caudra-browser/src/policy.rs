@@ -132,7 +132,11 @@ mod tests {
     #[test_case(DOCUMENT, TAB, true ; "main_frame_document")]
     #[test_case(DOCUMENT, "F2", false ; "subframe_document")]
     #[test_case("Script", TAB, false ; "main_frame_script")]
-    fn only_the_main_frames_document_is_a_navigation(resource: &str, frame: &str, navigation: bool) {
+    fn only_the_main_frames_document_is_a_navigation(
+        resource: &str,
+        frame: &str,
+        navigation: bool,
+    ) {
         let params = json!({
             "requestId": "interception-1",
             "request": { "url": SCRIPT, "method": "GET" },

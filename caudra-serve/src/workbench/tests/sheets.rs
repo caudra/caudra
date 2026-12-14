@@ -761,7 +761,12 @@ fn a_workbook_summary_past_the_engines_limits_is_refused() {
 
     let reply = summary_of(&fixture, &too_deep().save().unwrap());
 
-    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
 }
 
 /// A side outside the worktree would be refused by its read, so a busy answer for it means no
@@ -777,7 +782,12 @@ fn a_workbook_summary_past_the_conversions_at_once_is_refused(from: &str) {
 
     let reply = summary_from(&fixture, &raised_xlsx(), from);
 
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{}", reply.body);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
     let body: Value = serde_json::from_str(&reply.body).unwrap();
     assert_eq!(body["error"], CONVERSIONS_BUSY);
 }

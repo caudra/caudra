@@ -284,7 +284,8 @@ fn drawing_summary_quotes_and_escapes_text_from_the_file() {
 #[test]
 fn plain_text_from_the_file_past_the_quote_bound_is_cut() {
     let long_id = "a".repeat(MAX_QUOTED_BYTES * 2);
-    let document = json!({"type": "excalidraw", "elements": [{"id": long_id, "type": "rectangle"}]});
+    let document =
+        json!({"type": "excalidraw", "elements": [{"id": long_id, "type": "rectangle"}]});
     let summary = summarize(
         MediaKind::Drawing,
         None,

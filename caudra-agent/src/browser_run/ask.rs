@@ -154,7 +154,12 @@ pub(super) fn step(
     let budget = MAX_TOTAL_OPTIONS
         .checked_sub(fixed + operations)
         .ok_or(DecisionError::Rejected(TOO_MANY_OPTIONS))?;
-    while targets.iter().map(|(_, keys)| keys.len() + 1).sum::<usize>() > budget {
+    while targets
+        .iter()
+        .map(|(_, keys)| keys.len() + 1)
+        .sum::<usize>()
+        > budget
+    {
         let Some((_, keys)) = targets
             .iter_mut()
             .filter(|(_, keys)| keys.iter().any(|key| key != PAGE))
@@ -170,7 +175,10 @@ pub(super) fn step(
     for (op, _) in &targets {
         operation.insert(op_name(*op).to_owned(), json!(op_description(*op)));
     }
-    operation.insert(op_name(Op::Wait).to_owned(), json!(op_description(Op::Wait)));
+    operation.insert(
+        op_name(Op::Wait).to_owned(),
+        json!(op_description(Op::Wait)),
+    );
     operation.insert(DONE.to_owned(), json!("The page shows the goal is met."));
     operation.insert(
         BLOCKED.to_owned(),
@@ -226,13 +234,18 @@ pub(super) fn step(
             .collect();
         options.insert(
             COMPOSE.to_owned(),
-            json!("Text no input holds that the goal implies, such as a search query or a message."),
+            json!(
+                "Text no input holds that the goal implies, such as a search query or a message."
+            ),
         );
         let asked = match op {
             Op::Select => "If the action is select, which input names the option it picks?",
             _ => "If the action is type, which input holds the text it types?",
         };
-        questions.insert(value_question(*op).to_owned(), choice(json!(asked), options));
+        questions.insert(
+            value_question(*op).to_owned(),
+            choice(json!(asked), options),
+        );
     }
     if challenge {
         questions.insert(
@@ -240,7 +253,10 @@ pub(super) fn step(
             choice(
                 json!("The page shows a human check. What should the browser do about it?"),
                 Map::from_iter([
-                    (NONE.to_owned(), json!("It does not stand in the way of the goal.")),
+                    (
+                        NONE.to_owned(),
+                        json!("It does not stand in the way of the goal."),
+                    ),
                     (WAIT.to_owned(), json!("It clears by itself, so wait.")),
                     (HANDOFF.to_owned(), json!("A person has to solve it.")),
                     (STOP.to_owned(), json!("Give up on the goal.")),
@@ -407,7 +423,12 @@ impl Asked {
     ) -> Result<Vec<(Op, Picked)>, &'static str> {
         self.targets
             .iter()
-            .map(|(op, _)| Ok((*op, picked(response, &self.questions, &target_question(*op))?)))
+            .map(|(op, _)| {
+                Ok((
+                    *op,
+                    picked(response, &self.questions, &target_question(*op))?,
+                ))
+            })
             .collect()
     }
 
@@ -427,7 +448,11 @@ impl Asked {
         let mut actions: Vec<Action> = target_answers
             .iter()
             .flat_map(|(op, target)| {
-                let p_op = operation.probabilities.get(op_name(*op)).copied().unwrap_or(0.0);
+                let p_op = operation
+                    .probabilities
+                    .get(op_name(*op))
+                    .copied()
+                    .unwrap_or(0.0);
                 let value = values
                     .iter()
                     .find(|(valued, _)| valued == op)
@@ -620,7 +645,17 @@ mod tests {
                 .0;
             answer(best, &probabilities)
         };
-        let ops = ["click", "type", "press", "scroll_down", "scroll_up", "wait", DONE, BLOCKED, NEEDS_TEXT];
+        let ops = [
+            "click",
+            "type",
+            "press",
+            "scroll_down",
+            "scroll_up",
+            "wait",
+            DONE,
+            BLOCKED,
+            NEEDS_TEXT,
+        ];
         response(vec![
             (OPERATION, share(op, op_p, &ops)),
             ("click_target", share(target, target_p, &["e2", NONE])),
@@ -648,7 +683,9 @@ mod tests {
     #[test_case(0.7, 0.9, "unsure" ; "middling_disambiguates")]
     #[test_case(0.5, 0.9, "guess" ; "low_asks_for_guidance")]
     fn confidence_routes_the_step(op_p: f64, target_p: f64, routed: &str) {
-        let plan = asked().plan(&answers("click", op_p, "e2", target_p)).unwrap();
+        let plan = asked()
+            .plan(&answers("click", op_p, "e2", target_p))
+            .unwrap();
 
         let got = match plan {
             Plan::Act(_) => "act",
@@ -704,7 +741,12 @@ mod tests {
             .map(Map::len)
             .sum();
         assert!(offered <= MAX_TOTAL_OPTIONS, "{offered}");
-        assert!(asked.targets.iter().all(|(_, keys)| keys.contains(&"e1".to_owned())));
+        assert!(
+            asked
+                .targets
+                .iter()
+                .all(|(_, keys)| keys.contains(&"e1".to_owned()))
+        );
     }
 
     #[test]

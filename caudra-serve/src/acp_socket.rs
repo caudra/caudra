@@ -499,7 +499,16 @@ async fn serve(
     stop: CancellationToken,
 ) {
     let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config(limits))).await;
-    bridge(socket, node, controller, on_behalf_of, session, limits, stop).await;
+    bridge(
+        socket,
+        node,
+        controller,
+        on_behalf_of,
+        session,
+        limits,
+        stop,
+    )
+    .await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,

@@ -29,7 +29,9 @@ use crate::child::{self, ATTACHED, AUTO_ATTACH, ChildKind, DETACH, DETACHED, RES
 use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, RunControl, RunEvent, RunStep, Waiting};
 use crate::discover::Flavor;
 use crate::emulation::{Calls, Emulation};
-use crate::filters::{COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer};
+use crate::filters::{
+    COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer,
+};
 use crate::hold::{
     self, HANDOFF_NEEDS_SESSION, HandBack, Held, Hold, NOT_WAITER, PageMark, Resolution,
     USED_MEANWHILE,
@@ -39,7 +41,9 @@ use crate::names::{self, TabNames};
 use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{RECORD_STACKS, Sources};
 use crate::perform::{ACTION_STILL_RUNNING, FENCE_WAIT};
-use crate::policy::{self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict};
+use crate::policy::{
+    self, BLOCKED_BY_CLIENT, PATTERN, Paused, REQUEST_STAGE, RequestPolicy, Verdict,
+};
 use crate::profile::ProfileLock;
 use crate::routes::{self, Answer, CONTINUE_REQUEST, Removal, Route, RouteSummary, Routes};
 use crate::shown;

@@ -276,7 +276,9 @@ mod tests {
         database
             .create_browser_profile(WORK, CREATED, &made_with, &[])
             .unwrap();
-        let lists = |database: &SessionDatabase| database.browser_profiles().unwrap()[0].filter_lists.clone();
+        let lists = |database: &SessionDatabase| {
+            database.browser_profiles().unwrap()[0].filter_lists.clone()
+        };
 
         assert_eq!(lists(&database), made_with);
         assert!(

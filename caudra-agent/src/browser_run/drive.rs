@@ -435,7 +435,10 @@ impl<'a> Drive<'a> {
         candidates: Vec<Action>,
     ) -> Result<Action, Halt> {
         let mut ids: Vec<String> = Vec::new();
-        for id in candidates.iter().filter_map(|action| action.target.element()) {
+        for id in candidates
+            .iter()
+            .filter_map(|action| action.target.element())
+        {
             if !ids.iter().any(|seen| seen == id) {
                 ids.push(id.to_owned());
             }
@@ -479,9 +482,9 @@ impl<'a> Drive<'a> {
 
     async fn act(&mut self, observation: &Observation, action: Action) -> Result<Took, Halt> {
         let element = match action.target.element() {
-            Some(id) => Some(
-                find(observation, id).ok_or(Ending::needs(Need::Guidance, ask::MALFORMED))?,
-            ),
+            Some(id) => {
+                Some(find(observation, id).ok_or(Ending::needs(Need::Guidance, ask::MALFORMED))?)
+            }
             None => None,
         };
         let (value, source) = match (action.op, element) {
@@ -661,10 +664,7 @@ impl<'a> Drive<'a> {
 }
 
 fn find<'a>(observation: &'a Observation, id: &str) -> Option<&'a Element> {
-    observation
-        .elements
-        .iter()
-        .find(|element| element.id == id)
+    observation.elements.iter().find(|element| element.id == id)
 }
 
 /// The page handed to the calling agent without its images.
@@ -769,7 +769,10 @@ fn outcome(reply: &Value) -> String {
     if reply["dialog"].is_object() {
         said.push("opened a dialog".to_owned());
     }
-    if reply["new_tabs"].as_array().is_some_and(|tabs| !tabs.is_empty()) {
+    if reply["new_tabs"]
+        .as_array()
+        .is_some_and(|tabs| !tabs.is_empty())
+    {
         said.push("opened a new tab".to_owned());
     }
     if reply["downloads"]

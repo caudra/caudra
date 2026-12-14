@@ -220,7 +220,13 @@ mod tests {
             COMMIT,
         ]);
         let worktree = linked.path().join(WORKTREE);
-        git(&["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()]);
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+        ]);
         Repository {
             main: canonicalize_clean(main.path()),
             worktree: canonicalize_clean(&worktree),
@@ -237,7 +243,10 @@ mod tests {
             (&repository.worktree, &repository.main),
         ] {
             let roots = ReadRoots::discover(from, None);
-            assert_eq!(roots.read_only_roots().collect::<Vec<_>>(), [other.as_path()]);
+            assert_eq!(
+                roots.read_only_roots().collect::<Vec<_>>(),
+                [other.as_path()]
+            );
             assert!(roots.admits(&other.join(NOTE)));
             assert!(roots.admits_git(other));
         }
@@ -253,7 +262,11 @@ mod tests {
         let target = repository.worktree.join(NOTE);
         allows_without_prompt(
             &manager,
-            &legacy_request(&manager, ToolKey::native(tool), &[&target.to_string_lossy()]),
+            &legacy_request(
+                &manager,
+                ToolKey::native(tool),
+                &[&target.to_string_lossy()],
+            ),
         )
     }
 

@@ -15,11 +15,11 @@ use serde_json::Value;
 use super::extract::{call_id, classify, index_body, item_id};
 use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, source};
 use crate::id::{ItemId, SessionId};
-use crate::try_exclusive_state_lock;
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, WriteTiming, decompress_payload, from_i64_usize,
     id_from_row, to_i64,
 };
+use crate::try_exclusive_state_lock;
 
 const BATCH_ITEMS: usize = 256;
 const BATCH_TIME: Duration = Duration::from_millis(50);

@@ -764,7 +764,10 @@ mod tests {
         drop(server);
         let after = serve_lock_held(&state_dir).unwrap();
 
-        assert_eq!((before, created, while_held, after), (false, false, true, false));
+        assert_eq!(
+            (before, created, while_held, after),
+            (false, false, true, false)
+        );
     }
 
     #[test]

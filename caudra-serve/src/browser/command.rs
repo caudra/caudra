@@ -134,8 +134,18 @@ pub fn preview_browser_cookies(
     profile: CookieProfile<'_>,
     request: &CookieImport,
 ) -> Result<CookieReport, BrowserProfileError> {
-    let path = cookies_path(profile, PROFILE_COOKIES_PREVIEW_PATH, PROJECT_COOKIES_PREVIEW_PATH)?;
-    ask_within(state_dir, Method::POST, &path, Some(request), COOKIE_COMMAND_TIMEOUT)
+    let path = cookies_path(
+        profile,
+        PROFILE_COOKIES_PREVIEW_PATH,
+        PROJECT_COOKIES_PREVIEW_PATH,
+    )?;
+    ask_within(
+        state_dir,
+        Method::POST,
+        &path,
+        Some(request),
+        COOKIE_COMMAND_TIMEOUT,
+    )
 }
 
 /// Imports the cookies `request` names into `profile`, and what it imported per domain.
@@ -145,7 +155,13 @@ pub fn import_browser_cookies(
     request: &CookieImport,
 ) -> Result<CookieReport, BrowserProfileError> {
     let path = cookies_path(profile, PROFILE_COOKIES_PATH, PROJECT_COOKIES_PATH)?;
-    ask_within(state_dir, Method::POST, &path, Some(request), COOKIE_COMMAND_TIMEOUT)
+    ask_within(
+        state_dir,
+        Method::POST,
+        &path,
+        Some(request),
+        COOKIE_COMMAND_TIMEOUT,
+    )
 }
 
 fn cookies_path(

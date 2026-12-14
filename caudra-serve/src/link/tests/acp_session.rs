@@ -79,7 +79,11 @@ fn a_channel_kept_to_a_session_refuses_another_and_an_unscoped_one_does_not() {
         .rig
         .open_acp_selected(&linked.id, &[(SESSION_FIELD, &session.to_string())]);
     let mut unscoped = linked.rig.open_acp(&linked.id);
-    let initialize = request(1, INITIALIZE, json!({ "protocolVersion": PROTOCOL_VERSION }));
+    let initialize = request(
+        1,
+        INITIALIZE,
+        json!({ "protocolVersion": PROTOCOL_VERSION }),
+    );
     let load = request(2, LOAD, json!({ "sessionId": other }));
     let new = request(3, NEW_SESSION, json!({ "cwd": "/" }));
     let prompt = request(4, PROMPT, json!({ "sessionId": session.to_string() }));
@@ -95,6 +99,9 @@ fn a_channel_kept_to_a_session_refuses_another_and_an_unscoped_one_does_not() {
     for refused in [answer(&kept_load, 2), answer(&kept_new, 3)] {
         assert_eq!(refused["error"]["message"], OTHER_SESSION, "{refused}");
     }
-    assert!(answer(&kept_prompt, 4).get("result").is_some(), "{kept_prompt:?}");
+    assert!(
+        answer(&kept_prompt, 4).get("result").is_some(),
+        "{kept_prompt:?}"
+    );
     assert_eq!(answer(&unscoped_load, 2)["error"]["code"], NO_METHOD);
 }

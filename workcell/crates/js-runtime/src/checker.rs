@@ -374,8 +374,13 @@ impl Checker {
         }
         progress.publish(Phase::LoadingChecker);
         let typescript = self.typescript(None)?;
-        let (errors, run): (Vec<Diagnostic>, Run) =
-            self.start(&typescript, "prepare", declarations, LIMITS.wall_time, progress)?;
+        let (errors, run): (Vec<Diagnostic>, Run) = self.start(
+            &typescript,
+            "prepare",
+            declarations,
+            LIMITS.wall_time,
+            progress,
+        )?;
         if !errors.is_empty() {
             return Err(Error::Declarations(errors));
         }

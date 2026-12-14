@@ -102,7 +102,9 @@ impl Form {
             step: self.steps > 0,
             steer: std::mem::take(&mut self.steer),
         };
-        self.paused = self.paused.saturating_sub(usize::from(self.paused != usize::MAX));
+        self.paused = self
+            .paused
+            .saturating_sub(usize::from(self.paused != usize::MAX));
         control
     }
 }
@@ -152,7 +154,8 @@ impl Page {
                     false => {
                         let mut email = element("e1", "textbox", "Email", &[Op::Type, Op::Press]);
                         email.value = form.email.clone();
-                        page.elements = vec![email, element("e2", "button", "Subscribe", &[Op::Click])];
+                        page.elements =
+                            vec![email, element("e2", "button", "Subscribe", &[Op::Click])];
                         if form.password {
                             let mut password = element("e3", "textbox", "Password", &[Op::Type]);
                             password.sensitive = true;
@@ -483,7 +486,10 @@ fn confidence_routes_a_step(
             true => reply(request, &[], candidate_p),
             false => reply(
                 request,
-                &[(ask::OPERATION, "click", op_p), ("click_target", "e2", target_p)],
+                &[
+                    (ask::OPERATION, "click", op_p),
+                    ("click_target", "e2", target_p),
+                ],
                 0.0,
             ),
         })
@@ -555,7 +561,12 @@ fn a_run_without_text_stops_for_it_and_resumes_with_it() {
 
 #[test]
 fn the_side_model_writes_text_no_input_holds() {
-    let harness = harness(Form::default(), false, filling(ask::COMPOSE, SURE), Some(EMAIL));
+    let harness = harness(
+        Form::default(),
+        false,
+        filling(ask::COMPOSE, SURE),
+        Some(EMAIL),
+    );
 
     let result = run(&harness, spec(&[]), false);
 
@@ -621,7 +632,11 @@ fn an_endpoint_that_refuses_images_gets_text_only_for_the_rest_of_the_run() {
     assert_eq!(result["status"], "done", "{result}");
     let requests = harness.requests.lock().unwrap();
     assert_eq!(requests[0].images.len(), 1);
-    assert!(requests[1..].iter().all(|request| request.images.is_empty()));
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request.images.is_empty())
+    );
 }
 
 #[test]
@@ -862,7 +877,11 @@ fn what_the_user_steers_with_joins_the_goal() {
     assert_eq!(result["status"], "done", "{result}");
     let requests = harness.requests.lock().unwrap();
     assert!(state(&requests[0]).contains(&format!("Guidance: {STEER}")));
-    assert!(requests.iter().all(|request| state(request).contains(STEER)));
+    assert!(
+        requests
+            .iter()
+            .all(|request| state(request).contains(STEER))
+    );
     let run = result["run"].as_str().map(str::to_owned);
     assert!(
         harness
@@ -914,7 +933,10 @@ fn a_human_check_hands_the_tab_to_the_user() {
     assert_eq!(result["needs"], "user");
     assert_eq!(result["reason"], CHALLENGE_HANDOFF);
     assert_eq!(result["hold"], HOLD);
-    let statuses: Vec<StepStatus> = shown_steps(&harness).iter().map(|step| step.status).collect();
+    let statuses: Vec<StepStatus> = shown_steps(&harness)
+        .iter()
+        .map(|step| step.status)
+        .collect();
     assert_eq!(statuses, [StepStatus::Waiting]);
     assert_eq!(
         handoffs(&harness),
@@ -997,7 +1019,10 @@ fn each_decision_shows_its_target_and_the_likeliest_actions() {
 
     let shown = shown_steps(&harness);
     let statuses: Vec<StepStatus> = shown.iter().map(|step| step.status).collect();
-    assert_eq!(statuses, [StepStatus::Acting, StepStatus::Acting, StepStatus::Done]);
+    assert_eq!(
+        statuses,
+        [StepStatus::Acting, StepStatus::Acting, StepStatus::Done]
+    );
     assert_eq!(shown[0].op.as_deref(), Some("type"));
     assert_eq!(shown[0].target, Some([0.0, 0.0, 10.0, 10.0]));
     assert_eq!(shown[0].top[0].label, "type \"Email\"");
