@@ -326,7 +326,7 @@ export function useManageNodes(resource: HubResource, open: boolean, onChanged?:
   const changes = plan.add.length + plan.remove.length + (hubChange === null ? 0 : 1)
 
   return {
-    reply, failure, rows, plan, changes, chosen, label, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results, switched,
+    reply, failure, rows, plan, changes, chosen, label, online, choose, chooseMatching, query, setQuery, step, setStep, save: () => submit(edits, hubChange), retryFailed, results, switched,
     failed, hubFailed, saving, saveFailure, moved, hubMoved, hubChosen, hubChange, chooseHub, hubResult, sameNames,
   }
 }

@@ -1,9 +1,9 @@
 ---
 title: "Caudra Docs"
-description: "User documentation for the Caudra terminal coding agent."
+description: "User documentation for Caudra, the agent harness and meta harness for developers, knowledge workers, and agents."
 ---
 
-Caudra is the complete coding agent for your terminal. One native binary includes steerable subagents, built-in token savings, a workbench, and a history you can revert. You control the models, tools, and subagents. Caudra is an independent fork written in Rust. The first public release is 0.2 Preview.
+Caudra is the agent harness and meta harness for developers, knowledge workers, and agents. One native binary runs the agent in your terminal with steerable subagents, built-in token savings, a workbench, and a history you can revert. [Caudra Serve](/docs/serve/) shows every session in a browser and on your phone, [linked machines](/docs/serve/nodes/) share one hub, and [agents hand each other work](/docs/messaging/). You control the models, tools, and agents. Caudra is written in Rust.
 
 Inside Caudra, `/docs` opens these pages for the version you run, and `/` searches every page.
 

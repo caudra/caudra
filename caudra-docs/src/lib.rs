@@ -127,8 +127,8 @@ struct Group {
 }
 
 impl Library {
-    /// Validates flat `<slug>.md` sources with YAML metadata and the shared navigation manifest.
-    /// The overview is first, followed by every other page in navigation order.
+    /// Validates `<slug>.md` and `<parent>/<slug>.md` sources with YAML metadata and the shared navigation
+    /// manifest. The overview is first, followed by every other page in navigation order.
     pub fn parse(
         files: impl IntoIterator<Item = (&'static str, &'static str)>,
         navigation: &str,
@@ -138,7 +138,10 @@ impl Library {
         let mut sources = BTreeMap::new();
         for (path, text) in files {
             let slug = page_slug(path).ok_or_else(|| {
-                SourceError::new(path, "expected a flat lowercase <slug>.md filename")
+                SourceError::new(
+                    path,
+                    "expected a lowercase <slug>.md or <parent>/<slug>.md filename",
+                )
             })?;
             let page = Page::parse(slug, text)?;
             if sources.insert(slug, page).is_some() {
@@ -165,7 +168,20 @@ impl Library {
                     format!("duplicate group label `{}`", group.label),
                 ));
             }
+            let mut parent: Option<String> = None;
             for slug in group.pages {
+                match slug.split_once('/') {
+                    Some((wanted, _)) if parent.as_deref() != Some(wanted) => {
+                        return Err(SourceError::new(
+                            NAVIGATION_FILE,
+                            format!(
+                                "page `{slug}` must follow its parent `{wanted}` and its siblings in the same group"
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => parent = Some(slug.clone()),
+                }
                 if slug == LANDING_PAGE || !listed.insert(slug.clone()) {
                     return Err(SourceError::new(
                         NAVIGATION_FILE,
@@ -341,6 +357,11 @@ impl Page {
         })
     }
 
+    /// The page this one is a subpage of, as `serve` is for `serve/chat`.
+    pub fn parent(&self) -> Option<&'static str> {
+        self.slug.split_once('/').map(|(parent, _)| parent)
+    }
+
     /// Heading `index` and its text up to the next heading of the same or a higher level. The page title is the
     /// exception: it ends at the first subsection, because the whole page has an address of its own.
     pub fn section(&self, index: usize) -> &str {
@@ -385,11 +406,17 @@ pub fn line_starts(text: &str) -> Vec<usize> {
 
 fn page_slug(path: &str) -> Option<&str> {
     let slug = path.strip_suffix(".md")?;
-    (!slug.is_empty()
-        && slug
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
-    .then_some(slug)
+    let segment = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    let valid = match slug.split_once('/') {
+        Some((parent, child)) => segment(parent) && segment(child),
+        None => segment(slug),
+    };
+    valid.then_some(slug)
 }
 
 fn split_address(path: &str) -> (&str, Option<&str>) {
@@ -518,7 +545,7 @@ pub(crate) mod site {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(CONTENT_DIR)
     }
 
-    fn files() -> Vec<(&'static str, &'static str)> {
+    pub(crate) fn files() -> Vec<(&'static str, &'static str)> {
         let root = content_dir();
         let mut files = Vec::new();
         collect(&root, &root, &mut files);
@@ -543,11 +570,9 @@ pub(crate) mod site {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use test_case::test_case;
 
-    use super::fixture::{leak, library};
+    use super::fixture::library;
     use super::{
         DocsError, Library, NAVIGATION_FILE, Page, RELEASE_NOTES_PAGE, SITE_DOCS_URL, Target,
         page_slug, site,
@@ -570,6 +595,18 @@ mod tests {
     const MISSING_PAGE: &str = "group `Guides` references missing page `missing.md`";
     const EMPTY_GROUP: &str = "each group needs a nonempty label and pages";
     const DUPLICATE_TITLE: &str = "duplicate field `title`";
+    const NESTED_SOURCES: [(&str, &str); 4] = [
+        ("index.md", OVERVIEW),
+        ("alpha.md", OVERVIEW),
+        ("alpha/one.md", OVERVIEW),
+        ("beta.md", OVERVIEW),
+    ];
+    const NESTED_NAVIGATION: &str =
+        r#"{"groups":[{"label":"Guides","pages":["alpha","alpha/one","beta"]}]}"#;
+    const SUBPAGE_APART: &str =
+        "page `alpha/one` must follow its parent `alpha` and its siblings in the same group";
+    const ORPHAN: &str =
+        "page `gamma/one` must follow its parent `gamma` and its siblings in the same group";
 
     fn pages() -> super::Library {
         library(&[("alpha", ALPHA), ("beta", BETA)])
@@ -587,6 +624,62 @@ mod tests {
             .expect("invalid navigation");
         assert_eq!(error.path, NAVIGATION_FILE);
         assert_eq!(error.message, expected);
+    }
+
+    #[test_case(r#"{"groups":[{"label":"Guides","pages":["alpha/one","alpha","beta"]}]}"# ; "child_before_parent")]
+    #[test_case(r#"{"groups":[{"label":"Guides","pages":["alpha","beta","alpha/one"]}]}"# ; "child_apart_from_parent")]
+    #[test_case(r#"{"groups":[{"label":"Guides","pages":["alpha","beta"]},{"label":"More","pages":["alpha/one"]}]}"# ; "child_in_another_group")]
+    fn a_subpage_must_follow_its_parent(navigation: &str) {
+        let error = Library::parse(NESTED_SOURCES, navigation)
+            .err()
+            .expect("invalid navigation");
+        assert_eq!(error.path, NAVIGATION_FILE);
+        assert_eq!(error.message, SUBPAGE_APART);
+    }
+
+    #[test]
+    fn an_orphan_subpage_is_refused() {
+        let error = Library::parse(
+            [("index.md", OVERVIEW), ("gamma/one.md", OVERVIEW)],
+            r#"{"groups":[{"label":"Guides","pages":["gamma/one"]}]}"#,
+        )
+        .err()
+        .expect("orphan subpage");
+        assert_eq!(error.message, ORPHAN);
+    }
+
+    #[test_case("alpha.md", Some("alpha") ; "page")]
+    #[test_case("alpha/one.md", Some("alpha/one") ; "subpage")]
+    #[test_case("alpha/one/two.md", None ; "two levels")]
+    #[test_case("alpha/.md", None ; "empty child")]
+    #[test_case("Alpha.md", None ; "uppercase")]
+    fn page_slugs_nest_one_level(path: &str, expected: Option<&str>) {
+        assert_eq!(page_slug(path), expected);
+    }
+
+    #[test_case("alpha/one#stable" ; "bare address")]
+    #[test_case("/docs/alpha/one/#stable" ; "site path")]
+    #[test_case("https://caudra.ai/docs/alpha/one/#stable" ; "site url")]
+    fn a_subpage_loads_by_its_nested_address(address: &str) {
+        let library = Library::parse(NESTED_SOURCES, NESTED_NAVIGATION).unwrap();
+        let target = library.locate(address).expect("subpage found");
+        let page = &library.pages()[target.page];
+        assert_eq!(
+            (page.slug, page.parent(), target.heading),
+            ("alpha/one", Some("alpha"), Some(1))
+        );
+        assert!(library.load("/alpha/one#stable").is_ok());
+    }
+
+    #[test]
+    fn the_index_and_contents_nest_subpages_under_their_parent() {
+        let library = Library::parse(NESTED_SOURCES, NESTED_NAVIGATION).unwrap();
+        assert!(library.index().contains("\n  - alpha/one: Overview"));
+        assert!(
+            library
+                .contents_markdown()
+                .contains("\n  - [Overview](https://caudra.ai/docs/alpha/one/)")
+        );
     }
 
     #[test_case("# Old title\n", "start the page" ; "missing_yaml")]
@@ -652,14 +745,14 @@ mod tests {
     #[test]
     fn canonical_overview_is_searchable() {
         let library = site::library();
-        let search = library.search("complete coding agent", SEARCH_LIMIT);
+        let search = library.search("agent harness and meta harness", SEARCH_LIMIT);
         assert!(
             search
                 .hits
                 .iter()
                 .any(|hit| library.pages()[hit.page].slug == "index")
         );
-        assert!(library.load("/index").unwrap().contains("independent fork"));
+        assert!(library.load("/index").unwrap().contains("written in Rust"));
     }
 
     #[test]
@@ -740,19 +833,10 @@ mod tests {
 
     #[test]
     fn every_source_is_in_the_validated_library() {
-        let dir = site::content_dir();
-        let mut on_disk: Vec<&str> = Vec::new();
-        for entry in fs::read_dir(&dir).expect("content dir") {
-            let path = entry.expect("content entry").path();
-            if path.extension().is_some_and(|extension| extension == "md") {
-                on_disk.push(leak(
-                    path.file_stem()
-                        .expect("page slug")
-                        .to_string_lossy()
-                        .into_owned(),
-                ));
-            }
-        }
+        let mut on_disk: Vec<&str> = site::files()
+            .into_iter()
+            .map(|(path, _)| path.strip_suffix(".md").expect("page source"))
+            .collect();
         on_disk.push(page_slug(RELEASE_NOTES_PAGE).expect("release notes slug"));
         on_disk.sort_unstable();
         let mut parsed: Vec<&str> = site::library()

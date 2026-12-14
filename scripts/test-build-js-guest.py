@@ -22,7 +22,7 @@ GUEST = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUEST)
 SHARED = GUEST.wasm_guest_build
 
-TOOLCHAIN = "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu\n"
+TOOLCHAIN = "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu\n"
 CLANG_VERSION = "clang version 18.1.3\n"
 WASM = SHARED.WASM_MAGIC + b"guest body"
 CLANG = "/llvm/bin/clang"

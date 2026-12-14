@@ -42,7 +42,7 @@ const ROTATED_LINE: &str = "caudra connect moved this server to a new address.";
 const ROTATION_PENDING_LABEL: &str = "Address rotation pending:";
 const FOREIGN_CERTIFICATE: &str =
     "Warning: a logged certificate for this device's name has a key this device never made.";
-const TRUST_MODEL_URL: &str = "https://caudra.ai/docs/connect/#trust-model";
+const TRUST_MODEL_URL: &str = "https://caudra.ai/docs/connect/security/#trust-model";
 const TRUST_MODEL: &str = "This device did not order it. See";
 const MORE_FOREIGN: &str = "more foreign certificates that expire sooner are not listed.";
 const FLOODED_LOG: &str = "Warning: someone may be flooding the log for this device's name.";

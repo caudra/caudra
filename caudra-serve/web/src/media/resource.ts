@@ -38,18 +38,19 @@ export async function boundedBlob(
   return { blob: new Blob(chunks, { type: response.headers.get("content-type") ?? "" }), truncated }
 }
 
-/** The first `TEXT_PREVIEW_BYTES` of `contents`, and whether that leaves some out. */
-export function textStart(contents: string): { text: string; truncated: boolean } {
-  const bytes = new TextEncoder().encode(contents.slice(0, TEXT_PREVIEW_BYTES))
+/** The first `limit` bytes of `contents`, and whether that leaves some out. */
+export function textStart(contents: string, limit = TEXT_PREVIEW_BYTES): { text: string; truncated: boolean } {
+  const bytes = new TextEncoder().encode(contents.slice(0, limit))
   return {
-    text: new TextDecoder().decode(bytes.subarray(0, TEXT_PREVIEW_BYTES)),
-    truncated: contents.length > TEXT_PREVIEW_BYTES || bytes.length > TEXT_PREVIEW_BYTES
+    text: new TextDecoder().decode(bytes.subarray(0, limit)),
+    truncated: contents.length > limit || bytes.length > limit
   }
 }
 
 export function usePreviewText(
   item: FileMedia,
-  contents?: string
+  contents?: string,
+  limit = TEXT_PREVIEW_BYTES
 ): { text?: string; truncated?: boolean; error?: string } {
   const worktree = useMediaWorktree()
   const { node } = useMediaTarget()
@@ -60,7 +61,7 @@ export function usePreviewText(
     truncated?: boolean
     error?: string
   } | null>(null)
-  const draft = useMemo(() => (contents === undefined ? null : textStart(contents)), [contents])
+  const draft = useMemo(() => (contents === undefined ? null : textStart(contents, limit)), [contents, limit])
   const source = item.source
   useEffect(() => {
     if (contents !== undefined) return
@@ -69,14 +70,14 @@ export function usePreviewText(
       const response = await mediaRequest(sourceUrl(source, worktree(), node), {
         signal: controller.signal
       })
-      const { blob, truncated } = await boundedBlob(response, TEXT_PREVIEW_BYTES)
+      const { blob, truncated } = await boundedBlob(response, limit)
       const text = await blob.text()
       if (!controller.signal.aborted) setState({ key, text, truncated })
     })().catch((error) => {
       if (!controller.signal.aborted) setState({ key, error: mediaError(error) })
     })
     return () => controller.abort()
-  }, [key, contents, worktree, node])
+  }, [key, contents, limit, worktree, node])
   if (draft) return draft
   return state?.key === key ? state : {}
 }

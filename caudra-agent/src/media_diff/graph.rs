@@ -1,5 +1,5 @@
-//! Two versions of a graph document compared record by record, by the semantic diff
-//! (`adr/graph-documents.md` §6): records pair by id, a new id is an addition and never a rename,
+//! Two versions of a graph document compared record by record, by the semantic diff:
+//! records pair by id, a new id is an addition and never a rename,
 //! and each side's labels and link endpoints come from that side's own document.
 
 use caudra_graph::{Diff, Document};

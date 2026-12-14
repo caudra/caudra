@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "rust_runtime": {
-    "release": "1.100.0",
-    "commit_hash": "0ef1bc386059596dada8fb65b50425aab2ea637a",
+    "release": "1.100.1",
+    "commit_hash": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
     "required_license_files": [
       "licenses/Apache-2.0.txt",
       "licenses/BSD-2-Clause.txt",

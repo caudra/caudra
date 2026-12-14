@@ -1,4 +1,4 @@
-//! Three-way merge by record id, then field by field (`adr/graph-documents.md` §6).
+//! Three-way merge by record id, then field by field.
 //!
 //! A conflict never drops data and never makes the file unreadable. The merged file keeps every
 //! conflicted record in a usable form and gains one `conflict` record per conflicted id, holding

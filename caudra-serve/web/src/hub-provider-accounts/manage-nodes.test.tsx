@@ -11,7 +11,8 @@ import { addsTo, ASSIGNED_KEYLESS, LEND_KEY_ON_MODELS, MOVED, movedNodes, NOT_LE
 import { NOT_SAVED_HERE } from "@/provider-accounts/pool"
 import { planOf, rowsOf, type NodeRow } from "@/headless/use-hub-assignments"
 import { FLEET_HUB_PROVIDER_ACCOUNTS_PATH, FLEET_HUB_MODELS_PATH, HUB_ASSIGNMENTS_PATH, type AssignmentsReply, type FleetHubProviderAccount, type FleetHubEndpoint, type HubResource } from "@/hub-provider-accounts/api"
-import { HUB_PROVIDER_ACCOUNT_WORDS, hubModelWords, nodeRefused, usedBy } from "@/hub-provider-accounts/text"
+import { HUB_PROVIDER_ACCOUNT_WORDS, hubModelWords, LENT_IN_USE, lentOfferLabel, nodeRefused, usedBy } from "@/hub-provider-accounts/text"
+import { LENT_POLL_MS, LENT_POLL_TRIES } from "@/headless/use-models"
 import { classPath, modelsPath, type Endpoint, type ModelsReply } from "@/models/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
@@ -22,11 +23,14 @@ import { createAppStore, StoreContext } from "@/store"
 const GPU = testNodeId("gpu")
 const NAS = testNodeId("nas")
 const LAB = testNodeId("lab")
+const DESK = testNodeId("desk")
+const LENT_REFUSED = "This node's models changed since the hub read them"
+const CONFLICT_STATUS = 409
 const linked = (id: NodeId, label: string, online: boolean): LinkedNode => ({
   id, label, kind: "remote", online, managed: true, no_manage: false, instances: [], sessions: { total: 0, offline: 0 },
   scopes: [], created_at: null, last_seen: null, revoked_at: null,
 })
-const NODES = [linked(GPU, "gpu", true), linked(NAS, "nas", false), linked(LAB, "lab", true)]
+const NODES = [linked(GPU, "gpu", true), linked(NAS, "nas", false), linked(LAB, "lab", true), linked(DESK, "desk", true)]
 const WORK = { provider: "anthropic", provider_account: "work" }
 const RESOURCE: HubResource = { kind: "provider_account", ...WORK, keyless: false }
 const FLEET: FleetHubProviderAccount[] = [{ ...WORK, provider_name: "Anthropic", kind: "subscription", leasable: true, nodes: [GPU], readings: [], switch_below: 5, prefer_below: 20, sharing_warning: "Sharing a subscription may break its terms." }]
@@ -74,12 +78,18 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 /** The hub's accounts page with `answer` behind the assignments path, and every change sent to it, with the Manage
  * nodes dialog of its first account open, or of its first model when it has `models`. `own` answers the hub's own
  * accounts list, and changes sent to it are noted with their path and answered by `ownChanged`. */
-async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => ProviderAccounts, ownChanged = OWN_CHANGED, ownModels?: () => ModelsReply) {
+async function mount(answer: (sent: Sent) => Response, models: FleetHubEndpoint[] = [], own?: () => ProviderAccounts, ownChanged = OWN_CHANGED, ownModels?: () => ModelsReply, nodeModels?: (sent: Sent) => Response | undefined) {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       if (path === NODES_PATH) return Response.json(NODES)
+      const toNode = { path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: init?.body ? JSON.parse(String(init.body)) as unknown : null }
+      const nodeAnswer = nodeModels?.(toNode)
+      if (nodeAnswer !== undefined) {
+        sent.push(toNode)
+        return nodeAnswer
+      }
       if (ownModels && path === modelsPath(SELF_NODE)) return Response.json(ownModels())
       if (ownModels && path === classPath(SELF_NODE, VECTORS.class)) {
         sent.push({ path, method: init?.method ?? "GET", ifMatch: new Headers(init?.headers).get("If-Match"), body: JSON.parse(String(init?.body)) as unknown })
@@ -301,6 +311,55 @@ test("a node that holds a model without its key is said to, and pointed to its M
   const kept = testId("manage-nodes-kept-keyless")
   expect(kept.textContent).toBe(`${ASSIGNED_KEYLESS} ${LEND_KEY_ON_MODELS}.`)
   expect(kept.querySelector("a")?.getAttribute("href")).toBe(`/nodes/${NAS}/models`)
+})
+
+const lentModels = (active: string | null, lent: boolean): ModelsReply => {
+  const none = { active: null, applies: "now" as const, protocols: ["openai"], endpoints: [], presets: [] }
+  const vectors: Endpoint = { ...ownEndpoint(VECTORS.name), key: "hub", source: "hub" }
+  return { revision: OWN_REVISION, decisions: none, embeddings: { ...none, active, endpoints: [ownEndpoint(OTHER_MODEL), ...(lent ? [vectors] : [])] } }
+}
+
+async function until(done: () => boolean) {
+  const deadline = Date.now() + LENT_POLL_MS * (LENT_POLL_TRIES + 1)
+  while (!done() && Date.now() < deadline) await settled()
+}
+
+test("lending a model offers to use it on the nodes whose class is off, uses it once each lists it, and says what each did", async () => {
+  const everyNode: AssignmentsReply = { revision: "3", nodes: [holding(GPU, "gpu", false), holding(NAS, "nas", false), holding(LAB, "lab", false), holding(DESK, "desk", false)] }
+  const reads = new Map<string, number>()
+  const sent = await mount(({ method }) => method === "GET"
+    ? Response.json(everyNode)
+    : Response.json({ ...everyNode, revision: "4", results: [GPU, NAS, LAB, DESK].map((node) => ({ resource: MODEL_RESOURCE, node, outcome: "assigned" })) }), [MODEL], undefined, OWN_CHANGED, undefined, ({ path, method }) => {
+    if (path === classPath(LAB, VECTORS.class)) return Response.json({ error: LENT_REFUSED }, { status: CONFLICT_STATUS })
+    if (path === classPath(GPU, VECTORS.class)) return Response.json({ revision: "r2", active: VECTORS.name, active_source: "hub", applies: "now" })
+    const node = [GPU, NAS, LAB, DESK].find((each) => path === modelsPath(each))
+    if (node === undefined || method !== "GET") return undefined
+    const read = (reads.get(node) ?? 0) + 1
+    reads.set(node, read)
+    if (node === DESK) return Response.json(lentModels(OTHER_MODEL, true))
+    return Response.json(lentModels(null, node === LAB || read > 2))
+  })
+  await click(testId("manage-nodes-all"))
+  await click(testId("manage-nodes-review"))
+  await click(testId("manage-nodes-save"))
+  await until(() => document.querySelector('[data-testid="manage-nodes-use-lent"]') !== null)
+
+  expect(testId("manage-nodes-use-lent").textContent).toBe(lentOfferLabel(VECTORS.name, 2, VECTORS.class))
+  await click(testId("manage-nodes-use-lent"))
+  await until(() => document.querySelector('[data-testid="manage-nodes-lent-uses"]') !== null)
+
+  const outcome = (node: string) => document.querySelector<HTMLElement>(`[data-testid="manage-nodes-lent-use"][data-node="${node}"]`)
+  expect(outcome(GPU)?.dataset.state).toBe("used")
+  expect(outcome(GPU)?.textContent).toContain(LENT_IN_USE)
+  expect(outcome(LAB)?.dataset.state).toBe("refused")
+  expect(outcome(LAB)?.textContent).toContain(LENT_REFUSED)
+  expect(outcome(LAB)?.querySelector("a")?.getAttribute("href")).toBe(`/nodes/${LAB}/models`)
+  expect(outcome(DESK)).toBeNull()
+  expect(outcome(NAS)).toBeNull()
+  expect(reads.get(GPU)).toBe(3)
+  expect(reads.has(NAS)).toBe(false)
+  const used = { method: "PUT", ifMatch: `"${OWN_REVISION}"`, body: { active: VECTORS.name, source: "hub" } }
+  expect(sent.filter(({ method }) => method === "PUT")).toEqual(expect.arrayContaining([{ path: classPath(GPU, VECTORS.class), ...used }, { path: classPath(LAB, VECTORS.class), ...used }]))
 })
 
 test("select all chooses only the nodes matching the search that may change", async () => {

@@ -204,9 +204,11 @@ use crate::{
     PatternSuggestionLoader,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
+use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
+use caudra_agent::card::names_tool;
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
@@ -5825,6 +5827,20 @@ impl App {
             for delegation in std::mem::take(delegations) {
                 self.delegation_delta(delegation);
             }
+        }
+        // A result a task's subagent returns is drawn on the task's own card
+        // too, so it can be read without opening the task's chat.
+        if let AgentEvent::ToolInputDelta {
+            ref id,
+            ref name,
+            body: Some(ref body),
+            ..
+        } = envelope.event
+            && envelope.task.is_none()
+            && let Some(tool_id) = &parent_tool_use_id
+            && names_tool(STRUCTURED_OUTPUT_TOOL, name)
+        {
+            self.chats[0].task_result_delta(tool_id, id, body);
         }
 
         let main_agent = subagent_id.is_none() && envelope.task.is_none();

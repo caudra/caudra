@@ -22,7 +22,7 @@ use crate::routes::AppState;
 use crate::sessions::{Segment, segments};
 
 pub(crate) const DOCS_PATH: &str = "/api/docs";
-pub(crate) const DOCS_PAGE_PATH: &str = "/api/docs/pages/{slug}";
+pub(crate) const DOCS_PAGE_PATH: &str = "/api/docs/pages/{*slug}";
 pub(crate) const DOCS_SEARCH_PATH: &str = "/api/docs/search";
 /// As many results as the TUI's search lists.
 const MAX_HITS: usize = 100;
@@ -68,6 +68,8 @@ struct Group {
 #[derive(Serialize)]
 struct Listed {
     slug: &'static str,
+    /// The page this one is a subpage of.
+    parent: Option<&'static str>,
     title: &'static str,
     description: &'static str,
 }
@@ -131,7 +133,7 @@ async fn contents(State(state): State<Arc<AppState>>) -> Result<Json<Contents>, 
 }
 
 /// `GET /api/docs/pages/{slug}`: one page as Markdown, with its headings and
-/// the line each starts on.
+/// the line each starts on. A subpage's slug holds a `/`, plain or encoded.
 async fn page(
     State(state): State<Arc<AppState>>,
     Path(slug): Path<String>,
@@ -191,6 +193,7 @@ async fn search(
 fn listed(page: &'static Page) -> Listed {
     Listed {
         slug: page.slug,
+        parent: page.parent(),
         title: &page.title,
         description: &page.description,
     }
@@ -216,8 +219,11 @@ mod tests {
 
     use super::{DOCS_PATH, DOCS_SEARCH_PATH, DocsRefusal, MAX_QUERY_BYTES};
     use crate::test_server::{
-        DOCS_GUIDE_SLUG, DOCS_SECTION, DOCS_SECTION_ANCHOR, DOCS_TERM, Reply, TestServer,
+        DOCS_GUIDE_SLUG, DOCS_SECTION, DOCS_SECTION_ANCHOR, DOCS_SUBPAGE_SLUG, DOCS_TERM, Reply,
+        TestServer,
     };
+
+    type Listed<'a> = (&'a str, Option<&'a str>);
 
     const TYPED_TERM: &str = "timout";
     const UNKNOWN_SLUG: &str = "missing";
@@ -248,25 +254,31 @@ mod tests {
 
         let contents = get_ok(&server, DOCS_PATH);
 
-        let groups: Vec<(&str, Vec<&str>)> = contents["groups"]
+        let groups: Vec<(&str, Vec<Listed>)> = contents["groups"]
             .as_array()
             .unwrap()
             .iter()
             .map(|group| {
-                let slugs = group["pages"]
+                let pages = group["pages"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|page| page["slug"].as_str().unwrap())
+                    .map(|page| (page["slug"].as_str().unwrap(), page["parent"].as_str()))
                     .collect();
-                (group["label"].as_str().unwrap(), slugs)
+                (group["label"].as_str().unwrap(), pages)
             })
             .collect();
         assert_eq!(
             groups,
             [
-                ("Overview", vec!["index"]),
-                ("Start", vec![DOCS_GUIDE_SLUG])
+                ("Overview", vec![("index", None)]),
+                (
+                    "Start",
+                    vec![
+                        (DOCS_GUIDE_SLUG, None),
+                        (DOCS_SUBPAGE_SLUG, Some(DOCS_GUIDE_SLUG))
+                    ]
+                )
             ]
         );
         assert_eq!(contents["version"], crate::VERSION);
@@ -292,6 +304,16 @@ mod tests {
             Some(format!("## {DOCS_SECTION}").as_str())
         );
         assert!(markdown.contains(SITE_LINK), "{markdown}");
+    }
+
+    #[test_case(DOCS_SUBPAGE_SLUG ; "plain")]
+    #[test_case("guide%2Fmore" ; "encoded as the web sends it")]
+    fn a_subpage_is_served_by_its_nested_slug(slug: &str) {
+        let server = TestServer::start();
+
+        let page = get_ok(&server, &page_path(slug));
+
+        assert_eq!(page["slug"], DOCS_SUBPAGE_SLUG);
     }
 
     #[test]

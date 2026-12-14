@@ -24,7 +24,7 @@ MEMORY_IMPORT = (
     bytes([2, 13, 1, 3]) + b"env" + bytes([3]) + b"mem" + bytes([2, 1, 1, 2])
 )
 EMPTY_IMPORTS = bytes([2, 1, 0])
-TOOLCHAIN = "rustc 1.100.0\nhost: x86_64-unknown-linux-gnu\n"
+TOOLCHAIN = "rustc 1.100.1\nhost: x86_64-unknown-linux-gnu\n"
 CLANG = "/llvm/bin/clang"
 ARCHIVER = "/llvm/bin/llvm-ar"
 REGISTRY = "/cargo/registry/src/index/tree-sitter-language-0.1.9"

@@ -187,7 +187,7 @@ Each one appears in the transcript as a dim row folded to its heading. Click the
 
 Set `ui.show_reminders = false` to keep the transcript to the conversation alone. The messages still reach the model.
 
-Rows about what the decision engine changed are a separate kind. The model never sees them, and `ui.show_decisions` controls them. See [Decision rows in the transcript](/docs/permissions/#decision-rows-in-the-transcript).
+Rows about what the decision engine changed are a separate kind. The model never sees them, and `ui.show_decisions` controls them. See [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript).
 
 ### Background-work awareness
 
@@ -202,7 +202,7 @@ background_reminder_turns = 32
 
 The interval counts parent response groups committed to history. A response with several tool calls counts once, as does a committed partial or reasoning-only response. Child responses, compaction summaries, and retries without a committed response do not advance the count. Set `0` to disable periodic refresh. State-change and successful post-compaction refresh remain enabled.
 
-These snapshots accompany requests the main agent was already going to make. They do not wake an idle chat, poll on a timer, or override Stop. The [long-running shell](#long-running-background-shells) reminder is the one reminder that can start a turn. Actual task reports and outcomes retain their [automatic continuation behavior](/docs/sessions/#background-tasks).
+These snapshots accompany requests the main agent was already going to make. They do not wake an idle chat, poll on a timer, or override Stop. The [long-running shell](#long-running-background-shells) reminder is the one reminder that can start a turn. Actual task reports and outcomes retain their [automatic continuation behavior](/docs/sessions/background-tasks/).
 
 Compaction preserves a Delegated work section with assignments, scope, expected results, and the parent's next steps. After summarization, Caudra reads runtime state again so a child that finished during compaction is not described as still running. Summary status is last observed. The host snapshot supplies current execution state, while attributed reports supply results. When nothing remains active, a clearing snapshot does not claim that the user's overall request is complete.
 
@@ -277,7 +277,7 @@ The reminder reaches the agent the same way a shell result does:
 - A subagent waiting on its own shell gets the reminder and continues.
 - A reminder nobody has read yet is updated in place, so one reminder waits at most. It is dropped once the command ends.
 
-The intervals count from the start of the command, including a command that [moved to the background](/docs/sessions/#execution-policies) at the foreground limit. Commands that run in the foreground are never asked about. Each reminder costs one model request.
+The intervals count from the start of the command, including a command that [moved to the background](/docs/sessions/background-tasks/#execution-policies) at the foreground limit. Commands that run in the foreground are never asked about. Each reminder costs one model request.
 
 Set the interval in minutes, or `0` to turn the reminder off:
 

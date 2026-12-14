@@ -2,6 +2,7 @@ import { afterEach, beforeAll, expect, mock, spyOn, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { SHOWN_LINES } from "@/chat/budget"
 import { Markdown } from "#web/chat/markdown"
 import type { FileMedia } from "@/media/model"
 import type { FragmentReveal } from "@/store/center"
@@ -10,6 +11,7 @@ import MarkdownPreview from "./markdown-preview"
 import { OUTLINE } from "./markdown-outline"
 import { ALWAYS_REMOTE, BLOCK_REMOTE, blockedText, LOAD_REMOTE, REMOTE_ALLOWED_VIEW } from "./remote-content-bar"
 import { MAX_IMAGES_IN_FLIGHT, REMOTE_IMAGES_ROUTE } from "./remote-image"
+import { TEXT_CUT, TEXT_PREVIEW_BYTES } from "./resource"
 import { OPEN_IMAGE } from "./row"
 
 declare global {
@@ -40,6 +42,8 @@ const UPSTREAM_FAILED = "The image server did not answer"
 const BAD_GATEWAY = 502
 const UNSUPPORTED_MEDIA = 415
 const RASTER_ONLY = "Only raster images are supported."
+const LAST_HEADING = "End"
+const ENDING = `\n\n## ${LAST_HEADING}`
 const mounted: Root[] = []
 const spies: { mockRestore: () => void }[] = []
 
@@ -222,6 +226,25 @@ test("the outline lists the headings beside the preview, and an entry scrolls to
   await act(async () => entries[2]!.click())
   expect(scrolled.length).toBe(1)
   expect(scrolled[0]).toBe(heading(container, "Usage"))
+})
+
+test("a file longer than a chat page shows whole", async () => {
+  const contents = Array.from({ length: SHOWN_LINES + 1 }, (_, index) => `Line ${index}`).join("\n\n") + ENDING
+  const { container } = await mount({ contents })
+
+  expect(heading(container, LAST_HEADING)).toBeDefined()
+  expect(container.querySelector('[data-testid="show-more"]')).toBeNull()
+})
+
+test("a fetched file past the text preview's bytes shows whole", async () => {
+  const text = "a".repeat(TEXT_PREVIEW_BYTES) + ENDING
+  spies.push(spyOn(globalThis, "fetch").mockImplementation((async (input: RequestInfo | URL) =>
+    String(input).includes("/remote-content") ? Response.json({ remembered: false }) : new Response(text)) as typeof fetch))
+  const { container } = await mount({ contents: undefined })
+  await act(async () => {})
+
+  expect(heading(container, LAST_HEADING)).toBeDefined()
+  expect(container.textContent).not.toContain(TEXT_CUT)
 })
 
 test("a document with one heading has no outline", async () => {

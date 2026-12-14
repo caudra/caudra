@@ -1,5 +1,5 @@
 {
-  description = "Caudra - the complete coding agent for your terminal";
+  description = "Caudra - the agent harness and meta harness for developers, knowledge workers, and agents";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -55,7 +55,7 @@
       mkCraneLib =
         pkgs:
         let
-          rustToolchain = pkgs.rust-bin.stable."1.100.0".default.override {
+          rustToolchain = pkgs.rust-bin.stable."1.100.1".default.override {
             extensions = [
               "rust-src"
               "rust-analyzer"

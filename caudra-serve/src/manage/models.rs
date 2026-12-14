@@ -162,16 +162,6 @@ impl Class {
             Self::Embeddings => UsageClass::Embeddings,
         }
     }
-
-    /// When a change reaches the processes that use the class: a session
-    /// resolves its decision endpoint as it starts, and a running terminal
-    /// UI on `/reload`. Nothing holds an embedding endpoint between uses.
-    const fn applies(self) -> Applies {
-        match self {
-            Self::Decisions => Applies::NewSession,
-            Self::Embeddings => Applies::Now,
-        }
-    }
 }
 
 /// The tests running now, by endpoint, so each endpoint runs one at a time.
@@ -701,7 +691,7 @@ async fn rename(
             Json(Renamed {
                 models,
                 active: value.active,
-                applies: class.applies(),
+                applies: Applies::Now,
             }),
         ))
     })
@@ -723,7 +713,7 @@ fn class_reply(
                 .map(|active| active.name().to_owned()),
             active_source: snapshot.active::<DecisionEndpoints>().map(source_of),
             lapsed: lapsed::<DecisionEndpoints>(snapshot),
-            applies: class.applies(),
+            applies: Applies::Now,
             protocols: DecisionProtocol::ALL
                 .iter()
                 .map(|protocol| protocol.as_str().to_owned())
@@ -789,7 +779,7 @@ fn class_reply(
                 .map(|active| active.name().to_owned()),
             active_source: snapshot.active::<EmbeddingEndpoints>().map(source_of),
             lapsed: lapsed::<EmbeddingEndpoints>(snapshot),
-            applies: class.applies(),
+            applies: Applies::Now,
             protocols: EmbeddingProtocol::ALL
                 .iter()
                 .map(|protocol| protocol.as_str().to_owned())
@@ -1084,7 +1074,7 @@ async fn upsert(
                     revision,
                     added,
                     active,
-                    applies: class.applies(),
+                    applies: Applies::Now,
                 }),
             ),
         ))
@@ -1133,7 +1123,7 @@ async fn remove(
             Json(Removed {
                 revision,
                 deactivated: value.deactivated,
-                applies: class.applies(),
+                applies: Applies::Now,
             }),
         ))
     })
@@ -1209,7 +1199,7 @@ async fn activate(
                 revision,
                 active,
                 active_source,
-                applies: class.applies(),
+                applies: Applies::Now,
             }),
         ))
     })

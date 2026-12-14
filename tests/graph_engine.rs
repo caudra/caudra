@@ -297,7 +297,7 @@ fn stats(graph: &Graph) -> Stats {
 
 /// Loads and patches graphs of each measured size in the real engine and prints its peak resident
 /// memory, data segment and times, the numbers behind `MEMORY_FLOOR`, `MEMORY_PER_BYTE` and
-/// `BUDGET` (`adr/graph-documents.md` §10). Run it with
+/// `BUDGET`. Run it with
 /// `cargo nextest run -p caudra --test graph_engine --run-ignored only --no-capture`.
 #[cfg(target_os = "linux")]
 #[test]

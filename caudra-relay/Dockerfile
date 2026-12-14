@@ -1,5 +1,5 @@
 # Build from the repository root: docker build -f caudra-relay/Dockerfile .
-FROM rust:1.100.0-trixie AS builder
+FROM rust:1.100.1-trixie AS builder
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends cmake \

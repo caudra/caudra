@@ -5,6 +5,7 @@ mod content;
 pub(crate) mod dialect;
 #[cfg(test)]
 mod eval;
+pub mod follow;
 pub(crate) mod learning_salience;
 mod lent;
 pub mod memory_dream;
@@ -60,6 +61,7 @@ use caudra_storage::{StateDir, StorageError, now_epoch};
 use futures_lite::future;
 use http::header::{HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Host;
 
@@ -553,6 +555,10 @@ struct Inner {
     engine: Option<Arc<dyn DecisionEngine>>,
     /// Where the active endpoint's credential came from, if it has one.
     key_source: Option<KeySource>,
+    /// What the key the engine was built with hashes to, `Some(None)` when it
+    /// was built with none. Unset for an engine no key change replaces: one
+    /// handed in, or a Copilot sign-in, which renews its own token.
+    built_key: Option<Option<KeyDigest>>,
     /// The session every row this service logs belongs to.
     session: Option<SessionId>,
     /// What the usage ledger files this service's spend under.
@@ -572,6 +578,12 @@ struct Inner {
     status: Mutex<DecisionStatus>,
     /// Features whose latest call failed.
     failing: Mutex<HashSet<DecisionFeature>>,
+}
+
+type KeyDigest = [u8; 32];
+
+fn key_digest(key: &str) -> KeyDigest {
+    Sha256::digest(key.as_bytes()).into()
 }
 
 /// What a request judges: the state, then any images after it.
@@ -625,7 +637,7 @@ impl Decisions {
     /// endpoint means no engine, and every feature stays off.
     pub fn new(config: DecisionsConfig, state_dir: &StateDir) -> Result<Self, DecisionsError> {
         config.validate()?;
-        let (engine, key_source) = match &config.endpoint {
+        let (engine, key_source, built_key) = match &config.endpoint {
             Some(endpoint) => {
                 let api_key = endpoint_api_key(endpoint, state_dir)?;
                 let client = http_client(endpoint, api_key.as_ref().map(|key| key.value.as_str()))?
@@ -633,6 +645,8 @@ impl Decisions {
                 let cached = Arc::new(CachedDecisionEngine::new(client, CACHE_ENTRIES))
                     as Arc<dyn DecisionEngine>;
                 let source = api_key.as_ref().map(|key| key.source);
+                let built_key = (endpoint.protocol != DecisionProtocol::Copilot)
+                    .then(|| api_key.as_ref().map(|key| key_digest(&key.value)));
                 let engine = if endpoint.lent {
                     Arc::new(LentEngine::new(
                         endpoint.clone(),
@@ -642,9 +656,9 @@ impl Decisions {
                 } else {
                     cached
                 };
-                (Some(engine), source)
+                (Some(engine), source, built_key)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let questions = if engine.is_some()
             && (config.features.permission_advice != FeatureMode::Off
@@ -658,7 +672,7 @@ impl Decisions {
             config,
             state_dir,
             engine,
-            key_source,
+            (key_source, built_key),
             None,
             LedgerPurpose::Decision,
             questions,
@@ -679,7 +693,7 @@ impl Decisions {
             config,
             state_dir,
             engine,
-            None,
+            (None, None),
             None,
             LedgerPurpose::Decision,
             Self::permission_questions()?,
@@ -692,7 +706,7 @@ impl Decisions {
         config: DecisionsConfig,
         state_dir: &StateDir,
         engine: Option<Arc<dyn DecisionEngine>>,
-        key_source: Option<KeySource>,
+        (key_source, built_key): (Option<KeySource>, Option<Option<KeyDigest>>),
         session: Option<SessionId>,
         purpose: LedgerPurpose,
         permission_questions: QuestionSet,
@@ -702,6 +716,7 @@ impl Decisions {
             config,
             engine,
             key_source,
+            built_key,
             session,
             purpose,
             state_dir: state_dir.clone(),
@@ -734,6 +749,22 @@ impl Decisions {
             .map_or("", |endpoint| endpoint.model.as_str())
     }
 
+    fn key(&self) -> (Option<KeySource>, Option<Option<KeyDigest>>) {
+        (self.0.key_source, self.0.built_key)
+    }
+
+    /// Whether the active endpoint's key reads otherwise now than when the
+    /// engine was built, such as once the hub lends another.
+    fn key_changed(&self) -> bool {
+        let (Some(built), Some(endpoint)) = (self.0.built_key, self.endpoint()) else {
+            return false;
+        };
+        let now = endpoint_api_key(endpoint, &self.0.state_dir)
+            .ok()
+            .map(|key| key.map(|key| key_digest(&key.value)));
+        now != Some(built)
+    }
+
     /// A service of its own for one session: health, taint and caches start
     /// fresh, and every row it logs carries `session`.
     pub fn for_session(&self, session: SessionId) -> Self {
@@ -741,7 +772,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.0.key_source,
+            self.key(),
             Some(session),
             self.0.purpose,
             self.0.permission_questions.clone(),
@@ -757,7 +788,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.0.key_source,
+            self.key(),
             self.0.session,
             self.0.purpose,
             self.0.permission_questions.clone(),
@@ -772,7 +803,7 @@ impl Decisions {
             self.0.config.clone(),
             &self.0.state_dir,
             self.0.engine.clone(),
-            self.0.key_source,
+            self.key(),
             None,
             LedgerPurpose::App,
             self.0.permission_questions.clone(),

@@ -1,4 +1,4 @@
-Caudra is the complete coding agent: steerable subagents, built-in token savings, a workbench, and a history you can revert, designed together in one native terminal binary. It coordinates models, tools, plugins, and subagents while keeping execution visible and under user control. Caudra is an independent fork at `github.com/caudra/caudra`; the hard-break release line starts at `0.1.0`.
+Caudra is an agent harness and meta harness for developers, knowledge workers, and agents: steerable subagents, built-in token savings, a workbench, and a history you can revert, plus a web workspace, a phone app, linked machines, and agents that hand each other work, designed together in one native binary. It coordinates models, tools, plugins, and subagents while keeping execution visible and under user control. Caudra is an independent fork at `github.com/caudra/caudra`; the hard-break release line starts at `0.1.0`.
 
 ## Code guidelines
 
@@ -175,7 +175,7 @@ User-authored TOML configs upgrade themselves like `caudra.db` does (`caudra-con
 
 The website is maintained separately and consumes the canonical docs from this repository. Docs generation and a raw `cargo build` require no JavaScript tooling or website build. Only the `web-ui` cargo feature needs bun, and Make targets turn it on (`WEB_UI=0` opts out): `caudra-serve/build.rs` runs `bun install --frozen-lockfile` and `bun run build` in `caudra-serve/web`, unless `CAUDRA_WEB_UI_DIST` names a dist that `scripts/web-ui-stamp.py` stamped from the same sources (`caudra-serve/src/stamp.rs`). CI runs bun only in the `web-assets` job and hands the dist to every other job as an artifact. Nix builds it from a fixed-output derivation (`webUiDepsHash` in `flake.nix`). Never commit `web/dist`. `make web` builds and tests the frontend, and `make web-dev` serves it with hot reload against a running debug `caudra serve` (`CAUDRA_SERVE_URL` picks another).
 
-Canonical user docs live in `docs/content/*.md`, with YAML titles/descriptions and shared ordering in `docs/navigation.json`. Native builds and offline docs read these checked-in sources directly and must never depend on network access.
+Canonical user docs live in `docs/content/*.md`, with YAML titles/descriptions and shared ordering in `docs/navigation.json`. A large page splits into subpages under `docs/content/<page>/`, one level deep, as `docs/AGENTS.md` describes. Native builds and offline docs read these checked-in sources directly and must never depend on network access.
 
 Canonical site and installer origin: `https://caudra.ai`. Configuration examples: `https://caudra.ai/docs/reference-configs/`.
 

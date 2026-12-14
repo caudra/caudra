@@ -472,7 +472,7 @@ fn write_snapshots_section(out: &mut String) {
         "A change record that would cover more than `max_files` files or `max_bytes_mb` of \
          file data is refused, and its call runs without a record. A file over \
          `max_file_bytes_mb` is left unrecorded. Values above the store's limits are lowered \
-         to them, and zero is rejected. See [Sessions](/docs/sessions/#limits) for what a \
+         to them, and zero is rejected. See [Sessions](/docs/sessions/revert/#limits) for what a \
          record covers.\n"
     )
     .unwrap();
@@ -594,10 +594,10 @@ fn write_serve_section(out: &mut String) {
 fn write_link_section(out: &mut String) {
     write_section(out, "[link]", LinkConfig::FIELDS);
     out.push_str(
-        "This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) \
+        "This table chooses the hubs a [linked](/docs/serve/nodes/) \
          process links to. Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
-         one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do \
+         one. The machine's [link limits](/docs/serve/nodes/#link-limits) set what a hub may do \
          here, and the hub that manages the machine changes them.\n\n\
          ```toml\n\
          [link]\n\
@@ -645,7 +645,7 @@ fn write_memory_section(out: &mut String) {
     out.push_str(
         "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
          `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the \
-         `default` [shared memory collection](/docs/memory/#global-memory).\n\n\
+         `default` [shared memory collection](/docs/memory/global/).\n\n\
          ```toml\n\
          [memory]\n\
          index = true\n\
@@ -914,7 +914,7 @@ fn write_decisions_section(out: &mut String) {
          `browser_timeout_ms` (default {browser_timeout_ms} ms), since a step can carry screenshots.\n\n\
          Redaction is best effort. Decision context can include commands, task text, tool output, \
          and candidate descriptions. Review what you send and any exports before sharing them. \
-         See [decision advice and logging](/docs/permissions/#decision-engine-advice).\n\n\
+         See [decision advice and logging](/docs/permissions/auto-mode/#decision-engine-advice).\n\n\
          #### `decisions.features`\n\n\
          `off` disables the feature. `shadow` collects predictions without applying them. \
          `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior \
@@ -1065,7 +1065,7 @@ const CONFIG_FILES_INTRO: &str = "## Config files\n\n\
     |------|-------|-------|-----------------------|-----------|\n";
 const CONFIG_FILES_COMMANDS: &str = "\n`caudra config files` lists where each file lives on your \
     machine and whether it is there. `caudra config example FILE` prints the reference of a TOML \
-    file, such as `caudra config example mcp`. See [`caudra config`](/docs/cli/#caudra-config).\n";
+    file, such as `caudra config example mcp`. See [`caudra config`](/docs/cli/subcommands/#caudra-config).\n";
 
 const ENVIRONMENT_SECTION: &str = r#"## Environment variables
 
@@ -1111,7 +1111,7 @@ const HOT_RELOAD_SECTION: &str = r#"## Hot reload
 
 While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`.
 
-`caudra serve`, `caudra node`, `caudra acp`, and headless runs watch only skills, system prompt profiles, and custom commands. They watch your personal directories, such as `~/.config/caudra/skills/`, and the copies a [hub library](/docs/skills/#hub-library) gave the machine, which the terminal UI watches too. An edit there applies as the table below says, and an ACP client gets a new `available_commands_update`. These processes read other config files once, at startup, except for changes made from the web UI's [node pages](/docs/serve/#manage-a-node).
+`caudra serve`, `caudra node`, `caudra acp`, and headless runs watch only skills, system prompt profiles, and custom commands. They watch your personal directories, such as `~/.config/caudra/skills/`, and the copies a [hub library](/docs/skills/#hub-library) gave the machine, which the terminal UI watches too. An edit there applies as the table below says, and an ACP client gets a new `available_commands_update`. These processes read other config files once, at startup, except for changes made from the web UI's [node pages](/docs/serve/nodes/#manage-a-node).
 
 A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
 
@@ -1120,7 +1120,7 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 | `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), [`plugins.skill.emil`](/docs/skills/#emil), and [`plugins.skill.knowledge_work`](/docs/skills/#knowledge-work) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
-| `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
+| `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. Running sessions also follow a change of the active decision endpoint made elsewhere, such as in the web UI, with `caudra decisions`, or in another terminal, and a change of what the managing hub lends or of its key. |
 | `decisions/permission.json` | At once. See [Question overrides](#question-overrides). |
 | Skills | At once. |
 | System prompt profiles | From the next turn. |
@@ -1153,7 +1153,7 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 
 It also rebuilds at moments you choose, where the cached conversation can still be warm:
 
-- a [conversation revert](/docs/sessions/#conversation-revert), which moves the conversation back to an earlier message
+- a [conversation revert](/docs/sessions/revert/#conversation-revert), which moves the conversation back to an earlier message
 - `/cd`, which loads the instruction files and memory of the new directory
 - `/reload`, which applies everything at once
 
@@ -1178,7 +1178,7 @@ An edit that fails to load keeps the last valid version in force, and the footer
 
 ### Project files that grant access
 
-The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
+The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/rules/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
 
 ### Examples
 
@@ -1412,7 +1412,7 @@ Settings go in `caudra.toml`. It has two places, and both are optional:
 
 When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental Lua setting](#experimental-features), which applies at startup.
 
-In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
+In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/node-settings/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
 
 Settings apply in this order, and each layer overrides the ones before it:
 
@@ -1461,7 +1461,7 @@ max_file_size_mb = 4
 
 All fields are optional. A file starts with `version = {version}`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
-For every setting in one file, with its type, default, and description, see [Reference configs]({reference}) or run [`caudra config example`](/docs/cli/#caudra-config).
+For every setting in one file, with its type, default, and description, see [Reference configs]({reference}) or run [`caudra config example`](/docs/cli/subcommands/#caudra-config).
 
 `provider.allowed_models` is a list of glob patterns for qualified `provider/model-id` specs. `*` also matches `/`, so `opencode/*` includes nested model IDs. When the list is empty or omitted, every model is allowed. `provider.excluded_models` removes matching models after that, so exclusions always win. A project list replaces the matching global list. Omit it to inherit, or use `[]` to clear it. The policy applies to selectors, CLI and API model changes, delegation, and `caudra models`.
 ",

@@ -11,8 +11,8 @@ Please keep the details out of public issues and pull requests until a fix is re
 
 ## What to include
 
-- The Caudra version (`caudra --version`), your operating system, and your terminal.
-- What an attacker gains, and what they need first, such as a repository you open or a web page the agent fetches.
+- The Caudra version (`caudra --version`), your operating system, and your terminal, browser, or phone.
+- What an attacker gains, and what they need first, such as a repository you open, a web page the agent fetches, or network access to `caudra serve`.
 - Steps to reproduce it, ideally with a small proof of concept.
 - Whether the problem is already public anywhere.
 

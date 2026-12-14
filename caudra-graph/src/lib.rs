@@ -1,4 +1,4 @@
-//! Graph documents: the `.cgraph` file format (`adr/graph-documents.md` §3 to §6).
+//! Graph documents: the `.cgraph` file format.
 //!
 //! A file is JSON Lines: a manifest, then one record per line. [`Document::parse`] reads it
 //! leniently in layout and strictly in content, and [`Document::to_canonical`] writes the one

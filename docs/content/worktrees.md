@@ -13,7 +13,7 @@ Caudra identifies a repository by its git common directory, the `.git` directory
 
 Checkouts of one repository share memory notes and plan documents. Both live under the main checkout's [project state directory](/docs/configuration/#directory-layout). Trust in project config carries over when the content is identical, as described in [Trust across checkouts](#trust-across-checkouts).
 
-Each checkout keeps its own sessions, [scratch directory](/docs/configuration/#directory-layout) and stored permission rules. A rule can hold absolute paths, so it stays with the checkout where you granted it. To move rules deliberately, use [`caudra permissions rebind`](/docs/cli/#caudra-permissions).
+Each checkout keeps its own sessions, [scratch directory](/docs/configuration/#directory-layout) and stored permission rules. A rule can hold absolute paths, so it stays with the checkout where you granted it. To move rules deliberately, use [`caudra permissions rebind`](/docs/cli/permissions/).
 
 A worktree may have notes and plans of its own from an older Caudra release. The first time Caudra starts in that worktree, it copies them into the shared directory. Nothing is overwritten or deleted. A name that is already taken by different content is kept beside it as `<name>.from-<branch>`.
 
@@ -60,7 +60,7 @@ Inside Orca, Orca creates the worktree and lists it in its sidebar. Orca needs a
 
 The new pane runs the same Caudra executable. If an upgrade replaced it while Caudra was running, the pane runs the replacement at that path. If neither file remains, the pane runs `caudra` from `PATH`.
 
-An agent can also run `git worktree add` in its shell. Caudra records which session added the worktree, and the [web UI](/docs/serve/#projects-and-worktrees) lists the worktree under the checkout where that session worked when it added it.
+An agent can also run `git worktree add` in its shell. Caudra records which session added the worktree, and the [web UI](/docs/serve/projects/) lists the worktree under the checkout where that session worked when it added it.
 
 ## Closing a worktree
 

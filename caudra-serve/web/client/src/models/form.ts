@@ -28,6 +28,19 @@ export const LAPSED_NOTICES: Record<Lapsed["reason"], (name: string) => string> 
   missing: (name) => `Off: ${name} is chosen, but neither this node nor its hub defines it any more. Choose another model, or Off.`,
   name_taken: (name) => `Off: ${name} was chosen from the hub, but this node now has a model of its own named ${name}, so it uses neither. Choose one, or Off.`,
 }
+/** Whether the node can use `endpoint`, one the hub lends, as soon as it is chosen. */
+export const usableLent = (endpoint: Endpoint) => endpoint.source === "hub" && endpoint.problem === null && endpoint.key !== "lease_ended"
+/** The lent models a class offers while none is chosen for it. */
+export const lentOffers = (reply: ClassReply) => (reply.active === null ? reply.endpoints.filter(usableLent) : [])
+/** The model a class uses now, or null while it is off. */
+export const inUse = (reply: ClassReply) => (reply.lapsed === undefined ? reply.active : null)
+export const LENT_OFFERS: Record<ModelClass, string> = {
+  decisions: "The hub lends a decision model this node can use. The decision engine stays off until you choose one.",
+  embeddings: "The hub lends an embedding model this node can use. Nothing turns text into vectors until you choose one.",
+}
+export const lentUseLabel = (name: string) => `Use ${name}`
+export const switchOffer = (current: string, name: string) => `The hub now lends ${name}. Switch from ${current} to ${name}?`
+export const keepLabel = (current: string) => `Keep ${current}`
 export const SAVED = "Saved."
 export const NOW_IN_USE = "Now in use."
 export const TURNED_OFF = "Turned off."

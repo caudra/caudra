@@ -129,18 +129,6 @@ fn switch_decisions(
     Decisions::new(shared.clone().with_endpoint(endpoint), state_dir)
 }
 
-/// A fresh engine for `config`, or `None` when `current` already runs it and nothing asks
-/// to `reread` what the engine loads on its own, such as the permission question override.
-pub(crate) fn rebuilt_decisions(
-    current: Option<&Decisions>,
-    config: DecisionsConfig,
-    reread: bool,
-    state_dir: &StateDir,
-) -> Option<Result<Decisions, DecisionsError>> {
-    let running = current.map_or(&*UNCONFIGURED, Decisions::config);
-    (reread || *running != config).then(|| Decisions::new(config, state_dir))
-}
-
 /// The mode after `current` among `modes`, wrapping; the first when `current` is not one.
 fn next_mode(modes: &[FeatureMode], current: &FeatureMode) -> FeatureMode {
     let next = modes
@@ -168,7 +156,8 @@ pub(crate) fn feature_saved(
     }
 }
 
-fn switched(decisions: &Decisions) -> String {
+/// What the footer says once every session switched to `decisions`.
+pub(crate) fn switched(decisions: &Decisions) -> String {
     decisions.endpoint().map_or_else(
         || DECISIONS_OFF.to_owned(),
         |endpoint| format!("Decisions: {} · {}", endpoint.name, endpoint.model),
@@ -240,15 +229,9 @@ impl App {
         }
     }
 
-    /// Screens with `decisions` from now on. What this session already
-    /// flagged or could not screen still tightens it, so a rebuilt engine
-    /// never loosens what the session may do.
+    /// Screens with `decisions` from now on, as [`Decisions::adopt_into`] does.
     pub(crate) fn adopt_decisions(&self, decisions: &Decisions) {
-        let adopted = decisions.for_session(self.state.session.id);
-        if let Some(current) = self.permissions.decisions() {
-            adopted.inherit_taint(&current.taint());
-        }
-        self.permissions.set_decisions(Some(adopted));
+        decisions.adopt_into(&self.permissions, self.state.session.id);
     }
 
     /// Decisions from here on get a row in every chat, or none.
@@ -448,12 +431,13 @@ fn read_scopes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
     use arc_swap::ArcSwapOption;
     use async_trait::async_trait;
+    use caudra_agent::decisions::follow::rebuilt_decisions;
     use caudra_agent::decisions::{DecisionContext, PermissionPurpose, Taint};
     use caudra_config::decisions::{
         DecisionEndpoint, DecisionEndpointDef, DecisionFeatures, DecisionProtocol,
@@ -492,7 +476,7 @@ mod tests {
     const QUESTION_SET_VERSION: &str = "1";
     const QUESTION: &str = "destructive";
     const QUESTION_TYPE: &str = "noul";
-    const MODEL: &str = "test-decision-model";
+    pub(crate) const MODEL: &str = "test-decision-model";
     const MODE: &str = "shadow";
     const LATENCY_MS: u64 = 5;
     const RETENTION_DAYS: u64 = 30;
@@ -893,11 +877,11 @@ mod tests {
         );
     }
 
-    const LENDER: &str = "hub-fingerprint";
-    const LENT_ENDPOINT: &str = "hub-judge";
+    pub(crate) const LENDER: &str = "hub-fingerprint";
+    pub(crate) const LENT_ENDPOINT: &str = "hub-judge";
 
     /// A hub that lends one keyless decision endpoint and no provider account.
-    struct LendingHub;
+    pub(crate) struct LendingHub;
 
     impl HubLeases for LendingHub {
         fn assigned(&self) -> Vec<HubAssignment> {

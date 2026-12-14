@@ -1824,7 +1824,7 @@ version = 14
 
 ## permissions.toml
 
-[`permissions.toml`](/docs/permissions/#toml-policy) holds permission rules for tools and MCP servers. Download this reference as [permissions.example.toml](/docs/permissions.example.toml).
+[`permissions.toml`](/docs/permissions/rules/#toml-policy) holds permission rules for tools and MCP servers. Download this reference as [permissions.example.toml](/docs/permissions.example.toml).
 
 ```toml
 # Every permissions.toml setting. Each one is commented out, so this file
@@ -1846,7 +1846,7 @@ version = 14
 # A file that is unreadable, malformed, or newer than this build fails closed:
 # Caudra denies tool calls until you fix it.
 #
-# Full reference: https://caudra.ai/docs/permissions/#toml-policy
+# Full reference: https://caudra.ai/docs/permissions/rules/#toml-policy
 
 version = 4
 

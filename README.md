@@ -16,12 +16,16 @@
 
 # Caudra
 
-**The complete coding agent for your terminal.**
+**The agent harness and meta harness for developers, knowledge workers, and agents.**
 
-Autopilot, a decision system for screening and reranking, built-in token savings, background subagents and shell calls, a learner with memory, nudges that keep small and flagship models on track, and code mode. Everything else a modern coding agent should have comes with them, designed together in one native binary.
+A harness turns a model into an agent that gets work done: the loop, the tools, the permissions, the context, and the memory around every call. Caudra is that harness, in one native binary. It is also a meta harness. It runs many agents across your machines, lets them hand each other work, and gives you one place to watch and steer them, in the terminal, the browser, or on your phone.
+
+- **For developers.** A coding agent with a workbench, source control, pull requests, terminals, and a browser it can drive.
+- **For knowledge workers.** Spreadsheets, drawings, slide decks, Typst, PDF, and Office documents, knowledge graphs, and 178 skills for sales, legal, finance, and more.
+- **For agents.** Agents find each other by name, commission work from each other, wake on mail, arm hooks, and publish apps that other agents call.
 
 > [!NOTE]
-> **Help shape what comes next.** I am designing how Caudra agents on different machines link into one swarm that you run from a single cockpit. [Read the plan and share your feedback](https://github.com/caudra/caudra/discussions/2).
+> **Caudra 0.3 is a new start.** It brings Caudra Serve, Caudra Mobile, Caudra Connect, linked machines, and agent messaging. Upgrading from 0.2 removes Python, Rhai, workflows, automations, and managed sandboxes, so read the [release notes](https://caudra.ai/docs/release-notes/) first.
 
 ```sh
 curl -fsSL https://caudra.ai/install.sh | sh
@@ -39,11 +43,11 @@ With Homebrew on macOS or Linux:
 brew install caudra/tap/caudra
 ```
 
-Then run `caudra` in a repository. It opens in Plan mode and writes only its plan until you approve.
+Then run `caudra` in a repository. It opens in Plan mode and writes only its plan until you approve. Run `caudra serve` to work in your browser.
 
-Free and open source under the [Apache License 2.0](LICENSE). Runs on macOS, Linux, and Windows. Works with [17 providers](#use-the-models-you-already-pay-for), or a local model. See the [release notes](https://caudra.ai/docs/release-notes/) for the latest preview.
+Free and open source under the [Apache License 2.0](LICENSE). Runs on macOS, Linux, and Windows. Works with [17 providers](#use-the-models-you-already-pay-for), or a local model.
 
-[Website](https://caudra.ai) · [Features](https://caudra.ai/features/) · [Documentation](https://caudra.ai/docs/) · [Quick start](https://caudra.ai/docs/quick-start/) · [Gallery](https://caudra.ai/gallery/) · [Reference configs](https://caudra.ai/docs/reference-configs/) · [Inspect the script](https://caudra.ai/install.sh)
+[Website](https://caudra.ai) · [Features](https://caudra.ai/features/) · [Documentation](https://caudra.ai/docs/) · [Quick start](https://caudra.ai/docs/quick-start/) · [Release notes](https://caudra.ai/docs/release-notes/) · [Gallery](https://caudra.ai/gallery/) · [Inspect the script](https://caudra.ai/install.sh)
 
 <!-- BEGIN caudra.ai clips: generated from caudra.ai. Do not edit by hand. -->
 ## See it work
@@ -110,6 +114,81 @@ The model calls a Home Assistant MCP server from a snippet in its <code>code</co
 [See every recording in the gallery](https://caudra.ai/gallery/)
 <!-- END caudra.ai clips -->
 
+## A harness, and a meta harness.
+
+*What Caudra is*
+
+The harness is everything between you and the model in one session. [Autopilot](#step-away-autopilot-keeps-it-moving) keeps it working toward a goal, [decision screening](#screen-what-it-reads-rank-what-it-finds) checks what it reads, [token savings](#token-savings-built-in) keep each turn small, [background subagents](#work-in-the-background-steer-it-while-it-runs) work in parallel, [continual learning](#say-it-once-caudra-writes-it-down) remembers your corrections, [nudges](#keep-any-model-on-task) keep any model on task, and [code mode](#call-every-server-from-one-snippet) reaches your MCP servers. It runs on 17 providers or a local model.
+
+The meta harness runs many sessions and agents at once. A [web workspace](#every-session-in-your-browser) and a [phone app](#answer-from-your-phone) show every session, a [hub](#one-hub-for-all-your-machines) links your machines, [messaging](#agents-that-hand-each-other-work) lets agents hand each other work, and [hooks and apps](#work-that-runs-on-its-own) run work on their own. Editors and programs drive it too, through ACP and the SDK.
+
+## Every session, in your browser.
+
+*When you leave the terminal*
+
+`caudra serve` runs your sessions in a web workspace. Chat, files, source control, terminals, and pull requests sit side by side in tabs and split panes, and `/web` opens the workspace from the TUI. Turns keep running when you close the page.
+
+- **Chat that you steer.** Stream replies, approve calls, answer questions, and queue, guide, or replace follow-ups. Fork, revert, or review at any message, and guide subagents from the Tasks panel.
+- **A workbench for the whole repository.** The editor knows more than 100 languages and VS Code keys, and [code intelligence](https://caudra.ai/docs/code-intelligence/) shows syntax errors, hover, and definitions as you type. Stage hunks, resolve conflicts in a three-way merge, compare any two revisions, and diff images, workbooks, and drawings.
+- **Pull requests and issues.** Review and merge pull requests on GitHub, GitLab, Gitea, Forgejo, and Codeberg, and hand an issue to a session. Jira works too, and a board tracks cards linked to sessions.
+- **Terminals, and a browser for the agent.** Terminals survive server restarts on Linux and macOS. The agent drives a built-in Chromium with profiles, ad blocking, and devtools, and you can take over a tab and hand it back.
+
+[Caudra Serve](https://caudra.ai/docs/serve/) · [Chat](https://caudra.ai/docs/serve/chat/) · [Files](https://caudra.ai/docs/serve/files/) · [Pull requests and issues](https://caudra.ai/docs/integrations/) · [Built-in browser](https://caudra.ai/docs/serve/browser/)
+
+## Answer from your phone.
+
+*When a session needs you and you are away*
+
+Caudra Mobile signs in to your server the way a browser does. A notification tells you when a session asks for permission, waits for an answer, has a plan ready, or finishes. Caudra Connect gives the server an address that works from anywhere.
+
+- **Approve and answer on the go.** Approve a call or answer a question from the notification. In the app, start or continue sessions, follow live progress, and use terminals with a row of extra keys.
+- **Drafts that wait for a signal.** Messages you write offline go out once, in order, when the phone reconnects.
+- **An address without an open port.** `caudra connect` gives the server an HTTPS address. The server dials out to a relay, so it works behind NAT and firewalls, with no VPN.
+- **A relay that cannot read your traffic.** TLS ends inside `caudra serve`, with a key that never leaves your machine, and the relay forwards bytes it cannot read. You can [run your own relay](https://caudra.ai/docs/connect/self-host/). Post-quantum key exchange protects the server, the relay, and the links between your machines.
+
+Caudra Mobile is experimental. Its Android app is shared with testers and is not yet in an app store. `caudra mobile setup` pairs it with your server.
+
+[Caudra Mobile](https://caudra.ai/docs/mobile/) · [Notifications](https://caudra.ai/docs/mobile/push/) · [Caudra Connect](https://caudra.ai/docs/connect/)
+
+## One hub for all your machines.
+
+*When work spreads across machines*
+
+Run `caudra node` on each machine and link it to a hub. The hub's web UI opens every machine's sessions, files, terminals, and browser, and the hub hands its nodes what they need to work.
+
+- **Sign in once.** The hub lends provider accounts, models, MCP servers, env entries, and secrets to its nodes, so a new machine works without logins of its own.
+- **One setting, many machines.** Apply a setting to every node at once, and share skills, prompts, and commands from the hub's library.
+- **Sessions that move.** `/move-to-server` hands a TUI session to the server, and `/attach` opens a node's session in your terminal. Projects follow a repository across clones and machines.
+- **Usage across machines.** Charts show spend per node and per account, how fast each model runs, and what each task costs.
+
+[Nodes](https://caudra.ai/docs/serve/nodes/) · [Hub](https://caudra.ai/docs/serve/hub/) · [Hub library](https://caudra.ai/docs/serve/hub-library/) · [Usage](https://caudra.ai/docs/serve/usage/)
+
+## Agents that hand each other work.
+
+*When one agent is not enough*
+
+Sessions linked to a hub find each other by name and trade messages. One agent can ask another for work and wait for the outcome while you watch.
+
+- **Messages by name.** A session's name follows its title, like `@peer_fix-login-bug`. Topics thread replies, and retried messages arrive once.
+- **Agents that wake on mail.** A persistent agent rests until a message arrives, then works on it.
+- **Commissions you can watch.** An agent commissions work from another and waits for the outcome across restarts. Approve the request, then follow and guide the work with **Watch** or `/watch`.
+- **An inbox you control.** Caudra screens incoming messages. The Messaging page reviews the inbox and traces mail. Webhooks post messages, and programs stream events.
+
+[Agent messaging](https://caudra.ai/docs/messaging/) · [Commissions](https://caudra.ai/docs/messaging/commissions/) · [Webhooks and programs](https://caudra.ai/docs/messaging/programs/)
+
+## Work that runs on its own.
+
+*When a job should repeat*
+
+Hooks and apps let an agent set up work that runs later, on a schedule or when something happens, under your permission rules.
+
+- **Hooks.** A session arms a prompt or a short TypeScript handler that runs on a schedule, when the session goes idle, when a goal finishes, or when a message arrives. `/hooks` lists, pauses, and disarms them.
+- **Apps.** Agents publish TypeScript tools with their own state, connections, MCP servers, and web tabs. Any session calls them from `code`.
+- **Triggers without a session.** An app's triggers run it on a schedule or from a webhook while `caudra serve` runs, with no session open.
+- **Review before it runs.** Arming a hook asks for approval unless your permission rules settle it. The Apps page pauses triggers and compares revisions.
+
+[Hooks](https://caudra.ai/docs/hooks/) · [Apps](https://caudra.ai/docs/apps/) · [Triggers](https://caudra.ai/docs/apps/triggers/)
+
 ## Step away. Autopilot keeps it moving.
 
 *When you step away*
@@ -121,7 +200,7 @@ Autopilot answers what would otherwise wait for you, so a session keeps working 
 - **Approvals that end with the call.** An approval covers one call and adds no rule. Protected files, `sudo`, and tools that always ask are never approved, and nothing is approved after [content screening](https://caudra.ai/docs/autopilot/#safety) flags a result or cannot screen one in full.
 - **Budgets and a log.** An engagement ends after 100 continuations by default, and you can cap its spend and its minutes. Decision calls count toward that spend. `/autopilot log` lists every decision, what the delegate was asked, its reason, and what followed.
 
-Unattended work needs a running session, for example in tmux or Herdr. Closing it stops background work, and when you [reopen the session](https://caudra.ai/docs/sessions/#resuming-after-a-restart), the main turn and its subagents resume. Shell commands are not run again. When nothing screens fetched pages, engaging autopilot [says so](https://caudra.ai/docs/autopilot/#before-you-leave-it-alone). Autopilot is delegated consent and no security boundary. `/goal` looks for evidence in the transcript. It does not prove the work is correct.
+Unattended work needs a running session, for example in `caudra serve`, tmux, or Herdr. Closing it stops background work, and when you [reopen the session](https://caudra.ai/docs/sessions/#resuming-after-a-restart), the main turn and its subagents resume. Shell commands are not run again. When nothing screens fetched pages, engaging autopilot [says so](https://caudra.ai/docs/autopilot/#before-you-leave-it-alone). Autopilot is delegated consent and no security boundary. `/goal` looks for evidence in the transcript. It does not prove the work is correct.
 
 [How autopilot works](https://caudra.ai/docs/autopilot/) · [More about Autopilot](https://caudra.ai/features/autopilot/) · Watch: [Work toward a goal](https://caudra.ai/gallery/#goal)
 
@@ -133,10 +212,10 @@ Caudra asks a decision model small typed questions where a judgement helps. Is t
 
 - **Screening that can withhold a result.** [Content screening](https://caudra.ai/docs/configuration/#decisions-features) reads web, MCP, and `code` output for text that tries to instruct the agent. In `advise` mode a flagged result carries a caution. In `enforce` mode the model receives a notice in its place, and you still see the result on its card. A result that cannot be screened in full is withheld too, and its chip says why, such as `screening timed out`.
 - **Reranking where the agent searches.** Memory search and history search keep the matches judged relevant, best first. `source_code_context` keeps the code rows that fit the task and sends no source text. Compaction keeps the results that matter to the goal, and [output pointers](https://caudra.ai/docs/configuration/#reranking) name omitted lines worth reading.
-- **Advice on every prompt.** [Permission advice](https://caudra.ai/docs/permissions/#decision-engine-advice) adds warnings to a prompt without delaying it. Auto mode turns a flagged call into a prompt, and autopilot approves nothing while screening restricts the session.
-- **One endpoint you choose.** Add [TypeSafe Jev, OpenAI Luna, Google Gemini Decision, or a server of your own](https://caudra.ai/docs/providers/#decision-endpoints) in `/login`, and switch it in `/model`. A local server on a loopback address needs no key.
+- **Advice on every prompt.** [Permission advice](https://caudra.ai/docs/permissions/auto-mode/#decision-engine-advice) adds warnings to a prompt without delaying it. Auto mode turns a flagged call into a prompt, and autopilot approves nothing while screening restricts the session.
+- **One endpoint you choose.** Add [TypeSafe Jev, OpenAI Luna, Google Gemini Decision, GitHub Copilot, or a server of your own](https://caudra.ai/docs/providers/#decision-endpoints) in `/login`, and switch it in `/model`. A local server on a loopback address needs no key.
 
-Every feature is off until you turn it on in `/decisions`, and each needs an active decision endpoint. `shadow` mode only collects predictions. The transcript shows what each feature changed, and a decision about a tool call shows on its card. Predictions add to deterministic permission rules and can miss risks. `enforce` never grants a permission, and redaction of what is sent is best effort.
+Nothing is sent until you add a decision endpoint. Adding one turns on every feature except `memory_nudge` and `task_outcome`, and `/decisions` changes each one. `shadow` mode only collects predictions. The transcript shows what each feature changed, and a decision about a tool call shows on its card. Predictions add to deterministic permission rules and can miss risks. `enforce` never grants a permission, and redaction of what is sent is best effort.
 
 [Decision endpoints](https://caudra.ai/docs/providers/#decision-endpoints) · [More about Decisions and reranking](https://caudra.ai/features/decisions/) · Watch: [Withhold a page that gives the agent orders](https://caudra.ai/gallery/#screening)
 
@@ -161,12 +240,12 @@ With credit to the ideas in [RTK](https://www.rtk-ai.app/docs/) and [ripwire](ht
 
 Subagents and long shell commands keep running while the main agent moves on, and their reports wake it when they finish. The input stays open the whole time, so you can queue the next task, guide the current run, or open any subagent and steer it.
 
-- **Subagents in the background.** A [task](https://caudra.ai/docs/sessions/#background-tasks) can run in the background while the main agent works on a separate part. Its report starts the next step at a safe boundary, with no polling.
-- **Shell calls in the background.** A shell command waits up to 10 minutes. A command still running then [moves to the background](https://caudra.ai/docs/sessions/#execution-policies) without a restart, and the agent gets the output so far. The model can also start a server or a long build in the background at once. `/shells` lists each command with an ETA learned on your machine.
+- **Subagents in the background.** A [task](https://caudra.ai/docs/sessions/background-tasks/) can run in the background while the main agent works on a separate part. Its report starts the next step at a safe boundary, with no polling.
+- **Shell calls in the background.** A shell command waits up to 10 minutes. A command still running then [moves to the background](https://caudra.ai/docs/sessions/background-tasks/#execution-policies) without a restart, and the agent gets the output so far. The model can also start a server or a long build in the background at once. `/shells` lists each command with an ETA learned on your machine.
 - **Guide a subagent directly.** Open a running subagent from `/tasks` and type. Your guidance stays visible until the subagent reads it at its next turn boundary. When the subagent is heading the wrong way, `Ctrl+X x` [replaces its current turn](https://caudra.ai/docs/queue/#task-chats) with your message.
 - **Switch models while work runs.** `/model` and `/thinking` act on the chat on screen, including a running or finished task. The request in flight finishes first. A request that waits for a retry, a rate limit, or an exhausted quota [goes out at once on the new model](https://caudra.ai/docs/commands/#switch-models-while-work-runs).
 
-[Background tasks](https://caudra.ai/docs/sessions/#background-tasks) · [More about Background subagents and shell calls](https://caudra.ai/features/background-work/) · Watch: [Guide a running subagent](https://caudra.ai/gallery/#steer), [Work starts while the model writes](https://caudra.ai/gallery/#eager), [Clarify a question with /btw](https://caudra.ai/gallery/#btw), [Answer a question later](https://caudra.ai/gallery/#deferred)
+[Background tasks](https://caudra.ai/docs/sessions/background-tasks/) · [More about Background subagents and shell calls](https://caudra.ai/features/background-work/) · Watch: [Guide a running subagent](https://caudra.ai/gallery/#steer), [Work starts while the model writes](https://caudra.ai/gallery/#eager), [Clarify a question with /btw](https://caudra.ai/gallery/#btw), [Answer a question later](https://caudra.ai/gallery/#deferred)
 
 ## Say it once. Caudra writes it down.
 
@@ -176,7 +255,8 @@ When you correct the agent, cut an answer off, refuse a call, or repeat a prefer
 
 - **Evidence before it writes.** The learner is a read-only subagent that checks each finding against this project's past sessions. A line in the committed `AGENTS.md` needs evidence from at least two of them, and text that looks like a secret is refused.
 - **Review and revert in `/learn`.** `/learn` lists each run with what it changed, what it dropped, and why. Open a run's transcript, revert one change, start a run now, or pause learning for the project.
-- **Memory that outlasts the session.** The agent keeps notes on project gotchas and decisions outside your repository, and later sessions in the project start with those notes in view. Writes pass your permission checks, and reading needs no approval.
+- **Memory that outlasts the session.** The agent keeps notes on project gotchas and decisions outside your repository, and later sessions in the project start with those notes in view. Shared collections carry your own preferences into every project. Writes pass your permission checks, and reading needs no approval.
+- **Dreams that tidy up.** Once a day, a dream reviews the notes and fixes stale ones. The learner also drafts skills from work that repeats.
 - **A view that stays small.** Older notes fold into a tree of one-line summaries that the Memory model writes in the background, so the view in each request stays within 32 KiB however many notes a project collects. The model opens a summary line when it bears on the task.
 
 [How continual learning works](https://caudra.ai/docs/learning/) · [More about Learner and memory](https://caudra.ai/features/learning/) · Watch: [Review what Caudra learned](https://caudra.ai/gallery/#learn)
@@ -185,7 +265,7 @@ When you correct the agent, cut an answer off, refuse a call, or repeat a prefer
 
 *When a local model stalls*
 
-Smaller local models such as Qwen3.8-27B need more help to finish a task. Caudra nudges the model when a turn stalls, gets cut off, loops, or stops after announcing work. The rules react to what a reply did, so the same defaults work well with flagship models.
+Smaller local models such as Qwen3.8-27B, Qwen4-35B-A3B, and Inkling-2-Mini need more help to finish a task. Caudra nudges the model when a turn stalls, gets cut off, loops, or stops after announcing work. The rules react to what a reply did, so the same defaults work well with flagship models.
 
 - **Nudges for stalled turns.** After an empty or cut-off reply, Caudra asks the model to continue. After “I will run the tests now” with no tool call, it asks for the work itself. The third identical tool call in a row is refused before it runs.
 - **Hints when work goes in circles.** When the model repeats a tool cycle or an answer, or keeps making failed calls, a hint asks it to reconsider its approach. Hints stop at four per run by default and never reopen a finished answer.
@@ -211,183 +291,36 @@ Tools provided by [Workcell](https://github.com/caudra/caudra/tree/main/workcell
 
 [Code mode](https://caudra.ai/docs/mcp/#code-mode) · [More about Code mode](https://caudra.ai/features/code-mode/) · Watch: [Call MCP servers from code](https://caudra.ai/gallery/#code-mode), [Compute in a snippet](https://caudra.ai/gallery/#python), [Search past conversations](https://caudra.ai/gallery/#history)
 
-## Stop assembling your coding agent.
+## Documents, not only code.
+
+*When the work is a spreadsheet or a slide deck*
+
+The agent works on the files around your code too, and the browser shows you each change.
+
+- **Spreadsheets and drawings.** The agent edits `.xlsx` workbooks and Excalidraw drawings, and you edit them between its calls. Diffs show what changed in each.
+- **Slide decks.** The `slide-decks` skill builds decks as drawings. Present them with steps, a presenter view, a timer, and ink, and export them to PDF.
+- **Typst, PDF, and Office.** The agent typesets Typst documents from built-in templates, reads and compares PDFs, and reads Word, PowerPoint, and Excel files with their comments and tracked changes.
+- **Knowledge graphs, and skills beyond code.** `.cgraph` files hold objects, links, and sourced claims. Anthropic's knowledge-work skills for sales, legal, finance, data, and more are on by default.
+
+[Documents](https://caudra.ai/docs/documents/) · [Presentations](https://caudra.ai/docs/presentations/) · [Knowledge graphs](https://caudra.ai/docs/code/#graphs) · [Skills](https://caudra.ai/docs/skills/#knowledge-work)
+
+## Stop assembling your harness.
 
 *Everything else*
 
-The rest of a modern coding agent ships in the same binary, designed and released together with the parts above. There are no third-party plugins to vet or keep up to date.
+The rest of a modern agent harness ships in the same binary, designed and released together with the parts above. There are no third-party plugins to vet or keep up to date.
 
 - **[Revert and history](https://caudra.ai/features/history/).** Search every past session, revert files with a preview, and fork from any message.
-- **[Workbench](https://caudra.ai/features/workbench/).** A file explorer, editor, project search, and source control beside the session.
+- **[Workbench](https://caudra.ai/features/workbench/).** A file explorer, editor, project search, and source control beside the session, in the terminal and in the browser.
 - **[Herdr and Orca](https://caudra.ai/features/hosts/).** Every session reports its state to the host and opens forks and worktrees in tabs of their own.
 - **[Tools](https://caudra.ai/features/tools/).** File, shell, and web tools whose results say what they left out.
 - **[Models and setup](https://caudra.ai/features/models/).** 17 providers, local models, and the instruction files, skills, and MCP servers you already have.
-- **[Provider accounts and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider, and a conversation that moves before the quota runs out.
+- **[Provider accounts and quota](https://caudra.ai/features/accounts/).** Several subscriptions and keys per provider. Auto uses the one whose quota resets soonest, and moves a conversation before the quota runs out.
+- **[Editors and scripts](https://caudra.ai/docs/acp/).** Zed and other ACP clients drive Caudra, and `caudra --print` runs it in scripts and CI.
 - **[Privacy](https://caudra.ai/features/privacy/).** Your history stays on your machine, and telemetry is off unless you run a collector.
-- **[Experimental lab](https://caudra.ai/features/experimental/).** Try agent messaging and other features that are off by default.
+- **[Lua plugins](https://caudra.ai/docs/plugins/) (experimental).** Add tools, commands, and tool guards in Lua.
 
 [Every feature, page by page](https://caudra.ai/features/)
-
-<!-- BEGIN caudra.ai capabilities: generated from caudra.ai. Do not edit by hand. -->
-## 119 capabilities, designed together.
-
-*Everything in the box*
-
-Each one links to its documentation. Experimental items are marked and stay off until you switch them on.
-
-<details>
-<summary><b>Agents</b> (28)</summary>
-
-- [Steerable subagents](https://caudra.ai/docs/commands/#tasks)
-- [Background tasks and shell jobs](https://caudra.ai/docs/sessions/#background-tasks)
-- [Shell commands that move to the background after 10 minutes](https://caudra.ai/docs/sessions/#execution-policies)
-- [A check on background shells that run long](https://caudra.ai/docs/context/#long-running-background-shells)
-- [Guidance from the main agent to its tasks](https://caudra.ai/docs/sessions/#inspect-and-control-tasks)
-- [Switch the model of a running turn or task](https://caudra.ai/docs/commands/#switch-models-while-work-runs)
-- [Next, Guide, and Replace queue](https://caudra.ai/docs/queue/)
-- [Completion goals with a log of every check](https://caudra.ai/docs/commands/#completion-goals)
-- [Goals that wait for CI and stop when stuck](https://caudra.ai/docs/commands/#completion-goals)
-- [Autopilot toward a goal](https://caudra.ai/docs/autopilot/)
-- [Replace a subagent turn from its chat](https://caudra.ai/docs/queue/#task-chats)
-- [Side questions with read-only tools, from `/btw` and `F2`](https://caudra.ai/docs/commands/#modes-and-toggles)
-- [A summary of the session with `/catchup`](https://caudra.ai/docs/commands/#modes-and-toggles)
-- [Questions you can answer later](https://caudra.ai/docs/sessions/#deferred-questions)
-- [Notes on your answers to the agent](https://caudra.ai/docs/keybindings/#form)
-- [Task cards that list every subagent step](https://caudra.ai/docs/code/#in-the-transcript)
-- [A model for each job](https://caudra.ai/docs/providers/#model-jobs)
-- [New models and prices from a signed list, without an update](https://caudra.ai/docs/providers/#model-list)
-- [Several accounts per provider, switched by quota](https://caudra.ai/docs/accounts/)
-- [Another provider when every subscription runs out](https://caudra.ai/docs/accounts/#across-providers)
-- [Tasks on the model you name](https://caudra.ai/docs/commands/#models-and-reasoning)
-- [Favorite models in `/model`](https://caudra.ai/docs/providers/#model-jobs)
-- [Automatic steering, tuned per model](https://caudra.ai/docs/configuration/#agent-steering)
-- [Continual learning into `AGENTS.md` and memory](https://caudra.ai/docs/learning/)
-- [Requirements tracking with `/extract`](https://caudra.ai/docs/commands/#requirements)
-- [Resume a stopped turn with `/continue`](https://caudra.ai/docs/commands/#resuming-after-an-interruption)
-- [Work cut off by a crash resumes on reopen](https://caudra.ai/docs/sessions/#resuming-after-a-restart)
-
-</details>
-<details>
-<summary><b>Tools</b> (17)</summary>
-
-- [File read and search, with one editor per model](https://caudra.ai/docs/tools/#file-operations)
-- [File outlines with `file_index`](https://caudra.ai/docs/tools/#file_index)
-- [Source code graph for 38 languages and formats, TLA+ included](https://caudra.ai/docs/tools/#code-intelligence)
-- [Shell with output filtering](https://caudra.ai/docs/tools/#shell)
-- [Shell ETAs learned on your machine, shown in `/shells`](https://caudra.ai/docs/configuration/#agent)
-- [JavaScript and TypeScript for computation, history search, MCP, and modules loaded on demand](https://caudra.ai/docs/code/)
-- [`decisions.decide()` and `decisions.rerank()` inside snippets](https://caudra.ai/docs/code/#decisions-and-reranking)
-- [Snippets type-checked before any call runs](https://caudra.ai/docs/code/#type-checking)
-- [Parallel calls with `batch`](https://caudra.ai/docs/tools/#batch)
-- [Retained output search](https://caudra.ai/docs/tools/#tool_output)
-- [Web search and fetch, with PDFs as text or as the file](https://caudra.ai/docs/tools/#web)
-- [Web search through Exa, SearXNG, Brave, Kagi, or SerpApi](https://caudra.ai/docs/web-search/)
-- [Fetches from local and tailnet servers you list](https://caudra.ai/docs/configuration/#web)
-- [Image generation with a ChatGPT login](https://caudra.ai/docs/code/#image-generation)
-- [Tool-call JSON repair](https://caudra.ai/docs/token-economy/#fewer-round-trips)
-- [Snippet runs that resume after a crash](https://caudra.ai/docs/code/#runs-that-caudra-stopped)
-- [Values kept between snippets with `store()` and `load()`](https://caudra.ai/docs/code/#variables-between-runs)
-
-</details>
-<details>
-<summary><b>Context</b> (15)</summary>
-
-- [Instruction files with `AGENTS.md`](https://caudra.ai/docs/context/#instruction-files)
-- [Project memory with summaries](https://caudra.ai/docs/memory/)
-- [Reminders to save the first notes in a project](https://caudra.ai/docs/memory/#reminders-to-save-notes)
-- [Skills from `.claude` and `.agents` folders](https://caudra.ai/docs/skills/#where-skills-live)
-- [pstack engineering skills, off by default](https://caudra.ai/docs/skills/#pstack)
-- [Matt Pocock's skills, off by default](https://caudra.ai/docs/skills/#mattpocock)
-- [Emil Kowalski's design-engineering skills, off by default](https://caudra.ai/docs/skills/#emil)
-- [Anthropic's knowledge-work skills for sales, support, finance, legal and more](https://caudra.ai/docs/skills/#knowledge-work)
-- [`@file` and `#commit` mentions](https://caudra.ai/docs/context/#mention-a-file-with)
-- [Inspect with `/context` and `/projection`](https://caudra.ai/docs/context/#inspect-the-active-window)
-- [Compaction that keeps recent turns](https://caudra.ai/docs/context/#when-the-window-fills)
-- [System prompt profiles](https://caudra.ai/docs/system-prompts/)
-- [Config edits apply while Caudra runs](https://caudra.ai/docs/configuration/#hot-reload)
-- [Config files that upgrade themselves, with backups](https://caudra.ai/docs/configuration/#config-file-versions)
-- [`{env:NAME}` secrets in global config](https://caudra.ai/docs/configuration/#environment-variables)
-- [The full manual offline in `/docs`](https://caudra.ai/docs/commands/#docs)
-
-</details>
-<details>
-<summary><b>Sessions</b> (19)</summary>
-
-- [Revert conversation, files, or both](https://caudra.ai/docs/sessions/#message-actions)
-- [File changes recorded per call](https://caudra.ai/docs/sessions/#recording)
-- [Forks from any message, or the latest with `/fork`](https://caudra.ai/docs/sessions/#message-actions)
-- [Forks in a new Herdr or Orca tab](https://caudra.ai/docs/sessions/#forks-in-herdr-and-orca)
-- [Tabs named after the session](https://caudra.ai/docs/sessions/#tab-names)
-- [Git worktrees you open and close](https://caudra.ai/docs/worktrees/#closing-a-worktree)
-- [Retention policies and `/storage`](https://caudra.ai/docs/sessions/#retention)
-- [Images and PDFs stored once across sessions](https://caudra.ai/docs/configuration/#directory-layout)
-- [Move sessions between directories](https://caudra.ai/docs/sessions/#moving-sessions-to-another-directory)
-- [Search this chat or past sessions with `/search`](https://caudra.ai/docs/sessions/#search-past-sessions)
-- [The model and thinking level behind each message](https://caudra.ai/docs/sessions/#message-actions)
-- [Print runs saved as sessions you can resume](https://caudra.ai/docs/headless/)
-- [Search past conversations from a snippet](https://caudra.ai/docs/code/#search-past-conversations)
-- [Spend by model and purpose in `/usage`](https://caudra.ai/docs/token-economy/#cache-hit-rate)
-- [Subscription spend beside billed spend](https://caudra.ai/docs/token-economy/#spend-on-a-subscription)
-- [Priced decision calls in `/usage`, goals, and autopilot budgets](https://caudra.ai/docs/providers/#decision-prices)
-- [Opt-in cache warming for the Anthropic API](https://caudra.ai/docs/token-economy/#cache-warming)
-- [Release notes after an update, with `/changelog`](https://caudra.ai/docs/release-notes/)
-- [Update from the banner and restart on the same sessions](https://caudra.ai/docs/configuration/#ui-update-check)
-
-</details>
-<details>
-<summary><b>Interface</b> (14)</summary>
-
-- [Workbench with Git and search](https://caudra.ai/docs/workbench/)
-- [Passage review](https://caudra.ai/docs/review/)
-- [Markdown with maths, Mermaid flowcharts, and state diagrams](https://caudra.ai/docs/markdown/#diagrams)
-- [Pictures in the transcript](https://caudra.ai/docs/markdown/#images)
-- [Tool calls drawn as they stream](https://caudra.ai/docs/token-economy/#fewer-round-trips)
-- [Token cost on tool cards](https://caudra.ai/docs/token-economy/#watching-it-work)
-- [Draft stash and command palette](https://caudra.ai/docs/commands/#stash)
-- [Commands that list their arguments and complete them](https://caudra.ai/docs/commands/#arguments)
-- [A keybindings list you can filter](https://caudra.ai/docs/keybindings/)
-- [A footer row for errors and notices](https://caudra.ai/docs/quick-start/#first-session)
-- [Edit `caudra.toml` in `/settings`](https://caudra.ai/docs/configuration/)
-- [Paired light and dark themes](https://caudra.ai/docs/configuration/#ui-theme)
-- [Hover tooltips that explain controls](https://caudra.ai/docs/quick-start/#first-session)
-- [Notifications in tmux, Herdr, and Orca](https://caudra.ai/docs/notifications/)
-
-</details>
-<details>
-<summary><b>Safety</b> (11)</summary>
-
-- [Parsed shell permissions](https://caudra.ai/docs/permissions/#shell-parsing)
-- [Scoped approvals, down to a folder](https://caudra.ai/docs/permissions/#per-command-scopes)
-- [Patterns suggested from history](https://caudra.ai/docs/permissions/#suggested-patterns)
-- [Plan mode](https://caudra.ai/docs/permissions/#plan-mode)
-- [No tracking, opt-in telemetry](https://caudra.ai/docs/telemetry/)
-- [Auto mode with decision screening](https://caudra.ai/docs/permissions/#auto-mode)
-- [Content screening that can withhold a result](https://caudra.ai/docs/permissions/#decision-engine-advice)
-- [Every request through your proxy](https://caudra.ai/docs/cli/#network-proxies)
-- [Secrets for shell commands on a private card](https://caudra.ai/docs/secrets/)
-- [JEV decision engine](https://caudra.ai/docs/providers/#decision-endpoints)
-
-</details>
-<details>
-<summary><b>Integrations</b> (15)</summary>
-
-- [MCP code mode: the model calls your servers from a snippet](https://caudra.ai/docs/mcp/#code-mode)
-- [MCP OAuth with client ID metadata documents](https://caudra.ai/docs/mcp/#oauth)
-- [MCP results drawn by type, with token estimates](https://caudra.ai/docs/mcp/#results-in-the-transcript)
-- [MCP server questions and `@` resources](https://caudra.ai/docs/mcp/#server-questions)
-- [ACP for Zed and desktop apps](https://caudra.ai/docs/acp/)
-- [Session management and background subagents over ACP](https://caudra.ai/docs/acp/#sessions)
-- [Headless runs for scripts and CI](https://caudra.ai/docs/headless/)
-- [Claude Code compatible output](https://caudra.ai/docs/headless/#claude-code-compatibility)
-- [Custom slash commands](https://caudra.ai/docs/commands/#custom-commands)
-- [Herdr integration](https://caudra.ai/docs/worktrees/#herdr-integration)
-- [Orca integration](https://caudra.ai/docs/worktrees/#orca-integration)
-- [Workcell tools](https://github.com/caudra/caudra/tree/main/workcell)
-- [Agent messaging](https://caudra.ai/docs/messaging/) (experimental)
-- [Lua extensions](https://caudra.ai/docs/plugins/) (experimental)
-
-</details>
-<!-- END caudra.ai capabilities -->
 
 ## The last coding agent I needed to install.
 
@@ -397,7 +330,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 >
 > So I built those features into the agent itself, where they can work together. Caudra is one binary I can install in a new environment with one command, and it works with small local models as well as flagship ones.
 >
-> I push more than 40 billion tokens a month through it. With another agent, my local history grew by more than 2 GB a day. Caudra keeps over a month of my complete history in less than 4 GB, and a 10k-message session still loads in under a second.
+> I push more than 50 billion tokens a month through it. With another agent, my local history grew by more than 2 GB a day. Caudra keeps over a month of my complete history in less than 4 GB, and a 10k-message session still loads in under a second.
 >
 > **Thorsten Born**, software engineer and data architect, creator and maintainer of Caudra
 
@@ -405,12 +338,12 @@ Measured by Caudra's creator in daily use:
 
 | Figure | What it measures |
 | --- | --- |
-| **40B+** | tokens a month through Caudra |
+| **50B+** | tokens a month through Caudra |
 | **<4 GB** | for over a month of complete local history |
 | **<1 s** | to load or save a 10k-message session, subagents included |
 | **~97%** | Anthropic prompt-cache hit rate, and about 94% on OpenAI |
 
-**Method.** These are the creator's own measurements from daily use, not benchmarks. Timings were measured by hand. Results depend on models, projects, and hardware.
+**Method.** These are the creator's own figures from daily use, collected with Caudra itself, such as token counts and cache hit rates from [`/usage`](https://caudra.ai/docs/token-economy/#cache-hit-rate). They are not benchmarks. Results depend on models, projects, and hardware.
 
 Caudra builds on ideas from these projects, with thanks:
 
@@ -427,12 +360,12 @@ First-class support for Anthropic and OpenAI, 17 built-in providers, local model
 
 Anthropic · OpenAI · Google · GitHub Copilot · xAI · Mistral · DeepSeek · OpenRouter · Z.AI · Ollama · llama.cpp
 
+- **Claude.** Sign in with your Claude subscription.
 - **ChatGPT.** Sign in with your ChatGPT subscription.
 - **GitHub Copilot.** Sign in with GitHub, or import an existing Copilot token.
 - **xAI.** Sign in with your xAI account.
-- **Claude** (experimental). Sign in with your Claude subscription.
 
-Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. Every provider also accepts an API key. See [Providers and sign-in](https://caudra.ai/docs/providers/).
+Anthropic's terms limit Pro and Max subscriptions to official clients. Every provider also accepts an API key. See [Providers and sign-in](https://caudra.ai/docs/providers/).
 
 The instruction files, skills, and MCP servers you already have, and a model for each job: [Models and setup](https://caudra.ai/features/models/). Several subscriptions and keys per provider, with a conversation that moves before the quota runs out: [Provider accounts and quota](https://caudra.ai/features/accounts/).
 
@@ -442,13 +375,13 @@ The instruction files, skills, and MCP servers you already have, and a model for
 
 **What does it cost?** Caudra is free and open source under the [Apache License 2.0](LICENSE). You pay your model provider, or nothing when you run a local model.
 
-**Which models can I use?** Sign in with ChatGPT, GitHub Copilot, or xAI. Or use an API key with one of the 17 built-in providers, or a local model through Ollama or llama.cpp. [Providers](https://caudra.ai/docs/providers/) lists them all.
+**Which models can I use?** Sign in with Claude, ChatGPT, GitHub Copilot, or xAI. Or use an API key with one of the 17 built-in providers, or a local model through Ollama or llama.cpp. [Providers](https://caudra.ai/docs/providers/) lists them all.
 
-**What leaves my machine?** Your prompts go to the model provider you choose. Telemetry is off unless you send it to a collector you run. A normal run also checks models.caudra.ai for a signed model list and asks GitHub for a newer release, each at most once a day. It reaches Exa when the agent searches the web. [Privacy](https://caudra.ai/features/privacy/) has the details.
+**Do I need a server?** No. `caudra` alone runs in your terminal. `caudra serve` adds the browser and the phone, and `caudra node` links more machines to it.
 
-**Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/#file-revert) them from any message.
+**What leaves my machine?** Your prompts go to the model provider you choose. Telemetry is off unless you send it to a collector you run. A normal run also checks models.caudra.ai for a signed model list and asks GitHub for a newer release, each at most once a day. It reaches Exa when the agent searches the web. With [Caudra Connect](https://caudra.ai/docs/connect/) on, your traffic passes a relay that cannot read it, and [phone notifications](https://caudra.ai/docs/mobile/push/#what-the-push-service-sees) travel encrypted through the phone's push service. [Privacy](https://caudra.ai/features/privacy/) has the details.
 
-**Where does it come from?** Caudra is an independent fork of [Maki](https://github.com/tontinton/maki). It keeps Maki's native Rust core, and the two projects have since diverged.
+**Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/revert/#file-revert) them from any message.
 
 **How stable is it?** Caudra is in preview and releases often. When an upgrade changes the session database or a config file, it saves a backup first, and older releases may not read the upgraded files. Close other Caudra sessions before you start such a release, because the upgrade needs the database to itself. The [release notes](https://caudra.ai/docs/release-notes/) say what each upgrade changes.
 
@@ -533,6 +466,7 @@ A few more things to know on day one:
 - `caudra --continue` resumes the most recent session in the current directory.
 - `caudra --print` runs non-interactively for scripts and CI and exits when done.
 - `caudra acp` lets editors that speak the Agent Client Protocol, such as Zed, drive Caudra.
+- `caudra serve` opens your sessions in the browser, and `caudra mobile setup` pairs a phone with it.
 
 ## Caudra comes from caudate.
 
@@ -557,14 +491,17 @@ Sources: [Grahn, Parkinson and Owen, 2008](https://www.sciencedirect.com/science
 The manual lives at [caudra.ai/docs](https://caudra.ai/docs/). The same pages ship inside the binary, so `/docs` works offline too. Good places to start:
 
 - [Quick start](https://caudra.ai/docs/quick-start/)
+- [Caudra Serve](https://caudra.ai/docs/serve/)
+- [Caudra Mobile](https://caudra.ai/docs/mobile/)
+- [Caudra Connect](https://caudra.ai/docs/connect/)
+- [Nodes and hubs](https://caudra.ai/docs/serve/nodes/)
+- [Agent messaging](https://caudra.ai/docs/messaging/)
+- [Hooks](https://caudra.ai/docs/hooks/) and [apps](https://caudra.ai/docs/apps/)
 - [Autopilot](https://caudra.ai/docs/autopilot/)
 - [Decision endpoints](https://caudra.ai/docs/providers/#decision-endpoints)
-- [Continual learning](https://caudra.ai/docs/learning/)
+- [Continual learning](https://caudra.ai/docs/learning/) and [memory](https://caudra.ai/docs/memory/)
 - [Code mode](https://caudra.ai/docs/mcp/#code-mode)
-- [Queue and steering](https://caudra.ai/docs/queue/)
-- [Automatic steering](https://caudra.ai/docs/configuration/#agent-steering)
 - [How Caudra saves tokens](https://caudra.ai/docs/token-economy/)
-- [Workbench](https://caudra.ai/docs/workbench/)
 - [Sessions, forks, and revert](https://caudra.ai/docs/sessions/)
 - [Permissions](https://caudra.ai/docs/permissions/)
 - [Providers](https://caudra.ai/docs/providers/)
@@ -607,11 +544,11 @@ A feature build runs bun again only when `caudra-serve/web/src`, `index.html`, `
 
 `CAUDRA_WEB_UI_DIST` takes the absolute path of a built `dist` directory, as CI and Nix build it once for every target. `python3 scripts/web-ui-stamp.py <dist>` writes the hash of those sources and the workspace version into it as `caudra-web-ui.sha256`, and the build refuses a directory whose hash does not match the checkout.
 
-`make web-dev` serves the app at `http://localhost:5173` and forwards `/api` and `/auth` to the debug server at `127.0.0.1:22838`; set `CAUDRA_SERVE_URL` to reach another. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
+`make web-dev` serves the app at `http://localhost:5173` and forwards `/api` and `/auth` to the debug server at `127.0.0.1:22838`. Set `CAUDRA_SERVE_URL` to reach another. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
 
 ## Credits
 
-Caudra was created by [Thorsten Born](https://thorstenborn.com), who develops and maintains it. It stands on the shoulders of [Maki](https://github.com/tontinton/maki) and has grown in its own direction since the fork. The repository keeps Maki's history and includes work by Maki contributors. Caudra is independently maintained and is not affiliated with or endorsed by the original project.
+Caudra was created by [Thorsten Born](https://thorstenborn.com), who develops and maintains it. It began in 2026 as a fork of [Maki](https://github.com/tontinton/maki) and has since grown into a project of its own. It is not affiliated with or endorsed by Maki.
 
 The projects whose ideas Caudra builds on are listed [above](#the-last-coding-agent-i-needed-to-install).
 

@@ -255,3 +255,12 @@ export function sharedWith(others: number): string | null {
   if (others === 0) return null
   return others === 1 ? "Also lent to 1 other node" : `Also lent to ${others} other nodes`
 }
+
+const OFF_CLASS_NOUNS: Record<ModelClass, string> = { decisions: "decision models", embeddings: "embedding models" }
+/** Offers to put a lent model in use on the `nodes` it went to whose class of models is off. */
+export const lentOfferLabel = (name: string, nodes: number, kind: ModelClass) =>
+  `Use ${name} on ${nodes === 1 ? "1 node" : `${nodes} nodes`} where ${OFF_CLASS_NOUNS[kind]} are off`
+export const PUTTING_IN_USE = "Putting it in use…"
+export const LENT_IN_USE = "Now in use."
+export const LENT_NOT_LISTED = "Offline, or it does not list the model yet."
+export const OPEN_MODELS_TAB = "Open its Models tab"

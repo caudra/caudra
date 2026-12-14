@@ -43,9 +43,22 @@ body:
     attributes:
       label: Caudra version
       description: The output of `caudra --version`.
-      placeholder: caudra 0.2.0-preview.4
+      placeholder: caudra 0.3.0-preview.1
     validations:
       required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where it happened
+      multiple: true
+      options:
+        - Terminal UI
+        - Caudra Serve in a browser
+        - Caudra Mobile
+        - Linked nodes or a hub
+        - Caudra Connect
+        - ACP, SDK, or --print
+        - Other
   - type: dropdown
     id: install
     attributes:
@@ -53,6 +66,7 @@ body:
       options:
         - install.sh
         - install.ps1
+        - Homebrew
         - Nix
         - make install from a checkout
         - cargo install
@@ -67,8 +81,8 @@ body:
   - type: input
     id: terminal
     attributes:
-      label: Terminal
-      description: The terminal emulator, any multiplexer such as tmux or Herdr, and whether you connect over SSH.
+      label: Terminal, browser, or phone
+      description: The terminal emulator, any multiplexer such as tmux or Herdr, and whether you connect over SSH. For the web UI or the app, the browser or the phone and its Android version.
       placeholder: Ghostty 1.2 inside tmux 3.5, over SSH
   - type: input
     id: model

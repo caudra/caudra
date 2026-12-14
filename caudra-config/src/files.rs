@@ -77,7 +77,7 @@ pub const PERMISSIONS: ConfigFile = ConfigFile {
     holds: "permission rules for tools and MCP servers",
     separate_because: "It has its own error rule: a file that fails to load denies every tool call",
     feature: None,
-    docs: "/docs/permissions/#toml-policy",
+    docs: "/docs/permissions/rules/#toml-policy",
     example: Some(example::permissions::document),
     format: Some(&PERMISSIONS_FORMAT),
 };

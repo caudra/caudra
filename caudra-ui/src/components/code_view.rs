@@ -2294,8 +2294,12 @@ pub(super) fn indented_rows(
 /// same places so a copy reads back the text the rows were painted from. No
 /// grammar runs, so a document of any size paints in one linear pass.
 pub(super) fn json_body(text: &str, width: u16) -> (Vec<Line<'static>>, BodySource) {
-    let lines = text
-        .lines()
+    (json_rows(text, width), plain_body(text, width).1)
+}
+
+/// [`json_body`]'s rows alone, for a body still arriving that nothing copies yet.
+pub(super) fn json_rows(text: &str, width: u16) -> Vec<Line<'static>> {
+    text.lines()
         .flat_map(|line| {
             wrapped_lines(wrap_styled(
                 json_text::themed_line(line).spans,
@@ -2304,8 +2308,7 @@ pub(super) fn json_body(text: &str, width: u16) -> (Vec<Line<'static>>, BodySour
                 width,
             ))
         })
-        .collect();
-    (lines, plain_body(text, width).1)
+        .collect()
 }
 
 /// `value` as a tree with the nodes in `folded` closed, broken to `width`, copying as the text it

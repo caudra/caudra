@@ -9,7 +9,7 @@ The board is a small kanban board in the [web server](/docs/serve/). It tracks w
 
 Each git repository has one board, which all of its worktrees share. Caudra identifies the repository by its git common directory, as it does for [projects](/docs/worktrees/#one-project-per-repository). A directory outside git has a board of its own.
 
-The board lives in the session database in your [state directory](/docs/configuration/#directory-layout), so it stays on this machine and out of the repository. A [linked node](/docs/serve/#linked-processes-experimental) keeps its own boards, and the browser shows the board of the node that holds the worktree. When you move a repository to another path, its board stays with the old path.
+The board lives in the session database in your [state directory](/docs/configuration/#directory-layout), so it stays on this machine and out of the repository. A [linked node](/docs/serve/nodes/) keeps its own boards, and the browser shows the board of the node that holds the worktree. When you move a repository to another path, its board stays with the old path.
 
 ## Open the board
 
@@ -82,7 +82,7 @@ A chat's header shows the cards linked to its session. Clicking one opens the bo
 
 A card's **Commits** section has two lists:
 
-- **Made in linked sessions** lists the commits that a linked session made, grouped by session, with the session that made the newest commit first. Each group names its session and counts its commits. Click the arrow to show the commits, or the session title to open its chat. The groups start open when the card has five commits or fewer. Caudra knows the commits from the ones it records for each session, as the [graph](/docs/serve/#files-and-changes-experimental) shows them.
+- **Made in linked sessions** lists the commits that a linked session made, grouped by session, with the session that made the newest commit first. Each group names its session and counts its commits. Click the arrow to show the commits, or the session title to open its chat. The groups start open when the card has five commits or fewer. Caudra knows the commits from the ones it records for each session, as the [graph](/docs/serve/files/) shows them.
 - **Pinned** lists commits linked by hand. To pin one, open the commit, or select it in the graph tab, and choose **Link to card…**.
 
 Long lists show their first entries and a **Show all** button: five linked sessions or session groups, and twelve commits per group or pinned list. The section headings count the linked sessions and commits.
@@ -126,4 +126,4 @@ Authenticated clients reach the board of a listed worktree at `/api/n/<node>/wor
 
 `GET card/commits?card=` lists the commits of a card's linked sessions. `GET session?session=` lists the cards of a session, and `GET commit?commit=` lists the cards of a commit. An update with nothing to change, or a bulk change with no cards, returns `400`. A missing card, lane, or session returns `404`. An out-of-date `revision` returns `409` with the current card as `current`. Deleting the last lane, or a lane with cards and no `moveTo`, also returns `409`.
 
-The [event stream](/docs/serve/#events) sends `board` as `{"node": "self", "repository": "…", "clock": 7}` when a board changes, also when an agent or another Caudra process changed it. Linked nodes send no `board` events, so the browser reads their boards again when their sessions change and when the stream reconnects. It also reads a board again when sessions change, to show which session works on a card.
+The [event stream](/docs/serve/events/) sends `board` as `{"node": "self", "repository": "…", "clock": 7}` when a board changes, also when an agent or another Caudra process changed it. Linked nodes send no `board` events, so the browser reads their boards again when their sessions change and when the stream reconnects. It also reads a board again when sessions change, to show which session works on a card.

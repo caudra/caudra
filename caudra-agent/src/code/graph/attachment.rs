@@ -1,4 +1,4 @@
-//! A selection sent to chat (`adr/graph-documents.md` §9): a typed resource naming the file, its
+//! A selection sent to chat: a typed resource naming the file, its
 //! bytes, the view and the objects and links chosen, and the text the model reads about it. The
 //! engine renders the text, so every client sends the same block.
 //!

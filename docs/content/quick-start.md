@@ -79,7 +79,7 @@ nix run github:caudra/caudra
 
 Or download a pre-built binary from [GitHub Releases](https://github.com/caudra/caudra/releases).
 
-The interactive UI checks for updates in the background by default. It never installs an update automatically. Set `ui.update_check = false` in your config or `CAUDRA_ENABLE_UPDATE_CHECK=0` for one run to disable the check. See [update settings](/docs/configuration/#ui-update-check) and [manual updates](/docs/cli/#caudra-update-caudra-rollback).
+The interactive UI checks for updates in the background by default. It never installs an update automatically. Set `ui.update_check = false` in your config or `CAUDRA_ENABLE_UPDATE_CHECK=0` for one run to disable the check. See [update settings](/docs/configuration/#ui-update-check) and [manual updates](/docs/cli/subcommands/#caudra-update-caudra-rollback).
 
 After an update, the first interactive start shows what changed since the release you ran before. Read the notes again with `/changelog`, or every release with `/changelog all` and on the [Release notes](/docs/release-notes/) page. Set [`ui.changelog_on_update = false`](/docs/configuration/#ui-changelog-on-update) to keep them from opening on their own.
 
@@ -87,12 +87,12 @@ After an update, the first interactive start shows what changed since the releas
 
 ```bash
 caudra auth login                           # choose a provider and auth method
-caudra auth login anthropic                 # Claude subscription OAuth (experimental)
+caudra auth login anthropic                 # Claude subscription OAuth
 caudra auth login openai                    # ChatGPT/Codex subscription OAuth
 caudra auth login anthropic --method api-key
 ```
 
-Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
+Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
 
 Open `/login` inside the TUI for the same OAuth and API-key choices. You can also set provider environment variables such as `ANTHROPIC_API_KEY`. [Providers](/docs/providers/) lists every environment variable and model catalog. To use more than one subscription or key of a provider, see [Provider accounts](/docs/accounts/).
 
@@ -113,8 +113,8 @@ Type what you want done and press Enter. These are worth knowing on day one:
 - **Sessions.** `/new` starts a second session while the first keeps working in the background, and `/sessions` jumps between them. Later, `caudra --continue` resumes where you left off.
 - **Message actions.** Click `⋮` beside a conversation message to see when it was sent and what its request cost, or to fork or revert there. Right-clicking the message is an optional shortcut when the terminal forwards it. See [Sessions, Forks, and Revert](/docs/sessions/) for history boundaries, file revert, conflicts, and unrevert.
 - **Queue and steering.** While Caudra works, `Enter` sends the prompt next, `Ctrl+X g` guides the current run, and `Ctrl+X x` stops and replaces it. See [Queue and Steering](/docs/queue/).
-- **Tasks.** Click a task call to inspect its subagent transcript. Send guidance from the task input while it runs, then click `[< Main]` to return. `/tasks`, `Ctrl+X a`, or the task count above the input opens every task. `/shells` or the shell count lists the shell commands the agents ran, where you can stop a running one. See [task navigation](/docs/commands/#tasks), [shell commands](/docs/commands/#shell-commands), and [background tasks](/docs/sessions/#background-tasks).
-- **Dismissing a modal.** `Esc` closes the panel or picker in front of you, and so does a press anywhere outside it. Caudra consumes that press, so it does not also act on what is under it. The permission prompt, the question form, the plan form, and the paste editor stay where they are, because each is waiting on an answer or holding text only you have. On the question form, `Esc` answers nothing and the agent carries on. `Ctrl+C` stops the agent that asked, so the run waits for your next message. On the agent's own questions, `F5` opens a note for anything your answers leave out. The note goes with your answers, or with `Esc`, and `Ctrl+C` moves it to the composer to start your next message. On a [deferred question](/docs/sessions/#deferred-questions), the agent is not waiting, so `Esc` hides the form and keeps your draft for later.
+- **Tasks.** Click a task call to inspect its subagent transcript. Send guidance from the task input while it runs, then click `[< Main]` to return. `/tasks`, `Ctrl+X a`, or the task count above the input opens every task. `/shells` or the shell count lists the shell commands the agents ran, where you can stop a running one. See [task navigation](/docs/commands/#tasks), [shell commands](/docs/commands/#shell-commands), and [background tasks](/docs/sessions/background-tasks/).
+- **Dismissing a modal.** `Esc` closes the panel or picker in front of you, and so does a press anywhere outside it. Caudra consumes that press, so it does not also act on what is under it. The permission prompt, the question form, the plan form, and the paste editor stay where they are, because each is waiting on an answer or holding text only you have. On the question form, `Esc` answers nothing and the agent carries on. `Ctrl+C` stops the agent that asked, so the run waits for your next message. On the agent's own questions, `F5` opens a note for anything your answers leave out. The note goes with your answers, or with `Esc`, and `Ctrl+C` moves it to the composer to start your next message. On a [deferred question](/docs/sessions/background-tasks/#deferred-questions), the agent is not waiting, so `Esc` hides the form and keeps your draft for later.
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides the command and its output from the agent.
 - **Escape hatch.** `Esc Esc` stops the main run and all session tasks. With no session work left, it opens rewind instead. See [Stop and replace](/docs/queue/#stop-and-replace).
 - **Help.** `F1` lists every keybinding, and `/` filters the list. Or see [Keybindings](/docs/keybindings/).
@@ -134,7 +134,7 @@ caudra serve
 3. When the default model's provider has no account, select **Connect a model provider** and sign in or paste a key.
 4. Type a prompt in the box under the heading and press Enter.
 
-In the TUI, `/web` opens the web UI in your browser, and starts the server first when none runs. See [Web server](/docs/serve/) for the terminal's keys, other devices, and everything the web UI does.
+In the TUI, `/web` opens the web UI in your browser, and starts the server first when none runs. See [Caudra Serve](/docs/serve/) for the terminal's keys, other devices, and everything the web UI does.
 
 ## Default model (optional)
 

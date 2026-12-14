@@ -1,4 +1,4 @@
-//! `propose`: new records for review (`adr/graph-documents.md` §8). A proposal is checked before
+//! `propose`: new records for review. A proposal is checked before
 //! anything is written: the objects it names exist, link types are declared and their endpoints
 //! fit the domain and range, every claim cites a source with a quote that the source's text holds
 //! when the text is given, and valid times parse and run forward. Objects, links and claims are

@@ -20,6 +20,8 @@
 //! would have anyway, which is that a `\` escape or a `\uXXXX` sequence can
 //! straddle two fragments.
 
+use super::subagent::STRUCTURED_OUTPUT_TOOL;
+use super::tool_json::PrettyJson;
 use super::tool_patch::PatchStream;
 use super::tool_preview::{candidates, same_key};
 use crate::patch;
@@ -47,6 +49,9 @@ enum Body {
     /// Counted, and read for the envelope lines that name the files it
     /// touches and for its sections, drawn as diffs as far as they have arrived.
     Named,
+    /// The whole argument object, laid out as JSON and drawn as it arrives:
+    /// a returned result, whose arguments are the value it returns.
+    Whole,
 }
 
 /// The tool, the arguments it spends its whole stream writing, and what a card
@@ -78,6 +83,9 @@ enum Body {
 /// makes: it does not name its own header, because the call is named by the
 /// file it writes. A generation is a long wait, and the prompt is the only
 /// thing worth reading during it.
+///
+/// A returned result has no one argument to read: every member is part of
+/// what it returns, so the whole object is the body.
 const BODY_ARGS: &[(&str, &[&str], Body)] = &[
     ("file_write", &["content"], Body::Drawn),
     ("file_edit", &["oldString", "newString"], Body::Counted),
@@ -89,6 +97,7 @@ const BODY_ARGS: &[(&str, &[&str], Body)] = &[
     ("task", &["prompt"], Body::Drawn),
     ("report_to_parent", &["message"], Body::Drawn),
     ("image_generate", &["prompt"], Body::Drawn),
+    (STRUCTURED_OUTPUT_TOOL, &[], Body::Whole),
 ];
 
 /// The arguments `tool` writes and what becomes of them, `None` for a tool
@@ -263,6 +272,7 @@ pub(super) struct BodyStream {
     emitted: usize,
     envelope: Envelope,
     patch: PatchStream,
+    pretty: PrettyJson,
 }
 
 impl BodyStream {
@@ -279,6 +289,7 @@ impl BodyStream {
             emitted: 0,
             envelope: Envelope::default(),
             patch: PatchStream::default(),
+            pretty: PrettyJson::default(),
         })
     }
 
@@ -315,6 +326,17 @@ impl BodyStream {
     }
 
     fn push(&mut self, c: char, decoded: &mut String) {
+        if self.body == Body::Whole {
+            let (newlines, emitted) = (&mut self.newlines, &mut self.emitted);
+            self.pretty.push(c, |c| {
+                *newlines += usize::from(c == '\n');
+                if *emitted < LIVE_BODY_MAX_BYTES {
+                    *emitted += c.len_utf8();
+                    decoded.push(c);
+                }
+            });
+            return;
+        }
         self.state = match self.state {
             State::Done => State::Done,
             State::Open => match c {
@@ -366,7 +388,7 @@ impl BodyStream {
                             self.envelope.push(c);
                             self.patch.push(c);
                         }
-                        Body::Drawn | Body::Counted => {}
+                        Body::Drawn | Body::Counted | Body::Whole => {}
                     }
                     State::Body
                 }
@@ -405,6 +427,7 @@ impl BodyStream {
 #[cfg(test)]
 mod tests {
     use super::{Body, BodyStream, ENVELOPE_MAX_BYTES, LIVE_BODY_MAX_BYTES, body_arg};
+    use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
     use test_case::test_case;
 
     const WRITE: &str = "file_write";
@@ -475,6 +498,7 @@ mod tests {
     #[test_case(TASK, Some((PROMPT_KEYS, Body::Drawn)) ; "a_delegation_draws_its_prompt")]
     #[test_case(REPORT, Some((MESSAGE_KEYS, Body::Drawn)) ; "a_report_draws_its_message")]
     #[test_case(IMAGE, Some((PROMPT_KEYS, Body::Drawn)) ; "a_generation_draws_its_prompt")]
+    #[test_case(STRUCTURED_OUTPUT_TOOL, Some((&[], Body::Whole)) ; "a_returned_result_draws_its_whole_object")]
     #[test_case("file_read", None ; "a_tool_with_no_body")]
     fn a_tools_body_arguments(tool: &str, expected: Option<(&[&str], Body)>) {
         assert_eq!(body_arg(tool), expected);
@@ -528,6 +552,19 @@ mod tests {
             ],
         );
         assert_eq!(decoded, "A wide cinematic shot", "{EXPECT_IMAGE_PROMPT}");
+    }
+
+    /// Every member is the result, so the body is the object laid out, and
+    /// its lines are what the header counts.
+    #[test]
+    fn a_returned_result_is_laid_out_and_counted() {
+        let fragments = [r#"{"answer":"ye"#, r#"s","files":["a.rs"]}"#];
+        let expected = "{\n  \"answer\": \"yes\",\n  \"files\": [\n    \"a.rs\"\n  ]\n}";
+        assert_eq!(published(STRUCTURED_OUTPUT_TOOL, &fragments), expected);
+        assert_eq!(
+            counted(STRUCTURED_OUTPUT_TOOL, &fragments).lines(),
+            expected.lines().count()
+        );
     }
 
     #[test_case(r#"{"action":"read"}"#, "" ; "read_has_no_body")]

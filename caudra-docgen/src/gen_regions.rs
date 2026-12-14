@@ -85,7 +85,7 @@ pub const REGIONS: &[Region] = &[
         },
     },
     Region {
-        page: "permissions",
+        page: "permissions/rules",
         name: "permissions-keys",
         source: Source::Keys {
             file: &files::PERMISSIONS,

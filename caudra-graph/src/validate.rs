@@ -1,4 +1,4 @@
-//! The open-world validator (`adr/graph-documents.md` §5).
+//! The open-world validator.
 //!
 //! Unknown kinds, types, link types and props warn, so an agent can record a relation before
 //! the schema catches up. Broken ids, dangling instance references, wrong shapes, bad values,

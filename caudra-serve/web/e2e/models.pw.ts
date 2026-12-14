@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 
 import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-provider-accounts"
 import { endpointRefusedBecause, hubModelWords, NEVER_LENT, usedBy } from "../client/src/hub-provider-accounts/text"
-import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, referenceHint, TURNED_OFF } from "../client/src/models/form"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, referenceHint, TURNED_OFF } from "../client/src/models/form"
 import { testNodeId } from "../client/src/test/ids"
 
 const exec = promisify(execFile)
@@ -151,7 +151,7 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
     await expect(good.getByTestId("model-in-use")).toBeVisible()
     await chooseActive(page, "decisions", judge)
     await chooseActive(page, "decisions", OFF)
-    await expect(page.getByTestId("models-notice")).toHaveText(changedNotice(TURNED_OFF, "new_session"))
+    await expect(page.getByTestId("models-notice")).toHaveText(TURNED_OFF)
     await expect(page.locator(`[data-endpoint="${judge}"]`).getByTestId("model-in-use")).toHaveCount(0)
 
     for (const name of [judge, vectors, refused]) await remove(page, page.locator(`[data-endpoint="${name}"]`))
@@ -213,7 +213,7 @@ function lentListing(ended: boolean) {
   }
   return {
     revision: "1",
-    decisions: { ...empty, applies: "new_session", active: LENT, active_source: "hub", ...(ended ? { lapsed: { name: LENT, reason: "lease_ended" } } : {}), endpoints: [judge] },
+    decisions: { ...empty, applies: "now", active: LENT, active_source: "hub", ...(ended ? { lapsed: { name: LENT, reason: "lease_ended" } } : {}), endpoints: [judge] },
     embeddings: { ...empty, active: null, endpoints: [] },
   }
 }

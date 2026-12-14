@@ -1,4 +1,4 @@
-//! The reads a graph view in the web makes (`adr/graph-documents.md` §9): an outline with counts,
+//! The reads a graph view in the web makes: an outline with counts,
 //! faceted pages of rows, search, focus groups, routes, batches, and the diff of two revisions.
 //! Each applies its view before it counts or pages anything, as every engine read does, so a
 //! historical view never shows, counts or pages past a record received after it.

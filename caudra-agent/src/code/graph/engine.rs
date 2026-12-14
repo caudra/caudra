@@ -53,11 +53,11 @@ pub const LIMITS: Limits = Limits {
 };
 /// The memory an engine gets before its graph: the process, mimalloc's arenas, and Grafeo's two
 /// databases. A line fitted to the peaks measured on Linux puts an empty graph's data segment near
-/// 105 MiB, and this is about 1.8 times that (`adr/graph-documents.md` §10).
+/// 105 MiB, and this is about 1.8 times that.
 pub const MEMORY_FLOOR: u64 = 192 * MEBIBYTE;
 /// The memory an engine gets per byte of its file. On Linux a patch, which holds the old and the
 /// next document at once, took the data segment to about 22 bytes per byte of the file, and this
-/// is about 1.5 times that (`adr/graph-documents.md` §10).
+/// is about 1.5 times that.
 pub const MEMORY_PER_BYTE: u64 = 32;
 /// The most bytes an answer's head takes, as the index caps a query's rows.
 pub const ANSWER_BYTES: usize = QUERY_BYTE_CAP;
