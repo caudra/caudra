@@ -150,7 +150,7 @@ In the TUI, a move changes the model of every session, as choosing a model does,
 
 ## Accounts from a hub
 
-A node can borrow provider accounts from the [`caudra serve` hub](/docs/serve/hub/#hub-provider-accounts) that manages it (experimental). Sign in once on the hub's **Providers** page at `/hub/providers`. Open the node's **Providers** tab at `/nodes/<node>/providers` and choose what it may borrow under **Hub accounts**. The node appends `(hub)` to each borrowed name, such as `work (hub)`. Auto can choose these alongside local accounts.
+A node can borrow provider accounts from the [`caudra serve` hub](/docs/serve/hub/#hub-provider-accounts) that manages it. Sign in once on the hub's **Providers** page at `/hub/providers`. Open the node's **Providers** tab at `/nodes/<node>/providers` and choose what it may borrow under **Hub accounts**. The node appends `(hub)` to each borrowed name, such as `work (hub)`. Auto can choose these alongside local accounts.
 
 For GitHub Copilot, the hub lends only tokens from its own GitHub sign-in. It trusts the token source recorded in the saved file on the hub.
 

@@ -1,5 +1,5 @@
 ---
-title: "Push notifications (experimental)"
+title: "Push notifications"
 description: "Get a notification on your phone when a session needs you, and control what it shows and when."
 ---
 

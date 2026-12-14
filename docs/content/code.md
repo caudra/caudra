@@ -404,7 +404,7 @@ A graph is a text file with one JSON record per line, sorted by id, so git shows
 
 When the session has a [decision endpoint](/docs/providers/#decision-endpoints), `propose` asks it about each new entry, such as whether a quote supports its claim, and keeps the answer as a suggestion beside the entry. A suggestion never accepts or rejects anything.
 
-Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/files/#graph-documents-experimental). `help("graph")` lists the record shapes and what each call returns.
+Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/files/#graph-documents). `help("graph")` lists the record shapes and what each call returns.
 
 ## pstack scripts
 

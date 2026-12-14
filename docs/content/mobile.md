@@ -1,13 +1,13 @@
 ---
 title: "Caudra Mobile"
-description: "Follow and steer sessions from your phone, and get a notification when a session needs you (experimental)."
+description: "Follow and steer sessions from your phone, and get a notification when a session needs you."
 ---
 
 The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With notifications on, the server notifies the phone when a session asks for permission, waits for an answer, has a plan ready for review, finishes its turn, or stops with an error.
 
 ## Install and upgrade on Android
 
-The app is experimental. The Android APK is shared with testers and is not yet in an app store. Open the APK on your phone to install it. The iOS app comes later.
+The Android APK is shared with testers and is not yet in an app store. Open the APK on your phone to install it. The iOS app comes later.
 
 To upgrade, open the new APK in the system installer or run `adb install -r caudra-dev-arm64.apk` from your computer. Install over the same app using an APK signed with the same key. This keeps your pairing, follows, and waiting messages. Do not uninstall first.
 
@@ -122,7 +122,7 @@ Open **Usage** in **Settings** to see each provider account's quota windows, res
 
 **Show every commission** lists the hub's commissions, and **Show more** loads more of them. The **⋮** button on a commission opens **Commission details**. There, a commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason.
 
-**Watch** on a commission that a machine has started opens a read-only view of the assignee's work as it arrives. **Show whole conversation** adds the rest of the assignee's session, and **Show only this commission** goes back. **Commission details** shows the commission with its actions. Closing the view leaves the work running. [Commissions](/docs/serve/composer/#commissions-experimental) describes the same view in the web UI.
+**Watch** on a commission that a machine has started opens a read-only view of the assignee's work as it arrives. **Show whole conversation** adds the rest of the assignee's session, and **Show only this commission** goes back. **Commission details** shows the commission with its actions. Closing the view leaves the work running. [Commissions](/docs/serve/composer/#commissions) describes the same view in the web UI.
 
 ### Share to Caudra
 
@@ -144,6 +144,6 @@ The report lists the app version, build, and variant, and the Android or iOS ver
 
 The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and provider account names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
 
-## Push notifications {#push-notifications-experimental}
+## Push notifications
 
 The server can send the phone a notification when a session needs you, and show live progress on Android. See [Push notifications](/docs/mobile/push/).

@@ -162,7 +162,7 @@ While warming is off, Caudra still works out what it would have done and shows t
 
 ## Spend on a subscription
 
-A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API. [Claude subscription sign-in](/docs/providers/#anthropic) is experimental, and Anthropic's terms limit Pro and Max subscriptions to official clients.
+A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API. For [Claude subscription sign-in](/docs/providers/#anthropic), Anthropic's terms limit Pro and Max subscriptions to official clients.
 
 The status bar shows billed spend first and the subscription figure beside it: `$0.01 ≈$9.05`. A session on a subscription often has both, because [decision engine](/docs/permissions/auto-mode/#decision-engine-advice) calls bill to an API key. When the bar runs short of room, it keeps the larger figure, then drops spend. Hovering the figure shows both payers for the chat and the whole session. Clicking it opens `/usage`. When both figures are present, its session, project, and lifetime totals place subscription spend below billed spend, aligned at the decimal point, with the legend on the same row. A single figure stays on the headline. The two amounts are never added together.
 

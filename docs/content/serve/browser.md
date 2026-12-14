@@ -237,7 +237,7 @@ Imported cookies are live sessions. Every project that uses the profile, and the
 - Chromium does not slow the timers of hidden tabs, so a page in a tab nobody watches uses as much CPU as a shown one.
 - Waiting runs, the reason a tab waits, and the session that waits for a tab live in memory and do not survive a restart.
 
-## DOM view {#dom-view-experimental}
+## DOM view
 
 The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. Browser tabs open in the DOM view, and the screencast is always available.
 

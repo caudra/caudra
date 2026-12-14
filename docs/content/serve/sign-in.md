@@ -90,11 +90,11 @@ To reach the server from outside your networks without a VPN or an open port, us
 
 The server keeps each browser's record in `serve/devices.json` in the [state directory](/docs/configuration/#directory-layout), across restarts. The record holds a hash of the browser's token rather than the token, so the file does not sign anyone in. Only your user may read the file. When it is a link, not a regular file of yours, or other users may read or write it, `caudra serve` exits with an error that names it. A browser that goes unused for 30 days, or signed in 90 days ago, is signed out then. The server keeps at most 64 browsers, and signing in one more signs out the one unused longest. When the server cannot write the file, a sign-in fails with an error that says so. A sign-out still takes effect at once, and its error says that the server saves it with the next sign-out or sign-in it manages to save. Until then the server removes the file, so a restart signs every browser out rather than signing that one back in. When it cannot remove the file either, the sign-out holds only until the server restarts, and the server's terminal says so. Until a save succeeds, **Devices** in every other browser lists each such browser as **Signed out, not saved**, with a warning. The warning says whether a restart would sign every browser out or sign that one back in, and asks you to check that the state directory is writable. A **Retry** button saves them all. A browser that signed itself out this way shows the sign-in page, since it is signed out all the same.
 
-## Webhooks {#webhooks-experimental}
+## Webhooks
 
 **Webhooks** in the sidebar's **Settings** menu manages the tokens that let programs post [agent messages](/docs/messaging/) to the server, as [Webhooks and machine senders](/docs/messaging/programs/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it. **Inbox** in the same menu lists the messages that wait at the server and reviews held ones, as [The inbox in the web UI](/docs/messaging/web/#the-inbox-in-the-web-ui) describes.
 
-## Browser notifications {#browser-notifications-experimental}
+## Browser notifications
 
 Open the web UI over HTTPS, such as its [Caudra Connect](/docs/connect/) address, or on localhost. In **Settings**, select **Notifications**, then **Turn on browser notifications**, and allow notifications when the browser asks. If you previously blocked them, change the permission in the browser settings for this site.
 

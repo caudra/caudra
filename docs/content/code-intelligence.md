@@ -23,7 +23,7 @@ Each answer says how far to trust it:
 
 The editor leaves Exact unlabelled in hover and completion, and shows the label in lists of results. Code intelligence covers the languages the [code tools](/docs/tools/#code-intelligence) read. Other files, such as plain text, show **Unsupported**.
 
-## In the web editor {#in-the-web-editor-experimental}
+## In the web editor
 
 The editor of [`caudra serve`](/docs/serve/files/) checks each open file as you type, up to 16 files of at most 4 MiB each and 16 MiB in all. Each worktree has its own index. On a Mac, Mod is Command. Elsewhere it is Ctrl.
 

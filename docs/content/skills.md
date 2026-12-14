@@ -79,7 +79,7 @@ caudra skills --dirs          # candidate directories: selected, superseded, or 
 
 ## Hub library
 
-With [linked processes](/docs/serve/nodes/), which are experimental, a hub can keep skills, [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) in one library. It gives them to the machines it [manages](/docs/serve/nodes/#manage-a-node) and to itself. The hub's own personal skills, profiles, and commands are in the library too, so the ones you already use on the hub can go to your machines. You write, [import, or upload](/docs/serve/hub-library/#import-and-upload) entries and assign them on the hub's [Skills & prompts](/docs/serve/hub-library/) page.
+With [linked processes](/docs/serve/nodes/), a hub can keep skills, [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) in one library. It gives them to the machines it [manages](/docs/serve/nodes/#manage-a-node) and to itself. The hub's own personal skills, profiles, and commands are in the library too, so the ones you already use on the hub can go to your machines. You write, [import, or upload](/docs/serve/hub-library/#import-and-upload) entries and assign them on the hub's [Skills & prompts](/docs/serve/hub-library/) page.
 
 Each machine keeps its copies in `hub-managed/` in its state directory, with `skills/`, `system-prompts/`, and `commands/` inside, and loads them under their own scope:
 

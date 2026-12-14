@@ -35,7 +35,7 @@ The agent can also write a `.typ` file from scratch, or edit one you already hav
 
 ## Templates
 
-Seven templates are built in: `report`, `letter`, `invoice`, `cv`, `slides`, `paper` and `math`. Each one is a complete document whose values sit in a `data` block at the top of its main file. To use one yourself, ask the agent to start a document from it, or use **Typst document…** in the [web UI](#in-the-web-ui-experimental).
+Seven templates are built in: `report`, `letter`, `invoice`, `cv`, `slides`, `paper` and `math`. Each one is a complete document whose values sit in a `data` block at the top of its main file. To use one yourself, ask the agent to start a document from it, or use **Typst document…** in the [web UI](#in-the-web-ui).
 
 ### Your own templates
 
@@ -161,7 +161,7 @@ Neighbouring changes of one kind by the same person on the same day show as one.
 
 Caudra reads Office files in a separate process that gets 60 seconds and 2 GiB of memory, as it does PDFs. It refuses a file that needs a password. The agent cannot create or change Office files.
 
-## In the web UI {#in-the-web-ui-experimental}
+## In the web UI
 
 The [web UI](/docs/serve/) of `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/files/) page by page.
 

@@ -1,5 +1,5 @@
 ---
-title: "Files (experimental)"
+title: "Files"
 description: "Browse, edit, search, and annotate a worktree's files in the Caudra Serve web UI."
 ---
 
@@ -80,7 +80,7 @@ The list below the player shows each note's stretch, and for a video note with m
 The notes file records the hash of the version the tab plays, including a file past 8 MiB that the tab streams. When the file changed after the notes were made, the tab says so and still shows the notes. Adding a note then records the new version for every note, so check the other notes first.
 
 **Add to** and a session's title adds the notes in words to that [session](/docs/serve/composer/#add-to-a-session). For the first four video notes with marks, it also adds a picture of the frame where each note starts, with its marks drawn on it. Caudra leaves the pictures out when the video changed after the notes were made, and skips a frame the browser cannot read. It never attaches the audio or video file.
-## Graph documents {#graph-documents-experimental}
+## Graph documents
 
 A `.cgraph` file opens in a graph tab, from **Files** or from the file link on a [`graph` call's card](/docs/code/#graphs). **Open as text** shows the file's lines instead. Every view reads through the same graph engine the agent uses, so the page never loads the whole file. The tab opens graphs in a worktree only, so a graph in the project's private folder has none.
 

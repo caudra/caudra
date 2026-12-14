@@ -112,7 +112,7 @@ Open the web UI on this machine, sign in from another device, and see or sign ou
 
 The web UI has a sidebar for projects and sessions, center tabs that hold chats, files, and terminals, and a right panel. Server pages manage devices, nodes, providers, and settings. See [Web UI](/docs/serve/web-ui/), and [Usage, speed, and efficiency](/docs/serve/usage/) for what each machine spent.
 
-## Media and HTML previews {#media-and-html-previews-experimental}
+## Media and HTML previews
 
 Images, PDFs, HTML pages, workbooks, drawings, audio, and video open in viewers in the page, and the **Artifacts** panel collects what a conversation showed. See [Previews and artifacts](/docs/serve/previews/).
 
@@ -132,11 +132,11 @@ The page follows changes through a stream of server-sent events at `GET /api/eve
 
 Each terminal the server runs has a center tab in the page. See [Terminals](/docs/serve/terminals/).
 
-## Built-in browser {#built-in-browser-experimental}
+## Built-in browser
 
 The server runs Chromium for its projects, shared by you and the agent. See [Built-in browser](/docs/serve/browser/).
 
-## Linked processes {#linked-processes-experimental}
+## Linked processes
 
 Another Caudra process, such as a TUI or `caudra node` on another machine, can link to the server. The web UI then shows that process's sessions, projects, files, and terminals as it shows its own. See [Nodes](/docs/serve/nodes/), [Link a TUI](/docs/serve/link-tui/), [Node configuration](/docs/serve/node-settings/), [Hub resources](/docs/serve/hub/), and [Hub library](/docs/serve/hub-library/).
 

@@ -151,7 +151,7 @@ Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand fla
 
 ## `caudra mobile setup`
 
-Configure this computer for the experimental [mobile app](/docs/mobile/#pair-a-server). It can install a login service, restart the server, and print a pairing code. Choose Connect for HTTPS or pass `--lan IP` to listen on a trusted network address. `--yes` accepts all changes, including the restart and login service.
+Configure this computer for [Caudra Mobile](/docs/mobile/#pair-a-server). It can install a login service, restart the server, and print a pairing code. Choose Connect for HTTPS or pass `--lan IP` to listen on a trusted network address. `--yes` accepts all changes, including the restart and login service.
 
 Setup waits for Connect to come online with a valid certificate. A phone cannot use a loopback address. After pairing, use Settings to send a test notification. Once the push service accepts it, your phone should show it shortly.
 

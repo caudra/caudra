@@ -1,5 +1,5 @@
 ---
-title: "Source control (experimental)"
+title: "Source control"
 description: "See a worktree's changes, commit, browse history, read diffs, resolve conflicts, and compare branches."
 ---
 

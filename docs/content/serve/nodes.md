@@ -1,5 +1,5 @@
 ---
-title: "Nodes (experimental)"
+title: "Nodes"
 description: "Link TUIs and caudra node processes on other machines to Caudra Serve, and manage them."
 ---
 

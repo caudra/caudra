@@ -1,5 +1,5 @@
 ---
-title: "Previews and artifacts (experimental)"
+title: "Previews and artifacts"
 description: "Viewers for images, PDFs, HTML pages, workbooks, drawings, and media, and the Artifacts panel."
 ---
 

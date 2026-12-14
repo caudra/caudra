@@ -85,7 +85,7 @@ The picker lists sessions in groups. **Suggested** holds up to five sessions tha
 
 Caudra remembers the session you pick for each source, such as each file, browser tab, app, or pull request, in this browser. Caudra never swaps that session for another. When it is archived, deleted, or on a machine that is offline, the button opens the picker, which says the session is no longer available. After an add, a toast names the session, and Caudra opens that session's chat and switches to it. A browser tab and an app's **Source** tab stay in front instead, and the toast offers **Open chat**. A file from **Files** or a tab's menu goes in as a link, so only a session on the same machine whose directory holds the file can take it. Another session refuses it, and the toast says why.
 
-## Session controls {#session-controls-experimental}
+## Session controls
 
 Each session lists the [native controls](/docs/acp/session-controls/#native-session-controls-experimental) it supports, and the page offers only those. Of these controls, a session the server starts lists only Stop and `/compact`. A native session that another Caudra process shares with the server can list more:
 
@@ -93,9 +93,9 @@ Each session lists the [native controls](/docs/acp/session-controls/#native-sess
 - **Revert.** **Revert** on a prompt restores the conversation, the files, or both to how they were before that prompt, in every tab.
 - **Other controllers.** A prompt another controller sent shows **From** and its name, such as **From TUI**. A question or approval answered elsewhere closes and says who answered it. When the owner replaces the conversation, as a compaction or revert in the TUI does, the page loads the conversation again and keeps your draft.
 - **Forks.** **Fork from here** opens the new session with the draft the owner hands over in its composer. When the owner warned about the fork, the warning shows above the composer until you dismiss it.
-- **Tasks.** In [Tasks](#background-work-experimental) and in a subagent's conversation, **Model and effort** and **Retry now** in the subagent's menu (⋯) switch its model and effort and end its retry wait.
+- **Tasks.** In [Tasks](#background-work) and in a subagent's conversation, **Model and effort** and **Retry now** in the subagent's menu (⋯) switch its model and effort and end its retry wait.
 
-## Background work {#background-work-experimental}
+## Background work
 
 Open **Tasks** in the right panel, or in the bottom bar below 1024 pixels wide, to see the session's subagents and background commands. A child task appears under the task that started it. Rows show status, elapsed time, and the latest activity and model when the server supplies them. A stack of layers marks a task that runs in the background, and an hourglass one the turn waits for. With no session open, the panel lists the sidebar's first eight sessions, and the one you choose opens on **Tasks**.
 
@@ -103,7 +103,7 @@ Select a subagent to open its [conversation](/docs/serve/chat/) in the chat, as 
 
 Subagent rows in the sidebar and **Open in Tasks** on chat cards open the same panel. A link such as `/sessions/<id>?panel=tasks&task=<task-id>` selects a task without replacing the main conversation. Reconnecting reloads the task list and the open conversation. When a TUI holds the session, the panel is read-only. On an older server, the panel names the controls that need a server update.
 
-## Commissions {#commissions-experimental}
+## Commissions
 
 Each [commission](/docs/messaging/commissions/) call a `code` snippet makes through `messaging` shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The card reads the commission from the hub again each time the hub reports a change, and each time a report or outcome on it reaches the chat, so **Watch** appears once a machine starts on it. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
 

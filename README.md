@@ -146,7 +146,7 @@ Caudra Mobile signs in to your server the way a browser does. A notification tel
 - **An address without an open port.** `caudra connect` gives the server an HTTPS address. The server dials out to a relay, so it works behind NAT and firewalls, with no VPN.
 - **A relay that cannot read your traffic.** TLS ends inside `caudra serve`, with a key that never leaves your machine, and the relay forwards bytes it cannot read. You can [run your own relay](https://caudra.ai/docs/connect/self-host/). Post-quantum key exchange protects the server, the relay, and the links between your machines.
 
-Caudra Mobile is experimental. Its Android app is shared with testers and is not yet in an app store. `caudra mobile setup` pairs it with your server.
+The Caudra Mobile Android app is shared with testers and is not yet in an app store. `caudra mobile setup` pairs it with your server.
 
 [Caudra Mobile](https://caudra.ai/docs/mobile/) · [Notifications](https://caudra.ai/docs/mobile/push/) · [Caudra Connect](https://caudra.ai/docs/connect/)
 
