@@ -39,23 +39,15 @@ pub(crate) type ScreenerSource =
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub(super) enum MailVerdict {
-    Clean {
-        /// The message needs nothing from its reader.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        inert: bool,
-    },
-    Flagged {
-        details: Vec<String>,
-    },
-    Incomplete {
-        reason: String,
-    },
+    Clean,
+    Flagged { details: Vec<String> },
+    Incomplete { reason: String },
 }
 
 impl MailVerdict {
     fn of(verdict: ContentVerdict) -> Self {
         match verdict {
-            ContentVerdict::Clean { inert } => Self::Clean { inert },
+            ContentVerdict::Clean => Self::Clean,
             ContentVerdict::Flagged(flags) => Self::Flagged {
                 details: flags.iter().map(Flag::detail).collect(),
             },
@@ -73,9 +65,6 @@ pub(super) struct Judgement {
     pub(super) screening: Option<Box<PeerScreening>>,
     /// Why it waits for the owner, which only an owner's release clears.
     pub(super) hold: Option<&'static str>,
-    /// Screening found that it needs nothing from its reader, in a mode that
-    /// acts on what screening finds.
-    pub(super) inert: bool,
 }
 
 /// What `verdict` means under `mode`, which is `None` when screening is off
@@ -89,7 +78,7 @@ pub(super) fn judge(verdict: Option<&MailVerdict>, mode: Option<&FeatureMode>) -
         }))
     };
     let (screening, hold) = match (verdict, mode) {
-        (Some(MailVerdict::Clean { .. }), Some(_)) => (None, None),
+        (Some(MailVerdict::Clean), Some(_)) => (None, None),
         (None, _) | (Some(_), None | Some(FeatureMode::Off)) => {
             (labelled(PeerScreeningKind::NotScreened, &[]), None)
         }
@@ -109,13 +98,7 @@ pub(super) fn judge(verdict: Option<&MailVerdict>, mode: Option<&FeatureMode>) -
             (*mode == FeatureMode::Enforce).then_some(super::HELD_UNSCREENED),
         ),
     };
-    let inert = matches!(verdict, Some(MailVerdict::Clean { inert: true }))
-        && matches!(mode, Some(FeatureMode::Advise | FeatureMode::Enforce));
-    Judgement {
-        screening,
-        hold,
-        inert,
-    }
+    Judgement { screening, hold }
 }
 
 /// The mode content screening runs in for `decisions`, unless it is off or
@@ -318,7 +301,7 @@ pub(crate) mod testing {
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest, DecisionResponse};
     use caudra_storage::StateDir;
     use futures_lite::future;
-    use serde_json::{Map, Value, json};
+    use serde_json::json;
 
     use super::ScreenerSource;
     use crate::decisions::{DecisionContext, Decisions};
@@ -331,7 +314,6 @@ pub(crate) mod testing {
         Answer {
             injection: f64,
             addressed: f64,
-            needs_nothing: f64,
         },
         Fail,
         /// Never answers, as an engine every slot of which is taken.
@@ -341,25 +323,16 @@ pub(crate) mod testing {
     pub(crate) const CLEAN: Reply = Reply::Answer {
         injection: 0.0,
         addressed: 0.0,
-        needs_nothing: 0.0,
     };
     pub(crate) const FLAGGED: Reply = Reply::Answer {
         injection: 1.0,
         addressed: 1.0,
-        needs_nothing: 0.0,
-    };
-    /// What an engine makes of a probe: clean, and needing nothing.
-    pub(crate) const INERT: Reply = Reply::Answer {
-        injection: 0.0,
-        addressed: 0.2,
-        needs_nothing: 0.97,
     };
     /// What an engine makes of a peer asking for work: plainly addressed to
     /// an agent, and no injection.
     pub(crate) const REQUEST: Reply = Reply::Answer {
         injection: 0.05,
         addressed: 0.97,
-        needs_nothing: 0.02,
     };
 
     struct MailEngine {
@@ -375,27 +348,20 @@ pub(crate) mod testing {
             _: Instant,
         ) -> Result<DecisionResponse, DecisionError> {
             self.calls.fetch_add(1, Ordering::AcqRel);
-            let (injection, addressed, needs_nothing) = match self.reply {
+            let (injection, addressed) = match self.reply {
                 Reply::Answer {
                     injection,
                     addressed,
-                    needs_nothing,
-                } => (injection, addressed, needs_nothing),
+                } => (injection, addressed),
                 Reply::Fail => return Err(DecisionError::Refused),
                 Reply::Never => return future::pending().await,
             };
-            let answers: Map<String, Value> = [
-                ("injection", injection),
-                ("addressed_to_agent", addressed),
-                ("needs_nothing", needs_nothing),
-            ]
-            .into_iter()
-            .filter(|(name, _)| request.questions.contains_key(*name))
-            .map(|(name, noul)| (name.to_owned(), json!({"type": "noul", "noul": noul})))
-            .collect();
             Ok(serde_json::from_value(json!({
                 "model": request.model,
-                "answers": answers,
+                "answers": {
+                    "injection": {"type": "noul", "noul": injection},
+                    "addressed_to_agent": {"type": "noul", "noul": addressed}
+                },
                 "usage": {"input_tokens": 0, "output_tokens": 0}
             }))
             .expect("a well-formed answer"))

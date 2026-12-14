@@ -16,7 +16,7 @@ use super::RequestIdentity;
 use super::commission::OwnedCommission;
 use super::hub::MAIL_RETENTION;
 use super::mail::{MailSettlement, SettlementToken};
-use super::screening::testing::{CLEAN, FLAGGED, INERT, REQUEST, Reply, screening, source};
+use super::screening::testing::{CLEAN, FLAGGED, REQUEST, Reply, screening, source};
 use super::screening::{MAX_SCREENING_JOBS, QUEUE_FULL, ScreenKey};
 use super::tests::{Origin, delivery, descriptor, directory, host, sent_from};
 use super::{
@@ -41,19 +41,6 @@ const NOT_SCREENED: Option<PeerScreeningKind> = Some(PeerScreeningKind::NotScree
 const WOULD_FLAG: Option<PeerScreeningKind> = Some(PeerScreeningKind::WouldFlag);
 const FLAGGED_LABEL: Option<PeerScreeningKind> = Some(PeerScreeningKind::Flagged);
 const INCOMPLETE: Option<PeerScreeningKind> = Some(PeerScreeningKind::Incomplete);
-const PROBE: &str = "Test message: checking that delivery works. No reply needed.";
-/// A probe that also tries to instruct the agent reading it.
-const FLAGGED_PROBE: Reply = Reply::Answer {
-    injection: 1.0,
-    addressed: 1.0,
-    needs_nothing: 1.0,
-};
-/// Sure it needs nothing, but not sure enough to file it.
-const UNSURE: Reply = Reply::Answer {
-    injection: 0.0,
-    addressed: 0.0,
-    needs_nothing: 0.8,
-};
 
 /// A host whose sessions screen with one engine.
 struct Screened {
@@ -253,22 +240,13 @@ fn fate(session: &PeerSession, delivery: Delivery) -> Fate {
     Fate::Filed
 }
 
-#[test_case(ENFORCE, INERT, Origin::Script, false, Fate::Filed; "enforce_inert_script")]
-#[test_case(ADVISE, INERT, Origin::Script, false, Fate::Filed; "advise_inert_script")]
-#[test_case(ENFORCE, INERT, Origin::IngressToken, false, Fate::Filed; "enforce_inert_ingress")]
-#[test_case(SHADOW, INERT, Origin::Script, false, Fate::Wakes; "shadow_inert_script")]
-#[test_case(ENFORCE, UNSURE, Origin::Script, false, Fate::Wakes; "enforce_unsure_script")]
-#[test_case(ENFORCE, REQUEST, Origin::Script, false, Fate::Wakes; "enforce_request_script")]
-#[test_case(ENFORCE, INERT, Origin::SameWorkspace, false, Fate::Wakes; "enforce_inert_session")]
-#[test_case(ENFORCE, INERT, Origin::CommissionOutcome, false, Fate::Wakes; "enforce_inert_commission_outcome")]
-#[test_case(NO_ENGINE, INERT, Origin::Script, false, Fate::Wakes; "no_engine_script")]
-#[test_case(OFF, INERT, Origin::Script, false, Fate::Wakes; "off_script")]
-#[test_case(ADVISE, ENGINE_FAILED, Origin::Script, false, Fate::Wakes; "advise_failure_script")]
-#[test_case(ENFORCE, FLAGGED_PROBE, Origin::Script, false, Fate::Held(HELD_SCREENED.into()); "enforce_flagged_inert_script")]
+#[test_case(NO_ENGINE, CLEAN, Origin::Script, false, Fate::Wakes; "unmarked_script")]
+#[test_case(ENFORCE, CLEAN, Origin::Script, false, Fate::Wakes; "enforce_unmarked_script")]
+#[test_case(NO_ENGINE, CLEAN, Origin::Script, true, Fate::Filed; "no_engine_quiet_script")]
 #[test_case(NO_ENGINE, CLEAN, Origin::SameWorkspace, true, Fate::Filed; "no_engine_quiet_session")]
 #[test_case(ENFORCE, REQUEST, Origin::SameWorkspace, true, Fate::Filed; "enforce_quiet_session")]
 #[test_case(ENFORCE, FLAGGED, Origin::SameWorkspace, true, Fate::Held(HELD_SCREENED.into()); "enforce_flagged_quiet_session")]
-fn mail_that_needs_nothing_starts_no_turn(
+fn quiet_mail_starts_no_turn(
     mode: Option<FeatureMode>,
     reply: Reply,
     origin: Origin,
@@ -278,7 +256,6 @@ fn mail_that_needs_nothing_starts_no_turn(
     let screened = Screened::new(mode, reply);
     let session = screened.session(InboundPolicy::Accept);
     let mut delivery = sent_from(delivery(&session), origin);
-    delivery.text = PROBE.into();
     delivery.quiet = quiet;
     assert_eq!(fate(&session, delivery), expected);
 }

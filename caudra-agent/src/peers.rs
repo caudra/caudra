@@ -190,7 +190,8 @@ const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
 pub const GUIDANCE_DROPPED: &str = "Its commission finished before a turn read it";
-pub const FILED: &str = "Filed in message history without a turn, because it asked for nothing";
+pub const FILED: &str =
+    "Filed in message history without a turn, because its sender marked it quiet";
 pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission this session works on. Stopping this step so the next one reads it";
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
@@ -950,16 +951,10 @@ impl InboxItem {
         }
     }
 
-    /// Whether this message, waiting for a turn, asks nothing of one: its
-    /// sender marked it quiet, or screening found it `inert` and it comes
-    /// from a script, webhook or app outside every session and carries no
-    /// commission.
-    fn needs_nothing(&self, inert: bool) -> bool {
-        let delivery = &self.delivery;
-        matches!(self.state, ItemState::Pending)
-            && !self.passive
-            && (delivery.quiet
-                || (inert && delivery.unanswerable() && delivery.commission.is_none()))
+    /// Whether this message, waiting for a turn, asks nothing of one because
+    /// its sender marked it quiet.
+    fn needs_nothing(&self) -> bool {
+        matches!(self.state, ItemState::Pending) && !self.passive && self.delivery.quiet
     }
 
     fn observed(&self) -> ObservedMessage {
@@ -5121,9 +5116,8 @@ impl SessionInner {
         };
         state.bytes += bytes;
         if let Some(judgement) = self.judgement(state, &item.delivery) {
-            let inert = judgement.inert;
             state.admit_screened(&mut item, judgement);
-            if item.needs_nothing(inert) {
+            if item.needs_nothing() {
                 return Ok(Some(self.file(state, item)));
             }
         }
@@ -5228,7 +5222,6 @@ impl SessionInner {
             return Some(Judgement {
                 screening: None,
                 hold: None,
-                inert: false,
             });
         }
         let key = ScreenKey::of(delivery);
@@ -5267,10 +5260,8 @@ impl SessionInner {
         let Some(mut item) = state.inbox.remove(index) else {
             return;
         };
-        let judgement = judge(verdict, mode.as_ref());
-        let inert = judgement.inert;
-        state.admit_screened(&mut item, judgement);
-        if item.needs_nothing(inert) {
+        state.admit_screened(&mut item, judge(verdict, mode.as_ref()));
+        if item.needs_nothing() {
             let settlement = item.settlement.clone();
             let receipt = self.file(&mut state, item);
             if let Some(settlement) = settlement
