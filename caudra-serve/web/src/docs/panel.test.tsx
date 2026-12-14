@@ -51,7 +51,18 @@ const BROWSER: DocsPage = {
   markdown: ["# Built-in browser", "", "Tabs the agent drives."].join("\n"),
   headings: [{ level: 1, title: "Built-in browser", anchor: "built-in-browser", line: 0 }],
 }
-const PAGES = [SERVE, BROWSER, PERMISSIONS]
+const DEVICES: DocsPage = {
+  slug: "serve/sign-in",
+  title: "Sign-in and devices",
+  description: "Browsers signed in to the server.",
+  group: "Guides",
+  markdown: ["# Sign-in and devices", "", "## Devices", "", "Each browser you signed in."].join("\n"),
+  headings: [
+    { level: 1, title: "Sign-in and devices", anchor: "sign-in-and-devices", line: 0 },
+    { level: 2, title: "Devices", anchor: "devices", line: 2 },
+  ],
+}
+const PAGES = [SERVE, DEVICES, BROWSER, PERMISSIONS]
 const CONTENTS: DocsContents = {
   version: "0.2.0",
   groups: [
@@ -321,8 +332,8 @@ test("signed out, the panel asks to sign in", async () => {
 test("a help button opens the Docs panel at its topic's section", async () => {
   const { store, router } = await mount(<HelpButton topic="devices" label="devices" />)
   await click(button("Help with devices"))
-  expect(store.getState().docsPlace).toEqual({ doc: "serve", section: "devices" })
-  expect(router.state.location.search).toMatchObject({ panel: "docs", doc: "serve", section: "devices" })
+  expect(store.getState().docsPlace).toEqual({ doc: "serve/sign-in", section: "devices" })
+  expect(router.state.location.search).toMatchObject({ panel: "docs", doc: "serve/sign-in", section: "devices" })
 })
 
 test("a help button opened after a search shows its section, not the search", async () => {
@@ -335,7 +346,7 @@ test("a help button opened after a search shows its section, not the search", as
   )
   const results = () => document.querySelector('[aria-label="Docs search results"]')
   await click(button("Help with devices"))
-  await settled(() => shown().includes("Each signed-in browser."))
+  await settled(() => shown().includes("Each browser you signed in."))
   search(SEARCHED)
   await settled(() => results() !== null)
   await act(async () => router.navigate({ to: "/", search: (previous) => ({ ...previous, panel: "chat" }), replace: true }))
