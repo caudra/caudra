@@ -16,8 +16,6 @@ use caudra_storage::efficiency::{
 pub const TASK_QUIET: Duration = Duration::from_secs(30 * 60);
 /// How long a task waits for the judge before defaults stand in.
 pub const JUDGE_PATIENCE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Labels the judge gave a lower probability than this are uncertain.
-pub const CONFIDENT: f64 = 0.85;
 /// The share of a task's output its main model must write, else the task is
 /// mixed.
 pub const DRIVER_SHARE: f64 = 0.8;
@@ -54,11 +52,13 @@ pub const CAPABILITIES: [&str; 6] = [
 /// The output a model wrote in a task, all of it and by thinking level.
 type Written<'a> = (u64, BTreeMap<&'a str, u64>);
 
-/// When assembly runs, and whether a judge labels turns.
+/// When assembly runs, whether a judge labels turns, and the probability
+/// below which its labels are uncertain.
 #[derive(Debug, Clone)]
 pub struct Assembly {
     pub now_ms: u64,
     pub judging: bool,
+    pub confident: f64,
 }
 
 impl Assembly {
@@ -215,8 +215,8 @@ impl Assembly {
                     );
                     settlements.push(closed.close(
                         CloseReason::NewRequest,
-                        acceptance,
-                        uncertain,
+                        (acceptance, uncertain),
+                        self.confident,
                         subagent_cost,
                     ));
                 }
@@ -232,7 +232,12 @@ impl Assembly {
             && last.rewound_at_ms.is_none()
             && self.awaits_judge(open.judged(last));
         if self.quiet(last) && !undecided {
-            settlements.push(open.close(CloseReason::Quiet, None, false, subagent_cost));
+            settlements.push(open.close(
+                CloseReason::Quiet,
+                (None, false),
+                self.confident,
+                subagent_cost,
+            ));
         }
     }
 
@@ -284,7 +289,7 @@ impl Assembly {
             };
         }
         if let Some(label) = label(judged, NEXT_PROMPT) {
-            let uncertain = label.probability < CONFIDENT;
+            let uncertain = label.probability < self.confident;
             return match label.label.as_str() {
                 CORRECTION => FollowUp::Same {
                     correction: true,
@@ -377,12 +382,12 @@ impl<'a> OpenTask<'a> {
     fn close(
         self,
         reason: CloseReason,
-        acceptance: Option<&Label>,
-        uncertain: bool,
+        (acceptance, uncertain): (Option<&Label>, bool),
+        confident: f64,
         subagent_cost: &impl Fn(&StoredTurn) -> RunSpend,
     ) -> Settlement {
         let last = self.turns[self.turns.len() - 1];
-        let (outcome, source, outcome_uncertain) = outcome(last, acceptance);
+        let (outcome, source, outcome_uncertain) = outcome(last, acceptance, confident);
         let spent_by_runs = self
             .turns
             .iter()
@@ -481,9 +486,13 @@ impl<'a> OpenTask<'a> {
 }
 
 /// How a task whose last turn is `last` went. A signal of the turn decides
-/// first, then the judge, then the default that a finished turn did the
-/// work.
-fn outcome(last: &StoredTurn, acceptance: Option<&Label>) -> (TaskOutcome, OutcomeSource, bool) {
+/// first, then the judge, uncertain below `confident`, then the default that
+/// a finished turn did the work.
+fn outcome(
+    last: &StoredTurn,
+    acceptance: Option<&Label>,
+    confident: f64,
+) -> (TaskOutcome, OutcomeSource, bool) {
     if last.rewound_at_ms.is_some() || last.record.end != TurnEnd::Finished {
         return (TaskOutcome::Abandoned, OutcomeSource::Signal, false);
     }
@@ -491,7 +500,7 @@ fn outcome(last: &StoredTurn, acceptance: Option<&Label>) -> (TaskOutcome, Outco
         return (
             TaskOutcome::Succeeded,
             OutcomeSource::Judge,
-            label.probability < CONFIDENT,
+            label.probability < confident,
         );
     }
     match label(last, ENDING) {
@@ -500,7 +509,7 @@ fn outcome(last: &StoredTurn, acceptance: Option<&Label>) -> (TaskOutcome, Outco
                 FINISHED => TaskOutcome::Succeeded,
                 _ => TaskOutcome::Abandoned,
             };
-            (outcome, OutcomeSource::Judge, label.probability < CONFIDENT)
+            (outcome, OutcomeSource::Judge, label.probability < confident)
         }
         None => (TaskOutcome::Succeeded, OutcomeSource::Assumed, true),
     }
@@ -535,11 +544,11 @@ fn driver<'a>(uses: impl Iterator<Item = &'a ModelUse>) -> (String, String, Stri
 }
 
 /// Whether a task needed each capability, from the labels of its turns: yes
-/// when the judge said so confidently of any turn, no when it confidently
-/// said no of every turn it answered for, and unknown otherwise.
-pub fn capabilities(labels: &[Label]) -> BTreeMap<&'static str, Option<bool>> {
+/// when the judge said so at `confident` or above of any turn, no when it
+/// said no that surely of every turn it answered for, and unknown otherwise.
+pub fn capabilities(labels: &[Label], confident: f64) -> BTreeMap<&'static str, Option<bool>> {
     let sure =
-        |label: &Label, answer: &str| label.label == answer && label.probability >= CONFIDENT;
+        |label: &Label, answer: &str| label.label == answer && label.probability >= confident;
     CAPABILITIES
         .into_iter()
         .map(|capability| {
@@ -605,6 +614,7 @@ mod tests {
     const RUN_COST: f64 = 0.25;
     const SURE: f64 = 0.95;
     const UNSURE: f64 = 0.6;
+    const CONFIDENT: f64 = 0.8;
     const RUN: &str = "run-1";
 
     fn quiet_after(turns: &[StoredTurn]) -> u64 {
@@ -708,7 +718,14 @@ mod tests {
     }
 
     fn assemble(turns: &[StoredTurn], now_ms: u64, judging: bool) -> Vec<(TaskRecord, Vec<i64>)> {
-        tasks(Assembly { now_ms, judging }.assemble(turns, |_| RunSpend::default()))
+        tasks(
+            Assembly {
+                now_ms,
+                judging,
+                confident: CONFIDENT,
+            }
+            .assemble(turns, |_| RunSpend::default()),
+        )
     }
 
     /// Outcome, source, uncertain, confirmed, turns and corrections.
@@ -943,6 +960,7 @@ mod tests {
             Assembly {
                 now_ms: quiet_after(&turns.turns),
                 judging: true,
+                confident: CONFIDENT,
             }
             .assemble(&turns.turns, |turn| {
                 if turn.record.prompt_id == parent {
@@ -1012,6 +1030,7 @@ mod tests {
         let assembly = Assembly {
             now_ms: quiet_after(&old.turns) + patience,
             judging: false,
+            confident: CONFIDENT,
         };
 
         assert_eq!(assembly.left_behind(&all), old.turns);
@@ -1025,6 +1044,7 @@ mod tests {
         let assembly = Assembly {
             now_ms: turns.turns[0].record.ended_at_ms + after_end_ms,
             judging: true,
+            confident: CONFIDENT,
         };
 
         assembly.next_due(&turns.turns)
@@ -1050,6 +1070,7 @@ mod tests {
         let settlements = Assembly {
             now_ms: START,
             judging: true,
+            confident: CONFIDENT,
         }
         .assemble(&turns.turns, |_| RunSpend::default());
 
@@ -1070,6 +1091,7 @@ mod tests {
         let assembly = Assembly {
             now_ms: START,
             judging: true,
+            confident: CONFIDENT,
         };
 
         let ready: Vec<i64> = assembly
@@ -1101,7 +1123,7 @@ mod tests {
             .chain([label(CODE_CHANGES, (YES, SURE))])
             .collect();
 
-        let found = capabilities(&labels);
+        let found = capabilities(&labels, CONFIDENT);
 
         assert_eq!(found.len(), CAPABILITIES.len());
         assert_eq!(found[LONG_CONTEXT], expected);

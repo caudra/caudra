@@ -1,5 +1,6 @@
 {
-  "baseline": {"right": 6, "wrong": 0, "undecided": 1, "p50_ms": 169, "p95_ms": 210},
+  "baseline": {"right": 13, "wrong": 0, "undecided": 4, "p50_ms": 139, "p95_ms": 151},
+  "baseline_note": "Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 13 right, 0 wrong, 4 undecided.",
   "cases": [
     {
       "request": "How do I configure permission rules for shell commands in caudra.toml?",

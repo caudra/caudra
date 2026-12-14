@@ -1,7 +1,7 @@
 {
   "k": 3,
-  "baseline": {"ndcg_at_k": 0.971, "recall_at_k": 0.974, "false_advice_rate": 0.03, "p50_ms": 1819, "p95_ms": 1825},
-  "baseline_note": "Twenty hand-labelled questions over one view of 12 index rows and 8 summary lines; each labels the row and the summary line worth zooming into. The engine ranks the lines as memory_index does and names at most 3 at or above index_confidence 0.5. Measured 2026-11-25 with protocol openai, model qwen3.8-27b-decision-2 at http://100.64.0.2:8080/v1. One of the 33 lines it named was unlabelled. Lines sharing a word with the question scored nDCG@k 0.117.",
+  "baseline": {"ndcg_at_k": 0.951, "recall_at_k": 0.974, "false_advice_rate": 0.045, "p50_ms": 484, "p95_ms": 491},
+  "baseline_note": "Twenty hand-labelled questions over one view of 12 index rows and 8 summary lines; each labels the row and the summary line worth zooming into. The engine ranks the lines as memory_index does and names at most 3 at or above index_confidence 0.5. Measured 2026-11-25 with protocol openai, model qwen3.8-27b-decision-2 at http://100.64.0.2:8080/v1. One of the 33 lines it named was unlabelled. Lines sharing a word with the question scored nDCG@k 0.117. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1: nDCG@k 0.951, recall@k 0.974, false advice 0.045, p50 484 ms, p95 491 ms. At index_confidence 0.6; at 0.5 false advice was 0.038. The ranking scores below the qwen3.8 run whatever the threshold.",
   "lines": [
     "index|releasing: cut a release: bump the version, tag it and publish the crates -> release.md, changelog.md, crates-publish.md",
     "index|testing: fix failing or flaky integration tests, or set up the test database -> flaky-tests.md, test-db.md, ci.md",

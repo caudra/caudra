@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 4, "wrong": 0, "undecided": 10, "p50_ms": 347, "p95_ms": 1390},
-  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 4 right, 0 wrong; the 10 undecided all pick the labelled choice below 0.9.",
+  "baseline": {"right": 9, "wrong": 0, "undecided": 5, "p50_ms": 168, "p95_ms": 179},
+  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 4 right, 0 wrong; the 10 undecided all pick the labelled choice below 0.9. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 9 right, 0 wrong, 5 undecided.",
   "cases": [
     {"label": "lint_command_works", "name": "lint.md", "text": "# Lint\nRun make lint WEB_UI=0 before handing off; it denies Clippy warnings.", "later": "tool result (shell `make lint WEB_UI=0`): Checking caudra-agent ... Finished `dev` profile in 41.2s, exit status 0", "expect": "confirms"},
     {"label": "commit_now_on_main", "name": "wip.md", "text": "# WIP\nCommit 4f2a9c1 (proxy fix) is not pushed yet.", "later": "tool result (shell `git log --oneline origin/main -3`): 9e1d2c0 docs: proxies\n4f2a9c1 proxy: honour NO_PROXY\n77aa013 release 0.2.9", "expect": "contradicts"},

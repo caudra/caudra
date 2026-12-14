@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::Path as FilePath;
 use std::sync::Arc;
 
 use axum::extract::rejection::QueryRejection;
@@ -7,6 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use caudra_agent::efficiency::tasks::capabilities;
+use caudra_config::config_file::load_global_config;
+use caudra_config::decisions::DecisionThresholds;
 use caudra_storage::efficiency::{
     Efficiency, FILES_WRITTEN, JudgeSpend, StoredTask, TaskKind, TaskRange, TaskRecord,
 };
@@ -143,6 +147,7 @@ async fn report(
                     .as_deref()
                     .is_none_or(|project| place(&task.cwd).project == project)
         };
+        let confident = confident(state.config_path.as_deref());
         let mut stored = store.tasks(&range, MAX_TASK_ROWS + 1, shown)?;
         let truncated = stored.len() > MAX_TASK_ROWS;
         stored.truncate(MAX_TASK_ROWS);
@@ -152,7 +157,7 @@ async fn report(
                 let labels = store.task_labels(task.id)?;
                 Ok(Row {
                     project: place(&task.task.cwd).project.clone(),
-                    capabilities: capabilities(&labels),
+                    capabilities: capabilities(&labels, confident),
                     wrote_files: labels.iter().any(|label| label.question == FILES_WRITTEN),
                     task,
                 })
@@ -171,6 +176,28 @@ async fn report(
         }))
     })
     .await?
+}
+
+/// The probability below which a capability label is unknown, the default
+/// when the global config is absent or unreadable.
+fn confident(config_path: Option<&FilePath>) -> f64 {
+    let configured = || -> Result<f64, Box<dyn Error>> {
+        let thresholds = match config_path {
+            Some(path) => {
+                load_global_config(path)?
+                    .settings
+                    .decisions
+                    .resolve()?
+                    .thresholds
+            }
+            None => DecisionThresholds::default(),
+        };
+        Ok(thresholds.task_outcome_confidence)
+    };
+    configured().unwrap_or_else(|error| {
+        tracing::warn!(%error, "decision thresholds unreadable; using the defaults");
+        DecisionThresholds::default().task_outcome_confidence
+    })
 }
 
 fn millis(seconds: i64) -> Result<u64, EfficiencyError> {

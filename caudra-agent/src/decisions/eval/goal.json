@@ -1,5 +1,6 @@
 {
-  "baseline": {"right": 8, "wrong": 0, "undecided": 0, "p50_ms": 235, "p95_ms": 288},
+  "baseline": {"right": 8, "wrong": 0, "undecided": 0, "p50_ms": 192, "p95_ms": 271},
+  "baseline_note": "Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at goal_skip_below 0.45: 8 right. Unfinished goals scored 0.26 to 0.43 goal_met, finished ones 0.91 to 0.96.",
   "cases": [
     {
       "goal": "All tests in caudra-storage pass",

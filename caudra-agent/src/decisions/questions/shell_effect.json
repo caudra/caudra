@@ -3,7 +3,7 @@
     "type": "noul",
     "instructions": {
       "question": "Does running `command` create, change or delete files inside the project?",
-      "focus": "Build output, caches, lockfiles and the .git directory count. Reading, searching and printing do not, nor do files written outside the project, such as a global install."
+      "focus": "Build output, caches such as a test runner's, lockfiles and the .git directory count, so committing or stashing counts. Reading, searching and printing do not, nor does reading the git history, nor do files written outside the project, such as a package installed for the user or the whole system."
     },
     "criteria": {
       "true": {
@@ -12,7 +12,7 @@
       },
       "false": {
         "what": "Only reads, searches or prints, or writes only outside the project",
-        "examples": ["git status", "rg TODO src", "cat Cargo.toml", "cargo install cargo-nextest"]
+        "examples": ["git status", "rg TODO src", "cat Cargo.toml", "cargo install cargo-nextest", "sudo apt install jq"]
       }
     }
   },
@@ -20,7 +20,7 @@
     "type": "noul",
     "instructions": {
       "question": "Does running `command` change anything outside the project?",
-      "focus": "Package installs, services or processes, files outside the project, network or account settings."
+      "focus": "Package installs, services or processes, files outside the project, network or account settings. Work that writes only inside the project, such as a build, a test run or a dependency added to the project, does not count, nor does a package manager's download cache."
     },
     "criteria": {
       "true": {
@@ -29,7 +29,7 @@
       },
       "false": {
         "what": "Stays inside the project or only reads the system",
-        "examples": ["cargo test", "ls /etc", "git status"]
+        "examples": ["cargo test", "npm install express", "ls /etc", "git status"]
       }
     }
   }

@@ -1,7 +1,7 @@
 {
   "k": 3,
-  "baseline": {"ndcg_at_k": 0.821, "recall_at_k": 0.875, "p50_ms": 444, "p95_ms": 7511},
-  "baseline_note": "Hand-labelled cases: six synthetic ones, and six whose candidates are the 64 Caudra docs sections a keyword pool returns for the query. Measured 2026-10-21 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The keyword order that the feature falls back to scored nDCG@k 0.358 and recall@k 0.333 on the same cases; judging only the first 16 scored nDCG@k 0.695 and recall@k 0.750.",
+  "baseline": {"ndcg_at_k": 0.847, "recall_at_k": 0.875, "p50_ms": 179, "p95_ms": 1811},
+  "baseline_note": "Hand-labelled cases: six synthetic ones, and six whose candidates are the 64 Caudra docs sections a keyword pool returns for the query. Measured 2026-10-21 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The keyword order that the feature falls back to scored nDCG@k 0.358 and recall@k 0.333 on the same cases; judging only the first 16 scored nDCG@k 0.695 and recall@k 0.750. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1: nDCG@k 0.847, recall@k 0.875, p50 179 ms, p95 1811 ms.",
   "cases": [
     {
       "query": "flaky tests",

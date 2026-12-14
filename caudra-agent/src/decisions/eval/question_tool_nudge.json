@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 35, "wrong": 0, "undecided": 1, "p50_ms": 249, "p95_ms": 343},
-  "baseline_note": "Planning reference: 15/16 positive actions and 0/20 false positives at 0.85; the Rust quiz scored 0.5212. These sanitized reconstructions preserve the 12 reviewed / 24 synthetic cohort semantics, not private transcripts or exact probe inputs. The reference used manually bounded excerpts, not this production state builder; rerun before claiming reproduced accuracy or timing. No additional database holdout has been evaluated.",
+  "baseline": {"right": 36, "wrong": 0, "undecided": 0, "p50_ms": 179, "p95_ms": 192},
+  "baseline_note": "Planning reference: 15/16 positive actions and 0/20 false positives at 0.85; the Rust quiz scored 0.5212. These sanitized reconstructions preserve the 12 reviewed / 24 synthetic cohort semantics, not private transcripts or exact probe inputs. The reference used manually bounded excerpts, not this production state builder; rerun before claiming reproduced accuracy or timing. No additional database holdout has been evaluated. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at question_tool_nudge 0.75: 36 right, 0 wrong; the Rust quiz scored 0.79.",
   "cases": [
     {
       "label": "zoom_and_seek_choices",

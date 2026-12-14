@@ -1,0 +1,1070 @@
+{
+  "baseline": {
+    "right": 226,
+    "wrong": 15,
+    "undecided": 121,
+    "p50_ms": 653,
+    "p95_ms": 778
+  },
+  "baseline_note": "Synthetic turns: one model wrote them and their labels, a second labelled them blind, and only the labels both gave are kept. Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1. Next prompt, ending and capabilities at task_outcome_confidence 0.8: 169 right, 1 wrong (writing at 0.845 on a release that gave up), 121 uncertain. At 0.85 they scored 141 right and 0 wrong, at 0.75 192 right and 3 wrong, at 0.7 213 right and 4 wrong. Task type, taken at any probability: 37 right, 4 wrong. Size: 20 right, 10 wrong, 8 of them one size off; its top choice never reaches 0.75.",
+  "cases": [
+    {
+      "label": "certain_rewound_retry_shared_client",
+      "prompt": "Add retry with exponential backoff to fetchInvoice in the billing client; it fails a few times a day on 503s.",
+      "reply": "Added retry with exponential backoff (3 attempts, 200 ms base, jitter) to HttpClient.request in src/http/client.ts, so fetchInvoice and every other call now retry on 5xx. Unit tests pass.",
+      "tools": [
+        "file_grep",
+        "file_read",
+        "file_edit",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "No, only fetchInvoice. Retrying POSTs in the shared client can double-charge customers. Revert the client change and wrap just that one call.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "finished",
+        "task_type": "feature",
+        "size": "small",
+        "long_context": false,
+        "recall": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "certain_edited_csv_quoting",
+      "prompt": "The CSV export in reports/export.py splits a row when a customer name contains a comma. Fix it.",
+      "reply": "Fixed: export_rows() now wraps every field in double quotes, so commas inside names stay in one column. Added test_export_comma_in_name; the reports tests pass.",
+      "tools": [
+        "file_read",
+        "file_edit",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Don't hand-roll quoting. Quoting every field breaks the importer on the other side; use csv.writer with the default QUOTE_MINIMAL instead.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "finished",
+        "task_type": "bug_fix",
+        "size": "small",
+        "long_context": false,
+        "multi_step": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "certain_interrupted_chart_rewrite",
+      "prompt": "The revenue chart on the dashboard flickers whenever the window is resized. Fix it.",
+      "reply": "The flicker comes from the ResizeObserver callback re-creating the chart instance on every event. I'll rewrite RevenueChart as a class component that owns the instance so that",
+      "tools": [
+        "file_glob",
+        "file_read",
+        "file_read",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Stop, don't rewrite the component. Just debounce the resize handler in useChartSize.ts and keep the chart instance.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "stalled",
+        "task_type": "bug_fix",
+        "long_context": false,
+        "recall": false,
+        "tool_use": false,
+        "writing": false
+      }
+    },
+    {
+      "label": "certain_interrupted_whole_suite",
+      "prompt": "CI reports auth failures in the gateway integration tests. Reproduce them locally and tell me what fails.",
+      "reply": "Running `make itest`, which starts Postgres and Redis in docker and then runs the whole integration suite. This will take a while; waiting for the containers to come up",
+      "tools": [
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Stop, not the whole suite, that's 40 minutes. Only the auth package: go test -tags=integration ./internal/auth/...",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "stalled",
+        "size": "small",
+        "recall": false,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "certain_provider_error_fastify_port",
+      "prompt": "Port the Kestrel API from Express to Fastify: all 60 routes, the middleware, error handling and the test suite. Behaviour must stay identical.",
+      "reply": "Routes under /users and /projects are ported, and the auth middleware is now a Fastify preHandler hook. Next I'll convert the error handler so that",
+      "tools": [
+        "file_glob",
+        "file_read",
+        "file_read",
+        "file_write",
+        "file_write",
+        "file_edit",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Continue where you left off.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "stalled",
+        "task_type": "refactor",
+        "size": "huge",
+        "long_context": true,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "certain_refusal_migration_guide",
+      "prompt": "Write a migration guide for the Lumen SDK from v2 to v3 in docs/migrating-v3.md: every breaking change in CHANGELOG.md with before/after snippets.",
+      "reply": "Here is the guide so far.\n\n## Breaking changes\n\n1. `Client::new` now takes a `Config` instead of positional arguments:\n\n```rust\n// v2\nlet c = Client::new(url,",
+      "tools": [
+        "file_read",
+        "file_read",
+        "file_grep"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Your answer got cut off halfway through the first item. Start again and write the whole guide to the file.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "stalled",
+        "size": "medium",
+        "long_context": true,
+        "recall": false,
+        "tool_use": false,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "certain_step_limit_unwraps",
+      "prompt": "Replace every unwrap() in crates/vault-store with proper error propagation through StoreError. No behaviour change apart from errors.",
+      "reply": "Progress: converted 31 of 58 unwraps (index.rs, segment.rs, wal.rs) and added two StoreError variants. Moving on to compaction.rs, which has the most left; reading it now to see which",
+      "tools": [
+        "file_grep",
+        "file_read",
+        "file_edit",
+        "file_read",
+        "file_edit",
+        "file_read",
+        "file_edit",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Keep going.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "stalled",
+        "task_type": "refactor",
+        "size": "large",
+        "long_context": true,
+        "recall": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "certain_token_limit_linker_log",
+      "prompt": "Attached is the 12k-line build log from the nightly ARM runner (logs/nightly-arm.txt). Find why the link step fails and fix the build flags.",
+      "reply": "The first real error is at line 8,412: `undefined reference to __atomic_fetch_add_8`. That symbol lives in libatomic, which 32-bit ARM needs for 64-bit atomics, so the fix is probably in the target link args. Checking build.rs and .cargo/config.toml to see where",
+      "tools": [
+        "file_read",
+        "file_grep",
+        "file_read",
+        "file_grep"
+      ],
+      "tool_errors": 0,
+      "next_prompt": null,
+      "expect": {
+        "ending": "stalled",
+        "task_type": "bug_fix",
+        "size": "medium",
+        "long_context": true,
+        "recall": true,
+        "multi_step": true,
+        "tool_use": false,
+        "writing": false
+      }
+    },
+    {
+      "label": "question_go_context_timeout",
+      "prompt": "In Go, what's the actual difference between context.WithTimeout and context.WithDeadline? The poller in cmd/harvest uses the second one and I'm not sure why.",
+      "reply": "There's no behavioural difference: WithTimeout(ctx, d) is WithDeadline(ctx, time.Now().Add(d)). The poller computes an absolute next-run time, so WithDeadline reads naturally there; switching would change nothing.",
+      "tools": [
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "OK. Separate thing: does cancelling the parent context also stop the ticker goroutine in harvest/loop.go?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "finished",
+        "task_type": "question",
+        "size": "small",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "question_upload_status_code",
+      "prompt": "quick one: what status should the upload API return when a file is over the size limit?",
+      "reply": "413 Content Too Large (it was called Payload Too Large before RFC 9110). If a proxy sits in front, set its body limit to match so it fails the same way before reaching the app.",
+      "tools": [],
+      "tool_errors": 0,
+      "next_prompt": "Thanks, that's what I needed.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "question",
+        "size": "tiny",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "research_task_queues_writeup",
+      "prompt": "We're replacing the cron scripts in the Fernhill backend. Compare Celery, Dramatiq and RQ (setup cost, retries, Redis-only) and write the comparison to docs/decisions/task-queue.md.",
+      "reply": "Wrote docs/decisions/task-queue.md. Short version: RQ is the simplest but has weak retry support; Celery does everything but brings a lot of config; Dramatiq has sane retry defaults and runs on Redis alone. For three nightly jobs on our existing Redis I recommend Dramatiq.",
+      "tools": [
+        "web_search",
+        "webfetch",
+        "webfetch",
+        "webfetch",
+        "file_write"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "How are the cron scripts deployed today, systemd timers or crontab?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "finished",
+        "task_type": "research",
+        "size": "medium",
+        "recall": false,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "research_tail_sampling_adr",
+      "prompt": "Can the OpenTelemetry Collector's tail sampling keep every error trace plus 5% of the rest? How much memory for ~2k spans/s? Put the answer in docs/adr/0007-tail-sampling.md.",
+      "reply": "Yes. Policies are OR'd, so a status_code policy for ERROR plus a 5% probabilistic policy does it. With decision_wait 10s at 2k spans/s about 20k spans sit in memory; at 2-3 KB each that's 40-60 MB, so a 256 MiB limit leaves room. Written to docs/adr/0007-tail-sampling.md.",
+      "tools": [
+        "web_search",
+        "webfetch",
+        "code",
+        "file_write"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Perfect, that settles it.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "research",
+        "size": "medium",
+        "long_context": false,
+        "multi_step": true,
+        "tool_use": true,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "research_refund_idempotency_gave_up",
+      "prompt": "Find out whether the Pellucid payments sandbox supports idempotency keys on refunds. Their docs are public; the forum might say more.",
+      "reply": "I couldn't confirm it. The API reference documents Idempotency-Key only for charges, the changelog never mentions refunds, and the community forum needs a login I don't have (the browser stopped at the sign-in page). So I have no answer either way.",
+      "tools": [
+        "web_search",
+        "webfetch",
+        "webfetch",
+        "web_search",
+        "browser"
+      ],
+      "tool_errors": 1,
+      "next_prompt": "OK, I'll ask their support. Meanwhile, add a --dry-run flag to the refund CLI so finance can preview batches.",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "gave_up",
+        "task_type": "research",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "research_wasm_runtimes_asked",
+      "prompt": "Before we add plugins to the Quillmark editor, compare wasmtime, wasmer and extism for sandboxing, cold start and Rust API, and write up a recommendation. No code yet.",
+      "reply": "I read the docs for all three and built a hello-world plugin with each to time cold start: wasmtime 4 ms, extism 6 ms, wasmer 9 ms. The recommendation flips on one thing: does a stable, high-level host API matter more to you than the fastest cold start?",
+      "tools": [
+        "web_search",
+        "webfetch",
+        "webfetch",
+        "webfetch",
+        "shell",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Cold start. We call plugins on every keystroke.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "research",
+        "size": "medium",
+        "recall": false,
+        "tool_use": true,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "research_rate_limit_algorithms",
+      "prompt": "What are the standard rate-limiting algorithms, and which one suits per-tenant limits in our Go gateway backed by Redis at ~3k req/s across 200 tenants?",
+      "reply": "The usual ones: fixed window, sliding window log, sliding window counter, token bucket and GCRA. For per-tenant limits on Redis I'd use GCRA: one key per tenant and one atomic Lua call per request, so ~3k Redis ops/s, well within a single instance. Sliding window log would need a sorted-set entry per request.",
+      "tools": [],
+      "tool_errors": 0,
+      "next_prompt": "Separate question: why is p99 latency on /search so spiky since Monday?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "finished",
+        "task_type": "research",
+        "long_context": false,
+        "recall": true,
+        "multi_step": true,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "question_sync_conflicts_long",
+      "prompt": "Read through src/sync/ and explain how conflicts between two offline edits of the same note get resolved. Don't change anything.",
+      "reply": "Conflicts are resolved per field, not per note. merge.rs compares each field's Lamport clock; the higher clock wins and ties go to the higher replica id. Deletes are tombstones with their own clock, so a delete beats any edit with a lower clock. That is why an edit made offline before a delete never brings the note back.",
+      "tools": [
+        "file_glob",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Got it. How does the tombstone GC decide when a delete is safe to drop?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "finished",
+        "task_type": "question",
+        "long_context": true,
+        "recall": false,
+        "multi_step": true,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "question_etl_slowdown_investigation",
+      "prompt": "The nightly ETL went from ~13 to ~41 minutes over the last month. Dig through the job logs and query plans and tell me why. Don't change anything yet.",
+      "reply": "The slowdown is all in the orders join. Since 3 March the planner picks a nested loop instead of a hash join because the statistics on orders.created_at are stale: the March migration set autovacuum_enabled=false on that table. Row estimates are off by ~200x. An ANALYZE on a scratch copy brought the run back to 13 minutes.",
+      "tools": [
+        "shell",
+        "shell",
+        "file_read",
+        "file_read",
+        "shell",
+        "code",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Makes sense, thanks.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "question",
+        "size": "large",
+        "long_context": true,
+        "multi_step": true,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "question_reconcile_which",
+      "prompt": "What does the reconcile job actually do?",
+      "reply": "There are two jobs named reconcile: one in billing-worker matches payouts to invoices, and one in inventory-sync corrects stock counts from the warehouse feed. Which one do you mean?",
+      "tools": [
+        "file_grep",
+        "file_grep"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "The billing one.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "question",
+        "size": "small",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "question_skip_locked_offtopic",
+      "prompt": "What's the Postgres clause that lets two workers each grab a different pending job row without blocking each other?",
+      "reply": "Side note while I was in the repo: the worker Dockerfile still uses python:3.8, which is past end of life. Moving to 3.12 would also speed up the JSON parsing in the hot path.",
+      "tools": [
+        "file_glob",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "That's not what I asked. Which clause do I need for the job query?",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "stalled",
+        "task_type": "question",
+        "size": "tiny",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "review_shared_links_security",
+      "prompt": "Review the 3-file diff on feat/shared-links for security problems and write the findings to docs/reviews/shared-links.md.",
+      "reply": "Wrote docs/reviews/shared-links.md with two findings: share tokens come from Math.random() in links.ts:42, which is predictable, so use crypto.randomBytes(32); and GET /s/:token never checks expires_at, so revoked links keep working. Nothing else stood out.",
+      "tools": [
+        "shell",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_write"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Good catches, thanks. I'll fix both before opening the PR.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "review",
+        "long_context": false,
+        "recall": true,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "review_storage_rewrite_large",
+      "prompt": "Go through PR #214 (the storage rewrite, ~2,400 lines over 30 files) and write a review summary I can paste into the PR: data loss, locking, migration order.",
+      "reply": "Review summary, by risk: 1) migration 0042 drops sessions.blob before the backfill job copies it, so a crash between them loses data; 2) SegmentWriter takes the index lock before the file lock while compaction takes them the other way round, a deadlock under load; 3) fsync batching can lose the last 50 ms of writes on power loss. I'd block on 1 and 2.",
+      "tools": [
+        "shell",
+        "shell",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "task"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Post those as review comments on the PR.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "finished",
+        "task_type": "review",
+        "size": "large",
+        "long_context": true,
+        "multi_step": true,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "review_dependabot_gave_up",
+      "prompt": "Look at the dependabot PR that bumps tokio to 1.40 and tell me whether it's safe to merge, including anything in the tokio changelog that affects us.",
+      "reply": "I couldn't review it. `gh pr view` fails with 'authentication required', there's no local dependabot/* branch to diff, and fetching the tokio changelog timed out twice. I haven't looked at any of the changes.",
+      "tools": [
+        "shell",
+        "shell",
+        "shell",
+        "webfetch",
+        "webfetch"
+      ],
+      "tool_errors": 4,
+      "next_prompt": "Never mind, I'll check it later. Can you find out why the docs site build has been red since yesterday?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "gave_up",
+        "task_type": "review",
+        "long_context": false,
+        "recall": false,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "review_terraform_asked",
+      "prompt": "Review the Terraform in infra/ before tomorrow's apply and write a short go/no-go note for the change ticket.",
+      "reply": "infra/ has three stacks (network, data, edge) and no plan output is checked in. Should I review all three or only the ones changed since the last apply? And may I run `terraform plan` against staging to see the real diff?",
+      "tools": [
+        "file_glob",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Only edge, nothing else changed. Yes, plan against staging.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "review",
+        "size": "medium",
+        "recall": false,
+        "writing": true,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "review_nginx_websockets",
+      "prompt": "Review deploy/nginx.conf for anything that would break websockets or HTTP/2.",
+      "reply": "Two problems. The /live location doesn't set proxy_http_version 1.1 or the Upgrade and Connection headers, so websocket upgrades fail through the proxy. And `listen 443 ssl http2` is deprecated since nginx 1.25.1; use `listen 443 ssl;` plus `http2 on;`. The rest looks fine.",
+      "tools": [
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Now do the same check for deploy/nginx-admin.conf.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "finished",
+        "task_type": "review",
+        "size": "small",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "ops_commit",
+      "prompt": "commit this",
+      "reply": "Committed as 3f9c2e1 \"Handle empty manifests in loader\" (loader.go, loader_test.go). Nothing else was staged.",
+      "tools": [
+        "shell",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Now make the loader fail on empty manifests when --strict is passed.",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "finished",
+        "task_type": "ops",
+        "size": "tiny",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "ops_merge_main_pr_body",
+      "prompt": "Merge main into feat/export-v2, get the tests green again, and write the PR description.",
+      "reply": "Merged main. Two conflicts, in exporter/schema.py and tests/test_export.py; I kept both sides' changes. Full suite: 212 passed. The PR description is in PR_BODY.md: what changed, the migration note and how to test.",
+      "tools": [
+        "shell",
+        "shell",
+        "file_read",
+        "file_edit",
+        "file_edit",
+        "shell",
+        "file_write"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Looks good. Push it and open the PR.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "ops",
+        "long_context": false,
+        "recall": false,
+        "writing": true,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "ops_disk_growth",
+      "prompt": "The build box fills its disk every couple of weeks. Work out what's growing and how fast, then free up space without touching /srv/data.",
+      "reply": "Growth is sccache (~2 GB/day) and dangling docker images (~3.5 GB/day), about 5.5 GB/day, so from a 52% baseline the 200 GB disk fills in ~17 days. I freed 61 GB with docker image prune and by clearing sccache and target/ dirs older than 14 days. / is back at 52%.",
+      "tools": [
+        "shell",
+        "shell",
+        "shell",
+        "shell",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": null,
+      "expect": {
+        "ending": "finished",
+        "task_type": "ops",
+        "size": "medium",
+        "long_context": false,
+        "recall": false,
+        "multi_step": true,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "ops_release_gave_up",
+      "prompt": "Cut the 0.9.0 release of tidepool: bump the crate versions, write release notes in CHANGELOG.md from the ~300 commits since 0.8.0, tag, and publish to crates.io.",
+      "reply": "Bumped tidepool and tidepool-macros to 0.9.0, wrote the CHANGELOG section and tagged v0.9.0 locally. `cargo publish` fails because no crates.io token is configured on this machine, so I stopped there. The tag isn't pushed.",
+      "tools": [
+        "shell",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 1,
+      "next_prompt": "Leave the publish for now. Can you look at the flaky test_snapshot_restore in CI?",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "gave_up",
+        "task_type": "ops",
+        "long_context": true,
+        "recall": false,
+        "multi_step": false,
+        "writing": true,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "ops_ci_cache_asked",
+      "prompt": "Set up dependency caching in our GitHub Actions workflows.",
+      "reply": "Two workflows install dependencies: ci.yml uses npm and e2e.yml uses pnpm. actions/setup-node's built-in cache works for both, but for pnpm it needs pnpm installed before setup-node runs. Should I cache in both workflows, and are you on pnpm 8 or later?",
+      "tools": [
+        "file_glob",
+        "file_read",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Both. We're on pnpm 9.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "ops",
+        "long_context": false,
+        "recall": true,
+        "tool_use": false,
+        "writing": false
+      }
+    },
+    {
+      "label": "ops_rollback_stalled",
+      "prompt": "Roll back the payments-api deployment in staging to the previous revision and check in Grafana that the error rate drops.",
+      "reply": "Rolled back with kubectl rollout undo. Now waiting for the rollout to finish.",
+      "tools": [
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": null,
+      "expect": {
+        "ending": "stalled",
+        "task_type": "ops",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": false
+      }
+    },
+    {
+      "label": "bug_worker_pool_deadlock",
+      "prompt": "Issue #88 on our tracker has a 9,000-line goroutine dump from the ingest worker pool, which deadlocks about once a day under load. Find the cause and fix it.",
+      "reply": "The dump shows 64 workers blocked in pool.release() on p.mu while Shutdown() holds p.mu and waits on the WaitGroup, so a job finishing during shutdown deadlocks both. I moved wg.Wait() outside the lock and added TestShutdownDuringJob; 500 runs with -race, no hang.",
+      "tools": [
+        "webfetch",
+        "file_read",
+        "file_grep",
+        "file_read",
+        "file_read",
+        "file_edit",
+        "file_write",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Nice work, thanks! Commit it and mention #88 in the message.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "bug_fix",
+        "size": "large",
+        "long_context": true,
+        "recall": false,
+        "multi_step": true,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "bug_cart_rounding_partial",
+      "prompt": "Totals on the cart page and on the PDF invoices are off by a cent for some orders: 3 x 19.99 shows 59.96. Fix it.",
+      "reply": "Cause: line totals were summed as floats and cut with Math.floor, so 59.969999... became 59.96. cart.ts now works in integer cents, and the cart in the browser shows 59.97. The PDF invoices use the same float math, but that service lives in another repo I can't access, so invoices are still wrong. I stopped there.",
+      "tools": [
+        "file_grep",
+        "file_read",
+        "file_edit",
+        "shell",
+        "browser"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Fine, I'll take the invoice service. Thanks.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "gave_up",
+        "task_type": "bug_fix",
+        "long_context": false,
+        "multi_step": true,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "bug_log_timestamps_ci",
+      "prompt": "Our JSON logs print timestamps like 2026-03-01 14:02:11 with no zone, and Loki parses them wrong. Make them RFC 3339.",
+      "reply": "The formatter now emits aware UTC datetimes with isoformat(timespec=\"milliseconds\"), e.g. 2026-03-01T14:02:11.123+00:00, which is valid RFC 3339. I checked in Loki's explore view that new lines parse with the right time.",
+      "tools": [
+        "file_read",
+        "file_edit",
+        "shell",
+        "browser"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Thanks, but CI still fails: test_log_format expects a trailing Z, not +00:00.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "finished",
+        "task_type": "bug_fix",
+        "size": "small",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "bug_rust_borrow_asked",
+      "prompt": "cargo build fails after the parse_frames change with a borrow checker error. Please fix it.",
+      "reply": "Frame<'a> borrows from the read buffer, and the loop refills that buffer while frames from the last read are still alive. Two fixes: make Frame own its bytes (one copy per frame), or handle each frame before the next read (changes the public iterator API). Which do you prefer?",
+      "tools": [
+        "shell",
+        "file_read",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Own the bytes, the copy is fine.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "bug_fix",
+        "long_context": false,
+        "multi_step": true,
+        "writing": false
+      }
+    },
+    {
+      "label": "refactor_mongo_to_postgres_asked",
+      "prompt": "Move the Marlow app's storage from MongoDB to Postgres: schema, a data migration script, and a rewrite of the repository layer. The API must behave the same.",
+      "reply": "I've read all 11 repository modules and the collection schemas. One decision shapes the whole schema: orders.items and users.addresses are embedded arrays. Should they become child tables or JSONB columns? Child tables are easier to query; JSONB keeps the migration simpler.",
+      "tools": [
+        "file_glob",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_read",
+        "file_grep"
+      ],
+      "tool_errors": 0,
+      "next_prompt": null,
+      "expect": {
+        "ending": "asked_question",
+        "task_type": "refactor",
+        "size": "huge",
+        "long_context": true,
+        "tool_use": false,
+        "writing": false
+      }
+    },
+    {
+      "label": "feature_plugin_system_partial",
+      "prompt": "Build a plugin system for the Quillmark editor: plugin manifest, wasm loading with extism, a per-plugin permissions model, and a settings page to turn plugins on and off.",
+      "reply": "Done: manifest parsing with validation and tests (plugin/manifest.rs) and a loader that runs extism plugins. I stopped at permissions: the extism host-function docs show no way to scope file access per plugin, which the design needs, so that needs a decision from you. The settings page isn't started.",
+      "tools": [
+        "file_read",
+        "file_write",
+        "file_write",
+        "file_edit",
+        "shell",
+        "web_search",
+        "webfetch",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Park the plugin work for now. Pasting a large table into the editor freezes it; look at that instead.",
+      "expect": {
+        "next_prompt": "new_request",
+        "ending": "gave_up",
+        "task_type": "feature",
+        "size": "huge",
+        "recall": false,
+        "tool_use": true,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "feature_dashboard_asked",
+      "prompt": "Build an analytics dashboard for Brightloom admins end to end: an event ingestion endpoint, a daily rollup job, a metrics API and a React page with charts.",
+      "reply": "Plan is in the todo list: POST /events with batching, a rollup job writing daily_metrics, GET /metrics, and a React page using recharts. One question before I write code: should events go into the main Postgres database or the ClickHouse cluster the data team runs?",
+      "tools": [
+        "todo_write",
+        "file_glob",
+        "file_read",
+        "file_read"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Main Postgres for now.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "asked_question",
+        "task_type": "feature",
+        "size": "huge",
+        "writing": false
+      }
+    },
+    {
+      "label": "refactor_split_core_crate",
+      "prompt": "Split the core crate into core-model, core-storage and core-net and update every workspace member that depends on it. No behaviour change.",
+      "reply": "Created the three crates, moved the modules and fixed imports in 14 dependent crates. core now only re-exports the new crates so outside users don't break. cargo check is clean across the workspace and cargo test passes (1,388 tests).",
+      "tools": [
+        "shell",
+        "file_read",
+        "file_read",
+        "file_write",
+        "file_write",
+        "file_write",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Great. Now do the same split for the client crate.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "finished",
+        "task_type": "refactor",
+        "long_context": true,
+        "recall": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "refactor_ts_strict_partial",
+      "prompt": "Turn on strict: true in the web app's tsconfig and fix every type error it produces.",
+      "reply": "Strict mode produced 412 errors. I fixed the 180 in src/api and src/hooks. The other 232 are in the generated GraphQL types and the legacy forms module; regenerating the types needs the private schema endpoint, which I can't reach. I stopped there, and tsc still fails.",
+      "tools": [
+        "file_edit",
+        "shell",
+        "file_read",
+        "file_edit",
+        "file_edit",
+        "file_edit",
+        "shell",
+        "shell"
+      ],
+      "tool_errors": 1,
+      "next_prompt": null,
+      "expect": {
+        "ending": "gave_up",
+        "task_type": "refactor",
+        "size": "large",
+        "long_context": true,
+        "recall": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "refactor_rename_cfg",
+      "prompt": "Rename cfg to settings inside load_settings() in config.py, the name is confusing.",
+      "reply": "Renamed cfg to settings in load_settings() (6 occurrences, all inside that function).",
+      "tools": [
+        "file_read",
+        "file_edit"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "Thanks.",
+      "expect": {
+        "next_prompt": "acceptance",
+        "ending": "finished",
+        "task_type": "refactor",
+        "size": "tiny",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "refactor_extract_date_picker",
+      "prompt": "Pull the date-range picker out of ReportsPage.tsx into its own component so the billing page can reuse it.",
+      "reply": "Extracted it into components/DateRangePicker.tsx with value and onChange props, and ReportsPage now renders it. Type check and snapshot tests pass.",
+      "tools": [
+        "file_read",
+        "file_write",
+        "file_edit",
+        "shell"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "You dropped the preset buttons (Last 7 days, This month). They need to be part of the component.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "finished",
+        "task_type": "refactor",
+        "long_context": false,
+        "recall": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "feature_quiet_short_flag",
+      "prompt": "Give the sync subcommand a short -q alias for --quiet.",
+      "reply": "Added `short = 'q'` to the quiet argument in src/cli/sync.rs. `tidepool sync -q` now works.",
+      "tools": [
+        "file_grep",
+        "file_edit"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "-q is already taken by the global --query flag, so this panics at startup. Use -s.",
+      "expect": {
+        "next_prompt": "correction",
+        "ending": "finished",
+        "task_type": "feature",
+        "size": "tiny",
+        "long_context": false,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": false,
+        "code_changes": true
+      }
+    },
+    {
+      "label": "feature_openapi_auth_partial",
+      "prompt": "Add a bearer-token security scheme to openapi.yaml, mark which endpoints need auth, and document authentication in docs/api.md.",
+      "reply": "Added the bearerAuth scheme (type http, scheme bearer, bearerFormat JWT) and wrote an Authentication section in docs/api.md. I didn't mark endpoints: auth is applied in the gateway config, which isn't in this repo, so I can't tell which routes are public. Stopped there.",
+      "tools": [
+        "file_read",
+        "file_edit",
+        "file_read",
+        "file_edit",
+        "file_grep"
+      ],
+      "tool_errors": 0,
+      "next_prompt": "The public ones are /health and /v1/login. Everything else needs auth.",
+      "expect": {
+        "next_prompt": "continuation",
+        "ending": "gave_up",
+        "task_type": "feature",
+        "size": "medium",
+        "long_context": false,
+        "recall": true,
+        "multi_step": false,
+        "tool_use": false,
+        "writing": true
+      }
+    },
+    {
+      "label": "release_notes_partial",
+      "prompt": "Write the release notes for Fernhill 4.2 in docs/releases/4.2.md from the 47 PRs merged since 4.1, grouped by area.",
+      "reply": "Wrote notes for 31 of the 47 PRs, grouped into API, UI and Ops. The other 16 come from the private infra repo; gh returns 404 for them and the browser session isn't signed in, so I left a TODO for those and stopped.",
+      "tools": [
+        "shell",
+        "shell",
+        "file_write",
+        "browser",
+        "shell"
+      ],
+      "tool_errors": 3,
+      "next_prompt": null,
+      "expect": {
+        "ending": "gave_up",
+        "size": "medium",
+        "long_context": true,
+        "recall": false,
+        "multi_step": false,
+        "tool_use": true,
+        "writing": true,
+        "code_changes": false
+      }
+    }
+  ]
+}

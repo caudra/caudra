@@ -30,7 +30,8 @@ const WHAT_KEY: &str = "what";
 const BELONGS_KEY: &str = "belongs";
 const EXCLUDES_KEY: &str = "excludes";
 const COLLECTION_SLOT: &str = "{collection}";
-const SHARED_WHAT: &str = "The user's shared collection `{collection}`: a habit, preference or practice of the user that holds in every project the collection reaches, not only this one.";
+const SHARED_WHAT: &str = "The user's shared collection `{collection}`, named for its topic: the user's habits, preferences and practices about `{collection}` that hold in every project it reaches, not only this one.";
+const LOCAL_MACHINE_SETUP: &str = ", and setup true only on this computer.";
 const NAME_BYTES: usize = 160;
 const NAME_HEAD_BYTES: usize = 80;
 const TEXT_BYTES: usize = 1_600;
@@ -232,6 +233,10 @@ pub(crate) fn questions(choices: &[Choice], machine: bool) -> Option<QuestionSet
         .as_object_mut()?;
     if !machine {
         criteria.remove(MACHINE_KEY);
+        let local = criteria.get_mut(LOCAL_COLLECTION)?.as_object_mut()?;
+        let what = local.get(WHAT_KEY)?.as_str()?.trim_end_matches('.');
+        let what = format!("{what}{LOCAL_MACHINE_SETUP}");
+        local.insert(WHAT_KEY.to_owned(), what.into());
     }
     for choice in choices {
         let criterion = criteria
@@ -431,6 +436,19 @@ pub(crate) mod tests {
         let what = criteria(&questions)["collection:work"][WHAT_KEY].clone();
 
         assert_eq!(what, SHARED_WHAT.replace(COLLECTION_SLOT, WORK));
+    }
+
+    #[test_case(true ; "machine_offered")]
+    #[test_case(false ; "machine_left_out")]
+    fn local_takes_machine_setup_only_without_machine(machine: bool) {
+        let questions = questions(&[Choice::named(Placement::Local)], machine).unwrap();
+
+        let what = criteria(&questions)[LOCAL_COLLECTION][WHAT_KEY].clone();
+
+        assert_eq!(
+            what.as_str().unwrap().ends_with(LOCAL_MACHINE_SETUP),
+            !machine
+        );
     }
 
     #[test_case(Placement::Local ; "local")]

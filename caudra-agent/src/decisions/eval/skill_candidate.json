@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 16, "wrong": 0, "undecided": 4, "p50_ms": 422, "p95_ms": 1711},
-  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 16 right, 0 wrong; the 4 undecided all lean the labelled way (profile_slow_endpoint 0.89, the three non-procedures 0.12 to 0.24), and no procedure scored below 0.89, so enforce drops none of them.",
+  "baseline": {"right": 18, "wrong": 0, "undecided": 2, "p50_ms": 182, "p95_ms": 187},
+  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 16 right, 0 wrong; the 4 undecided all lean the labelled way (profile_slow_endpoint 0.89, the three non-procedures 0.12 to 0.24), and no procedure scored below 0.89, so enforce drops none of them. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 18 right, 0 wrong, 2 undecided. At 0.5, a_todo_list (0.50) turns wrong.",
   "cases": [
     {"label": "release_crate", "name": "release", "description": "Cut a release of the crate.", "content": "1. Bump the version in Cargo.toml.\n2. Run make changelog.\n3. Tag vX.Y.Z and push the tag.\n4. Run make publish and check crates.io shows the version.", "sessions": 3, "procedure": true},
     {"label": "dev_database", "name": "dev-database", "description": "Bring up the local database before running migrations or API tests.", "content": "1. docker compose up -d db\n2. Wait until port 5432 accepts connections (pg_isready -h localhost).\n3. bin/migrate up\n4. bin/seed dev", "sessions": 4, "procedure": true},

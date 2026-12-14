@@ -5,13 +5,21 @@
 //! the fixture.
 //!
 //! ```text
-//! CAUDRA_DECISION_EVAL_URL=http://127.0.0.1:8080/typesafe \
+//! CAUDRA_DECISION_EVAL_URL=http://100.64.0.2:8080/v1 \
+//! CAUDRA_DECISION_EVAL_MODEL=qwen4-35b-a3b-decision-1 \
 //!     cargo nextest run -p caudra-agent --run-ignored only -E 'test(decision_eval)' --no-capture
 //! ```
+//! The suites speak the OpenAI Decisions protocol unless
+//! `CAUDRA_DECISION_EVAL_PROTOCOL` names another.
 //! Set `CAUDRA_DECISION_EVAL_ONLY=code_suggestions,skill` to run named suites only.
+//! Set `CAUDRA_DECISION_EVAL_THRESHOLDS='{"routing_confidence": 0.8}'` to score
+//! the suites at other thresholds.
+//! Set `CAUDRA_DECISION_EVAL_VERBOSE=1` to print every case, not only the ones
+//! scored wrong or undecided, to check how well the engine's probabilities
+//! match its accuracy.
 //! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fmt::Debug;
 use std::future::Future;
@@ -27,6 +35,7 @@ use caudra_config::decisions::{
 use caudra_decision::{Answer, QuestionSet};
 use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
+use caudra_storage::efficiency::{NO, YES};
 use caudra_storage::history_search::{HistoryHit, HistoryRef, HistorySort, HistoryStream, Snippet};
 use caudra_storage::id::{ItemId, SessionId};
 use caudra_storage::memory_collections::Collection;
@@ -61,6 +70,8 @@ use crate::agent::{
     suggestion_state,
 };
 use crate::code::{MODULE_DOCS, pstack};
+use crate::efficiency::judge::{SIZES, TurnSeen, labels_of};
+use crate::efficiency::tasks::{CAPABILITIES, ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
 use crate::history::{self, PoolJudgement};
 use crate::learning::dream::index::{IndexGround, IndexNote, validate as index_validate};
 use crate::learning::dream::prompt as dream_prompt;
@@ -82,12 +93,18 @@ const EVAL_ENDPOINT: &str = "eval";
 const URL_ENV: &str = "CAUDRA_DECISION_EVAL_URL";
 const MODEL_ENV: &str = "CAUDRA_DECISION_EVAL_MODEL";
 const PROTOCOL_ENV: &str = "CAUDRA_DECISION_EVAL_PROTOCOL";
+/// A JSON object of `[decisions.thresholds]` keys that replace the defaults.
+const THRESHOLDS_ENV: &str = "CAUDRA_DECISION_EVAL_THRESHOLDS";
+const VERBOSE_ENV: &str = "CAUDRA_DECISION_EVAL_VERBOSE";
+const THRESHOLDS_INVALID: &str =
+    "CAUDRA_DECISION_EVAL_THRESHOLDS must be a JSON object of [decisions.thresholds] keys";
 const PROTOCOL_INVALID: &str = "CAUDRA_DECISION_EVAL_PROTOCOL must be typesafe, openai, or google";
 const URL_MISSING: &str = "set CAUDRA_DECISION_EVAL_URL to the decision engine base URL";
 const SERVICE_INVALID: &str = "the evaluation decision service could not be built";
 const SET_INVALID: &str = "a built-in question set is invalid";
 const FEATURE_DISABLED: &str = "the evaluation service has the feature disabled";
 const UNREACHED: &str = "this case never reaches the engine";
+const TASK_OUTCOME_INVALID: &str = "a task_outcome case expects an answer its question cannot give";
 const REGRESSED: &str = "a feature scored fewer right or more wrong actions than its baseline";
 const BELOW_BASELINE: &str = "scored below its baseline";
 /// Baselines hold metrics to three decimals, as the report prints them.
@@ -423,6 +440,19 @@ struct TodoNudgeCase {
     warranted: bool,
 }
 
+/// A turn as the efficiency judge reads it, with the labels two reviewers
+/// agreed on. A question left out of `expect` is not scored.
+#[derive(Deserialize)]
+struct TaskOutcomeCase {
+    label: String,
+    prompt: String,
+    reply: String,
+    tools: Vec<String>,
+    tool_errors: u32,
+    next_prompt: Option<String>,
+    expect: BTreeMap<String, Value>,
+}
+
 /// One hand-labelled reranking fixture: candidates in their lexical order,
 /// and which of them are relevant to the query.
 #[derive(Deserialize)]
@@ -691,6 +721,12 @@ fn decision_eval() {
                 |case| todo_nudge_case(decisions, case),
             ),
             suite!(
+                run,
+                "task_outcome",
+                include_str!("eval/task_outcome.json"),
+                |case| task_outcome_case(decisions, case),
+            ),
+            suite!(
                 run_ranked,
                 "memory_search",
                 include_str!("eval/memory_search.json"),
@@ -800,7 +836,7 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
 
 /// The evaluation service with `memory_index` in `index_mode`.
 fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Decisions {
-    let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::TypeSafe, |value| {
+    let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::OpenAI, |value| {
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
     let endpoint = DecisionEndpointDef {
@@ -822,6 +858,9 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     let mut raw = RawDecisionsConfig::default();
     raw.timeout_ms = Some(TIMEOUT_MS);
     raw.log = Some(false);
+    raw.thresholds = env::var(THRESHOLDS_ENV)
+        .ok()
+        .map(|json| serde_json::from_str(&json).expect(THRESHOLDS_INVALID));
     let mut config = raw
         .resolve()
         .expect(SERVICE_INVALID)
@@ -849,6 +888,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.source_code_context = FeatureMode::Enforce;
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
+    features.task_outcome = FeatureMode::Enforce;
     Decisions::new(config, &state_dir).expect(SERVICE_INVALID)
 }
 
@@ -874,10 +914,11 @@ async fn run<C: DeserializeOwned, F: Future<Output = Scored>>(
                 Verdict::Undecided => measured.undecided += 1,
             }
         }
-        if scored
-            .verdicts
-            .iter()
-            .any(|verdict| *verdict != Verdict::Right)
+        if verbose()
+            || scored
+                .verdicts
+                .iter()
+                .any(|verdict| *verdict != Verdict::Right)
         {
             println!("  {feature} {:?}: {}", scored.verdicts, scored.label);
         }
@@ -1077,6 +1118,18 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
+fn verbose() -> bool {
+    env::var_os(VERBOSE_ENV).is_some()
+}
+
+fn answers(outcome: &DecisionOutcome) -> impl Debug + '_ {
+    outcome
+        .result
+        .as_ref()
+        .ok()
+        .map(|response| &response.answers)
+}
+
 async fn evaluate(
     decisions: &Decisions,
     feature: DecisionFeature,
@@ -1221,9 +1274,9 @@ fn question_tool_fixture_preserves_the_reviewed_and_held_out_cohort() {
             .iter()
             .any(|case| case.label == "rust_quiz_known_miss" && case.needed)
     );
-    assert_eq!(fixture.baseline.right, 35);
+    assert_eq!(fixture.baseline.right, 36);
     assert_eq!(fixture.baseline.wrong, 0);
-    assert_eq!(fixture.baseline.undecided, 1);
+    assert_eq!(fixture.baseline.undecided, 0);
 }
 
 #[test]
@@ -1316,6 +1369,107 @@ async fn todo_nudge_case(decisions: &Decisions, case: TodoNudgeCase) -> Scored {
         case.warranted.then_some(true),
     );
     scored(case.label, probability, vec![verdict], outcome.latency_ms)
+}
+
+/// Scores each label the case expects as the Efficiency view would count it:
+/// a next prompt, an ending or a capability below
+/// `thresholds.task_outcome_confidence` is uncertain, so undecided here,
+/// while the view takes any task type and size.
+async fn task_outcome_case(decisions: &Decisions, case: TaskOutcomeCase) -> Scored {
+    let questions = questions::TASK_OUTCOME.as_ref().expect(SET_INVALID);
+    let state = task_outcome_turn(&case).decision_state().expect(UNREACHED);
+    let outcome = evaluate(
+        decisions,
+        DecisionFeature::TaskOutcome,
+        state.value(),
+        questions,
+    )
+    .await;
+    let labels = labels_of(&outcome).unwrap_or_default();
+    let confident = decisions.config().thresholds.task_outcome_confidence;
+    let (verdicts, answered): (Vec<_>, Vec<_>) = case
+        .expect
+        .iter()
+        .map(|(question, expected)| {
+            let expected = expected_label(question, expected).expect(TASK_OUTCOME_INVALID);
+            let label = labels.iter().find(|label| label.question == *question);
+            let cutoff = match question.as_str() {
+                TASK_TYPE | SIZE => 0.0,
+                _ => confident,
+            };
+            let verdict = match label {
+                Some(label) if label.probability >= cutoff && label.label == expected => {
+                    Verdict::Right
+                }
+                Some(label) if label.probability >= cutoff => Verdict::Wrong,
+                _ => Verdict::Undecided,
+            };
+            let got = label.map(|label| (label.label.clone(), label.probability));
+            (verdict, (question.as_str(), got, expected))
+        })
+        .unzip();
+    scored(&case.label, answered, verdicts, outcome.latency_ms)
+}
+
+fn task_outcome_turn(case: &TaskOutcomeCase) -> TurnSeen<'_> {
+    TurnSeen {
+        prompt: &case.prompt,
+        reply: &case.reply,
+        tools: case.tools.iter().map(String::as_str).collect(),
+        tool_errors: case.tool_errors,
+        next_prompt: Some(case.next_prompt.as_deref()),
+    }
+}
+
+/// The label the judge stores for `expected`: yes or no for a capability, a
+/// size's rank from 1, and the choice itself for the other questions.
+fn expected_label(question: &str, expected: &Value) -> Option<String> {
+    match expected {
+        Value::Bool(true) => Some(YES.into()),
+        Value::Bool(false) => Some(NO.into()),
+        Value::String(size) if question == SIZE => SIZES
+            .iter()
+            .position(|known| known == size)
+            .map(|rank| (rank + 1).to_string()),
+        Value::String(choice) => Some(choice.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn task_outcome_fixture_states_fit_and_expectations_are_answers() {
+    let fixture: Fixture<TaskOutcomeCase> =
+        serde_json::from_str(include_str!("eval/task_outcome.json")).unwrap();
+    let set: Value = serde_json::from_str(include_str!("questions/task_outcome.json")).unwrap();
+    unique_labels(fixture.cases.iter().map(|case| &case.label));
+    let mut asked = BTreeSet::new();
+    for case in &fixture.cases {
+        assert!(
+            task_outcome_turn(case).decision_state().is_some(),
+            "{}",
+            case.label
+        );
+        for (question, expected) in &case.expect {
+            match expected {
+                Value::Bool(_) => assert_eq!(set[question]["type"], "noul", "{}", case.label),
+                Value::String(choice) => {
+                    assert!(
+                        set[question]["criteria"].get(choice).is_some(),
+                        "{}",
+                        case.label
+                    )
+                }
+                _ => panic!("{}: {TASK_OUTCOME_INVALID}", case.label),
+            }
+            assert!(expected_label(question, expected).is_some());
+            asked.insert(question.as_str());
+        }
+    }
+    let questions: BTreeSet<_> = [NEXT_PROMPT, ENDING, TASK_TYPE, SIZE]
+        .into_iter()
+        .chain(CAPABILITIES)
+        .collect();
+    assert_eq!(asked, questions);
 }
 
 #[test]
@@ -1531,7 +1685,12 @@ async fn memory_still_true_case(decisions: &Decisions, case: MemoryStillTrueCase
         memory_dream::bearing(&outcome, threshold),
         memory_dream::Bearing::from_key(&case.expect),
     );
-    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+    scored(
+        case.label,
+        (answered, answers(&outcome)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
 }
 
 async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -> Scored {
@@ -1552,7 +1711,12 @@ async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -
         memory_dream::relation(&outcome, threshold),
         memory_dream::Relation::from_key(&case.expect),
     );
-    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+    scored(
+        case.label,
+        (answered, answers(&outcome)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
 }
 
 fn unique_labels<'a>(labels: impl ExactSizeIterator<Item = &'a String>) {
@@ -1748,7 +1912,7 @@ async fn subagent_case(decisions: &Decisions, case: SubagentCase) -> Scored {
             &case.profile,
             &case.route,
         ),
-        route,
+        (route, answers(&outcome)),
         vec![verdict],
         outcome.latency_ms,
     )
@@ -1856,7 +2020,9 @@ async fn run_code(feature: &str, decisions: &Decisions) -> bool {
         };
         meter.record(&case.expect, &candidates, &scored);
         all.record(&case.expect, &candidates, &scored);
-        if case.cohort == CodeCohort::Development && scored.verdicts != [Verdict::Right] {
+        if verbose()
+            || case.cohort == CodeCohort::Development && scored.verdicts != [Verdict::Right]
+        {
             println!(
                 "  {feature} {:?}: {} (candidates {:?})",
                 scored.verdicts,
@@ -1911,7 +2077,7 @@ async fn suggestion_case(
     let chosen = suggested_choice(spec, &outcome, candidates, threshold).map(|c| c.name.as_str());
     scored(
         (request, expect),
-        chosen,
+        (chosen, answers(&outcome)),
         vec![matched(outcome.result.is_ok(), chosen, expected)],
         outcome.latency_ms,
     )

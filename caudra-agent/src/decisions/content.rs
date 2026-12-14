@@ -890,8 +890,8 @@ fn suspicious(text: &str) -> bool {
 mod tests {
     use super::{
         CHUNK_OVERLAP_BYTES, Flag, MAX_SCAN_BYTES, MAX_SCREENED_CHUNKS, ScreeningVerdict,
-        Unscreened, Withholding, chunk_state, chunks, content_flagged, screening_order, spans,
-        suspicious,
+        Unscreened, Withholding, chunk_state, chunks, content_flagged, percent, screening_order,
+        spans, suspicious,
     };
     use crate::decisions::DecisionState;
     use caudra_config::decisions::DecisionThresholds;
@@ -1006,10 +1006,16 @@ mod tests {
                 addressed: 1.0,
             })
             .collect();
-        let notice = Withholding::Flagged(flags).notice(TOOL, &DecisionThresholds::default());
+        let thresholds = DecisionThresholds::default();
+        let notice = Withholding::Flagged(flags).notice(TOOL, &thresholds);
         assert!(notice.contains("chunk 3 of 5"));
         assert!(!notice.contains("chunk 4 of 5"));
         assert!(notice.contains("and 2 more"));
-        assert!(notice.contains("(90% injection, 90% addressed to agent)"));
+        let cutoffs = format!(
+            "({} injection, {} addressed to agent)",
+            percent(thresholds.content_injection),
+            percent(thresholds.content_addressed_to_agent)
+        );
+        assert!(notice.contains(&cutoffs), "{notice}");
     }
 }

@@ -1,7 +1,7 @@
 {
   "k": 5,
-  "baseline": {"ndcg_at_k": 0.635, "recall_at_k": 0.658, "p50_ms": 6223, "p95_ms": 6320},
-  "baseline_note": "Six synthetic, hand-labelled cases, and eleven whose candidates are the 64 rows source_code_context returned on this repository for a commit's subject, the relevant rows being the symbols its diff changed. Measured 2026-10-21 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The Workcell order that the feature falls back to scored nDCG@k 0.123 and recall@k 0.183 on the same cases; judging only the first 16 scored nDCG@k 0.560 and recall@k 0.553.",
+  "baseline": {"ndcg_at_k": 0.646, "recall_at_k": 0.66, "p50_ms": 1434, "p95_ms": 1463},
+  "baseline_note": "Six synthetic, hand-labelled cases, and eleven whose candidates are the 64 rows source_code_context returned on this repository for a commit's subject, the relevant rows being the symbols its diff changed. Measured 2026-10-21 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The Workcell order that the feature falls back to scored nDCG@k 0.123 and recall@k 0.183 on the same cases; judging only the first 16 scored nDCG@k 0.560 and recall@k 0.553. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1: nDCG@k 0.646, recall@k 0.660, p50 1434 ms, p95 1463 ms.",
   "cases": [
     {
       "query": "where do we invalidate the cache after a write",

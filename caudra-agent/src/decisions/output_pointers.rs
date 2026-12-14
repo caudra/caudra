@@ -42,8 +42,8 @@ const POINTED: &str = "pointed";
 const NOT_POINTED: &str = "not pointed";
 const RELEVANCE: Relevance = Relevance {
     statement: "The excerpt comes from lines a long tool result left out of its preview, and reading those lines would help the work the query describes.",
-    relevant: "It shows errors, failures, values, paths or code that the request, the open todos or the tool call are looking for.",
-    unrelated: "It is progress, boilerplate or passing output, or only shares words with the query.",
+    relevant: "It shows errors, failures, values, paths or code that the request, the open todos or the tool call are looking for, in the files, crates or components they name.",
+    unrelated: "It is progress, boilerplate or passing output, is about files or components the query does not name, or only shares words with the query.",
 };
 
 /// A saved result whose preview left `lines` of `text` out, and the call

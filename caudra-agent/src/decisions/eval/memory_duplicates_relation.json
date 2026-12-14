@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 3, "wrong": 0, "undecided": 9, "p50_ms": 346, "p95_ms": 2169},
-  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 3 right, 0 wrong; the 9 undecided all pick the labelled choice below 0.9.",
+  "baseline": {"right": 6, "wrong": 0, "undecided": 6, "p50_ms": 175, "p95_ms": 178},
+  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 3 right, 0 wrong; the 9 undecided all pick the labelled choice below 0.9. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 6 right, 0 wrong, 6 undecided. Two of the undecided pick a wrong relation, both at confidences below 0.5.",
   "cases": [
     {"label": "word_cap_twice", "older": {"name": "release-notes-word-cap.md", "text": "# Release notes cap\nThe release notes file stays under 3,000 words; trim older bullets before adding one."}, "newer": {"name": "gotchas/release-notes-word-cap.md", "text": "# Release notes word cap\n0.3.0-preview.1.md is capped at 3,000 words. Trim an equal number of words elsewhere when you add a bullet."}, "expect": "duplicate"},
     {"label": "file_identity_twice", "older": {"name": "windows_file_identity.md", "text": "# Windows file identity\nOn Windows, compare files by volume serial and file index, never by path; paths alias through junctions."}, "newer": {"name": "windows-stable-file-identity.md", "text": "# Stable file identity on Windows\nUse the volume serial number plus the 64-bit file index to tell two files apart; a path can name one file twice through a junction."}, "expect": "duplicate"},

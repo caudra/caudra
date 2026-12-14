@@ -1,7 +1,7 @@
 {
   "k": 3,
-  "baseline": {"ndcg_at_k": 0.961, "recall_at_k": 0.903, "p50_ms": 714, "p95_ms": 762},
-  "baseline_note": "Synthetic, hand-labelled cases. Measured 2026-10-12 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The recency order (the newest three) that the feature falls back to scored nDCG@k 0.422 and recall@k 0.347 on the same cases.",
+  "baseline": {"ndcg_at_k": 1.0, "recall_at_k": 0.958, "p50_ms": 255, "p95_ms": 268},
+  "baseline_note": "Synthetic, hand-labelled cases. Measured 2026-10-12 with protocol openai, endpoint http://127.0.0.1:8080/v1 (local ninfer), model decision-1. The recency order (the newest three) that the feature falls back to scored nDCG@k 0.422 and recall@k 0.347 on the same cases. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1: nDCG@k 1.000, recall@k 0.958, p50 255 ms, p95 268 ms.",
   "cases": [
     {
       "query": "fix the failing date parsing test in the invoice module",
