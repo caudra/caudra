@@ -12,8 +12,8 @@ const exec = promisify(execFile)
 const PAGE = "serve/sign-in"
 const SECTION = "Sign-in and devices › Devices"
 const LINKED = "https://caudra.ai/docs/configuration/#directory-layout"
-const READ_ON = "browser-notifications-experimental"
-const READ_ON_TITLE = "Browser notifications"
+const READ_ON = "another-device"
+const READ_ON_TITLE = "Another device"
 const SERVER_VERSION = /^Server (\S+)$/
 
 const place = (page: Page) => ["panel", "doc", "section"].map((key) => new URL(page.url()).searchParams.get(key))
