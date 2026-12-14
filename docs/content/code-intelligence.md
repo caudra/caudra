@@ -25,7 +25,7 @@ The editor leaves Exact unlabelled in hover and completion, and shows the label 
 
 ## In the web editor (experimental)
 
-The editor of [`caudra serve`](/docs/serve/#files-and-changes-experimental) checks each open file as you type, up to 16 files of at most 4 MiB each and 16 MiB in all. Each worktree has its own index. On a Mac, Mod is Command. Elsewhere it is Ctrl.
+The editor of [`caudra serve`](/docs/serve/files/) checks each open file as you type, up to 16 files of at most 4 MiB each and 16 MiB in all. Each worktree has its own index. On a Mac, Mod is Command. Elsewhere it is Ctrl.
 
 | Action | How |
 |--------|-----|

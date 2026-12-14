@@ -231,7 +231,7 @@ mermaid = "off"
 
 ## Task lists
 
-The [web UI](/docs/serve/#web-ui) draws a checkbox for each task
+The [web UI](/docs/serve/web-ui/) draws a checkbox for each task
 list item. Besides `[ ]` for open and `[x]` for done, it reads two more states:
 
 | Marker | State | Drawn as |
@@ -301,7 +301,7 @@ A picture copies as a Markdown image reference, such as `![plot](out/plot.png)`.
 
 The role prefix is part of the interface and never reaches the clipboard.
 
-The [web UI](/docs/serve/#chat) copies chat selections the same way.
+The [web UI](/docs/serve/chat/) copies chat selections the same way.
 
 In WSL, every copy also asks the terminal to take the text with OSC 52, so it
 reaches the Windows clipboard even when WSLg does not pass it on. Orca needs

@@ -152,7 +152,10 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
               <button
                 type="button"
                 aria-current={place.doc === listed.slug ? "page" : undefined}
-                className="w-full rounded px-2 py-1 text-left hover:bg-accent aria-[current=page]:bg-accent aria-[current=page]:font-medium"
+                className={cn(
+                  "w-full rounded px-2 py-1 text-left hover:bg-accent aria-[current=page]:bg-accent aria-[current=page]:font-medium",
+                  listed.parent !== null && "pl-5"
+                )}
                 onClick={() => open({ doc: listed.slug, section: null })}
               >
                 {listed.title}
@@ -163,7 +166,10 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
                     type="button"
                     key={heading.anchor}
                     aria-current={current === heading ? "location" : undefined}
-                    className="w-full rounded py-1 pr-2 pl-5 text-left text-xs text-muted-foreground hover:bg-accent aria-[current=location]:text-foreground"
+                    className={cn(
+                      "w-full rounded py-1 pr-2 text-left text-xs text-muted-foreground hover:bg-accent aria-[current=location]:text-foreground",
+                      listed.parent === null ? "pl-5" : "pl-8"
+                    )}
                     onClick={() => open({ doc: listed.slug, section: heading.anchor })}
                   >
                     {heading.title}
@@ -281,7 +287,7 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
             <h3 className="mb-1 font-semibold">{group.label}</h3>
             <ul className="space-y-1">
               {group.pages.map((listed) => (
-                <li key={listed.slug}>
+                <li key={listed.slug} className={cn(listed.parent !== null && "ml-4")}>
                   <button type="button" className="text-left text-primary underline underline-offset-2" onClick={() => open({ doc: listed.slug, section: null })}>
                     {listed.title}
                   </button>

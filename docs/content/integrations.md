@@ -3,7 +3,7 @@ title: "Integrations"
 description: "Review pull requests on GitHub, GitLab, Gitea, Forgejo, and Codeberg, and find their issues and Jira issues in the Caudra web UI."
 ---
 
-Integrations connect the [web UI](/docs/serve/#web-ui) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.
+Integrations connect the [web UI](/docs/serve/web-ui/) to services outside Caudra. With GitHub, GitLab, Gitea, Forgejo, and Codeberg you review and merge pull requests and merge requests in a tab, check them out, and clone and publish repositories. With every service you find issues and hand them to a session.
 
 Integrations are part of the [web server](/docs/serve/). The agent can call a service through one of your connections with the `code` tool's [`integrations` module](#agent-access), and an [app](/docs/apps/#connections) can too. Neither sees the connection's token.
 
@@ -18,7 +18,7 @@ This page says pull request throughout. On GitLab, the same controls name merge 
 
 ## Connect a service
 
-Open **Settings** > **Integrations**, or run **Integrations** from the command palette, to open the `/hub/integrations` [page](/docs/serve/#server-pages). Each service has a card that lists its connections. **Add connection** on the card opens the form.
+Open **Settings** > **Integrations**, or run **Integrations** from the command palette, to open the `/hub/integrations` [page](/docs/serve/web-ui/#server-pages). Each service has a card that lists its connections. **Add connection** on the card opens the form.
 
 - **GitHub.** Enter the host, which is `github.com` or your GitHub Enterprise Server host. Then pick one way to sign in:
   - **Token.** Paste a personal access token. **Create a token** opens GitHub's token page. The token needs read access to the repositories you open, and write access to pull requests and issues for reviews and merges. Other actions need the matching permission on GitHub, and Caudra hides or disables an action your account cannot take.
@@ -40,15 +40,15 @@ Pull requests appear in the **Changes** panel when the current worktree has a re
 - **Pull requests** lists the repository's pull requests, filtered by open, closed, or all. **All pull requests** opens the [search tab](#search-pull-requests).
 - **Pull requests** in the command palette opens the search tab too.
 
-A pull request opens in a [center tab](/docs/serve/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it. The header shows the author, the base and head branches, **Open on the web**, **Add to** a session, **Check out**, and the reviewers and labels.
+A pull request opens in a [center tab](/docs/serve/web-ui/#center-tabs) named after its number and title. The tab refreshes when the window gets focus and every minute while you can see it. The header shows the author, the base and head branches, **Open on the web**, **Add to** a session, **Check out**, and the reviewers and labels.
 
 - **Conversation** shows the description, comments, and reviews in order. You can add a comment.
 - **Checks** lists check runs and commit statuses with their results and links.
-- **Files** lists the changed files. A file shows its diff when you expand it. Each review thread appears in the diff below the line it comments on, and a collapsed region around that line opens. Outdated threads, and threads on lines the diff does not show, appear under the diff and start collapsed. You can reply to a thread, resolve it, or reopen it. A binary file shows the same view as a binary diff in [Files and Changes](/docs/serve/#files-and-changes-experimental), with its bytes fetched through `caudra serve`. PDFs from a pull request show no preview.
+- **Files** lists the changed files. A file shows its diff when you expand it. Each review thread appears in the diff below the line it comments on, and a collapsed region around that line opens. Outdated threads, and threads on lines the diff does not show, appear under the diff and start collapsed. You can reply to a thread, resolve it, or reopen it. A binary file shows the same view as a binary diff in [Files and Changes](/docs/serve/files/), with its bytes fetched through `caudra serve`. PDFs from a pull request show no preview.
 
 To review, point at a line in the diff and select **+** in its gutter, or move focus to it with Tab. Shift+select **+** on a second line of the same side to comment on the lines between them. The comment box opens below the line. Add your line comments, then submit them as one review with **Approve**, **Request changes**, or **Comment**. GitHub accepts only **Comment** on your own pull request. The tab keeps unsent line comments in memory and shows them in the diff until you submit or discard them.
 
-**Add to** and a session's title puts a pull request, a review thread, or a failed check into that session's message box as text. Its chevron picks another session, as [Add to a session](/docs/serve/#add-to-a-session) describes, and Caudra remembers the choice for each pull request, thread, and check.
+**Add to** and a session's title puts a pull request, a review thread, or a failed check into that session's message box as text. Its chevron picks another session, as [Add to a session](/docs/serve/composer/#add-to-a-session) describes, and Caudra remembers the choice for each pull request, thread, and check.
 
 ### Edit, comment, and react
 
@@ -102,7 +102,7 @@ Hold Shift over a list of pull requests, in the Changes panel or the search tab,
 
 ### Check out a pull request
 
-**Check out** fetches the pull request's head branch into a project whose remote is its repository. The project must be open in the sidebar, on this machine or a [linked node](/docs/serve/#linked-processes-experimental).
+**Check out** fetches the pull request's head branch into a project whose remote is its repository. The project must be open in the sidebar, on this machine or a [linked node](/docs/serve/nodes/).
 
 - **In a new worktree** creates a worktree with its own folder and session. If a linked worktree already has the branch, Caudra fast-forwards that worktree and uses it. If the main checkout has the branch, Caudra refuses and names it.
 - **In this worktree** switches the current worktree to the branch. Caudra refuses when the worktree has uncommitted changes.
@@ -155,7 +155,7 @@ Results come in three groups: **Authored**, **Review requested**, and **Others**
 - A search for a key such as `ACME-12`, or a number such as `#12` on GitHub and GitLab, opens that issue first. A text search follows it.
 - GitHub and GitLab issue searches cover the repository of the current worktree. When the worktree has no remote on the connection's host, the dialog says so and does not search.
 
-Select an issue to read its description and comments. **Add to** and a session's title adds the issue as text to that [session](/docs/serve/#add-to-a-session). **Start a session** starts a new session and attaches the issue to its composer.
+Select an issue to read its description and comments. **Add to** and a session's title adds the issue as text to that [session](/docs/serve/composer/#add-to-a-session). **Start a session** starts a new session and attaches the issue to its composer.
 
 ## Repositories
 
@@ -195,7 +195,7 @@ deny = ["integration:jira:*"]
 
 GET and HEAD requests, `issue()`, and `search()` are reads at low risk, and plan mode and [read-only agents](/docs/permissions/#read-only-agents) allow them. Every other method changes the service. POST, PUT, and PATCH are medium risk, DELETE is high risk, and plan mode refuses all four. A write prompt shows the method, the path, and the start of what the call sends, or the GraphQL operation it runs. A write never runs again when a session resumes. When a write times out after Caudra sent it, the error says it may have taken effect, so check the service before the agent tries again.
 
-Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/#decision-engine-advice) like any other.
+Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/auto-mode/#decision-engine-advice) like any other.
 
 ## GitHub
 
@@ -246,6 +246,6 @@ Images and video that GitHub, GitLab, Gitea, Forgejo, or Codeberg hosts, in pull
 
 Caudra keeps connections in its state directory. Tokens are in files that only your user can read, and no API reply contains them. Caudra sends a token only to the API of the host it was saved for. A repository remote cannot make Caudra send it anywhere else. A browser page can send a token only over HTTPS, from `localhost`, or over Tailscale. Tailscale encrypts the traffic, so a plain HTTP page at the server's tailnet address or MagicDNS name works too. Caudra counts a connection as Tailscale when both of its ends have tailnet addresses, which are in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`. Behind a proxy such as `tailscale serve --http`, the server sees the proxy on loopback, so use HTTPS there.
 
-When a session or project lives on a [linked node](/docs/serve/#linked-processes-experimental), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server, GitLab, Gitea, Forgejo, or Jira site.
+When a session or project lives on a [linked node](/docs/serve/nodes/), the node reports the repository remote and the hub makes the calls. Connect services on the hub, and make sure the hub can reach your GitHub Enterprise Server, GitLab, Gitea, Forgejo, or Jira site.
 
 When a service limits requests, Caudra pauses calls to that connection and shows the time to try again. Calls go through the [network proxy](/docs/cli/#network-proxies) that the server's environment names.

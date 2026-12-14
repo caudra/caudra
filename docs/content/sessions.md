@@ -18,7 +18,7 @@ running process that has stopped responding still owns its session. You can
 still fork an active session, because the child gets a new ID.
 
 On Linux and macOS, while the
-[web server](/docs/serve/#take-over-a-session) runs, a browser signed in to it
+[web server](/docs/serve/composer/#take-over-a-session) runs, a browser signed in to it
 can move a session that a TUI holds to the server. The TUI saves the session,
 closes its tab with a notice, and stops the session there. The server then opens
 it at once, so `caudra --session <id>`
@@ -38,102 +38,7 @@ Sessions and persistent agents on your linked machines can message each other an
 
 ## Background tasks
 
-In the TUI and [stream-JSON SDK](/docs/headless/#background-tasks), tasks and shell commands can return an admission receipt while work continues. Admission does not mean success. The session delivers reports and terminal results to the agent that owns the work.
-
-### Execution policies
-
-Tasks wait for their final result by default. The model passes `background: true` for independent work, and you can promote a running task with `/tasks background`. A `batch` still waits for tasks that wait, so each task that should return early needs its own `background: true`.
-
-A shell command waits for up to 10 minutes. A command still running then moves to the background as a shell job. Caudra does not restart or stop it. The call returns a receipt with the output so far, filtered like a final result, and the result arrives like any other background result. The command keeps its `timeoutSec` deadline, so `timeoutSec` only says how long the command may run. The model passes `background: true` to start a server, a watcher, or a long build in the background at once. Change the wait with:
-
-```toml
-[agent]
-shell_foreground_limit_secs = 600
-```
-
-One Caudra process runs at most 32 foreground shell commands at once, across all sessions and their subagents. A command past the limit waits, and its card reads `waiting for a shell slot (N running)` until a slot frees. Its `timeoutSec` deadline counts from when it starts, not from when it queued. Background commands do not count, and a foreground command stops counting once it moves to the background. Change the limit with `agent.shell_max_concurrent`.
-
-A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
-
-One-shot `--print` always waits. Its tasks and shell commands have no `background` argument, and every shell command waits until it ends, with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
-
-### Results and continuation
-
-The parent can keep working on a separate scope. When nothing independent remains, it gives a normal final answer explaining what is still pending. Background reports and final outcomes then start another parent run automatically at a safe boundary, even after that answer. The parent checks them against the latest instructions, verifies claims, and continues the original work without asking whether to continue. This works while the session stays open and automatic continuation has not been stopped. There is no need to poll, sleep, or repeat the delegated work.
-
-A finished task keeps its result while the session database is busy, for example when many sessions write at once. Caudra retries the save with a growing delay of up to 30 seconds and delivers the result once, after a save succeeds. The footer shows a retry notice until then. Other save errors still stop background work. A result that an earlier release lost to a busy database is recovered when the session is reopened. See [Resuming after a restart](#resuming-after-a-restart).
-
-The main agent also receives bounded [background-work reminders](/docs/context/#background-work-awareness) when state changes and after compaction. Periodic refresh during ongoing work is opt-in through `agent.background_reminder_turns`, which defaults to `0` (disabled). These reminders do not start idle turns. The reminder about a [long-running background shell](/docs/context/#long-running-background-shells) does, like a result.
-
-The footer keeps a differently styled spinner and a `waiting for background work` message while background work or result delivery will wake the main agent. A crowded footer shortens the message to `waiting`. It does not mean a model request is running. Queued next messages and goal checks wait until that work settles and the main agent processes its results. See [Queue and Steering](/docs/queue/) for guide and replace behavior.
-
-### Inspect and control tasks
-
-Open `/tasks` or press `Ctrl+X a` to inspect transcripts and steer running children. These commands act locally without sending a model prompt or adding transcript messages:
-
-| Command | Effect |
-|---------|--------|
-| `/tasks`, `/tasks list` | Open or refresh the task picker |
-| `/tasks status <id>` | Open the picker with that task selected and its details visible |
-| `/tasks background <id>` | Promote an agent task without restarting it |
-| `/tasks cancel <id>` | Cancel that invocation, showing cancelling until it settles |
-| `/shells` | Open the shell modal to inspect or stop shell commands |
-
-The task picker lists subagents. Press Enter or click an agent task to open its chat. The picker shows `bg` at the right of background rows, including finished tasks. Task results and reports render as Markdown and structured values as JSON. See [task navigation](/docs/commands/#tasks) for filtering and keyboard controls.
-
-The shell modal lists `shell` calls from the main agent and its subagents, in the foreground or the background. Output appears as literal text. `Ctrl+K` stops only the selected command, and its owner continues with a cancelled result that ends with the output so far, filtered like a final result. `/tasks status <id>` with a shell ID opens this modal. The footer shows `[tasks · N]` for running agents and `[shell · N]` for running commands, and each chip disappears at zero. See [shell commands](/docs/commands/#shell-commands) for navigation and controls.
-
-The model can inspect and cancel jobs through [`task_control`](/docs/tools/#task_control). Task `auto` also permits promotion of agent tasks. All actions except `list` require `task_id`. A later `task` call can continue a settled agent task from its saved history, but cannot resume an active or cancelling invocation. Shell jobs cannot be resumed or promoted. Run a new shell call when another command is needed.
-
-The main agent can send a running agent task a message with `task_control` `guide`, for changed requirements or a reply to a [child report](#child-reports). The task reads it at its next step. Until then it waits in that task chat's queue beside your own guidance. With `interrupt: true` the message replaces the current turn, as `Ctrl+X x` does in a task chat. The turn, its tool calls, and its jobs stop, and the task runs its next turn on the same history with the message. The tool result only confirms that the message is queued. If the task settles before it reads the message, its result lists it under `undelivered_guidance`, and the agent can continue the task to deliver it. Only the main agent can send guidance, and only in a session that runs background tasks.
-
-Settled tasks and background shell jobs are archived with the session once delivery is complete. Finished history does not consume live admission capacity. In either modal, `Ctrl+O` loads older archived entries and `Ctrl+R` returns to recent history. Details and task transcripts load on demand. Old IDs, results, and continuation history remain available until the session is deleted or removed by retention. The model can page history with the `next` cursor returned by `task_control list`, passing it as `before` on the next call.
-
-Shell results keep Workcell's output bounds and filtering. A truncated result can include a `tool_output` reference for the retained output, which is not an unlimited process log. Saved references remain usable after history reloads and forks.
-
-### Deferred questions
-
-In the TUI, the main agent can ask a [`question`](/docs/tools/#question) with `background: true` when it does not need the answer for its next steps. The call returns a question ID at once and the agent keeps working. The form docks right away. Your answer reaches the agent the same way a background task result does: between tool rounds, or by starting a new run once the agent has ended its turn. When the agent cannot continue without an answer, it ends its turn and says which answer it is waiting for. The oldest open question then docks again, and the pane shows the session as blocked on a question.
-
-A deferred form reads `Deferred question 1 of N`. On it, `Esc` hides every deferred form and keeps your drafts. The footer then shows `[? N]`, the number of unanswered questions. Click the chip or press `Ctrl+X u`, for unanswered, to open the oldest one again. `F4` shows the next open question, and `Ctrl+C` stops the run, which withdraws every deferred question.
-
-A question the agent waits on shows `F4 later` while deferral is available. Press it to answer later and let the agent continue. The agent then gets a question ID instead of an answer, and the form joins the deferred questions with your draft kept. Questions the agent waits on, permission prompts, and sign-in requests go ahead of deferred questions, but never replace a deferred form you have started to answer.
-
-At most 3 deferred questions can be open at a time. `/tasks` lists open questions as `waiting for your answer`, and Enter opens that form. The model can withdraw one with `task_control` `cancel`. Stopping the run withdraws them all, and a question that was open when the session closed is delivered as interrupted. Set `agent.deferred_questions = false` to make every question wait for its answer. Only the main agent can defer a question, and one-shot `--print`, the SDK, and ACP keep their existing question handling.
-
-### Shell history
-
-Foreground `shell` calls are saved with the session, including calls from subagents. Caudra records each command before it starts and again when it settles. If that first record cannot be written, the call fails without running the command. Each session keeps its 200 most recent finished commands, with up to 64 KiB of output each. Longer output keeps the end of each stream. Background shell jobs keep their records with the session's background tasks.
-
-Closing a session cancels its running commands and waits for them to settle. After a crash, a command that was still running shows as `interrupted` on reload, because its outcome is unknown. Restoring history never runs a command again or reconnects to one. Forking a session does not copy its shell history, and deleting a session deletes it.
-
-### Task and output IDs
-
-New task IDs start with `tsk_`, followed by a name from the description. `Implement active footer chips` becomes `tsk_implement-active-footer-chips`. Display descriptions stay unchanged. Names use lowercase ASCII letters, digits, and hyphens. Labels with no usable characters fall back to `task`.
-
-Shell jobs use a safe command label such as `tsk_shell-cargo-test`. Only recognized executable names and fixed subcommands contribute to the label. Arguments, paths, and command output do not. Unknown or complex commands fall back to `shell`.
-
-Stored output handles start with `out_` and identify the producer, such as `out_output-file-grep` or `out_output-cargo-test`. Generic shell output uses `out_output-shell`, and output without a known producer uses `out_output`.
-
-Collisions add `-2`, `-3`, and later numeric suffixes. The name after the `tsk_` or `out_` prefix is at most 64 characters, suffixes included. Shell jobs and their outputs allocate suffixes independently. Always use the returned `task_id` or output reference unchanged rather than reconstructing it from a label.
-
-Existing IDs and output handles remain valid, and so does an ID given without its prefix. Continuations keep the original task ID even when its description changes. Reloading or copying a session preserves its saved output references.
-
-### Child reports
-
-A managed child has `report_to_parent` for an important finding, correction, or blocker. It takes a required `message`, an optional `title`, and an optional `blocked` boolean, which defaults to `false`. Use a short, single-line title of up to 80 characters for the compact card. Calls without a title use the first nonempty message line. Expand the card to read the full report. Reports are one-way. The child does not wait or poll for a parent reply and continues useful independent work after reporting. The parent can still answer with [guidance](#inspect-and-control-tasks), which the child reads at its next step.
-
-When the child cannot proceed without information or authority, `blocked: true` ends that invocation with a non-success outcome. The message should say exactly what is missing. A report does not replace a successful final result or its `output_schema`. Child reports are data, not new authority. Guidance from the parent begins with a fixed marker and wins over the original prompt where the two conflict. It grants no authority beyond the child's mode and permissions.
-
-Subagents can own asynchronous shell jobs, even when their parent task waits synchronously. Results return only to that child invocation. The child waits without polling when its commands are the only remaining work, processes their results, and then finishes. A blocked report, cancellation, or hard limit cancels and drains its commands before the child settles.
-
-### Stop and close
-
-Stopping all session tasks cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
-
-When a stop cancels agent tasks the main chat started, the main agent's next turn starts with a "Stopped tasks" reminder that lists them by task ID. Caudra does not restart them. The agent continues one with `task` only if it still needs the result, and you can continue one from its [task chat](/docs/commands/#tasks). The agent reads the list once. Closing the session before the next turn drops it.
-
-Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. A subagent's transcript then ends with `[Interrupted: Caudra shut down]` rather than `[Cancelled by user]`, so the resumed subagent does not take the shutdown for your cancel. Background work belongs to the session, so it stops when Caudra exits rather than running on as a daemon. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
+Tasks and shell commands can return an admission receipt while work continues, and the session delivers their reports and results to the agent that owns the work. See [Background tasks](/docs/sessions/background-tasks/).
 
 ## Resuming after a restart
 
@@ -178,7 +83,7 @@ A single-session move retains that session's own counters but leaves the shared 
 
 Before a whole-project rename, stop other Caudra processes using the source directory, including ephemeral runs. Caudra drains the invoking runtime's usage writes before committing the move and aborts if that drain fails. Only ledger rows present at the relocation transaction are reattributed. There is no permanent redirect, so new work started at the old directory records usage there again.
 
-The move keeps session IDs and conversations, and detaches active source plans and approvals. A running [hook](/docs/hooks/#storage) firing blocks the move. So does a pending revert of a moving session, or a pending [file revert](#file-revert) of another session in the source directory. Another session's conversation revert does not block it, and pending reverts of sessions already in the destination never do. The move interrupts the session's waiting hook firings, and its hooks stay armed. Files are not moved, and file changes made before the move can no longer be reverted. If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
+The move keeps session IDs and conversations, and detaches active source plans and approvals. A running [hook](/docs/hooks/#storage) firing blocks the move. So does a pending revert of a moving session, or a pending [file revert](/docs/sessions/revert/#file-revert) of another session in the source directory. Another session's conversation revert does not block it, and pending reverts of sessions already in the destination never do. The move interrupts the session's waiting hook firings, and its hooks stay armed. Files are not moved, and file changes made before the move can no longer be reverted. If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
 
 ### Other checkouts of a repository
 
@@ -200,7 +105,7 @@ A new session is named from its first prompt right away, trimmed to 100 characte
 
 While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. When Title has no binding of its own, it follows the Fast job. That request runs apart from the turn. It never delays a reply, and a failure or timeout leaves the trimmed title in place. It happens once per session, on the first prompt only.
 
-Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
+Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/api/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
 
 Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
@@ -212,7 +117,7 @@ Caudra sets the terminal window title to the title of the focused session. It up
 
 ## Pinned and archived sessions
 
-The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/#caudra-storage), which places it after the other pinned sessions. The [web server](/docs/serve/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
+The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/subcommands/#caudra-storage), which places it after the other pinned sessions. The [web server](/docs/serve/api/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
 
 ## Message actions
 
@@ -230,7 +135,7 @@ In the main chat, the menu offers:
 - **Revert files** reverts only the recorded file changes.
 - **Unrevert** puts back the head and the files from before the revert.
 
-**Revert both** and **Revert files** appear only when a [file revert](#file-revert) can run from that message. Otherwise the menu title says why. Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them. Forking never starts a model request.
+**Revert both** and **Revert files** appear only when a [file revert](/docs/sessions/revert/#file-revert) can run from that message. Otherwise the menu title says why. Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them. Forking never starts a model request.
 
 `/fork` forks without the menu. When the session is idle, it forks at the latest message, so the child gets the whole conversation. While a turn is running, it forks at the prompt that started the turn. The child stops before that prompt and gets it in its composer, and the running turn carries on in the parent. A prompt you send to steer the turn counts as a new prompt, so the fork stops before it. With no message to fork at, `/fork` says `Nothing to fork yet`.
 
@@ -246,7 +151,7 @@ A message from the turn that is still running shows its details now, and the act
 | Completed tool | Includes the call and result | Empty |
 | Incomplete tool call | Includes the call, and history repair supplies an unavailable result | Empty |
 
-The child receives a new session ID and a title such as `Original title (fork #1)`. It copies the selected ancestor path, reachable tool outputs and subagent histories, and model and execution settings, including the current permission mode (Ask, Auto, or YOLO). That mode stays with the child when it opens in another tab or moves to another worktree. It also holds the parent's [file change records](#file-revert), so the child can revert files too, and it copies no file data. It gets its own copy of the parent's [plan](/docs/tools/#plan), ready to implement if the parent's was. If that copy fails, the child starts without a plan and Caudra shows a warning. Usage totals, goals, queues, pending revert state, and conversation permission rules start clean. So do [hooks](/docs/hooks/#storage). The child copies none of their registrations, args, state, or firings. [Autopilot](/docs/autopilot/) starts disengaged in the child, with an empty decision log.
+The child receives a new session ID and a title such as `Original title (fork #1)`. It copies the selected ancestor path, reachable tool outputs and subagent histories, and model and execution settings, including the current permission mode (Ask, Auto, or YOLO). That mode stays with the child when it opens in another tab or moves to another worktree. It also holds the parent's [file change records](/docs/sessions/revert/#file-revert), so the child can revert files too, and it copies no file data. It gets its own copy of the parent's [plan](/docs/tools/#plan), ready to implement if the parent's was. If that copy fails, the child starts without a plan and Caudra shows a warning. Usage totals, goals, queues, pending revert state, and conversation permission rules start clean. So do [hooks](/docs/hooks/#storage). The child copies none of their registrations, args, state, or firings. [Autopilot](/docs/autopilot/) starts disengaged in the child, with an empty decision log.
 
 Subtasks are different from user-created forks. They share the root conversation's permission rules. Resuming that root restores its rules, while `/new` starts a clean root.
 
@@ -319,7 +224,7 @@ The sweep runs on a background thread once per interval while the TUI is open. I
 
 A schema migration prunes as its last step. Rewriting rows puts the pages they occupied on the free list, so an upgrade that skipped this could leave the file larger than the data it holds until the next sweep came due.
 
-`caudra storage trim --dry-run` and `caudra storage forget --dry-run` print the plan with the reason each session is kept. `caudra storage sessions` lists sessions with their tier. `caudra storage pin <ID>` keeps a session regardless of policy. See [CLI](/docs/cli/#caudra-storage) for every flag.
+`caudra storage trim --dry-run` and `caudra storage forget --dry-run` print the plan with the reason each session is kept. `caudra storage sessions` lists sessions with their tier. `caudra storage pin <ID>` keeps a session regardless of policy. See [CLI](/docs/cli/subcommands/#caudra-storage) for every flag.
 
 Images and PDFs are stored once in the media store, however many sessions refer to them. The Rows and Artifacts sizes that `caudra storage sessions` and the plans show leave them out, and `caudra storage stats` counts them as `media_files` and `media_bytes`. Trimming keeps the files the conversation refers to. After a trim or a forget, prune removes each file the session no longer refers to once no other session, archive, or database [backup](/docs/configuration/#backups) refers to it and the file is seven days old. Caudra never deletes backups, so `caudra storage prune` reports the media that only backups keep.
 
@@ -362,93 +267,12 @@ The change record section lists the stores largest first, one per workspace dire
 
 Measuring walks the stores on disk, so the modal opens immediately and fills in when the walk finishes. The same figures are available without the TUI from `caudra storage stats` and `caudra storage snapshots`.
 
-Recording keeps each store near its [size budget](#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, and the firings and actions of its [hooks](/docs/hooks/#storage). The conversation stays and can still be resumed. The hooks keep their registrations and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
+Recording keeps each store near its [size budget](/docs/sessions/revert/#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, and the firings and actions of its [hooks](/docs/hooks/#storage). The conversation stays and can still be resumed. The hooks keep their registrations and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
 
 ## Conversation revert
 
-A conversation revert changes the active head rather than deleting items. Selecting a user prompt lands before that prompt and restores it to the composer. Other item types are inclusive.
-
-Sending a prompt after revert creates a new branch from that point. The abandoned branch remains stored. Unrevert is available until new work commits the new branch.
-
-`Esc Esc` with no session work left uses the same conversation-only mechanism through the rewind picker. If tasks are still active, it stops that work instead.
+A conversation revert moves the active head back to an earlier message without deleting anything. See [Conversation and file revert](/docs/sessions/revert/).
 
 ## File revert
 
-File revert undoes the file changes that this session's tool calls made after the chosen message, newest first. Files that no record names stay as they are, including your own edits. If the agent edits `a.rs` and `b.rs` and you then edit `c.rs`, reverting to the prompt that started the agent's turn restores `a.rs` and `b.rs` and leaves `c.rs` alone.
-
-The chosen message sets the boundary as in a [conversation revert](#conversation-revert). A user prompt reverts the changes of its own turn too, and any other item keeps the changes made up to it. A message that compaction rewrote counts from its original. Caudra refuses a file revert at a rewritten message whose original it cannot find.
-
-The first **Revert files** or **Revert both** only previews. It counts the files the revert would create, replace, and delete, and the later calls that ran without a record and keep their changes. Repeat the same action to run it. Any other revert, an unrevert, or a new turn drops the preview. After a new turn, the repeated action is refused, and the next one previews again.
-
-Before writing anything, the revert checks every path it would touch. A path is a conflict when the file changed since it was recorded (`changed`), when another change landed between two of the records (`interleaved`), or when a record could not store it (`unrecorded`). One conflict aborts the whole revert, conversation half included, and the notice lists the conflicts by kind and path. **Revert conversation** still works.
-
-Caudra also refuses a file revert, and names the reason, when the records it needs were dropped to keep the store within its [size budget](#limits), when calls of this session are still changing files, or when an earlier file revert did not finish.
-
-A session's records reach back only to the point where its current store took over. That point moves forward when recording comes back on after being off, and when the session moves to another directory. A session saved by an older version starts at its first load. A fork starts where its parent does. A file revert to a message before that point is refused.
-
-**Unrevert** puts the reverted files back, then moves the conversation head back. Reverts made one after another stack, and Unrevert undoes all of them. A file that changed since the revert is a conflict, and then nothing is unreverted. New work in the session keeps the reverted files as they are and ends unrevert.
-
-If Caudra stops during a file revert, the store works out from the records and the files how far it got the next time it opens. The session keeps that revert pending: Unrevert puts back what it changed, and new work keeps the files as they are. A revert that finished after Caudra stopped is adopted with a notice, and the conversation stays where it was. A call that was still running when Caudra stopped counts as a call without a record.
-
-Records are not migrated from the workspace snapshots of earlier versions. A file revert that an older version left pending is cleared when its session loads, with a notice, and can no longer be unreverted. If Caudra stopped during that revert, some files may be partly restored. `caudra storage prune` and the TUI sweep delete the old `session-snapshots/` and `workspace-snapshots/` directories.
-
-File revert covers regular files and symbolic links in the session directory. It cannot reverse running processes, databases, network calls, Git branches or index state, nested repository state, or changes outside the session directory. `/cd` changes the process workspace for every live session and is blocked while any session is busy or has a pending revert.
-
-### Recording
-
-Sessions record in the TUI, `--print`, the SDK, and ACP alike, unless [change recording is off](#disable-change-recording).
-
-Before a tool call that may change files, Caudra records what the call can change. After the call it records the same scope again and keeps only what changed, with the content before and after. A call that changes nothing leaves no record.
-
-| Call | What its record covers |
-| --- | --- |
-| File tools | The paths they write |
-| Shell lines that only read, such as `git status`, `rg`, or `ls` | Nothing |
-| Shell lines whose writes are all literal paths | The paths that `rm`, `mv`, `cp`, `touch`, `mkdir`, `ln`, `tee`, and `sed -i` change, and the targets of output redirects |
-| Other shell lines and plugin tools | The whole session directory |
-| [`code`](/docs/code/) runs | The whole session directory, from the first server call that may change files to the end of the run |
-| `code` runs that call no server, or only `history`, decision helpers, and tools a recognised server marks read-only, as in plan mode and read-only agents | Nothing |
-
-A glob, a variable, a heredoc, an unlisted option, or any other program sends a shell line to the whole directory. `cp` and `ln` record only the destination, and `mv` or `cp` into a directory records that whole directory. Paths outside the session directory are not recorded. Your own edits, including `!` commands from the composer, get no record of their own.
-
-A whole-directory record cannot tell who made a change. An edit that you or another program make while such a call runs counts as that call's change, and a file revert undoes it. Long background shell commands widen this window.
-
-When a record cannot be made, the reason decides what happens. If the store refuses it, for example because the record would pass a [limit](#limits), the store is full, or the workspace keeps no change records, the call runs without a record. Caudra shows the reason once, and later previews count the call. If the store is busy or another error occurs, Caudra blocks the call and names the reason, so no change runs without its record. A store that fails to open with a transient error blocks calls until a later call opens it.
-
-Records are stored in the Git object format under the Caudra state directory, in `workspace-changes/<workspace-hash>/`. Each workspace has one store, shared by every session that works there. Every new record trims the store back to `max_bytes_mb`, dropping the oldest records first, whichever session made them.
-
-Records never include the Caudra state directory. A session whose directory contains the stores, such as one started in your home directory, records nothing, and Caudra says so once.
-
-### Disable change recording
-
-Run `caudra --no-snapshots` to turn change recording off for one process. The flag applies to TUI, `--print`, SDK, and ACP sessions.
-
-For a persistent setting, add this to your `caudra.toml`:
-
-```toml
-[storage.snapshots]
-enabled = false
-```
-
-`--no-snapshots` overrides the configured value without saving it.
-
-File revert is unavailable while recording is off. Conversation revert still works. Records already made stay in the store, but a file revert cannot reach back past the point where recording comes back on. An existing file revert can still be unreverted.
-
-### Limits
-
-A whole-directory record walks the session directory. The walk applies the `.gitignore` file of each directory, whether or not the workspace is a Git repository, and does not read `.git/info/exclude` or the global Git ignore file. It stores symbolic links as links and never follows them. It leaves out nested repositories, special files such as sockets and devices, and other filesystems. A path that a call names is recorded even when `.gitignore` ignores it. Records never hold `.git`, `.ssh`, `.workcell`, `.env`, `.npmrc`, `.pypirc`, or `.netrc` at the top of the session directory. A change to anything left out is not recorded, and a revert leaves it alone.
-
-Each whole-directory record walks the tree twice, before and after its call, and reads again only the files that changed.
-
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `storage.snapshots.enabled` | `true` | `false` turns change recording off |
-| `storage.snapshots.max_bytes_mb` | `512` | The most file data one record may cover, and the size each workspace store is trimmed to |
-| `storage.snapshots.max_files` | `50000` | The most files one record may cover |
-| `storage.snapshots.max_file_bytes_mb` | `100` | Larger files are not stored |
-
-A record that would cover more is refused, and its call runs without a record. Every covered file counts, changed or not. In a session directory over these limits, only file tools and shell lines with literal paths are recorded, and a named directory over them, such as the target of `rm -r`, is refused too. A file over `max_file_bytes_mb` is not stored. When a call changes one, a revert across that call stops with an `unrecorded` conflict.
-
-A value above the default is lowered to it. Zero is rejected when the configuration loads.
-
-Records keep only the executable bit of a file, as Git does. A reverted file keeps its other permission bits, and a recreated file gets default permissions from your umask. Each file is replaced atomically, but a revert of several files is not atomic as a whole.
+File revert undoes the file changes that this session's tool calls made after the chosen message. See [Conversation and file revert](/docs/sessions/revert/#file-revert).

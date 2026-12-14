@@ -79,7 +79,7 @@ caudra skills --dirs          # candidate directories: selected, superseded, or 
 
 ## Hub library
 
-With [linked processes](/docs/serve/#linked-processes-experimental), which are experimental, a hub can keep skills, [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) in one library. It gives them to the machines it [manages](/docs/serve/#manage-a-node) and to itself. The hub's own personal skills, profiles, and commands are in the library too, so the ones you already use on the hub can go to your machines. You write, [import, or upload](/docs/serve/#import-and-upload) entries and assign them on the hub's [Skills & prompts](/docs/serve/#hub-library) page.
+With [linked processes](/docs/serve/nodes/), which are experimental, a hub can keep skills, [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) in one library. It gives them to the machines it [manages](/docs/serve/nodes/#manage-a-node) and to itself. The hub's own personal skills, profiles, and commands are in the library too, so the ones you already use on the hub can go to your machines. You write, [import, or upload](/docs/serve/hub-library/#import-and-upload) entries and assign them on the hub's [Skills & prompts](/docs/serve/hub-library/) page.
 
 Each machine keeps its copies in `hub-managed/` in its state directory, with `skills/`, `system-prompts/`, and `commands/` inside, and loads them under their own scope:
 
@@ -97,7 +97,7 @@ A script marked executable in the hub library stays executable on Unix machines,
 
 The machine empties `hub-managed/` when the hub stops managing it. That happens when you hand management to another hub or run `caudra link manage --none` on the machine, and when the hub removes or revokes it. A machine that is offline, or whose link dropped, keeps its copies and goes on using them.
 
-To edit a machine's own skills, profiles, and commands from the browser, use its [Skills & prompts tab](/docs/serve/#node-skills-and-prompts).
+To edit a machine's own skills, profiles, and commands from the browser, use its [Skills & prompts tab](/docs/serve/node-settings/#node-skills-and-prompts).
 
 ## The builtins
 

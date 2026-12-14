@@ -81,7 +81,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/) |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
-| `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/#media-and-html-previews-experimental) describes |
+| `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/previews/) describes |
 | `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
 | `drawing` | `create`, `read`, `add`, `update`, `delete`, `slides`, `diff`, `render`, `export`: Excalidraw `.excalidraw` drawings and slide decks, as the [`slide-decks` skill](/docs/skills/#slide-decks) teaches |
 | `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs) |
@@ -89,7 +89,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules |
 | `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/). Each published app is also a namespace of its own, such as `standup` |
-| `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/#built-in-browser-experimental) |
+| `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/browser/) |
 | `integrations` | `list`, `request`, `issue`, `search`: your saved [integration connections](/docs/integrations/#agent-access) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
@@ -273,7 +273,7 @@ With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `
 
 After reranking, `ranking` is `"reranked"`, `score` is the probability of relevance, `judged_unrelated` counts the dropped matches, and `more` says whether kept matches remain in the pool. When every match was judged unrelated, `hits` is empty and `note` suggests a new query or `rerank: false`.
 
-The engine receives the query and, for each match, its kind, tool, date, session title, and an excerpt of up to 600 bytes, redacted and cut before it is sent. When the engine fails or times out, the search returns keyword order and `note` says so. In `shadow` the engine is still asked and its answer goes to the [decision log](/docs/permissions/#decision-engine-advice), and the search returns keyword order.
+The engine receives the query and, for each match, its kind, tool, date, session title, and an excerpt of up to 600 bytes, redacted and cut before it is sent. When the engine fails or times out, the search returns keyword order and `note` says so. In `shadow` the engine is still asked and its answer goes to the [decision log](/docs/permissions/auto-mode/#decision-engine-advice), and the search returns keyword order.
 
 ```toml
 [decisions.features]
@@ -334,9 +334,9 @@ The reminder also tells the model how to get reliable answers, following the hab
 - Act on a predicate at about 0.85 or more. Below 0.6 the answer is a guess.
 - Judge one item per call. `decide()` answers each question once for the whole `input`, so a list of items gets one call per item, with every question about that item in the call. A local engine answers overlapping calls one at a time, and each call waits only `timeout_ms`, so a snippet that runs many calls with `Promise.all` passes a larger `timeout_ms`.
 
-A call needs no approval and works in plan mode, since it only reads. A malformed question or argument throws a `TypeError` or a `RangeError` before anything is sent. An unreachable engine, a timeout, a refusal, or an invalid answer throws an `Error`, and one failed request fails the whole `rerank()`. The opt-in [decision log](/docs/permissions/#decision-engine-advice) records each call under the feature `code`. Answers are data for the snippet: they never grant a permission.
+A call needs no approval and works in plan mode, since it only reads. A malformed question or argument throws a `TypeError` or a `RangeError` before anything is sent. An unreachable engine, a timeout, a refusal, or an invalid answer throws an `Error`, and one failed request fails the whole `rerank()`. The opt-in [decision log](/docs/permissions/auto-mode/#decision-engine-advice) records each call under the feature `code`. Answers are data for the snippet: they never grant a permission.
 
-The card shows each call as a row. A `decide()` row lists its verdicts, such as `severity high 82.4% · parser_bug yes 91.0%`, and a `rerank()` row says how many candidates it kept and names the best one. Both rows always show in full: a `decide()` row shows each question with a bar for every option. The likeliest option is highlighted, and a winner below 60% is marked uncertain alongside the runner-up. A `rerank()` row shows the candidates it kept, best first, each with its score and the label it was given. Click the row's footer to switch to the JSON the snippet received, and click it again to go back. Selecting any part of either view copies that JSON whole. The [web UI](/docs/serve/#chat) opens both rows with the same verdicts, bars, and kept candidates, without the JSON view.
+The card shows each call as a row. A `decide()` row lists its verdicts, such as `severity high 82.4% · parser_bug yes 91.0%`, and a `rerank()` row says how many candidates it kept and names the best one. Both rows always show in full: a `decide()` row shows each question with a bar for every option. The likeliest option is highlighted, and a winner below 60% is marked uncertain alongside the runner-up. A `rerank()` row shows the candidates it kept, best first, each with its score and the label it was given. Click the row's footer to switch to the JSON the snippet received, and click it again to go back. Selecting any part of either view copies that JSON whole. The [web UI](/docs/serve/chat/) opens both rows with the same verdicts, bars, and kept candidates, without the JSON view.
 
 ## Tools reached from `code`
 
@@ -404,7 +404,7 @@ A graph is a text file with one JSON record per line, sorted by id, so git shows
 
 When the session has a [decision endpoint](/docs/providers/#decision-endpoints), `propose` asks it about each new entry, such as whether a quote supports its claim, and keeps the answer as a suggestion beside the entry. A suggestion never accepts or rejects anything.
 
-Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/#graph-documents-experimental). `help("graph")` lists the record shapes and what each call returns.
+Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/files/#graph-documents-experimental). `help("graph")` lists the record shapes and what each call returns.
 
 ## pstack scripts
 
@@ -436,7 +436,7 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 
 | Call | Review |
 |---|---|
-| An MCP tool | By its `server.tool` name, under the [MCP rules](/docs/permissions/#mcp-tool-calls) |
+| An MCP tool | By its `server.tool` name, under the [MCP rules](/docs/permissions/rules/#mcp-tool-calls) |
 | `read_resource()` | Asks, scoped to the server and URI. `resources()` never asks |
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |

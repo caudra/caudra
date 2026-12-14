@@ -24,7 +24,7 @@ every release since the one you ran before. Run `/changelog` to read them again,
 release. [`ui.changelog_on_update`](/docs/configuration/#ui-changelog-on-update) turns the automatic view off.
 
 To install Caudra, follow the [Quick Start](/docs/quick-start/). To update, run \
-[`caudra update`](/docs/cli/#caudra-update-caudra-rollback). Each release links to its GitHub page, which holds \
+[`caudra update`](/docs/cli/subcommands/#caudra-update-caudra-rollback). Each release links to its GitHub page, which holds \
 the downloads.
 ";
 /// Links into the docs stay on whichever site shows the page, as in the hand-written pages.

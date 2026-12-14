@@ -61,7 +61,7 @@ Fallback can send a query to a backend other than your first choice. When the fi
 
 ## Pages that need JavaScript
 
-`webfetch` reads a page's HTML without running its scripts. With [`[web]`](/docs/configuration/#web) `render_fallback = true`, when its extraction finds little readable text and the session can reach the [built-in browser](/docs/serve/#built-in-browser-experimental) of a running `caudra serve`, `webfetch` loads the page there again and runs the same extraction on the HTML that the scripts left. This may start the project's browser. The render gets up to 20 seconds within the fetch's own deadline, and up to 5 MiB of its HTML is read. `webfetch` keeps whichever result reads better, and its output says `rendered: true` when it kept the render. A render that fails leaves the fetched result as it was. A cancelled `webfetch` returns at once, and the server goes on rendering until the render's deadline.
+`webfetch` reads a page's HTML without running its scripts. With [`[web]`](/docs/configuration/#web) `render_fallback = true`, when its extraction finds little readable text and the session can reach the [built-in browser](/docs/serve/browser/) of a running `caudra serve`, `webfetch` loads the page there again and runs the same extraction on the HTML that the scripts left. This may start the project's browser. The render gets up to 20 seconds within the fetch's own deadline, and up to 5 MiB of its HTML is read. `webfetch` keeps whichever result reads better, and its output says `rendered: true` when it kept the render. A render that fails leaves the fetched result as it was. A cancelled `webfetch` returns at once, and the server goes on rendering until the render's deadline.
 
 The render runs in a throwaway browser context of the project's browser. It shares no cookie or storage with the profile, never shows in the tab list, downloads nothing, and runs outside the profile's filter lists. These settings never limit the agent's own `browser` calls, which open any `http` or `https` URL.
 
@@ -81,4 +81,4 @@ While the terminal UI runs, a saved edit to `[websearch]` applies at once, in ev
 
 `caudra prompt` and other headless runs, and ACP sessions, read the settings once, at startup. Restart an ACP session for an edit to apply there. See [Hot reload](/docs/configuration/#hot-reload).
 
-Every result passes through content screening like any other web output, whichever backend returned it. See [the decision engine](/docs/permissions/#decision-engine-advice).
+Every result passes through content screening like any other web output, whichever backend returned it. See [the decision engine](/docs/permissions/auto-mode/#decision-engine-advice).

@@ -161,7 +161,7 @@ caudra --print --prompt '/goal tests pass and cargo clippy is clean'
 
 Headless mode waits for tracked background agents before evaluating. An impossible condition, evaluator failure, continuation cap, or turn limit produces an error result.
 
-An SDK stream session sets and watches its goal through control requests rather than a `/goal` prompt, and reports each evaluation and outcome as a `goal` system message. See [Goals](/docs/headless/#goals) in Headless Mode."#;
+An SDK stream session sets and watches its goal through control requests rather than a `/goal` prompt, and reports each evaluation and outcome as a `goal` system message. See [Goals](/docs/headless/sdk/#goals) in Headless Mode."#;
 
 const RESUMING: &str = r#"## Resuming after an interruption
 
@@ -187,11 +187,11 @@ const TASKS: &str = r#"## Tasks
 
 Each `task` subagent has a separate transcript. Open the task picker with `/tasks` or `Ctrl+X a`, click the task count above the input, or click a task call in the main chat. Click `[< Main]` in a task's status bar to return. The picker also lists Main and supports previewing every transcript.
 
-`/tasks list` opens or refreshes the picker. `/tasks status <task_id>` opens it with that task selected and its details visible. Press Enter or click an agent row to open its chat. An open [deferred question](/docs/sessions/#deferred-questions) shows `waiting for your answer`, and Enter opens its form. Escape restores the original focus. Inspection stays local and does not send a model prompt or add transcript messages. Shell commands have their own modal, described in [Shell commands](#shell-commands). `/tasks status` with a shell ID opens that modal instead.
+`/tasks list` opens or refreshes the picker. `/tasks status <task_id>` opens it with that task selected and its details visible. Press Enter or click an agent row to open its chat. An open [deferred question](/docs/sessions/background-tasks/#deferred-questions) shows `waiting for your answer`, and Enter opens its form. Escape restores the original focus. Inspection stays local and does not send a model prompt or add transcript messages. Shell commands have their own modal, described in [Shell commands](#shell-commands). `/tasks status` with a shell ID opens that modal instead.
 
-`/tasks background <task_id>` lets a foreground agent task continue asynchronously without restarting it. `/tasks cancel <task_id>` cancels that invocation. The picker offers `Ctrl+L` to promote and `Ctrl+K` to cancel an eligible selected task. Ordinary letters filter the list. Main and finished tasks have no execution controls. See [background tasks](/docs/sessions/#background-tasks) for execution policies, delivery, and shutdown behavior.
+`/tasks background <task_id>` lets a foreground agent task continue asynchronously without restarting it. `/tasks cancel <task_id>` cancels that invocation. The picker offers `Ctrl+L` to promote and `Ctrl+K` to cancel an eligible selected task. Ordinary letters filter the list. Main and finished tasks have no execution controls. See [background tasks](/docs/sessions/background-tasks/) for execution policies, delivery, and shutdown behavior.
 
-Background rows show a right-aligned `bg` indicator beside the state or spinner, including after completion. New task IDs come from the description, such as `tsk_implement-active-footer-chips`, with `-2`, `-3`, and later suffixes for collisions. Display labels stay unchanged. Shell jobs use safe command labels such as `tsk_shell-cargo-test`, falling back to `tsk_shell`. Use the returned ID unchanged. Older IDs remain valid for inspection, control, and continuation. See [task and output IDs](/docs/sessions/#task-and-output-ids) for naming and compatibility.
+Background rows show a right-aligned `bg` indicator beside the state or spinner, including after completion. New task IDs come from the description, such as `tsk_implement-active-footer-chips`, with `-2`, `-3`, and later suffixes for collisions. Display labels stay unchanged. Shell jobs use safe command labels such as `tsk_shell-cargo-test`, falling back to `tsk_shell`. Use the returned ID unchanged. Older IDs remain valid for inspection, control, and continuation. See [task and output IDs](/docs/sessions/background-tasks/#task-and-output-ids) for naming and compatibility.
 
 A task's chat opens while the model is still writing its brief. Click the streaming call to read the assignment as it grows. Guidance becomes available when the subagent starts.
 
@@ -231,9 +231,9 @@ const SHELLS: &str = r#"## Shell commands
 
 Press Enter or click a row to see the whole command with its owner, working directory, timeout, ETA while it runs, elapsed time, exit status, and output. A command longer than 8 KiB is shown without highlighting. Output appears as the command wrote it, with terminal control sequences escaped and no Markdown rendering. Output of a running command updates in place. Ordinary letters filter the list. Escape leaves the details, and a second Escape closes the modal without stopping anything.
 
-`Ctrl+K` stops the selected running command, from the list or its details. Only that call is cancelled. The row shows `cancelling` until the command settles. Its owner receives a cancelled result with the output so far, and the rest of its work continues. Background shell jobs also accept `/tasks cancel <task_id>`. A command that moved to the background at the [foreground limit](/docs/sessions/#execution-policies) stays one row. Shell jobs cannot be promoted by hand or resumed.
+`Ctrl+K` stops the selected running command, from the list or its details. Only that call is cancelled. The row shows `cancelling` until the command settles. Its owner receives a cancelled result with the output so far, and the rest of its work continues. Background shell jobs also accept `/tasks cancel <task_id>`. A command that moved to the background at the [foreground limit](/docs/sessions/background-tasks/#execution-policies) stays one row. Shell jobs cannot be promoted by hand or resumed.
 
-Finished commands stay listed after a reload. See [shell history](/docs/sessions/#shell-history) for what a session keeps and how commands cut short by a crash appear."#;
+Finished commands stay listed after a reload. See [shell history](/docs/sessions/background-tasks/#shell-history) for what a session keeps and how commands cut short by a crash appear."#;
 
 fn write_row(out: &mut String, command: &BuiltinCommand) {
     let scope = match command.scope {

@@ -148,11 +148,11 @@ In the TUI, a move changes the model of every session, as choosing a model does,
 
 ## Accounts from a hub
 
-A node can borrow provider accounts from the [`caudra serve` hub](/docs/serve/#hub-provider-accounts) that manages it (experimental). Sign in once on the hub's **Providers** page at `/hub/providers`. Open the node's **Providers** tab at `/nodes/<node>/providers` and choose what it may borrow under **Hub accounts**. The node appends `(hub)` to each borrowed name, such as `work (hub)`. Auto can choose these alongside local accounts.
+A node can borrow provider accounts from the [`caudra serve` hub](/docs/serve/hub/#hub-provider-accounts) that manages it (experimental). Sign in once on the hub's **Providers** page at `/hub/providers`. Open the node's **Providers** tab at `/nodes/<node>/providers` and choose what it may borrow under **Hub accounts**. The node appends `(hub)` to each borrowed name, such as `work (hub)`. Auto can choose these alongside local accounts.
 
 For GitHub Copilot, the hub lends only tokens from its own GitHub sign-in. It trusts the token source recorded in the saved file on the hub.
 
-An account of a hub's [custom provider](/docs/serve/#custom-providers) brings the provider's definition with it, model settings included. To edit the providers of the hub or a node in the browser, open that machine's [Providers](/docs/serve/#node-providers) tab under **Nodes**.
+An account of a hub's [custom provider](/docs/serve/hub/#custom-providers) brings the provider's definition with it, model settings included. To edit the providers of the hub or a node in the browser, open that machine's [Providers](/docs/serve/node-settings/#node-providers) tab under **Nodes**.
 
 Borrowed tokens and keys stay in the node's memory. The node drops them when the link closes and asks again when it reconnects. Only the hub renews a subscription, so its refresh token stays there. While the hub is unreachable, `/providers` and `caudra auth status` show `hub unreachable` and Auto uses local accounts.
 
@@ -209,7 +209,7 @@ When the pinned account is spent, or every account is spent on Auto, a card asks
 
 ## In the web UI
 
-A machine's **Providers** tab under **Nodes** in [`caudra serve`](/docs/serve/#nodes-in-the-web-ui) shows a card for each provider that has accounts, on this server or on a node it [manages](/docs/serve/#manage-a-node). The card lists the accounts beside the buttons that edit the provider's [definition](/docs/serve/#node-providers). It makes the same changes as `/providers` in the TUI:
+A machine's **Providers** tab under **Nodes** in [`caudra serve`](/docs/serve/nodes/#nodes-in-the-web-ui) shows a card for each provider that has accounts, on this server or on a node it [manages](/docs/serve/nodes/#manage-a-node). The card lists the accounts beside the buttons that edit the provider's [definition](/docs/serve/node-settings/#node-providers). It makes the same changes as `/providers` in the TUI:
 
 - Under **Selection**, choose **Auto**, or choose **Pinned** and pick an account. You can pin a signed-in account or one the hub currently lends.
 - **How Auto chooses** sets the strategy. **Use the quota that resets soonest first** is `drain`, **Keep to my order** is `ordered`, and **Spread use evenly** is `paced`.

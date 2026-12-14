@@ -110,7 +110,7 @@ Resolution goes from the most specific rule to the least specific:
 4. Profile default.
 5. Existing loading preferences when the default is `inherit`.
 
-Availability remains separate from [synchronous and background execution](/docs/sessions/#background-tasks).
+Availability remains separate from [synchronous and background execution](/docs/sessions/background-tasks/).
 
 MCP selectors use `server.tool` names, with the server's configured name and the tool's own MCP name, not the [JavaScript names](/docs/mcp/#naming-and-namespacing) the model calls. Plugin and custom tools use their exact registered names. Unknown groups, invalid states, malformed selectors, duplicate keys, and reserved infrastructure selectors are errors. Bare custom names must resolve in the runtime registry before the profile can run. Qualified MCP selectors may precede a server connection, but an unavailable tool grants no access. Arbitrary globs, custom groups, and profile inheritance are unsupported.
 

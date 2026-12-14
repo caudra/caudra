@@ -14,7 +14,9 @@ const contentsSchema = z.object({
   groups: z.array(
     z.object({
       label: z.string(),
-      pages: z.array(z.object({ slug: z.string(), title: z.string(), description: z.string() })),
+      pages: z.array(
+        z.object({ slug: z.string(), parent: z.string().nullable(), title: z.string(), description: z.string() })
+      ),
     })
   ),
 })

@@ -81,4 +81,4 @@ caudra project rename "Billing API" --description "Payments and invoices"
 caudra project merge prj_01kd… prj_01kc… --yes
 ```
 
-`caudra project` and `caudra project show` resolve the current folder and print its project, how it was bound, and whether that is confirmed. `--path <dir>` resolves another folder, and `--json` prints JSON. See [`caudra project`](/docs/cli/#caudra-project).
+`caudra project` and `caudra project show` resolve the current folder and print its project, how it was bound, and whether that is confirmed. `--path <dir>` resolves another folder, and `--json` prints JSON. See [`caudra project`](/docs/cli/subcommands/#caudra-project).

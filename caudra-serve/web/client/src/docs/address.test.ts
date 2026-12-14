@@ -21,13 +21,16 @@ test.each([
   ["serve#devices", { doc: "serve", section: "devices" }],
   ["serve", { doc: "serve", section: null }],
   ["serve#caf%C3%A9", { doc: "serve", section: "café" }],
+  ["https://caudra.ai/docs/serve/browser/#browser-runs", { doc: "serve/browser", section: "browser-runs" }],
+  ["/docs/serve/browser/", { doc: "serve/browser", section: null }],
+  ["serve/browser#browser-runs", { doc: "serve/browser", section: "browser-runs" }],
 ])("%p points at a docs place", (address, place) => {
   expect(docsAddress(address)).toEqual(place)
 })
 
 test.each([
   "https://caudra.ai/",
-  "https://caudra.ai/docs/serve/deeper/",
+  "https://caudra.ai/docs/serve/browser/deeper/",
   "https://caudra.ai/docs/serve/?tab=1",
   "https://example.com/docs/serve/",
   "#devices",
@@ -42,6 +45,7 @@ test.each([
   [{ doc: "serve", section: null }, "https://caudra.ai/docs/serve/"],
   [{ doc: null, section: null }, "https://caudra.ai/docs/"],
   [{ doc: "serve", section: "café" }, "https://caudra.ai/docs/serve/#caf%C3%A9"],
+  [{ doc: "serve/browser", section: "browser-runs" }, "https://caudra.ai/docs/serve/browser/#browser-runs"],
 ])("%p is %p on the site, and reads back", (place, address) => {
   expect(siteAddress(place)).toBe(address)
   expect(docsAddress(address)).toEqual(place)

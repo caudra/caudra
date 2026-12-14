@@ -9,10 +9,11 @@ import { appAction } from "./menus"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
-const SECTION = "Web server › Devices"
+const PAGE = "serve/sign-in"
+const SECTION = "Sign-in and devices › Devices"
 const LINKED = "https://caudra.ai/docs/configuration/#directory-layout"
-const READ_ON = "terminals"
-const READ_ON_TITLE = "Terminals"
+const READ_ON = "another-device"
+const READ_ON_TITLE = "Another device"
 const SERVER_VERSION = /^Server (\S+)$/
 
 const place = (page: Page) => ["panel", "doc", "section"].map((key) => new URL(page.url()).searchParams.get(key))
@@ -32,7 +33,7 @@ test("the palette finds a docs section, the reader follows a docs link, Back ret
   await page.getByRole("group", { name: "Docs", exact: true }).getByRole("option", { name: SECTION }).click()
   const reader = page.getByTestId("docs-reader")
   await expect(reader.getByRole("heading", { name: "Devices", exact: true })).toBeInViewport()
-  await expect.poll(() => place(page)).toEqual(["docs", "serve", "devices"])
+  await expect.poll(() => place(page)).toEqual(["docs", PAGE, "devices"])
 
   await reader.locator(`[data-docs-anchor="devices"] a[href="${LINKED}"]`).click()
   await expect(reader.getByRole("heading", { name: "Directory layout", exact: true })).toBeInViewport()
@@ -40,16 +41,16 @@ test("the palette finds a docs section, the reader follows a docs link, Back ret
 
   await page.getByRole("button", { name: "Back", exact: true }).click()
   await expect(reader.getByRole("heading", { name: "Devices", exact: true })).toBeInViewport()
-  await expect.poll(() => place(page)).toEqual(["docs", "serve", "devices"])
+  await expect.poll(() => place(page)).toEqual(["docs", PAGE, "devices"])
 
   await reader.locator(`[data-docs-anchor="${READ_ON}"]`).evaluate((section) => section.scrollIntoView({ block: "start" }))
-  await expect.poll(() => place(page)).toEqual(["docs", "serve", READ_ON])
-  await expect(page.getByTestId("docs-place")).toHaveText(`Web server › ${READ_ON_TITLE}`)
+  await expect.poll(() => place(page)).toEqual(["docs", PAGE, READ_ON])
+  await expect(page.getByTestId("docs-place")).toHaveText(`Sign-in and devices › ${READ_ON_TITLE}`)
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
   await expect(reader).toHaveCount(0)
   await page.keyboard.press("Control+/")
   await expect(reader.getByRole("heading", { name: READ_ON_TITLE, exact: true })).toBeInViewport()
-  await expect.poll(() => place(page)).toEqual(["docs", "serve", READ_ON])
+  await expect.poll(() => place(page)).toEqual(["docs", PAGE, READ_ON])
 })
 
 test("the server's version in Settings opens its release notes in the Docs panel", async ({ page }) => {

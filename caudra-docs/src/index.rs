@@ -11,6 +11,7 @@ const BYTES_PER_TOKEN: usize = 4;
 const TOKENS_PER_K: usize = 1_000;
 const NESTED_LISTING_TOKENS: usize = 3_000;
 const SUBSECTION_LEVEL: u8 = 3;
+const SUBPAGE_INDENT: &str = "  ";
 const MODEL_SEARCH_LIMIT: usize = 8;
 const CORPUS: &str = "the docs";
 const RESULT_UNIT: &str = "section";
@@ -23,9 +24,10 @@ snippet. Token sizes are estimates.";
 pub(crate) fn render(library: &Library) -> String {
     let mut index = format!("# {NAME} {}\n\n{ADDRESSING}\n", env!("CARGO_PKG_VERSION"));
     for_each_page(library, &mut index, |index, page| {
+        let prefix = indent(page);
         let _ = writeln!(
             index,
-            "- {}: {}, {} tokens. {}",
+            "{prefix}- {}: {}, {} tokens. {}",
             page.slug,
             page.title,
             approx_tokens(page.body.len()),
@@ -39,10 +41,18 @@ pub(crate) fn render(library: &Library) -> String {
             .map(|(position, heading)| section_entry(page, position, heading))
             .collect();
         if !sections.is_empty() {
-            let _ = writeln!(index, "  {}", sections.join(", "));
+            let _ = writeln!(index, "{prefix}  {}", sections.join(", "));
         }
     });
     index
+}
+
+fn indent(page: &Page) -> &'static str {
+    if page.parent().is_some() {
+        SUBPAGE_INDENT
+    } else {
+        ""
+    }
 }
 
 pub(crate) fn contents(library: &Library) -> String {
@@ -53,8 +63,11 @@ pub(crate) fn contents(library: &Library) -> String {
     for_each_page(library, &mut contents, |contents, page| {
         let _ = writeln!(
             contents,
-            "- [{}]({SITE_DOCS_URL}{}/): {}",
-            page.title, page.slug, page.description
+            "{}- [{}]({SITE_DOCS_URL}{}/): {}",
+            indent(page),
+            page.title,
+            page.slug,
+            page.description
         );
     });
     contents

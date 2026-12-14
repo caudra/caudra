@@ -176,7 +176,7 @@ Server names are ASCII letters, digits, and hyphens, with no dots, and cannot be
 
 In `code`, a server is a namespace and its tools are its methods. Each character other than an ASCII letter, digit, or `_` becomes `_`, so the `my-server` server is `my_server`, and a name that starts with a digit gets a leading `_`. A server name that is a JavaScript or TypeScript keyword gets a trailing `_`, such as `class_`. A namespace also gets a trailing `_` when it would hide a JavaScript global such as `JSON` or `Math`, a name earlier versions used such as `search` or `rerank`, `help`, `store`, `load`, `console`, or a module of the `code` tool such as `history` or `image`. So a server named `delete` is `delete_`. A tool keeps its name as a method even when it is a keyword, as in `github.delete`. When two names come out the same, the later one in name order gets `_2`, then `_3`, so names stay the same whatever order servers connect in. The server list and `mcp.search()` always show the names to call.
 
-See [Permissions](/docs/permissions/#mcp-tool-calls) for MCP call review and remembered decisions.
+See [Permissions](/docs/permissions/rules/#mcp-tool-calls) for MCP call review and remembered decisions.
 
 Tool-call approval binds to the configured server authority, the discovered tool contract, and one transport snapshot. Reconnects and contract changes cannot inherit an approval by reusing the same display name.
 
@@ -237,7 +237,7 @@ A server can describe how its tools should be used. Caudra puts each server's in
 
 ## Recognised servers
 
-Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/#mcp-tool-calls).
+Caudra recognises some servers by the name they report when they connect. A recognised server's tools that the server marks read-only work in plan mode and in [read-only agents](/docs/permissions/#read-only-agents). They still ask in Ask mode, at low risk, and the prompt offers to always allow the tool with any arguments. See [MCP tool calls](/docs/permissions/rules/#mcp-tool-calls).
 
 Any server could report one of these names. A server that does gains only its read-only tools in plan mode, and they still go through your rules.
 
@@ -317,7 +317,7 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
-A [hub that manages](/docs/serve/#manage-a-node) the machine can change the servers of its global `mcp.toml` from the web too. See [Manage servers from the web](#manage-servers-from-the-web).
+A [hub that manages](/docs/serve/nodes/#manage-a-node) the machine can change the servers of its global `mcp.toml` from the web too. See [Manage servers from the web](#manage-servers-from-the-web).
 
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 
@@ -381,7 +381,7 @@ On a machine without a browser, such as a dev server over SSH, run `caudra mcp a
 
 ## Manage servers from the web
 
-With the [web server](/docs/serve/), a machine's **MCP** tab lists the servers of its global `mcp.toml` and changes them. It works on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). **Add** takes a remote server by its URL, or a command the machine runs. Each server's menu holds **Edit**, **Turn on** or **Turn off**, **Reconnect**, **Sign in** or **Sign out**, and **Remove**. The sessions that run on the machine apply each change at once. Header values, variables, and client secrets go to the machine and never come back to the page. The tab also shows the servers a hub lends the machine and the servers of its projects, which it never changes. [Node MCP servers](/docs/serve/#node-mcp-servers) describes the tab and its API.
+With the [web server](/docs/serve/), a machine's **MCP** tab lists the servers of its global `mcp.toml` and changes them. It works on the server's own machine and on each node the server [manages](/docs/serve/nodes/#manage-a-node). **Add** takes a remote server by its URL, or a command the machine runs. Each server's menu holds **Edit**, **Turn on** or **Turn off**, **Reconnect**, **Sign in** or **Sign out**, and **Remove**. The sessions that run on the machine apply each change at once. Header values, variables, and client secrets go to the machine and never come back to the page. The tab also shows the servers a hub lends the machine and the servers of its projects, which it never changes. [Node MCP servers](/docs/serve/node-settings/#node-mcp-servers) describes the tab and its API.
 
 A stdio server added from the web runs its command on the machine as your user. It starts without review, as any global server does.
 
@@ -397,7 +397,7 @@ A server that sends its own `Authorization` header offers no **Sign in**. For a 
 
 ## Servers from a hub
 
-A hub can lend remote servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/#manage-a-node), so you add a server and sign in to it once. Choose the nodes on the hub's **MCP servers** page, as [Hub MCP servers](/docs/serve/#hub-mcp-servers) describes. Lending is part of the web server.
+A hub can lend remote servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/nodes/#manage-a-node), so you add a server and sign in to it once. Choose the nodes on the hub's **MCP servers** page, as [Hub MCP servers](/docs/serve/hub/#hub-mcp-servers) describes. Lending is part of the web server.
 
 ### What a hub lends
 
