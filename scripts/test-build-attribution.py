@@ -26,8 +26,8 @@ THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND.
 """
 MPL = "Mozilla Public License Version 2.0\n3.1. Distribution of Source Form\n10. Versions of the License\n"
 RUNTIME_REPORT = b'<html><title>Copyright notices for The Rust Standard Library</title><a href="licenses/MIT.txt">MIT</a></html>\n'
-RUNTIME_VERSION = "1.100.0"
-RUNTIME_COMMIT = "0ef1bc386059596dada8fb65b50425aab2ea637a"
+RUNTIME_VERSION = "1.100.1"
+RUNTIME_COMMIT = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 RUNTIME_REQUIRED_LICENSES = (
     "licenses/Apache-2.0.txt",
     "licenses/BSD-2-Clause.txt",
@@ -35,7 +35,7 @@ RUNTIME_REQUIRED_LICENSES = (
     "licenses/MIT.txt",
     "licenses/Unicode-3.0.txt",
 )
-# In-tree exception entries from Rust 1.100.0 COPYRIGHT-library.html, lines 66-73/108-118/179-186.
+# In-tree exception entries from Rust 1.100.1 COPYRIGHT-library.html, lines 66-73/108-118/179-186.
 RUNTIME_UNLINKED_EXCEPTIONS = b"""<p>
 <b>File/Directory:</b> <code>library/core/src/unicode</code>
 </p>
