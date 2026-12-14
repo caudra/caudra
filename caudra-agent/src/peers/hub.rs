@@ -3356,6 +3356,7 @@ mod tests {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         }
     }
 
@@ -4223,6 +4224,7 @@ mod tests {
             node: node(HUB),
             hold,
             app: false,
+            quiet: false,
         };
         let router = hub.router.clone();
         let admitted = smol::spawn(async move {
@@ -4272,6 +4274,7 @@ mod tests {
             to: handle_address(ALIAS),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         });
         assert_eq!(answer, CommandAnswer::refused(NO_HUB_HISTORY));
     }
@@ -4287,6 +4290,7 @@ mod tests {
             to: handle_address(ALIAS),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }));
         assert_eq!(
             receipt
@@ -4325,6 +4329,7 @@ mod tests {
             saved_name: saved_name.map(str::to_owned),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }
     }
 
@@ -4400,6 +4405,7 @@ mod tests {
             topic: TOPIC.into(),
             text: TEXT.into(),
             key: None,
+            quiet: false,
         }));
         assert_eq!(receipt.queued.len(), 1);
         let CommandAnswer::Work { items } = client.command(MailCommand::Work {
@@ -5370,6 +5376,7 @@ mod tests {
             node: node(HUB),
             hold,
             app: false,
+            quiet: false,
         };
         smol::block_on(hub.router.publish_external(&sender, TOPIC, TEXT, None)).unwrap();
         let log = MessageLog::open(
@@ -5920,6 +5927,7 @@ mod tests {
             node: node(HUB),
             hold: false,
             app: false,
+            quiet: false,
         };
 
         let receipt = smol::block_on(hub.router.admit_external(
@@ -6065,6 +6073,7 @@ mod tests {
                 to: handle_address(ALIAS),
                 text: TEXT.into(),
                 key: Some(RETRY_KEY.into()),
+                quiet: false,
             }) {
                 CommandAnswer::Receipt { receipt, replay } => (receipt.message_id, replay),
                 answer => panic!("expected a receipt, got {answer:?}"),

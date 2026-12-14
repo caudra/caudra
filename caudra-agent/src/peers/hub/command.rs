@@ -84,6 +84,8 @@ pub struct ExternalSender {
     /// An app's handler, the only sender whose label may start with
     /// [`APP_LABEL_PREFIX`](super::super::script::APP_LABEL_PREFIX).
     pub app: bool,
+    /// The message needs nothing from its readers, so it starts no turn.
+    pub quiet: bool,
 }
 
 /// Which session an external message to a messaging name may reach.
@@ -342,12 +344,13 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     async fn run(&self, node: SenderNode, command: MailCommand) -> Result<CommandAnswer, String> {
-        let script = |label: String| ExternalSender {
+        let script = |label: String, quiet: bool| ExternalSender {
             label,
             token: None,
             node: node.clone(),
             hold: false,
             app: false,
+            quiet,
         };
         let now = (self.0.options.clock)();
         Ok(match command {
@@ -356,8 +359,9 @@ impl<S: MailStore> MailRouter<S> {
                 to,
                 text,
                 key,
+                quiet,
             } => receipt(
-                self.admit_external(&script(from), &to, None, &text, key)
+                self.admit_external(&script(from, quiet), &to, None, &text, key)
                     .await?,
             ),
             MailCommand::SendToSession {
@@ -366,13 +370,14 @@ impl<S: MailStore> MailRouter<S> {
                 saved_name,
                 text,
                 key,
+                quiet,
             } => {
                 let live = lock(&self.0.state).session_handle(session);
                 let sent = match (live, saved_name) {
                     (Some(handle), _) => {
                         let bound = session.to_string();
                         self.admit_external(
-                            &script(from),
+                            &script(from, quiet),
                             &handle_address(&handle),
                             Some(&bound),
                             &text,
@@ -381,8 +386,14 @@ impl<S: MailStore> MailRouter<S> {
                         .await?
                     }
                     (None, Some(name)) => {
-                        self.admit_bound(&script(from), &name, Bound::Saved(session), &text, key)
-                            .await?
+                        self.admit_bound(
+                            &script(from, quiet),
+                            &name,
+                            Bound::Saved(session),
+                            &text,
+                            key,
+                        )
+                        .await?
                     }
                     (None, None) => return Err(SESSION_UNREACHABLE.into()),
                 };
@@ -393,12 +404,18 @@ impl<S: MailStore> MailRouter<S> {
                 topic,
                 text,
                 key,
+                quiet,
             } => receipt(
-                self.publish_external(&script(from), &topic, &text, key)
+                self.publish_external(&script(from, quiet), &topic, &text, key)
                     .await?,
             ),
-            MailCommand::Broadcast { from, text, key } => receipt(
-                self.fan_out_external(&script(from), PeerAudience::Broadcast, &text, key)
+            MailCommand::Broadcast {
+                from,
+                text,
+                key,
+                quiet,
+            } => receipt(
+                self.fan_out_external(&script(from, quiet), PeerAudience::Broadcast, &text, key)
                     .await?,
             ),
             MailCommand::Log { channel, limit } => CommandAnswer::Log {
@@ -614,5 +631,6 @@ fn external_delivery(
         chain: None,
         commission: None,
         thread: None,
+        quiet: sender.quiet,
     })
 }

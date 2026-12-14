@@ -222,6 +222,7 @@ mod peer_tests {
                     &reply_target,
                     PEER_FIRST_TURN,
                     None,
+                    false,
                     RequestIdentity::call(PEER_REPLY_REQUEST),
                 )
                 .await
@@ -272,6 +273,7 @@ mod peer_tests {
                     &self.target,
                     text,
                     Some(&self.reply_to),
+                    false,
                     RequestIdentity::call(PEER_REQUEST_ID),
                 )
                 .await
@@ -792,6 +794,7 @@ mod peer_tests {
                             &self.target,
                             PEER_TEXT,
                             None,
+                            false,
                             RequestIdentity::call(PEER_LATE_REQUEST_ID),
                         )
                         .await
@@ -1155,6 +1158,7 @@ mod peer_tests {
                     &fixture.target,
                     PEER_TEXT,
                     None,
+                    false,
                     RequestIdentity::call(PEER_AFTER_DONE_ID),
                 )
                 .await

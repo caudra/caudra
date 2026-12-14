@@ -74,8 +74,8 @@ pub(super) mod tests {
     use crate::peers::mail::{CommandAnswer, MailCommand, SenderNode};
     use crate::peers::tests::{descriptor, directory};
     use crate::peers::{
-        DUPLICATE, HELD_EXTERNAL, HELD_POLICY, INVALID_HANDLE, PeerHost, PeerSession,
-        PublishReceipt, REFUSED_POLICY, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE,
+        DUPLICATE, FILED, HELD_EXTERNAL, HELD_POLICY, INVALID_HANDLE, PeerHost, PeerSession,
+        PublishReceipt, REFUSED_POLICY, STATUS_DELIVERED, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE,
     };
 
     const TEXT: &str = "Nightly build 1042 failed in the parser tests";
@@ -140,6 +140,7 @@ pub(super) mod tests {
             to: to.into(),
             text: text.into(),
             key: None,
+            quiet: false,
         }
     }
 
@@ -149,6 +150,7 @@ pub(super) mod tests {
             topic: topic.into(),
             text: text.into(),
             key: None,
+            quiet: false,
         }
     }
 
@@ -327,6 +329,42 @@ pub(super) mod tests {
             assert!(
                 held.iter()
                     .all(|message| message.external && message.reply_target.is_empty())
+            );
+        });
+    }
+
+    #[test_case(InboundPolicy::Accept, STATUS_DELIVERED, Some(FILED); "accept_files_it")]
+    #[test_case(InboundPolicy::Auto, HELD, Some(HELD_EXTERNAL); "auto_still_holds_it")]
+    fn a_quiet_script_message_starts_no_turn(
+        inbound: InboundPolicy,
+        status: &str,
+        reason: Option<&str>,
+    ) {
+        smol::block_on(async {
+            let (directory, hub, host) = fixture(&MessagingConfig::default());
+            let receiver = named(
+                &host,
+                directory.path(),
+                inbound,
+                &MessagingConfig::default(),
+            );
+            let quiet = MailCommand::Send {
+                from: LABEL.into(),
+                to: HANDLE.into(),
+                text: TEXT.into(),
+                key: None,
+                quiet: true,
+            };
+            let receipt = script(&hub, quiet).await.unwrap();
+            let recipient = &receipt.recipients[0];
+            assert_eq!(
+                (recipient.status.as_str(), recipient.reason.as_deref()),
+                (status, reason)
+            );
+            assert!(receiver.claim_wake().is_none());
+            assert_eq!(
+                receiver.inbox_snapshot().unwrap().messages.len(),
+                usize::from(status == HELD)
             );
         });
     }

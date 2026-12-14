@@ -190,6 +190,7 @@ const RATE_EXCEEDED: &str = "Recipient peer message rate limit reached";
 const DUPLICATE: &str = "The same text from this sender arrived within the last minute";
 pub const SUPERSEDED: &str = "A newer progress report on the same commission replaced it";
 pub const GUIDANCE_DROPPED: &str = "Its commission finished before a turn read it";
+pub const FILED: &str = "Filed in message history without a turn, because it asked for nothing";
 pub const INTERRUPTED_BY_GUIDANCE: &str = "Guidance arrived on the commission this session works on. Stopping this step so the next one reads it";
 const NOT_SUBSCRIBED: &str = "The recipient is not subscribed to this topic or to broadcasts";
 const PUBLISH_RATE_EXCEEDED: &str = "Publication rate limit reached; publish again in a minute";
@@ -949,6 +950,18 @@ impl InboxItem {
         }
     }
 
+    /// Whether this message, waiting for a turn, asks nothing of one: its
+    /// sender marked it quiet, or screening found it `inert` and it comes
+    /// from a script, webhook or app outside every session and carries no
+    /// commission.
+    fn needs_nothing(&self, inert: bool) -> bool {
+        let delivery = &self.delivery;
+        matches!(self.state, ItemState::Pending)
+            && !self.passive
+            && (delivery.quiet
+                || (inert && delivery.unanswerable() && delivery.commission.is_none()))
+    }
+
     fn observed(&self) -> ObservedMessage {
         let sender = &self.delivery.sender;
         let handle = self.origin.reply_target.clone();
@@ -1220,6 +1233,7 @@ struct Issued {
     epoch: u64,
     sender: Sender,
     cause: Option<MessageKey>,
+    quiet: bool,
 }
 
 impl Issued {
@@ -1349,6 +1363,7 @@ impl Publication {
             chain: None,
             commission: None,
             thread: None,
+            quiet: self.issued.quiet,
         }
     }
 
@@ -1531,6 +1546,10 @@ pub struct Delivery {
     /// overwrites whatever a sender put here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     thread: Option<ThreadStamp>,
+    /// The sender marked the message as needing nothing, so it goes to the
+    /// message history without starting a turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    quiet: bool,
 }
 
 /// A thread reply's root and the message it answers, as the hub resolved
@@ -1724,6 +1743,7 @@ impl Delivery {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         };
         delivery.has_valid_metadata().then_some(delivery)
     }
@@ -3258,6 +3278,7 @@ impl PeerSession {
         target: &str,
         text: &str,
         reply_to: Option<&str>,
+        quiet: bool,
         request: RequestIdentity,
     ) -> Result<SendReceipt, String> {
         let destination = self
@@ -3281,7 +3302,7 @@ impl PeerSession {
         self.send_with_reply(
             &SendOrigin::Session,
             &destination,
-            text,
+            (text, quiet),
             reply_to
                 .as_ref()
                 .map(|identity| identity.message_id.as_str()),
@@ -3313,7 +3334,7 @@ impl PeerSession {
             .send_with_reply(
                 origin,
                 &destination,
-                text,
+                (text, false),
                 reply_to.map(|key| key.message_id.as_str()),
                 reply_to.map(|key| key.sender_route.as_str()),
                 request,
@@ -3394,7 +3415,7 @@ impl PeerSession {
         self.send_with_reply(
             &SendOrigin::Session,
             &Destination::route(target),
-            text,
+            (text, false),
             reply_to,
             None,
             request,
@@ -3407,7 +3428,7 @@ impl PeerSession {
         &self,
         origin: &SendOrigin,
         destination: &Destination,
-        text: &str,
+        (text, quiet): (&str, bool),
         reply_to: Option<&str>,
         reply_sender: Option<&str>,
         request: RequestIdentity,
@@ -3432,6 +3453,7 @@ impl PeerSession {
             reply_to,
             reply_sender,
             origin.hook(),
+            quiet,
         ))
         .map_err(SendFailure::invalid)?;
         let (delivery, epoch) = {
@@ -3481,6 +3503,7 @@ impl PeerSession {
                     epoch: state.epoch,
                     sender: state.sender(&self.0.route, origin),
                     cause: state.cause.clone(),
+                    quiet,
                 };
                 state.outgoing.insert(
                     entry.clone(),
@@ -3504,6 +3527,7 @@ impl PeerSession {
                 chain: None,
                 commission: None,
                 thread: None,
+                quiet: issued.quiet,
             };
             (delivery, issued.epoch)
         };
@@ -3536,7 +3560,7 @@ impl PeerSession {
         text: &str,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, String> {
-        self.publish_from(&SendOrigin::Session, audience, text, None, request)
+        self.publish_from(&SendOrigin::Session, audience, text, None, false, request)
             .await
             .map_err(|failure| failure.reason)
     }
@@ -3548,6 +3572,7 @@ impl PeerSession {
         audience: PeerAudience,
         text: &str,
         reply_to: Option<&str>,
+        quiet: bool,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, String> {
         let parent = reply_to
@@ -3559,6 +3584,7 @@ impl PeerSession {
             audience,
             text,
             parent.as_ref(),
+            quiet,
             request,
         )
         .await
@@ -3575,6 +3601,7 @@ impl PeerSession {
         audience: PeerAudience,
         text: &str,
         reply_to: Option<&MessageKey>,
+        quiet: bool,
         request: RequestIdentity,
     ) -> Result<PublishReceipt, SendFailure> {
         origin.check()?;
@@ -3584,12 +3611,12 @@ impl PeerSession {
         if let Some(parent) = &parent {
             Route::parse(&parent.sender_route).map_err(SendFailure::invalid)?;
         }
-        let fingerprint =
-            digest(&(&audience, text, origin.hook(), &parent)).map_err(SendFailure::invalid)?;
+        let fingerprint = digest(&(&audience, text, origin.hook(), &parent, quiet))
+            .map_err(SendFailure::invalid)?;
         let prepared = self.prepare_publication(
             origin,
             (audience, parent),
-            text,
+            (text, quiet),
             &request,
             &entry,
             fingerprint,
@@ -3672,7 +3699,7 @@ impl PeerSession {
         &self,
         origin: &SendOrigin,
         (audience, parent): (PeerAudience, Option<MessageKey>),
-        text: &str,
+        (text, quiet): (&str, bool),
         request: &RequestIdentity,
         entry: &str,
         fingerprint: [u8; 32],
@@ -3726,6 +3753,7 @@ impl PeerSession {
                 epoch,
                 sender: state.sender(&self.0.route, origin),
                 cause: state.cause.clone(),
+                quiet,
             },
             audience,
             parent,
@@ -4904,7 +4932,10 @@ impl SessionState {
     /// Shows the observer the message at `index` as it becomes held or
     /// queued.
     fn offer(&self, index: usize) {
-        let item = &self.inbox[index];
+        self.observe(&self.inbox[index]);
+    }
+
+    fn observe(&self, item: &InboxItem) {
         if let Some(observer) = self
             .observer
             .as_ref()
@@ -5088,8 +5119,13 @@ impl SessionInner {
             settlement: entry.settlement,
             screen_hold: None,
         };
+        state.bytes += bytes;
         if let Some(judgement) = self.judgement(state, &item.delivery) {
+            let inert = judgement.inert;
             state.admit_screened(&mut item, judgement);
+            if item.needs_nothing(inert) {
+                return Ok(Some(self.file(state, item)));
+            }
         }
         let receipt = item.receipt();
         let finished = item
@@ -5098,7 +5134,6 @@ impl SessionInner {
             .as_ref()
             .is_some_and(CommissionTag::is_outcome);
         state.report_state(&item);
-        state.bytes += bytes;
         state.inbox.push_back(item);
         state.offer(state.inbox.len() - 1);
         self.host.changed.notify(usize::MAX);
@@ -5106,6 +5141,28 @@ impl SessionInner {
             self.commission_finished.notify(usize::MAX);
         }
         Ok(Some(receipt))
+    }
+
+    /// Files `item`, which needs nothing from this session, in the message
+    /// history without a turn, shows it to hooks, and settles it with the
+    /// hub.
+    fn file(&self, state: &mut SessionState, item: InboxItem) -> SendReceipt {
+        let receipt = SendReceipt::new(STATUS_DELIVERED, &item.delivery.message_id, Some(FILED));
+        state.observe(&item);
+        state.report(&item.delivery, STATUS_DELIVERED, Some(FILED));
+        state.report_seen(&item);
+        if let Some(entry) = state.dedup.get_mut(&item.delivery.dedup_key()) {
+            entry.receipt = receipt.clone();
+        }
+        if let Some(settlement) = &item.settlement {
+            self.host
+                .settlements
+                .journal_then_owe(settlement, SettlementOutcome::Settled);
+        }
+        state.bytes -= item.bytes;
+        self.host.bytes.fetch_sub(item.bytes, Ordering::AcqRel);
+        self.host.changed.notify(usize::MAX);
+        receipt
     }
 
     /// Drops the progress reports `delivery` replaces that no turn or
@@ -5171,6 +5228,7 @@ impl SessionInner {
             return Some(Judgement {
                 screening: None,
                 hold: None,
+                inert: false,
             });
         }
         let key = ScreenKey::of(delivery);
@@ -5209,7 +5267,19 @@ impl SessionInner {
         let Some(mut item) = state.inbox.remove(index) else {
             return;
         };
-        state.admit_screened(&mut item, judge(verdict, mode.as_ref()));
+        let judgement = judge(verdict, mode.as_ref());
+        let inert = judgement.inert;
+        state.admit_screened(&mut item, judgement);
+        if item.needs_nothing(inert) {
+            let settlement = item.settlement.clone();
+            let receipt = self.file(&mut state, item);
+            if let Some(settlement) = settlement
+                && let Some((link, _)) = self.host.mail()
+            {
+                link.admitted(settlement.token, receipt.status, receipt.reason);
+            }
+            return;
+        }
         let receipt = item.receipt();
         if let Some(entry) = state.dedup.get_mut(&item.delivery.dedup_key()) {
             entry.receipt = receipt.clone();
@@ -5409,7 +5479,9 @@ impl SessionInner {
                         session,
                         text,
                     });
-                    if let Some(settlement) = settlement {
+                    if let Some(settlement) = settlement
+                        && receipt.status != STATUS_DELIVERED
+                    {
                         let verdict = self.host.screener.cached(&ScreenKey::of(&delivery));
                         self.host.settlements.keep(
                             &AdmittedMail {
@@ -6002,6 +6074,7 @@ mod tests {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         }
     }
 
@@ -6054,6 +6127,7 @@ mod tests {
                     epoch,
                     sender: delivery.sender.clone(),
                     cause: None,
+                    quiet: false,
                 },
                 receipt: None,
             },
@@ -6141,6 +6215,7 @@ mod tests {
                 target,
                 TEXT,
                 None,
+                false,
                 RequestIdentity::call(REQUEST_ID)
             ))
             .unwrap_err(),
@@ -6151,6 +6226,7 @@ mod tests {
                 &session.0.route.target(),
                 TEXT,
                 None,
+                false,
                 RequestIdentity::call(REQUEST_ID)
             ))
             .unwrap_err(),
@@ -6192,6 +6268,7 @@ mod tests {
                         &evicted.reply_target,
                         OTHER_TEXT,
                         None,
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -6204,6 +6281,7 @@ mod tests {
                         &kept.reply_target,
                         OTHER_TEXT,
                         Some(&evicted.message_id),
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7315,6 +7393,7 @@ mod tests {
                         target,
                         &format!("{TEXT} {hop}"),
                         None,
+                        false,
                         RequestIdentity::call(&format!("{REQUEST_ID}-{hop}")),
                     )
                     .await
@@ -7339,6 +7418,7 @@ mod tests {
                     target,
                     OTHER_TEXT,
                     None,
+                    false,
                     RequestIdentity::call(ORIGINAL_REQUEST_ID),
                 )
                 .await
@@ -7380,6 +7460,7 @@ mod tests {
                         target,
                         TEXT,
                         Some(MESSAGE_NAME),
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7387,14 +7468,14 @@ mod tests {
                 UNKNOWN_REPLY
             );
             let receipt = sender
-                .send_named(target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                .send_named(target, TEXT, None, false, RequestIdentity::call(REQUEST_ID))
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
             assert!(minted_message_name(&receipt.message_id));
             assert_eq!(
                 sender
-                    .send_named(target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                    .send_named(target, TEXT, None, false, RequestIdentity::call(REQUEST_ID))
                     .await
                     .unwrap(),
                 receipt
@@ -7409,6 +7490,7 @@ mod tests {
                     &origin.reply_target,
                     TEXT,
                     Some(&origin.message_id),
+                    false,
                     RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
@@ -7440,7 +7522,13 @@ mod tests {
             let listed = sender.list_named().await.unwrap();
             assert_ne!(listed[0].target, *target);
             let stale = sender
-                .send_named(target, TEXT, None, RequestIdentity::call(REPLY_REQUEST_ID))
+                .send_named(
+                    target,
+                    TEXT,
+                    None,
+                    false,
+                    RequestIdentity::call(REPLY_REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(stale.status, REFUSED);
@@ -7453,6 +7541,7 @@ mod tests {
                         &origin.reply_target,
                         TEXT,
                         None,
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7471,7 +7560,13 @@ mod tests {
                 .unwrap();
             let target = sender.list_named().await.unwrap().remove(0).target;
             let receipt = sender
-                .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                .send_named(
+                    &target,
+                    TEXT,
+                    None,
+                    false,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
@@ -7487,7 +7582,13 @@ mod tests {
             sender.update(changed).unwrap();
             assert_eq!(
                 sender
-                    .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                    .send_named(
+                        &target,
+                        TEXT,
+                        None,
+                        false,
+                        RequestIdentity::call(REQUEST_ID)
+                    )
                     .await
                     .unwrap(),
                 receipt
@@ -7498,6 +7599,7 @@ mod tests {
                         &target,
                         OTHER_MESSAGE_NAME,
                         None,
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7549,6 +7651,7 @@ mod tests {
                         &origin.reply_target,
                         TEXT,
                         Some(&origin.message_id),
+                        false,
                         RequestIdentity::call(REPLY_REQUEST_ID),
                     )
                     .await
@@ -7683,6 +7786,7 @@ mod tests {
                     &incoming_second.reply_target,
                     OTHER_TEXT,
                     Some(MESSAGE_NAME),
+                    false,
                     RequestIdentity::call(REQUEST_ID),
                 )
                 .await
@@ -7731,6 +7835,7 @@ mod tests {
                         &incoming_second.reply_target,
                         OTHER_TEXT,
                         Some(MESSAGE_NAME),
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7744,6 +7849,7 @@ mod tests {
                         &incoming_second.reply_target,
                         OTHER_TEXT,
                         Some(&incoming_second.message_id),
+                        false,
                         RequestIdentity::call(REQUEST_ID)
                     )
                     .await
@@ -7755,6 +7861,7 @@ mod tests {
                         &incoming_second.reply_target,
                         REPLY_TEXT,
                         Some(&incoming_second.message_id),
+                        false,
                         RequestIdentity::call(REPLY_REQUEST_ID)
                     )
                     .await
@@ -7801,6 +7908,7 @@ mod tests {
                             target,
                             TEXT,
                             Some(reply_to),
+                            false,
                             RequestIdentity::call(REQUEST_ID)
                         )
                         .await
@@ -7826,6 +7934,7 @@ mod tests {
                         epoch,
                         sender: sender.clone(),
                         cause: None,
+                        quiet: false,
                     },
                     receipt: None,
                 };
@@ -7846,7 +7955,13 @@ mod tests {
             for _ in 0..=MAX_MESSAGE_NAMES {
                 assert_eq!(
                     sender
-                        .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                        .send_named(
+                            &target,
+                            TEXT,
+                            None,
+                            false,
+                            RequestIdentity::call(REQUEST_ID)
+                        )
                         .await
                         .unwrap_err(),
                     RETRY_FULL
@@ -7866,7 +7981,13 @@ mod tests {
             let target = sender.list_named().await.unwrap().remove(0).target;
             fill_retry_records(&sender, wall_ms() - 2 * RETRY_WINDOW.as_millis() as u64);
             let receipt = sender
-                .send_named(&target, TEXT, None, RequestIdentity::call(REQUEST_ID))
+                .send_named(
+                    &target,
+                    TEXT,
+                    None,
+                    false,
+                    RequestIdentity::call(REQUEST_ID),
+                )
                 .await
                 .unwrap();
             assert_eq!(receipt.status, QUEUED);
@@ -8557,6 +8678,7 @@ mod tests {
                     &listed[0].target,
                     TEXT,
                     None,
+                    false,
                     RequestIdentity::call(REQUEST_ID),
                 )
                 .await
@@ -8572,6 +8694,7 @@ mod tests {
                     &origin.reply_target,
                     REPLY_TEXT,
                     Some(&origin.message_id),
+                    false,
                     RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
@@ -8643,6 +8766,7 @@ mod tests {
                     &format!("{HANDLE_PREFIX}{handle}"),
                     TEXT,
                     None,
+                    false,
                     RequestIdentity::call(REQUEST_ID),
                 )
                 .await;
@@ -8677,6 +8801,7 @@ mod tests {
                     &format!("{HANDLE_PREFIX}{HANDLE}"),
                     TEXT,
                     None,
+                    false,
                     RequestIdentity::call(REQUEST_ID),
                 )
                 .await
@@ -9504,6 +9629,7 @@ mod tests {
                     &origin.reply_target,
                     REPLY_TEXT,
                     Some(&origin.message_id),
+                    false,
                     RequestIdentity::call(REPLY_REQUEST_ID),
                 )
                 .await
@@ -9764,6 +9890,7 @@ mod tests {
                 topic_audience(),
                 text,
                 Some(parent),
+                false,
                 RequestIdentity::call(request),
             )
             .await
@@ -10385,6 +10512,7 @@ mod tests {
                     topic_audience(),
                     OTHER_TEXT,
                     None,
+                    false,
                     RequestIdentity::call(ORIGINAL_REQUEST_ID),
                 )
                 .await
@@ -10474,13 +10602,13 @@ mod tests {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let target = word_target(&sender, &receiver.0.route);
             let first = sender
-                .send_named(&target, TEXT, None, keyed())
+                .send_named(&target, TEXT, None, false, keyed())
                 .await
                 .unwrap();
             outlive_retries(&sender, outlive);
 
             let retried = sender
-                .send_named(&target, TEXT, None, keyed())
+                .send_named(&target, TEXT, None, false, keyed())
                 .await
                 .unwrap();
 
@@ -10495,12 +10623,12 @@ mod tests {
             let (_directory, _host, sender, receiver) = conversation(InboundPolicy::Accept);
             let target = word_target(&sender, &receiver.0.route);
             sender
-                .send_named(&target, TEXT, None, keyed())
+                .send_named(&target, TEXT, None, false, keyed())
                 .await
                 .unwrap();
 
             let reused = sender
-                .send_named(&target, OTHER_TEXT, None, keyed())
+                .send_named(&target, OTHER_TEXT, None, false, keyed())
                 .await
                 .unwrap_err();
 
@@ -10516,18 +10644,18 @@ mod tests {
             let target = word_target(&sender, &receiver.0.route);
             let call = || RequestIdentity::call(REQUEST_ID);
             let first = sender
-                .send_named(&target, TEXT, None, call())
+                .send_named(&target, TEXT, None, false, call())
                 .await
                 .unwrap();
             let retried = sender
-                .send_named(&target, TEXT, None, call())
+                .send_named(&target, TEXT, None, false, call())
                 .await
                 .unwrap();
             assert_eq!(retried, first);
             assert!(lock(&sender.0.state).outgoing.contains_key(REQUEST_ID));
             outlive_retries(&sender, past_the_window);
 
-            let expired = sender.send_named(&target, TEXT, None, call()).await;
+            let expired = sender.send_named(&target, TEXT, None, false, call()).await;
 
             assert_eq!(expired.unwrap_err(), RETRY_EXPIRED);
             assert_eq!(receiver.claim().unwrap().messages().len(), 1);
@@ -10746,6 +10874,7 @@ mod tests {
                         topic_audience(),
                         OTHER_TEXT,
                         None,
+                        false,
                         RequestIdentity::call(ORIGINAL_REQUEST_ID),
                     )
                     .await
@@ -10756,6 +10885,7 @@ mod tests {
                         topic_audience(),
                         TEXT,
                         None,
+                        false,
                         RequestIdentity::call(REQUEST_ID),
                     )
                     .await
@@ -10771,6 +10901,7 @@ mod tests {
                         wildcard,
                         TEXT,
                         None,
+                        false,
                         RequestIdentity::call(REQUEST_ID),
                     )
                     .await
@@ -11017,6 +11148,7 @@ mod tests {
                 &target,
                 TEXT,
                 None,
+                false,
                 RequestIdentity::call(REQUEST_ID),
             ))
             .unwrap();

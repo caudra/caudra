@@ -59,6 +59,7 @@ pub(super) const UNAVAILABLE: &str = "agent messaging requires a live local main
 const READ_ONLY: &str = "sending a peer message is not permitted in a read-only agent";
 const READ_ONLY_REPORT: &str = "reporting a work outcome is not permitted in a read-only agent";
 const MISSING_CALL_ID: &str = "sending a peer message requires a tracked tool invocation";
+const QUIET_DESCRIPTION: &str = "Set true when the message needs nothing from its readers, such as a status note: it goes to their message history and starts no turn.";
 const RETRY_KEY_DESCRIPTION: &str = "An optional idempotency key; repeat it to retry the same message safely, even from a later turn. The hub returns the first receipt for a day and refuses different content under a used key. Without it, only a retry of this call within five minutes is recognized.";
 const INVALID_PUBLISH: &str =
     "publish to either a topic or broadcast, with non-empty text within the size limit";
@@ -121,6 +122,8 @@ struct SendCall {
     text: String,
     reply_to: Option<String>,
     key: Option<String>,
+    #[serde(default)]
+    quiet: bool,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +135,8 @@ struct PublishCall {
     text: String,
     reply_to: Option<String>,
     key: Option<String>,
+    #[serde(default)]
+    quiet: bool,
 }
 
 #[derive(Deserialize)]
@@ -524,7 +529,8 @@ impl Tool for SendMessage {
             "target":{"type":"string","minLength":1,"description":"A session's @name, or the word-based target of a session without one, from messaging.sessions() or an incoming message's reply_target. Never a title or filesystem path."},
             "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Plain text only; also limited to 32 KiB of UTF-8."},
             "reply_to":{"type":"string","minLength":1,"description":"Optional incoming message name for correlation with this target."},
-            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION}
+            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION},
+            "quiet":{"type":"boolean","description":QUIET_DESCRIPTION}
         },"required":["target","text"]})
     }
 
@@ -604,7 +610,13 @@ impl ToolInvocation for SendCall {
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
             match peer
-                .send_named(&self.target, &self.text, self.reply_to.as_deref(), request)
+                .send_named(
+                    &self.target,
+                    &self.text,
+                    self.reply_to.as_deref(),
+                    self.quiet,
+                    request,
+                )
                 .await
             {
                 Ok(receipt) => ToolExecResult::from(Ok(ToolOutput::Peers(PeerOutput::Sent {
@@ -636,7 +648,8 @@ impl Tool for PublishMessage {
             "broadcast":{"type":"boolean","description":"Set true instead of topic to reach every live session that opted in to broadcasts."},
             "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT_BYTES,"description":"Plain text only; also limited to 32 KiB of UTF-8."},
             "reply_to":{"type":"string","minLength":1,"description":"Optional name of a topic message to reply to in its thread, which every subscriber of the topic and the thread's starter receive. Give that message's topic too."},
-            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION}
+            "key":{"type":"string","minLength":1,"maxLength":MAX_REQUEST_KEY_BYTES,"description":RETRY_KEY_DESCRIPTION},
+            "quiet":{"type":"boolean","description":QUIET_DESCRIPTION}
         },"required":["text"]})
     }
 
@@ -721,7 +734,13 @@ impl ToolInvocation for PublishCall {
                 Err(error) => return ToolExecResult::failed(error.failure, error.message),
             };
             match peer
-                .publish_named(audience, &self.text, self.reply_to.as_deref(), request)
+                .publish_named(
+                    audience,
+                    &self.text,
+                    self.reply_to.as_deref(),
+                    self.quiet,
+                    request,
+                )
                 .await
             {
                 Ok(receipt) => {

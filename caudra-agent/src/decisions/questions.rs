@@ -18,6 +18,10 @@ pub(crate) static SHELL_EFFECT: LazyLock<Option<QuestionSet>> = LazyLock::new(||
 });
 pub(crate) static CONTENT: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("content.v1", include_str!("questions/content.json")));
+/// The content questions, and whether peer mail needs anything from its
+/// reader.
+pub(crate) static MAIL: LazyLock<Option<QuestionSet>> =
+    LazyLock::new(|| embedded("mail.v1", include_str!("questions/mail.json")));
 pub(crate) static GOAL: LazyLock<Option<QuestionSet>> =
     LazyLock::new(|| embedded("goal.v1", include_str!("questions/goal.json")));
 pub(crate) static SUBAGENT: LazyLock<Option<QuestionSet>> =
@@ -112,14 +116,14 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MEMORY_DUPLICATES, MEMORY_NUDGE,
+        CONTENT, GOAL, LEARNING_SALIENCE, LazyLock, MAIL, MEMORY_DUPLICATES, MEMORY_NUDGE,
         MEMORY_PLACEMENT, MEMORY_STILL_TRUE, MEMORY_VOLATILITY, PERMISSION, QUESTION_TOOL_NUDGE,
         QuestionSet, SHELL_EFFECT, SKILL_CANDIDATE, SUBAGENT, SUBAGENT_TASK, TASK_OUTCOME,
         TODO_NUDGE,
     };
     use crate::agent::GOAL_MET_QUESTION;
     use crate::agent::subagent::DIFFICULTY_QUESTION;
-    use crate::decisions::content::{ADDRESSED_TO_AGENT, INJECTION};
+    use crate::decisions::content::{ADDRESSED_TO_AGENT, INJECTION, NEEDS_NOTHING};
     use crate::decisions::learning_salience::QUESTION as SALIENCE;
     use crate::decisions::memory_dream::{RELATION, STILL_TRUE, VOLATILE};
     use crate::decisions::memory_nudge::QUESTION as CORRECTION;
@@ -136,6 +140,7 @@ mod tests {
     #[test_case(&PERMISSION, &FLAGS.map(|flag| (flag, QuestionType::Noul)); "permission")]
     #[test_case(&SHELL_EFFECT, &[(WRITES, QuestionType::Noul), (CHANGES_SYSTEM, QuestionType::Noul)]; "shell_effect")]
     #[test_case(&CONTENT, &[(INJECTION, QuestionType::Noul), (ADDRESSED_TO_AGENT, QuestionType::Noul)]; "content")]
+    #[test_case(&MAIL, &[(INJECTION, QuestionType::Noul), (ADDRESSED_TO_AGENT, QuestionType::Noul), (NEEDS_NOTHING, QuestionType::Noul)]; "mail")]
     #[test_case(&GOAL, &[(GOAL_MET_QUESTION, QuestionType::Noul)]; "goal")]
     #[test_case(&SUBAGENT, &[(DIFFICULTY_QUESTION, QuestionType::Score)]; "subagent")]
     #[test_case(&QUESTION_TOOL_NUDGE, &[(QUESTION, QuestionType::Noul)]; "question_tool_nudge")]

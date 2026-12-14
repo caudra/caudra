@@ -285,6 +285,8 @@ const = "MAIL_VERSION"
 # welcome's `control`, which says whether the hub grants `mail:control`. It
 # also adds the `send_to_session` script command, which names a session by its
 # id and the messaging name it saved.
+# v8 adds `quiet` to deliveries and to script sends, publications and
+# broadcasts, for a message that needs nothing and starts no turn.
 kind = "protocol"
 
 [[tracked]]

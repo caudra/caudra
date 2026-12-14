@@ -377,6 +377,7 @@ fn mail(sender: &Machine, alias: &str) {
         &handle_address(alias),
         TEXT,
         None,
+        false,
         RequestIdentity::Call(REQUEST.into()),
     ))
     .unwrap();

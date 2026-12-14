@@ -449,6 +449,7 @@ impl PeerSession {
                 chain: None,
                 commission: None,
                 thread: None,
+                quiet: false,
             };
             CommissionOp::Request {
                 target,

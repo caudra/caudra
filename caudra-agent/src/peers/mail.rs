@@ -1,5 +1,5 @@
 //! The mail channel between a node and its hub: `u32be length || JSON`
-//! frames tagged `{"v":7,"type":...}`, the node's client that sends through
+//! frames tagged `{"v":8,"type":...}`, the node's client that sends through
 //! it, and the [`MailLink`] a [`PeerHost`] sends through. A client outside
 //! every session, such as `caudra message`, sends [`MailCommand`]s on it.
 
@@ -40,7 +40,7 @@ use super::{
 };
 use crate::native::{FromWire, Project, WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 
-pub const MAIL_VERSION: u64 = 7;
+pub const MAIL_VERSION: u64 = 8;
 /// A 32 KiB body with its metadata, JSON escaping included.
 pub const MAX_MAIL_FRAME: usize = 128 * 1024;
 /// Frames either side queues for the other before it waits.
@@ -363,6 +363,8 @@ pub enum MailCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     /// Sends `text` to the live session `session` under the name it holds
     /// now, or, while it is not live, to the name it saved, which the client
@@ -375,6 +377,8 @@ pub enum MailCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     Publish {
         from: String,
@@ -382,6 +386,8 @@ pub enum MailCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     /// Sends `text` to every listed session that takes broadcasts.
     Broadcast {
@@ -389,6 +395,8 @@ pub enum MailCommand {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     /// The newest `limit` messages on `channel`, newest first.
     Log {
@@ -1520,6 +1528,7 @@ mod tests {
             }),
             commission: None,
             thread: None,
+            quiet: false,
         }
     }
 
@@ -1687,10 +1696,10 @@ mod tests {
     #[test_case(MailFrame::Publish { id: 11, delivery: Box::new(chained()), key: Some(REQUEST_KEY.into()) }; "publish_keyed")]
     #[test_case(published(None); "published")]
     #[test_case(published(Some(HOST)); "published_replay")]
-    #[test_case(command(MailCommand::Send { from: SENDER_NAME.into(), to: format!("@{SENDER_NAME}"), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_send_keyed")]
-    #[test_case(command(MailCommand::SendToSession { from: SENDER_NAME.into(), session: SessionId::generate(), saved_name: Some(SENDER_NAME.into()), text: TEXT.into(), key: None }); "command_send_to_session")]
-    #[test_case(command(MailCommand::Publish { from: SENDER_NAME.into(), topic: GROUP.into(), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_publish_keyed")]
-    #[test_case(command(MailCommand::Broadcast { from: SENDER_NAME.into(), text: TEXT.into(), key: None }); "command_broadcast")]
+    #[test_case(command(MailCommand::Send { from: SENDER_NAME.into(), to: format!("@{SENDER_NAME}"), text: TEXT.into(), key: Some(REQUEST_KEY.into()), quiet: false }); "command_send_keyed")]
+    #[test_case(command(MailCommand::SendToSession { from: SENDER_NAME.into(), session: SessionId::generate(), saved_name: Some(SENDER_NAME.into()), text: TEXT.into(), key: None, quiet: false }); "command_send_to_session")]
+    #[test_case(command(MailCommand::Publish { from: SENDER_NAME.into(), topic: GROUP.into(), text: TEXT.into(), key: Some(REQUEST_KEY.into()), quiet: false }); "command_publish_keyed")]
+    #[test_case(command(MailCommand::Broadcast { from: SENDER_NAME.into(), text: TEXT.into(), key: None, quiet: false }); "command_broadcast")]
     #[test_case(MailFrame::Answer { id: 5, answer: Box::new(CommandAnswer::Receipt { receipt: PublishReceipt { message_id: MESSAGE_ID.into(), audience: PeerAudience::Broadcast, recipients: Vec::new(), skipped: 0, queued: Vec::new() }, replay: true }) }; "answer_replay")]
     #[test_case(settle(); "settle")]
     #[test_case(MailFrame::Settled { id: 1, refusal: None }; "settled")]
@@ -1828,16 +1837,17 @@ mod tests {
     #[test_case(r#"{"v":3,"type":"list","id":3}"#; "third_version")]
     #[test_case(r#"{"v":4,"type":"list","id":3}"#; "fourth_version")]
     #[test_case(r#"{"v":5,"type":"list","id":3}"#; "fifth_version")]
-    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "previous_version")]
-    #[test_case(r#"{"v":8,"type":"list","id":3}"#; "future_version")]
+    #[test_case(r#"{"v":6,"type":"list","id":3}"#; "sixth_version")]
+    #[test_case(r#"{"v":7,"type":"list","id":3}"#; "previous_version")]
+    #[test_case(r#"{"v":9,"type":"list","id":3}"#; "future_version")]
     fn other_versions_are_refused(body: &str) {
         assert!(matches!(decode(body.as_bytes()), Err(MailError::Version)));
     }
 
-    #[test_case(r#"{"v":7,"type":"gossip","id":3}"#; "unknown_type")]
-    #[test_case(r#"{"v":7,"type":"list","id":3,"extra":true}"#; "unknown_field")]
-    #[test_case(r#"{"v":7,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
-    #[test_case(r#"{"v":7,"type":"control","id":3,"route":"r","revision":"rev_0","op":{"action":"rename","name":"x"}}"#; "unknown_control")]
+    #[test_case(r#"{"v":8,"type":"gossip","id":3}"#; "unknown_type")]
+    #[test_case(r#"{"v":8,"type":"list","id":3,"extra":true}"#; "unknown_field")]
+    #[test_case(r#"{"v":8,"type":"command","id":3,"command":{"command":"send","from":"ci","to":"@a","text":"x","external":false}}"#; "client_provenance")]
+    #[test_case(r#"{"v":8,"type":"control","id":3,"route":"r","revision":"rev_0","op":{"action":"rename","name":"x"}}"#; "unknown_control")]
     #[test_case(r#"[1]"#; "not_an_object")]
     fn malformed_frames_are_refused(body: &str) {
         assert!(matches!(

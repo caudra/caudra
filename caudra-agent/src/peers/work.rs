@@ -2048,6 +2048,7 @@ pub(crate) mod unix_tests {
                 topic(),
                 &text,
                 None,
+                false,
                 RequestIdentity::call(&request_id),
             )
             .await

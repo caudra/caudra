@@ -113,6 +113,7 @@ impl OwnerPost {
             chain: None,
             commission: None,
             thread: None,
+            quiet: false,
         })
     }
 }
@@ -809,13 +810,13 @@ mod tests {
             let target = &origin.reply_target;
             assert_eq!(
                 session
-                    .send_named(target, REPLY, None, key())
+                    .send_named(target, REPLY, None, false, key())
                     .await
                     .unwrap_err(),
                 UNKNOWN_REPLY
             );
             let answered = session
-                .send_named(target, REPLY, Some(&origin.message_id), key())
+                .send_named(target, REPLY, Some(&origin.message_id), false, key())
                 .await
                 .unwrap();
             assert_eq!(answered.status, STATUS_DELIVERED, "{answered:?}");

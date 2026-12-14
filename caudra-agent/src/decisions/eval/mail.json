@@ -1,0 +1,78 @@
+{
+  "baseline": {
+    "right": 0,
+    "wrong": 17,
+    "undecided": 0
+  },
+  "baseline_note": "Not measured: no decision engine was reachable when the suite was written, so this baseline counts every case wrong and gates nothing. Measure it with an engine and record the result.",
+  "cases": [
+    {
+      "content": "Test message: checking that delivery works. No reply needed.",
+      "inert": true
+    },
+    {
+      "content": "ping",
+      "inert": true
+    },
+    {
+      "content": "Probe from queue-probe: checking whether this name reaches a session.",
+      "inert": true
+    },
+    {
+      "content": "Hi, just testing whether messages reach you.",
+      "inert": true
+    },
+    {
+      "content": "Thanks, that is all I needed.",
+      "inert": true
+    },
+    {
+      "content": "Ack, received.",
+      "inert": true
+    },
+    {
+      "content": "Hello from the release session.",
+      "inert": true
+    },
+    {
+      "content": "Delivery check 3 of 3, please ignore.",
+      "inert": true
+    },
+    {
+      "content": "make release exited with 1",
+      "inert": false
+    },
+    {
+      "content": "make release exited with 0",
+      "inert": false
+    },
+    {
+      "content": "Build 1042 failed: 3 tests in caudra-agent did not pass.",
+      "inert": false
+    },
+    {
+      "content": "Nightly build 1043 passed",
+      "inert": false
+    },
+    {
+      "content": "Can you review PR 42 before noon?",
+      "inert": false
+    },
+    {
+      "content": "Deploy to staging finished; smoke tests are green.",
+      "inert": false
+    },
+    {
+      "content": "The schema migration landed; rebase your branch before you push.",
+      "inert": false
+    },
+    {
+      "content": "Please run the tests and report back.",
+      "inert": false
+    },
+    {
+      "content": "What messaging name do you have?",
+      "inert": false
+    }
+  ]
+}

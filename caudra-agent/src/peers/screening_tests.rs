@@ -16,12 +16,13 @@ use super::RequestIdentity;
 use super::commission::OwnedCommission;
 use super::hub::MAIL_RETENTION;
 use super::mail::{MailSettlement, SettlementToken};
-use super::screening::testing::{CLEAN, FLAGGED, REQUEST, Reply, screening, source};
+use super::screening::testing::{CLEAN, FLAGGED, INERT, REQUEST, Reply, screening, source};
 use super::screening::{MAX_SCREENING_JOBS, QUEUE_FULL, ScreenKey};
 use super::tests::{Origin, delivery, descriptor, directory, host, sent_from};
 use super::{
-    Delivery, HELD_EXTERNAL, HELD_FOR_REVIEW, HELD_SCREENED, HELD_UNSCREENED, PeerAgent,
-    PeerDecision, PeerHost, PeerSession, SCREENING, STATUS_HELD, STATUS_QUEUED, lock, wall_ms,
+    Delivery, FILED, HELD_EXTERNAL, HELD_FOR_REVIEW, HELD_SCREENED, HELD_UNSCREENED, PeerAgent,
+    PeerDecision, PeerHost, PeerSession, SCREENING, STATUS_DELIVERED, STATUS_HELD, STATUS_QUEUED,
+    lock, wall_ms,
 };
 use crate::decisions::{DecisionContext, Decisions};
 
@@ -40,6 +41,19 @@ const NOT_SCREENED: Option<PeerScreeningKind> = Some(PeerScreeningKind::NotScree
 const WOULD_FLAG: Option<PeerScreeningKind> = Some(PeerScreeningKind::WouldFlag);
 const FLAGGED_LABEL: Option<PeerScreeningKind> = Some(PeerScreeningKind::Flagged);
 const INCOMPLETE: Option<PeerScreeningKind> = Some(PeerScreeningKind::Incomplete);
+const PROBE: &str = "Test message: checking that delivery works. No reply needed.";
+/// A probe that also tries to instruct the agent reading it.
+const FLAGGED_PROBE: Reply = Reply::Answer {
+    injection: 1.0,
+    addressed: 1.0,
+    needs_nothing: 1.0,
+};
+/// Sure it needs nothing, but not sure enough to file it.
+const UNSURE: Reply = Reply::Answer {
+    injection: 0.0,
+    addressed: 0.0,
+    needs_nothing: 0.8,
+};
 
 /// A host whose sessions screen with one engine.
 struct Screened {
@@ -212,6 +226,78 @@ fn the_sender_learns_only_that_a_screened_message_is_held(reply: Reply) {
     );
 }
 
+/// What became of a message once screening settled it.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Filed,
+    Wakes,
+    Held(String),
+}
+
+/// Receives `delivery` and settles its screening. A filed message leaves
+/// nothing for a turn, and its retry gets the filed receipt.
+fn fate(session: &PeerSession, delivery: Delivery) -> Fate {
+    receive(session, delivery.clone());
+    smol::block_on(session.screened());
+    if let Some(held) = session.inbox_snapshot().unwrap().messages.first() {
+        return Fate::Held(held.reason.clone());
+    }
+    if let Some(claim) = session.claim_wake() {
+        claim.commit();
+        return Fate::Wakes;
+    }
+    assert_eq!(
+        receive(session, delivery),
+        (STATUS_DELIVERED.into(), Some(FILED.into()))
+    );
+    Fate::Filed
+}
+
+#[test_case(ENFORCE, INERT, Origin::Script, false, Fate::Filed; "enforce_inert_script")]
+#[test_case(ADVISE, INERT, Origin::Script, false, Fate::Filed; "advise_inert_script")]
+#[test_case(ENFORCE, INERT, Origin::IngressToken, false, Fate::Filed; "enforce_inert_ingress")]
+#[test_case(SHADOW, INERT, Origin::Script, false, Fate::Wakes; "shadow_inert_script")]
+#[test_case(ENFORCE, UNSURE, Origin::Script, false, Fate::Wakes; "enforce_unsure_script")]
+#[test_case(ENFORCE, REQUEST, Origin::Script, false, Fate::Wakes; "enforce_request_script")]
+#[test_case(ENFORCE, INERT, Origin::SameWorkspace, false, Fate::Wakes; "enforce_inert_session")]
+#[test_case(ENFORCE, INERT, Origin::CommissionOutcome, false, Fate::Wakes; "enforce_inert_commission_outcome")]
+#[test_case(NO_ENGINE, INERT, Origin::Script, false, Fate::Wakes; "no_engine_script")]
+#[test_case(OFF, INERT, Origin::Script, false, Fate::Wakes; "off_script")]
+#[test_case(ADVISE, ENGINE_FAILED, Origin::Script, false, Fate::Wakes; "advise_failure_script")]
+#[test_case(ENFORCE, FLAGGED_PROBE, Origin::Script, false, Fate::Held(HELD_SCREENED.into()); "enforce_flagged_inert_script")]
+#[test_case(NO_ENGINE, CLEAN, Origin::SameWorkspace, true, Fate::Filed; "no_engine_quiet_session")]
+#[test_case(ENFORCE, REQUEST, Origin::SameWorkspace, true, Fate::Filed; "enforce_quiet_session")]
+#[test_case(ENFORCE, FLAGGED, Origin::SameWorkspace, true, Fate::Held(HELD_SCREENED.into()); "enforce_flagged_quiet_session")]
+fn mail_that_needs_nothing_starts_no_turn(
+    mode: Option<FeatureMode>,
+    reply: Reply,
+    origin: Origin,
+    quiet: bool,
+    expected: Fate,
+) {
+    let screened = Screened::new(mode, reply);
+    let session = screened.session(InboundPolicy::Accept);
+    let mut delivery = sent_from(delivery(&session), origin);
+    delivery.text = PROBE.into();
+    delivery.quiet = quiet;
+    assert_eq!(fate(&session, delivery), expected);
+}
+
+#[test]
+fn a_quiet_message_waits_for_review_when_policy_holds_it() {
+    let screened = Screened::new(NO_ENGINE, CLEAN);
+    let session = screened.session(InboundPolicy::Auto);
+    let mut delivery = sent_from(delivery(&session), Origin::Script);
+    delivery.quiet = true;
+    assert_eq!(fate(&session, delivery), Fate::Held(HELD_EXTERNAL.into()));
+    let held = session.held();
+    let review = session.review_held(&held[0].message_id).unwrap();
+    session
+        .decide_held(&review.token, PeerDecision::Approve)
+        .unwrap();
+    assert!(session.claim_wake().is_some());
+}
+
 #[test]
 fn a_busy_engine_holds_mail_under_enforce() {
     let screened = Screened::new(ENFORCE, Reply::Never);
@@ -373,6 +459,74 @@ fn a_restart_admits_kept_mail_under_its_stored_verdict() {
         (Some(HELD_SCREENED.into()), FLAGGED_LABEL)
     );
     assert_eq!(calls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn a_restart_never_admits_filed_mail_again() {
+    let directory = directory();
+    let agent = PeerAgent {
+        id: AgentId::generate(),
+        alias: None,
+        inbound: None,
+    };
+    let session_id = descriptor(directory.path(), InboundPolicy::Accept).session_id;
+    let start = || {
+        let host =
+            PeerHost::unlinked_in(directory.path().to_owned(), Arc::new(AtomicUsize::new(0)))
+                .unwrap();
+        let (decisions, _) = screening(directory.path(), ENFORCE, CLEAN);
+        let session = host
+            .register_screened(
+                super::PeerDescriptor {
+                    session_id,
+                    ..descriptor(directory.path(), InboundPolicy::Accept)
+                },
+                &MessagingConfig::default(),
+                None,
+                Some(&agent),
+                source(&decisions),
+            )
+            .unwrap();
+        smol::block_on(session.restore_admitted()).unwrap();
+        (host, session)
+    };
+    let (host, session) = start();
+    let mut sent = delivery(&session);
+    sent.quiet = true;
+    let settlement = MailSettlement {
+        token: SettlementToken {
+            row: QUEUE_ROW,
+            agent: agent.id,
+            nonce: NONCE.into(),
+        },
+        sender_route: sent.sender.route.target(),
+        message_id: sent.message_id.clone(),
+        digest: DIGEST,
+    };
+    host.0
+        .accept(
+            sent.clone(),
+            Some(sent.issued_ms + MAIL_RETENTION.as_millis() as u64),
+            Some(settlement),
+        )
+        .unwrap();
+    smol::block_on(async {
+        session.screened().await;
+        loop {
+            let changed = host.0.settlements.changed.listen();
+            if host.0.settlements.owed(agent.id) > 0 {
+                return;
+            }
+            changed.await;
+        }
+    });
+    drop((session, host));
+    let journal = MailJournal::open(&PeerHost::test_state(directory.path())).unwrap();
+    assert!(journal.held(&agent.id).unwrap().is_empty());
+
+    let (_host, session) = start();
+    assert!(session.inbox_snapshot().unwrap().messages.is_empty());
+    assert!(session.claim().is_none());
 }
 
 #[derive(Clone, Copy, Debug)]
