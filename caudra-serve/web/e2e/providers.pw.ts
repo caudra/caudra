@@ -3,12 +3,48 @@ import type { ChildProcess } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
-import { fieldLabel, P } from "../client/src/providers/text"
+import { fieldLabel, keyStatus, P } from "../client/src/providers/text"
 import type { Providers } from "../client/src/providers/api"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
 const COMMENT = "# Keep this context limit with the deployment notes."
+const REFERENCE = "{env:CAUDRA_E2E_PROVIDER_KEY}"
+
+test("the form writes a key reference, shows it as written, and then writes no key", async ({ page }, info) => {
+  const hub = await runtime()
+  const file = join(hub.env.XDG_CONFIG_HOME!, hub.env.CAUDRA_NAMESPACE!, "providers.toml")
+  const original = await readFile(file, "utf8")
+  const slug = `e2e-provider-key-${info.project.name}`
+  try {
+    await writeFile(file, `${original}\n[${slug}]\nprotocol = "openai"\nbase_url = "https://gateway.example.com/v1"\napi_key = "sk-e2e-provider-key-canary"\ndiscover_models = false\n`)
+    await signIn(page, hub)
+    await page.goto("/nodes/self/providers")
+    const row = page.locator(`[data-provider="${slug}"]`)
+    const editor = page.getByTestId("provider-editor")
+    const save = async () => {
+      await editor.getByRole("button", { name: P.save, exact: true }).click()
+      await expect(editor).toHaveCount(0)
+    }
+    await row.getByRole("button", { name: P.edit, exact: true }).click()
+    const key = editor.getByLabel(fieldLabel("api_key"), { exact: true })
+    await key.fill(REFERENCE)
+    await expect(key).toHaveAttribute("type", "text")
+    await save()
+    await expect.poll(() => readFile(file, "utf8")).toContain(`api_key = "${REFERENCE}"`)
+
+    await row.getByRole("button", { name: P.edit, exact: true }).click()
+    await expect(editor).toContainText(keyStatus("reference", REFERENCE))
+    await editor.getByRole("button", { name: P.noKey, exact: true }).click()
+    await expect(editor).toContainText(P.noKeySaved)
+    await save()
+    await expect.poll(() => readFile(file, "utf8")).toMatch(new RegExp(`\\[${slug}\\][^[]*\\napi_key = ""\\n`))
+    await row.getByRole("button", { name: P.edit, exact: true }).click()
+    await expect(editor).toContainText(keyStatus("none"))
+  } finally {
+    await writeFile(file, original)
+  }
+})
 
 test("the hub edits provider defaults and TOML, and cannot delete a provider lent to a linked node", async ({ page }, info) => {
   test.setTimeout(180_000)

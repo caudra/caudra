@@ -173,6 +173,9 @@ struct Listed {
     /// The form's keys whose written value reads a variable or a file.
     references: Vec<&'static str>,
     api_key: ApiKeyState,
+    /// The `api_key` as written when it holds no key to hide: one whole
+    /// reference, or `""` for no key.
+    api_key_text: Option<String>,
     /// The table as written, comments included, its key hidden.
     toml: Option<String>,
     problems: Vec<String>,
@@ -184,6 +187,9 @@ struct Listed {
 
 impl Listed {
     fn of(slug: &str, kind: Kind, def: Option<&ProviderDef>) -> Self {
+        let api_key = def
+            .and_then(|def| def.api_key.as_ref())
+            .map(ApiKeySetting::as_written);
         Self {
             slug: slug.to_owned(),
             kind,
@@ -192,10 +198,8 @@ impl Listed {
             written: false,
             definition: def.map(ProviderForm::of),
             references: def.map(references).unwrap_or_default(),
-            api_key: ApiKeyState::of(
-                def.and_then(|def| def.api_key.as_ref())
-                    .map(ApiKeySetting::as_written),
-            ),
+            api_key: ApiKeyState::of(api_key),
+            api_key_text: ApiKeyState::shown(api_key).map(str::to_owned),
             toml: None,
             problems: Vec::new(),
             saved_provider_accounts: false,
@@ -543,6 +547,7 @@ fn listed(
         Listed {
             written: true,
             api_key: file.api_key_state(slug),
+            api_key_text: file.shown_api_key(slug).map(str::to_owned),
             toml: file.provider_text(slug),
             problems,
             lent_to,
@@ -1354,6 +1359,7 @@ strategy = "drain"
     const SAME_ORIGIN_URL: &str = "http://127.0.0.1:8080/v2";
     const MOVED_URL: &str = "http://127.0.0.1:9090/v1";
     const MIXED_KEY_SUFFIX: &str = "{env:HOME}";
+    const FILE_REFERENCE: &str = "{file:~/ninfer.key}";
     const OTHER_DEFAULT_MODEL: &str = "other-provider/model";
     const SCHEMA_SLUG: &str = "schema";
     const BUILTIN_TABLE: &str = "[anthropic]\nprotocol = \"anthropic\"\n\n[anthropic.model_defaults]\nsupports_thinking = true\ncontext_window = 100000\n";
@@ -2095,23 +2101,49 @@ strategy = "drain"
         assert!(!reply.body.contains("\"accounts\""), "{}", reply.body);
     }
 
-    #[test]
-    fn a_key_beside_a_reference_lists_as_set_and_stays_hidden() {
+    #[test_case(&format!("{KEY}{MIXED_KEY_SUFFIX}"), "set", None ; "a_key_beside_a_reference")]
+    #[test_case(FILE_REFERENCE, "reference", Some(FILE_REFERENCE) ; "a_whole_reference")]
+    #[test_case("", "unset", Some("") ; "no_key")]
+    fn the_list_shows_the_key_as_written_only_when_it_holds_none(
+        key: &str,
+        state: &str,
+        text: Option<&str>,
+    ) {
         if !own_config() {
             return;
         }
-        write_providers(&with_key(&format!("{KEY}{MIXED_KEY_SUFFIX}")));
+        write_providers(&with_key(key));
         let node = Node::start();
 
         let list = node.list();
 
         let ninfer = listed(&list, SLUG);
-        assert_eq!(ninfer["api_key"], "set");
-        assert!(
-            ninfer["toml"].as_str().unwrap().contains(HIDDEN_API_KEY),
-            "{}",
-            ninfer["toml"]
+        let toml = ninfer["toml"].as_str().unwrap();
+        assert_eq!(ninfer["api_key"], state);
+        assert_eq!(ninfer["api_key_text"], json!(text));
+        assert_eq!(toml.contains(HIDDEN_API_KEY), text.is_none(), "{toml}");
+        assert!(!toml.contains(KEY), "{toml}");
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_blank_key_from_the_form_writes_no_key() {
+        if !own_config() {
+            return;
+        }
+        write_providers(&keyed());
+        let node = Node::start();
+        let form = changed(
+            listed(&node.list(), SLUG)["definition"].clone(),
+            r#"{"api_key": ""}"#,
         );
+
+        let (reply, _) = node.save(SLUG, form);
+
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        let text = written();
+        assert!(text.contains(KEYLESS_LINE), "{text}");
+        assert!(!text.contains(KEY), "{text}");
         println!("{OWN_CONFIG_DONE}");
     }
 
@@ -2120,6 +2152,7 @@ strategy = "drain"
     #[test_case(MOVED_URL, r#"{"api_key": "sk-new-key"}"#, Some((false, true)) ; "a_new_key_but_the_variable_kept")]
     #[test_case(MOVED_URL, r#"{"api_key": "sk-new-key", "keep_credentials_for_new_origin": true}"#, None ; "a_new_key_and_the_variable_allowed")]
     #[test_case(MOVED_URL, r#"{"api_key": null, "api_key_env": null}"#, Some((false, true)) ; "no_key_written_but_the_variable_kept")]
+    #[test_case(MOVED_URL, r#"{"api_key": ""}"#, None ; "no_key")]
     #[test_case(SAME_ORIGIN_URL, "{}", None ; "another_path_at_the_same_origin")]
     fn a_base_url_at_another_origin_takes_a_key_only_when_told(
         base_url: &str,

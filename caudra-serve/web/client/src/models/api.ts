@@ -40,6 +40,8 @@ export const endpointSchema = z.object({
   model: z.string(),
   dimensions: z.number().nullable(),
   key: keyStateSchema,
+  /** `api_key` as written when it holds no key to hide: one whole reference, or `""` for no key. Absent from older nodes. */
+  api_key_text: z.string().nullable().optional(),
   allow_http: z.boolean(),
   /** The preset whose server it calls, null for one of its own. */
   preset: z.string().nullable(),
@@ -99,7 +101,8 @@ export const modelsReplySchema = z.object({
 })
 export type ModelsReply = z.infer<typeof modelsReplySchema>
 
-/** An endpoint as the form sends it. A blank or absent key keeps the saved one while the address stays, and `keyless` deletes it. */
+/** An endpoint as the form sends it. A blank or absent key keeps the saved one while the address stays, one holding an
+ * `{env:}` or `{file:}` reference is written as `api_key` in place of the saved one, and `keyless` deletes it. */
 export interface EndpointDraft {
   protocol: string
   base_url: string

@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 
 import { MODELS_ASSIGNMENT_SAVED } from "../client/src/headless/use-hub-provider-accounts"
 import { endpointRefusedBecause, hubModelWords, NEVER_LENT, usedBy } from "../client/src/hub-provider-accounts/text"
-import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, TURNED_OFF } from "../client/src/models/form"
+import { changedNotice, CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_LABELS, LAPSED_NOTICES, NOW_IN_USE, OFF, referenceHint, TURNED_OFF } from "../client/src/models/form"
 import { testNodeId } from "../client/src/test/ids"
 
 const exec = promisify(execFile)
@@ -18,6 +18,7 @@ const VECTOR = [0.1, 0.2, 0.3]
 const REFUSED_PREFIX = "/refused"
 const REFUSED_STATUS = 401
 const API_KEY = "sk-e2e-canary-models-4417"
+const UNSET_REFERENCE = "{env:CAUDRA_E2E_MODELS_UNSET_KEY}"
 const NODES = "/api/nodes"
 const GPU = testNodeId("gpu")
 const GPU_MODELS = `/api/n/${GPU}/manage/models`
@@ -122,6 +123,26 @@ test("the Models tab adds, tests, picks, and removes a node's decision and embed
     await testSaved(page, bad)
     await expect(bad.getByTestId("model-test-result")).toHaveAttribute("data-outcome", "failed")
     await expect(bad.getByTestId("model-key-state")).toContainText(KEY_LABELS.stored)
+    const dialog = page.getByTestId("model-dialog")
+    const edit = async () => {
+      await bad.getByTestId("model-menu").click()
+      await page.getByTestId("model-edit").click()
+    }
+    await edit()
+    await dialog.getByTestId("model-key").fill(UNSET_REFERENCE)
+    await expect(dialog.getByTestId("model-key")).toHaveAttribute("type", "text")
+    await dialog.getByTestId("model-save").click()
+    await expect(dialog).toHaveCount(0)
+    await expect(bad.getByTestId("model-key-state")).toContainText(KEY_LABELS.none)
+    await edit()
+    await expect(dialog).toContainText(referenceHint(UNSET_REFERENCE))
+    await dialog.getByTestId("model-keyless-check").click()
+    await dialog.getByTestId("model-save").click()
+    await expect(dialog).toHaveCount(0)
+    await edit()
+    await expect(dialog.getByTestId("model-keyless-check")).toHaveAttribute("aria-checked", "true")
+    await page.keyboard.press("Escape")
+    await expect(dialog).toHaveCount(0)
 
     await chooseActive(page, "embeddings", OFF)
     await expect(page.getByTestId("models-notice")).toHaveText(TURNED_OFF)

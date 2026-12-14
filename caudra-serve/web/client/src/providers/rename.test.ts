@@ -37,7 +37,7 @@ test.each<[string, string | null]>([
 test.each<[RenameWarning, string | null]>([
   [{ kind: "env_name", from: "OLD_API_KEY", to: "NEW_API_KEY", set: false }, "The provider now reads NEW_API_KEY instead of OLD_API_KEY."],
   [{ kind: "env_name", from: "OLD_BASE_URL", to: "NEW_BASE_URL", set: true }, "The provider now reads NEW_BASE_URL instead of OLD_BASE_URL. Move the value of OLD_BASE_URL to NEW_BASE_URL."],
-  [{ kind: "key_env_written", name: "OLD_API_KEY" }, "The provider kept reading its key from OLD_API_KEY, which its definition now names."],
+  [{ kind: "key_env_written", name: "OLD_API_KEY" }, "The provider keeps reading its key from OLD_API_KEY, because its api_key now reads {env:OLD_API_KEY}."],
   [{ kind: "model_filter", key: "allowed_models", pattern: "old/*" }, "allowed_models in caudra.toml still matches the old slug with old/*. Edit it to match the new one."],
   [{ kind: "steering_kept", key: "old/gpt-5" }, "Steering in caudra.toml keeps its settings for old/gpt-5, because the new slug already had settings for that model. Merge them by hand."],
   [{ kind: "history_kept", rows: 1 }, "1 history row stays under the old slug, because the new slug already had the same rows."],

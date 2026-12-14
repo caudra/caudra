@@ -22,6 +22,7 @@ use caudra_agent::named_endpoints::{
     self, Committed, DecisionEndpoints, EmbeddingEndpoints, EndpointClass, EndpointsError,
     KeyInput, Lapse, Snapshot,
 };
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol,
@@ -32,7 +33,8 @@ use caudra_config::embeddings::{
 use caudra_config::migration::MigrationError;
 use caudra_config::named_endpoint::{Destination, KeyOrigin};
 use caudra_config::providers::{
-    EndpointTable, ProvidersConfig, ProvidersFile, ProvidersFileError, all_builtins, hub_defined,
+    ApiKeyState, EndpointTable, ProvidersConfig, ProvidersFile, ProvidersFileError, all_builtins,
+    hub_defined,
 };
 use caudra_config::settings::Applies;
 use caudra_link::control::ModelClass;
@@ -251,6 +253,9 @@ struct Listed {
     model: String,
     dimensions: Option<u32>,
     key: KeyState,
+    /// The `api_key` as written when it holds no key to hide: one whole
+    /// reference, or `""` for no key.
+    api_key_text: Option<String>,
     allow_http: bool,
     /// The preset whose server it calls, `None` for one of its own.
     preset: Option<String>,
@@ -280,6 +285,7 @@ struct Lapsed {
 struct Common {
     base_url: Option<String>,
     key: KeyState,
+    api_key_text: Option<String>,
     preset: Option<String>,
     problem: Option<String>,
 }
@@ -334,7 +340,8 @@ struct Draft {
     /// Consent to plain HTTP to a host that is not loopback.
     #[serde(default)]
     allow_http: bool,
-    /// Blank keeps the stored key while the address stays.
+    /// Blank keeps the stored key while the address stays, and text holding
+    /// an `{env:}` or `{file:}` reference is written as `api_key`.
     #[serde(default)]
     api_key: Option<String>,
     /// Drops the stored key and writes `api_key = ""`, for a server that
@@ -355,7 +362,9 @@ struct Draft {
 impl Draft {
     fn key(&self) -> Result<KeyInput<'_>, Refusal> {
         match (KeyInput::typed(self.api_key.as_deref()), self.keyless) {
-            (KeyInput::Given(_), true) => Err(Refusal::Invalid(KEY_AND_KEYLESS.to_owned())),
+            (KeyInput::Given(_) | KeyInput::Reference(_), true) => {
+                Err(Refusal::Invalid(KEY_AND_KEYLESS.to_owned()))
+            }
             (_, true) => Ok(KeyInput::Keyless),
             (key, false) => Ok(key),
         }
@@ -739,6 +748,7 @@ fn class_reply(
                             .unwrap_or_else(|| def.protocol.default_model().to_owned()),
                         dimensions: None,
                         key: common.key,
+                        api_key_text: common.api_key_text,
                         allow_http: def.allow_http.unwrap_or(false),
                         preset: common.preset,
                         source: EndpointSource::Own,
@@ -800,6 +810,7 @@ fn class_reply(
                         model: def.model.clone(),
                         dimensions: def.dimensions,
                         key: common.key,
+                        api_key_text: common.api_key_text,
                         allow_http: def.allow_http.unwrap_or(false),
                         preset: common.preset,
                         source: EndpointSource::Own,
@@ -882,6 +893,7 @@ fn lent_row<C: EndpointClass>(
             (true, true) => KeyState::Hub,
             (true, false) => KeyState::LeaseEnded,
         },
+        api_key_text: None,
         allow_http,
         preset: None,
         source: EndpointSource::Hub,
@@ -928,6 +940,8 @@ fn common<C: EndpointClass>(
             .map(|(preset, ..)| preset.to_owned()),
         base_url,
         key,
+        api_key_text: ApiKeyState::shown(def.api_key().map(ApiKeySetting::as_written))
+            .map(str::to_owned),
         problem,
     }
 }
@@ -1810,6 +1824,7 @@ mod tests {
                 "model": MODEL,
                 "dimensions": null,
                 "key": "stored",
+                "api_key_text": null,
                 "allow_http": false,
                 "preset": null,
                 "source": "own",

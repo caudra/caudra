@@ -14,7 +14,7 @@ import { providerAccountsPath, providerAccountsRefreshPath } from "@/provider-ac
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { KEY_FOR_OLD_ORIGIN, PROVIDER_SCHEMA_PATH, type Provider } from "@/providers/api"
 import { nodesFollow, renameDetail, reservedText, SLUG_RULES, warningText } from "@/providers/rename"
-import { P, providerRefusal, reasoningLabel } from "@/providers/text"
+import { keyStatus, P, providerRefusal, reasoningLabel } from "@/providers/text"
 import { SAVE_BEFORE_RENAMING } from "@/provider-accounts/rename"
 import { NODES_PATH } from "@/nodes/api"
 import { capabilitiesPath } from "@/settings/api"
@@ -190,6 +190,38 @@ test("a new address requires a key decision and consent for saved credentials be
   await click(save)
   expect(sent).toMatchObject({ base_url: url.value, api_key: null, keep_credentials_for_new_origin: true })
   expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("a model option is out of range")
+})
+
+test("the key field shows a whole reference as written, shows one typed, and saves no key as a blank key", async () => {
+  const reference = "{file:~/gateway.key}"
+  const sent: unknown[] = []
+  await mount(<ProvidersPage node={NODE} />, (_path, init) => {
+    sent.push(JSON.parse(String(init?.body)))
+    return Response.json({ revision: "second", created: false })
+  }, NODE, (path) => path === PATH ? Response.json({ providers: [{ ...entries[0], api_key: "reference", api_key_text: reference }], revision: "first" }) : undefined)
+  await openEditor("custom")
+  expect(dialog().textContent).toContain(keyStatus("reference", reference))
+  const key = dialog().querySelector<HTMLInputElement>('input[autocomplete="new-password"]')!
+  expect(key.type).toBe("password")
+  await fill(key, "{env:GATEWAY_KEY}")
+  expect(key.type).toBe("text")
+  await click(button(dialog(), P.noKey))
+  expect(key.disabled).toBe(true)
+  expect(dialog().textContent).toContain(P.noKeySaved)
+  await click(button(dialog(), P.save))
+  expect(sent).toEqual([expect.objectContaining({ api_key: "" })])
+})
+
+test.each<[string, Partial<Provider>, string, boolean, boolean]>([
+  ["no key", { api_key: "unset", api_key_text: "" }, keyStatus("none"), true, false],
+  ["none written", { api_key: "unset", api_key_text: null }, keyStatus("unset"), false, true],
+  ["a key written on an older node, which reads a blank key as removing it", { api_key: "set" }, keyStatus("set"), true, false],
+])("a provider with %s offers only the key choices that change it", async (_name, key, status, removes, sendsNone) => {
+  await mount(<ProvidersPage node={NODE} />, undefined, NODE, (path) => path === PATH ? Response.json({ providers: [{ ...entries[0], ...key }], revision: "first" }) : undefined)
+  await openEditor("custom")
+  expect(dialog().textContent).toContain(status)
+  expect(button(dialog(), P.removeKey) !== undefined).toBe(removes)
+  expect(button(dialog(), P.noKey) !== undefined).toBe(sendsNone)
 })
 
 const RENAMED_TO = "lab"

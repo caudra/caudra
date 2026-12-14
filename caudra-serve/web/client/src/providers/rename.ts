@@ -38,7 +38,7 @@ export function warningText(warning: RenameWarning): string | null {
     }
     case "key_env_written": {
       const { name } = warning as Extract<RenameWarning, { kind: "key_env_written" }>
-      return `The provider kept reading its key from ${name}, which its definition now names.`
+      return `The provider keeps reading its key from ${name}, because its api_key now reads {env:${name}}.`
     }
     case "model_filter": {
       const { key, pattern } = warning as Extract<RenameWarning, { kind: "model_filter" }>

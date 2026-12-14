@@ -1,5 +1,10 @@
 import { HIDDEN_API_KEY, type FormBody, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
 
+const ENV_REFERENCE = /^\{env:([^{}]+)\}$/
+const REFERENCE_STARTS = ["{env:", "{file:"]
+/** Stands for the variable a provider reads with no `api_key` that names one: `<SLUG>_API_KEY`, or a built-in's own. */
+const FALLBACK_VARIABLE = "{fallback}"
+
 export type Value = string | boolean | number | Reasoning[]
 export type Values = Record<string, unknown> & { reasoning_options?: Reasoning[] }
 export interface ProviderDraft {
@@ -31,6 +36,33 @@ export function fieldValue(values: Values, name: string): Value | undefined {
 export const effective = (model: Values, defaults: Values, name: string) => fieldValue(model, name) ?? fieldValue(defaults, name)
 export const keyChange = (text: string) => !text.trim() || text.trim() === HIDDEN_API_KEY ? undefined : text
 
+/** `NAME` of a whole `{env:NAME}`, else null. */
+export const envName = (key: string) => ENV_REFERENCE.exec(key.trim())?.[1] ?? null
+/** Whether `text` starts as a reference, which the form shows rather than hides. */
+export const looksLikeReference = (text: string) => REFERENCE_STARTS.some((start) => text.trimStart().startsWith(start))
+
+export type KeyState = Provider["api_key"] | "none"
+/** What `entry` writes as its `api_key`. `none` is `""`, which nodes answer as unset with an empty `api_key_text`. */
+export const keyState = (entry: Provider): KeyState => entry.api_key_text === "" ? "none" : entry.api_key
+
+/** The variable a provider with `key` written reads: the name of a whole `{env:NAME}`, `FALLBACK_VARIABLE` for its
+ * default one, and null for `""`, which reads none. */
+function keyVariable(key: string | null): string | null {
+  if (key === "") return null
+  return (key === null ? null : envName(key)) ?? FALLBACK_VARIABLE
+}
+
+/** Whether `entry` reads its key from the same variable after the draft's key change as before. An older node,
+ * which answers no `api_key_text`, names the variable in `api_key_env`, and a built-in there always reads one. */
+function readsVariable(entry: Provider, draft: ProviderDraft) {
+  if (entry.api_key_text === undefined) {
+    const variable = draft.fields.api_key_env
+    return entry.kind === "builtin" || (typeof variable === "string" && variable === entry.definition?.api_key_env)
+  }
+  const before = keyVariable(entry.api_key_text)
+  return before !== null && before === (draft.key === undefined ? before : keyVariable(draft.key))
+}
+
 function origin(url: unknown) {
   if (typeof url !== "string") return null
   try { return new URL(url).origin } catch { return null }
@@ -39,10 +71,9 @@ function origin(url: unknown) {
 export function originReview(entry: Provider, draft: ProviderDraft) {
   const address = origin(draft.fields.base_url)
   const changed = address !== null && address !== origin(entry.definition?.base_url)
-  const key = changed && entry.api_key === "set"
-  const keyVariable = draft.fields.api_key_env
-  const readsVariable = entry.kind === "builtin" || (typeof keyVariable === "string" && keyVariable === entry.definition?.api_key_env)
-  const credentials = changed && (entry.saved_provider_accounts || readsVariable)
+  const written = entry.api_key === "set" || (entry.api_key === "reference" && typeof entry.api_key_text === "string" && envName(entry.api_key_text) === null)
+  const key = changed && written
+  const credentials = changed && (entry.saved_provider_accounts || readsVariable(entry, draft))
   const confirmed = credentials && address === draft.credentialsOrigin
   return { address, key, credentials, confirmed, blocked: (key && draft.key === undefined) || (credentials && !confirmed) }
 }

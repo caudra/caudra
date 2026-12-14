@@ -8,7 +8,7 @@ import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ModelsReply, type Preset } from "@/models/api"
-import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, nodesFollow, OFF, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, nodesFollow, OFF, referenceHint, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-provider-accounts"
 import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-provider-accounts/node-models"
 import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-provider-accounts/api"
@@ -257,6 +257,32 @@ test("a test of an edited address asks for the key and never sends the saved one
 
   expect(testId("model-test-result")?.textContent).toBe(KEY_FOR_NEW_ADDRESS)
   expect(writes()).toEqual([])
+})
+
+const savesLocal = ({ path }: { path: string }) => (path === endpointPath(GPU, "embeddings", "local") ? Response.json({ revision: "rev-2", added: false, active: true, applies: "now" }) : undefined)
+
+test("an endpoint reading a reference names it, and a typed reference shows and saves as written", async () => {
+  const { writes } = await mount(savesLocal, OPERATIONS, () => ({ ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, key: "env", api_key_text: "{env:LOCAL_KEY}" }] } }))
+
+  await menuAction(card("local"), "model-edit")
+  expect(document.getElementById(testId("model-key")!.getAttribute("aria-describedby")!)?.textContent).toBe(referenceHint("{env:LOCAL_KEY}"))
+  expect(testId("model-keyless-check")?.getAttribute("aria-checked")).toBe("false")
+  await type("model-key", "{file:~/local.key}")
+  expect(testId("model-key")?.getAttribute("type")).toBe("text")
+  await click(testId("model-save"))
+
+  expect(writes().map(({ body }) => (body as EndpointDraft).api_key)).toEqual(["{file:~/local.key}"])
+})
+
+test("an endpoint with no key opens with no key chosen and saves it so", async () => {
+  const { writes } = await mount(savesLocal, OPERATIONS, () => ({ ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, key: "none", api_key_text: "" }] } }))
+
+  await menuAction(card("local"), "model-edit")
+  expect(testId("model-keyless-check")?.getAttribute("aria-checked")).toBe("true")
+  expect((testId("model-key") as HTMLInputElement).disabled).toBe(true)
+  await click(testId("model-save"))
+
+  expect(writes().map(({ body }) => (body as EndpointDraft).keyless)).toEqual([true])
 })
 
 const USAGE_PROVIDERS = [{ slug: "ninfer", name: "Ninfer 4090" }]

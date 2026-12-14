@@ -158,6 +158,14 @@ test("a moved address saved without a key says so, and sends no key", () => {
   expect(draftOf({ ...moved, key: KEY }, edit, "embeddings", PRESETS, false)).toEqual({ protocol: "openai", base_url: "https://elsewhere.example/v1", model: SAVED.model, dimensions: 512, keyless: true })
 })
 
+test("a saved endpoint with no key opens with no key chosen, and a typed reference goes as the key", () => {
+  const keyless: FormTarget = { kind: "edit", endpoint: { ...SAVED, key: "none", api_key_text: "" } }
+
+  expect(fieldsOf(keyless, [], ["openai"]).keyless).toBe(true)
+  expect(fieldsOf(edit, [], ["openai"]).keyless).toBe(false)
+  expect(draftOf({ ...fieldsOf(edit, [], ["openai"]), key: " {env:OPENAI_KEY} " }, edit, "embeddings", PRESETS, false).api_key).toBe("{env:OPENAI_KEY}")
+})
+
 test("a Copilot endpoint sends the node's sign-in, never a typed key, and asks for none when it moves", () => {
   const copilot = preset("copilot", { protocol: "copilot", base_url: "https://api.githubcopilot.com", model: "gpt-6-luna-decisions" })
   const target: FormTarget = { kind: "new", preset: copilot }

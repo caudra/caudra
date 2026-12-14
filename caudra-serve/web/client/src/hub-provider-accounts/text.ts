@@ -8,6 +8,9 @@ const MS_PER_SECOND = 1000
 
 export const METHOD_LABELS: Record<LoginMethod, string> = { subscription: "Subscription", device: "Device code", browser: "Browser", api_key: "API key" }
 export const KEY_OPTIONAL = "Key optional"
+/** Where a key a login saves stands among the provider's keys. `variable` is the one it falls back to, empty for none. */
+export const apiKeyHint = (variable: string) =>
+  `A saved key comes before the api_key in providers.toml${variable ? ` and the ${variable} variable` : ""}.`
 export const SOURCE_LABELS: Record<LoginChoice["source"], string> = { built_in: "Built-in", custom: "Custom", catalog: "Catalog" }
 export const KIND_LABELS: Record<HubProviderAccountKind, string> = { subscription: "Subscription", api_key: "API key", keyless: "No key" }
 export const LOGIN_ENDED: Record<Exclude<Login["state"], "pending" | "in_progress" | "done">, string> = {

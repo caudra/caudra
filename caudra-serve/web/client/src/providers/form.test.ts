@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { HIDDEN_API_KEY, providersClient, type Provider, type ProviderField, type ProviderSchema, type Reasoning } from "@/providers/api"
-import { effective, fromDefinition, keyChange, originReview, rebaseDraft, toBody } from "@/providers/form"
+import { effective, envName, fromDefinition, keyChange, keyState, looksLikeReference, originReview, rebaseDraft, toBody } from "@/providers/form"
 import { providerRefusal } from "@/providers/text"
 import { testNodeId } from "@/test/ids"
 
@@ -92,6 +92,51 @@ test.each([
   expect(originReview(loaded, draft).credentials).toBe(asks)
   draft.credentialsOrigin = "https://new.example"
   expect(originReview(loaded, draft).blocked).toBe(false)
+})
+
+test.each<[string, Provider, string | null | undefined, boolean]>([
+  ["a custom provider reading its default variable", { ...entry, api_key_text: null }, undefined, true],
+  ["a custom provider with a key written, which still reads its default variable", { ...entry, api_key: "set", api_key_text: null }, "replacement", true],
+  ["a custom provider with no key", { ...entry, api_key_text: "" }, undefined, false],
+  ["a built-in with no key", { ...entry, kind: "builtin", api_key_text: "" }, undefined, false],
+  ["a provider keeping its variable reference", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, undefined, true],
+  ["a provider naming another variable", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, "{env:OTHER_KEY}", false],
+  ["a provider removing its variable reference for the default one", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, null, false],
+  ["a provider choosing no key", { ...entry, api_key_text: null }, "", false],
+])("moving %s to a new origin asks for consent as the node does", (_name, loaded, key, asks) => {
+  const draft = { ...fromDefinition(loaded.definition), key }
+  draft.fields.base_url = "https://new.example/v1"
+  expect(originReview(loaded, draft).credentials).toBe(asks)
+})
+
+test.each<[string, Provider, boolean]>([
+  ["a key written out", { ...entry, api_key: "set", api_key_text: null }, true],
+  ["a file reference", { ...entry, api_key: "reference", api_key_text: "{file:~/gateway.key}" }, true],
+  ["a variable reference", { ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" }, false],
+  ["no key", { ...entry, api_key_text: "" }, false],
+])("moving %s to a new origin asks for a key decision as the node does", (_name, loaded, asks) => {
+  const draft = fromDefinition(loaded.definition)
+  draft.fields.base_url = "https://new.example/v1"
+  draft.credentialsOrigin = "https://new.example"
+  expect(originReview(loaded, draft).key).toBe(asks)
+  expect(originReview(loaded, { ...draft, key: "" }).blocked).toBe(false)
+})
+
+test("no key sends a blank key, and the node's empty key text reads as none", () => {
+  expect(toBody({ ...fromDefinition(definition), key: "" }, schema, entry).api_key).toBe("")
+  expect(keyState({ ...entry, api_key_text: "" })).toBe("none")
+  expect(keyState({ ...entry, api_key: "reference", api_key_text: "{env:GATEWAY_KEY}" })).toBe("reference")
+  expect(keyState(entry)).toBe("unset")
+})
+
+test.each<[string, string | null, boolean]>([
+  ["{env:GATEWAY_KEY}", "GATEWAY_KEY", true],
+  [" {file:~/gateway.key}", null, true],
+  ["sk-{env:GATEWAY_KEY}", null, false],
+  ["sk-test", null, false],
+])("%p names the variable %p and shows as a reference: %p", (text, variable, shown) => {
+  expect(envName(text)).toBe(variable)
+  expect(looksLikeReference(text)).toBe(shown)
 })
 
 test("saved credentials require consent for this origin even with a replacement key", () => {

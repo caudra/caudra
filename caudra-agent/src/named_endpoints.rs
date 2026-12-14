@@ -13,6 +13,7 @@ use caudra_config::api_key::ApiKeySetting;
 use caudra_config::atomic_file::Locking;
 use caudra_config::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
+use caudra_config::interpolation::has_reference;
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
 use caudra_providers::copilot_decisions::decision_sign_in;
@@ -308,17 +309,23 @@ pub enum KeyInput<'a> {
     /// for.
     Keep,
     Given(&'a str),
+    /// Text holding `{env:}` or `{file:}` references: drops the saved key,
+    /// which would come first, and writes the text as `api_key`.
+    Reference(&'a str),
     /// Drops the saved key and writes `api_key = ""`, for a server that
     /// takes none.
     Keyless,
 }
 
 impl<'a> KeyInput<'a> {
-    /// A key as a form gives it: blank keeps the saved one.
+    /// A key as a form gives it: blank keeps the saved one, and one that
+    /// holds a reference is written as one.
     pub fn typed(key: Option<&'a str>) -> Self {
-        key.map(str::trim)
-            .filter(|key| !key.is_empty())
-            .map_or(Self::Keep, Self::Given)
+        match key.map(str::trim).filter(|key| !key.is_empty()) {
+            None => Self::Keep,
+            Some(key) if has_reference(key) => Self::Reference(key),
+            Some(key) => Self::Given(key),
+        }
     }
 }
 
@@ -750,7 +757,9 @@ pub fn draft_probe<C: EndpointClass>(
     let endpoint = usable::<C>(&drafted, name)?;
     let key = match action {
         KeyAction::Store(key) => Some(key.to_owned()),
-        KeyAction::Delete if !draft.signs_in() => None,
+        KeyAction::Delete if !draft.signs_in() => C::api_key(&endpoint, None)
+            .map_err(EndpointsError::Invalid)?
+            .map(|key| key.value),
         KeyAction::Delete | KeyAction::Keep => C::api_key(&endpoint, stored)
             .map_err(EndpointsError::Invalid)?
             .map(|key| key.value),
@@ -1173,8 +1182,8 @@ fn remove_in<C: EndpointClass>(
 /// variable never follows the endpoint to another server, and says what
 /// becomes of the saved key. The fallback of a preset applies at that
 /// preset's own server unwritten. A changed destination with a key or
-/// variable bound to the old one needs a new key or `Keyless`, which writes
-/// `api_key = ""`.
+/// variable bound to the old one needs a new key, a reference, or
+/// `Keyless`, which writes `api_key = ""`.
 fn bind<'a, C: EndpointClass>(
     existing: Option<&C::Def>,
     stored: bool,
@@ -1197,18 +1206,19 @@ fn bind<'a, C: EndpointClass>(
         .filter(|api_key| !moved && existing.and_then(EndpointTable::api_key) == Some(*api_key))
         .cloned();
     let action = match key {
-        KeyInput::Given(_) if def.signs_in() => {
+        KeyInput::Given(_) | KeyInput::Reference(_) if def.signs_in() => {
             return Err(EndpointsError::Invalid(SIGNS_IN_MESSAGE.into()));
         }
         _ if def.signs_in() => KeyAction::Delete,
         KeyInput::Given(key) => KeyAction::Store(key),
-        KeyInput::Keyless => KeyAction::Delete,
+        KeyInput::Reference(_) | KeyInput::Keyless => KeyAction::Delete,
         KeyInput::Keep if moved && bound => return Err(EndpointsError::KeyRequired),
         KeyInput::Keep => KeyAction::Keep,
     };
     def.set_api_key(match (&action, key) {
         _ if def.signs_in() => None,
         (_, KeyInput::Keyless) => Some(ApiKeySetting::Disabled),
+        (_, KeyInput::Reference(reference)) => Some(ApiKeySetting::from(reference)),
         (KeyAction::Store(_), _) => written.filter(|api_key| !api_key.is_disabled()),
         _ => written,
     });
@@ -1658,6 +1668,34 @@ mod tests {
             Some(ApiKeySetting::Disabled)
         );
         assert_ne!(key_generation(&dir), generation);
+    }
+
+    #[test_case(" {env:TUNNEL_KEY} ", "{env:TUNNEL_KEY}" ; "a_whole_reference")]
+    #[test_case("sk-{file:~/tunnel.key}", "sk-{file:~/tunnel.key}" ; "a_partial_reference")]
+    fn a_typed_reference_is_written_and_drops_the_stored_key(typed: &str, written: &str) {
+        let (_tmp, dir) = state_dir();
+        let mut file = ProvidersFile::default();
+        saved(
+            &mut file,
+            &dir,
+            TUNNEL,
+            tunnel(TUNNEL_BASE_URL),
+            KeyInput::Given(STORED_KEY),
+        )
+        .unwrap();
+        saved(
+            &mut file,
+            &dir,
+            TUNNEL,
+            tunnel(MOVED_BASE_URL),
+            KeyInput::typed(Some(typed)),
+        )
+        .unwrap();
+        assert_eq!(stored(&dir, TUNNEL), None);
+        assert_eq!(
+            file.endpoints::<EmbeddingEndpointDef>()[TUNNEL].api_key,
+            Some(ApiKeySetting::from(written))
+        );
     }
 
     #[test_case(EMBEDDING_PRESETS[0].base_url, true ; "at_the_presets_server")]

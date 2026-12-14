@@ -23,13 +23,16 @@ const modelFields = z.looseObject({
 }).partial()
 const definition = z.looseObject({
   display_name: z.string().nullable(), protocol: z.enum(["openai", "openai-responses", "anthropic", "google"]).nullable(), base_url: z.string().nullable(),
-  api_key_env: z.string().nullable(), default_model: z.string().nullable(), discover_models: z.boolean(),
+  /** `NAME` while `api_key` is exactly `{env:NAME}`. Older nodes read their key from it. */
+  api_key_env: z.string().nullable().optional(), default_model: z.string().nullable(), discover_models: z.boolean(),
   purposes: z.record(z.string(), z.union([z.string(), strings])), model_defaults: modelFields.nullable(), models: z.array(modelFields.extend({ id: z.string() })),
 })
 export const formBody = definition.partial().extend({ api_key: z.string().nullable().optional(), keep_credentials_for_new_origin: z.literal(true).optional() })
 const entry = z.object({
   slug: z.string(), kind: z.enum(["custom", "builtin", "hub_defined"]), hub: z.string().nullable(), display_name: z.string(), written: z.boolean(),
-  definition: definition.nullable(), references: strings, api_key: z.enum(["set", "unset", "reference"]), toml: z.string().nullable(), problems: strings, saved_provider_accounts: z.boolean(),
+  definition: definition.nullable(), references: strings, api_key: z.enum(["set", "unset", "reference"]),
+  /** `api_key` as written when it holds no key to hide: one whole reference, or `""` for no key. Absent from older nodes. */
+  api_key_text: z.string().nullable().optional(), toml: z.string().nullable(), problems: strings, saved_provider_accounts: z.boolean(),
   lent_to: strings.optional(),
 })
 const list = z.object({ revision: z.string(), providers: z.array(entry) })

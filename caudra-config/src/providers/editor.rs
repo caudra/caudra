@@ -163,8 +163,8 @@ pub struct ProviderForm {
     /// Answers name `X` while the key is exactly `{env:X}`.
     #[serde(default, deserialize_with = "sent_variable")]
     pub api_key_env: Option<Option<String>>,
-    /// Write only: absent or [`HIDDEN_API_KEY`] keeps the key written, `null`
-    /// or blank removes it.
+    /// Write only: absent or [`HIDDEN_API_KEY`] keeps the key written,
+    /// `null` removes it, and blank writes `api_key = ""`, no key.
     #[serde(default, skip_serializing, deserialize_with = "sent")]
     pub api_key: SentKey,
     #[serde(default)]
@@ -265,8 +265,8 @@ impl ProviderForm {
         match &self.api_key.0 {
             None => KeyEdit::Kept,
             Some(Some(key)) if key == HIDDEN_API_KEY => KeyEdit::Kept,
-            Some(Some(key)) if !key.trim().is_empty() => KeyEdit::Given,
-            Some(_) => KeyEdit::Removed,
+            Some(Some(_)) => KeyEdit::Given,
+            Some(None) => KeyEdit::Removed,
         }
     }
 
@@ -277,7 +277,8 @@ impl ProviderForm {
 
     /// `existing` with the form's keys in place of its own: the keys the form
     /// leaves out stay as written, and so does the key unless the form sent
-    /// one other than [`HIDDEN_API_KEY`]. A blank text counts as none.
+    /// one other than [`HIDDEN_API_KEY`]. A blank key writes `api_key = ""`,
+    /// and any other blank text counts as none.
     pub fn apply(self, existing: Option<&ProviderDef>) -> ProviderDef {
         let key_edit = self.key_edit();
         let ProviderDef {
@@ -303,9 +304,11 @@ impl ProviderForm {
             plan,
             api_key: match key_edit {
                 KeyEdit::Kept => variable_key(api_key, self.api_key_env),
-                KeyEdit::Given | KeyEdit::Removed => {
-                    self.api_key.0.and_then(filled).map(ApiKeySetting::from)
-                }
+                KeyEdit::Given | KeyEdit::Removed => self
+                    .api_key
+                    .0
+                    .flatten()
+                    .map(|key| ApiKeySetting::from(key.trim())),
             },
             default_model: filled(self.default_model),
             discover_models: self.discover_models,
@@ -399,21 +402,33 @@ pub enum ApiKeyState {
     Unset,
     /// One whole `{env:}` or `{file:}` reference, shown as written.
     Reference,
+    /// `""`: no key. Answered as unset, the value older clients know.
+    #[serde(rename = "unset")]
+    Disabled,
 }
 
 impl ApiKeyState {
-    /// What `key`, as written, is. Only a whole reference shows: anything
-    /// else may hold a key.
+    /// What `key`, as written, is. Only a whole reference and `""` show:
+    /// anything else may hold a key.
     pub fn of(key: Option<&str>) -> Self {
         match key {
             None => Self::Unset,
+            Some("") => Self::Disabled,
             Some(key) if is_whole_reference(key) => Self::Reference,
             Some(_) => Self::Set,
         }
     }
 
+    /// `key` as written when it holds no key to hide: one whole reference,
+    /// or `""`.
+    pub fn shown(key: Option<&str>) -> Option<&str> {
+        key.filter(|key| matches!(Self::of(Some(key)), Self::Reference | Self::Disabled))
+    }
+
     fn of_item(key: Option<&Item>) -> Self {
-        Self::of(key.map(|key| key.as_str().unwrap_or_default()))
+        key.map_or(Self::Unset, |key| {
+            key.as_str().map_or(Self::Set, |key| Self::of(Some(key)))
+        })
     }
 }
 
@@ -540,11 +555,18 @@ impl ProvidersFile {
     /// What `slug`'s table writes as its `api_key`, read from the document
     /// so a table set aside answers too.
     pub fn api_key_state(&self, slug: &str) -> ApiKeyState {
-        ApiKeyState::of_item(
-            self.document
-                .get(slug)
-                .and_then(|table| table.get(API_KEY_FIELD)),
-        )
+        ApiKeyState::of_item(self.written_api_key(slug))
+    }
+
+    /// `slug`'s `api_key` as written when [`ApiKeyState::shown`] shows it.
+    pub fn shown_api_key(&self, slug: &str) -> Option<&str> {
+        ApiKeyState::shown(self.written_api_key(slug).and_then(Item::as_str))
+    }
+
+    fn written_api_key(&self, slug: &str) -> Option<&Item> {
+        self.document
+            .get(slug)
+            .and_then(|table| table.get(API_KEY_FIELD))
     }
 
     /// `slug`'s provider as far as its table loads: each key, each key of
@@ -1074,15 +1096,18 @@ context_window = 2000
         assert_eq!(text, format!("{}{NINFER_TEXT}", header()));
     }
 
-    #[test_case(&format!("api_key = \"{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "written_out")]
-    #[test_case("api_key = \"{env:NINFER_KEY}\"", "api_key = \"{env:NINFER_KEY}\"", ApiKeyState::Reference ; "a_reference")]
-    #[test_case(&format!("api_key = \"{KEY}{{env:NINFER_KEY}}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_key_before_a_reference")]
-    #[test_case(&format!("api_key = \"{{env:NINFER_KEY}}{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_key_after_a_reference")]
-    #[test_case(&format!("api_key = \"{{env:NINFER_KEY {KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set ; "a_malformed_reference")]
-    fn the_text_shows_a_key_only_as_one_whole_reference(
+    #[test_case(&format!("api_key = \"{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "written_out")]
+    #[test_case("api_key = \"{env:NINFER_KEY}\"", "api_key = \"{env:NINFER_KEY}\"", ApiKeyState::Reference, Some("{env:NINFER_KEY}") ; "a_reference")]
+    #[test_case("api_key = \"{file:~/ninfer.key}\"", "api_key = \"{file:~/ninfer.key}\"", ApiKeyState::Reference, Some("{file:~/ninfer.key}") ; "a_file_reference")]
+    #[test_case("api_key = \"\"", "api_key = \"\"", ApiKeyState::Disabled, Some("") ; "no_key")]
+    #[test_case(&format!("api_key = \"{KEY}{{env:NINFER_KEY}}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_key_before_a_reference")]
+    #[test_case(&format!("api_key = \"{{env:NINFER_KEY}}{KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_key_after_a_reference")]
+    #[test_case(&format!("api_key = \"{{env:NINFER_KEY {KEY}\""), HIDDEN_KEY_LINE, ApiKeyState::Set, None ; "a_malformed_reference")]
+    fn the_text_shows_a_key_only_as_one_whole_reference_or_none(
         written: &str,
         shown: &str,
         state: ApiKeyState,
+        shown_key: Option<&str>,
     ) {
         let source = NINFER.replace(DISCOVER, &format!("{DISCOVER}{written}\n"));
         let file = file(&source);
@@ -1092,6 +1117,7 @@ context_window = 2000
         assert!(text.contains(shown), "{text}");
         assert!(!text.contains(KEY), "{text}");
         assert_eq!(file.api_key_state(SLUG), state);
+        assert_eq!(file.shown_api_key(SLUG), shown_key);
     }
 
     #[test]
@@ -1408,6 +1434,28 @@ context_window = 2000
         assert!(kept.switching.is_some());
         assert_eq!(removed.api_key, None);
         assert_eq!(removed.display_name, None);
+    }
+
+    #[test_case(None, None ; "null_removes_it")]
+    #[test_case(Some(""), Some("") ; "blank_writes_no_key")]
+    #[test_case(Some("  "), Some("") ; "spaces_write_no_key")]
+    #[test_case(Some(" {file:~/ninfer.key} "), Some("{file:~/ninfer.key}") ; "a_reference_is_written_as_sent")]
+    fn a_sent_key_replaces_the_written_one(sent: Option<&str>, expected: Option<&str>) {
+        let written = ProviderDef {
+            api_key: Some(ApiKeySetting::from(KEY)),
+            ..ProviderDef::default()
+        };
+        let form = ProviderForm {
+            api_key: SentKey(Some(sent.map(str::to_owned))),
+            ..ProviderForm::of(&written)
+        };
+
+        let applied = form.apply(Some(&written));
+
+        assert_eq!(
+            applied.api_key.as_ref().map(ApiKeySetting::as_written),
+            expected
+        );
     }
 
     #[test_case(Some("{env:OLD}"), Some(Some("NEW")), Some("{env:NEW}") ; "another_variable_replaces_the_reference")]

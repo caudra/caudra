@@ -10,7 +10,7 @@ import { DialogHelpTitle } from "#web/docs/help-button"
 import { useHubLogin, useLoginChoices } from "@/headless/use-hub-provider-accounts"
 import { useApp } from "@/store"
 import type { Login, LoginChoice, LoginMethod } from "@/hub-provider-accounts/api"
-import { enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SOURCE_LABELS } from "@/hub-provider-accounts/text"
+import { apiKeyHint, enterpriseHostProblem, KEY_OPTIONAL, LOGIN_ENDED, matchingChoices, METHOD_LABELS, SOURCE_LABELS } from "@/hub-provider-accounts/text"
 
 export const SIGN_IN = "Sign in"
 export const SIGN_IN_TITLE = "Add account"
@@ -76,7 +76,7 @@ function AnswerForm({ login, answering, answer }: { login: Login; answering: boo
           className="pointer-coarse:min-h-11"
           data-testid="login-secret"
         />
-        {challenge.kind === "api_key" && <span className="text-xs text-muted-foreground">The key the provider's {challenge.env_hint} variable would hold.</span>}
+        {challenge.kind === "api_key" && <span className="text-xs text-muted-foreground">{apiKeyHint(challenge.env_hint)}</span>}
       </label>
       {login.problem && <Notice tone="danger" role="alert" data-testid="login-problem">{login.problem.error}</Notice>}
       <Button type="submit" disabled={answering || value.trim() === ""} className="self-start pointer-coarse:min-h-11" data-testid="login-submit">

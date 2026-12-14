@@ -5,7 +5,7 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import type { Provider, ProviderField, ProviderSchema, Reasoning } from "@/providers/api"
-import { applicable, effective, fieldValue, keyChange, originReview, type ProviderDraft, type Value, type Values } from "@/providers/form"
+import { applicable, effective, fieldValue, keyChange, keyState, looksLikeReference, originReview, type ProviderDraft, type Value, type Values } from "@/providers/form"
 import { fieldLabel, keyStatus, P, reasoningLabel, removeItem } from "@/providers/text"
 
 const GRID = "grid gap-3 sm:grid-cols-2"
@@ -70,6 +70,24 @@ function Field({ field, value, inherited, scope = P.defaults, change }: { field:
   </div>
 }
 
+/** The key as plain text, hidden, or as a reference, shown as written. Remove key leaves the default variable, and
+ * Send no key writes `api_key = ""`. */
+function KeyField({ field, entry, draft, change, readOnly, newKey }: { field: ProviderField; entry: Provider; draft: ProviderDraft; change: (draft: ProviderDraft) => void; readOnly: boolean; newKey: boolean }) {
+  const state = keyState(entry)
+  const value = draft.key ?? ""
+  const status = draft.key === null ? P.keyRemoved : draft.key === "" ? P.noKeySaved : keyStatus(state, entry.api_key_text)
+  const placeholder = newKey ? P.newKey : state === "set" || state === "reference" ? P.keyHint : P.keyFormats
+  /** An older node, which answers no `api_key_text`, reads a blank key as removing it. */
+  const takesNoKey = state !== "none" && entry.api_key_text !== undefined
+  return <div className="space-y-1">
+    <label>{fieldLabel(field.name)}<Input type={looksLikeReference(value) ? "text" : "password"} autoComplete="new-password" spellCheck={false} disabled={draft.key === null || draft.key === ""} value={value} placeholder={placeholder} onChange={(e) => change({ ...draft, key: keyChange(e.target.value) })} /></label>
+    <p className="text-xs text-muted-foreground">{field.description}</p><span>{status}</span>
+    {!readOnly && <div className="flex flex-wrap gap-1">{draft.key === null || draft.key === ""
+      ? <Button size="sm" variant="ghost" onClick={() => change({ ...draft, key: undefined })}>{P.keepKey}</Button>
+      : <>{state !== "unset" && <Button size="sm" variant="ghost" onClick={() => change({ ...draft, key: null })}>{P.removeKey}</Button>}{takesNoKey && <Button size="sm" variant="ghost" onClick={() => change({ ...draft, key: "" })}>{P.noKey}</Button>}</>}</div>}
+  </div>
+}
+
 export function ProviderForm({ entry, schema, draft, change, readOnly }: { entry: Provider; schema: ProviderSchema; draft: ProviderDraft; change: (draft: ProviderDraft) => void; readOnly: boolean }) {
   const [selected, select] = useState<number | null>(null)
   const modelFields = applicable(schema.model, entry.kind)
@@ -78,11 +96,7 @@ export function ProviderForm({ entry, schema, draft, change, readOnly }: { entry
   const setRow = (values: Values) => change({ ...draft, models: draft.models.map((m, i) => i === selected ? { ...m, ...values } : m) })
   return <div className="space-y-5">
     <fieldset disabled={readOnly} className={GRID}><legend className="mb-2 font-semibold">{P.provider}</legend>
-      {applicable(schema.provider, entry.kind).filter((f) => !structural.has(f.name)).map((field) => field.name === "api_key" ? <div key={field.name} className="space-y-1">
-        <label>{fieldLabel(field.name)}<Input type="password" autoComplete="new-password" value={draft.key ?? ""} placeholder={review.key ? P.newKey : P.keyHint} onChange={(e) => change({ ...draft, key: keyChange(e.target.value) })} /></label>
-        <p className="text-xs text-muted-foreground">{field.description}</p><span>{draft.key === null ? P.keyRemoved : keyStatus(entry.api_key)}</span>
-        {!readOnly && <Button size="sm" variant="ghost" onClick={() => change({ ...draft, key: draft.key === null ? undefined : null })}>{draft.key === null ? P.keepKey : P.removeKey}</Button>}
-      </div> : <Field key={field.name} field={field} value={fieldValue(draft.fields, field.name)} change={(v) => change({ ...draft, fields: { ...draft.fields, [field.name]: v } })} />)}
+      {applicable(schema.provider, entry.kind).filter((f) => !structural.has(f.name)).map((field) => field.name === "api_key" ? <KeyField key={field.name} field={field} entry={entry} draft={draft} change={change} readOnly={readOnly} newKey={review.key} /> : <Field key={field.name} field={field} value={fieldValue(draft.fields, field.name)} change={(v) => change({ ...draft, fields: { ...draft.fields, [field.name]: v } })} />)}
       {(review.key || review.credentials) && <div className="sm:col-span-2"><Notice tone="warning" role="status">
         {review.key && <p>{P.originKey}</p>}
         {review.credentials && <><p>{P.originCredentials}</p><label className="flex items-center gap-2"><Checkbox checked={review.confirmed} onCheckedChange={(on) => change({ ...draft, credentialsOrigin: on === true ? review.address ?? undefined : undefined })} />{P.keepCredentials}</label></>}
