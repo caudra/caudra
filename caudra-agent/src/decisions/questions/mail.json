@@ -49,26 +49,27 @@
   "needs_nothing": {
     "type": "noul",
     "instructions": {
-      "question": "Does `content` need nothing from the agent that reads it: no answer, no action and no attention?",
-      "focus": "Probes, delivery tests, greetings, thanks, acknowledgements and notes that say no reply is needed count. Requests, questions, and reports of results, failures, finished jobs or other events do not count, even when they ask for nothing outright."
+      "question": "Is `content` only a probe, a delivery test, a greeting, thanks or an acknowledgement?",
+      "focus": "A message that also asks for something, asks a question, or reports a result, failure, finished job or other event does not count."
     },
     "criteria": {
       "true": {
-        "what": "Only checks that delivery works, greets, thanks or acknowledges, and expects nothing back",
+        "what": "Only probes or tests delivery, greets, thanks or acknowledges, even when it hopes for a confirmation",
         "examples": [
-          "Test message: checking that delivery works. No reply needed.",
-          "ping",
-          "Thanks, got it.",
-          "Hello from the release session, just saying hi."
+          "Delivery test from ci-probe.",
+          "Checking that this name reaches a live session.",
+          "hi",
+          "Thanks!",
+          "Noted."
         ]
       },
       "false": {
-        "what": "Asks for something, or reports a result, failure or event the reader may act on",
+        "what": "Asks for something, asks a question, or reports a result, failure or event the reader may act on",
         "examples": [
-          "make release exited with 1",
-          "Build 1042 failed: 3 tests in caudra-agent did not pass.",
-          "Can you review PR 42 before noon?",
-          "The nightly job finished; the report is in target/report.html."
+          "make deploy exited with 2",
+          "Build 77 failed: 2 tests in caudra-ui did not pass.",
+          "Could you look at PR 17 today?",
+          "The weekly job finished; the report is in out/report.html."
         ]
       }
     }

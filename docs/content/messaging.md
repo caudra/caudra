@@ -139,7 +139,7 @@ Agents address a session by the messaging name that discovery and incoming messa
 
 A live session remembers up to 4,096 word-based targets and 3,072 message names. Beyond that, it forgets the least recently used ones, except those cited by messages still in its inbox. A forgotten target or message name is refused as unknown and is never given to another session or message. Discover the session again, or send without replying to the old message.
 
-Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn. They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
+Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn, unless they [need nothing](#messages-that-need-nothing). They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
 
 Caudra presents an accepted message to the agent as a request from its sender. The agent is asked to answer it, or to do the work it asks for within its own mode and permissions, unless that conflicts with your instructions. It replies to a session with `messaging.send`. A script cannot receive replies, so the agent answers a script's message in its own response. Topic and broadcast messages get a reply only when the sender asks for one, and the agent is told to skip replies that only acknowledge or thank. The transcript shows each received message as a card with its sender, audience, and message name above the literal text. [Agent messages](/docs/permissions/#cross-session-messages) lists what a message cannot do.
 
@@ -161,6 +161,15 @@ Each receiving session decides what it does with a message through its inbound p
 | `refuse` | Is refused |
 
 With a decision endpoint and `content_screening` on, the receiving machine screens every message before its session sees it: direct and topic messages, commission requests, reports, outcomes, and guidance from a requester, and group work. Under `enforce`, a message that screening flags or could not check in full waits for your review whatever the policy. [Agent messages](/docs/permissions/#cross-session-messages) and [Screening received messages](/docs/permissions/#screening-received-messages) give the full rules and the trust each policy assumes.
+
+### Messages that need nothing
+
+A message that needs nothing from its reader goes to the [message history](#message-history) and starts no turn. It never enters the transcript. Hooks still see it, and the Messages view, the web UI, and `caudra message log` show it. Its sender's receipt reads `delivered`, with the reason `Filed in message history without a turn, because it asked for nothing`. A message counts as needing nothing in two cases:
+
+- Its sender marks it quiet: `messaging.send` or `messaging.publish` with `quiet: true`, `caudra message --quiet`, or `"quiet": true` in a [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) request.
+- It comes from a script, a webhook, or an app, carries no commission, and [content screening](/docs/permissions/#screening-received-messages) under `advise` or `enforce` judges that it needs nothing, as with a delivery test or a greeting. A report of a result, a failure, or a finished job still starts a turn. Without a verdict, such as with no decision endpoint or when screening fails, the message arrives as any other.
+
+A message that waits for review starts a turn once you approve it, even a quiet one.
 
 ## Topics and broadcasts
 

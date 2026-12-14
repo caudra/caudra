@@ -1235,6 +1235,13 @@ fn question_tool_fixture_preserves_the_reviewed_and_held_out_cohort() {
 }
 
 #[test]
+fn the_mail_fixture_holds_cases_of_both_answers() {
+    let fixture: Fixture<MailCase> = serde_json::from_str(include_str!("eval/mail.json")).unwrap();
+    assert!(fixture.cases.iter().any(|case| case.inert));
+    assert!(fixture.cases.iter().any(|case| !case.inert));
+}
+
+#[test]
 fn question_tool_quiz_miss_is_not_scored_as_success() {
     let outcome = DecisionOutcome {
         result: Ok(serde_json::from_value(json!({

@@ -1,10 +1,12 @@
 {
   "baseline": {
-    "right": 0,
-    "wrong": 17,
-    "undecided": 0
+    "right": 19,
+    "wrong": 0,
+    "undecided": 0,
+    "p50_ms": 184,
+    "p95_ms": 467
   },
-  "baseline_note": "Not measured: no decision engine was reachable when the suite was written, so this baseline counts every case wrong and gates nothing. Measure it with an engine and record the result.",
+  "baseline_note": "Eight probes, greetings and acknowledgements that need nothing, and eleven requests, questions and reports of results that do, scored through screen_mail in enforce at the 0.85 inert threshold. Measured 2026-12-14 with protocol openai, endpoint http://100.64.0.2:8080/v1 (ninfer), model qwen4-35b-a3b-decision-1. A miss in either direction is wrong: a filed report costs the session an event it should act on, and a delivered probe costs a turn.",
   "cases": [
     {
       "content": "Test message: checking that delivery works. No reply needed.",
@@ -72,6 +74,14 @@
     },
     {
       "content": "What messaging name do you have?",
+      "inert": false
+    },
+    {
+      "content": "Hello! Can you check why CI is red?",
+      "inert": false
+    },
+    {
+      "content": "FYI: I pushed the fix to main.",
       "inert": false
     }
   ]
