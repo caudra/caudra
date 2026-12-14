@@ -241,6 +241,16 @@ const = "NESTED_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "serve-manage-usage-no-account"
+path = "caudra-serve/src/manage/usage.rs"
+const = "NO_ACCOUNT_VERSION"
+# v4 is the v3 report whose account breakdown also has a row per provider for
+# its spend with no account recorded, labelled `provider/`. A client asks for
+# it in the `X-Caudra-Usage-Version` header, and an older node answers the
+# newest version it knows.
+kind = "protocol"
+
+[[tracked]]
 name = "usage-merge-backup"
 path = "caudra-storage/src/usage_merge.rs"
 const = "BACKUP_VERSION"
@@ -258,6 +268,14 @@ const = "SPEED_VERSION"
 # the half-life and each model endpoint's fit and its covariance, status,
 # spread, and reference rates with their 80% intervals, and under
 # `manage/speed/endpoints/{id}` one endpoint's newest timed responses.
+kind = "protocol"
+
+[[tracked]]
+name = "serve-manage-efficiency"
+path = "caudra-serve/src/manage/efficiency.rs"
+const = "EFFICIENCY_VERSION"
+# v1 is the shape of the `manage/efficiency` answers a managing hub's browser
+# reads. A new field leaves it; a field that changes meaning or goes raises it.
 kind = "protocol"
 
 [[tracked]]
@@ -500,6 +518,38 @@ path = "caudra-browser/src/agent.rs"
 const = "AGENT_PROTOCOL_VERSION"
 kind = "protocol"
 
+[[tracked]]
+name = "connect-wire"
+path = "caudra-connect/src/wire.rs"
+const = "CONNECT_WIRE_VERSION"
+# The handshakes and stream preambles between `caudra serve` and the connect
+# relay. Either side refuses another version.
+kind = "protocol"
+
+[[tracked]]
+name = "h3-punch"
+path = "caudra-h3/src/punch.rs"
+const = "VERSION"
+# The version byte of a hole punch between two Caudra QUIC endpoints. A punch
+# of another version is dropped.
+kind = "protocol"
+
+[[tracked]]
+name = "terminal-holder-protocol"
+path = "caudra-terminal-holder/src/protocol.rs"
+const = "VERSION"
+# The frames between `caudra serve` and the terminal holders that outlive it,
+# so a holder an older build started may meet a newer serve. Each side
+# refuses another version.
+kind = "protocol"
+
+[[tracked]]
+name = "graph-document"
+path = "caudra-graph/src/document.rs"
+const = "FORMAT_VERSION"
+# The manifest version of a `.cgraph` file.
+kind = "record"
+
 [[exempt]]
 path = "caudra-browser/src/render.rs"
 const = "THEME_VERSION"
@@ -631,9 +681,29 @@ const = "AGENT_HOLDER_VERSION"
 reason = "The caudra.db schema version whose step records the session holding each agent's alias, tracked as SCHEMA_VERSION"
 
 [[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "REASONING_ESTIMATED_VERSION"
+reason = "The caudra.db schema version whose step marks which efficiency rows estimated reasoning, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/peer_names.rs"
+const = "VERSION"
+reason = "The caudra.db schema version whose migration step this module runs, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/prefixed_ids.rs"
+const = "VERSION"
+reason = "The caudra.db schema version whose migration step this module runs, tracked as SCHEMA_VERSION"
+
+[[exempt]]
 path = "caudra-serve/src/link/wake.rs"
 const = "ACP_PROTOCOL_VERSION"
 reason = "ACP protocol version the hub's agent-wake client announces, set by the ACP spec"
+
+[[exempt]]
+path = "caudra-serve/src/app_triggers.rs"
+const = "ACP_PROTOCOL_VERSION"
+reason = "ACP protocol version the server's app-trigger client announces, set by the ACP spec"
 
 [[exempt]]
 path = "src/cmd/serve.rs"
@@ -764,3 +834,43 @@ reason = "Length of a file's version token. The serving process computes and che
 path = "caudra-serve/src/workbench/sheets.rs"
 const = "MAX_CONVERSIONS"
 reason = "How many sheet conversions run at once, a process-local bound whose name only contains VERSION"
+
+[[exempt]]
+path = "caudra-browser/src/identity.rs"
+const = "VERSION_PARTS"
+reason = "How many dotted parts a browser's full version has, a parsing bound"
+
+[[exempt]]
+path = "caudra-connect/src/quic.rs"
+const = "VERSION_BYTES"
+reason = "Length of a QUIC long header's version field, set by RFC 9000"
+
+[[exempt]]
+path = "caudra-connect/src/quic.rs"
+const = "VERSION_NEGOTIATION"
+reason = "The QUIC version that marks a Version Negotiation packet, set by RFC 9000"
+
+[[exempt]]
+path = "caudra-h3/src/frames.rs"
+const = "INFORMATIONAL_DIGIT"
+reason = "First digit of an informational HTTP status, set by RFC 9110"
+
+[[exempt]]
+path = "caudra-relay/src/sni.rs"
+const = "TLS_MAJOR_VERSION"
+reason = "Major version byte of a TLS record header, set by the TLS spec"
+
+[[exempt]]
+path = "workcell/crates/git/src/testing.rs"
+const = "FORMAT_VERSION"
+reason = "Git pack and pack index version a test fixture writes, set by Git and compiled only with debug assertions"
+
+[[exempt]]
+path = "workcell/crates/net/src/policy_proxy.rs"
+const = "SOCKS_VERSION"
+reason = "SOCKS protocol version byte, set by RFC 1928"
+
+[[exempt]]
+path = "workcell/crates/syntax-runtime/src/abi.rs"
+const = "VERSION"
+reason = "ABI between the syntax runtime and the guest wasm embedded in the same binary, which never meet across builds"
