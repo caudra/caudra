@@ -13,7 +13,7 @@ make test 2>&1 | tail -n 50 | caudra message send --to ci-watcher
 caudra message log --topic 'ci.**' -n 5
 ```
 
-`caudra message` talks to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/#caudra-message) lists every option and exit code.
+`caudra message` talks to the hub that holds this machine's mail: the server on this machine, or a paired hub over a link of its own, chosen as for any other process. Nothing can connect to the command. A script can send, but nothing can reply to it. [`caudra message`](/docs/cli/messaging/#caudra-message) lists every option and exit code.
 
 The `--from` label names the sender, `script` by default. Recipients see the message as coming from a script rather than a session, and the label tells scripts apart. A label may not start with `app:`, in any case, because that marks mail from an [app](/docs/apps/#messages-to-a-session). A script has no messaging name, mode, or reply target. A script that may run twice for one event passes `--key` with a [retry key](/docs/messaging/#retry-keys), such as the build number, so the message goes out once. [Rate limits and duplicate checks](/docs/messaging/#rate-limits-and-cost) count each label as one sender across runs.
 
@@ -37,7 +37,7 @@ The notice is a script message, so the session's inbound policy applies as descr
 
 ## Webhooks and machine senders
 
-A program that cannot run `caudra`, such as a CI service or a home automation system, can post messages to the hub over HTTP. It needs an ingress token, which [`caudra message tokens`](/docs/cli/#ingress-tokens-from-the-shell) creates on the hub's machine:
+A program that cannot run `caudra`, such as a CI service or a home automation system, can post messages to the hub over HTTP. It needs an ingress token, which [`caudra message tokens`](/docs/cli/messaging/#ingress-tokens-from-the-shell) creates on the hub's machine:
 
 ```sh
 caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
@@ -88,7 +88,7 @@ From another machine, post to an address the server answers, as [Ports and addre
 
 ## Stream events to a program
 
-A program such as a dashboard or a bridge to a chat service can follow what happens on the hub over HTTP. It reads a stream of server-sent events and acknowledges each one it handled. The hub keeps its place, so the program resumes after a restart without missing an event. The program needs a subscribe token and a subscription for it, which [`caudra message`](/docs/cli/#event-subscriptions-from-the-shell) creates on the hub's machine:
+A program such as a dashboard or a bridge to a chat service can follow what happens on the hub over HTTP. It reads a stream of server-sent events and acknowledges each one it handled. The hub keeps its place, so the program resumes after a restart without missing an event. The program needs a subscribe token and a subscription for it, which [`caudra message`](/docs/cli/messaging/#event-subscriptions-from-the-shell) creates on the hub's machine:
 
 ```sh
 caudra message tokens create --label dashboard --subscribe

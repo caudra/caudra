@@ -70,7 +70,7 @@ The last three link to the hub that holds this machine's mail, picked as [The hu
 
 A session that takes part answers to a [messaging name](/docs/messaging/#messaging-names) that resuming keeps, along with its inbound policy. Messages that arrive during a run join it at a safe boundary. A message to an idle session starts an automatic run that reads it. `--group` is TUI-only, but a session opened with saved [consumer group](/docs/messaging/topics/#consumer-groups) memberships keeps them and takes their work between runs, as a TUI member does. A `--print` run never takes work.
 
-To tell running agents about an event from a script or CI job without starting an agent, use [`caudra message`](/docs/cli/#caudra-message).
+To tell running agents about an event from a script or CI job without starting an agent, use [`caudra message`](/docs/cli/messaging/#caudra-message).
 
 The same [inbound policy, same-user trust assumption, and provider exposure](/docs/permissions/#cross-session-messages) apply as in the TUI.
 

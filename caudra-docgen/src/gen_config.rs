@@ -1064,7 +1064,7 @@ const CONFIG_FILES_INTRO: &str = "## Config files\n\n\
     |------|-------|-------|-----------------------|-----------|\n";
 const CONFIG_FILES_COMMANDS: &str = "\n`caudra config files` lists where each file lives on your \
     machine and whether it is there. `caudra config example FILE` prints the reference of a TOML \
-    file, such as `caudra config example mcp`. See [`caudra config`](/docs/cli/#caudra-config).\n";
+    file, such as `caudra config example mcp`. See [`caudra config`](/docs/cli/subcommands/#caudra-config).\n";
 
 const ENVIRONMENT_SECTION: &str = r#"## Environment variables
 
@@ -1460,7 +1460,7 @@ max_file_size_mb = 4
 
 All fields are optional. A file starts with `version = {version}`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
 
-For every setting in one file, with its type, default, and description, see [Reference configs]({reference}) or run [`caudra config example`](/docs/cli/#caudra-config).
+For every setting in one file, with its type, default, and description, see [Reference configs]({reference}) or run [`caudra config example`](/docs/cli/subcommands/#caudra-config).
 
 `provider.allowed_models` is a list of glob patterns for qualified `provider/model-id` specs. `*` also matches `/`, so `opencode/*` includes nested model IDs. When the list is empty or omitted, every model is allowed. `provider.excluded_models` removes matching models after that, so exclusions always win. A project list replaces the matching global list. Omit it to inherit, or use `[]` to clear it. The policy applies to selectors, CLI and API model changes, delegation, and `caudra models`.
 ",

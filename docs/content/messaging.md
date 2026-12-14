@@ -75,7 +75,7 @@ The session saves a chosen name and claims it again when you resume it, even if 
 
 A persistent agent is a messaging name with a conversation of its own, which the hub opens when mail arrives for it. Use one for a role that must stay reachable while no Caudra process runs for it, such as an agent that owns your release process. Sessions, scripts, and webhooks send to its name as they send to any session.
 
-Create one on the hub's machine with [`caudra agents`](/docs/cli/#caudra-agents), or under **Participants** on the [Messaging page](/docs/messaging/web/#the-messaging-page):
+Create one on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents), or under **Participants** on the [Messaging page](/docs/messaging/web/#the-messaging-page):
 
 ```sh
 caudra agents create --alias release --cwd /home/me/src/app

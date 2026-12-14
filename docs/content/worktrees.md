@@ -13,7 +13,7 @@ Caudra identifies a repository by its git common directory, the `.git` directory
 
 Checkouts of one repository share memory notes and plan documents. Both live under the main checkout's [project state directory](/docs/configuration/#directory-layout). Trust in project config carries over when the content is identical, as described in [Trust across checkouts](#trust-across-checkouts).
 
-Each checkout keeps its own sessions, [scratch directory](/docs/configuration/#directory-layout) and stored permission rules. A rule can hold absolute paths, so it stays with the checkout where you granted it. To move rules deliberately, use [`caudra permissions rebind`](/docs/cli/#caudra-permissions).
+Each checkout keeps its own sessions, [scratch directory](/docs/configuration/#directory-layout) and stored permission rules. A rule can hold absolute paths, so it stays with the checkout where you granted it. To move rules deliberately, use [`caudra permissions rebind`](/docs/cli/permissions/).
 
 A worktree may have notes and plans of its own from an older Caudra release. The first time Caudra starts in that worktree, it copies them into the shared directory. Nothing is overwritten or deleted. A name that is already taken by different content is kept beside it as `<name>.from-<branch>`.
 

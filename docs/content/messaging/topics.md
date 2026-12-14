@@ -38,7 +38,7 @@ Every topic message can start a thread. A session replies in it with `messaging.
 
 A thread reply goes to every live session and persistent agent that subscribes to the topic when the reply is sent. It also goes to the author of the thread's first message, even one that no longer subscribes. A persistent agent gets it in its queue, and any other session gets it while that session is live. The session that wrote the reply never receives it. The recipient sees a `thread` line in the message provenance that names the message that started the thread. A thread holds at most 100 replies. The hub refuses a reply past that, and the agent publishes a new message on the topic instead.
 
-A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](/docs/messaging/#chains-and-budgets), like any other message an agent sends. Sessions reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/#caudra-message) and the [event stream](/docs/messaging/programs/#stream-events-to-a-program) show the thread of every reply.
+A thread reply reaches the sessions on the topic but queues no work in the topic's [consumer groups](#consumer-groups). It is one hop further along its [chain](/docs/messaging/#chains-and-budgets), like any other message an agent sends. Sessions reply in threads. Scripts and webhooks cannot, but [`caudra message log --json`](/docs/cli/messaging/#caudra-message) and the [event stream](/docs/messaging/programs/#stream-events-to-a-program) show the thread of every reply.
 
 ### Managed topics
 
@@ -50,7 +50,7 @@ Archiving a topic makes the hub refuse every new post to it, thread replies incl
 
 A topic message reaches every subscriber. A consumer group instead turns each message on its topics into one work item, hands the item to a single member, and tracks it until that member's agent reports an outcome. Use a group when several agents share a queue of jobs, such as one fix per failed build.
 
-Create the group with [`caudra message group`](/docs/cli/#consumer-groups-from-the-shell), then start the sessions that should take its work with `--group`:
+Create the group with [`caudra message group`](/docs/cli/messaging/#consumer-groups-from-the-shell), then start the sessions that should take its work with `--group`:
 
 ```sh
 caudra message group create build-fixes --topic ci.failures --concurrency 2

@@ -9,7 +9,7 @@ With `{ wait: true }`, `messaging.commission` returns once the commission finish
 
 The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
 
-[`caudra commissions`](/docs/cli/#caudra-commissions), the web UI's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/api/):
+[`caudra commissions`](/docs/cli/messaging/#caudra-commissions), the web UI's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/api/):
 
 | Route | What it does |
 |---|---|

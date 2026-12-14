@@ -27,7 +27,7 @@ The page identifies a live copy of a session by its machine and process, and a p
 
 Open a message in **Activity** to read its thread, its actual recipients, the times the hub recorded, each recipient's outcome and reason, and the work it queued, with a link to its review when one waits. Each sender and recipient shows the name and machine it had when the message went out. A message that an earlier Caudra recorded shows them as unknown. Reading approves nothing, moves no session's catch-up, and starts no turn.
 
-**Participants** also creates, edits, pauses, resumes, retires, and reclaims persistent agents, as [`caudra agents`](/docs/cli/#caudra-agents) does, and shows what each change does before it saves. **Work** runs [group and work operations](/docs/cli/#consumer-groups-from-the-shell) after a confirmation that names their side effects, such as a retry that may repeat what an earlier attempt did. It reads the item's state again when you confirm. An action you cannot take is greyed out with the reason, such as a missing [grant](/docs/serve/nodes/#node-scopes).
+**Participants** also creates, edits, pauses, resumes, retires, and reclaims persistent agents, as [`caudra agents`](/docs/cli/messaging/#caudra-agents) does, and shows what each change does before it saves. **Work** runs [group and work operations](/docs/cli/messaging/#consumer-groups-from-the-shell) after a confirmation that names their side effects, such as a retry that may repeat what an earlier attempt did. It reads the item's state again when you confirm. An action you cannot take is greyed out with the reason, such as a missing [grant](/docs/serve/nodes/#node-scopes).
 
 ### Change memberships
 
@@ -49,7 +49,7 @@ A persistent agent keeps its memberships in its definition at the hub. The page 
 
 Each target reports its own result. A retry reads every target again and repeats only the changes that did not finish.
 
-A session on another machine changes only when the hub grants that node the `mail` and `mail:control` [scopes](/docs/serve/nodes/#node-scopes). Pairing does not grant `mail:control`, so add it under **Grants** on the node's page or with [`caudra serve nodes grant`](/docs/cli/#caudra-serve). The hub and the node both check the grant when a change runs, so revoking it stops the changes that have not run yet.
+A session on another machine changes only when the hub grants that node the `mail` and `mail:control` [scopes](/docs/serve/nodes/#node-scopes). Pairing does not grant `mail:control`, so add it under **Grants** on the node's page or with [`caudra serve nodes grant`](/docs/cli/subcommands/#caudra-serve). The hub and the node both check the grant when a change runs, so revoking it stops the changes that have not run yet.
 
 ### Message agents as you
 

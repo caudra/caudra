@@ -38,7 +38,7 @@ caudra --yolo acp
 caudra --auto acp
 ```
 
-`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/#caudra-acp) lists the ones that also work after it. `--autopilot` is refused with `acp`.
+`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/subcommands/#caudra-acp) lists the ones that also work after it. `--autopilot` is refused with `acp`.
 
 ACP uses your normal [provider configuration](/docs/providers/) and permissions.
 
