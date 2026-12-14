@@ -27,6 +27,7 @@ mod control;
 mod fork_tab;
 mod host_lua;
 mod linked;
+mod model_listings;
 mod peers;
 mod replies;
 mod restore_hold;
@@ -50,6 +51,7 @@ use host_lua::{
 };
 pub use linked::{LinkCommand, LinkControl, LinkedTabs, TabHandoff};
 use linked::{LinkedFork, TabLink, TabRequest};
+use model_listings::{ModelListings, Reason, discovery};
 use replies::{PendingReplies, TabReply, flash_refusal};
 use restore_hold::{RestoreHoldRequest, RestoreHolds, TabRestoreGuard};
 use root_mcp::{RootMcp, RootMcps};
@@ -66,8 +68,8 @@ use worktree_removal::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_acp::native::HostPlanHandoff;
 use caudra_acp::{
-    AcpRuntime, AcpRuntimeResolver, NativeAttachment, Open, STOP_WITHIN, SharedMcp, SharedMcpStart,
-    TabMcp, TabParams,
+    AcpRuntime, AcpRuntimeResolver, ListedModels, NativeAttachment, Open, STOP_WITHIN, SharedMcp,
+    SharedMcpStart, TabMcp, TabParams,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
 use caudra_agent::headless::{AdoptionPolicy, TabRuntime};
@@ -131,7 +133,7 @@ use caudra_lua::{
 };
 use caudra_providers::Timeouts;
 use caudra_providers::manifest::ManifestRegistry;
-use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
+use caudra_providers::provider::{Provider, from_model, unconfigured};
 use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_providers::provider_accounts::login_flow::{self, Subscription};
 use caudra_providers::provider_accounts::{Reroute, save_login};
@@ -382,8 +384,8 @@ pub(crate) struct ShutdownReport {
     pub relocation: Option<Handoff>,
 }
 
-/// Hears the models each discovery listing finds.
-pub type ModelsListed = Arc<dyn Fn(Vec<String>) + Send + Sync>;
+/// Hears each discovery listing start and the models it finds.
+pub type ModelsListed = Arc<dyn Fn(ListedModels) + Send + Sync>;
 
 /// Opens a tab's session on the process's embedded host.
 pub type TabOpener =
@@ -1456,7 +1458,6 @@ struct SpawnCtx {
     /// The model a new tab starts on.
     model_slot: Arc<ArcSwap<ModelSlot>>,
     available_models: Arc<ArcSwapOption<Vec<String>>>,
-    models_listed: ModelsListed,
     storage_writer: Arc<SessionWriter>,
     model_policy: Arc<ModelPolicy>,
     prompt_profiles: Arc<PromptProfileCatalog>,
@@ -2168,7 +2169,6 @@ pub(crate) struct EventLoop<'t> {
     input: InputReader,
     auto_theme: Option<AutoSwitch>,
     warn_rx: flume::Receiver<String>,
-    warn_tx: flume::Sender<String>,
     title_rx: flume::Receiver<GeneratedTitle>,
     title_tx: flume::Sender<GeneratedTitle>,
     opening_rx: flume::Receiver<OpeningPrompt>,
@@ -2180,7 +2180,7 @@ pub(crate) struct EventLoop<'t> {
     ui_action_rx: flume::Receiver<UiAction>,
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
-    _model_fetch_task: smol::Task<()>,
+    model_listings: Arc<ModelListings>,
     models_discovered: flume::Receiver<()>,
     _providers_follow: smol::Task<()>,
     providers_changed: flume::Receiver<()>,
@@ -2366,35 +2366,6 @@ struct Retitled {
     outcome: Result<(), String>,
 }
 
-struct BackgroundModels {
-    available: Arc<ArcSwapOption<Vec<String>>>,
-    warn_rx: flume::Receiver<String>,
-    warn_tx: flume::Sender<String>,
-    task: smol::Task<()>,
-}
-
-fn merge_batch(
-    available: &Arc<ArcSwapOption<Vec<String>>>,
-    listed: &ModelsListed,
-    batch: caudra_providers::provider::ModelBatch,
-    warn_tx: &flume::Sender<String>,
-) {
-    for w in batch.warnings {
-        let _ = warn_tx.try_send(w);
-    }
-    if batch.models.is_empty() {
-        return;
-    }
-    let mut merged = available.load().as_deref().cloned().unwrap_or_default();
-    for spec in &batch.models {
-        if !merged.contains(spec) {
-            merged.push(spec.clone());
-        }
-    }
-    available.store(Some(Arc::new(merged)));
-    listed(batch.models);
-}
-
 /// Resolves the model `slot` holds again, with the provider built anew, as
 /// discovery or a provider's new credentials describe it now.
 fn reresolve_model_slot(slot: &ArcSwap<ModelSlot>, timeouts: Timeouts) {
@@ -2419,37 +2390,6 @@ fn reresolve_model_slot(slot: &ArcSwap<ModelSlot>, timeouts: Timeouts) {
         provider: Arc::from(provider),
         home: current.home.clone(),
     }));
-}
-
-/// `discovered` hears once every provider has answered, for the loop to
-/// resolve each tab's model again.
-fn spawn_model_fetch(
-    policy: Arc<ModelPolicy>,
-    listed: ModelsListed,
-    discovered: flume::Sender<()>,
-) -> BackgroundModels {
-    let available: Arc<ArcSwapOption<Vec<String>>> = Arc::new(ArcSwapOption::empty());
-    let bg = Arc::clone(&available);
-    let (warn_tx, warn_rx) = flume::unbounded::<String>();
-    let warn_tx_bg = warn_tx.clone();
-    let task = smol::spawn(async move {
-        let warn_tx = warn_tx_bg;
-        let done = Box::new(move || {
-            let _ = discovered.send(());
-        });
-        fetch_all_models(
-            &policy,
-            |batch| merge_batch(&bg, &listed, batch, &warn_tx),
-            Some(done),
-        )
-        .await;
-    });
-    BackgroundModels {
-        available,
-        warn_rx,
-        warn_tx,
-        task,
-    }
 }
 
 /// Tells the loop on `changed` each time the providers a hub lends change,
@@ -2607,12 +2547,19 @@ impl<'t> EventLoop<'t> {
         }));
         let (discovered, models_discovered) = flume::bounded(1);
         let (changed, providers_changed) = flume::bounded(1);
-        let bg = spawn_model_fetch(
-            Arc::clone(&model_policy),
-            Arc::clone(&models_listed),
-            discovered,
+        let providers_follow = follow_providers(changed);
+        let (warn_tx, warn_rx) = flume::unbounded();
+        let available_models = Arc::new(ArcSwapOption::empty());
+        let model_listings = ModelListings::new(
+            Arc::clone(&available_models),
+            models_listed,
+            warn_tx.clone(),
+            discovery(Arc::clone(&model_policy)),
         );
-        let storage_writer = session_writer(&storage, bg.warn_tx.clone());
+        model_listings.start(move || {
+            let _ = discovered.send(());
+        });
+        let storage_writer = session_writer(&storage, warn_tx);
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
         let (opening_tx, opening_rx) = flume::unbounded::<OpeningPrompt>();
         let (retitled_tx, retitled_rx) = flume::unbounded::<Retitled>();
@@ -2667,8 +2614,7 @@ impl<'t> EventLoop<'t> {
             root_mcps: Arc::new(root_mcps),
             start_mcp: RootMcp::start,
             model_slot,
-            available_models: bg.available,
-            models_listed,
+            available_models,
             storage_writer,
             model_policy,
             prompt_profiles,
@@ -2768,8 +2714,7 @@ impl<'t> EventLoop<'t> {
             ctx,
             input,
             auto_theme,
-            warn_rx: bg.warn_rx,
-            warn_tx: bg.warn_tx,
+            warn_rx,
             title_rx,
             title_tx,
             opening_rx,
@@ -2781,9 +2726,9 @@ impl<'t> EventLoop<'t> {
             ui_action_rx,
             worktrees,
             host_workspaces,
-            _model_fetch_task: bg.task,
+            model_listings,
             models_discovered,
-            _providers_follow: follow_providers(changed),
+            _providers_follow: providers_follow,
             providers_changed,
             relocation: None,
             relocating: None,
@@ -3234,7 +3179,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Wake::Config(change) => self.apply_config_change(change),
-            Wake::ProvidersChanged => self.refresh_models(),
+            Wake::ProvidersChanged => self.refresh_models(Reason::HubChanged),
             Wake::Release(request) => self.hear_release(request),
             Wake::RestoreHold(RestoreHoldRequest::Hold { session, reply }) => {
                 self.hold_for_runtime_restore(session, reply);
@@ -5709,7 +5654,7 @@ impl<'t> EventLoop<'t> {
                         if activated.is_ok() {
                             self.adopt_default_model(idx);
                         }
-                        self.refresh_models();
+                        self.refresh_models(Reason::Asked);
                         self.sessions[idx].app.flash(match activated {
                             Ok(()) => format!(
                                 "Authenticated with {} subscription",
@@ -5853,7 +5798,7 @@ impl<'t> EventLoop<'t> {
                     .app
                     .start_extract(self.ctx.timeouts, &chat);
             }
-            Action::RefreshModels => self.refresh_models(),
+            Action::RefreshModels => self.refresh_models(Reason::Asked),
             Action::RefreshUsage => self.refresh_usage(),
             Action::ForceRefreshUsage => self.force_refresh_usage(),
             Action::RefreshStorage => self.refresh_storage(),
@@ -5974,21 +5919,8 @@ impl<'t> EventLoop<'t> {
         );
     }
 
-    fn refresh_models(&self) {
-        let available = Arc::clone(&self.ctx.available_models);
-        let listed = Arc::clone(&self.ctx.models_listed);
-        let warn_tx = self.warn_tx.clone();
-        let policy = Arc::clone(&self.ctx.model_policy);
-        available.store(None);
-        smol::spawn(async move {
-            fetch_all_models(
-                &policy,
-                |batch| merge_batch(&available, &listed, batch, &warn_tx),
-                None,
-            )
-            .await;
-        })
-        .detach();
+    fn refresh_models(&self, reason: Reason) {
+        self.model_listings.ask(reason);
     }
 
     /// Inside the provider's retry window the modal already says when to try
@@ -6708,7 +6640,6 @@ mod tests {
                 home: None,
             })),
             available_models: Arc::new(ArcSwapOption::empty()),
-            models_listed: Arc::new(|_| {}),
             storage_writer: SessionWriter::shared(&source.storage),
             model_policy: Arc::default(),
             prompt_profiles: Arc::default(),
@@ -8044,6 +7975,12 @@ mod tests {
         let (opening_tx, opening_rx) = flume::unbounded();
         let (retitled_tx, retitled_rx) = flume::unbounded();
         let (caveat_tx, caveat_rx) = flume::unbounded();
+        let model_listings = ModelListings::new(
+            Arc::clone(&ctx.available_models),
+            Arc::new(|_| {}),
+            warn_tx,
+            Box::new(|| flume::unbounded().1),
+        );
         EventLoop {
             linked: None,
             terminal,
@@ -8059,7 +7996,6 @@ mod tests {
             input: InputReader::detached(),
             auto_theme: None,
             warn_rx,
-            warn_tx,
             title_rx,
             title_tx,
             opening_rx,
@@ -8071,7 +8007,7 @@ mod tests {
             ui_action_rx: flume::unbounded().1,
             worktrees: Backend::git(None),
             host_workspaces: None,
-            _model_fetch_task: smol::spawn(async {}),
+            model_listings,
             models_discovered: flume::bounded(1).1,
             _providers_follow: smol::spawn(async {}),
             providers_changed: flume::bounded(1).1,
