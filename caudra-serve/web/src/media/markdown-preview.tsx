@@ -13,7 +13,9 @@ import type { PreviewSync } from "./preview-sync"
 import { useRemoteContent, type RemoteTarget } from "./remote-content"
 import { RemoteContentBar, RemoteContentShield } from "./remote-content-bar"
 import { ProxiedImage } from "./remote-image"
-import { TEXT_CUT, usePreviewText } from "./resource"
+import { usePreviewText } from "./resource"
+
+const WHOLE_FILE = Number.POSITIVE_INFINITY
 
 export function MarkdownPreviewBody({
   text,
@@ -57,7 +59,7 @@ export default function MarkdownPreview({
   onOpenFile?: (path: string, fragment: string | null) => void
   onRemoteImages?: (count: number) => void
 }) {
-  const { text, truncated, error } = usePreviewText(item, contents)
+  const { text, error } = usePreviewText(item, contents, WHOLE_FILE)
   const scroller = useRef<HTMLDivElement>(null)
   const article = useRef<HTMLElement>(null)
   const prefix = `${useId()}-`
@@ -105,9 +107,6 @@ export default function MarkdownPreview({
                   </RemoteImages>
                 </LocalLinks>
               </ImagesBeside>
-            )}
-            {truncated && (
-              <p role="status">{TEXT_CUT}</p>
             )}
           </article>
         </div>

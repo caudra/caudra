@@ -84,6 +84,7 @@ impl LibraryRoots {
             home: self.home.clone(),
             project: Vec::new(),
             hub_managed: self.hub.clone(),
+            endpoint_changes: None,
         }
     }
 }

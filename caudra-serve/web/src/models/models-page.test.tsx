@@ -8,7 +8,7 @@ import { SIGN_IN_HINT } from "#web/models/endpoint-dialog"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
 import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ModelsReply, type Preset } from "@/models/api"
-import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, nodesFollow, OFF, RENAMED, STALE_FORM, TURNED_OFF } from "@/models/form"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, keepLabel, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, LENT_OFFERS, lentUseLabel, nodesFollow, OFF, RENAMED, STALE_FORM, switchOffer, TURNED_OFF } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-provider-accounts"
 import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-provider-accounts/node-models"
 import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-provider-accounts/api"
@@ -32,7 +32,7 @@ const VOYAGE = preset("voyage", { label: "Voyage AI", dimensions: false })
 const LOCAL: Endpoint = {
   name: "local", protocol: "openai", base_url: "http://127.0.0.1:11434/v1", model: "nomic-embed-text", dimensions: null, key: "stored", allow_http: false, preset: null, source: "own", problem: null,
 }
-const empty = (protocols: string[]): ClassReply => ({ active: null, applies: "new_session", protocols, endpoints: [], presets: [] })
+const empty = (protocols: string[]): ClassReply => ({ active: null, applies: "now", protocols, endpoints: [], presets: [] })
 const REPLY: ModelsReply = {
   revision: REVISION,
   decisions: empty(["typesafe", "openai", "google"]),
@@ -234,7 +234,7 @@ test("adding Copilot asks for no key and saves the draft without one", async () 
   const copilot = preset("copilot", { label: "GitHub Copilot Luna Decisions", protocol: "copilot", base_url: "https://api.githubcopilot.com", model: "gpt-6-luna-decisions", key_url: null })
   const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["typesafe", "openai", "google", "copilot"]), presets: [copilot] } }
   const { writes } = await mount(({ path }) => {
-    if (path === endpointPath(GPU, "decisions", "copilot")) return Response.json({ revision: "rev-2", added: true, active: true, applies: "new_session" }, { status: 201 })
+    if (path === endpointPath(GPU, "decisions", "copilot")) return Response.json({ revision: "rev-2", added: true, active: true, applies: "now" }, { status: 201 })
     return undefined
   }, OPERATIONS, () => reply)
 
@@ -349,6 +349,34 @@ test("using a model the hub lends chooses the hub's, never one of the node's by 
   expect(writes()).toEqual([{ path: classPath(GPU, "decisions"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: LENT, source: "hub" } }])
 })
 
+const LENT_JUDGE: Endpoint = { ...LOCAL, name: LENT, key: "hub", source: "hub" }
+const usesLent = (path: string) => (path === classPath(GPU, "decisions") ? Response.json({ revision: CHANGED_REVISION, active: LENT, active_source: "hub", applies: "now" }) : undefined)
+const offeredNames = () => [...document.querySelectorAll('[data-testid="models-use-lent"]')].map((button) => button.textContent)
+
+test("while decisions are off, each model the hub lends that the node can use is offered, and Use chooses the hub's", async () => {
+  const unusable: Endpoint = { ...LENT_JUDGE, name: "env-judge", problem: KEY_UNSET_REASON }
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), endpoints: [LENT_JUDGE, unusable] } }
+  const { writes } = await mount(({ path }) => usesLent(path), OPERATIONS, () => reply)
+
+  expect(testId("models-lent-decisions")?.textContent).toBe(LENT_OFFERS.decisions)
+  expect(offeredNames()).toEqual([lentUseLabel(LENT)])
+  await click(testId("models-use-lent"))
+
+  expect(writes()).toEqual([{ path: classPath(GPU, "decisions"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: LENT, source: "hub" } }])
+})
+
+test.each([
+  ["another model is in use", { active: LOCAL.name, endpoints: [LOCAL, LENT_JUDGE] }, OPERATIONS],
+  ["its key lease ended", { endpoints: [{ ...LENT_JUDGE, key: "lease_ended" as const }] }, OPERATIONS],
+  ["the page may only read the models", { endpoints: [LENT_JUDGE] }, [MODELS_READ_OPERATION]],
+])("no lasting offer while %s", async (_, decisions, operations) => {
+  const reply: ModelsReply = { ...REPLY, decisions: { ...empty(["openai"]), ...decisions } }
+  await mount(undefined, operations, () => reply)
+
+  expect(testId("models-lent-decisions")).toBeNull()
+  expect(offeredNames()).toEqual([])
+})
+
 test("a hub's model whose name the node took for one of its own turns the class off, and the node's own is not shown in use", async () => {
   const reply: ModelsReply = { ...REPLY, embeddings: { ...REPLY.embeddings, active: LOCAL.name, active_source: "hub", lapsed: { name: LOCAL.name, reason: "name_taken" } } }
   await mount(undefined, OPERATIONS, () => reply)
@@ -405,6 +433,31 @@ test("a save on the hub's models card lists the model it lends on the page witho
   await click(testId("save-hub-models"))
 
   expect(testId("model-from-hub", card("local-embed"))?.textContent).toBe(FROM_HUB)
+})
+
+test.each([
+  ["models-switch-use", [{ path: classPath(GPU, "embeddings"), method: "PUT", ifMatch: `"${REVISION}"`, body: { active: "local-embed", source: "hub" } }]],
+  ["models-switch-keep", []],
+])("lending a model while another is in use offers to switch to it, and %s answers the offer", async (answer, switched) => {
+  const offered: HubModelsReply = { ...HUB_MODELS, refused: [], endpoints: [lentEndpoint({ class: "embeddings", name: "local-embed", keyed: false })] }
+  const lentModel: Endpoint = { ...LOCAL, name: "local-embed", key: "none", source: "hub" }
+  let lending = false
+  const { writes } = await mount(({ path, method }) => {
+    if (path === classPath(GPU, "embeddings")) return Response.json({ revision: CHANGED_REVISION, active: "local-embed", active_source: "hub", applies: "now" })
+    if (path !== hubModelsPath(GPU)) return undefined
+    if (method !== "PUT") return Response.json(offered)
+    lending = true
+    return Response.json({ ...offered, revision: "8", endpoints: offered.endpoints.map((endpoint) => ({ ...endpoint, assigned: true })) })
+  }, OPERATIONS, () => (lending ? { ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [LOCAL, lentModel] } } : REPLY))
+  await click(document.querySelector<HTMLElement>('[data-testid="node-hub-model"][data-endpoint="embeddings/local-embed"]')!.querySelector<HTMLButtonElement>('[role="checkbox"]'))
+  await click(testId("save-hub-models"))
+
+  expect(testId("models-switch-embeddings")?.textContent).toBe(switchOffer(LOCAL.name, "local-embed"))
+  expect(testId("models-switch-keep")?.textContent).toBe(keepLabel(LOCAL.name))
+  await click(testId(answer))
+
+  expect(writes().filter(({ path }) => path !== hubModelsPath(GPU))).toEqual(switched)
+  expect(testId("models-switch-embeddings")).toBeNull()
 })
 
 test("Remove asks first, then removes against the revision", async () => {

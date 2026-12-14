@@ -4,7 +4,7 @@
 # image installs the tools the corpus claims to filter so their output can be
 # captured. It is a development harness and is never published.
 #
-FROM rust:1.100.0-slim-bookworm AS rust
+FROM rust:1.100.1-slim-bookworm AS rust
 
 RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \

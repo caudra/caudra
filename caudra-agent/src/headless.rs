@@ -63,6 +63,7 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::code::versions::{self, FileVersions, SeenFiles};
+use crate::decisions::follow::{self, DecisionsFollow};
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::hooks::authorization::HookRules;
 use crate::hooks::clock::{Clock, SystemClock};
@@ -4687,18 +4688,22 @@ fn initialize_decisions(
 }
 
 /// The permissions the session checks with: its tab's, which come set up, or ones it builds
-/// and sets up from its params and its record.
+/// and sets up from its params and its record. Those it builds with an engine of its own
+/// come with the follow that keeps that engine on the active decision endpoint.
 fn session_permissions(
     params: &mut InteractiveParams,
     store: &mut SessionStore,
     autopilot: Option<&AutopilotHandle>,
-) -> Result<Arc<PermissionManager>, InteractiveStartError> {
+) -> Result<(Arc<PermissionManager>, Option<DecisionsFollow>), InteractiveStartError> {
     if let Some(permissions) = &params.tab.permissions {
-        return Ok(Arc::clone(permissions));
+        return Ok((Arc::clone(permissions), None));
     }
-    let decisions = match params.tab.decisions.clone() {
-        Some(decisions) => Some(decisions),
-        None => initialize_decisions(&params.decisions_config, &store.dir)?,
+    let (decisions, follows) = match params.tab.decisions.clone() {
+        Some(decisions) => (Some(decisions), false),
+        None => (
+            initialize_decisions(&params.decisions_config, &store.dir)?,
+            true,
+        ),
     };
     let permissions = Arc::new(PermissionManager::new_persistent_in(
         params.permissions_config.clone(),
@@ -4726,7 +4731,9 @@ fn session_permissions(
                 "Failed to attach conversation permissions: {error}"
             ))
         })?;
-    Ok(permissions)
+    let decisions_follow =
+        follows.then(|| follow::follow_session(&permissions, store.session.id, &store.dir));
+    Ok((permissions, decisions_follow))
 }
 
 pub struct PreparedInteractive {

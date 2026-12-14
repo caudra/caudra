@@ -19,8 +19,11 @@ use caudra_config::PROJECT_DIR;
 use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
 use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
 use caudra_config::mcp::MCP_FILE;
+use caudra_storage::active_endpoint::{
+    ENDPOINTS_CHANGED_FILE, create_endpoint_changes_dir, endpoint_changes_dir,
+};
 use caudra_storage::hub_managed::{self, create_hub_managed_dir, default_hub_managed_dir};
-use caudra_storage::paths;
+use caudra_storage::{StateDir, paths};
 use flume::{Receiver, RecvTimeoutError};
 use notify::event::ModifyKind;
 use notify::{
@@ -104,6 +107,9 @@ const HUB_RULES: &[Rule] = &[
     (hub_managed::COMMANDS_DIR, &[ConfigSource::Commands]),
     (hub_managed::MANIFEST_FILE, LIBRARY_SOURCES),
 ];
+/// Under the directory of the marker that moves with each change of an
+/// active endpoint or a key.
+const ENDPOINT_RULES: &[Rule] = &[(ENDPOINTS_CHANGED_FILE, &[ConfigSource::Endpoints])];
 /// Read under every project ancestor.
 const PROJECT_TIERS: &[Tiers] = &[
     (PROJECT_SKILL_DIRS, ConfigSource::Skills),
@@ -129,6 +135,9 @@ pub enum ConfigSource {
     Permissions,
     Mcp,
     Providers,
+    /// Which decision and embedding endpoints are active, or their keys, as
+    /// any process on the state directory changed them.
+    Endpoints,
     /// The user-global permission question set override.
     DecisionQuestions,
     Skills,
@@ -150,6 +159,7 @@ impl ConfigSource {
             | Self::Permissions
             | Self::Mcp
             | Self::Providers
+            | Self::Endpoints
             | Self::DecisionQuestions
             | Self::GlobalEnv
             | Self::ProjectEnv => false,
@@ -172,6 +182,9 @@ pub struct WatchRoots {
     /// writes it: its parent, the state directory, changes too often to
     /// watch for it to appear.
     pub hub_managed: Option<PathBuf>,
+    /// Where the marker of endpoint changes lives, which
+    /// [`ConfigWatcher::spawn`] creates for the same reason.
+    pub endpoint_changes: Option<PathBuf>,
 }
 
 impl WatchRoots {
@@ -181,6 +194,19 @@ impl WatchRoots {
             home: paths::home(),
             project: find_project_ancestor_dirs(cwd).collect(),
             hub_managed: default_hub_managed_dir(),
+            endpoint_changes: StateDir::resolve_without_create()
+                .ok()
+                .map(|state| endpoint_changes_dir(&state)),
+        }
+    }
+
+    /// The global files and the endpoint marker of `state`: what decides
+    /// which decision endpoint is in use.
+    pub fn endpoints(state: &StateDir) -> Self {
+        Self {
+            global: paths::config_dir().ok(),
+            endpoint_changes: Some(endpoint_changes_dir(state)),
+            ..Self::default()
         }
     }
 
@@ -201,6 +227,7 @@ impl WatchRoots {
             home: self.home.map(canonical),
             project: self.project.into_iter().map(canonical).collect(),
             hub_managed: self.hub_managed.map(canonical),
+            endpoint_changes: self.endpoint_changes.map(canonical),
         }
     }
 }
@@ -233,6 +260,13 @@ pub fn classify(path: &Path, roots: &WatchRoots) -> BTreeSet<ConfigSource> {
         .and_then(|hub| relative_to(path, hub))
     {
         apply_rules(relative, HUB_RULES, &mut found);
+    }
+    if let Some(relative) = roots
+        .endpoint_changes
+        .as_deref()
+        .and_then(|changes| relative_to(path, changes))
+    {
+        apply_rules(relative, ENDPOINT_RULES, &mut found);
     }
     for (depth, ancestor) in roots.project.iter().enumerate() {
         let Some(relative) = relative_to(path, ancestor) else {
@@ -383,6 +417,11 @@ impl ConfigWatcher {
         {
             warn!(path = %hub.display(), %error, "hub-managed root is not watched");
         }
+        if let Some(changes) = &roots.endpoint_changes
+            && let Err(error) = create_endpoint_changes_dir(changes)
+        {
+            warn!(path = %changes.display(), %error, "endpoint changes are not watched");
+        }
         let roots = roots.canonical();
         let (sender, events) = flume::unbounded();
         let mut watcher = RecommendedWatcher::new(
@@ -485,7 +524,12 @@ fn rewatch(watcher: &SharedWatcher, targets: &[(PathBuf, RecursiveMode)], appear
 /// left alone, and nothing inside a recursive watch is listed again.
 fn watch_targets(roots: &WatchRoots) -> Vec<(PathBuf, RecursiveMode)> {
     let mut targets = BTreeMap::new();
-    for root in roots.global.iter().chain(&roots.hub_managed) {
+    for root in roots
+        .global
+        .iter()
+        .chain(&roots.hub_managed)
+        .chain(&roots.endpoint_changes)
+    {
         targets.insert(root.clone(), RecursiveMode::Recursive);
     }
     for (depth, ancestor) in roots.project.iter().enumerate() {
@@ -569,6 +613,10 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, INIT_LUA_FILE};
     use caudra_config::files::{ENV, PERMISSIONS, PROVIDERS};
     use caudra_config::mcp::MCP_FILE;
+    use caudra_storage::StateDir;
+    use caudra_storage::active_endpoint::{
+        ENDPOINT_CHANGES_DIR, ENDPOINTS_CHANGED_FILE, advance_key_generation, endpoint_changes_dir,
+    };
     use caudra_storage::hub_managed::{
         COMMANDS_DIR, MANIFEST_FILE, SKILLS_DIR, SYSTEM_PROMPTS_DIR,
     };
@@ -641,6 +689,7 @@ mod tests {
         Global,
         Home,
         Hub,
+        Endpoints,
         Cwd,
         Ancestor,
     }
@@ -652,6 +701,7 @@ mod tests {
             home: Some(dir.join(HOME)),
             project: vec![repo.join(NESTED), repo],
             hub_managed: Some(dir.join(HUB)),
+            endpoint_changes: Some(dir.join(ENDPOINT_CHANGES_DIR)),
         }
     }
 
@@ -660,6 +710,7 @@ mod tests {
             Base::Global => roots.global.clone(),
             Base::Home => roots.home.clone(),
             Base::Hub => roots.hub_managed.clone(),
+            Base::Endpoints => roots.endpoint_changes.clone(),
             Base::Cwd => roots.project.first().cloned(),
             Base::Ancestor => roots.project.last().cloned(),
         };
@@ -749,6 +800,9 @@ mod tests {
     #[test_case(Base::Hub, &[COMMANDS_DIR, SWAP], &[]; "hub_swap_file")]
     #[test_case(Base::Hub, &[UNRELATED], &[]; "hub_unrelated_file")]
     #[test_case(Base::Hub, &[], &[]; "hub_root_itself")]
+    #[test_case(Base::Endpoints, &[ENDPOINTS_CHANGED_FILE], &[ConfigSource::Endpoints]; "endpoint_marker")]
+    #[test_case(Base::Endpoints, &[UNRELATED], &[]; "endpoint_changes_unrelated_file")]
+    #[test_case(Base::Endpoints, &[], &[]; "endpoint_changes_root_itself")]
     fn a_path_classifies_as_the_sources_read_from_it(
         base: Base,
         components: &[&str],
@@ -854,6 +908,10 @@ mod tests {
             ),
             (
                 under(&roots, Base::Hub, &[]),
+                Some(RecursiveMode::Recursive),
+            ),
+            (
+                under(&roots, Base::Endpoints, &[]),
                 Some(RecursiveMode::Recursive),
             ),
             (under(&roots, Base::Home, &[]), None),
@@ -1052,5 +1110,26 @@ mod tests {
             .recv_timeout(DELIVERY_DEADLINE)
             .expect(NOT_DELIVERED);
         assert_eq!(changed, sources(&[ConfigSource::Skills]), "{WRONG_SOURCES}");
+    }
+
+    #[test]
+    fn a_key_change_in_a_fresh_state_dir_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let (_watcher, changes) = spawn_reporting(WatchRoots {
+            endpoint_changes: Some(endpoint_changes_dir(&state)),
+            ..WatchRoots::default()
+        });
+
+        advance_key_generation(&state).unwrap();
+
+        let changed = changes
+            .recv_timeout(DELIVERY_DEADLINE)
+            .expect(NOT_DELIVERED);
+        assert_eq!(
+            changed,
+            sources(&[ConfigSource::Endpoints]),
+            "{WRONG_SOURCES}"
+        );
     }
 }
