@@ -885,7 +885,8 @@ fn write_decisions_section(out: &mut String) {
          applies even with no active endpoint. When the screening is on only by default, it \
          applies only while an endpoint is active. `base_url`, `protocol`, `model`, `api_key_env`, \
          and `allow_http` are not accepted here. The error for each one shows the \
-         `providers.toml` table that replaces it. The [upgrade](#config-file-versions) \
+         `providers.toml` table that replaces it, where `api_key_env = \"NAME\"` becomes \
+         `api_key = \"{env:NAME}\"`. The [upgrade](#config-file-versions) \
          comments out `allow_remote`, because configuring an endpoint is now the consent to \
          send decision context to it.\n\n",
     );

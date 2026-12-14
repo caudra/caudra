@@ -128,7 +128,7 @@ You can also set `base_url` for a built-in provider in `~/.config/caudra/provide
 base_url = "http://xxxx:1234/v1"
 ```
 
-The built-in provider still owns the slug, so `protocol`, `api_key_env` and `discover_models` are ignored with a warning. Its `model_defaults` and `models` entries only set a model's `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider). Use a custom slug if you need the rest.
+The built-in provider still owns the slug, so `protocol` and `discover_models` are ignored with a warning. Its `model_defaults` and `models` entries only set a model's `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider). Use a custom slug if you need the rest.
 
 Ollama reads `OLLAMA_HOST` and llama.cpp reads `LLAMA_CPP_HOST`. Neither reads `<SLUG>_BASE_URL`. A `base_url` in `providers.toml` wins over the host variable, and Caudra appends `/v1` to either, so leave it off. Aperture reads `APERTURE_HOST`, which wins over the file. Copilot asks GitHub for the API endpoint of your account, Copilot Enterprise derives it from the host you signed in with, and both ignore these settings."#;
 
@@ -300,7 +300,7 @@ base_url = "https://my-proxy.internal"
 display_name = "My Proxy"
 protocol = "openai"            # openai | openai-responses | anthropic | google
 base_url = "https://llm.example.com/v1"
-api_key_env = "MY_PROXY_API_KEY"
+api_key = "{{file:~/.config/llm/key}}"   # without it, Caudra reads MY_PROXY_API_KEY
 default_model = "my-proxy/fast-v1"
 discover_models = true         # also list models via the provider's /models endpoint
 
@@ -325,11 +325,15 @@ supports_vision = false
 
 The file starts with `version = {version}`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
 
+Version 6 replaced `api_key_env` with `api_key`. The upgrade rewrites `api_key_env = "NAME"` as `api_key = "{{env:NAME}}"` in every table. It comments the line out instead when Caudra reads that variable anyway, when the table is a built-in provider, which never read it, or when the value is not a variable name. A provider that set both keeps its `api_key` and gets an `[[SLUG.accounts]]` entry named `env` for the variable, which Auto then tries first. If the provider already has an account named `env`, Caudra stops with an error that says what to change. A custom provider or a preset's endpoint that had no key gets `api_key = ""`, so a default variable does not start sending one.
+
 {reference}
 
 ### Provider fields
 
 {provider_fields}
+A custom provider with no `api_key` reads its key from `<SLUG>_API_KEY`, the slug in capitals with `_` for `-`. Write `api_key = ""` for a server that takes no key. Every variable a key reads, named or default, comes from Caudra's environment or the global `.env`, never a project `.env`, see [Environment variables](/docs/configuration/#environment-variables). A reference that is not well formed, such as a variable name with a space, stops the file from loading. [Provider accounts](/docs/accounts/#keys-from-the-environment) describes the accounts a key gives.
+
 A built-in slug keeps its compiled protocol and auth setup, and its models from the [model list](#model-list), so it ignores {builtin_ignored}. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only {builtin_model}, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
 
 A `[SLUG.purposes]` table takes these keys:
@@ -440,8 +444,8 @@ With the [web server](/docs/serve/), a machine's **Providers** tab edits this fi
 
 - A save keeps the file's comments and layout, and puts the provider's tables where they stood.
 - A built-in provider's form shows only the keys a built-in reads. The machine refuses a save that sets a key the built-in ignores, and keeps one the table already sets unless the save changes its value.
-- `api_key` goes one way. The form keeps the saved key while its field stays empty, and the text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{{env:}}` or `{{file:}}` reference shows as written.
-- The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable goes to the new origin only once you allow it.
+- `api_key` goes one way. The form takes a key as plain text or a reference and keeps the saved key while its field stays empty. **Send no key** writes `api_key = ""`. The text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{{env:}}` or `{{file:}}` reference shows as written.
+- The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential or a key read from a variable, `<SLUG>_API_KEY` included, goes to the new origin only once you allow it.
 - On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
 - `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
 - A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
@@ -457,7 +461,7 @@ With the [web server](/docs/serve/), a machine's **Providers** tab edits this fi
 
 The old model IDs keep working, so a session or a project's `.caudra/` file that names one still finds the model, and a running session moves to the new slug at its next turn. A rename never rewrites a project's files or an `allowed_models` or `excluded_models` pattern, and lists each pattern that matches the old slug and not the new one so you can edit it. When `[agent.steering.models]` already has a key for the same model under the new slug, the old key stays as it is, and the rename lists it so you can merge the two.
 
-A custom provider that sets neither `api_key` nor `api_key_env` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes the old variable's name as the provider's `api_key_env`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
+A custom provider with no `api_key` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes a reference to that variable as the provider's `api_key`, such as `api_key = "{{env:OLD_SLUG_API_KEY}}"`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
 
 A hub can rename a custom provider it lends to nodes, and lends it to the same nodes under the new slug. Each node moves what it stores of the provider, as the list above describes, and writes none of the hub's definition to this file. The node keeps its leases, and its running sessions move to the new slug at their next turn. A node that was offline during the rename moves its state the next time it connects to the hub. A node moves one rename at a time, in the order the hub made them, and finishes a move that stopped partway the next time it starts. When the hub removes a provider and gives its slug to another, the node drops its pin of the hub's account under that slug, so the pin never picks an account of the other provider. A node that defines a provider of its own under the old or the new slug, or saves an account of the same name under both, moves nothing, drops that pin, and logs why. So does a node whose move still fails after 8 tries over about 10 minutes.
 
@@ -467,26 +471,23 @@ The machine refuses a built-in provider and a provider the managing hub defines 
 
 The optional typed decision engine behind [Auto mode](/docs/permissions/#auto-mode) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
 
-The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer five presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), **Google Gemini Decision** (`google`), **GitHub Copilot Luna Decisions** (`copilot`), and **GitHub Copilot Enterprise** (`copilot-enterprise`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables:
+The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer five presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), **Google Gemini Decision** (`google`), **GitHub Copilot Luna Decisions** (`copilot`), and **GitHub Copilot Enterprise** (`copilot-enterprise`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables, and each reads the variable its comment names when it has no other key:
 
 ```toml
-[decisions.typesafe]
+[decisions.typesafe]   # TYPESAFE_API_KEY
 protocol = "typesafe"
 base_url = "https://api.typesafe.ai"
 model = "jev-latest"
-api_key_env = "TYPESAFE_API_KEY"
 
-[decisions.openai]
+[decisions.openai]   # OPENAI_API_KEY
 protocol = "openai"
 base_url = "https://api.openai.com/v1"
 model = "gpt-6-luna"
-api_key_env = "OPENAI_API_KEY"
 
-[decisions.google]
+[decisions.google]   # GEMINI_API_KEY
 protocol = "google"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 model = "gemini-decision-1"
-api_key_env = "GEMINI_API_KEY"
 
 [decisions.copilot]
 protocol = "copilot"
@@ -497,7 +498,7 @@ model = "gpt-6-luna-decisions"
 {decision_fields}
 `protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. `protocol = "google"` also appends `/decisions`, to a versioned base URL such as `https://generativelanguage.googleapis.com/v1beta` for the Gemini Decisions API, and sends the key in the `x-goog-api-key` header. Leave the appended path out of `base_url`, because a full endpoint is rejected.
 
-`protocol = "copilot"` sends your Copilot sign-in instead of a key, so it takes no `api_key_env`, and login asks for no key. Sign in first with `caudra auth login copilot`, or `caudra auth login copilot-enterprise` for a GitHub Enterprise account. The model picks the API. A `microsoft-decision-*` model, such as `microsoft-decision-1`, goes to `/v1/systemone` and takes text only. Every other model, such as the default `gpt-6-luna-decisions`, goes to `/v1/decisions`. Caudra does not check which models your Copilot plan serves, so a model it lacks fails with Copilot's own error. The base URL must be the HTTPS root of a `githubcopilot.com` host, such as `https://api.githubcopilot.com`, or `https://copilot-api.<host>` for a Copilot Enterprise account at `<host>`. Caudra sends your GitHub token to no other host. A `githubcopilot.com` host uses the `copilot` sign-in, including `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN`. A `copilot-api.<host>` address uses the `copilot-enterprise` sign-in, which must be for that same host. The `copilot-enterprise` preset reads the address from that sign-in, so it needs one when you add it. Caudra reads the sign-in when it builds the decision engine, at startup or when you switch endpoints, and when you test the endpoint. A running Caudra keeps the token it read until it builds the engine again, so restart it after you sign in again. A hub never lends a Copilot endpoint to its nodes, because the endpoint sends the hub's own Copilot account. Copilot decision calls have no price, so usage shows no cost for them.
+`protocol = "copilot"` sends your Copilot sign-in instead of a key, so it takes no `api_key`, and login asks for no key. Sign in first with `caudra auth login copilot`, or `caudra auth login copilot-enterprise` for a GitHub Enterprise account. The model picks the API. A `microsoft-decision-*` model, such as `microsoft-decision-1`, goes to `/v1/systemone` and takes text only. Every other model, such as the default `gpt-6-luna-decisions`, goes to `/v1/decisions`. Caudra does not check which models your Copilot plan serves, so a model it lacks fails with Copilot's own error. The base URL must be the HTTPS root of a `githubcopilot.com` host, such as `https://api.githubcopilot.com`, or `https://copilot-api.<host>` for a Copilot Enterprise account at `<host>`. Caudra sends your GitHub token to no other host. A `githubcopilot.com` host uses the `copilot` sign-in, including `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN`. A `copilot-api.<host>` address uses the `copilot-enterprise` sign-in, which must be for that same host. The `copilot-enterprise` preset reads the address from that sign-in, so it needs one when you add it. Caudra reads the sign-in when it builds the decision engine, at startup or when you switch endpoints, and when you test the endpoint. A running Caudra keeps the token it read until it builds the engine again, so restart it after you sign in again. A hub never lends a Copilot endpoint to its nodes, because the endpoint sends the hub's own Copilot account. Copilot decision calls have no price, so usage shows no cost for them.
 
 Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server serves. `decision-1` is not a Luna alias:
 
@@ -516,7 +517,7 @@ allow_http = true
 
 Requests to an endpoint that is not a numeric loopback address go through the [network proxy](/docs/cli/#network-proxies). Requests do not follow redirects.
 
-A key saved by login, in `auth/decisions/<name>.json` under the state directory, wins. Otherwise Caudra reads the global environment variable that `api_key_env` names, never a value from a project `.env` file. A custom endpoint has no `api_key_env` until you add one, and an endpoint with no key sends none, which suits a local server. To take the base URL from the environment, write `base_url = "{{env:TYPESAFE_BASE_URL}}"`. The `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` variables do not change a decision endpoint on their own.
+A key saved by login, in `auth/decisions/<name>.json` under the state directory, wins. Otherwise Caudra uses the table's `api_key`, then the preset's variable for an endpoint at a preset's address. It reads variables from its own environment or the global `.env`, never a project `.env` file. A custom endpoint reads no variable until its `api_key` names one, and an endpoint with no key sends none, which suits a local server. `api_key = ""` turns off the preset's variable, and a saved key still comes first. To take the base URL from the environment, write `base_url = "{{env:TYPESAFE_BASE_URL}}"`. The `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` variables do not change a decision endpoint on their own.
 
 Switch the active endpoint with the **Decisions** row of `/model`, `/decisions model`, `/decisions next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active, and `caudra decisions test [name]` asks the active or named endpoint one fixed question and reports the latency. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active. `caudra decisions rename <from> <to>` renames an endpoint's table, its saved key, and the spend [`/usage`](/docs/token-economy/#lifetime-spend) recorded under its name, and an active endpoint stays active under the new name. A rename that stops partway finishes the next time Caudra reads the endpoints. On a hub, the nodes it lends the endpoint to keep it under the new name, as [Hub models](/docs/serve/#hub-models) describes. The web UI's [**Models** tab](/docs/serve/#node-models) adds, tests, switches, renames, and removes decision endpoints on any machine the server manages.
 
@@ -540,7 +541,7 @@ An image endpoint of your own is an `[images.<name>]` table in this file. Its mo
 [images.together]
 wire = "openai"
 base_url = "https://api.together.xyz/v1"
-api_key_env = "TOGETHER_API_KEY"
+api_key = "{{env:TOGETHER_API_KEY}}"
 models = ["black-forest-labs/FLUX.1-schnell"]
 
 [images.local]
@@ -550,7 +551,7 @@ models = ["sd-turbo"]
 ```
 
 {image_fields}
-A key saved with `caudra auth login --image <name>` wins over `api_key_env`. An endpoint with no `api_key_env` and no saved key sends no key, which suits a local server. Requests go through the [network proxy](/docs/cli/#network-proxies).
+A key saved with `caudra auth login --image <name>` wins over `api_key`. An image endpoint reads no variable by default, so one with no `api_key` and no saved key sends no key, which suits a local server. Requests go through the [network proxy](/docs/cli/#network-proxies).
 
 #### Image prices
 
@@ -563,38 +564,33 @@ An embedding endpoint turns text into vectors. Each endpoint is an `[embeddings.
 
 These tables came with version 2 of this file, which reserves the name `embeddings`. A file you write by hand with `[embeddings.*]` tables needs `version = 2` at the top, or Caudra reads it as version 1. A version 1 file with a custom provider named `embeddings` does not upgrade, and Caudra stops with an error until you rename that provider and the model specs that name it. Its saved keys stay under the old name, so log in to the renamed provider again.
 
-The quickest way to add one is `caudra auth login --embedding`, or the **Embedding models** section of `/login`. Both offer six presets and a custom endpoint, which asks for a name, the base URL, the model, and a key. The command line also asks for an optional vector width. Login writes the table and saves the key. A new endpoint becomes active when no other one is. The presets write these tables:
+The quickest way to add one is `caudra auth login --embedding`, or the **Embedding models** section of `/login`. Both offer six presets and a custom endpoint, which asks for a name, the base URL, the model, and a key. The command line also asks for an optional vector width. Login writes the table and saves the key. A new endpoint becomes active when no other one is. The presets write these tables, and each reads the variable its comment names when it has no other key:
 
 ```toml
-[embeddings.openai]
+[embeddings.openai]   # OPENAI_API_KEY
 protocol = "openai"
 base_url = "https://api.openai.com/v1"
 model = "text-embedding-3-small"
-api_key_env = "OPENAI_API_KEY"
 
-[embeddings.gemini]
+[embeddings.gemini]   # GEMINI_API_KEY
 protocol = "openai"
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-embedding-2"
-api_key_env = "GEMINI_API_KEY"
 
-[embeddings.mistral]
+[embeddings.mistral]   # MISTRAL_API_KEY
 protocol = "openai"
 base_url = "https://api.mistral.ai/v1"
 model = "mistral-embed"
-api_key_env = "MISTRAL_API_KEY"
 
-[embeddings.voyage]
+[embeddings.voyage]   # VOYAGE_API_KEY
 protocol = "openai"
 base_url = "https://api.voyageai.com/v1"
 model = "voyage-4"
-api_key_env = "VOYAGE_API_KEY"
 
-[embeddings.jina]
+[embeddings.jina]   # JINA_API_KEY
 protocol = "openai"
 base_url = "https://api.jina.ai/v1"
 model = "jina-embeddings-v5-text-small"
-api_key_env = "JINA_API_KEY"
 
 [embeddings.ollama]
 protocol = "openai"
@@ -605,7 +601,7 @@ model = "embeddinggemma"
 {embedding_fields}
 `protocol = "openai"` appends `/embeddings` to a versioned base URL and sends the model, the text, and `dimensions` when you set it. Leave the appended path out of `base_url`, because a full endpoint is rejected. Set `dimensions` only for a model that can return a shorter vector, such as OpenAI's `text-embedding-3` models. Voyage AI reads its width from a field of its own, so an endpoint at its address refuses `dimensions` and gets the model's own width. Any server that speaks the OpenAI embeddings API works, such as Ollama, llama.cpp, or vLLM, with the model name it serves.
 
-Plain HTTP, the proxy, and keys follow the rules of [decision endpoints](#decision-endpoints). Plain HTTP to a host other than numeric loopback needs `allow_http = true`. A key saved by login, in `auth/embeddings/<name>.json` under the state directory, wins over the global variable that `api_key_env` names. An endpoint with no key sends none, which suits Ollama.
+Plain HTTP, the proxy, and keys follow the rules of [decision endpoints](#decision-endpoints). Plain HTTP to a host other than numeric loopback needs `allow_http = true`. A key saved by login, in `auth/embeddings/<name>.json` under the state directory, wins over the table's `api_key`, and both win over the preset's variable. An endpoint with no key sends none, which suits Ollama.
 
 Switch the active endpoint with the **Embeddings** row of `/model` or `caudra embeddings use <name|off>`. `caudra embeddings list` shows every endpoint with its model, vector width, host, and key source, and marks the active one. `caudra embeddings test [name]` embeds one word with the active or named endpoint and reports the vector width and latency. `caudra auth status` lists the endpoints too. `caudra auth logout --embedding <name>` deletes the saved key and the table, and leaves no endpoint active when that one was. `caudra embeddings rename <from> <to>` renames an endpoint as `caudra decisions rename` does. The web UI's [**Models** tab](/docs/serve/#node-models) does the same for embedding endpoints.
 

@@ -23,7 +23,7 @@ pub(crate) const API_KEY_CONFIG_FIELD: ConfigField = ConfigField {
     name: API_KEY_FIELD,
     ty: "string",
     default: ConfigValue::Unset,
-    description: "The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}` references. Caudra reads the references each time it needs the key, and an unset variable or a missing file anywhere in it gives no key. Caudra uses a key saved by `caudra auth login` first, then this one, then the variable it reads by default, such as `OPENAI_API_KEY`. `\"\"` turns off this key and that variable",
+    description: "The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}` references. Caudra reads the references each time it needs the key, and an unset variable or a missing file anywhere in it gives no key. Caudra uses a key saved by `caudra auth login` first, then this one, then the variable the table falls back to, if any, such as `OPENAI_API_KEY`. `\"\"` turns off this key and that variable",
     secret: true,
     ..ConfigField::GLOBAL
 };
