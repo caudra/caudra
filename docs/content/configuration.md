@@ -155,7 +155,7 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 
 It also rebuilds at moments you choose, where the cached conversation can still be warm:
 
-- a [conversation revert](/docs/sessions/#conversation-revert), which moves the conversation back to an earlier message
+- a [conversation revert](/docs/sessions/revert/#conversation-revert), which moves the conversation back to an earlier message
 - `/cd`, which loads the instruction files and memory of the new directory
 - `/reload`, which applies everything at once
 
@@ -663,7 +663,7 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | `max_files` | u64 | `50000` | 1 | Most files one change record may cover, counted after ignore rules. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and that limit is the default |
 | `max_file_bytes_mb` | u64 | `100` | 1 | Largest file a change record stores. A larger file is left unrecorded, and a file revert across a call that changed it stops with a conflict. Values above the store's limit are lowered to it, and that limit is the default |
 
-A change record that would cover more than `max_files` files or `max_bytes_mb` of file data is refused, and its call runs without a record. A file over `max_file_bytes_mb` is left unrecorded. Values above the store's limits are lowered to them, and zero is rejected. See [Sessions](/docs/sessions/#limits) for what a record covers.
+A change record that would cover more than `max_files` files or `max_bytes_mb` of file data is refused, and its call runs without a record. A file over `max_file_bytes_mb` is left unrecorded. Values above the store's limits are lowered to them, and zero is rejected. See [Sessions](/docs/sessions/revert/#limits) for what a record covers.
 
 ### `[telemetry]`
 
@@ -1013,7 +1013,7 @@ allow_private_endpoints = true
 |-------|------|---------|-------------|
 | `index` | bool | `false` | Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index |
 
-Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [shared memory collection](/docs/memory/#global-memory).
+Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [shared memory collection](/docs/memory/global/).
 
 ```toml
 [memory]

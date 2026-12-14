@@ -250,7 +250,7 @@ Works on the [project](/docs/projects/) of the working directory, or of `--path 
 caudra memory collections
 ```
 
-Lists the shared memory collections this machine syncs. [Sync through a hub](/docs/memory/#sync-through-a-hub-experimental) is experimental. On a hub, it prints each collection it shares with the nodes that sync it. On a node, it prints each collection it mirrors with its hub, then each collection its hub refused to create, with the reason.
+Lists the shared memory collections this machine syncs. [Sync through a hub](/docs/memory/global/#sync-through-a-hub-experimental) is experimental. On a hub, it prints each collection it shares with the nodes that sync it. On a node, it prints each collection it mirrors with its hub, then each collection its hub refused to create, with the reason.
 
 ## `caudra index`
 
@@ -367,7 +367,7 @@ caudra storage usage  --prune-older-than DURATION
 
 Application state, peer-message history, and decision logs share `caudra.db`.
 
-`snapshots` lists the [file change record](/docs/sessions/#file-revert) stores largest first, one row per workspace directory with its size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead, and `--json` always gives both. `--records` also lists each holding session with its record count. A store that no existing session holds is reported as orphaned rather than skipped.
+`snapshots` lists the [file change record](/docs/sessions/revert/#file-revert) stores largest first, one row per workspace directory with its size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead, and `--json` always gives both. `--records` also lists each holding session with its record count. A store that no existing session holds is reported as orphaned rather than skipped.
 
 `trim` demotes sessions to the transcript tier and `forget` deletes them. Both take a keep policy in `restic forget` terms and fall back to the configured `storage.retention` policy when no `--keep-*` flag is given. Both release the local change records of the sessions they trim or delete, and records that no other session holds are deleted. `prune` reclaims space that no session references. It releases the change records of deleted sessions older than seven days, trims each change store to its size budget, removes stores left empty and unused for seven days once no session's file revert reads them, and deletes the `session-snapshots/` and `workspace-snapshots/` directories of earlier versions. Its `--json` output reports the bytes it reclaimed from the change stores as `record_bytes_reclaimed`. In the `--json` output of `trim` and `forget`, `snapshot_garbage_bytes` reports the bytes that a prune would then reclaim from the change stores. See [Sessions](/docs/sessions/#retention) for the policy rules and what each tier keeps.
 

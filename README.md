@@ -161,12 +161,12 @@ With credit to the ideas in [RTK](https://www.rtk-ai.app/docs/) and [ripwire](ht
 
 Subagents and long shell commands keep running while the main agent moves on, and their reports wake it when they finish. The input stays open the whole time, so you can queue the next task, guide the current run, or open any subagent and steer it.
 
-- **Subagents in the background.** A [task](https://caudra.ai/docs/sessions/#background-tasks) can run in the background while the main agent works on a separate part. Its report starts the next step at a safe boundary, with no polling.
-- **Shell calls in the background.** A shell command waits up to 10 minutes. A command still running then [moves to the background](https://caudra.ai/docs/sessions/#execution-policies) without a restart, and the agent gets the output so far. The model can also start a server or a long build in the background at once. `/shells` lists each command with an ETA learned on your machine.
+- **Subagents in the background.** A [task](https://caudra.ai/docs/sessions/background-tasks/) can run in the background while the main agent works on a separate part. Its report starts the next step at a safe boundary, with no polling.
+- **Shell calls in the background.** A shell command waits up to 10 minutes. A command still running then [moves to the background](https://caudra.ai/docs/sessions/background-tasks/#execution-policies) without a restart, and the agent gets the output so far. The model can also start a server or a long build in the background at once. `/shells` lists each command with an ETA learned on your machine.
 - **Guide a subagent directly.** Open a running subagent from `/tasks` and type. Your guidance stays visible until the subagent reads it at its next turn boundary. When the subagent is heading the wrong way, `Ctrl+X x` [replaces its current turn](https://caudra.ai/docs/queue/#task-chats) with your message.
 - **Switch models while work runs.** `/model` and `/thinking` act on the chat on screen, including a running or finished task. The request in flight finishes first. A request that waits for a retry, a rate limit, or an exhausted quota [goes out at once on the new model](https://caudra.ai/docs/commands/#switch-models-while-work-runs).
 
-[Background tasks](https://caudra.ai/docs/sessions/#background-tasks) · [More about Background subagents and shell calls](https://caudra.ai/features/background-work/) · Watch: [Guide a running subagent](https://caudra.ai/gallery/#steer), [Work starts while the model writes](https://caudra.ai/gallery/#eager), [Clarify a question with /btw](https://caudra.ai/gallery/#btw), [Answer a question later](https://caudra.ai/gallery/#deferred)
+[Background tasks](https://caudra.ai/docs/sessions/background-tasks/) · [More about Background subagents and shell calls](https://caudra.ai/features/background-work/) · Watch: [Guide a running subagent](https://caudra.ai/gallery/#steer), [Work starts while the model writes](https://caudra.ai/gallery/#eager), [Clarify a question with /btw](https://caudra.ai/gallery/#btw), [Answer a question later](https://caudra.ai/gallery/#deferred)
 
 ## Say it once. Caudra writes it down.
 
@@ -239,10 +239,10 @@ Each one links to its documentation. Experimental items are marked and stay off 
 <summary><b>Agents</b> (28)</summary>
 
 - [Steerable subagents](https://caudra.ai/docs/commands/#tasks)
-- [Background tasks and shell jobs](https://caudra.ai/docs/sessions/#background-tasks)
-- [Shell commands that move to the background after 10 minutes](https://caudra.ai/docs/sessions/#execution-policies)
+- [Background tasks and shell jobs](https://caudra.ai/docs/sessions/background-tasks/)
+- [Shell commands that move to the background after 10 minutes](https://caudra.ai/docs/sessions/background-tasks/#execution-policies)
 - [A check on background shells that run long](https://caudra.ai/docs/context/#long-running-background-shells)
-- [Guidance from the main agent to its tasks](https://caudra.ai/docs/sessions/#inspect-and-control-tasks)
+- [Guidance from the main agent to its tasks](https://caudra.ai/docs/sessions/background-tasks/#inspect-and-control-tasks)
 - [Switch the model of a running turn or task](https://caudra.ai/docs/commands/#switch-models-while-work-runs)
 - [Next, Guide, and Replace queue](https://caudra.ai/docs/queue/)
 - [Completion goals with a log of every check](https://caudra.ai/docs/commands/#completion-goals)
@@ -251,7 +251,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Replace a subagent turn from its chat](https://caudra.ai/docs/queue/#task-chats)
 - [Side questions with read-only tools, from `/btw` and `F2`](https://caudra.ai/docs/commands/#modes-and-toggles)
 - [A summary of the session with `/catchup`](https://caudra.ai/docs/commands/#modes-and-toggles)
-- [Questions you can answer later](https://caudra.ai/docs/sessions/#deferred-questions)
+- [Questions you can answer later](https://caudra.ai/docs/sessions/background-tasks/#deferred-questions)
 - [Notes on your answers to the agent](https://caudra.ai/docs/keybindings/#form)
 - [Task cards that list every subagent step](https://caudra.ai/docs/code/#in-the-transcript)
 - [A model for each job](https://caudra.ai/docs/providers/#model-jobs)
@@ -314,7 +314,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 <summary><b>Sessions</b> (19)</summary>
 
 - [Revert conversation, files, or both](https://caudra.ai/docs/sessions/#message-actions)
-- [File changes recorded per call](https://caudra.ai/docs/sessions/#recording)
+- [File changes recorded per call](https://caudra.ai/docs/sessions/revert/#recording)
 - [Forks from any message, or the latest with `/fork`](https://caudra.ai/docs/sessions/#message-actions)
 - [Forks in a new Herdr or Orca tab](https://caudra.ai/docs/sessions/#forks-in-herdr-and-orca)
 - [Tabs named after the session](https://caudra.ai/docs/sessions/#tab-names)
@@ -446,7 +446,7 @@ The instruction files, skills, and MCP servers you already have, and a model for
 
 **What leaves my machine?** Your prompts go to the model provider you choose. Telemetry is off unless you send it to a collector you run. A normal run also checks models.caudra.ai for a signed model list and asks GitHub for a newer release, each at most once a day. It reaches Exa when the agent searches the web. [Privacy](https://caudra.ai/features/privacy/) has the details.
 
-**Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/#file-revert) them from any message.
+**Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/revert/#file-revert) them from any message.
 
 **Where does it come from?** Caudra is an independent fork of [Maki](https://github.com/tontinton/maki). It keeps Maki's native Rust core, and the two projects have since diverged.
 

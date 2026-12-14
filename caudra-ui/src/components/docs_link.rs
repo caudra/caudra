@@ -102,7 +102,7 @@ impl DocsTopic {
             Self::Worktrees => "worktrees#the-worktree-picker",
             Self::Link => "serve/link-tui",
             Self::Review => "review",
-            Self::Rewind => "sessions#conversation-revert",
+            Self::Rewind => "sessions/revert#conversation-revert",
             Self::MessageActions => "sessions#message-actions",
             Self::Queue => "queue",
             Self::WebSearch => "web-search#edit-from-caudra",

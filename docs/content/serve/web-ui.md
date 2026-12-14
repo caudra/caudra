@@ -93,15 +93,15 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/nodes/<id>/settings/<section>` | One machine's [settings](/docs/serve/node-settings/#node-settings). `/nodes/<id>/settings` opens the first section, and **Server settings** opens `/nodes/self/settings` |
 | `/nodes/<id>/mcp` | One machine's [MCP servers](/docs/serve/node-settings/#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
 | `/nodes/<id>/env` | One machine's [variables and secrets](/docs/serve/node-settings/#node-env-and-secrets), and on a paired node, the entries its managing hub lends it |
-| `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/#the-memory-page) and notes |
+| `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/global/#the-memory-page) and notes |
 | `/hub/providers` | The accounts the server keeps and [lends](/docs/serve/hub/#hub-provider-accounts) to nodes, **Sign in**, and its custom providers |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](/docs/serve/hub/#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](/docs/serve/hub/#hub-env-and-secrets) to nodes |
-| `/hub/memory` | The server's [memory collections](/docs/memory/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, `/hub/memory/<collection>/notes/<name>` one note, and `/hub/memory?view=activity` the [activity](/docs/memory/#the-memory-page) of every collection |
+| `/hub/memory` | The server's [memory collections](/docs/memory/global/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, `/hub/memory/<collection>/notes/<name>` one note, and `/hub/memory?view=activity` the [activity](/docs/memory/global/#the-memory-page) of every collection |
 | `/hub/projects` | The [projects](/docs/projects/#hubs-and-nodes) of the server and the nodes it manages, each machine's folders, and the folders and merges that wait for a decision |
 | `/hub/devices` | The signed-in [devices](/docs/serve/sign-in/#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
-| `/hub/apps` | The server's [apps](/docs/apps/#the-apps-page), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
+| `/hub/apps` | The server's [apps](/docs/apps/page/), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
 | `/hub/messaging` | The [Messaging page](/docs/messaging/web/#the-messaging-page): the inbox, participants, topics, work, activity, and map of agent messaging across every machine |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](/docs/serve/sign-in/#browser-notifications-experimental), and the button that turns them on or off |
@@ -159,7 +159,7 @@ Below the heading, Home [starts a session](/docs/serve/chat/) in a new tab and s
 
 These lists follow, each hidden while empty:
 
-- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. The [apps](/docs/apps/#health) whose health is **Failing**, **Outcome unknown**, **Needs setup**, or **Limited** follow, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace.
+- **Needs you** lists the sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. The [apps](/docs/apps/page/#health) whose health is **Failing**, **Outcome unknown**, **Needs setup**, or **Limited** follow, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace.
 - **Working** counts the sessions running a turn. Open it to list them, the latest to start first.
 - **Resume** holds the newest of the other sessions.
 - **Recent files** lists the five files this browser opened last in the picked row, newest first. A preview counts once you keep it open. A file deleted from disk leaves the list.
@@ -170,7 +170,7 @@ The rest start folded to one line that sums them up. Click a line to open it, an
 - **Recent sessions** lists the rest of the eight newest sessions, with how long ago the newest changed.
 - **Commit graph** shows the ten newest commits of a single checkout on their lanes. Click one to open it, or **Open graph** for the whole graph.
 - **Board cards** lists the cards still open on the boards of the listed repositories, newest change first. Click one to open it on its board.
-- **Apps** lists every [app](/docs/apps/) on the server, the least healthy first, with its health unless it is **OK**, its last run, and its next trigger. It shows while at least one is installed. Click an app to open its UI in a tab, or its page in place of the workspace when it has no UI. **All apps** opens the [Apps page](/docs/apps/#the-apps-page).
+- **Apps** lists every [app](/docs/apps/) on the server, the least healthy first, with its health unless it is **OK**, its last run, and its next trigger. It shows while at least one is installed. Click an app to open its UI in a tab, or its page in place of the workspace when it has no UI. **All apps** opens the [Apps page](/docs/apps/page/).
 - **Machines** lists each paired machine and whether it is online. It shows once you have paired one. Click one to open its page.
 
 A row opens in a new tab and leaves Home where it is. A row from another machine shows the machine's name. **Needs you** shows three rows and the other lists five. **Show all** lists the rest, except in **Apps**, where **All apps** takes its place. Below 1024 pixels wide, Home shows one column.

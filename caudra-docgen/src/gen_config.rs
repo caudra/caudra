@@ -472,7 +472,7 @@ fn write_snapshots_section(out: &mut String) {
         "A change record that would cover more than `max_files` files or `max_bytes_mb` of \
          file data is refused, and its call runs without a record. A file over \
          `max_file_bytes_mb` is left unrecorded. Values above the store's limits are lowered \
-         to them, and zero is rejected. See [Sessions](/docs/sessions/#limits) for what a \
+         to them, and zero is rejected. See [Sessions](/docs/sessions/revert/#limits) for what a \
          record covers.\n"
     )
     .unwrap();
@@ -645,7 +645,7 @@ fn write_memory_section(out: &mut String) {
     out.push_str(
         "Only the global `caudra.toml` may hold this table. Caudra rejects a project \
          `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the \
-         `default` [shared memory collection](/docs/memory/#global-memory).\n\n\
+         `default` [shared memory collection](/docs/memory/global/).\n\n\
          ```toml\n\
          [memory]\n\
          index = true\n\
@@ -1152,7 +1152,7 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 
 It also rebuilds at moments you choose, where the cached conversation can still be warm:
 
-- a [conversation revert](/docs/sessions/#conversation-revert), which moves the conversation back to an earlier message
+- a [conversation revert](/docs/sessions/revert/#conversation-revert), which moves the conversation back to an earlier message
 - `/cd`, which loads the instruction files and memory of the new directory
 - `/reload`, which applies everything at once
 

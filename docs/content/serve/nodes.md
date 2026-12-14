@@ -58,7 +58,7 @@ Before the server forwards a request, a socket, or a channel to a node, it check
 | `mail` | Carry [mail](/docs/messaging/) between the node's sessions and this server |
 | `mail:wake` | Start the node's [persistent agents](/docs/messaging/#persistent-agents) when mail waits for them |
 | `mail:control` | Change the topic subscriptions, consumer groups, and broadcast setting of the node's live sessions from the [Messaging page](/docs/messaging/web/#change-memberships) |
-| `memory` | Sync the [shared memory collections](/docs/memory/#sync-through-a-hub-experimental) the server shares with the node, which is experimental |
+| `memory` | Sync the [shared memory collections](/docs/memory/global/#sync-through-a-hub-experimental) the server shares with the node, which is experimental |
 
 `caudra serve nodes grant <id> <scope>...` grants the node exactly the scopes named, such as `caudra serve nodes grant <id> sessions workbench mail`, which leaves out terminals, the browser, and agent wakes. `caudra serve nodes grant <id> --none` takes every scope away, and the node stays paired. **Grants** in the node's **Details…** changes them one at a time. The server saves the change in `serve/nodes.json` and applies it to the next request, socket, or channel. A change that only adds scopes leaves open sockets and channels alone. A change that takes any scope away closes the node's links, and every socket and channel open through them, such as a terminal or a chat. The node then links again under the new scopes, as after a lost connection. The node's [link limits](#link-limits) still apply, so a scope never opens a service they leave out or a directory outside their roots.
 

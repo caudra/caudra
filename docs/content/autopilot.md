@@ -21,7 +21,7 @@ Only you engage autopilot. Scripts, profiles, and the model cannot.
 | `/autopilot model` | Picks the model for the Autopilot job. |
 | `/autopilot log` | Opens the [log](#the-log) of what autopilot did in this session, engaged or not. |
 | `--autopilot` | Engages the session Caudra starts with, in the terminal UI, `-p`, and the SDK. |
-| `autopilot_start` | Engages from an SDK client. See [Headless Mode](/docs/headless/#autopilot). |
+| `autopilot_start` | Engages from an SDK client. See [Headless Mode](/docs/headless/sdk/#autopilot). |
 
 Engaging resets the budget and tells the model, through a `# Autopilot` reminder, that answers may come from a delegate while you are away. The reminder asks it to ask only when the answer changes the outcome, and to ask through `question` where it can.
 
@@ -35,7 +35,7 @@ Autopilot engages even when something it relies on is missing. The `Autopilot en
 | Content screening is off | An endpoint is active, and [`content_screening`](/docs/configuration/#decisions-features) is `off`. | Turn it on in `/decisions`. |
 | Autopilot's model cannot be used | The model bound to the Autopilot job has no provider or no credentials. A bound model is never replaced, so every item is left to you. | Pick another with `/autopilot model`, or sign in to its provider. |
 
-Caudra checks the delegate's model and its credentials without calling the model. The notices change nothing about the engagement, and they are not saved in the [log](#the-log). In `-p` they go to stderr, and SDK clients receive them as `caveat` events. See [Headless Mode](/docs/headless/#autopilot).
+Caudra checks the delegate's model and its credentials without calling the model. The notices change nothing about the engagement, and they are not saved in the [log](#the-log). In `-p` they go to stderr, and SDK clients receive them as `caveat` events. See [Headless Mode](/docs/headless/sdk/#autopilot).
 
 ### Owned goals
 
@@ -83,7 +83,7 @@ With no one to answer, as in `-p`, the delegate still decides, and a prompt it l
 
 ### Questions
 
-The delegate answers the `question` tool form, with one answer for each question. An answer may pick listed options or give its own text. The answer reaches the model marked as autopilot's, and it never counts as your requirement. It answers a [deferred question](/docs/sessions/#deferred-questions) the agent asked with `background: true` the same way, even after the run that asked it ends. A question you put off with `F4` is yours, and the delegate leaves it to you.
+The delegate answers the `question` tool form, with one answer for each question. An answer may pick listed options or give its own text. The answer reaches the model marked as autopilot's, and it never counts as your requirement. It answers a [deferred question](/docs/sessions/background-tasks/#deferred-questions) the agent asked with `background: true` the same way, even after the run that asked it ends. A question you put off with `F4` is yours, and the delegate leaves it to you.
 
 The delegate also answers a form an MCP server shows during the main agent's tool call (see [Server questions](/docs/mcp/#server-questions)). It never answers a request to open a link, a form from Executor, a form with no fields, a form with a field that looks like a credential, or a form from a subagent's call. Those wait for you. The card lists each answer as autopilot's.
 
@@ -171,7 +171,7 @@ Each entry records:
 | Enter | Jumps to the entry's row in the transcript. |
 | Tab | Switches between Status and Log. |
 
-Caudra keeps the last 2,000 decisions and 200 engagements of each session in its database, with the session. They go when the session is deleted, and a fork starts without them. Decisions made before preview 9 keep only their one-line record, and the panel shows them under Earlier decisions. Notifications never carry what the log holds. SDK clients read the same log with [`autopilot_log`](/docs/headless/#autopilot).
+Caudra keeps the last 2,000 decisions and 200 engagements of each session in its database, with the session. They go when the session is deleted, and a fork starts without them. Decisions made before preview 9 keep only their one-line record, and the panel shows them under Earlier decisions. Notifications never carry what the log holds. SDK clients read the same log with [`autopilot_log`](/docs/headless/sdk/#autopilot).
 
 The delegate reads its recent decisions in the engagement, and sees where you answered instead of it, so it can follow your lead.
 
@@ -213,7 +213,7 @@ caudra -p --autopilot "/goal The test suite passes"
 
 With no one present, an item the delegate leaves to you becomes a denial. The result reports how autopilot ended, and the exit code follows `is_error`, so a budget or error end fails the run and a stall that autopilot recovered from does not.
 
-SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read the state with `autopilot_status`. Autopilot events arrive as system messages. See [Headless Mode](/docs/headless/#autopilot) for the controls, the events, and the `autopilot` object in a `-p` result. ACP refuses `--autopilot`. An ACP client engages and stops autopilot with [`_caudra/autopilot/control`](/docs/acp/session-controls/#native-session-controls-experimental), and still gets each permission prompt while autopilot decides it.
+SDK clients engage with `autopilot_start`, stop with `autopilot_stop`, and read the state with `autopilot_status`. Autopilot events arrive as system messages. See [Headless Mode](/docs/headless/sdk/#autopilot) for the controls, the events, and the `autopilot` object in a `-p` result. ACP refuses `--autopilot`. An ACP client engages and stops autopilot with [`_caudra/autopilot/control`](/docs/acp/session-controls/#native-session-controls-experimental), and still gets each permission prompt while autopilot decides it.
 
 ## Hooks
 

@@ -3,7 +3,7 @@ title: "Subagents and background tasks"
 description: "How subagents and background shell commands run in ACP sessions, and how a client guides them."
 ---
 
-Subagents and background shell commands work as they do in the TUI: a task or shell command the model starts with `background: true` runs in the background, and so does a shell command still running at the [foreground limit](/docs/sessions/#execution-policies). Cancelling a turn cancels its subagents and stops the session's background work. Closing a session ACP started stops both too. Closing a shared native session only detaches the connection.
+Subagents and background shell commands work as they do in the TUI: a task or shell command the model starts with `background: true` runs in the background, and so does a shell command still running at the [foreground limit](/docs/sessions/background-tasks/#execution-policies). Cancelling a turn cancels its subagents and stops the session's background work. Closing a session ACP started stops both too. Closing a shared native session only detaches the connection.
 
 Each connection picks one of three ways to see this work, from its own `initialize` request. Connections attached to the same session can pick different ways, and the client that opened the session decides nothing for the others.
 

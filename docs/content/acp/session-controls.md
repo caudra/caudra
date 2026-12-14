@@ -9,7 +9,7 @@ An ACP host can expose an existing native session through its own controller. Cl
 
 Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request` rather than succeeding without doing anything. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
 
-Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `hooks`, `session/revert`, and `session/unrevert`, and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
+Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `hooks`, `session/revert`, and `session/unrevert`, and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/sdk/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
 
 Every request below takes `sessionId`. A `?` marks an optional field. Hook, goal, and autopilot actions go inside a `request` object.
 
@@ -44,7 +44,7 @@ The owner runs one side question at a time. An ask while one runs fails with `in
 | `history` | `name?`, `limit?` |
 | `pause`, `resume` | None |
 
-These action objects reject unknown fields. `arm` without `spec` arms a hook the session registered, and with one registers it, in the shape the [`hook_arm` control](/docs/headless/#hook-controls) takes. Arming uses a manual origin and follows the session's [permissions](/docs/hooks/#permissions). When the mode and rules leave it to a person and nobody approved the same registration before, the session sends `session/request_permission` with the whole registration in `rawInput` and arms the hook only once it is allowed. Plan mode and a deny rule refuse it without asking. A hook stopped for approval lists with an `availability` of kind `needs_approval` and its `reason`. History stays within the attached session. Response `detail` keeps the native snapshot's field names. Hook errors retain their typed error in `error.data.error`.
+These action objects reject unknown fields. `arm` without `spec` arms a hook the session registered, and with one registers it, in the shape the [`hook_arm` control](/docs/headless/sdk/#hook-controls) takes. Arming uses a manual origin and follows the session's [permissions](/docs/hooks/#permissions). When the mode and rules leave it to a person and nobody approved the same registration before, the session sends `session/request_permission` with the whole registration in `rawInput` and arms the hook only once it is allowed. Plan mode and a deny rule refuse it without asking. A hook stopped for approval lists with an `availability` of kind `needs_approval` and its `reason`. History stays within the attached session. Response `detail` keeps the native snapshot's field names. Hook errors retain their typed error in `error.data.error`.
 
 A native fork is offered only when the owner can create and retain the child session. It uses the owner's live history rather than a saved copy of the parent. Keep the same `cwd` and pass no new MCP servers or additional directories. The fork response supplies the child's id. Its `_meta.caudra.fork` holds `{draft, warning, loadRequired: true}`, so load the child before prompting. Detaching the parent does not detach the child.
 
@@ -79,7 +79,7 @@ Live notices carry the run's `runId`, and a connection that attaches mid-turn ge
 
 ### Revert and unrevert
 
-`_caudra/session/revert` works as a [conversation revert](/docs/sessions/#conversation-revert) or a [file revert](/docs/sessions/#file-revert) does in the TUI. A revert with `mode` `files` or `both` first answers `preview` and changes nothing. Send the same revert again to run it. The preview belongs to the session, so any attached client, or the TUI that owns the session, can confirm it. Only the first confirm runs. The next confirm finds nothing to run and is refused.
+`_caudra/session/revert` works as a [conversation revert](/docs/sessions/revert/#conversation-revert) or a [file revert](/docs/sessions/revert/#file-revert) does in the TUI. A revert with `mode` `files` or `both` first answers `preview` and changes nothing. Send the same revert again to run it. The preview belongs to the session, so any attached client, or the TUI that owns the session, can confirm it. Only the first confirm runs. The next confirm finds nothing to run and is refused.
 
 A turn that starts after the preview drops it, and the next confirm is refused with reason `files`. Another revert, an unrevert, or a rewind also drops the preview. Asking for the same revert after that previews it again.
 

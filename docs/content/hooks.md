@@ -81,7 +81,7 @@ Each entry of `on` has a `kind`:
 | `work_finished` | group work this session published completes, fails, is cancelled, or pauses | `groups`, `states` |
 | `commission_finished` | a commission this session requested ends | `assignees`, `states` |
 
-`after` is at most 24 hours. Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it. An [app's schedule](/docs/apps/#schedules) has no `catch_up` key: `trigger_catch_up` under `[apps]` sets how many missed occurrences every app runs.
+`after` is at most 24 hours. Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it. An [app's schedule](/docs/apps/triggers/#schedules) has no `catch_up` key: `trigger_catch_up` under `[apps]` sets how many missed occurrences every app runs.
 
 `message_received` only reads the message, so the model still receives it. It ignores messages that other sessions' hooks sent, so two hooks cannot keep each other going. `from_hooks: true` lifts that.
 
@@ -217,7 +217,7 @@ Hooks can see [autopilot](/docs/autopilot/), but they cannot engage it.
 
 ## Other frontends
 
-[SDK sessions](/docs/headless/#hooks) and sessions that [`caudra acp`](/docs/acp/session-controls/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
+[SDK sessions](/docs/headless/sdk/#hooks) and sessions that [`caudra acp`](/docs/acp/session-controls/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
 
 ## Coming from automations
 

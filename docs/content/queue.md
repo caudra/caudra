@@ -51,7 +51,7 @@ Deleting a pending replacement turns the operation into a plain cancellation. Ca
 
 `Esc Esc` stops the main run and all session tasks, clears the queue, and suppresses automatic continuation from late reports or completion notices. To pick the cancelled turn back up later, use `/continue`, which resumes without adding a message of your own. See [Commands](/docs/commands/#resuming-after-an-interruption).
 
-Replacing a main run also stops and drains its session tasks and shell commands before the replacement starts. This applies while the main agent is waiting for background work too. A new user turn re-enables automatic continuation. For task-specific cancellation and promotion, see [Background tasks](/docs/sessions/#background-tasks).
+Replacing a main run also stops and drains its session tasks and shell commands before the replacement starts. This applies while the main agent is waiting for background work too. A new user turn re-enables automatic continuation. For task-specific cancellation and promotion, see [Background tasks](/docs/sessions/background-tasks/).
 
 ## Task chats
 
@@ -59,7 +59,7 @@ A running task chat offers guide and replace, with no Up next group. `Enter`, `C
 
 Waiting guidance can take over too. Press `r` on its row or choose Replace current run from its menu. The main chat rules apply here as well. A newer replacement drops the older one, waiting guidance stays queued, and deleting a pending replacement before it starts ends the task as cancelled. `Esc Esc` still cancels the task, and nothing runs again. A finished task cannot be replaced, so the draft stays in the input.
 
-Guidance the main agent sends with [`task_control` `guide`](/docs/sessions/#inspect-and-control-tasks) joins the same queue and follows the same rules. When the task ends without reading it, the guidance goes back to the agent with the task's result rather than to your unsent list.
+Guidance the main agent sends with [`task_control` `guide`](/docs/sessions/background-tasks/#inspect-and-control-tasks) joins the same queue and follows the same rules. When the task ends without reading it, the guidance goes back to the agent with the task's result rather than to your unsent list.
 
 When a task in a session this TUI runs ends without reading your guidance, the guidance goes to your unsent list. When you quit, it goes back to the agent with the task's result instead. In a session another Caudra process runs, the rules of that process apply. Guidance sent from a [web UI](#in-the-web-ui) task chat goes back to that chat while its browser tab stays open. [ACP](/docs/acp/subagents/#task-guidance-queue-experimental) lists these rules in order.
 
