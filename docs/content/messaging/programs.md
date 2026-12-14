@@ -31,7 +31,7 @@ tmux new-session -d "make release; caudra message send --to-session $CAUDRA_SESS
 
 The tmux server runs the command with its own environment, which may not hold `CAUDRA_SESSION_ID`. The double quotes expand the variable when you start the command, and the escaped `\$?` expands when the command runs.
 
-The message reaches the session under the messaging name it holds when the message goes out, so a rename does not break it. While no copy of the session is live, the message queues at the hub under the name the session saved, and the session receives it when you resume it. If the session is not live and saved no name, the command fails. An agent finds its own id and messaging name in the `self` entry of `messaging.sessions()`.
+The message reaches the session under the messaging name it holds when the message goes out, so a rename does not break it. While no copy of the session is live, the message queues at the hub under the name the session saved, and the session receives it when you resume it. If the session is not live and saved no name, or another session has held that name since, the command fails. An agent finds its own id and messaging name in the `self` entry of `messaging.sessions()`, so a test message is never needed. A script that sends with `--to` to a derived name instead fails while no session holds that name.
 
 The notice is a script message, so the session's inbound policy applies as described above. Set the policy to `accept` when the notice must start a turn.
 

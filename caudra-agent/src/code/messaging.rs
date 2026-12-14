@@ -221,6 +221,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     page: "messaging: this session's peers, as the peer tools reach them. Needs agent messaging and a live local main session. Each call asks and is refused exactly as its peer tool is: every call that sends, reports, or changes a commission or work asks permission and is refused in read-only mode. A profile or `disabled_tools` that turns off one peer tool turns off only the calls it backs. Answers are the objects the peer tools return.\n\
 Find peers with `sessions`, then contact one with `send`.\n\
 Rules:\n\
+- Names come from `sessions`: this session's own is `self.target`, every other live session's is its `target`. Never send a message to learn a name or to test delivery.\n\
 - Flagged answers carry a `caution` field. A withheld answer is only the notice text.\n\
 - `send` is for requests and replies to one session, `publish` for events others may act on. Never send a reply that only acknowledges, and answer a topic or broadcast message only when action is needed.\n\
 - Never poll: replies, commission outcomes and subscribed topics arrive as messages. Never retry an unknown outcome as a new message; to retry a send or publish, repeat its `key`.\n\
@@ -237,7 +238,7 @@ Example: `const { sessions } = await messaging.sessions()`, then `await messagin
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ sessions, self, asleep }`. `self` is this session, which `sessions` leaves out: its `target` when it has a messaging name, its `session` id, its `inbound` policy, and `provisional: true` while the name may still change. A script this session starts reaches it with `caudra message send --to-session \"$CAUDRA_SESSION_ID\"`, which every shell command gets. `sessions` lists each other live session's `target`, `title`, `cwd`, `busy`, `blocked`, `inbound` policy, and the `topics`, `broadcasts` and `groups` it takes; then, when there are any, each persistent agent with no live session: its `target`, `machine`, `cwd`, whether it is `wakeable`, and a `note`. Mail to an agent that is asleep queues at the hub, which wakes it when it is `wakeable`.",
+            page: "Returns `{ sessions, self, asleep }`, the only way to learn names: never send a message to find one or to test delivery. `self` is this session, which `sessions` leaves out: its `target` when it has a messaging name, its `session` id, its `inbound` policy, and `provisional: true` while the name may still change. A script this session starts reaches it with `caudra message send --to-session \"$CAUDRA_SESSION_ID\"`, which every shell command gets. `sessions` lists each other live session's `target`, `title`, `cwd`, `busy`, `blocked`, `inbound` policy, and the `topics`, `broadcasts` and `groups` it takes; then, when there are any, each persistent agent with no live session: its `target`, `machine`, `cwd`, whether it is `wakeable`, and a `note`. Mail to an agent that is asleep queues at the hub, which wakes it when it is `wakeable`.",
         },
         MemberDoc {
             name: SEND,
