@@ -20,6 +20,7 @@ use caudra_storage::paths;
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::thinking::ReasoningOptions;
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting, DEFERRED_KEYS};
 use crate::atomic_file::{self, AtomicFileError, Locking};
 use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersion};
 use crate::decisions::{DECISION_PRESETS, DECISIONS_TABLE, DecisionEndpointDef, DecisionProtocol};
@@ -947,7 +948,7 @@ pub struct ProviderDef {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1039,18 +1040,7 @@ impl ProviderDef {
             description: "The environment variable that holds the API key",
             ..ConfigField::GLOBAL
         },
-        ConfigField {
-            name: "api_key",
-            ty: "string",
-            default: ConfigValue::Unset,
-            min: None,
-            max: None,
-            env: None,
-            choices: &[],
-            description: "An API key, stored as plain text unless you write `{env:NAME}` or `{file:PATH}` to read it from your environment or a file. Caudra tries the environment variable and saved credentials first",
-            secret: true,
-            ..ConfigField::GLOBAL
-        },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "default_model",
             ty: "string",
@@ -1319,17 +1309,19 @@ impl ProvidersConfig {
 
     /// Whether `text`, the providers file at `path` in the latest format, loads.
     pub fn validate(path: &Path, text: &str) -> Result<(), String> {
-        interpolation::from_str::<Self>(text, Lookup::Global(path))
+        interpolation::from_str_deferring::<Self>(text, Lookup::Global(path), DEFERRED_KEYS)
             .map(drop)
             .map_err(|error| error.to_string())
     }
 
     fn parse_file(path: &Path) -> Result<Self, String> {
         match migration::read(path, &PROVIDERS_FORMAT) {
-            Ok(Some(loaded)) => {
-                interpolation::from_str::<ProvidersConfig>(&loaded.text, Lookup::Global(path))
-                    .map_err(|error| error.to_string())
-            }
+            Ok(Some(loaded)) => interpolation::from_str_deferring::<ProvidersConfig>(
+                &loaded.text,
+                Lookup::Global(path),
+                DEFERRED_KEYS,
+            )
+            .map_err(|error| error.to_string()),
             Ok(None) => Ok(Self::default()),
             Err(ReadError::Io { source, .. }) => {
                 tracing::warn!(path = %path.display(), error = %source, "cannot read providers.toml");
@@ -1625,7 +1617,7 @@ impl ProvidersFile {
     /// working out where an address leads. Never for writing back.
     pub fn resolved(&self) -> Result<ProvidersConfig, ConfigTextError> {
         let path = providers_file_path(paths::config_dir_path());
-        interpolation::from_str(&self.render(), Lookup::Global(&path))
+        interpolation::from_str_deferring(&self.render(), Lookup::Global(&path), DEFERRED_KEYS)
     }
 
     /// Puts back what `previous`, an earlier copy of this file, held, so the
@@ -1644,12 +1636,17 @@ impl ProvidersFile {
             return Ok(None);
         }
         let path = providers_file_path(paths::config_dir_path());
-        interpolation::table_from_str(&self.render(), &[T::TABLE, name], Lookup::Global(&path))
-            .map_err(|source| ProvidersFileError::Reference {
-                table: T::TABLE,
-                name: name.to_owned(),
-                source: Box::new(source),
-            })
+        interpolation::table_from_str(
+            &self.render(),
+            &[T::TABLE, name],
+            Lookup::Global(&path),
+            DEFERRED_KEYS,
+        )
+        .map_err(|source| ProvidersFileError::Reference {
+            table: T::TABLE,
+            name: name.to_owned(),
+            source: Box::new(source),
+        })
     }
 
     pub fn provider_order(&self) -> &[String] {
@@ -1868,6 +1865,12 @@ fn rendered(previous: Option<&impl Serialize>) -> Result<Option<Item>, toml::ser
     previous
         .map(|previous| to_table(previous).map(Item::Table))
         .transpose()
+}
+
+/// The global `providers.toml`, which an [`ApiKeySetting`] reference resolves
+/// against.
+pub fn global_providers_path() -> PathBuf {
+    providers_file_path(paths::config_dir_path())
 }
 
 fn providers_file_path(directory: Result<PathBuf, io::Error>) -> PathBuf {
@@ -2651,7 +2654,10 @@ best = "gpt-4.1"
         let reparsed = ProvidersFile::parse(&file.render()).unwrap();
         let referenced = reparsed.get(REFERENCED).unwrap();
 
-        assert_eq!(referenced.api_key.as_deref(), Some(API_KEY));
+        assert_eq!(
+            referenced.api_key.as_ref().map(ApiKeySetting::as_written),
+            Some(API_KEY)
+        );
         assert_eq!(referenced.base_url.as_deref(), Some(BASE_URL));
         assert!(reparsed.get(ADDED).is_some());
     }
@@ -2877,11 +2883,124 @@ protocol = "anthropic"
         .unwrap();
 
         let config = ProvidersConfig::parse_file(&path).unwrap();
+        let api_key = config.get(KEPT_SLUG).unwrap().api_key.as_ref().unwrap();
 
-        assert_eq!(config.get(KEPT_SLUG).unwrap().api_key.as_deref(), Some(KEY));
+        assert_eq!(api_key.as_written(), format!("{{file:{KEY_FILE}}}"));
+        assert_eq!(api_key.resolve(&path).unwrap().as_deref(), Some(KEY));
+    }
+
+    /// One whole reference in every table that takes `api_key`.
+    fn every_api_key(written: &str) -> String {
+        format!(
+            "version = {PROVIDERS_VERSION}\n[{KEPT_SLUG}]\nprotocol = \"openai\"\napi_key = \"{written}\"\n\
+             [[{KEPT_SLUG}.accounts]]\nname = \"work\"\napi_key = \"{written}\"\n\
+             [decisions.{JUDGE}]\nprotocol = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\napi_key = \"{written}\"\n\
+             [embeddings.{VECTORS}]\nprotocol = \"openai\"\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"m\"\napi_key = \"{written}\"\n\
+             [images.{PICTURES}]\nwire = \"openai\"\nbase_url = \"https://api.together.xyz/v1\"\napi_key = \"{written}\"\n"
+        )
+    }
+
+    fn api_keys(config: &ProvidersConfig) -> Vec<&ApiKeySetting> {
+        let provider = config.get(KEPT_SLUG).unwrap();
+        [
+            provider.api_key.as_ref(),
+            provider.accounts[0].api_key.as_ref(),
+            config.decisions[JUDGE].api_key.as_ref(),
+            config.embeddings[VECTORS].api_key.as_ref(),
+            config.images[PICTURES].api_key.as_ref(),
+        ]
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
+    }
+
+    #[test_case(UNSET_KEY_REFERENCE ; "unset_variable")]
+    #[test_case(MISSING_KEY_FILE_REFERENCE ; "missing_file")]
+    fn absent_references_load_and_give_no_key(written: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        fs::write(&path, every_api_key(written)).unwrap();
+
+        let config = ProvidersConfig::parse_file(&path).unwrap();
+
+        for api_key in api_keys(&config) {
+            assert_eq!(api_key.as_written(), written);
+            assert_eq!(api_key.resolve(&path).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_key_file_fails_only_when_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        fs::create_dir(dir.path().join(KEY_DIR)).unwrap();
+        fs::write(&path, every_api_key(&format!("{{file:{KEY_DIR}}}"))).unwrap();
+
+        let config = ProvidersConfig::parse_file(&path).unwrap();
+
+        for api_key in api_keys(&config) {
+            let message = api_key.resolve(&path).unwrap_err().to_string();
+            assert!(message.contains(KEY_DIR), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_reference_inside_a_key_still_expands_at_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROVIDERS_FILE);
+        fs::write(
+            &path,
+            format!(
+                "[{KEPT_SLUG}]\nprotocol = \"openai\"\napi_key = \"sk-{UNSET_KEY_REFERENCE}\"\n"
+            ),
+        )
+        .unwrap();
+
+        assert!(ProvidersConfig::parse_file(&path).is_err());
+    }
+
+    #[test]
+    fn a_literal_key_never_shows_in_debug() {
+        let def = ProviderDef {
+            api_key: Some(CANARY_KEY.into()),
+            ..ProviderDef::default()
+        };
+
+        let printed = format!("{def:?}");
+
+        assert!(!printed.contains(CANARY_KEY), "{printed}");
+    }
+
+    #[test]
+    fn keys_save_as_written() {
+        let text = every_api_key(UNSET_KEY_REFERENCE);
+        let config: ProvidersConfig = toml::from_str(&text).unwrap();
+        let mut file = ProvidersFile::default();
+
+        file.upsert(KEPT_SLUG.into(), config.get(KEPT_SLUG).unwrap().clone())
+            .unwrap();
+        file.upsert_endpoint(JUDGE, &config.decisions[JUDGE])
+            .unwrap();
+
+        let rendered = file.render();
+        assert_eq!(
+            rendered
+                .matches(&format!("api_key = \"{UNSET_KEY_REFERENCE}\""))
+                .count(),
+            3,
+            "{rendered}"
+        );
     }
 
     const KEPT_SLUG: &str = "kept";
+    const JUDGE: &str = "judge";
+    const VECTORS: &str = "vectors";
+    const PICTURES: &str = "pictures";
+    const KEY_DIR: &str = "keys";
+    const CANARY_KEY: &str = "sk-canary-debug-7c41";
+    /// Unique to these tests, so neither the process nor a developer sets it.
+    const UNSET_KEY_REFERENCE: &str = "{env:CAUDRA_TEST_PROVIDERS_UNSET_KEY}";
+    const MISSING_KEY_FILE_REFERENCE: &str = "{file:missing-key}";
     const FIRST_EDIT: &str = "first-edit";
     const SECOND_EDIT: &str = "second-edit";
     const BROKEN_TOML: &str = "[kept\nprotocol = ";

@@ -1845,6 +1845,7 @@ mod tests {
         ProviderAccountDef {
             name: name.to_owned(),
             api_key_env: api_key_env.map(str::to_owned),
+            api_key: None,
             fallback: false,
             lend_only: false,
         }

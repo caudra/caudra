@@ -12,6 +12,7 @@ use thiserror::Error;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
 use super::{ProviderDef, ProvidersFile, ProvidersFileError, rendered};
+use crate::api_key::{ACCOUNT_API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::toml_document::{detach_table, merge_item, merge_table, set_value, to_table};
 use crate::{ConfigField, ConfigValue};
 
@@ -81,6 +82,9 @@ pub struct ProviderAccountDef {
     /// `caudra auth login` saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    /// This account's key, in place of the key `caudra auth login` saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeySetting>,
     /// A metered account Auto may move a subscription session onto, once
     /// every subscription is spent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -115,6 +119,7 @@ impl ProviderAccountDef {
             description: "The environment variable that holds this account's API key. Leave it out to use the key `caudra auth login` saved",
             ..ConfigField::GLOBAL
         },
+        ACCOUNT_API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "fallback",
             ty: "bool",
@@ -710,7 +715,7 @@ mod tests {
     const LEND_ONLY_LINE: &str = "lend_only = true";
     const RESERVED_NAME_MESSAGE: &str = "is reserved for automatic switching";
     const INVALID_START_MESSAGE: &str = "must start with a lowercase ASCII letter or digit";
-    const UNKNOWN_FIELD_MESSAGE: &str = "unknown field `api_key`";
+    const UNKNOWN_FIELD_MESSAGE: &str = "unknown field `token`";
     const FILE_COMMENT: &str = "# providers I use";
     const PROVIDER_COMMENT: &str = "# my anthropic setup";
     const PROXY_COMMENT: &str = "# proxy note";
@@ -788,6 +793,7 @@ base_url = "https://openai.example/v1"
         ProviderAccountDef {
             name: name.into(),
             api_key_env: None,
+            api_key: None,
             fallback: false,
             lend_only: false,
         }
@@ -808,6 +814,7 @@ base_url = "https://openai.example/v1"
             ProviderAccountDef {
                 name: API.into(),
                 api_key_env: Some(API_KEY_ENV.into()),
+                api_key: None,
                 fallback: true,
                 lend_only: false,
             }
@@ -889,7 +896,7 @@ base_url = "https://openai.example/v1"
     #[test_case("[anthropic.switching]\nprefer_below = 101\n", THRESHOLDS_MESSAGE ; "prefer_above_100")]
     #[test_case("[anthropic.switching]\nwindows = []\n", EMPTY_WINDOWS_MESSAGE ; "no_windows")]
     #[test_case("[anthropic.switching]\nwindows = [\"5h\", \"daily\"]\n", UNKNOWN_WINDOW_MESSAGE ; "unknown_window")]
-    #[test_case("[[anthropic.accounts]]\nname = \"api\"\napi_key = \"sk\"\n", UNKNOWN_FIELD_MESSAGE ; "unknown_account_field")]
+    #[test_case("[[anthropic.accounts]]\nname = \"api\"\ntoken = \"sk\"\n", UNKNOWN_FIELD_MESSAGE ; "unknown_account_field")]
     fn invalid_accounts_config_names_the_provider(text: &str, expected: &str) {
         let error = parse_error(text);
 

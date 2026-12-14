@@ -1008,6 +1008,7 @@ fn list_saved_provider_accounts(
         let entry = ProviderAccountDef {
             name: provider_account.name.clone(),
             api_key_env: None,
+            api_key: None,
             fallback: false,
             lend_only: false,
         };
@@ -1453,6 +1454,7 @@ mod tests {
                 let entry = ProviderAccountDef {
                     name: name.to_owned(),
                     api_key_env: Some(KEY_ENV.to_owned()),
+                    api_key: None,
                     fallback: false,
                     lend_only: false,
                 };
@@ -1794,6 +1796,7 @@ mod tests {
                         &ProviderAccountDef {
                             name: RENAMED.to_owned(),
                             api_key_env: None,
+                            api_key: None,
                             fallback: false,
                             lend_only: false,
                         },

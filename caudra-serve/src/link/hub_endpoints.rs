@@ -671,6 +671,7 @@ mod tests {
             base_url: BASE_URL.to_owned(),
             model: Some(MODEL.to_owned()),
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             images: None,
             usage_provider: None,

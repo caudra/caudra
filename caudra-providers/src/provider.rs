@@ -12,7 +12,9 @@ use strum::{Display, EnumIter, EnumString};
 use tracing::{debug, warn};
 
 use caudra_config::ModelPolicy;
-use caudra_config::providers::{ProvidersConfig, builtin_provider};
+use caudra_config::providers::{
+    ProviderDef, ProvidersConfig, builtin_provider, global_providers_path,
+};
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
@@ -368,7 +370,7 @@ pub fn credential_spec(slug: &str) -> Result<CredentialSpec, AgentError> {
 pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<CredentialSpec, AgentError> {
     let config = ProvidersConfig::load();
     let definition = config.get(slug);
-    let config_key = definition.and_then(|definition| definition.api_key.clone());
+    let config_key = definition.and_then(|definition| config_key(slug, definition));
     if let Ok(kind) = ProviderKind::from_str(slug) {
         return Ok(CredentialSpec {
             env_vars: if kind == ProviderKind::Opencode {
@@ -417,6 +419,20 @@ pub(crate) fn credential_spec_in(slug: &str, data: &Current) -> Result<Credentia
             message: catalog::unresolved_slug_reason(slug),
         }),
     }
+}
+
+/// The provider-level `api_key` of `definition`, a reference read now. One
+/// that cannot be read gives no key, so the provider's other accounts still
+/// sign in.
+fn config_key(slug: &str, definition: &ProviderDef) -> Option<String> {
+    definition
+        .api_key
+        .as_ref()?
+        .resolve(&global_providers_path())
+        .unwrap_or_else(|error| {
+            warn!(provider = slug, %error, "cannot read the provider's api_key");
+            None
+        })
 }
 
 /// The provider for `slug` signing in as `provider_account`.

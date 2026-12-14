@@ -2082,9 +2082,12 @@ version = 5
 # Type: string. Default: `<SLUG>_API_KEY`.
 # api_key_env = <string>
 
-# An API key, stored as plain text unless you write `{env:NAME}` or
-# `{file:PATH}` to read it from your environment or a file. Caudra tries the
-# environment variable and saved credentials first.
+# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
+# Caudra reads a reference each time it needs the key, and an unset variable or
+# a missing file gives no key. A reference with other text around it is read
+# when the file loads. Caudra uses a key saved by `caudra auth login` first,
+# then this one, then the variable it reads by default, such as
+# `OPENAI_API_KEY`. `""` turns off this key and that variable.
 # Type: string. Default: unset.
 # api_key = <string>
 
@@ -2319,6 +2322,12 @@ version = 5
 # Type: string. Default: unset.
 # api_key_env = <string>
 
+# This account's API key, as plain text or as one `{env:NAME}` or `{file:PATH}`
+# reference that Caudra reads each time it needs the key. It takes the place of
+# the key `caudra auth login` saved under the account's name.
+# Type: string. Default: unset.
+# api_key = <string>
+
 # Let Auto move a subscription session onto this pay-per-token account, which
 # it does only when every subscription is spent. A subscription account ignores
 # it.
@@ -2406,6 +2415,15 @@ version = 5
 # Type: string. Default: unset.
 # api_key_env = <string>
 
+# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
+# Caudra reads a reference each time it needs the key, and an unset variable or
+# a missing file gives no key. A reference with other text around it is read
+# when the file loads. Caudra uses a key saved by `caudra auth login` first,
+# then this one, then the variable it reads by default, such as
+# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# Type: string. Default: unset.
+# api_key = <string>
+
 # Opt-in for plain HTTP to a non-loopback host. Use only with transport
 # protection you control, such as a trusted encrypted tunnel.
 # Type: boolean.
@@ -2464,6 +2482,15 @@ version = 5
 # Type: string. Default: unset.
 # api_key_env = <string>
 
+# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
+# Caudra reads a reference each time it needs the key, and an unset variable or
+# a missing file gives no key. A reference with other text around it is read
+# when the file loads. Caudra uses a key saved by `caudra auth login` first,
+# then this one, then the variable it reads by default, such as
+# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# Type: string. Default: unset.
+# api_key = <string>
+
 # Opt-in for plain HTTP to a non-loopback host. Use only with transport
 # protection you control, such as a trusted encrypted tunnel.
 # Type: boolean.
@@ -2499,6 +2526,15 @@ version = 5
 # unset.
 # Type: string. Default: unset.
 # api_key_env = <string>
+
+# The API key, as plain text or as one `{env:NAME}` or `{file:PATH}` reference.
+# Caudra reads a reference each time it needs the key, and an unset variable or
+# a missing file gives no key. A reference with other text around it is read
+# when the file loads. Caudra uses a key saved by `caudra auth login` first,
+# then this one, then the variable it reads by default, such as
+# `OPENAI_API_KEY`. `""` turns off this key and that variable.
+# Type: string. Default: unset.
+# api_key = <string>
 
 # Opt-in for plain HTTP to a non-loopback host.
 # Type: boolean.

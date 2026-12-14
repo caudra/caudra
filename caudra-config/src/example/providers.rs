@@ -267,6 +267,7 @@ mod tests {
         let provider_account = ProviderAccountDef {
             name: ACCOUNT_NAME.into(),
             api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             fallback: true,
             lend_only: true,
         };
@@ -296,6 +297,7 @@ mod tests {
             base_url: TEXT.into(),
             model: Some(TEXT.into()),
             api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             images: Some(true),
             usage_provider: Some(TEXT.into()),
@@ -306,6 +308,7 @@ mod tests {
             model: TEXT.into(),
             dimensions: Some(NUMBER),
             api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             usage_provider: Some(TEXT.into()),
         };
@@ -313,6 +316,7 @@ mod tests {
             wire: ImageWire::Openai,
             base_url: TEXT.into(),
             api_key_env: Some(TEXT.into()),
+            api_key: Some(TEXT.into()),
             allow_http: Some(true),
             models: vec![TEXT.into()],
             usage_provider: Some(TEXT.into()),

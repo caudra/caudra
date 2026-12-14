@@ -1450,6 +1450,7 @@ mod tests {
             model: "embedder".into(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }

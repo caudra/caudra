@@ -3,10 +3,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::named_endpoint::{
     self, ApiKey, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
     resolve_api_key,
 };
+use crate::providers::API_KEY_FIELD;
 use crate::{ConfigField, ConfigValue};
 
 /// The `providers.toml` table holding named decision endpoints.
@@ -32,8 +34,7 @@ const COPILOT_DOMAIN: &str = "githubcopilot.com";
 const COPILOT_ENTERPRISE_PREFIX: &str = "copilot-api.";
 const COPILOT_HOST_MESSAGE: &str = "copilot takes https://api.githubcopilot.com, another githubcopilot.com host, or https://copilot-api.<enterprise host>, with no port or path";
 const COPILOT_HTTP_MESSAGE: &str = "copilot takes HTTPS only";
-const COPILOT_API_KEY_ENV_MESSAGE: &str =
-    "copilot signs in with your Copilot account and takes no key";
+const COPILOT_KEY_MESSAGE: &str = "copilot signs in with your Copilot account and takes no key";
 const COPILOT_TEXT_ONLY_MESSAGE: &str = "microsoft-decision models take text only";
 const HTTPS_SCHEME: &str = "https";
 const ROOT_PATH: &str = "/";
@@ -161,6 +162,7 @@ impl DecisionPreset {
             base_url: self.base_url.into(),
             model: Some(self.model.into()),
             api_key_env: self.api_key_env.map(Into::into),
+            api_key: None,
             allow_http: None,
             images: None,
             usage_provider: None,
@@ -846,6 +848,7 @@ impl RawDecisionsConfig {
                 .legacy_api_key_env
                 .clone()
                 .or_else(|| protocol.default_api_key_env().map(Into::into)),
+            api_key: None,
             allow_http: self.legacy_allow_http.filter(|allow| *allow),
             protocol,
             images: None,
@@ -1025,6 +1028,8 @@ pub struct DecisionEndpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeySetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
@@ -1048,6 +1053,7 @@ impl DecisionEndpointDef {
                 .clone()
                 .unwrap_or_else(|| self.protocol.default_model().into()),
             api_key_env: self.api_key_env.clone(),
+            api_key: self.api_key.clone(),
             protocol: self.protocol.clone(),
             allow_http,
             images: self.images,
@@ -1083,6 +1089,7 @@ pub struct DecisionEndpoint {
     pub base_url: Url,
     pub model: String,
     pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     pub allow_http: bool,
     /// `None` sends images when the protocol takes them.
     pub images: Option<bool>,
@@ -1140,6 +1147,7 @@ impl DecisionEndpoint {
             description: "Environment variable holding the credential when no key is saved for this endpoint, never the credential itself. Project environment values are excluded. The presets set `TYPESAFE_API_KEY`, `OPENAI_API_KEY`, and `GEMINI_API_KEY`. Copilot takes none.",
             ..ConfigField::GLOBAL
         },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "allow_http",
             ty: "boolean",
@@ -1175,6 +1183,7 @@ impl DecisionEndpoint {
             protocol,
             base_url,
             api_key_env: None,
+            api_key: None,
             allow_http: false,
             images: None,
             lent: false,
@@ -1246,7 +1255,10 @@ impl DecisionEndpoint {
         }
         if self.protocol == DecisionProtocol::Copilot {
             if self.api_key_env.is_some() {
-                return Err(invalid(API_KEY_ENV_FIELD, COPILOT_API_KEY_ENV_MESSAGE));
+                return Err(invalid(API_KEY_ENV_FIELD, COPILOT_KEY_MESSAGE));
+            }
+            if self.api_key.is_some() {
+                return Err(invalid(API_KEY_FIELD, COPILOT_KEY_MESSAGE));
             }
             if self.allow_http {
                 return Err(invalid("allow_http", COPILOT_HTTP_MESSAGE));
@@ -1362,6 +1374,7 @@ mod tests {
             base_url: base_url.into(),
             model: None,
             api_key_env: None,
+            api_key: None,
             allow_http: allow_http.then_some(true),
             images: None,
             usage_provider: None,
@@ -1553,6 +1566,7 @@ mod tests {
     }
 
     #[test_case("api_key_env = 'GH_TOKEN'", "api_key_env"; "key_variable")]
+    #[test_case("api_key = '{env:GH_TOKEN}'", "api_key"; "key")]
     #[test_case("allow_http = true", "allow_http"; "plain_http_consent")]
     #[test_case("model = 'microsoft-decision-1'\nimages = true", IMAGES_FIELD; "images_over_system_one")]
     fn copilot_refuses_what_it_cannot_honour(extra: &str, field: &'static str) {

@@ -295,6 +295,7 @@ typesafe  typesafe  jev-latest         (invalid)                          none
                 base_url: TUNNEL_BASE_URL.into(),
                 model: Some(TUNNEL_MODEL.into()),
                 api_key_env: None,
+                api_key: None,
                 allow_http: Some(true),
                 images: None,
                 usage_provider: None,

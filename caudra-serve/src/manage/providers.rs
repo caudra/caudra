@@ -17,6 +17,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
+use caudra_config::api_key::ApiKeySetting;
 use caudra_config::atomic_file::{AtomicFileError, Locking};
 use caudra_config::interpolation::holds_reference;
 use caudra_config::migration::MigrationError;
@@ -192,7 +193,10 @@ impl Listed {
             written: false,
             definition: def.map(ProviderForm::of),
             references: def.map(references).unwrap_or_default(),
-            api_key: ApiKeyState::of(def.and_then(|def| def.api_key.as_deref())),
+            api_key: ApiKeyState::of(
+                def.and_then(|def| def.api_key.as_ref())
+                    .map(ApiKeySetting::as_written),
+            ),
             toml: None,
             problems: Vec::new(),
             saved_provider_accounts: false,

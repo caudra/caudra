@@ -19,7 +19,7 @@ use crate::{ENV_FILE, collect_env_vars, env_file_var_is_allowed, inherited_env_v
 pub const ENV_OPEN: &str = "{env:";
 pub const FILE_OPEN: &str = "{file:";
 const REFERENCE_START: char = '{';
-const REFERENCE_CLOSE: char = '}';
+pub(crate) const REFERENCE_CLOSE: char = '}';
 /// `${env:NAME}` is PowerShell's syntax, so a reference after `$` stays as
 /// written.
 const LITERAL_MARKER: char = '$';
@@ -158,8 +158,22 @@ pub fn is_whole_reference(value: &str) -> bool {
 /// Parses `text`, expands its references, then deserializes, so a value that
 /// holds quotes or newlines stays one string and errors keep their lines.
 pub fn from_str<T: DeserializeOwned>(text: &str, lookup: Lookup<'_>) -> Result<T, ConfigTextError> {
+    from_str_deferring(text, lookup, &[])
+}
+
+/// [`from_str`], except that a string under a key named in `deferred`, at any
+/// depth, stays as written when it is one whole reference, for its reader to
+/// resolve when it needs the value. A reference with text around it still
+/// expands.
+pub fn from_str_deferring<T: DeserializeOwned>(
+    text: &str,
+    lookup: Lookup<'_>,
+    deferred: &[&str],
+) -> Result<T, ConfigTextError> {
     let mut root = DeTable::parse(text)?;
-    expand(root.get_mut(), text, lookup)?;
+    resolving(lookup, |resolve| {
+        expand_table(root.get_mut(), text, deferred, resolve)
+    })?;
     T::deserialize(Deserializer::from(root)).map_err(|mut error| {
         error.set_input(Some(text));
         error.into()
@@ -167,12 +181,14 @@ pub fn from_str<T: DeserializeOwned>(text: &str, lookup: Lookup<'_>) -> Result<T
 }
 
 /// The table at `keys` in `text`, with only its own references expanded, so
-/// one that does not expand elsewhere in the file leaves it usable. `None`
-/// when `text` has no table there.
+/// one that does not expand elsewhere in the file leaves it usable, and the
+/// keys in `deferred` kept as [`from_str_deferring`] keeps them. `None` when
+/// `text` has no table there.
 pub fn table_from_str<T: DeserializeOwned>(
     text: &str,
     keys: &[&str],
     lookup: Lookup<'_>,
+    deferred: &[&str],
 ) -> Result<Option<T>, ConfigTextError> {
     let mut table = DeTable::parse(text)?;
     for key in keys {
@@ -185,7 +201,9 @@ pub fn table_from_str<T: DeserializeOwned>(
         };
         table = Spanned::new(span, inner);
     }
-    expand(table.get_mut(), text, lookup)?;
+    resolving(lookup, |resolve| {
+        expand_table(table.get_mut(), text, deferred, resolve)
+    })?;
     T::deserialize(Deserializer::from(table))
         .map(Some)
         .map_err(|mut error| {
@@ -200,7 +218,7 @@ pub fn expand(
     text: &str,
     lookup: Lookup<'_>,
 ) -> Result<(), InterpolationError> {
-    resolving(lookup, |resolve| expand_table(root, text, resolve))
+    resolving(lookup, |resolve| expand_table(root, text, &[], resolve))
 }
 
 /// `value`, one string of a config file, with its references expanded as
@@ -317,16 +335,23 @@ fn read_referenced_file(path: &Path) -> Result<String, FileProblem> {
 fn expand_table(
     table: &mut DeTable<'_>,
     text: &str,
+    deferred: &[&str],
     resolve: &mut Resolve<'_>,
 ) -> Result<(), InterpolationError> {
-    table
-        .iter_mut()
-        .try_for_each(|(_, value)| expand_value(value, text, resolve))
+    table.iter_mut().try_for_each(|(key, value)| {
+        if deferred.contains(&key.get_ref().as_ref())
+            && matches!(value.get_ref(), DeValue::String(string) if is_whole_reference(string))
+        {
+            return Ok(());
+        }
+        expand_value(value, text, deferred, resolve)
+    })
 }
 
 fn expand_value(
     value: &mut Spanned<DeValue<'_>>,
     text: &str,
+    deferred: &[&str],
     resolve: &mut Resolve<'_>,
 ) -> Result<(), InterpolationError> {
     let start = value.span().start;
@@ -341,8 +366,8 @@ fn expand_value(
         }
         DeValue::Array(items) => items
             .iter_mut()
-            .try_for_each(|item| expand_value(item, text, resolve)),
-        DeValue::Table(table) => expand_table(table, text, resolve),
+            .try_for_each(|item| expand_value(item, text, deferred, resolve)),
+        DeValue::Table(table) => expand_table(table, text, deferred, resolve),
         _ => Ok(()),
     }
 }
@@ -494,7 +519,7 @@ mod tests {
     use super::{
         ConfigTextError, ENV_FILE, ENV_OPEN, FILE_OPEN, Fault, FileProblem, InterpolationError,
         Kind, Lookup, MAX_REFERENCED_FILE_BYTES, Reference, expand_str, expand_table, file_path,
-        from_str,
+        from_str, from_str_deferring,
     };
     use crate::{PROJECT_DIR, load_env_files_scoped};
 
@@ -532,6 +557,7 @@ mod tests {
     const PROJECT_ONLY: &str = "CAUDRA_TEST_INTERPOLATION_PROJECT_ONLY";
     const PROJECT_SHADOWS: &str = "CAUDRA_TEST_INTERPOLATION_PROJECT_SHADOWS";
     const KEY: &str = "a";
+    const DEFERRED: &str = "key";
     const KEY_FILE: &str = "key";
     const SECRETS: &str = "secrets";
     const LINE: usize = 1;
@@ -559,17 +585,14 @@ mod tests {
 
     fn expanded(text: &str) -> Result<Table, InterpolationError> {
         let mut root = DeTable::parse(text).unwrap();
-        expand_table(
-            root.get_mut(),
-            text,
-            &mut |reference: Reference<'_>| match reference.kind {
-                Kind::Env => lookup(VARIABLES, reference.inner)
-                    .ok_or_else(|| Fault::Unset(reference.inner.to_owned())),
-                Kind::File => lookup(FILES, reference.inner).ok_or_else(|| {
-                    Fault::File(PathBuf::from(reference.inner), FileProblem::Missing)
-                }),
-            },
-        )?;
+        expand_table(root.get_mut(), text, &[], &mut |reference: Reference<
+            '_,
+        >| match reference.kind {
+            Kind::Env => lookup(VARIABLES, reference.inner)
+                .ok_or_else(|| Fault::Unset(reference.inner.to_owned())),
+            Kind::File => lookup(FILES, reference.inner)
+                .ok_or_else(|| Fault::File(PathBuf::from(reference.inner), FileProblem::Missing)),
+        })?;
         Ok(Table::deserialize(Deserializer::from(root)).unwrap())
     }
 
@@ -664,6 +687,39 @@ mod tests {
         assert!(!rendered.contains(ENV_OPEN), "{rendered}");
         assert!(!rendered.contains(FILE_OPEN), "{rendered}");
         assert_eq!(rendered.matches(SECRET).count(), 5, "{rendered}");
+    }
+
+    #[test_case("[a]\nkey = '{env:MISSING}'\n", "{env:MISSING}"; "variable")]
+    #[test_case("[[a]]\nkey = '{file:missing}'\n", "{file:missing}"; "file_in_an_array_of_tables")]
+    fn deferred_whole_references_stay_as_written(source: &str, expected: &str) {
+        let dir = global_dir("");
+        let table = from_str_deferring::<Table>(
+            source,
+            Lookup::Global(&dir.path().join(CONFIG)),
+            &[DEFERRED],
+        )
+        .unwrap();
+        let rendered = table.to_string();
+        assert!(rendered.contains(expected), "{rendered}");
+    }
+
+    #[test_case("[a]\nkey = 'sk-{env:MISSING}'\n"; "reference_inside_a_value")]
+    #[test_case("[a]\nother = '{env:MISSING}'\n"; "another_key")]
+    fn only_deferred_whole_references_wait(source: &str) {
+        let dir = global_dir("");
+        let error = from_str_deferring::<Table>(
+            source,
+            Lookup::Global(&dir.path().join(CONFIG)),
+            &[DEFERRED],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigTextError::Reference(InterpolationError::Unset { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]

@@ -126,6 +126,7 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+pub mod api_key;
 pub mod apps;
 pub mod atomic_file;
 pub mod browser;

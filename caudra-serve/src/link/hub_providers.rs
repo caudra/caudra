@@ -402,7 +402,7 @@ pub(super) mod tests {
             protocol: Some(Protocol::OpenaiResponses),
             base_url: Some(NINFER_URL.to_owned()),
             api_key_env: Some(NINFER_KEY_ENV.to_owned()),
-            api_key: Some(NINFER_KEY.to_owned()),
+            api_key: Some(NINFER_KEY.into()),
             default_model: Some(format!("{NINFER}/{NINFER_MODEL}")),
             discover_models: true,
             model_defaults: Some(ModelFields {

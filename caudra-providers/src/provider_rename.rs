@@ -602,6 +602,7 @@ mod tests {
             &ProviderAccountDef {
                 name: ACCOUNT.to_owned(),
                 api_key_env: Some(ACCOUNT_KEY_ENV.to_owned()),
+                api_key: None,
                 fallback: false,
                 lend_only: false,
             },

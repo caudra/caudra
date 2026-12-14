@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::named_endpoint::{
     self, ApiKey, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD,
     is_env_name, resolve_api_key,
@@ -172,6 +173,7 @@ impl EmbeddingPreset {
             model: self.model.into(),
             dimensions: None,
             api_key_env: self.api_key_env.map(Into::into),
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }
@@ -207,6 +209,8 @@ pub struct EmbeddingEndpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeySetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_provider: Option<String>,
@@ -222,6 +226,7 @@ pub struct EmbeddingEndpoint {
     /// The vector width to ask for; `None` takes the model's own.
     pub dimensions: Option<u32>,
     pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     pub allow_http: bool,
     /// Lent by the hub that manages this machine, so its key comes only
     /// from the hub's lease, never from this machine's keys or variables.
@@ -264,6 +269,7 @@ impl EmbeddingEndpointDef {
             model: self.model.clone(),
             dimensions: self.dimensions,
             api_key_env: self.api_key_env.clone(),
+            api_key: self.api_key.clone(),
             allow_http: self.allow_http.unwrap_or(false),
             lent: false,
         })
@@ -366,6 +372,7 @@ impl EmbeddingEndpoint {
             description: "Environment variable holding the key when none is saved for this endpoint, never the key itself. Project environment values are excluded. A keyless endpoint, such as a local server, leaves it unset.",
             ..ConfigField::GLOBAL
         },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "allow_http",
             ty: "boolean",
@@ -450,6 +457,7 @@ mod tests {
             model: "text-embedding-3-small".into(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }

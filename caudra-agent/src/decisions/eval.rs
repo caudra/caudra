@@ -804,6 +804,7 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     });
     let endpoint = DecisionEndpointDef {
         api_key_env: protocol.default_api_key_env().map(Into::into),
+        api_key: None,
         model: env::var(MODEL_ENV).ok(),
         allow_http: Some(true),
         base_url: url.into(),

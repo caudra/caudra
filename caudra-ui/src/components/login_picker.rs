@@ -253,6 +253,7 @@ impl EndpointDraft {
                 base_url: String::new(),
                 model: None,
                 api_key_env: None,
+                api_key: None,
                 allow_http: None,
                 images: None,
                 usage_provider: None,
@@ -269,6 +270,7 @@ impl EndpointDraft {
                 model: String::new(),
                 dimensions: None,
                 api_key_env: None,
+                api_key: None,
                 allow_http: None,
                 usage_provider: None,
             }),
@@ -2663,6 +2665,7 @@ mod tests {
                 .map(|name| providers::ProviderAccountDef {
                     name: (*name).into(),
                     api_key_env: None,
+                    api_key: None,
                     fallback: false,
                     lend_only: false,
                 })

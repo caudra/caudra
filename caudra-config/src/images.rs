@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+use crate::api_key::{API_KEY_CONFIG_FIELD, ApiKeySetting};
 use crate::named_endpoint::{
     self, BaseUrlError, Destination, INVALID_BASE_URL_MESSAGE, USAGE_PROVIDER_FIELD, is_env_name,
 };
@@ -276,6 +277,8 @@ pub struct ImageEndpointDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeySetting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
     /// Model ids the Images page offers for this endpoint, its default first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -291,6 +294,7 @@ pub struct ImageEndpoint {
     pub wire: ImageWire,
     pub base_url: Url,
     pub api_key_env: Option<String>,
+    pub api_key: Option<ApiKeySetting>,
     pub models: Vec<String>,
 }
 
@@ -320,6 +324,7 @@ impl ImageEndpointDef {
             wire: self.wire,
             base_url,
             api_key_env: self.api_key_env.clone(),
+            api_key: self.api_key.clone(),
             models: self.models.clone(),
         })
     }
@@ -361,6 +366,7 @@ impl ImageEndpoint {
             description: "Environment variable holding the key when none is saved for this endpoint, never the key itself. A keyless endpoint, such as a local server, leaves it unset.",
             ..ConfigField::GLOBAL
         },
+        API_KEY_CONFIG_FIELD,
         ConfigField {
             name: "allow_http",
             ty: "boolean",
@@ -410,6 +416,7 @@ mod tests {
             wire: ImageWire::Openai,
             base_url: base_url.into(),
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             models: Vec::new(),
             usage_provider: None,

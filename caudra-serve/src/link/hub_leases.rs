@@ -1594,6 +1594,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 base_url: endpoint.base_url.clone(),
                 model: Some(model),
                 api_key_env: None,
+                api_key: None,
                 allow_http,
                 images: endpoint.images,
                 usage_provider: None,
@@ -1614,6 +1615,7 @@ fn built(endpoint: &HubEndpoint) -> Result<Built, &'static str> {
                 model,
                 dimensions: endpoint.dimensions,
                 api_key_env: None,
+                api_key: None,
                 allow_http,
                 usage_provider: None,
             };
@@ -3012,6 +3014,7 @@ mod tests {
             base_url: OWN_URL.to_owned(),
             model: Some(LENT_MODEL.to_owned()),
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             images: None,
             usage_provider: None,

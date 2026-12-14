@@ -1306,6 +1306,7 @@ fn decision_def(
             },
             |existing| existing.api_key_env.clone(),
         ),
+        api_key: existing.and_then(|existing| existing.api_key.clone()),
         allow_http: None,
         images: existing.and_then(|existing| existing.images),
         usage_provider: chosen_usage_provider(
@@ -1340,6 +1341,7 @@ fn embedding_def(
             },
             |existing| existing.api_key_env.clone(),
         ),
+        api_key: existing.and_then(|existing| existing.api_key.clone()),
         allow_http: None,
         usage_provider: chosen_usage_provider(
             file,
@@ -2417,6 +2419,7 @@ mod tests {
             model: MODEL.to_owned(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         };
@@ -2475,6 +2478,7 @@ mod tests {
                 model: MODEL.to_owned(),
                 dimensions: None,
                 api_key_env: None,
+                api_key: None,
                 allow_http: None,
                 usage_provider: None,
             }
@@ -2516,6 +2520,7 @@ mod tests {
             model: MODEL.to_owned(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }
@@ -2560,6 +2565,7 @@ mod tests {
             model: MODEL.to_owned(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: Some(true),
             usage_provider: None,
         }
@@ -2607,6 +2613,7 @@ mod tests {
             model: MODEL.to_owned(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: Some(true),
             usage_provider: None,
         }
@@ -2799,6 +2806,7 @@ mod tests {
             model: MODEL.to_owned(),
             dimensions: None,
             api_key_env: None,
+            api_key: None,
             allow_http: None,
             usage_provider: None,
         }

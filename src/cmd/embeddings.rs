@@ -313,6 +313,7 @@ fn prompt_custom() -> Result<(String, EmbeddingEndpointDef)> {
         model: String::new(),
         dimensions: None,
         api_key_env: None,
+        api_key: None,
         allow_http: None,
         usage_provider: None,
     };
@@ -395,6 +396,7 @@ tunnel  embedder-1              768          100.64.0.2:8080  saved  active
                 model: TUNNEL_MODEL.into(),
                 dimensions: Some(WIDTH),
                 api_key_env: None,
+                api_key: None,
                 allow_http: Some(true),
                 usage_provider: None,
             },

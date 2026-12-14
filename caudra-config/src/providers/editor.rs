@@ -21,6 +21,7 @@ use super::{
     ProvidersFileError, ProvidersParseError, PurposeModels, RESERVED_KEYS, deserialize_providers,
     deserialize_purposes, providers_file_path,
 };
+use crate::api_key::ApiKeySetting;
 use crate::interpolation::is_whole_reference;
 use crate::toml_document::{reposition, set_value};
 use crate::{ConfigField, atomic_file, migration};
@@ -290,7 +291,9 @@ impl ProviderForm {
             api_key_env: filled(self.api_key_env),
             api_key: match key_edit {
                 KeyEdit::Kept => api_key,
-                KeyEdit::Given | KeyEdit::Removed => self.api_key.0.and_then(filled),
+                KeyEdit::Given | KeyEdit::Removed => {
+                    self.api_key.0.and_then(filled).map(ApiKeySetting::from)
+                }
             },
             default_model: filled(self.default_model),
             discover_models: self.discover_models,
@@ -1300,7 +1303,15 @@ context_window = 2000
         edited.replace_provider_text(SLUG, &text).unwrap();
 
         assert_eq!(edited.render(), source);
-        assert_eq!(edited.get(SLUG).unwrap().api_key.as_deref(), Some(KEY));
+        assert_eq!(
+            edited
+                .get(SLUG)
+                .unwrap()
+                .api_key
+                .as_ref()
+                .map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
     }
 
     #[test]
@@ -1357,8 +1368,14 @@ context_window = 2000
         let hidden = hidden.apply(Some(&written));
         let removed = removed.apply(Some(&written));
 
-        assert_eq!(kept.api_key.as_deref(), Some(KEY));
-        assert_eq!(hidden.api_key.as_deref(), Some(KEY));
+        assert_eq!(
+            kept.api_key.as_ref().map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
+        assert_eq!(
+            hidden.api_key.as_ref().map(ApiKeySetting::as_written),
+            Some(KEY)
+        );
         assert_eq!(kept.accounts.len(), 1);
         assert!(kept.switching.is_some());
         assert_eq!(removed.api_key, None);
