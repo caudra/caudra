@@ -55,7 +55,7 @@ One Caudra process runs at most 32 foreground shell commands at once, across all
 
 A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
 
-One-shot `--print` always waits. Its tasks and shell commands have no `background` argument, and every shell command waits until it ends, with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
+One-shot `--print` always waits. Its tasks and shell commands have no `background` argument, and every shell command waits until it ends, with no limit. Use the TUI, [ACP](/docs/acp/subagents/), or the persistent stream-JSON SDK for background work.
 
 ### Results and continuation
 

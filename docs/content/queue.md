@@ -61,7 +61,7 @@ Waiting guidance can take over too. Press `r` on its row or choose Replace curre
 
 Guidance the main agent sends with [`task_control` `guide`](/docs/sessions/#inspect-and-control-tasks) joins the same queue and follows the same rules. When the task ends without reading it, the guidance goes back to the agent with the task's result rather than to your unsent list.
 
-When a task in a session this TUI runs ends without reading your guidance, the guidance goes to your unsent list. When you quit, it goes back to the agent with the task's result instead. In a session another Caudra process runs, the rules of that process apply. Guidance sent from a [web UI](#in-the-web-ui) task chat goes back to that chat while its browser tab stays open. [ACP](/docs/acp/#task-guidance-queue-experimental) lists these rules in order.
+When a task in a session this TUI runs ends without reading your guidance, the guidance goes to your unsent list. When you quit, it goes back to the agent with the task's result instead. In a session another Caudra process runs, the rules of that process apply. Guidance sent from a [web UI](#in-the-web-ui) task chat goes back to that chat while its browser tab stays open. [ACP](/docs/acp/subagents/#task-guidance-queue-experimental) lists these rules in order.
 
 ## In the web UI
 

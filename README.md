@@ -376,7 +376,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [MCP results drawn by type, with token estimates](https://caudra.ai/docs/mcp/#results-in-the-transcript)
 - [MCP server questions and `@` resources](https://caudra.ai/docs/mcp/#server-questions)
 - [ACP for Zed and desktop apps](https://caudra.ai/docs/acp/)
-- [Session management and background subagents over ACP](https://caudra.ai/docs/acp/#sessions)
+- [Session management and background subagents over ACP](https://caudra.ai/docs/acp/sessions/)
 - [Headless runs for scripts and CI](https://caudra.ai/docs/headless/)
 - [Claude Code compatible output](https://caudra.ai/docs/headless/#claude-code-compatibility)
 - [Custom slash commands](https://caudra.ai/docs/commands/#custom-commands)

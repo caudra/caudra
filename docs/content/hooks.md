@@ -217,7 +217,7 @@ Hooks can see [autopilot](/docs/autopilot/), but they cannot engage it.
 
 ## Other frontends
 
-[SDK sessions](/docs/headless/#hooks) and sessions that [`caudra acp`](/docs/acp/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
+[SDK sessions](/docs/headless/#hooks) and sessions that [`caudra acp`](/docs/acp/session-controls/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
 
 ## Coming from automations
 
