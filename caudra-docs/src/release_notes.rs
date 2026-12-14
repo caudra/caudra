@@ -311,8 +311,19 @@ mod tests {
     const DRAFTS_AHEAD: usize = 1;
     const MAX_HIGHLIGHTS: usize = 8;
     const MAX_HIGHLIGHT_WORDS: usize = 35;
-    const MAX_BULLET_WORDS: usize = 180;
-    const MAX_RELEASE_WORDS: usize = 3000;
+    /// The first release written in the short style CONTRIBUTING.md asks for. Its limits only catch bloat:
+    /// the guidance, not the test, keeps notes short. Older notes keep the limits they shipped under.
+    const CURRENT_FROM: &str = "0.3.0-preview.1";
+    const CURRENT_FILE: &str = "0.3.0-preview.2.md";
+    const SHIPPED_FILE: &str = "0.2.0-preview.17.md";
+    const CURRENT: Limits = Limits {
+        bullet_words: 80,
+        release_words: 2000,
+    };
+    const SHIPPED: Limits = Limits {
+        bullet_words: 180,
+        release_words: 3000,
+    };
     /// Marks `docs/AGENTS.md` bans from prose: the em dash and the semicolon.
     const BANNED_MARKS: [char; 2] = ['\u{2014}', ';'];
     const CONTRACTIONS: [&str; 6] = ["n't", "'re", "'ll", "'ve", "'m", "'d"];
@@ -430,6 +441,21 @@ mod tests {
         title(&Version::parse(version).unwrap())
     }
 
+    struct Limits {
+        bullet_words: usize,
+        release_words: usize,
+    }
+
+    fn limits(path: &str) -> &'static Limits {
+        let version = path
+            .strip_suffix(".md")
+            .and_then(|version| Version::parse(version).ok());
+        match version {
+            Some(version) if version >= Version::parse(CURRENT_FROM).unwrap() => &CURRENT,
+            _ => &SHIPPED,
+        }
+    }
+
     fn checked_in_notes() -> ReleaseNotes {
         ReleaseNotes::parse(site::release_notes()).unwrap()
     }
@@ -452,12 +478,13 @@ mod tests {
 
     /// What a release's notes break of the focus rules in CONTRIBUTING.md: a few one-line highlights, bullets
     /// sized to their change, a release short enough to read, and the docs voice of `docs/AGENTS.md`.
-    fn focus_problems(text: &str) -> Vec<String> {
+    fn focus_problems(text: &str, limits: &Limits) -> Vec<String> {
         let mut problems = Vec::new();
         let words = word_count(text);
-        if words > MAX_RELEASE_WORDS {
+        if words > limits.release_words {
             problems.push(format!(
-                "{LONG_RELEASE_ERROR}: {words} words, cut to {MAX_RELEASE_WORDS}"
+                "{LONG_RELEASE_ERROR}: {words} words, cut to {}",
+                limits.release_words
             ));
         }
         let highlights = text
@@ -487,10 +514,11 @@ mod tests {
                 Some((start, words)) if continues => {
                     bullet = Some((start, words + word_count(line)))
                 }
-                Some((start, words)) if words > MAX_BULLET_WORDS => {
+                Some((start, words)) if words > limits.bullet_words => {
                     let lead = start.split(['.', ':']).next().unwrap_or(start);
                     problems.push(format!(
-                        "{LONG_BULLET_ERROR}: {words} words, cut to {MAX_BULLET_WORDS}: {lead}"
+                        "{LONG_BULLET_ERROR}: {words} words, cut to {}: {lead}",
+                        limits.bullet_words
                     ));
                     bullet = None;
                 }
@@ -530,7 +558,7 @@ mod tests {
         let problems = site::release_notes()
             .into_iter()
             .flat_map(|(path, text)| {
-                focus_problems(text)
+                focus_problems(text, limits(path))
                     .into_iter()
                     .map(move |problem| format!("{path}: {problem}"))
             })
@@ -538,28 +566,31 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
-    #[test_case(&"- A change.\n".repeat(MAX_HIGHLIGHTS + 1), MANY_HIGHLIGHTS_ERROR ; "too_many_highlights")]
-    #[test_case(&format!("- {}\n", "word ".repeat(MAX_HIGHLIGHT_WORDS)), LONG_HIGHLIGHT_ERROR ; "long_highlight")]
-    #[test_case(&format!("{LEAD}### Changes\n\n- **A.** {}\n", "word ".repeat(MAX_BULLET_WORDS)), LONG_BULLET_ERROR ; "long_bullet")]
-    #[test_case(&format!("{LEAD}### Changes\n\n- **A.** {}\n  {}\n", "word ".repeat(MAX_BULLET_WORDS / 2), "word ".repeat(MAX_BULLET_WORDS / 2)), LONG_BULLET_ERROR ; "long_wrapped_bullet")]
-    #[test_case(&format!("{LEAD}{}", "- **A.** Short.\n".repeat(MAX_RELEASE_WORDS / 3 + 1)), LONG_RELEASE_ERROR ; "long_release")]
-    #[test_case(&format!("{LEAD}- **A.** One \u{2014} two.\n"), BANNED_MARK_ERROR ; "em_dash")]
-    #[test_case(&format!("{LEAD}- **A.** One; two.\n"), BANNED_MARK_ERROR ; "semicolon")]
-    #[test_case(&format!("{LEAD}- **A.** It doesn't.\n"), CONTRACTION_ERROR ; "contraction")]
-    #[test_case(&format!("{LEAD}- **A.** You\u{2019}ll see.\n"), CONTRACTION_ERROR ; "curly_contraction")]
-    fn unfocused_notes_are_named(text: &str, expected: &str) {
-        let problems = focus_problems(text);
+    #[test_case(SHIPPED_FILE, &"- A change.\n".repeat(MAX_HIGHLIGHTS + 1), MANY_HIGHLIGHTS_ERROR ; "too_many_highlights")]
+    #[test_case(SHIPPED_FILE, &format!("- {}\n", "word ".repeat(MAX_HIGHLIGHT_WORDS)), LONG_HIGHLIGHT_ERROR ; "long_highlight")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}### Changes\n\n- **A.** {}\n", "word ".repeat(SHIPPED.bullet_words)), LONG_BULLET_ERROR ; "long_bullet")]
+    #[test_case(CURRENT_FILE, &format!("{LEAD}### Changes\n\n- **A.** {}\n", "word ".repeat(CURRENT.bullet_words)), LONG_BULLET_ERROR ; "current_long_bullet")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}### Changes\n\n- **A.** {}\n  {}\n", "word ".repeat(SHIPPED.bullet_words / 2), "word ".repeat(SHIPPED.bullet_words / 2)), LONG_BULLET_ERROR ; "long_wrapped_bullet")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}{}", "- **A.** Short.\n".repeat(SHIPPED.release_words / 3 + 1)), LONG_RELEASE_ERROR ; "long_release")]
+    #[test_case(CURRENT_FILE, &format!("{LEAD}{}", "- **A.** Short.\n".repeat(CURRENT.release_words / 3 + 1)), LONG_RELEASE_ERROR ; "current_long_release")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}- **A.** One \u{2014} two.\n"), BANNED_MARK_ERROR ; "em_dash")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}- **A.** One; two.\n"), BANNED_MARK_ERROR ; "semicolon")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}- **A.** It doesn't.\n"), CONTRACTION_ERROR ; "contraction")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}- **A.** You\u{2019}ll see.\n"), CONTRACTION_ERROR ; "curly_contraction")]
+    fn unfocused_notes_are_named(path: &str, text: &str, expected: &str) {
+        let problems = focus_problems(text, limits(path));
         assert!(
             problems.iter().any(|problem| problem.contains(expected)),
             "{problems:?}"
         );
     }
 
-    #[test_case("- A change in Caudra's view.\n" ; "possessive")]
-    #[test_case("- Run `a; b` and `don't`.\n" ; "code_spans")]
-    #[test_case("- A change.\n\n```sh\na; b # don't\n```\n" ; "fenced_code")]
-    fn focused_notes_pass(text: &str) {
-        assert_eq!(focus_problems(text), Vec::<String>::new());
+    #[test_case(SHIPPED_FILE, "- A change in Caudra's view.\n" ; "possessive")]
+    #[test_case(SHIPPED_FILE, "- Run `a; b` and `don't`.\n" ; "code_spans")]
+    #[test_case(SHIPPED_FILE, "- A change.\n\n```sh\na; b # don't\n```\n" ; "fenced_code")]
+    #[test_case(SHIPPED_FILE, &format!("{LEAD}- **A.** {}\n", "word ".repeat(CURRENT.bullet_words)) ; "shipped_notes_keep_their_limits")]
+    fn focused_notes_pass(path: &str, text: &str) {
+        assert_eq!(focus_problems(text, limits(path)), Vec::<String>::new());
     }
 
     /// Changes land in the next release's draft, so a second file ahead of the workspace version is a draft

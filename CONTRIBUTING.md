@@ -325,7 +325,11 @@ When you draft:
 - Keep the highlights in step as the release grows, so they still sum up the whole release.
 - Size each bullet to its change. A headline change gets a full bullet. A small fix or a cosmetic change gets one sentence, or a clause in the bullet it belongs to. Before you add a bullet, look for one about the same work and extend it.
 - Leave out how it was built and what a user does not notice: internal names, algorithms, every edge case, and the reasoning behind a fix. The docs link carries the details.
-- Write in the voice of [`docs/AGENTS.md`](docs/AGENTS.md): no em dashes, semicolons, or contractions outside code.
+- Keep each bullet to one to three short sentences. The bold lead-in names what changed, usually as a sentence with the docs link in it, such as "**[Hooks](https://caudra.ai/docs/hooks/) run a prompt or handler** on a schedule." The sentences after it list what a user can do, not why it matters.
+- Group bullets under `###` headings by product area, such as Caudra Serve, Agents and tools, or Changed defaults, rather than by kind of change.
+- Write in the voice of [`docs/AGENTS.md`](docs/AGENTS.md): no em dashes, semicolons, or contractions outside code. Agents load the `pstack/unslop` skill and apply it to every line before committing.
+- Use [`0.3.0-preview.1.md`](release-notes/0.3.0-preview.1.md) as the model for length and tone.
+- Before the release, reread the whole file as someone updating would. Merge bullets about the same work, cut what no longer applies, and check that the highlights still sum up the release.
 
 Every file follows the same format:
 
@@ -335,7 +339,7 @@ Every file follows the same format:
 4. Start each bullet with a bold lead-in that names the change.
 5. Leave out install and update steps. The pipeline adds a "New to Caudra?" section with the [Quick Start](https://caudra.ai/docs/quick-start/), and an "Updating from" section that names the previous release and the update command for its channel.
 
-The Rust tests also hold every file to these limits: at most 8 highlights of up to 35 words each, bullets of up to 180 words, and 3,000 words for the whole release. The test names each bullet over a limit.
+The Rust tests also hold every file to at most 8 highlights of up to 35 words each. From `0.3.0-preview.1` on, a bullet may have up to 80 words and the whole release up to 2,000. Older files keep the limits they shipped under: bullets of up to 180 words and 3,000 words for the release. These limits only catch bloat. Notes that follow the guidance above stay well under them. The test names each line over a limit.
 
 The pipeline reads the file from the tagged commit and adds a status line. GitHub shows the title, tag and commit beside the notes, so the notes do not repeat them. Missing notes, unresolved placeholders, and notes that break these rules stop validation, and the Rust tests check every file in `release-notes/` the same way. The same content is used for draft creation and publication, so manual draft edits are not the authoring workflow.
 
