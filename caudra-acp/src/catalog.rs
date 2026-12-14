@@ -16,7 +16,7 @@ use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, parse_params};
 use crate::methods::{effort_levels, split_spec};
 use crate::outbound::{Caller, ConnectionId};
-use crate::server::{Incoming, Queued, Server};
+use crate::server::{Discovery, Incoming, Queued, Server, discover_models};
 
 pub(crate) const MODELS_LIST: &str = "_caudra/models/list";
 pub(crate) const MODELS_CHANGED: &str = "_caudra/models/changed";
@@ -98,13 +98,23 @@ impl ModelCatalog {
 /// them walks every provider's catalog and credentials, so
 /// it runs off the server's loop: from the start in a process that serves
 /// clients, else once the first client needs them. What discovery finds
-/// before then follows the models read.
+/// before then follows the models read. A change to the providers a hub
+/// lends starts a new listing, which replaces what the earlier one listed.
 #[derive(Default)]
 pub(crate) struct ModelSpecs {
     specs: Vec<String>,
     reading: Reading,
     waiting: Vec<Queued>,
+    discovery: Discovery,
+    listing: Listing,
+    /// What discovery found in the current listing, which its read settles with.
+    found: Vec<String>,
 }
+
+/// One listing of the models. What an earlier one reads or discovers once a
+/// later one started is dropped.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Listing(u64);
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Reading {
@@ -115,6 +125,13 @@ enum Reading {
 }
 
 impl ModelSpecs {
+    pub(crate) fn new(discovery: Discovery) -> Self {
+        Self {
+            discovery,
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set(&mut self, specs: Vec<String>) {
         self.specs = specs;
@@ -129,8 +146,17 @@ impl ModelSpecs {
         self.reading == Reading::Done
     }
 
-    /// Whether `batch` added a model.
+    pub(crate) fn discovers(&self) -> bool {
+        self.discovery == Discovery::Live
+    }
+
+    pub(crate) fn listing(&self) -> Listing {
+        self.listing
+    }
+
+    /// Whether `batch`, found in the current listing, added a model.
     pub(crate) fn merge(&mut self, batch: Vec<String>) -> bool {
+        merge(&mut self.found, batch.iter().cloned());
         merge(&mut self.specs, batch)
     }
 
@@ -150,22 +176,37 @@ impl ModelSpecs {
         mem::take(&mut self.waiting)
     }
 
-    /// Whether a read starts now, as none has yet.
-    fn begin_read(&mut self) -> bool {
-        let unread = self.reading == Reading::Unread;
-        if unread {
+    /// The listing a read starts for now, none when one ran already.
+    fn begin_read(&mut self) -> Option<Listing> {
+        (self.reading == Reading::Unread).then(|| {
             self.reading = Reading::Running;
-        }
-        unread
+            self.listing
+        })
     }
 
-    /// Takes `read` ahead of what discovery found meanwhile, handing back
-    /// the messages that waited for it.
-    fn settle(&mut self, mut read: Vec<String>) -> Vec<Queued> {
-        merge(&mut read, mem::take(&mut self.specs));
+    /// Starts a listing in place of the current one, answering it when a
+    /// read must run for it, as one did for the current. With none yet, the
+    /// first read lists what is there by then.
+    fn relist(&mut self) -> Option<Listing> {
+        if self.reading == Reading::Unread {
+            return None;
+        }
+        self.listing = Listing(self.listing.0 + 1);
+        self.found.clear();
+        Some(self.listing)
+    }
+
+    /// Takes `read` ahead of what discovery found meanwhile, in place of what
+    /// an earlier listing listed, handing back the messages that waited for
+    /// it. A read of an earlier listing settles nothing.
+    fn settle(&mut self, listing: Listing, mut read: Vec<String>) -> Option<Vec<Queued>> {
+        if listing != self.listing {
+            return None;
+        }
+        merge(&mut read, self.found.iter().cloned());
         self.specs = read;
         self.reading = Reading::Done;
-        self.take_waiting()
+        Some(self.take_waiting())
     }
 }
 
@@ -202,24 +243,62 @@ impl CatalogModel {
 impl Server {
     /// Reads the models off the loop, unless a read ran already.
     pub(crate) fn read_models(&mut self) {
-        if !self.model_specs.begin_read() {
-            return;
+        if let Some(listing) = self.model_specs.begin_read() {
+            self.spawn_read(listing);
         }
+    }
+
+    /// Lists the models again, as the providers a hub lends changed: a
+    /// provider that came brings its models, and one that went takes its
+    /// own along once the read lands. Until then the earlier list stands.
+    pub(crate) fn relist_models(&mut self) {
+        let Some(listing) = self.model_specs.relist() else {
+            return;
+        };
+        if self.model_specs.discovers() {
+            discover_models(
+                Arc::clone(&self.params.model_policy),
+                self.events.clone(),
+                listing,
+            );
+        }
+        self.spawn_read(listing);
+    }
+
+    fn spawn_read(&self, listing: Listing) {
         let provider_accounts = Arc::clone(&self.params.provider_accounts);
         let events = self.events.clone();
         smol::spawn(async move {
             let specs = smol::unblock(move || provider_accounts.model_specs()).await;
             if let Some(events) = events.upgrade() {
-                let _ = events.send(Incoming::ModelsRead(specs));
+                let _ = events.send(Incoming::ModelsRead(listing, specs));
             }
         })
         .detach();
     }
 
     /// Takes the models read, then handles in order what waited for them.
-    pub(crate) fn settle_models(&mut self, read: Vec<String>) {
-        for queued in self.model_specs.settle(read) {
+    /// A list read again that changed is announced as discovery's is.
+    pub(crate) fn settle_models(&mut self, listing: Listing, read: Vec<String>) {
+        let listed = self
+            .model_specs
+            .is_read()
+            .then(|| self.model_specs.get().to_vec());
+        let Some(waiting) = self.model_specs.settle(listing, read) else {
+            return;
+        };
+        if listed.is_some_and(|listed| listed != self.model_specs.get()) {
+            self.announce_models();
+        }
+        for queued in waiting {
             self.handle_message(queued.from, queued.message);
+        }
+    }
+
+    /// Takes what discovery found in `listing`, unless a later listing started.
+    pub(crate) fn follow_discovery(&mut self, listing: Listing, batch: Vec<String>) {
+        if listing == self.model_specs.listing() {
+            self.refresh_models(batch);
         }
     }
 
@@ -325,6 +404,7 @@ mod tests {
     use caudra_storage::model::toggle_favorite;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::dispatch::INITIALIZE;
@@ -494,10 +574,75 @@ mod tests {
         assert!(specs.merge(vec![DISCOVERED_SPEC.to_owned(), OFFLINE_SPEC.to_owned()]));
         assert!(!specs.merge(vec![DISCOVERED_SPEC.to_owned()]));
         assert!(!specs.is_read());
-        specs.settle(vec![OFFLINE_SPEC.to_owned()]);
+        specs.settle(Listing::default(), vec![OFFLINE_SPEC.to_owned()]);
 
         assert!(specs.is_read());
         assert_eq!(specs.get(), [OFFLINE_SPEC, DISCOVERED_SPEC]);
+    }
+
+    /// A read that lands after a later listing started cannot put back what
+    /// that listing no longer lists.
+    #[test]
+    fn a_read_of_an_earlier_listing_settles_nothing() {
+        let mut specs = ModelSpecs::default();
+        specs.set(vec![OFFLINE_SPEC.to_owned()]);
+        let earlier = specs.listing();
+        let later = specs.relist().unwrap();
+
+        assert!(
+            specs
+                .settle(earlier, vec![DISCOVERED_SPEC.to_owned()])
+                .is_none()
+        );
+        assert!(specs.settle(later, vec![OFFLINE_SPEC.to_owned()]).is_some());
+        assert_eq!(specs.get(), [OFFLINE_SPEC]);
+    }
+
+    fn option_values(update: &Value) -> Vec<&str> {
+        update["params"]["update"]["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["options"].as_array().into_iter().flatten())
+            .filter_map(|option| option["value"].as_str())
+            .collect()
+    }
+
+    /// The providers a hub lends changed, so the models are listed again in
+    /// place of what was listed, and each session and client hears of it.
+    #[test_case(&[OFFLINE_SPEC], &[OFFLINE_SPEC, DISCOVERED_SPEC], true ; "a_lent_provider_appears")]
+    #[test_case(&[OFFLINE_SPEC, DISCOVERED_SPEC], &[OFFLINE_SPEC], false ; "a_withdrawn_provider_leaves")]
+    fn a_change_to_the_lent_providers_lists_the_models_again(
+        before: &[&str],
+        after: &[&str],
+        listed: bool,
+    ) {
+        let mut test = TestServer::with_session();
+        test.server
+            .refresh_models(before.iter().map(|spec| (*spec).to_owned()).collect());
+        while test.frames.try_recv().is_ok() {}
+        test.provider_accounts.list(after);
+
+        assert!(
+            test.server
+                .handle_incoming(Incoming::ProvidersChanged)
+                .is_continue()
+        );
+        test.settle_next();
+
+        let update = test.next_message();
+        assert_eq!(
+            option_values(&update).contains(&DISCOVERED_SPEC),
+            listed,
+            "{update}"
+        );
+        let changed = test.next_message();
+        assert_eq!(changed["method"], MODELS_CHANGED);
+        assert_eq!(
+            ids(&changed["params"]).contains(&DISCOVERED_SPEC),
+            listed,
+            "{changed}"
+        );
     }
 
     #[test]

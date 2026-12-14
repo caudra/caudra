@@ -32,6 +32,7 @@ use caudra_agent::{AgentMode, StoredSession};
 use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy};
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
+use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_storage::StateDir;
 use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef};
 use caudra_storage::sessions::{OpenSession, SessionLease};
@@ -45,7 +46,7 @@ use tracing::{debug, error, info, warn};
 use crate::activity::ActivitySink;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::auth::AuthOutcome;
-use crate::catalog::ModelSpecs;
+use crate::catalog::{Listing, ModelSpecs};
 use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
@@ -159,8 +160,12 @@ pub(crate) enum Incoming {
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
-    /// The models the provider accounts offer, read off the loop.
-    ModelsRead(Vec<String>),
+    /// What the host's own discovery found in a listing.
+    Discovered(Listing, Vec<String>),
+    /// The models the provider accounts offer, read off the loop for a listing.
+    ModelsRead(Listing, Vec<String>),
+    /// The providers a hub defines or the provider accounts it lends changed.
+    ProvidersChanged,
     /// The favorite models as storage holds them now.
     Favorites(Vec<String>),
     /// The agent moved the session's conversation onto another model.
@@ -527,9 +532,10 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
 /// Whether the server lists models from the start, reading the provider accounts'
 /// models and listing them over the wire in the background.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Discovery {
     Live,
+    #[default]
     Off,
 }
 
@@ -548,8 +554,14 @@ pub(crate) async fn serve_on(
         Outbound::connection(connection, STDIO_BUDGET_BYTES, UNLIMITED_LINE_BYTES);
     let writer = spawn_writer(connection, frames, output, events.downgrade());
     let reader = smol::spawn(read_from(connection, input, events.clone()));
-    let mut server = Server::new(params, storage, events.downgrade(), Hosting::Single);
-    server.list_models_now(discovery);
+    let mut server = Server::new(
+        params,
+        storage,
+        events.downgrade(),
+        Hosting::Single,
+        discovery,
+    );
+    server.list_models_now();
     server.connections.insert(
         connection,
         Connection {
@@ -764,8 +776,9 @@ impl AcpHost {
             storage,
             events.downgrade(),
             Hosting::Shared { budget },
+            discovery,
         );
-        server.list_models_now(discovery);
+        server.list_models_now();
         server.stop_within = stop_within;
         server.activity = activity;
         server.ownership = ownership;
@@ -1087,13 +1100,17 @@ fn shutdown_result(failures: &[FailedRuntime]) -> color_eyre::Result<()> {
 /// in the background. Each batch leaves the moment it lands: the slowest source
 /// is a provider model listing, and a provider the client could already pick from
 /// should not wait behind it.
-fn discover_models(policy: Arc<ModelPolicy>, events: WeakSender<Incoming>) {
+pub(crate) fn discover_models(
+    policy: Arc<ModelPolicy>,
+    events: WeakSender<Incoming>,
+    listing: Listing,
+) {
     smol::spawn(async move {
         fetch_all_models(
             &policy,
             |batch| {
                 if let Some(events) = events.upgrade() {
-                    let _ = events.send(Incoming::Models(batch.models));
+                    let _ = events.send(Incoming::Discovered(listing, batch.models));
                 }
             },
             None,
@@ -1111,6 +1128,16 @@ pub(crate) fn follow_library(events: WeakSender<Incoming>) -> LibraryListener {
             let _ = events.send(Incoming::LibraryChanged(changed.clone()));
         }
     })
+}
+
+/// Hands the loop `events` reaches each change to the providers a hub lends,
+/// while the returned task runs.
+fn follow_providers(events: WeakSender<Incoming>) -> Task<()> {
+    smol::spawn(follow_hub_providers(move || {
+        events
+            .upgrade()
+            .is_some_and(|events| events.send(Incoming::ProvidersChanged).is_ok())
+    }))
 }
 
 /// MCP servers connect after the session opens, and their prompts become
@@ -1139,12 +1166,13 @@ impl Server {
         storage: StateDir,
         events: WeakSender<Incoming>,
         hosting: Hosting,
+        discovery: Discovery,
     ) -> Self {
         let server = Self {
             connections: HashMap::new(),
             hosting,
             ownership: SessionOwnership::Spawned,
-            model_specs: ModelSpecs::default(),
+            model_specs: ModelSpecs::new(discovery),
             favorites: Vec::new(),
             default_model: params.model.clone(),
             params: Arc::new(params),
@@ -1173,6 +1201,7 @@ impl Server {
     /// handed the storage writer, one still stopping included, to be on disk.
     async fn serve(mut self, inbox: Receiver<Incoming>) -> (Option<Stop>, Vec<FailedRuntime>) {
         let _library = follow_library(self.events.clone());
+        let _providers = follow_providers(self.events.clone());
         let mut stop = None;
         while let Ok(incoming) = inbox.recv_async().await {
             if let ControlFlow::Break(stopped) = self.handle_incoming(incoming) {
@@ -1208,9 +1237,13 @@ impl Server {
     /// A process that serves clients reads its models and lists them over
     /// the wire from the start, so both are usually done before the first
     /// client asks.
-    fn list_models_now(&mut self, discovery: Discovery) {
-        if discovery == Discovery::Live {
-            discover_models(Arc::clone(&self.params.model_policy), self.events.clone());
+    fn list_models_now(&mut self) {
+        if self.model_specs.discovers() {
+            discover_models(
+                Arc::clone(&self.params.model_policy),
+                self.events.clone(),
+                self.model_specs.listing(),
+            );
             self.read_models();
         }
     }
@@ -1354,7 +1387,9 @@ impl Server {
                 }
             },
             Incoming::Models(specs) => self.refresh_models(specs),
-            Incoming::ModelsRead(specs) => self.settle_models(specs),
+            Incoming::Discovered(listing, specs) => self.follow_discovery(listing, specs),
+            Incoming::ModelsRead(listing, specs) => self.settle_models(listing, specs),
+            Incoming::ProvidersChanged => self.relist_models(),
             Incoming::Favorites(favorites) => self.follow_favorites(favorites),
             Incoming::ModelRerouted { session, spec } => self.follow_reroute(&session, &spec),
             Incoming::CommandsChanged(session) => {
@@ -1722,9 +1757,14 @@ impl Server {
     /// default is looked at again.
     pub(crate) fn refresh_models(&mut self, batch: Vec<String>) {
         // Merged even with no session yet, since session/new builds its selector from this list.
-        if !self.model_specs.merge(batch) {
-            return;
+        if self.model_specs.merge(batch) {
+            self.announce_models();
         }
+    }
+
+    /// Tells each session and initialized client the models as listed now,
+    /// and looks at the default again.
+    pub(crate) fn announce_models(&mut self) {
         for slot in self.sessions.values_mut() {
             if let SessionSlot::Active(session) = slot {
                 session.announce_options(self.model_specs.get());

@@ -132,6 +132,7 @@ use caudra_lua::{
 use caudra_providers::Timeouts;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::provider::{Provider, fetch_all_models, from_model, unconfigured};
+use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_providers::provider_accounts::login_flow::{self, Subscription};
 use caudra_providers::provider_accounts::{Reroute, save_login};
 use caudra_providers::{AgentError, Message, Model, UserFailure};
@@ -2181,6 +2182,8 @@ pub(crate) struct EventLoop<'t> {
     host_workspaces: Option<Arc<dyn Workspaces>>,
     _model_fetch_task: smol::Task<()>,
     models_discovered: flume::Receiver<()>,
+    _providers_follow: smol::Task<()>,
+    providers_changed: flume::Receiver<()>,
     relocation: Option<PendingRelocation>,
     /// A relocation asked for, prepared once every tab is stored.
     relocating: Option<AskedRelocation>,
@@ -2319,6 +2322,7 @@ enum Wake {
     Retitled(Retitled),
     Caveats(AutopilotCaveats),
     Config(ConfigChange),
+    ProvidersChanged,
     Release(ReleaseRequest),
     RestoreHold(RestoreHoldRequest),
     RelocationReserved(Result<Vec<SessionTransition>, String>),
@@ -2446,6 +2450,15 @@ fn spawn_model_fetch(
         warn_tx,
         task,
     }
+}
+
+/// Tells the loop on `changed` each time the providers a hub lends change,
+/// while the returned task runs. Changes the loop has yet to take count as one.
+fn follow_providers(changed: flume::Sender<()>) -> smol::Task<()> {
+    smol::spawn(follow_hub_providers(move || {
+        let _ = changed.try_send(());
+        !changed.is_disconnected()
+    }))
 }
 
 /// The notes owed after an update open only on a start with nothing else on
@@ -2593,6 +2606,7 @@ impl<'t> EventLoop<'t> {
             home: None,
         }));
         let (discovered, models_discovered) = flume::bounded(1);
+        let (changed, providers_changed) = flume::bounded(1);
         let bg = spawn_model_fetch(
             Arc::clone(&model_policy),
             Arc::clone(&models_listed),
@@ -2769,6 +2783,8 @@ impl<'t> EventLoop<'t> {
             host_workspaces,
             _model_fetch_task: bg.task,
             models_discovered,
+            _providers_follow: follow_providers(changed),
+            providers_changed,
             relocation: None,
             relocating: None,
             relocation_reserving: None,
@@ -3057,6 +3073,11 @@ impl<'t> EventLoop<'t> {
             });
         }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
+        if !self.providers_changed.is_disconnected() {
+            sel = sel.recv(&self.providers_changed, |res| {
+                res.ok().map(|()| Wake::ProvidersChanged)
+            });
+        }
         sel = sel.recv(&self.ctx.restore_holds.received, |res| {
             res.ok().map(Wake::RestoreHold)
         });
@@ -3213,6 +3234,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Wake::Config(change) => self.apply_config_change(change),
+            Wake::ProvidersChanged => self.refresh_models(),
             Wake::Release(request) => self.hear_release(request),
             Wake::RestoreHold(RestoreHoldRequest::Hold { session, reply }) => {
                 self.hold_for_runtime_restore(session, reply);
@@ -8051,6 +8073,8 @@ mod tests {
             host_workspaces: None,
             _model_fetch_task: smol::spawn(async {}),
             models_discovered: flume::bounded(1).1,
+            _providers_follow: smol::spawn(async {}),
+            providers_changed: flume::bounded(1).1,
             relocation: None,
             relocating: None,
             relocation_reserving: None,

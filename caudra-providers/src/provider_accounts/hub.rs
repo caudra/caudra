@@ -24,6 +24,7 @@ use caudra_storage::provider_accounts::{
     ProviderAccountId, ProviderAccountName, StoredProviderAccountHealth, StoredSecret,
     list_provider_accounts, list_providers_with_accounts, load_provider_account,
 };
+use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -463,6 +464,31 @@ pub fn lent_key(class: ModelClass, name: &str, definition: &str) -> Option<Strin
 }
 
 static HUB_LEASES: RwLock<Option<Arc<dyn HubLeases>>> = RwLock::new(None);
+static PROVIDERS_CHANGED: Event = Event::new();
+
+/// Wakes every [`follow_hub_providers`]: the providers a hub defines
+/// or the provider accounts it lends changed, and their pools read them again.
+pub fn notify_hub_providers_changed() {
+    PROVIDERS_CHANGED.notify(usize::MAX);
+}
+
+/// Runs `changed` after each [`notify_hub_providers_changed`] from the call on,
+/// until it answers false. It listens again before running `changed`, so a
+/// change while that lists the models still wakes it.
+pub fn follow_hub_providers(
+    mut changed: impl FnMut() -> bool + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    let mut listener = PROVIDERS_CHANGED.listen();
+    async move {
+        loop {
+            listener.await;
+            listener = PROVIDERS_CHANGED.listen();
+            if !changed() {
+                return;
+            }
+        }
+    }
+}
 
 /// Makes `hub` the source of every hub provider account this process lists.
 pub fn install_hub_leases(hub: Arc<dyn HubLeases>) {
