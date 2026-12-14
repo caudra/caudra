@@ -95,6 +95,7 @@ use server::JoinHook;
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpProviderAccounts, check_credentials};
+pub use catalog::ListedModels;
 pub use changes::reported_edit_counts;
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use errors::{OBSERVING, still_stopping_notice};

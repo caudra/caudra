@@ -10,6 +10,7 @@ use caudra_storage::StateDir;
 use caudra_storage::model::{read_favorites, set_favorite};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use smol::Task;
 use tracing::warn;
 
 use crate::dispatch::ext_response;
@@ -100,6 +101,8 @@ impl ModelCatalog {
 /// clients, else once the first client needs them. What discovery finds
 /// before then follows the models read. A change to the providers a hub
 /// lends starts a new listing, which replaces what the earlier one listed.
+/// A host that discovers models itself runs one listing at a time: changes
+/// while one runs start a single listing once it ends.
 #[derive(Default)]
 pub(crate) struct ModelSpecs {
     specs: Vec<String>,
@@ -109,6 +112,21 @@ pub(crate) struct ModelSpecs {
     listing: Listing,
     /// What discovery found in the current listing, which its read settles with.
     found: Vec<String>,
+    /// How many of the current listing's read and discovery still run.
+    running: u8,
+    /// Whether the providers changed while a listing ran.
+    relist_asked: bool,
+    /// Hears each change to the providers a hub lends, while it runs.
+    follower: Option<Task<()>>,
+}
+
+/// What a front end that discovers the models itself tells its host of
+/// each of its listings, through [`crate::AcpHost::models_listed`].
+pub enum ListedModels {
+    /// A listing started, whose models replace the earlier listing's.
+    Started,
+    /// Models the listing that started last found.
+    Found(Vec<String>),
 }
 
 /// One listing of the models. What an earlier one reads or discovers once a
@@ -176,24 +194,55 @@ impl ModelSpecs {
         mem::take(&mut self.waiting)
     }
 
+    pub(crate) fn follow(&mut self, follower: Task<()>) {
+        self.follower = Some(follower);
+    }
+
     /// The listing a read starts for now, none when one ran already.
     fn begin_read(&mut self) -> Option<Listing> {
         (self.reading == Reading::Unread).then(|| {
             self.reading = Reading::Running;
+            self.running += 1;
             self.listing
         })
     }
 
+    /// The listing a discovery starts for now.
+    fn begin_discovery(&mut self) -> Listing {
+        self.running += 1;
+        self.listing
+    }
+
+    /// Takes the end of `listing`'s discovery, unless a later listing started.
+    fn end_discovery(&mut self, listing: Listing) {
+        if listing == self.listing {
+            self.running = self.running.saturating_sub(1);
+        }
+    }
+
     /// Starts a listing in place of the current one, answering it when a
     /// read must run for it, as one did for the current. With none yet, the
-    /// first read lists what is there by then.
+    /// first read lists what is there by then. A host that discovers models
+    /// itself only notes the change while a listing runs, for
+    /// [`ModelSpecs::take_relist`].
     fn relist(&mut self) -> Option<Listing> {
-        if self.reading == Reading::Unread {
+        if self.discovers() && self.running > 0 {
+            self.relist_asked = true;
             return None;
         }
         self.listing = Listing(self.listing.0 + 1);
         self.found.clear();
-        Some(self.listing)
+        self.running = 0;
+        (self.reading != Reading::Unread).then(|| {
+            self.running += 1;
+            self.listing
+        })
+    }
+
+    /// Whether a listing asked for while the last one ran starts now that
+    /// none runs.
+    fn take_relist(&mut self) -> bool {
+        self.running == 0 && mem::take(&mut self.relist_asked)
     }
 
     /// Takes `read` ahead of what discovery found meanwhile, in place of what
@@ -206,6 +255,7 @@ impl ModelSpecs {
         merge(&mut read, self.found.iter().cloned());
         self.specs = read;
         self.reading = Reading::Done;
+        self.running = self.running.saturating_sub(1);
         Some(self.take_waiting())
     }
 }
@@ -256,13 +306,31 @@ impl Server {
             return;
         };
         if self.model_specs.discovers() {
-            discover_models(
-                Arc::clone(&self.params.model_policy),
-                self.events.clone(),
-                listing,
-            );
+            self.start_discovery();
         }
         self.spawn_read(listing);
+    }
+
+    /// Starts discovery for the current listing.
+    pub(crate) fn start_discovery(&mut self) {
+        discover_models(
+            Arc::clone(&self.params.model_policy),
+            self.events.clone(),
+            self.model_specs.begin_discovery(),
+        );
+    }
+
+    /// Takes the end of `listing`'s discovery, then lists again if the
+    /// providers changed meanwhile.
+    pub(crate) fn end_discovery(&mut self, listing: Listing) {
+        self.model_specs.end_discovery(listing);
+        self.relist_if_asked();
+    }
+
+    fn relist_if_asked(&mut self) {
+        if self.model_specs.take_relist() {
+            self.relist_models();
+        }
     }
 
     fn spawn_read(&self, listing: Listing) {
@@ -293,6 +361,7 @@ impl Server {
         for queued in waiting {
             self.handle_message(queued.from, queued.message);
         }
+        self.relist_if_asked();
     }
 
     /// Takes what discovery found in `listing`, unless a later listing started.
@@ -596,6 +665,54 @@ mod tests {
         );
         assert!(specs.settle(later, vec![OFFLINE_SPEC.to_owned()]).is_some());
         assert_eq!(specs.get(), [OFFLINE_SPEC]);
+    }
+
+    /// Changes heard while a listing reads and discovers start one more
+    /// listing, once both ended, instead of one each.
+    #[test]
+    fn changes_while_a_listing_runs_start_one_listing_once_it_ends() {
+        let mut specs = ModelSpecs::new(Discovery::Live);
+        let first = specs.begin_discovery();
+        assert_eq!(specs.begin_read(), Some(first));
+
+        for _ in 0..3 {
+            assert_eq!(specs.relist(), None);
+        }
+        specs.settle(first, vec![OFFLINE_SPEC.to_owned()]).unwrap();
+        assert!(!specs.take_relist());
+        specs.end_discovery(first);
+        assert!(specs.take_relist());
+        assert!(!specs.take_relist());
+
+        let second = specs.relist().unwrap();
+        assert_ne!(second, first);
+        specs.begin_discovery();
+        assert_eq!(specs.relist(), None);
+    }
+
+    /// The host of a front end that discovers models lists again as the
+    /// front end starts a listing: what that listing finds before the read
+    /// lands stays, and what the earlier one found goes.
+    #[test]
+    fn a_front_end_listing_replaces_what_its_earlier_one_found() {
+        let mut test = TestServer::with_session();
+        for listed in [
+            ListedModels::Found(vec![FAST_SPEC.to_owned()]),
+            ListedModels::Started,
+            ListedModels::Found(vec![DISCOVERED_SPEC.to_owned()]),
+        ] {
+            assert!(
+                test.server
+                    .handle_incoming(Incoming::Listed(listed))
+                    .is_continue()
+            );
+        }
+        test.settle_next();
+
+        assert_eq!(
+            test.server.model_specs.get(),
+            [OFFLINE_SPEC, DISCOVERED_SPEC]
+        );
     }
 
     fn option_values(update: &Value) -> Vec<&str> {

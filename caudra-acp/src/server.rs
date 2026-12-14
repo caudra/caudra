@@ -46,7 +46,7 @@ use tracing::{debug, error, info, warn};
 use crate::activity::ActivitySink;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::auth::AuthOutcome;
-use crate::catalog::{Listing, ModelSpecs};
+use crate::catalog::{ListedModels, Listing, ModelSpecs};
 use crate::claims::{
     Activity, Agreement, ClaimedRoot, ClaimedRoots, Claims, IdleClose, Left, SESSION_CLOSED_METHOD,
     Vacated, WorktreeClaim, asked_activity,
@@ -159,9 +159,12 @@ pub(crate) enum Incoming {
     Disconnected(ConnectionId),
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
-    Models(Vec<String>),
+    /// What the front end's discovery tells of its listings.
+    Listed(ListedModels),
     /// What the host's own discovery found in a listing.
     Discovered(Listing, Vec<String>),
+    /// The host's own discovery for a listing ended.
+    DiscoveryEnded(Listing),
     /// The models the provider accounts offer, read off the loop for a listing.
     ModelsRead(Listing, Vec<String>),
     /// The providers a hub defines or the provider accounts it lends changed.
@@ -723,8 +726,8 @@ impl AcpHost {
     /// Serves the sessions of a front end's tabs, each in a slot the tab opens with
     /// [`Open::Attach`], which clients see only while the tab publishes it. New sessions and
     /// forks open as tabs through `tabs`. Stored sessions cannot be opened, and it runs no model
-    /// discovery of its own: the front end hands it what its own discovery finds through
-    /// [`AcpHost::models_listed`].
+    /// discovery of its own: the front end hands it each listing its own discovery starts, and
+    /// what that finds, through [`AcpHost::models_listed`].
     pub fn for_tabs(
         params: AcpParams,
         storage: StateDir,
@@ -923,14 +926,14 @@ impl AcpHost {
         ForkRunner(self.events.downgrade())
     }
 
-    /// Where a process that discovers models itself tells the host what each
-    /// listing found, for its clients to pick from. Calls once the host
-    /// stopped do nothing.
-    pub fn models_listed(&self) -> impl Fn(Vec<String>) + Send + Sync + 'static {
+    /// Where a process that discovers models itself tells the host each
+    /// listing it starts and what that found, for its clients to pick from.
+    /// Calls once the host stopped do nothing.
+    pub fn models_listed(&self) -> impl Fn(ListedModels) + Send + Sync + 'static {
         let events = self.events.downgrade();
-        move |specs| {
+        move |listed| {
             if let Some(events) = events.upgrade() {
-                let _ = events.send(Incoming::Models(specs));
+                let _ = events.send(Incoming::Listed(listed));
             }
         }
     }
@@ -1116,6 +1119,9 @@ pub(crate) fn discover_models(
             None,
         )
         .await;
+        if let Some(events) = events.upgrade() {
+            let _ = events.send(Incoming::DiscoveryEnded(listing));
+        }
     })
     .detach();
 }
@@ -1201,7 +1207,6 @@ impl Server {
     /// handed the storage writer, one still stopping included, to be on disk.
     async fn serve(mut self, inbox: Receiver<Incoming>) -> (Option<Stop>, Vec<FailedRuntime>) {
         let _library = follow_library(self.events.clone());
-        let _providers = follow_providers(self.events.clone());
         let mut stop = None;
         while let Ok(incoming) = inbox.recv_async().await {
             if let ControlFlow::Break(stopped) = self.handle_incoming(incoming) {
@@ -1236,14 +1241,13 @@ impl Server {
 
     /// A process that serves clients reads its models and lists them over
     /// the wire from the start, so both are usually done before the first
-    /// client asks.
+    /// client asks. It follows the providers a hub lends from before that
+    /// listing reads them, so no change in between goes unheard.
     fn list_models_now(&mut self) {
         if self.model_specs.discovers() {
-            discover_models(
-                Arc::clone(&self.params.model_policy),
-                self.events.clone(),
-                self.model_specs.listing(),
-            );
+            self.model_specs
+                .follow(follow_providers(self.events.clone()));
+            self.start_discovery();
             self.read_models();
         }
     }
@@ -1386,8 +1390,10 @@ impl Server {
                     self.disconnect(connection);
                 }
             },
-            Incoming::Models(specs) => self.refresh_models(specs),
+            Incoming::Listed(ListedModels::Started) => self.relist_models(),
+            Incoming::Listed(ListedModels::Found(specs)) => self.refresh_models(specs),
             Incoming::Discovered(listing, specs) => self.follow_discovery(listing, specs),
+            Incoming::DiscoveryEnded(listing) => self.end_discovery(listing),
             Incoming::ModelsRead(listing, specs) => self.settle_models(listing, specs),
             Incoming::ProvidersChanged => self.relist_models(),
             Incoming::Favorites(favorites) => self.follow_favorites(favorites),
