@@ -1,0 +1,5 @@
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.38 reaches the build only through typst's hayagriva and citationberg, which have no release on a patched quick-xml. They parse CSL styles and locales from the document being compiled, so the worst case is a slow or memory-heavy compile of a crafted local document. Drop this once typst moves to quick-xml >= 0.41." },
+  { id = "RUSTSEC-2026-0195", reason = "Same path as RUSTSEC-2026-0194: typst's citationberg on quick-xml 0.38, reading CSL from the compiled document only." },
+]
