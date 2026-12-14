@@ -19,7 +19,7 @@ The `--from` label names the sender, `script` by default. Recipients see the mes
 
 The [message history](/docs/messaging/#message-history) records script messages like any other. A topic message that no live session receives is still available for catch-up, so a session that subscribes later catches up on the newest one.
 
-Under the `auto` [inbound policy](/docs/messaging/#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. A message that only records an event, such as a heartbeat, can pass `--quiet` so that it goes to the message history and starts [no turn](/docs/messaging/#messages-that-need-nothing).
+Under the `auto` [inbound policy](/docs/messaging/#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`. A message that only records an event, such as a heartbeat, can pass `--quiet` so that it goes to the message history and starts [no turn](/docs/messaging/#quiet-messages).
 
 ### Notify the session that started a script
 

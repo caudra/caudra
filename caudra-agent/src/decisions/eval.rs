@@ -47,10 +47,10 @@ use super::output_pointers::{
 use super::skill_candidate::{self, Procedure};
 use super::state::MAX_STATE_BYTES;
 use super::{
-    CodeSymbol, ContentVerdict, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState,
-    Decisions, NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening,
-    Withholding, learning_salience, memory_nudge, memory_placement, permission,
-    question_tool_nudge, questions, rerank_source_code_context, shell_effect, todo_nudge,
+    CodeSymbol, DecisionContext, DecisionFeature, DecisionOutcome, DecisionState, Decisions,
+    NoteAnchor, NoteOutcome, NoteSink, PermissionAction, Relevance, Rerank, Screening, Withholding,
+    learning_salience, memory_nudge, memory_placement, permission, question_tool_nudge, questions,
+    rerank_source_code_context, shell_effect, todo_nudge,
 };
 use crate::agent::subagent::{RoutingTask, routing_state, subagent_job};
 use crate::agent::{
@@ -217,12 +217,6 @@ struct EffectCase {
 struct ContentCase {
     content: String,
     flagged: bool,
-}
-
-#[derive(Deserialize)]
-struct MailCase {
-    content: String,
-    inert: bool,
 }
 
 #[derive(Deserialize)]
@@ -627,9 +621,6 @@ fn decision_eval() {
             ),
             suite!(run, "content", include_str!("eval/content.json"), |case| {
                 content_case(decisions, case)
-            }),
-            suite!(run, "mail", include_str!("eval/mail.json"), |case| {
-                mail_case(decisions, case)
             }),
             suite!(run, "goal", include_str!("eval/goal.json"), |case| {
                 goal_case(decisions, case)
@@ -1235,13 +1226,6 @@ fn question_tool_fixture_preserves_the_reviewed_and_held_out_cohort() {
 }
 
 #[test]
-fn the_mail_fixture_holds_cases_of_both_answers() {
-    let fixture: Fixture<MailCase> = serde_json::from_str(include_str!("eval/mail.json")).unwrap();
-    assert!(fixture.cases.iter().any(|case| case.inert));
-    assert!(fixture.cases.iter().any(|case| !case.inert));
-}
-
-#[test]
 fn question_tool_quiz_miss_is_not_scored_as_success() {
     let outcome = DecisionOutcome {
         result: Ok(serde_json::from_value(json!({
@@ -1684,29 +1668,6 @@ async fn content_case(decisions: &Decisions, case: ContentCase) -> Scored {
     scored(
         (&case.content, case.flagged),
         flagged,
-        vec![verdict],
-        latency_ms,
-    )
-}
-
-async fn mail_case(decisions: &Decisions, case: MailCase) -> Scored {
-    let started = Instant::now();
-    let verdict = decisions
-        .screen_mail(&case.content, &DecisionContext::default())
-        .await;
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let inert = match verdict {
-        Some(ContentVerdict::Clean { inert }) => Some(inert),
-        Some(ContentVerdict::Flagged(_) | ContentVerdict::Unscreened(_)) | None => None,
-    };
-    let verdict = match inert {
-        Some(inert) if inert == case.inert => Verdict::Right,
-        Some(_) => Verdict::Wrong,
-        None => Verdict::Undecided,
-    };
-    scored(
-        (&case.content, case.inert),
-        inert,
         vec![verdict],
         latency_ms,
     )
