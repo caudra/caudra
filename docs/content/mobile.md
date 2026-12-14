@@ -148,7 +148,7 @@ Open **Usage** in **Settings** to see each provider account's quota windows, res
 
 ### Inbox
 
-**Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. **Review** on a commission that waits for approval opens **Commission details**, where you approve it or reject it with a reason. **Dismiss** removes one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
+**Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/web/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. **Review** on a commission that waits for approval opens **Commission details**, where you approve it or reject it with a reason. **Dismiss** removes one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
 
 **Show every commission** lists the hub's commissions, and **Show more** loads more of them. The **⋮** button on a commission opens **Commission details**. There, a commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason.
 
@@ -188,7 +188,7 @@ The server sends a notification when a session it runs, or a session of a [linke
 - Finishes its turn
 - Stops with an error
 
-The server also sends one when something new waits for your review in the hub's [inbox](/docs/messaging/#the-inbox-in-the-web-ui), such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. Tapping it opens the app's [inbox](#inbox).
+The server also sends one when something new waits for your review in the hub's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), such as a held message, a commission to approve, or group work that content screening paused. It names the agent or group, or how many items wait, and never the text. Tapping it opens the app's [inbox](#inbox).
 
 When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it. If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 

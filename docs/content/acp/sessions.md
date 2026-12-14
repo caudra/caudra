@@ -44,7 +44,7 @@ Plan mode in ACP uses the same state-directory plan files as the TUI and the SDK
 
 An observing connection is never asked a permission or a question. Caudra refuses its prompts, queue changes, cancels, setting changes, and answers with `invalid_request` and `data.kind: "observing"`. A `session/close` stops it observing, and a `session/load` attaches it as any other client. A session another process runs private fails with `data.kind: "private"`.
 
-While a session works on a [commission](/docs/messaging/#commissions), every update it sends carries `_meta.caudra.commission`, and a replay marks the updates it worked on the same way. Each claim, resume, release, revoke, or finish of a commission sends `_caudra/commission/span` with `sessionId`, `commission`, `attempt`, `kind`, and `atMs`. With `commission`, an observer gets only that commission's markers and the updates that carry it, and `spans` lists its markers. Without it, an observer sees the whole conversation.
+While a session works on a [commission](/docs/messaging/commissions/), every update it sends carries `_meta.caudra.commission`, and a replay marks the updates it worked on the same way. Each claim, resume, release, revoke, or finish of a commission sends `_caudra/commission/span` with `sessionId`, `commission`, `attempt`, `kind`, and `atMs`. With `commission`, an observer gets only that commission's markers and the updates that carry it, and `spans` lists its markers. Without it, an observer sees the whole conversation.
 
 ## Rewind, retry, and fork (experimental)
 

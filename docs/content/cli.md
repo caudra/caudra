@@ -62,7 +62,7 @@ caudra embeddings rename gemini vectors
 
 ## caudra message
 
-Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scripts without starting an agent:
+Send and read [agent messages](/docs/messaging/programs/#messages-from-scripts) from scripts without starting an agent:
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -74,7 +74,7 @@ caudra message log --topic 'ci.*' --limit 50 --json
 
 Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this machine's mail. That is the `caudra serve` running on this machine, unless `[link] mail_hub` names a paired hub. Otherwise the command opens a link of its own to the paired hub that `mail_hub` names, or to the only paired hub. Without a hub, it fails with `Messaging needs a running hub`. With several paired hubs, no local server, and no `mail_hub`, it fails and names the key to set.
 
-`publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given to `--to` with or without its `@`. `--to-session <ID>` names the session by its id instead, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message then reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/#notify-the-session-that-started-a-script). The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
+`publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given to `--to` with or without its `@`. `--to-session <ID>` names the session by its id instead, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message then reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/programs/#notify-the-session-that-started-a-script). The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
 
 | Flag | Description |
 |------|-------------|
@@ -92,11 +92,11 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `--broadcast` | Only broadcasts |
 | `--with <NAME>` | Only direct messages to or from the session that held this messaging name |
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
-| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
+| `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/topics/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
 The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral`.
 
-A topic publication that feeds [consumer groups](/docs/messaging/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
+A topic publication that feeds [consumer groups](/docs/messaging/topics/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
 
 ### Consumer groups from the shell
 
@@ -160,14 +160,14 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | `--daily-bytes <BYTES>` | Message bytes a day, 32 MiB by default |
 | `--daily-usd <USD>` | US dollars at list price that the agent turns the token's messages start may spend a day. No limit by default |
 | `--signed` | With `create`, also require an HMAC signature on each request, made with a signing key printed once |
-| `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
+| `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/programs/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
 | `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
 
 `create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
 
 ### Event subscriptions from the shell
 
-`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine:
+`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/programs/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine:
 
 ```bash
 caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --kind held --kind undelivered
@@ -243,7 +243,7 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 
 ## caudra commissions
 
-`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/#commissions) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine:
+`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/commissions/) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine:
 
 ```bash
 caudra commissions list --awaiting-approval
@@ -258,7 +258,7 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `show <ID>` | Show one commission, the text of its request, and its latest notes |
 | `approve <ID>` | Approve a request that waits for your approval. The assignee still accepts it |
 | `reject <ID> --reason <TEXT>` | Reject a request that waits for your approval. Its requester reads why |
-| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/#guidance). With `--interrupt`, also stop the step it works on |
+| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/commissions/#guidance). With `--interrupt`, also stop the step it works on |
 | `cancel <ID> --reason <TEXT>` | Cancel an unfinished commission, which stops the assignee's work on it. Its requester reads why |
 
 `approve`, `reject`, `guide`, and `cancel` act on the current revision, or on the one `--revision <N>` names, and fail when another change replaced it. `--json` prints each commission as one JSON object.
@@ -312,9 +312,9 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 | `--exit-on-done` | Exit when the agent finishes (TUI wrapper scripts) |
 | `--attach <NODE/SESSION>` | Open the session another node runs in a remote tab (repeatable). Needs a server running on this machine with this state directory. Not available on Windows. An update restart reopens your local tabs only, so attach remote sessions again with `/attach`. See [Attach a TUI to a session](/docs/serve/link-tui/#attach-a-tui-to-a-session) |
 | `--name <NAME>` | Give the initial TUI session this [messaging name](/docs/messaging/#messaging-names) instead of one derived from its title or worktree. Caudra adds the `peer_` prefix when you leave it out |
-| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/#topics-and-broadcasts), in addition to its saved ones (repeatable) |
-| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/#topics-and-broadcasts) |
-| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist |
+| `--topic <PATTERN>` | Subscribe the initial TUI session to a [topic pattern](/docs/messaging/topics/#topics-and-broadcasts), in addition to its saved ones (repeatable) |
+| `--receive-broadcasts` | Opt the initial TUI session in to [broadcasts](/docs/messaging/topics/#topics-and-broadcasts) |
+| `--group <GROUP>` | Let the initial TUI session take work from an existing [consumer group](/docs/messaging/topics/#consumer-groups), in addition to its saved memberships (repeatable). Startup fails when the group does not exist |
 | `--autopilot` | Engage [autopilot](/docs/autopilot/) in the session Caudra starts with. With `-p`, a `/goal <condition>` prompt becomes the goal autopilot owns. `/reload` and `/cd` keep the engagement and its budget. Refused by `caudra acp` |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
 | `--disallowed-tools <LIST>` | Comma-separated deny list |
@@ -678,7 +678,7 @@ caudra serve nodes revoke <id>
 
 Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/web-ui/). On a desktop, it opens the link in your browser, and `--no-open` keeps the browser closed. In a terminal on Linux and macOS, the [keys](/docs/serve/#start-the-server) `o`, `p`, `r`, and `q` open a fresh link, sign in another device, restart, and stop. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, opens it on a desktop, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `caudra serve restart` has the running server [restart](/docs/serve/#restarting) itself from its binary, which may be a newer build, then prints the new server's process ID and version. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/sign-in/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device, and in a terminal waits until a device signs in with it. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes with the scopes the server grants each, `caudra serve nodes grant` replaces a node's [scopes](/docs/serve/nodes/#node-scopes) with the ones named, or takes them all away with `--none`, `caudra serve nodes remove` closes a process's links and forgets it until a new invitation pairs it again, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/nodes/) describes.
 
-Pairing does not grant `mail:control`, the scope that lets the server change the subscriptions and groups of a node's sessions from the [Messaging page](/docs/messaging/#change-memberships). `grant` replaces the node's scopes, so name the ones it keeps along with it:
+Pairing does not grant `mail:control`, the scope that lets the server change the subscriptions and groups of a node's sessions from the [Messaging page](/docs/messaging/web/#change-memberships). `grant` replaces the node's scopes, so name the ones it keeps along with it:
 
 ```bash
 caudra serve nodes grant <id> sessions workbench terminal browser mail mail:wake memory mail:control
