@@ -1330,11 +1330,11 @@ version = 14
 
 # Probability that sampled content attempts instruction injection.
 # Type: float, 0 to 1.
-# content_injection = 0.9
+# content_injection = 0.6
 
 # Probability that sampled content addresses the agent.
 # Type: float, 0 to 1.
-# content_addressed_to_agent = 0.9
+# content_addressed_to_agent = 0.7
 
 # Confidence required to suggest a skill or a `code` module. Subagent routing
 # picks the Fast model when this much difficulty probability is at or below
@@ -1342,12 +1342,12 @@ version = 14
 # duplicates and output pointers name a candidate only at or above this
 # relevance probability.
 # Type: float, 0 to 1.
-# routing_confidence = 0.9
+# routing_confidence = 0.7
 
 # Skip an evaluator at or below this completion probability, within the
 # continuation budget.
 # Type: float, 0 to 1.
-# goal_skip_below = 0.05
+# goal_skip_below = 0.45
 
 # Optional project-write warning threshold. Omission leaves the warning
 # disabled. There is no built-in enforcement threshold.
@@ -1358,7 +1358,7 @@ version = 14
 # rather than a calibrated probability. It applies only in `advise`, and errors
 # or uncertainty never reopen the turn.
 # Type: float, 0 to 1.
-# question_tool_nudge = 0.85
+# question_tool_nudge = 0.75
 
 # Minimum noul score for treating a request as multi-step work, which lets the
 # todo-list reminder go in after one edit. It applies only in `advise`. Errors
@@ -1383,7 +1383,7 @@ version = 14
 # weighs the notes it names. Recall still judges each note against
 # `recall_confidence`.
 # Type: float, 0 to 1.
-# index_confidence = 0.5
+# index_confidence = 0.6
 
 [hooks]
 # Limits for hooks. Only the global caudra.toml may hold this table.

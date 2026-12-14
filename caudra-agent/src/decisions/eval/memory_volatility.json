@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 13, "wrong": 0, "undecided": 9, "p50_ms": 422, "p95_ms": 879},
-  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 13 right, 0 wrong; the 9 undecided all lean the labelled way below 0.9.",
+  "baseline": {"right": 20, "wrong": 0, "undecided": 2, "p50_ms": 175, "p95_ms": 180},
+  "baseline_note": "qwen3.8-27b-decision-2 at routing_confidence 0.9: 13 right, 0 wrong; the 9 undecided all lean the labelled way below 0.9. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 20 right, 0 wrong, 2 undecided.",
   "cases": [
     {"label": "unpushed_branch", "name": "login-fix-branch.md", "text": "# Login fix\nBranch fix-login holds commit 4f2a9c1, not pushed yet. Rebase onto main before opening the PR.", "volatile": true},
     {"label": "current_release", "name": "release-state.md", "text": "# Release state\nCurrent release is 0.3.0-preview.1. preview.2 ships after the memory work lands.", "volatile": true},

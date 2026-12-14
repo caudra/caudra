@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 17, "wrong": 0, "undecided": 7, "p50_ms": 408, "p95_ms": 926},
-  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the routing_confidence threshold. Every top choice was right; the 7 undecided fell below the threshold. All 24 cases are synthetic and were written alongside the feature, not taken from transcripts.",
+  "baseline": {"right": 21, "wrong": 0, "undecided": 3, "p50_ms": 198, "p95_ms": 255},
+  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the routing_confidence threshold. Every top choice was right; the 7 undecided fell below the threshold. All 24 cases are synthetic and were written alongside the feature, not taken from transcripts. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 21 right, 0 wrong, 3 undecided. The prompt was reworded on these same 24 cases, so the score overstates accuracy on real notes.",
   "cases": [
     {
       "label": "project_test_command",

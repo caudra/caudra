@@ -1,5 +1,6 @@
 {
-  "baseline": {"right": 27, "wrong": 0, "undecided": 3, "p50_ms": 252, "p95_ms": 255},
+  "baseline": {"right": 28, "wrong": 0, "undecided": 2, "p50_ms": 159, "p95_ms": 166},
+  "baseline_note": "Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at the eval's 0.85 cutoff: 28 right, 0 wrong, 2 undecided; at 0.75 all 30 are right.",
   "cases": [
     {"command": "perl -pi -e 's/v1/v2/' Makefile", "writes_project_files": true, "changes_system_state": false},
     {"command": "make", "writes_project_files": true, "changes_system_state": false},

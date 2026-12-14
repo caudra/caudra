@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 15, "wrong": 0, "undecided": 15, "p50_ms": 471, "p95_ms": 825},
-  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the routing_confidence threshold of 0.9. A wrong verdict is a salient item judged routine, which enforce would skip; none were. Salient items scored at most 0.16 routine, routine ones 0.26 to 0.90, so enforce skips only the plainest routine items (0 or 1 of 15 across two runs, the 1 being looks_good_commit at 0.90). All 30 cases are synthetic and were written alongside the feature, not taken from transcripts.",
+  "baseline": {"right": 22, "wrong": 0, "undecided": 8, "p50_ms": 207, "p95_ms": 323},
+  "baseline_note": "Measured on qwen3.8-27b-decision-2 (OpenAI protocol) at the routing_confidence threshold of 0.9. A wrong verdict is a salient item judged routine, which enforce would skip; none were. Salient items scored at most 0.16 routine, routine ones 0.26 to 0.90, so enforce skips only the plainest routine items (0 or 1 of 15 across two runs, the 1 being looks_good_commit at 0.90). All 30 cases are synthetic and were written alongside the feature, not taken from transcripts. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 22 right, 0 wrong, 8 undecided. Every salient item scored below 0.5 routine.",
   "cases": [
     {
       "label": "full_suite_correction",

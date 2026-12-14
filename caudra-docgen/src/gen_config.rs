@@ -965,7 +965,7 @@ fn write_decisions_section(out: &mut String) {
          mode, so the plan is approved through the plan menu, autopilot, or the client's mode \
          switch.\n\n\
          In `shadow`, the prediction leaves the reply unchanged. In `advise`, a score at or above \
-         `decisions.thresholds.question_tool_nudge` (default `0.85`) adds a normal system reminder \
+         `decisions.thresholds.question_tool_nudge` (default `0.75`) adds a normal system reminder \
          asking the assistant to use `question` for the outstanding answer. The original reply stays \
          in history. The reminder follows the `show_reminders` display preference and can occur at \
          most once per genuine user-input episode. Synthetic reminders, retries, and resume do not \
@@ -999,7 +999,7 @@ fn write_decisions_section(out: &mut String) {
          `compaction_retention` keeps the same number of tool results as without the engine, \
          choosing them by relevance, and never drops a result it could not otherwise drop. Advisory \
          features name a candidate only at or above `thresholds.routing_confidence` (default \
-         `0.9`).\n\n\
+         `0.7`).\n\n\
          When any request fails, is refused, times out, or is cancelled, or the decision service \
          changes while it runs, the feature behaves as if it were `off`. In `shadow`, requests are \
          sent and logged without effect. With `log = true`, an enforcing feature records \

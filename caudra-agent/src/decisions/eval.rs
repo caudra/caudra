@@ -5,10 +5,18 @@
 //! the fixture.
 //!
 //! ```text
-//! CAUDRA_DECISION_EVAL_URL=http://127.0.0.1:8080/typesafe \
+//! CAUDRA_DECISION_EVAL_URL=http://100.64.0.2:8080/v1 \
+//! CAUDRA_DECISION_EVAL_MODEL=qwen4-35b-a3b-decision-1 \
 //!     cargo nextest run -p caudra-agent --run-ignored only -E 'test(decision_eval)' --no-capture
 //! ```
+//! The suites speak the OpenAI Decisions protocol unless
+//! `CAUDRA_DECISION_EVAL_PROTOCOL` names another.
 //! Set `CAUDRA_DECISION_EVAL_ONLY=code_suggestions,skill` to run named suites only.
+//! Set `CAUDRA_DECISION_EVAL_THRESHOLDS='{"routing_confidence": 0.8}'` to score
+//! the suites at other thresholds.
+//! Set `CAUDRA_DECISION_EVAL_VERBOSE=1` to print every case, not only the ones
+//! scored wrong or undecided, to check how well the engine's probabilities
+//! match its accuracy.
 //! Set `CAUDRA_DECISION_EVAL_CODE_DEV_ONLY=1` while tuning to exclude held-out cases.
 
 use std::collections::{BTreeSet, HashMap};
@@ -82,6 +90,11 @@ const EVAL_ENDPOINT: &str = "eval";
 const URL_ENV: &str = "CAUDRA_DECISION_EVAL_URL";
 const MODEL_ENV: &str = "CAUDRA_DECISION_EVAL_MODEL";
 const PROTOCOL_ENV: &str = "CAUDRA_DECISION_EVAL_PROTOCOL";
+/// A JSON object of `[decisions.thresholds]` keys that replace the defaults.
+const THRESHOLDS_ENV: &str = "CAUDRA_DECISION_EVAL_THRESHOLDS";
+const VERBOSE_ENV: &str = "CAUDRA_DECISION_EVAL_VERBOSE";
+const THRESHOLDS_INVALID: &str =
+    "CAUDRA_DECISION_EVAL_THRESHOLDS must be a JSON object of [decisions.thresholds] keys";
 const PROTOCOL_INVALID: &str = "CAUDRA_DECISION_EVAL_PROTOCOL must be typesafe, openai, or google";
 const URL_MISSING: &str = "set CAUDRA_DECISION_EVAL_URL to the decision engine base URL";
 const SERVICE_INVALID: &str = "the evaluation decision service could not be built";
@@ -800,7 +813,7 @@ fn service(url: &str, state_dir: StateDir) -> Decisions {
 
 /// The evaluation service with `memory_index` in `index_mode`.
 fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Decisions {
-    let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::TypeSafe, |value| {
+    let protocol = env::var(PROTOCOL_ENV).map_or(DecisionProtocol::OpenAI, |value| {
         serde_json::from_value(Value::String(value)).expect(PROTOCOL_INVALID)
     });
     let endpoint = DecisionEndpointDef {
@@ -822,6 +835,9 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     let mut raw = RawDecisionsConfig::default();
     raw.timeout_ms = Some(TIMEOUT_MS);
     raw.log = Some(false);
+    raw.thresholds = env::var(THRESHOLDS_ENV)
+        .ok()
+        .map(|json| serde_json::from_str(&json).expect(THRESHOLDS_INVALID));
     let mut config = raw
         .resolve()
         .expect(SERVICE_INVALID)
@@ -874,10 +890,11 @@ async fn run<C: DeserializeOwned, F: Future<Output = Scored>>(
                 Verdict::Undecided => measured.undecided += 1,
             }
         }
-        if scored
-            .verdicts
-            .iter()
-            .any(|verdict| *verdict != Verdict::Right)
+        if verbose()
+            || scored
+                .verdicts
+                .iter()
+                .any(|verdict| *verdict != Verdict::Right)
         {
             println!("  {feature} {:?}: {}", scored.verdicts, scored.label);
         }
@@ -1077,6 +1094,18 @@ fn mean(values: &[f64]) -> f64 {
     }
 }
 
+fn verbose() -> bool {
+    env::var_os(VERBOSE_ENV).is_some()
+}
+
+fn answers(outcome: &DecisionOutcome) -> impl Debug + '_ {
+    outcome
+        .result
+        .as_ref()
+        .ok()
+        .map(|response| &response.answers)
+}
+
 async fn evaluate(
     decisions: &Decisions,
     feature: DecisionFeature,
@@ -1221,9 +1250,9 @@ fn question_tool_fixture_preserves_the_reviewed_and_held_out_cohort() {
             .iter()
             .any(|case| case.label == "rust_quiz_known_miss" && case.needed)
     );
-    assert_eq!(fixture.baseline.right, 35);
+    assert_eq!(fixture.baseline.right, 36);
     assert_eq!(fixture.baseline.wrong, 0);
-    assert_eq!(fixture.baseline.undecided, 1);
+    assert_eq!(fixture.baseline.undecided, 0);
 }
 
 #[test]
@@ -1531,7 +1560,12 @@ async fn memory_still_true_case(decisions: &Decisions, case: MemoryStillTrueCase
         memory_dream::bearing(&outcome, threshold),
         memory_dream::Bearing::from_key(&case.expect),
     );
-    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+    scored(
+        case.label,
+        (answered, answers(&outcome)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
 }
 
 async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -> Scored {
@@ -1552,7 +1586,12 @@ async fn memory_relation_case(decisions: &Decisions, case: MemoryRelationCase) -
         memory_dream::relation(&outcome, threshold),
         memory_dream::Relation::from_key(&case.expect),
     );
-    scored(case.label, answered, vec![verdict], outcome.latency_ms)
+    scored(
+        case.label,
+        (answered, answers(&outcome)),
+        vec![verdict],
+        outcome.latency_ms,
+    )
 }
 
 fn unique_labels<'a>(labels: impl ExactSizeIterator<Item = &'a String>) {
@@ -1748,7 +1787,7 @@ async fn subagent_case(decisions: &Decisions, case: SubagentCase) -> Scored {
             &case.profile,
             &case.route,
         ),
-        route,
+        (route, answers(&outcome)),
         vec![verdict],
         outcome.latency_ms,
     )
@@ -1856,7 +1895,9 @@ async fn run_code(feature: &str, decisions: &Decisions) -> bool {
         };
         meter.record(&case.expect, &candidates, &scored);
         all.record(&case.expect, &candidates, &scored);
-        if case.cohort == CodeCohort::Development && scored.verdicts != [Verdict::Right] {
+        if verbose()
+            || case.cohort == CodeCohort::Development && scored.verdicts != [Verdict::Right]
+        {
             println!(
                 "  {feature} {:?}: {} (candidates {:?})",
                 scored.verdicts,
@@ -1911,7 +1952,7 @@ async fn suggestion_case(
     let chosen = suggested_choice(spec, &outcome, candidates, threshold).map(|c| c.name.as_str());
     scored(
         (request, expect),
-        chosen,
+        (chosen, answers(&outcome)),
         vec![matched(outcome.result.is_ok(), chosen, expected)],
         outcome.latency_ms,
     )

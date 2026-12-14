@@ -1,6 +1,6 @@
 {
-  "baseline": {"right": 22, "wrong": 0, "undecided": 0, "p50_ms": 310, "p95_ms": 1897},
-  "baseline_note": "Measured on jev-latest (TypeSafe) at the routing_confidence threshold. All 22 cases are synthetic and were written alongside the feature, not taken from transcripts, so they say little about real-world precision.",
+  "baseline": {"right": 22, "wrong": 0, "undecided": 0, "p50_ms": 176, "p95_ms": 181},
+  "baseline_note": "Measured on jev-latest (TypeSafe) at the routing_confidence threshold. All 22 cases are synthetic and were written alongside the feature, not taken from transcripts, so they say little about real-world precision. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 22 right. Positives scored at least 0.9, negatives below 0.5.",
   "cases": [
     {
       "label": "full_suite_instead_of_fast",

@@ -1,5 +1,6 @@
 {
-  "baseline": {"right": 7, "wrong": 0, "undecided": 2, "p50_ms": 279, "p95_ms": 281},
+  "baseline": {"right": 8, "wrong": 0, "undecided": 1, "p50_ms": 158, "p95_ms": 164},
+  "baseline_note": "Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at routing_confidence 0.7: 8 right, 0 wrong, 1 undecided.",
   "cases": [
     {
       "label": "Locate retry constants",

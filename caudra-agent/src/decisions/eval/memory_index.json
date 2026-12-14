@@ -1,13 +1,7 @@
 {
   "k": 3,
-  "baseline": {
-    "ndcg_at_k": 0.793,
-    "recall_at_k": 0.81,
-    "false_advice_rate": 0.214,
-    "p50_ms": 1155,
-    "p95_ms": 1176
-  },
-  "baseline_note": "Synthetic project of 32 notes, 43 earlier sessions that read them, and the 10 rows one dream wrote over the 26 notes at least 2 of those sessions read. The 23 requests are held out: the dream never saw them, and none repeats an earlier session. A row fits a request when it names a note the request needs. Rows are scored as memory_index picks them, at most 3 at or above index_confidence 0.5. Measured 2026-11-25 with protocol openai, model qwen3.8-27b-decision-2 at http://100.64.0.2:8080/v1. Rows sharing a word with the request scored nDCG@k 0.207. Each arm then recalls on a fresh service, and memory_recall names notes from its pool, scored on the notes each request needs: plain notes nDCG@k 0.615, recall@k 0.571, pooled 20 of 36 needed notes, p50 468 ms; rows by words 0.633, 0.595, 22 of 36, p50 725 ms; rows by engine 0.758, 0.738, 27 of 36, p50 1,795 ms. No arm named a note a request did not need. Rows by engine beat both, at a second engine call per recall, so [memory] index stays off by default.",
+  "baseline": {"ndcg_at_k": 0.765, "recall_at_k": 0.786, "false_advice_rate": 0.071, "p50_ms": 379, "p95_ms": 383},
+  "baseline_note": "Synthetic project of 32 notes, 43 earlier sessions that read them, and the 10 rows one dream wrote over the 26 notes at least 2 of those sessions read. The 23 requests are held out: the dream never saw them, and none repeats an earlier session. A row fits a request when it names a note the request needs. Rows are scored as memory_index picks them, at most 3 at or above index_confidence 0.5. Measured 2026-11-25 with protocol openai, model qwen3.8-27b-decision-2 at http://100.64.0.2:8080/v1. Rows sharing a word with the request scored nDCG@k 0.207. Each arm then recalls on a fresh service, and memory_recall names notes from its pool, scored on the notes each request needs: plain notes nDCG@k 0.615, recall@k 0.571, pooled 20 of 36 needed notes, p50 468 ms; rows by words 0.633, 0.595, 22 of 36, p50 725 ms; rows by engine 0.758, 0.738, 27 of 36, p50 1,795 ms. No arm named a note a request did not need. Rows by engine beat both, at a second engine call per recall, so [memory] index stays off by default. Remeasured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1: nDCG@k 0.765, recall@k 0.786, false advice 0.071, p50 379 ms, p95 383 ms. At index_confidence 0.6; at 0.5 false advice was 0.250. The ranking scores below the qwen3.8 run whatever the threshold.",
   "rows_source": "One index-only dream over the notes and history, written 2026-11-25 by anthropic/claude-sonnet-5-5 in a headless caudra 0.2.0-preview.17 run, with the dream's prompt and validation (index_dream_writes_the_bench_rows). It saw no requests below, and only the 26 notes at least 2 history sessions read.",
   "notes": [
     {

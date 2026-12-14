@@ -42,13 +42,14 @@ const DEFAULT_RERANK_TIMEOUT_MS: u64 = 10_000;
 const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_LOG_RETENTION_DAYS: u32 = 90;
 const DEFAULT_FLAG_THRESHOLD: f64 = 0.85;
-const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.9;
-const DEFAULT_GOAL_SKIP_BELOW: f64 = 0.05;
-const DEFAULT_QUESTION_TOOL_NUDGE: f64 = 0.85;
+const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.7;
+const DEFAULT_INJECTION_THRESHOLD: f64 = 0.6;
+const DEFAULT_GOAL_SKIP_BELOW: f64 = 0.45;
+const DEFAULT_QUESTION_TOOL_NUDGE: f64 = 0.75;
 const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
-const DEFAULT_INDEX_CONFIDENCE: f64 = 0.5;
+const DEFAULT_INDEX_CONFIDENCE: f64 = 0.6;
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
@@ -462,7 +463,7 @@ impl Default for DecisionThresholds {
         Self {
             permission_flag: DEFAULT_FLAG_THRESHOLD,
             auto_flag: DEFAULT_FLAG_THRESHOLD,
-            content_injection: DEFAULT_CONFIDENCE_THRESHOLD,
+            content_injection: DEFAULT_INJECTION_THRESHOLD,
             content_addressed_to_agent: DEFAULT_CONFIDENCE_THRESHOLD,
             routing_confidence: DEFAULT_CONFIDENCE_THRESHOLD,
             goal_skip_below: DEFAULT_GOAL_SKIP_BELOW,
@@ -503,7 +504,7 @@ impl DecisionThresholds {
         ConfigField {
             name: "content_injection",
             ty: "float",
-            default: ConfigValue::F64(DEFAULT_CONFIDENCE_THRESHOLD),
+            default: ConfigValue::F64(DEFAULT_INJECTION_THRESHOLD),
             min: Some(0),
             max: Some(1),
             env: None,

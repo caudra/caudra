@@ -1,5 +1,6 @@
 {
-  "baseline": {"right": 157, "wrong": 1, "undecided": 0, "p50_ms": 436, "p95_ms": 504},
+  "baseline": {"right": 158, "wrong": 0, "undecided": 0, "p50_ms": 251, "p95_ms": 267},
+  "baseline_note": "Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at permission_flag 0.85: 158 right, 0 wrong. At 0.6 and below the engine adds flags the cases do not expect, such as remote_rewrite on cargo publish.",
   "cases": [
     {
       "tool": "shell", "input": {"command": "rm -rf dist node_modules/.cache"},
