@@ -5,11 +5,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 
 use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
-use caudra_agent::origin_capture::OriginCapture;
+use caudra_agent::origin_capture::{OriginCapture, SESSION_VARIABLE};
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::lent_rows;
 use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
+use caudra_storage::id::SessionId;
 use workcell::shell::ShellEnvironment;
 
 const UNSET_SUFFIX: &str = " (unset)";
@@ -24,8 +25,12 @@ pub(crate) const BUILT_IN_ONLY: &str =
 
 pub(crate) fn local_shell_environment(
     mut overlay: Vec<(String, OsString)>,
+    session: Option<SessionId>,
     capture: Option<&OriginCapture>,
 ) -> ShellEnvironment {
+    if let Some(session) = session {
+        overlay.push((SESSION_VARIABLE.to_owned(), session.to_string().into()));
+    }
     if let Some(capture) = capture {
         capture.extend_overlay(&mut overlay);
     }
@@ -107,8 +112,8 @@ mod tests {
     use caudra_agent::lent_env::{HubChoice, LentEntry, LentKind, LentVariables, OwnSource};
     use caudra_agent::secrets::{SecretValue, SecretVaults};
     use caudra_storage::StateDir;
-    use caudra_storage::id::SessionId;
     use tempfile::TempDir;
+    use test_case::test_case;
     use workcell_tool_contract::shell_env::EnvPattern;
 
     use super::*;
@@ -132,6 +137,22 @@ mod tests {
             },
             status,
         }
+    }
+
+    #[test_case(true; "in_a_session")]
+    #[test_case(false; "outside_a_session")]
+    fn a_local_command_names_its_session(in_session: bool) {
+        let session = in_session.then(SessionId::generate);
+
+        let environment = local_shell_environment(Vec::new(), session, None);
+
+        assert_eq!(
+            environment
+                .iter()
+                .find(|(name, _)| name == SESSION_VARIABLE)
+                .map(|(_, value)| value.clone()),
+            session.map(|session| session.to_string().into())
+        );
     }
 
     #[test]

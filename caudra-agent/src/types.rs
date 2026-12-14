@@ -56,9 +56,9 @@ use crate::mcp::output::McpOutput;
 use crate::peers::commission::INTERRUPT_DOWNGRADED;
 use crate::peers::mail::RegisteredAgent;
 use crate::peers::{
-    AssignedWork, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD, STATUS_QUEUED,
-    STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt, TopicActivity,
-    handle_address, literal,
+    AssignedWork, OwnSession, PeerHistoryPage, PeerSummary, PublishReceipt, STATUS_HELD,
+    STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE, SendReceipt,
+    TopicActivity, handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
 use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
@@ -134,6 +134,9 @@ const PEER_ASLEEP_MANY: &str = "agents asleep";
 const PEER_ASLEEP_FIELD: &str = "asleep";
 const PEER_ASLEEP_STATE: &str = "asleep";
 const PEER_WAKES_NOTE: &str = "Mail to it queues at the hub and wakes it";
+const PEER_SELF_FIELD: &str = "self";
+const PEER_PROVISIONAL_FIELD: &str = "provisional";
+const PEER_SELF_NOTE: &str = "This session. Every shell command it runs gets `session` in `CAUDRA_SESSION_ID`, and a script it starts reaches it with `caudra message send --to-session \"$CAUDRA_SESSION_ID\"`, also after a rename. Its inbound policy decides whether a script's message starts a turn or waits for the user's review.";
 const PEER_NAMED_FIELD: &str = "requester_name";
 const PEER_NAMED_LABEL: &str = "This session now answers to ";
 const PEER_NAMED_NOTE: &str = "This session held no messaging name, so the hub gave it this one. The outcome and reports reach it there";
@@ -1415,6 +1418,8 @@ pub enum PeerOutput {
         sessions: Vec<PeerSummary>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         asleep: Vec<RegisteredAgent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        own: Option<OwnSession>,
     },
     Sent {
         target: String,
@@ -1474,10 +1479,12 @@ impl PeerOutput {
 
     pub fn annotation(&self) -> String {
         match self {
-            Self::Sessions { sessions, asleep } if asleep.is_empty() => {
-                counted(sessions.len(), PEER_SESSION_NOUN)
-            }
-            Self::Sessions { sessions, asleep } => format!(
+            Self::Sessions {
+                sessions, asleep, ..
+            } if asleep.is_empty() => counted(sessions.len(), PEER_SESSION_NOUN),
+            Self::Sessions {
+                sessions, asleep, ..
+            } => format!(
                 "{}{CARD_ANNOTATION_SEPARATOR}{}",
                 counted(sessions.len(), PEER_SESSION_NOUN),
                 tally(asleep.len(), PEER_ASLEEP_ONE, PEER_ASLEEP_MANY)
@@ -1522,10 +1529,12 @@ impl PeerOutput {
 
     pub fn as_display_text(&self) -> String {
         match self {
-            Self::Sessions { sessions, asleep } if sessions.is_empty() && asleep.is_empty() => {
-                PEER_SESSIONS_EMPTY.into()
-            }
-            Self::Sessions { sessions, asleep } => sessions
+            Self::Sessions {
+                sessions, asleep, ..
+            } if sessions.is_empty() && asleep.is_empty() => PEER_SESSIONS_EMPTY.into(),
+            Self::Sessions {
+                sessions, asleep, ..
+            } => sessions
                 .iter()
                 .map(|peer| {
                     let state = if peer.blocked {
@@ -1756,13 +1765,20 @@ impl PeerOutput {
     /// What the model reads, and what a `code` snippet's `messaging` call receives.
     pub fn model_value(&self) -> Value {
         match self {
-            Self::Sessions { sessions, asleep } => {
+            Self::Sessions {
+                sessions,
+                asleep,
+                own,
+            } => {
                 let mut value = json!({
                     "sessions": sessions.iter().map(addressed).collect::<Vec<_>>(),
                 });
                 if !asleep.is_empty() {
                     value[PEER_ASLEEP_FIELD] =
                         json!(asleep.iter().map(asleep_view).collect::<Vec<_>>());
+                }
+                if let Some(own) = own {
+                    value[PEER_SELF_FIELD] = own_view(own);
                 }
                 value
             }
@@ -1856,6 +1872,20 @@ impl PeerOutput {
             }),
         }
     }
+}
+
+/// The listing session as its own agent reads it, with how a script it starts reaches it.
+fn own_view(own: &OwnSession) -> Value {
+    let mut value = json!({
+        "target": own.handle.as_deref().map(handle_address),
+        "session": own.session_id.to_string(),
+        "inbound": own.inbound,
+        "note": PEER_SELF_NOTE,
+    });
+    if own.provisional {
+        value[PEER_PROVISIONAL_FIELD] = json!(true);
+    }
+    value
 }
 
 /// An agent asleep as the model reads it: the target that reaches it and
@@ -2804,9 +2834,9 @@ impl ToolOutput {
             Self::Index(IndexOutput::Directory { listing, .. }) => listing.is_empty(),
             Self::Shell(output) => output.stdout.is_empty() && output.stderr.is_empty(),
             Self::Memory(output) => output.is_empty(),
-            Self::Peers(PeerOutput::Sessions { sessions, asleep }) => {
-                sessions.is_empty() && asleep.is_empty()
-            }
+            Self::Peers(PeerOutput::Sessions {
+                sessions, asleep, ..
+            }) => sessions.is_empty() && asleep.is_empty(),
             Self::Peers(PeerOutput::Topics { topics }) => topics.is_empty(),
             Self::Peers(PeerOutput::Work { work }) => work.is_empty(),
             Self::Peers(PeerOutput::Commissions { commissions }) => commissions.is_empty(),
@@ -5365,6 +5395,7 @@ mod tests {
                 .map(|_| peer_summary(Some(PEER_HANDLE)))
                 .collect(),
             asleep: Vec::new(),
+            own: None,
         })
     }
 
@@ -5438,6 +5469,7 @@ mod tests {
         let sessions = PeerOutput::Sessions {
             sessions: vec![peer_summary(handle)],
             asleep: Vec::new(),
+            own: None,
         };
         let publication = PeerOutput::Published {
             receipt: PublishReceipt {
@@ -5482,6 +5514,39 @@ mod tests {
         assert_eq!(sessions[0].handle, None);
         assert!(sessions[0].topics.is_empty());
         assert!(!sessions[0].broadcasts);
+    }
+
+    #[test_case(Some(PEER_HANDLE), false; "named")]
+    #[test_case(Some(PEER_HANDLE), true; "provisional")]
+    #[test_case(None, false; "unnamed")]
+    fn peer_discovery_tells_the_agent_how_a_script_reaches_its_own_session(
+        handle: Option<&str>,
+        provisional: bool,
+    ) {
+        let session = SessionId::generate();
+        let output = ToolOutput::Peers(PeerOutput::Sessions {
+            sessions: Vec::new(),
+            asleep: Vec::new(),
+            own: Some(OwnSession {
+                session_id: session,
+                handle: handle.map(str::to_owned),
+                inbound: InboundPolicy::Accept,
+                provisional,
+            }),
+        });
+
+        let model: Value = serde_json::from_str(&output.as_text()).unwrap();
+
+        let mut expected = json!({
+            "target": handle.map(handle_address),
+            "session": session.to_string(),
+            "inbound": "accept",
+            "note": PEER_SELF_NOTE,
+        });
+        if provisional {
+            expected[PEER_PROVISIONAL_FIELD] = json!(true);
+        }
+        assert_eq!(model[PEER_SELF_FIELD], expected);
     }
 
     #[test_case("queued", "queued", Some(PEER_RECEIPT_ACCEPTED); "queued")]
@@ -5818,6 +5883,7 @@ mod tests {
                 wakeable: false,
                 reason: Some(PEER_HOSTILE.into()),
             }],
+            own: None,
         }
     }
 

@@ -423,6 +423,20 @@ pub struct PeerSummary {
     pub groups: Vec<String>,
 }
 
+/// The session that lists its peers, as its own agent reads it, so a script the agent starts can
+/// address it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnSession {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub inbound: InboundPolicy,
+    /// The session answers to a name it may still give up, such as its worktree's before its
+    /// title gives it one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+}
+
 impl PeerSummary {
     /// The `@name` form `messaging.send` accepts, when the session has a name.
     pub fn handle_address(&self) -> Option<String> {
@@ -3066,6 +3080,16 @@ impl PeerSession {
     /// from the stored one in [`Self::controls`].
     pub fn handle(&self) -> Option<String> {
         lock(&self.0.state).claimed_handle()
+    }
+
+    pub fn own(&self) -> OwnSession {
+        let state = lock(&self.0.state);
+        OwnSession {
+            session_id: state.descriptor.session_id,
+            handle: state.claimed_handle(),
+            inbound: state.descriptor.inbound.clone(),
+            provisional: state.claim.as_ref().is_some_and(|claim| claim.provisional),
+        }
     }
 
     pub fn wakes_suppressed(&self) -> bool {

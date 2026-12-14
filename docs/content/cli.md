@@ -68,12 +68,13 @@ Send and read [agent messages](/docs/messaging/#messages-from-scripts) from scri
 caudra message publish --topic ci.failures "Build 1042 failed"
 caudra message broadcast --from release "v2.3.0 is tagged"
 caudra message send --to @ci-watcher < report.txt
+caudra message send --to-session "$CAUDRA_SESSION_ID" "Release build finished"
 caudra message log --topic 'ci.*' --limit 50 --json
 ```
 
 Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this machine's mail. That is the `caudra serve` running on this machine, unless `[link] mail_hub` names a paired hub. Otherwise the command opens a link of its own to the paired hub that `mail_hub` names, or to the only paired hub. Without a hub, it fails with `Messaging needs a running hub`. With several paired hubs, no local server, and no `mail_hub`, it fails and names the key to set.
 
-`publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given with or without its `@`. The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
+`publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given to `--to` with or without its `@`. `--to-session <ID>` names the session by its id instead, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message then reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/#notify-the-session-that-started-a-script). The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
 
 | Flag | Description |
 |------|-------------|
@@ -81,7 +82,7 @@ Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this mac
 | `--key <KEY>` | A [retry key](/docs/messaging/#retry-keys). Running the command again with the same key and message prints the first receipt instead of sending a second copy |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2, an invalid `--key` among them. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, a history that cannot record the message, or a `--key` already used for another message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2, an invalid `--key` among them. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, a session that is not live and saved no name, a history that cannot record the message, or a `--key` already used for another message.
 
 `log` prints recorded messages oldest first, the newest 20 by default:
 

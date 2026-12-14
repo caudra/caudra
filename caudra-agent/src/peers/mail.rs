@@ -364,6 +364,18 @@ pub enum MailCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
+    /// Sends `text` to the live session `session` under the name it holds
+    /// now, or, while it is not live, to the name it saved, which the client
+    /// reads from its own machine's sessions.
+    SendToSession {
+        from: String,
+        session: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_name: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     Publish {
         from: String,
         topic: String,
@@ -1676,6 +1688,7 @@ mod tests {
     #[test_case(published(None); "published")]
     #[test_case(published(Some(HOST)); "published_replay")]
     #[test_case(command(MailCommand::Send { from: SENDER_NAME.into(), to: format!("@{SENDER_NAME}"), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_send_keyed")]
+    #[test_case(command(MailCommand::SendToSession { from: SENDER_NAME.into(), session: SessionId::generate(), saved_name: Some(SENDER_NAME.into()), text: TEXT.into(), key: None }); "command_send_to_session")]
     #[test_case(command(MailCommand::Publish { from: SENDER_NAME.into(), topic: GROUP.into(), text: TEXT.into(), key: Some(REQUEST_KEY.into()) }); "command_publish_keyed")]
     #[test_case(command(MailCommand::Broadcast { from: SENDER_NAME.into(), text: TEXT.into(), key: None }); "command_broadcast")]
     #[test_case(MailFrame::Answer { id: 5, answer: Box::new(CommandAnswer::Receipt { receipt: PublishReceipt { message_id: MESSAGE_ID.into(), audience: PeerAudience::Broadcast, recipients: Vec::new(), skipped: 0, queued: Vec::new() }, replay: true }) }; "answer_replay")]

@@ -5453,6 +5453,21 @@ impl SessionDatabase {
             .optional()?)
     }
 
+    /// The messaging name a session saved: the one its user chose, else the one its title gave
+    /// it. `None` for no session, or one that saved neither.
+    pub fn saved_messaging_name(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT coalesce(metadata ->> '$.peer_controls.handle', \
+                 metadata ->> '$.peer_controls.derived_handle') FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Where a session works. `None` for no session.
     pub fn local_session_cwd(&self, id: SessionId) -> Result<Option<String>, SessionError> {
         Ok(self
@@ -9696,7 +9711,8 @@ mod tests {
     #[cfg(unix)]
     use crate::sessions::try_serve_lock;
     use crate::sessions::{
-        PermissionMode, RecordCoverage, Session, StoredSubagentOutcome, TitleSource,
+        PermissionMode, RecordCoverage, Session, StoredPeerControls, StoredSubagentOutcome,
+        TitleSource,
     };
     use crate::shell_history::MAX_SHELL_EXECUTIONS;
     use crate::shell_runs::reading::{Call, encode, read};
@@ -9736,6 +9752,8 @@ mod tests {
     #[cfg(windows)]
     const MISSING_LEGACY_CWD: &str = r"C:\definitely\missing\legacy\project";
     const MODEL: &str = "test/model";
+    const CHOSEN_NAME: &str = "peer_ci-watcher";
+    const TITLE_NAME: &str = "peer_fix-login-bug";
     const SUBAGENT_THINKING: &str = "xhigh";
     const NEXT_GENERATION: &str = "next-generation";
     const ARTIFACT_NAME: &str = "artifact";
@@ -19341,6 +19359,39 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             Some(RENAMED)
         );
         assert_eq!(database.session_title(SessionId::generate()).unwrap(), None);
+    }
+
+    #[test_case(Some(CHOSEN_NAME), Some(TITLE_NAME), Some(CHOSEN_NAME); "chosen_before_title")]
+    #[test_case(None, Some(TITLE_NAME), Some(TITLE_NAME); "title")]
+    #[test_case(None, None, None; "none_yet")]
+    fn saved_messaging_name_prefers_the_chosen_name(
+        chosen: Option<&str>,
+        derived: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.meta.peer_controls = Some(StoredPeerControls {
+            handle: chosen.map(str::to_owned),
+            derived_handle: derived.map(str::to_owned),
+            ..StoredPeerControls::default()
+        });
+        database.save(&session, None).unwrap();
+
+        assert_eq!(
+            database
+                .saved_messaging_name(session.id)
+                .unwrap()
+                .as_deref(),
+            expected
+        );
+        assert_eq!(
+            database
+                .saved_messaging_name(SessionId::generate())
+                .unwrap(),
+            None
+        );
     }
 
     #[test_case(false; "missing_root")]

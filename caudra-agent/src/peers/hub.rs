@@ -2836,7 +2836,7 @@ mod tests {
     use super::budget::{
         CHAIN_SPENT, CHAIN_TURNS_SPENT, DAILY_SPENT, TOKEN_SPENT, WAKES_CONCURRENT, WAKES_PER_HOUR,
     };
-    use super::command::NO_HUB_HISTORY;
+    use super::command::{NO_HUB_HISTORY, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
     use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
@@ -4208,6 +4208,72 @@ mod tests {
             (LABEL, true, Some(OTHER_NODE))
         );
         assert_eq!(entry.deliveries.len(), 1);
+    }
+
+    fn to_session(session: SessionId, saved_name: Option<&str>) -> MailCommand {
+        MailCommand::SendToSession {
+            from: LABEL.into(),
+            session,
+            saved_name: saved_name.map(str::to_owned),
+            text: TEXT.into(),
+            key: None,
+        }
+    }
+
+    #[test]
+    fn a_command_reaches_a_live_session_by_its_id_under_the_name_it_holds_now() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let recipient = Node::link(&hub, NODE, Some(ALIAS));
+        let command = to_session(recipient.route.session, Some(MISSING_ALIAS));
+        let router = hub.router.clone();
+        let sent = smol::spawn(async move { router.command(node(OTHER_NODE), command).await });
+
+        let (id, received) = recipient.delivered();
+        recipient.answer(id, &received);
+        let receipt = receipt_of(smol::block_on(sent));
+
+        assert_eq!(received.text, TEXT);
+        assert!(received.sender.external);
+        let [delivered] = receipt.recipients.as_slice() else {
+            panic!("expected one recipient, got {:?}", receipt.recipients);
+        };
+        assert_eq!(
+            (delivered.handle.as_deref(), delivered.status.as_str()),
+            (Some(ALIAS), STATUS_QUEUED)
+        );
+    }
+
+    #[test]
+    fn a_command_to_a_session_gone_offline_queues_under_its_saved_name() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let holder = Node::link(&hub, NODE, Some(ALIAS));
+        let session = holder.route.session;
+        drop(holder);
+        let client = Node::link(&hub, OTHER_NODE, None);
+
+        let receipt = receipt_of(client.command(to_session(session, Some(ALIAS))));
+
+        assert_eq!(
+            receipt
+                .recipients
+                .iter()
+                .map(|recipient| (recipient.status.as_str(), recipient.reason.as_deref()))
+                .collect::<Vec<_>>(),
+            [(STATUS_QUEUED, Some(QUEUED_AT_HUB))]
+        );
+    }
+
+    #[test]
+    fn a_command_to_an_offline_session_without_a_saved_name_is_refused() {
+        let directory = tempdir().unwrap();
+        let hub = Hub::recorded(directory.path());
+        let client = Node::link(&hub, NODE, None);
+
+        let answer = client.command(to_session(SessionId::generate(), None));
+
+        assert_eq!(answer, CommandAnswer::refused(SESSION_UNREACHABLE));
     }
 
     #[test]

@@ -163,6 +163,20 @@ The [message history](#message-history) records script messages like any other. 
 
 Under the `auto` [inbound policy](#inbound-policy-and-screening), a script's message waits for review unless content screening finds it clean, and `messaging.read` counts script messages as withheld. A session that should wake on every script event needs `accept`, set with `/messages inbound accept` or in `[agent.messaging]`.
 
+### Notify the session that started a script
+
+Every shell command a session runs gets the session's id in `CAUDRA_SESSION_ID`. A script that the agent starts in the background, for example in `tmux`, can use it to tell that session when it finishes:
+
+```sh
+tmux new-session -d "make release; caudra message send --to-session $CAUDRA_SESSION_ID \"make release exited with \$?\""
+```
+
+The tmux server runs the command with its own environment, which may not hold `CAUDRA_SESSION_ID`. The double quotes expand the variable when you start the command, and the escaped `\$?` expands when the command runs.
+
+The message reaches the session under the messaging name it holds when the message goes out, so a rename does not break it. While no copy of the session is live, the message queues at the hub under the name the session saved, and the session receives it when you resume it. If the session is not live and saved no name, the command fails. An agent finds its own id and messaging name in the `self` entry of `messaging.sessions()`.
+
+The notice is a script message, so the session's inbound policy applies as described above. Set the policy to `accept` when the notice must start a turn.
+
 ## Inbound policy and screening
 
 Each receiving session decides what it does with a message through its inbound policy, which `/messages inbound`, `[agent.messaging] inbound`, or a persistent agent's `--inbound` sets:

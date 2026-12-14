@@ -20,7 +20,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::{Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
-use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
+use caudra_storage::id::{AgentId, CommissionId, MailTokenId, SessionId, SubscriptionId};
 use caudra_storage::mail_events::EventKind;
 use caudra_storage::mail_ingress::TokenPolicy;
 use caudra_storage::messages::{
@@ -885,11 +885,21 @@ pub enum MessageAction {
         #[command(flatten)]
         message: MessageArgs,
     },
-    /// Send to the live session holding a unique messaging name
+    /// Send to the live session holding a unique messaging name, or to one session by its id
     Send {
         /// The messaging name, with or without its @
-        #[arg(long, value_name = "NAME", value_parser = parse_handle_address)]
-        to: String,
+        #[arg(
+            long,
+            value_name = "NAME",
+            value_parser = parse_handle_address,
+            required_unless_present = "to_session",
+            conflicts_with = "to_session"
+        )]
+        to: Option<String>,
+        /// The session's id, such as `$CAUDRA_SESSION_ID` in a command the session runs. The
+        /// message reaches it under the name it holds when the message goes out
+        #[arg(long, value_name = "ID")]
+        to_session: Option<SessionId>,
         #[command(flatten)]
         message: MessageArgs,
     },
@@ -3321,14 +3331,50 @@ mod tests {
     fn message_send_takes_a_name_with_or_without_its_prefix(to: &str) {
         let args = ["caudra", "message", "send", "--to", to, MESSAGE_TEXT];
         let Some(Command::Message {
-            action: MessageAction::Send { to, message },
+            action: MessageAction::Send { to, message, .. },
         }) = Cli::try_parse_from(args).unwrap().command
         else {
             panic!("{MESSAGE_NOT_PARSED}");
         };
-        assert_eq!(to, MESSAGING_NAME);
+        assert_eq!(to.as_deref(), Some(MESSAGING_NAME));
         assert_eq!(message.from, DEFAULT_LABEL);
         assert_eq!(message.text.as_deref(), Some(MESSAGE_TEXT));
+    }
+
+    #[test]
+    fn message_send_takes_a_session_id() {
+        let session = SessionId::generate().to_string();
+        let args = [
+            "caudra",
+            "message",
+            "send",
+            "--to-session",
+            &session,
+            MESSAGE_TEXT,
+        ];
+        let Some(Command::Message {
+            action: MessageAction::Send { to, to_session, .. },
+        }) = Cli::try_parse_from(args).unwrap().command
+        else {
+            panic!("{MESSAGE_NOT_PARSED}");
+        };
+        assert_eq!(to, None);
+        assert_eq!(to_session.map(|id| id.to_string()), Some(session));
+    }
+
+    #[test_case(false, ErrorKind::MissingRequiredArgument; "neither")]
+    #[test_case(true, ErrorKind::ArgumentConflict; "both")]
+    fn message_send_takes_one_recipient(both: bool, kind: ErrorKind) {
+        let session = SessionId::generate().to_string();
+        let recipients = ["--to", MESSAGING_NAME, "--to-session", &session];
+        let args = ["caudra", "message", "send"]
+            .into_iter()
+            .chain(recipients.into_iter().filter(|_| both))
+            .chain([MESSAGE_TEXT]);
+        assert_eq!(
+            Cli::try_parse_from(args).err().map(|error| error.kind()),
+            Some(kind)
+        );
     }
 
     #[test_case(SENDER_LABEL, true; "plain_label")]
