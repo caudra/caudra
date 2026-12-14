@@ -108,6 +108,18 @@
   margin-inline-start: auto;
   padding-inline: 0;
 }
+.delegation-returns {
+  overflow: hidden;
+  padding-inline: 0.375rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.delegation-returning {
+  min-width: 0;
+  font-size: 0.8125rem;
+}
 .delegation-error {
   padding-inline: 0.375rem;
   font-size: 0.8125rem;

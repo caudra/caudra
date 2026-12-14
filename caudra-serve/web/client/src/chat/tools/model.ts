@@ -6,6 +6,7 @@ import { TODO_TOOL, todoTarget } from "@/chat/todos/model"
 import { isOpen } from "@/chat/calls"
 import { formatElapsed } from "@/chat/clock"
 import type { CountFact, RowFacts } from "@/chat/count-facts"
+import { STRUCTURED_OUTPUT_TOOL } from "@/chat/tools/output-schema"
 import { fallbackVerb, runsCommand, toolEntry, type Verbs } from "@/chat/tools/registry"
 import type { Execution, OutcomeDetail, Provenance, ToolCallState } from "@/chat/types"
 
@@ -403,7 +404,7 @@ function delegatesFromBatch(call: ToolCallState): boolean {
 /** The tier a call takes: a running call the server draws in a window
  * follows there; failures, calls whose arguments changed after they
  * started, and batches that started subagents show their body; todo lists, other batches,
- * writes, diffs, images, answers and reports do too, unless the server keeps the call to a
+ * writes, diffs, images, answers, reports and returned results do too, unless the server keeps the call to a
  * row; everything else is a line that opens on request. The reader's own choice, held by
  * the row, outranks all of it. */
 export function tierOf(call: ToolCallState): Tier {
@@ -411,7 +412,7 @@ export function tierOf(call: ToolCallState): Tier {
   if (card?.window && isOpen(call.execution)) return "window"
   if (isFailure(call) || call.revised || delegatesFromBatch(call)) return "card"
   if (card?.collapsed) return "row"
-  if (isTodo(call) || isBatch(call) || card?.write || card?.family === REPORT_FAMILY || call.structured?.documents?.length) return "card"
+  if (isTodo(call) || isBatch(call) || card?.write || card?.family === REPORT_FAMILY || isTool(call, STRUCTURED_OUTPUT_TOOL) || call.structured?.documents?.length) return "card"
   const output = settledOutput(call)
   return output !== null && CARD_OUTPUTS.has(Object.keys(output)[0]) ? "card" : "row"
 }

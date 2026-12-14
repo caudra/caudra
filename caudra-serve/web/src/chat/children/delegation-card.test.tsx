@@ -7,18 +7,19 @@ import { TASK_QUEUE_FEATURE } from "@/acp/controls"
 import { toolKey } from "@/chat/draft"
 import { emptySession, reduce } from "@/chat/reducer"
 import { GUIDANCE_CAME_BACK, type ReturnedGuidance } from "@/composer/task-lanes"
-import type { BatchEntry, CodeCall } from "@/acp/structured"
+import type { BatchEntry, CodeCall, ToolPreview } from "@/acp/structured"
+import { STRUCTURED_OUTPUT_TOOL } from "@/chat/tools/output-schema"
 import { childCallId } from "@/chat/child-calls"
 import { ARGUMENTS_CHANGED, PROVENANCE_LABELS } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import type { Ask, ChatEvent, ChatSession, Subagent, ToolItem } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
-import { DelegationCard, SHOWN_STEPS } from "./delegation-card"
+import { DelegationCard, RETURNING_LINES, SHOWN_STEPS } from "./delegation-card"
 import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
 import { delegationKey } from "@/chat/children/session"
-import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_DETAILS, CHILD_STATES, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, PHASE_WORDS, STOP_KEEPS, STOPPING, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
+import { BACKGROUND_CHILD, BRIEF, CANCEL_SUBAGENT, CHILD_DETAILS, CHILD_STATES, earlierSteps, ENDINGS, GUIDANCE_QUEUED, IN_BACKGROUND, NEEDS_ANSWER, OPEN_CONVERSATION, OUTPUT_SCHEMA, PHASE_WORDS, returnsText, STOP_KEEPS, STOPPING, STRUCTURED, thinkingText, tokensText, toolCountText } from "@/chat/children/words"
 import { fixedTranscript, ServicesContext, TranscriptContext, type ChatServices } from "@/chat/transcript"
 import { BACKGROUND_FEATURE } from "@/orchestration/model"
 
@@ -190,6 +191,17 @@ const permission = (childSessionId?: string): Ask => ({
   ...(childSessionId === undefined ? {} : { childSessionId }),
 })
 const steps = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>('ol[data-depth="0"] > [data-testid="delegation-step"]')]
+const delegation = (input: Record<string, unknown>) =>
+  reduce(emptySession(PARENT, null), [{ type: "update", update: call(DELEGATING_CALL, "task", { description: "Find the callers", ...input }) }]).entities[toolKey(DELEGATING_CALL)] as ToolItem
+const OUTPUT_SCHEMA_VALUE = { type: "object", properties: { answer: { type: "string" }, files: { type: "array" } }, required: ["answer"] }
+const SCHEMA_FIELDS = "answer*, files[]"
+const RESULT_CALL = "returned"
+const RESULT_LINES = Array.from({ length: RETURNING_LINES + 2 }, (_, index) => `  "line${index}": ${index},`)
+const NO_PREVIEW: ToolPreview = { preview: null, size: null, body: null, roster: null, todos: null, patch: null, delegations: [], complete: false }
+const resultUpdate = (meta: Record<string, unknown>, sessionUpdate: "tool_call" | "tool_call_update" = "tool_call_update", status?: string) =>
+  ({ sessionUpdate, toolCallId: RESULT_CALL, ...(status === undefined ? {} : { status }), _meta: { caudra: { toolName: STRUCTURED_OUTPUT_TOOL, ...meta } } }) as SessionUpdate
+const returningSteps = [resultUpdate({ stage: "drafting" }, "tool_call"), resultUpdate({ preview: { ...NO_PREVIEW, body: RESULT_LINES.join("\n") } })]
+const returned = resultUpdate({ stage: null, output: { Plain: { text: "Result recorded." } } }, "tool_call_update", "completed")
 
 describe("a delegation card", () => {
   test("a running child says its state, a clock, and what it does now, and folds its model, thinking, calls and tokens with a row per call naming what it worked on", () => {
@@ -479,6 +491,27 @@ describe("a delegation card", () => {
 
     await act(async () => document.querySelector<HTMLElement>('[data-testid="confirm-stop-child"]')!.click())
     expect(stops).toEqual([[CHILD, "subagent"]])
+  })
+
+  test.each<[string, Record<string, unknown>, string | null]>([
+    ["a child asked for a structured result wears a badge and names its fields", { output_schema: OUTPUT_SCHEMA_VALUE }, returnsText(SCHEMA_FIELDS)],
+    ["a child asked for no shape has neither", {}, null],
+  ])("%s", (_, input, returns) => {
+    const { shown } = liveCard(subagent(), {}, delegation(input))
+
+    expect(shown.querySelector(`.delegation-head [data-chip="${STRUCTURED}"]`)?.textContent ?? null).toBe(returns && STRUCTURED)
+    expect(shown.querySelector('[data-testid="delegation-returns"]')?.textContent ?? null).toBe(returns)
+    expect(unfold(shown).querySelector('[data-testid="output-schema"] summary')?.textContent ?? null).toBe(returns && OUTPUT_SCHEMA)
+  })
+
+  test.each<[string, Partial<Subagent>, readonly SessionUpdate[], string | null]>([
+    ["a running child shows the last lines of the result it writes", {}, returningSteps, RESULT_LINES.slice(-RETURNING_LINES).join("")],
+    ["an ended child shows none", { state: "completed" }, returningSteps, null],
+    ["a returned result shows none", {}, [...returningSteps, returned], null],
+  ])("%s", (_, overrides, steps, tail) => {
+    const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, steps) })
+
+    expect(shown.querySelector('[data-testid="delegation-returning"] code')?.textContent ?? null).toBe(tail)
   })
 
   test("a call that is not a delegation never nests a child, even one sharing its id", () => {
