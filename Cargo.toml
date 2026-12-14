@@ -192,7 +192,7 @@ resolver = "3"
 ignored = ["workspace-hack"]
 
 [workspace.package]
-version = "0.2.0-preview.17"
+version = "0.3.0-preview.1"
 edition = "2024"
 authors = [
   "Thorsten Born <tensorninja@caudra.ai>",
