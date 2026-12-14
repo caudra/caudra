@@ -9,6 +9,7 @@ pub mod language;
 mod loader;
 pub(crate) mod plugin_permissions;
 mod project_init;
+mod prompt_submit;
 mod runtime;
 mod tool_guard;
 

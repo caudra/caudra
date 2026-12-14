@@ -77,6 +77,7 @@ const LUA_PLUGINS: &str = "lua_plugins";
 const PLUGIN_MANIFEST: &str = "plugin.toml";
 const HOOK_LOG: &str = "hooks.log";
 const ANSWER_SNIPPET: &str = "return 1";
+const PLUGIN_CONTEXT_PREFIX: &str = "notes about: ";
 const SUMMARY: &str = "## Objective\nLook something up.";
 const EARLIER_TEXT: &str = "Looking it up.";
 /// More than any model's window, so the next request compacts first.
@@ -244,6 +245,46 @@ end
         [TURN_START, TOOL_START, TOOL_DONE, TURN_END],
         "{said}"
     );
+}
+
+/// A print run hands its prompt to the plugins' prompt submit hooks, and the context they
+/// attach lands in the session after the prompt.
+#[test]
+fn a_print_run_attaches_plugin_context_after_the_prompt() {
+    let home = home_with(&[LUA_PLUGINS]);
+    let config = home.path().join(CONFIG_HOME).join(NAMESPACE);
+    fs::write(config.join(PLUGIN_MANIFEST), "").expect("plugin manifest");
+    fs::write(
+        config.join(INIT_LUA_FILE),
+        format!(
+            r#"caudra.api.register_prompt_submit(function(msg)
+    return {{ context = "{PLUGIN_CONTEXT_PREFIX}" .. msg.text }}
+end)"#
+        ),
+    )
+    .expect("init.lua");
+    write_cassette(
+        home.path(),
+        &[answer(json!([{"type": "text", "text": DONE}]), END_TURN)],
+    );
+
+    let output = print_run(home.path(), JSON, &[]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON result");
+    let session: SessionId = result[SESSION_ID]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the result names its session");
+    let state = StateDir::from_path(home.path().join(STATE_HOME).join(NAMESPACE));
+    let stored = StoredSession::load(session, &state).expect("the session is stored");
+    let messages = serde_json::to_string(stored.messages()).expect("messages serialize");
+    let prompt = messages.find(PROMPT).expect("the prompt is stored");
+    let context = messages
+        .find(&format!("{PLUGIN_CONTEXT_PREFIX}{PROMPT}"))
+        .expect("the plugin context is stored");
+    assert!(prompt < context, "{messages}");
 }
 
 #[test]

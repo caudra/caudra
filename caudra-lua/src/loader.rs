@@ -763,10 +763,11 @@ mod tests {
     use super::*;
     use crate::api::tool::COMPLETE_ERR;
     use crate::api::util::command::{LuaCommandInfo, LuaCommandWriter, LuaCompletion};
-    use crate::api::util::command::{PROMPT_HINT_ERR, TOOL_GUARD_ERR};
+    use crate::api::util::command::{PROMPT_HINT_ERR, PROMPT_SUBMIT_ERR, TOOL_GUARD_ERR};
     use caudra_agent::AgentMode;
     use caudra_agent::permissions::{GuardCall, PermissionManager};
     use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot};
+    use caudra_agent::session::prompt_submit::SubmittedPrompt;
     use caudra_agent::tools::ToolRegistry;
     use caudra_config::decisions::DecisionsConfigError;
     use caudra_config::{ConfigError, FeatureMode, PermissionsConfig, ToolKey};
@@ -1086,6 +1087,38 @@ mod tests {
         let denial = smol::block_on(guard.check(call)).unwrap_err();
 
         assert_eq!(denial.reason, TOOL_GUARD_ERR);
+    }
+
+    #[test]
+    fn ui_calls_in_a_prompt_submit_hook_fail_instead_of_waiting() {
+        let host = hint_host(
+            true,
+            r#"caudra.api.register_prompt_submit(function()
+                local _, err = caudra.model.get()
+                return { context = err }
+            end)"#,
+        );
+        let hook = host
+            .plugin_rules()
+            .prompt_submit()
+            .expect("the host installs its prompt submit hook");
+        let prompt = SubmittedPrompt {
+            text: HINT_COMMAND.to_owned(),
+            queued: false,
+            model: HINT_MODEL.to_owned(),
+            mode: AgentMode::Build.name(),
+            audience: None,
+            session_id: None,
+            dir: None,
+        };
+
+        let contexts = smol::block_on(hook.run(prompt));
+
+        let texts: Vec<&str> = contexts
+            .iter()
+            .map(|context| context.text.as_str())
+            .collect();
+        assert_eq!(texts, [PROMPT_SUBMIT_ERR]);
     }
 
     #[test]

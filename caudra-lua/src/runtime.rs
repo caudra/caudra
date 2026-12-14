@@ -22,6 +22,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use caudra_agent::session::hooks::TURN_END;
+use caudra_agent::session::prompt_submit::{PluginContext, SubmittedPrompt};
 use caudra_agent::session::turn::SlotContext;
 use caudra_agent::tools::{
     DOOM_LOOP_MESSAGE, HeaderResult, PLAN_WRITE_RESTRICTED, PermissionScopes,
@@ -62,6 +63,7 @@ use crate::plugin_permissions::{
     PluginPermissions, load_plugin_permissions_with_trust, pinned_plugin_permissions,
 };
 use crate::project_init::{PinnedModules, PinnedSources, module_key};
+use crate::prompt_submit::{PromptSubmits, run_prompt_submits};
 use crate::tool_guard::{ToolGuards, run_tool_guards};
 
 const INTERRUPT_SHUTDOWN_MSG: &str = "plugin interrupted: host shutting down";
@@ -249,6 +251,11 @@ pub enum Request {
     RunToolGuards {
         call: Box<GuardCall>,
         reply: flume::Sender<Result<(), GuardDenial>>,
+    },
+    /// Runs every prompt submit hook on `prompt` beside other work.
+    RunPromptSubmits {
+        prompt: Box<SubmittedPrompt>,
+        reply: flume::Sender<Vec<PluginContext>>,
     },
     Shutdown,
     RestoreToolAsync {
@@ -1686,6 +1693,9 @@ impl LuaRuntime {
         let guards = ToolGuards::default();
         plugin_rules.set_guard(Arc::new(guards.answered_by(tx.clone())));
         lua.set_app_data(guards);
+        let submits = PromptSubmits::default();
+        plugin_rules.set_prompt_submit(Arc::new(submits.answered_by(tx.clone())));
+        lua.set_app_data(submits);
         if let Some(dir) = session_dir {
             lua.set_app_data(HostSessionDir(dir));
         }
@@ -1749,6 +1759,13 @@ impl LuaRuntime {
             for key in guards.clear_plugin(name) {
                 if let Err(e) = self.lua.remove_registry_value(key) {
                     tracing::warn!(plugin = name, error = %e, "failed to drop tool guard key");
+                }
+            }
+        }
+        if let Some(mut submits) = self.lua.app_data_mut::<PromptSubmits>() {
+            for key in submits.clear_plugin(name) {
+                if let Err(e) = self.lua.remove_registry_value(key) {
+                    tracing::warn!(plugin = name, error = %e, "failed to drop prompt submit key");
                 }
             }
         }
@@ -3282,6 +3299,13 @@ pub fn spawn(
                             let lua = rt.lua.clone();
                             ex.spawn(async move {
                                 let _ = reply.send(run_tool_guards(&lua, &call).await);
+                            })
+                            .detach();
+                        }
+                        Request::RunPromptSubmits { prompt, reply } => {
+                            let lua = rt.lua.clone();
+                            ex.spawn(async move {
+                                let _ = reply.send(run_prompt_submits(&lua, &prompt).await);
                             })
                             .detach();
                         }

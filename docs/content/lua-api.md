@@ -367,6 +367,53 @@ end)
 
 ---
 
+### `caudra.api.register_prompt_submit()` {#caudra-api-register_prompt_submit}
+
+```lua
+caudra.api.register_prompt_submit({hook})
+```
+
+Hand each message the user sends to `hook` before the model answers it,
+so the plugin can attach context to that message, such as notes that
+match it.
+
+The hook runs once for each turn that carries text the user wrote, in
+every frontend, `caudra -p` and `caudra acp` included. A queued batch of
+messages reaches it once, as one text. Text sent with
+`caudra.session.prompt` counts as the user's. Subagents, goal check-ins,
+peer messages, hooks, and resumed turns never reach it.
+
+Caudra sends the returned context to the model right after the message,
+as a reminder that names the plugin. It stays in the session's history
+like the message, never changes the system prompt, and is not shown in
+the transcript. Context past 32 KiB per plugin is cut.
+
+A hook fails open. A hook that raises, returns anything other than nil or
+`{ context = "..." }`, or has not answered within 2 seconds attaches
+nothing, and the message goes on without it. All hooks run at once and
+share the 2 seconds. UI calls such as `caudra.model` and `caudra.ui`
+return `nil, "not available in a prompt submit hook"` inside it, and
+relative paths resolve against the session's project directory.
+
+Hooks live as long as the plugin is loaded. A reload drops the old ones.
+
+**Parameters:**
+
+- `{hook}` (`function`) `function(msg, ctx)` returning nil to attach nothing, or `{ context = "..." }` to attach text. `msg.text` is the user's message and `msg.queued` is true when it waited in the queue while an earlier turn ran. `ctx.session_id` is the session's id or nil, `ctx.model` the session's model as `"provider/model"`, `ctx.mode` `"build"`, `"plan"`, or `"read_only"`, and `ctx.audience` `"main"`.
+
+**Example:**
+
+```lua
+caudra.api.register_prompt_submit(function(msg, ctx)
+  local notes = lookup(msg.text)
+  if notes then
+    return { context = notes }
+  end
+end)
+```
+
+---
+
 ### `caudra.api.register_command()` {#caudra-api-register_command}
 
 ```lua

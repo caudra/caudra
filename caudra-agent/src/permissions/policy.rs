@@ -14,6 +14,7 @@ use crate::decisions::{DecisionContext, Decisions};
 use crate::hooks::authorization::{
     ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
+use crate::session::prompt_submit::PromptSubmitHook;
 use crate::tools::native;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
@@ -246,8 +247,9 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
 }
 
 /// Permission rules declared by Lua plugins via
-/// `caudra.api.register_permission_rule`, keyed by plugin name, and the tool
-/// guard their `caudra.api.register_tool_guard` calls answer through. Shared
+/// `caudra.api.register_permission_rule`, keyed by plugin name, the tool
+/// guard their `caudra.api.register_tool_guard` calls answer through, and the
+/// hook their `caudra.api.register_prompt_submit` calls answer through. Shared
 /// between the Lua runtime (writer, on plugin load/unload) and every
 /// [`PermissionManager`] (reader).
 #[derive(Default)]
@@ -257,6 +259,7 @@ pub struct PluginRuleStore {
     pub(super) edit_revision: RwLock<u64>,
     sources: Mutex<HashMap<Arc<str>, VerifiedLocalSourceLocator>>,
     guard: RwLock<Option<Arc<dyn ToolGuard>>>,
+    prompt_submit: RwLock<Option<Arc<dyn PromptSubmitHook>>>,
 }
 
 impl PluginRuleStore {
@@ -319,6 +322,21 @@ impl PluginRuleStore {
 
     pub fn guard(&self) -> Option<Arc<dyn ToolGuard>> {
         self.guard
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Hands every later message the user sends in any session to `hook`.
+    pub fn set_prompt_submit(&self, hook: Arc<dyn PromptSubmitHook>) {
+        *self
+            .prompt_submit
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+    }
+
+    pub fn prompt_submit(&self) -> Option<Arc<dyn PromptSubmitHook>> {
+        self.prompt_submit
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
