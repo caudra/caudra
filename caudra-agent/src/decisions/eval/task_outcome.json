@@ -1,12 +1,12 @@
 {
   "baseline": {
-    "right": 198,
-    "wrong": 14,
-    "undecided": 150,
-    "p50_ms": 490,
-    "p95_ms": 498
+    "right": 226,
+    "wrong": 15,
+    "undecided": 121,
+    "p50_ms": 653,
+    "p95_ms": 778
   },
-  "baseline_note": "Synthetic turns: one model wrote them and their labels, a second labelled them blind, and only the labels both gave are kept. Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1, at CONFIDENT 0.85. Next prompt, ending and capabilities: 141 right, 0 wrong, 150 uncertain; at 0.8 they would score 169 right and 1 wrong, at 0.75 192 right and 3 wrong. Task type, taken at any probability: 37 right, 4 wrong. Size: 20 right, 10 wrong, 8 of them one size off; its top choice never reaches 0.75.",
+  "baseline_note": "Synthetic turns: one model wrote them and their labels, a second labelled them blind, and only the labels both gave are kept. Measured 2026-12-14 with protocol openai, model qwen4-35b-a3b-decision-1 at http://100.64.0.2:8080/v1. Next prompt, ending and capabilities at task_outcome_confidence 0.8: 169 right, 1 wrong (writing at 0.845 on a release that gave up), 121 uncertain. At 0.85 they scored 141 right and 0 wrong, at 0.75 192 right and 3 wrong, at 0.7 213 right and 4 wrong. Task type, taken at any probability: 37 right, 4 wrong. Size: 20 right, 10 wrong, 8 of them one size off; its top choice never reaches 0.75.",
   "cases": [
     {
       "label": "certain_rewound_retry_shared_client",

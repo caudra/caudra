@@ -50,6 +50,7 @@ const DEFAULT_TODO_NUDGE: f64 = 0.85;
 const DEFAULT_RELEVANCE_FLOOR: f64 = 0.1;
 const DEFAULT_RECALL_CONFIDENCE: f64 = 0.75;
 const DEFAULT_INDEX_CONFIDENCE: f64 = 0.6;
+const DEFAULT_TASK_OUTCOME_CONFIDENCE: f64 = 0.8;
 const FULL_ENDPOINT_MESSAGE: &str =
     "Caudra appends /v1/systemone; set base_url to the part before it";
 const OPENAI_FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /decisions; set base_url to the versioned API base, such as https://api.openai.com/v1";
@@ -455,6 +456,7 @@ pub struct DecisionThresholds {
     pub relevance_floor: f64,
     pub recall_confidence: f64,
     pub index_confidence: f64,
+    pub task_outcome_confidence: f64,
     pub shell_writes: Option<f64>,
 }
 
@@ -472,6 +474,7 @@ impl Default for DecisionThresholds {
             relevance_floor: DEFAULT_RELEVANCE_FLOOR,
             recall_confidence: DEFAULT_RECALL_CONFIDENCE,
             index_confidence: DEFAULT_INDEX_CONFIDENCE,
+            task_outcome_confidence: DEFAULT_TASK_OUTCOME_CONFIDENCE,
             shell_writes: None,
         }
     }
@@ -611,6 +614,17 @@ impl DecisionThresholds {
             description: "Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`.",
             ..ConfigField::GLOBAL
         },
+        ConfigField {
+            name: "task_outcome_confidence",
+            ty: "float",
+            default: ConfigValue::F64(DEFAULT_TASK_OUTCOME_CONFIDENCE),
+            min: Some(0),
+            max: Some(1),
+            env: None,
+            choices: &[],
+            description: "Probability a `task_outcome` label needs before the Efficiency view trusts how a task ended, whether the next prompt corrected it, and which capabilities it needed. Below it, the view counts the task as uncertain and the capability as unknown. Task type and size are taken at any probability.",
+            ..ConfigField::GLOBAL
+        },
     ];
 
     fn validate(&self) -> Result<(), DecisionsConfigError> {
@@ -635,6 +649,10 @@ impl DecisionThresholds {
             ("thresholds.relevance_floor", Some(self.relevance_floor)),
             ("thresholds.recall_confidence", Some(self.recall_confidence)),
             ("thresholds.index_confidence", Some(self.index_confidence)),
+            (
+                "thresholds.task_outcome_confidence",
+                Some(self.task_outcome_confidence),
+            ),
             ("thresholds.shell_writes", self.shell_writes),
         ] {
             if value.is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value)) {

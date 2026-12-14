@@ -851,6 +851,7 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 | `relevance_floor` | float | `0.1` | 0 | 1 | Relevance probability below which an enforcing rerank feature prunes or demotes a candidate. Memory search omits it, compaction retention keeps a newer result in its place, and tool search ranks it after the candidates judged relevant, in keyword order. A list the engine could not judge is never emptied. |
 | `recall_confidence` | float | `0.75` | 0 | 1 | Relevance probability a note needs before memory recall names it in a reminder. |
 | `index_confidence` | float | `0.6` | 0 | 1 | Relevance probability a row of the topic index needs before memory recall weighs the notes it names. Recall still judges each note against `recall_confidence`. |
+| `task_outcome_confidence` | float | `0.8` | 0 | 1 | Probability a `task_outcome` label needs before the Efficiency view trusts how a task ended, whether the next prompt corrected it, and which capabilities it needed. Below it, the view counts the task as uncertain and the capability as unknown. Task type and size are taken at any probability. |
 
 #### Question-tool nudge
 

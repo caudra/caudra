@@ -146,6 +146,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "decisions.thresholds.relevance_floor" => "Relevance floor",
         "decisions.thresholds.recall_confidence" => "Recall confidence",
         "decisions.thresholds.index_confidence" => "Topic index confidence",
+        "decisions.thresholds.task_outcome_confidence" => "Turn outcome confidence",
         "storage.max_log_bytes_mb" => "Total log size (MB)",
         "storage.max_log_files" => "Log files kept",
         "storage.max_eager_load_mb" => "Largest session loaded (MB)",

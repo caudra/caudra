@@ -1397,6 +1397,13 @@ version = 14
 # Type: float, 0 to 1.
 # index_confidence = 0.6
 
+# Probability a `task_outcome` label needs before the Efficiency view trusts
+# how a task ended, whether the next prompt corrected it, and which
+# capabilities it needed. Below it, the view counts the task as uncertain and
+# the capability as unknown. Task type and size are taken at any probability.
+# Type: float, 0 to 1.
+# task_outcome_confidence = 0.8
+
 [hooks]
 # Limits for hooks. Only the global caudra.toml may hold this table.
 

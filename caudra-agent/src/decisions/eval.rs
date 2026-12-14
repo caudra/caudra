@@ -71,7 +71,7 @@ use crate::agent::{
 };
 use crate::code::{MODULE_DOCS, pstack};
 use crate::efficiency::judge::{SIZES, TurnSeen, labels_of};
-use crate::efficiency::tasks::{CAPABILITIES, CONFIDENT, ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
+use crate::efficiency::tasks::{CAPABILITIES, ENDING, NEXT_PROMPT, SIZE, TASK_TYPE};
 use crate::history::{self, PoolJudgement};
 use crate::learning::dream::index::{IndexGround, IndexNote, validate as index_validate};
 use crate::learning::dream::prompt as dream_prompt;
@@ -1372,8 +1372,9 @@ async fn todo_nudge_case(decisions: &Decisions, case: TodoNudgeCase) -> Scored {
 }
 
 /// Scores each label the case expects as the Efficiency view would count it:
-/// a next prompt, an ending or a capability below `CONFIDENT` is uncertain,
-/// so undecided here, while the view takes any task type and size.
+/// a next prompt, an ending or a capability below
+/// `thresholds.task_outcome_confidence` is uncertain, so undecided here,
+/// while the view takes any task type and size.
 async fn task_outcome_case(decisions: &Decisions, case: TaskOutcomeCase) -> Scored {
     let questions = questions::TASK_OUTCOME.as_ref().expect(SET_INVALID);
     let state = task_outcome_turn(&case).decision_state().expect(UNREACHED);
@@ -1385,6 +1386,7 @@ async fn task_outcome_case(decisions: &Decisions, case: TaskOutcomeCase) -> Scor
     )
     .await;
     let labels = labels_of(&outcome).unwrap_or_default();
+    let confident = decisions.config().thresholds.task_outcome_confidence;
     let (verdicts, answered): (Vec<_>, Vec<_>) = case
         .expect
         .iter()
@@ -1393,7 +1395,7 @@ async fn task_outcome_case(decisions: &Decisions, case: TaskOutcomeCase) -> Scor
             let label = labels.iter().find(|label| label.question == *question);
             let cutoff = match question.as_str() {
                 TASK_TYPE | SIZE => 0.0,
-                _ => CONFIDENT,
+                _ => confident,
             };
             let verdict = match label {
                 Some(label) if label.probability >= cutoff && label.label == expected => {

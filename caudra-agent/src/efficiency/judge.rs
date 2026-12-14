@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudra_config::decisions::FeatureMode;
+use caudra_config::decisions::{DecisionThresholds, FeatureMode};
 use caudra_decision::{Answer, NoulAnswer, QuestionSet};
 use caudra_providers::{Billing, HistoryItem, HistoryItemKind, UserOrigin};
 use caudra_storage::StateDir;
@@ -133,9 +133,12 @@ pub async fn pass(deps: &JudgeDeps) -> Result<Option<Duration>, SessionError> {
     let Some(_lease) = lease(&deps.state) else {
         return Ok(Some(IDLE_GRACE));
     };
-    let decisions = deps
-        .permissions
-        .decisions()
+    let decisions = deps.permissions.decisions();
+    let confident = decisions.as_ref().map_or_else(
+        || DecisionThresholds::default().task_outcome_confidence,
+        |decisions| decisions.config().thresholds.task_outcome_confidence,
+    );
+    let decisions = decisions
         .filter(|decisions| decisions.enabled(&FEATURE))
         .map(|decisions| decisions.apart());
     let storing = decisions
@@ -154,6 +157,7 @@ pub async fn pass(deps: &JudgeDeps) -> Result<Option<Duration>, SessionError> {
             let ready: Vec<StoredTurn> = Assembly {
                 now_ms: now_ms(),
                 judging: true,
+                confident,
             }
             .ready_to_judge(&own)
             .into_iter()
@@ -169,26 +173,32 @@ pub async fn pass(deps: &JudgeDeps) -> Result<Option<Duration>, SessionError> {
         }
         None => store,
     };
-    unblock(move || settle(&store, session, storing)).await
+    unblock(move || settle(&store, session, storing, confident)).await
 }
 
 /// Settles the tasks the turns of `session` closed, judged when `judging`,
 /// and those of sessions no judge waits for, and says when the turns of
-/// `session` are next due.
+/// `session` are next due. Labels below `confident` are uncertain.
 fn settle(
     store: &Efficiency,
     session: SessionId,
     judging: bool,
+    confident: f64,
 ) -> Result<Option<Duration>, SessionError> {
     let now_ms = now_ms();
     let (own, others): (Vec<StoredTurn>, Vec<StoredTurn>) = store
         .unsettled()?
         .into_iter()
         .partition(|turn| turn.record.session_id == session);
-    let assembly = Assembly { now_ms, judging };
+    let assembly = Assembly {
+        now_ms,
+        judging,
+        confident,
+    };
     let left = Assembly {
         now_ms,
         judging: false,
+        confident,
     };
     let left_behind = left.left_behind(&others);
     let mut runs = HashMap::new();
