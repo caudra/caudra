@@ -135,7 +135,7 @@ A password or one-time code takes only text that the caller passed in `inputs` o
 
 A tab that a run drives shows **Agent is driving. Take over to use the page.** above the page. [Taking the tab over](#take-over-and-hand-back) ends the run's call with `status: "waiting"`. To guide the run and leave the tab to it, use the controls instead. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities. One run drives a tab at a time: another run cannot start on it until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
 
-A paused run waits up to 30 seconds per call for you to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**. The server keeps this state in memory, so a restart forgets why a tab waits.
+A paused run waits up to 30 seconds per call for you to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/push/) on, your devices get **Waits for you in the browser**. The server keeps this state in memory, so a restart forgets why a tab waits.
 
 ## Take over and hand back
 
@@ -160,7 +160,7 @@ When you ask the agent to check with you before a step such as sending, buying, 
 - **Reject** tells the agent no. Type up to 500 characters in the note field first to say why.
 - **I'll do it** makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back).
 
-Taking the tab over also ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/#push-notifications-experimental) on, your devices get **Waits for you in the browser**.
+Taking the tab over also ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/push/) on, your devices get **Waits for you in the browser**.
 
 ## Inspect network and performance
 

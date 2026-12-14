@@ -84,7 +84,7 @@ A refusal is JSON such as `{"reason": "out_of_scope"}`:
 | `429` | `rate_limited`, `daily_messages`, `daily_bytes` | A limit is spent. `Retry-After` gives the seconds to wait, and the daily limits reset at midnight UTC |
 | `503` | `mail_unavailable` | Mail is unavailable on the hub, the hub could not store or route the message, or it holds too many [retry keys](/docs/messaging/#retry-keys) |
 
-From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/#abuse-and-limits).
+From another machine, post to an address the server answers, as [Ports and addresses](/docs/serve/#ports-and-addresses) describes. With [`caudra connect`](/docs/connect/), a service on the internet can post to the connect address. Each network such a service posts from counts toward the relay's [client network limit](/docs/connect/security/#abuse-and-limits).
 
 ## Stream events to a program
 

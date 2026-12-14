@@ -59,7 +59,11 @@
         "serve/api",
         "serve/node-api",
         "connect",
+        "connect/security",
+        "connect/self-host",
         "mobile",
+        "mobile/addresses",
+        "mobile/push",
         "integrations"
       ]
     },

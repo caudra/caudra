@@ -260,7 +260,7 @@ An occurrence runs only while its trigger is defined as it was when Caudra recor
 
 ### Webhooks
 
-A service delivers a webhook with `POST /apps/webhooks/<app>/<trigger>` on the server's address, such as `http://localhost:4000/apps/webhooks/ci_watch/run_finished`. The route needs no device credential, because the trigger's secret signs each delivery. The service must reach the server, through [Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
+A service delivers a webhook with `POST /apps/webhooks/<app>/<trigger>` on the server's address, such as `http://localhost:4000/apps/webhooks/ci_watch/run_finished`. The route needs no device credential, because the trigger's secret signs each delivery. The service must reach the server, through [Caudra Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
 
 The trigger names a secret. Caudra looks up its value in `[agent.shell_env] set` of your global config, then in the environment `caudra serve` started in. A delivery is signed one of two ways:
 
@@ -374,7 +374,7 @@ const { status } = await ctx.notify("PR acme/app#42 was merged.", { title: "pull
 
 The publish prompt shows the declaration and marks a revision that adds it. A call from an app that does not declare it is refused.
 
-The notice goes to each device that takes [push notifications](/docs/mobile/#push-notifications-experimental) from `caudra serve`, browsers with [browser notifications](/docs/serve/sign-in/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because push could not start.
+The notice goes to each device that takes [push notifications](/docs/mobile/push/) from `caudra serve`, browsers with [browser notifications](/docs/serve/sign-in/#browser-notifications-experimental) included. Its title is the app's name, followed by `title` when given. In a browser, selecting it opens the app's page. It never sounds during a device's [quiet hours](/docs/mobile/push/#snooze-mute-and-quiet-hours). `status` is `queued`, or `off` when the server pushes nothing because push could not start.
 
 Only a handler may notify. A tool's call is refused. A run pushes at most 3 notices, and a fourth stops the run. The text may hold up to 1 KiB over several lines. The title is one line of up to 100 bytes. Caudra refuses text that a device would not show as plain text, such as control or direction-changing characters. The run log records each notice's status and never its text.
 
