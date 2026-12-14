@@ -1,5 +1,5 @@
 ---
-title: "Built-in browser (experimental)"
+title: "Built-in browser"
 description: "The Chromium browser that Caudra Serve runs for its projects, shared by you and the agent."
 ---
 
