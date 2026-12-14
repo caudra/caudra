@@ -1509,7 +1509,7 @@ impl ToolInvocation for WorkcellInvocation {
             .map(|prepared| &prepared.execution)
         {
             Some(PreparedExecution::Shell(_, shell, _)) => {
-                let filter = shell.partial_output_filter();
+                let filter = shell.output_filter();
                 Some(Arc::new(move |text: &str| filter.apply(text)))
             }
             _ => None,
@@ -1878,7 +1878,7 @@ impl WorkcellInvocation {
                 let progress = Arc::new(NativeProgressSink::new(ctx, Arc::clone(&redactor)));
                 progress.publish_live_buf(ctx);
                 let printed = Arc::clone(&progress.body);
-                let reduce = prepared.partial_output_filter();
+                let reduce = prepared.output_filter();
                 let capture = origin_capture(ctx);
                 match self
                     .host

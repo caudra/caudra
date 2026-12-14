@@ -7,6 +7,7 @@
 
 pub mod bash;
 // Process and output internals stay private so all callers retain lifecycle cleanup and bounds.
+mod capture;
 mod catalog;
 mod group;
 mod output;
@@ -16,10 +17,9 @@ mod progress;
 mod types;
 mod workdir;
 
+pub use capture::{CapturedOutput, OutputCapture, OutputFilter};
 pub use catalog::{TOOL_NAME, specs};
-pub use group::{
-    PartialOutputFilter, ShellBuildError, ShellEnvironment, ShellPreparationError, ShellToolGroup,
-};
+pub use group::{ShellBuildError, ShellEnvironment, ShellPreparationError, ShellToolGroup};
 pub use permission::ShellPermissionPolicy;
 // These limits are public because hosts may need to describe the same contract.
 pub use progress::ShellProgressSink;
