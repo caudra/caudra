@@ -15,6 +15,7 @@ use crate::runtime::active_task_ui_refusal;
 pub(crate) const NO_UI_ERR: &str = "no interactive UI attached";
 pub(crate) const PROMPT_HINT_ERR: &str = "not available in a prompt hint";
 pub(crate) const TOOL_GUARD_ERR: &str = "not available in a tool guard";
+pub(crate) const PROMPT_SUBMIT_ERR: &str = "not available in a prompt submit hook";
 pub(crate) const UI_DROPPED_ERR: &str = "ui event loop dropped the request";
 
 #[derive(Clone, Default)]

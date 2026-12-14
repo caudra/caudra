@@ -95,6 +95,9 @@ use crate::prompt::HOOKS_MARKER;
 use crate::restart::is_resume_nudge;
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
+use crate::session::prompt_submit::{
+    PROMPT_SUBMIT_TIMEOUT, PromptSubmitHook, SubmittedPrompt, collect_submit_context,
+};
 use crate::skill_pack;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
@@ -1284,39 +1287,56 @@ impl<'h> Agent<'h> {
         let todo_start = (!peer_wake)
             .then(|| self.todo_nudge_start(&message).map(Box::pin))
             .flatten();
-        let ((((skills, modules), recalled), corrected), todo_advice) = future::zip(
+        let submitted = (!peer_wake)
+            .then(|| self.submitted_prompt(&message, queued))
+            .flatten();
+        let (((((skills, modules), recalled), corrected), todo_advice), plugin_context) =
             future::zip(
                 future::zip(
-                    future::zip(Box::pin(self.suggest(&SKILLS, &message)), async {
-                        match modules {
-                            Some(start) => start.await,
-                            None => None,
-                        }
-                    }),
+                    future::zip(
+                        future::zip(
+                            future::zip(Box::pin(self.suggest(&SKILLS, &message)), async {
+                                match modules {
+                                    Some(start) => start.await,
+                                    None => None,
+                                }
+                            }),
+                            async {
+                                match recall {
+                                    Some(recall) => recall.run().await,
+                                    None => None,
+                                }
+                            },
+                        ),
+                        async {
+                            match nudge_start {
+                                Some(start) => start.await,
+                                None => false,
+                            }
+                        },
+                    ),
                     async {
-                        match recall {
-                            Some(recall) => recall.run().await,
+                        match todo_start {
+                            Some(start) => start.await,
                             None => None,
                         }
                     },
                 ),
                 async {
-                    match nudge_start {
-                        Some(start) => start.await,
-                        None => false,
+                    match submitted {
+                        Some((hook, prompt)) => {
+                            collect_submit_context(&*hook, prompt, PROMPT_SUBMIT_TIMEOUT).await
+                        }
+                        None => Vec::new(),
                     }
                 },
-            ),
-            async {
-                match todo_start {
-                    Some(start) => start.await,
-                    None => None,
-                }
-            },
-        )
-        .await;
+            )
+            .await;
         let suggestions = [skills, modules].map(|suggestion| self.apply_suggestion(suggestion));
         self.push_recalled(recalled);
+        for context in plugin_context {
+            self.push_injected(Message::synthetic(context));
+        }
         self.memory_correction = corrected;
         self.todo_advice = todo_advice;
 
@@ -4299,6 +4319,32 @@ impl<'h> Agent<'h> {
             .map(|todo| todo.content.clone())
     }
 
+    /// The plugins' prompt submit hook and what it hears of `message`, when the main session's
+    /// user wrote it and a hook is registered.
+    fn submitted_prompt(
+        &self,
+        message: &str,
+        queued: bool,
+    ) -> Option<(Arc<dyn PromptSubmitHook>, SubmittedPrompt)> {
+        if message.trim().is_empty() || !self.is_main_session() {
+            return None;
+        }
+        let hook = self.permissions.prompt_submit_hook()?;
+        let prompt = SubmittedPrompt {
+            text: message.to_owned(),
+            queued,
+            model: self.model.spec(),
+            mode: self.mode.name(),
+            audience: self.audience.name(),
+            session_id: self
+                .session_id
+                .as_ref()
+                .map(|session| session.as_str().to_owned()),
+            dir: Some(self.permissions.project_cwd()),
+        };
+        Some((hook, prompt))
+    }
+
     /// Pushes what a recall named, once it named something.
     fn push_recalled(&mut self, recalled: Option<Recalled>) {
         if let Some(recalled) = recalled {
@@ -6648,6 +6694,7 @@ mod tests {
     include!("autopilot_tests.rs");
     include!("owned_jobs_tests.rs");
     include!("peer_tests.rs");
+    include!("prompt_submit_tests.rs");
     include!("question_nudge_tests.rs");
     include!("todo_nudge_tests.rs");
 

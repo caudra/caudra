@@ -7,6 +7,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::PermissionManager;
+use crate::session::prompt_submit::PromptSubmitHook;
 use crate::tools::ToolContext;
 use crate::tools::registry::BoxFuture;
 
@@ -61,6 +62,12 @@ pub trait ToolGuard: Send + Sync {
 impl PermissionManager {
     pub(crate) fn tool_guard(&self) -> Option<Arc<dyn ToolGuard>> {
         self.plugin_rules.guard().filter(|guard| guard.is_active())
+    }
+
+    pub(crate) fn prompt_submit_hook(&self) -> Option<Arc<dyn PromptSubmitHook>> {
+        self.plugin_rules
+            .prompt_submit()
+            .filter(|hook| hook.is_active())
     }
 }
 

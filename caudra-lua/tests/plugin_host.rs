@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use caudra_agent::agent::tool_dispatch::{self, Emit};
 use caudra_agent::permissions::{PermissionManager, TOOL_GUARD_DENIED_PREFIX};
+use caudra_agent::session::prompt_submit::{PluginContext, SubmittedPrompt};
 use caudra_agent::tools::{
     DEADLINE_EXCEEDED, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
     ParseError, Tool, ToolAudience, ToolContext, ToolExecResult, ToolFailure, ToolInvocation,
@@ -5188,5 +5189,148 @@ fn a_tool_guard_judges_a_call_a_lua_tool_makes() {
     assert_eq!(
         done.output.as_text(),
         guard_denial(GUARD_PLUGIN, GUARD_REASON)
+    );
+}
+
+const SUBMIT_PLUGIN: &str = "notes";
+const SUBMIT_OTHER_PLUGIN: &str = "other";
+const SUBMIT_TEXT: &str = "when is the release?";
+const SUBMIT_CONTEXT: &str = "The release is on Friday.";
+const SUBMIT_MODEL: &str = "anthropic/claude";
+const NO_SUBMIT: &str = "local _ = 1";
+
+fn submit_prompt(session: &SessionRef) -> SubmittedPrompt {
+    SubmittedPrompt {
+        text: SUBMIT_TEXT.to_owned(),
+        queued: true,
+        model: SUBMIT_MODEL.to_owned(),
+        mode: AgentMode::ReadOnly.name(),
+        audience: ToolAudience::MAIN.name(),
+        session_id: Some(session.as_str().to_owned()),
+        dir: None,
+    }
+}
+
+fn submit(host: &PluginHost) -> Vec<PluginContext> {
+    let hook = host
+        .plugin_rules()
+        .prompt_submit()
+        .expect("the host installs its prompt submit hook");
+    smol::block_on(hook.run(submit_prompt(&SessionRef::generate())))
+}
+
+fn attaching(text: &str) -> String {
+    format!(r#"caudra.api.register_prompt_submit(function() return {{ context = "{text}" }} end)"#)
+}
+
+fn plugin_context(plugin: &str, text: &str) -> PluginContext {
+    PluginContext {
+        plugin: plugin.into(),
+        text: text.to_owned(),
+    }
+}
+
+#[test]
+fn a_prompt_submit_hook_sees_the_message_and_attaches_context() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let src = r#"caudra.api.register_prompt_submit(function(msg, ctx)
+        return {
+            context = table.concat({
+                msg.text, tostring(msg.queued), ctx.session_id, ctx.model, ctx.mode, ctx.audience,
+            }, "|"),
+        }
+    end)"#;
+    host.load_source(SUBMIT_PLUGIN, src).unwrap();
+    let session = SessionRef::generate();
+    let hook = host.plugin_rules().prompt_submit().unwrap();
+
+    let contexts = smol::block_on(hook.run(submit_prompt(&session)));
+
+    let seen = [
+        SUBMIT_TEXT,
+        "true",
+        session.as_str(),
+        SUBMIT_MODEL,
+        AgentMode::ReadOnly.name(),
+        ToolAudience::MAIN.name().unwrap(),
+    ]
+    .join("|");
+    assert_eq!(contexts, [plugin_context(SUBMIT_PLUGIN, &seen)]);
+}
+
+/// A hook that attaches nothing, fails, or never answers leaves out only its own context.
+#[test_case::test_case("return nil" ; "returns_nil")]
+#[test_case::test_case("return {}" ; "returns_an_empty_table")]
+#[test_case::test_case(r#"error("boom")"# ; "raises")]
+#[test_case::test_case(r#"return "notes""# ; "returns_a_string")]
+#[test_case::test_case("return { context = 1 }" ; "returns_a_number")]
+#[test_case::test_case("caudra.async.await(1, function(_cb) end)" ; "parked_await")]
+fn a_prompt_submit_hook_that_attaches_nothing_leaves_the_others(body: &str) {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let src = format!("caudra.api.register_prompt_submit(function() {body} end)");
+    host.load_source(SUBMIT_PLUGIN, &src).unwrap();
+    host.load_source(SUBMIT_OTHER_PLUGIN, &attaching(SUBMIT_CONTEXT))
+        .unwrap();
+
+    assert_eq!(
+        submit(&host),
+        [plugin_context(SUBMIT_OTHER_PLUGIN, SUBMIT_CONTEXT)]
+    );
+}
+
+#[test]
+fn a_busy_prompt_submit_hook_attaches_nothing_without_hanging_the_host() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let src = "caudra.api.register_prompt_submit(function() while true do end end)";
+    host.load_source(SUBMIT_PLUGIN, src).unwrap();
+
+    assert!(submit(&host).is_empty());
+
+    host.load_source(SUBMIT_PLUGIN, &attaching(SUBMIT_CONTEXT))
+        .unwrap();
+    assert_eq!(
+        submit(&host),
+        [plugin_context(SUBMIT_PLUGIN, SUBMIT_CONTEXT)]
+    );
+}
+
+#[test_case::test_case(true ; "reload")]
+#[test_case::test_case(false ; "unload")]
+fn dropping_a_plugin_drops_its_prompt_submit_hooks(reload: bool) {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let hook = host.plugin_rules().prompt_submit().unwrap();
+    assert!(!hook.is_active());
+    host.load_source(SUBMIT_PLUGIN, &attaching(SUBMIT_CONTEXT))
+        .unwrap();
+    assert!(hook.is_active());
+
+    match reload {
+        true => host.load_source(SUBMIT_PLUGIN, NO_SUBMIT).unwrap(),
+        false => host.unload(SUBMIT_PLUGIN).unwrap(),
+    }
+
+    assert!(!hook.is_active());
+    assert!(submit(&host).is_empty());
+}
+
+#[test]
+fn a_prompt_submit_hook_resolves_paths_in_the_sessions_directory() {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let src = r#"caudra.api.register_prompt_submit(function()
+        return { context = caudra.fs.abspath("notes.md") }
+    end)"#;
+    host.load_source(SUBMIT_PLUGIN, src).unwrap();
+    let hook = host.plugin_rules().prompt_submit().unwrap();
+    let prompt = SubmittedPrompt {
+        dir: Some(GUARD_CWD.into()),
+        ..submit_prompt(&SessionRef::generate())
+    };
+
+    let contexts = smol::block_on(hook.run(prompt));
+
+    let expected = Path::new(GUARD_CWD).join("notes.md");
+    assert_eq!(
+        contexts,
+        [plugin_context(SUBMIT_PLUGIN, expected.to_str().unwrap())]
     );
 }
