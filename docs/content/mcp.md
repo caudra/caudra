@@ -317,7 +317,7 @@ Print, SDK, and ACP sessions fail with an actionable error when project startup 
 
 Open the MCP picker with `/mcp` to turn servers on or off. Caudra saves changes to the project or global config file that defined the server.
 
-A [hub that manages](/docs/serve/#manage-a-node) the machine can change the servers of its global `mcp.toml` from the web too. See [Manage servers from the web](#manage-servers-from-the-web).
+A [hub that manages](/docs/serve/nodes/#manage-a-node) the machine can change the servers of its global `mcp.toml` from the web too. See [Manage servers from the web](#manage-servers-from-the-web).
 
 A running server's row reads like `stdio · 12 tools via code as my_server`. The model reaches its tools through the `code` tool, and `as` names the [namespace](#naming-and-namespacing) to call when it differs from the server name.
 
@@ -381,7 +381,7 @@ On a machine without a browser, such as a dev server over SSH, run `caudra mcp a
 
 ## Manage servers from the web
 
-With the [web server](/docs/serve/), a machine's **MCP** tab lists the servers of its global `mcp.toml` and changes them. It works on the server's own machine and on each node the server [manages](/docs/serve/#manage-a-node). **Add** takes a remote server by its URL, or a command the machine runs. Each server's menu holds **Edit**, **Turn on** or **Turn off**, **Reconnect**, **Sign in** or **Sign out**, and **Remove**. The sessions that run on the machine apply each change at once. Header values, variables, and client secrets go to the machine and never come back to the page. The tab also shows the servers a hub lends the machine and the servers of its projects, which it never changes. [Node MCP servers](/docs/serve/#node-mcp-servers) describes the tab and its API.
+With the [web server](/docs/serve/), a machine's **MCP** tab lists the servers of its global `mcp.toml` and changes them. It works on the server's own machine and on each node the server [manages](/docs/serve/nodes/#manage-a-node). **Add** takes a remote server by its URL, or a command the machine runs. Each server's menu holds **Edit**, **Turn on** or **Turn off**, **Reconnect**, **Sign in** or **Sign out**, and **Remove**. The sessions that run on the machine apply each change at once. Header values, variables, and client secrets go to the machine and never come back to the page. The tab also shows the servers a hub lends the machine and the servers of its projects, which it never changes. [Node MCP servers](/docs/serve/node-settings/#node-mcp-servers) describes the tab and its API.
 
 A stdio server added from the web runs its command on the machine as your user. It starts without review, as any global server does.
 
@@ -397,7 +397,7 @@ A server that sends its own `Authorization` header offers no **Sign in**. For a 
 
 ## Servers from a hub
 
-A hub can lend remote servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/#manage-a-node), so you add a server and sign in to it once. Choose the nodes on the hub's **MCP servers** page, as [Hub MCP servers](/docs/serve/#hub-mcp-servers) describes. Lending is part of the web server.
+A hub can lend remote servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/nodes/#manage-a-node), so you add a server and sign in to it once. Choose the nodes on the hub's **MCP servers** page, as [Hub MCP servers](/docs/serve/hub/#hub-mcp-servers) describes. Lending is part of the web server.
 
 ### What a hub lends
 

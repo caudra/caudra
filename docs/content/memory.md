@@ -221,7 +221,7 @@ When you start a move in the inspector, the `memory_placement` decision feature 
 
 ### The Memory page
 
-The [web UI](/docs/serve/#server-pages) of `caudra serve` has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, an estimate of the tokens the notes take in a prompt, the projects each one shows in, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name, numbered when two projects have the same name. A collection's page edits what it says and lists its notes with their estimated tokens, and a note's page edits the note.
+The [web UI](/docs/serve/web-ui/#server-pages) of `caudra serve` has a **Memory** page at `/hub/memory`. Use it to check what the learner and dreams filed and to correct it. It lists the shared collections with their notes, an estimate of the tokens the notes take in a prompt, the projects each one shows in, who created it, and the nodes that sync it. Each project's `local` collection follows under the project's name, numbered when two projects have the same name. A collection's page edits what it says and lists its notes with their estimated tokens, and a note's page edits the note.
 
 The search field at the top of the Memory page, a collection's page, a note's page, and Activity finds collections and notes as you type. It matches a collection's name, description and rules, and a note's name, headings and text, and marks the matched words. Press `/` to focus it when no text field has the keyboard, Up and Down to pick a result, Enter to open it, and Escape to close the results. When more results match than it shows, it says so, and more words narrow the search. On a collection's page, the filter above the notes matches their names at once and adds the notes whose text matches, with the matching line under each name. On a node that runs an older Caudra, the search field goes away after the first search, and the filter then matches names, writers and models only.
 
@@ -241,13 +241,13 @@ On the hub's page you can also:
 - Select notes and move or delete them together, or move one note from its row or its page. Picking a target lists the notes it already holds, which stay where they are, and the nodes that gain or lose the notes. The filter finds notes by name, writer, model, or text.
 - Choose the nodes that sync a shared collection with **Manage nodes**, as [Sync through a hub](#sync-through-a-hub-experimental) describes. The dialog lists the nodes each save adds and removes. For `default`, it warns that each node you add sends the notes of its own `default` to the hub. Its first row, **This hub**, sets whether the hub's own sessions see the collection. Clear it, and each session on the hub stops seeing the collection at its next turn. Check it again, and sessions that start or compact after that see it. The page then marks the collection **Hidden from this hub's sessions**. The hub still keeps the collection and syncs it to its nodes.
 
-A node that the server [manages](/docs/serve/#manage-a-node) has a Memory tab at `/nodes/<id>/memory`. It edits the node's collections and notes, but does not create, delete or share collections. A collection that the node mirrors from its hub is marked **Synced from hub**: its notes can change there and sync, and only the hub changes what the collection says.
+A node that the server [manages](/docs/serve/nodes/#manage-a-node) has a Memory tab at `/nodes/<id>/memory`. It edits the node's collections and notes, but does not create, delete or share collections. A collection that the node mirrors from its hub is marked **Synced from hub**: its notes can change there and sync, and only the hub changes what the collection says.
 
 ### Sync through a hub (experimental)
 
 Update the hub and its nodes together. Memory sync pauses between versions that disagree about lowercase [note names](#note-names).
 
-A [hub](/docs/serve/#linked-processes-experimental) can keep a collection in step with the nodes paired with it. This is experimental. The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/#api) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
+A [hub](/docs/serve/nodes/) can keep a collection in step with the nodes paired with it. This is experimental. The hub decides what each node syncs. Once the hub shares a collection with a node, from the [API](/docs/serve/api/) or the [Memory page](#the-memory-page), the node mirrors it the next time it links, without asking first. To list what syncs, run:
 
 ```bash
 caudra memory collections
@@ -265,7 +265,7 @@ A collection a node creates goes to its hub. The node writes the collection's no
 
 If the hub does not know a target project yet, `caudra memory collections` shows `unknown_project`. The node keeps the request and retries as projects sync or when it next links.
 
-The node's [link limits](/docs/serve/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/#node-scopes). A `services` list without `memory` syncs nothing.
+The node's [link limits](/docs/serve/nodes/#link-limits) also need to serve `memory`, which they do by default, and the hub's [`memory` scope](/docs/serve/nodes/#node-scopes). A `services` list without `memory` syncs nothing.
 
 The files are the truth. Each machine keeps its own journal and summary tree, and only note files travel, matched by name. The hub numbers every change to a collection, Forgets included, and each edit names the version it started from. When two machines edit the same version, the first edit to reach the hub wins the note, and the other becomes a sibling note named `<name>.conflict-<node>-<time>.md`, which every machine gets. The sibling's name shortens a long note name or node label. When 64 such names are taken, the edit waits for a later sync. The [inspector](#the-inspector) shows a note the sync wrote as written on another machine.
 
@@ -279,7 +279,7 @@ Only a delete made through Caudra, by the `memory` tool, the inspector, a dream,
 
 A node that the hub revokes gets no more changes, and the hub refuses its writes. The node keeps its copy.
 
-Browsers and phones read the hub's collections through its [API](/docs/serve/#api) and keep no copy. Project memory, journals, summary trees, transcripts, and access counts never sync. Only the hub [dreams](/docs/learning/#dreams) over a synced collection.
+Browsers and phones read the hub's collections through its [API](/docs/serve/api/) and keep no copy. Project memory, journals, summary trees, transcripts, and access counts never sync. Only the hub [dreams](/docs/learning/#dreams) over a synced collection.
 
 Restoring the hub's state directory from a backup is not supported. The restored hub numbers new changes from versions its nodes already hold, and a note forgotten after the backup comes back on the hub.
 

@@ -18,7 +18,7 @@ running process that has stopped responding still owns its session. You can
 still fork an active session, because the child gets a new ID.
 
 On Linux and macOS, while the
-[web server](/docs/serve/#take-over-a-session) runs, a browser signed in to it
+[web server](/docs/serve/composer/#take-over-a-session) runs, a browser signed in to it
 can move a session that a TUI holds to the server. The TUI saves the session,
 closes its tab with a notice, and stops the session there. The server then opens
 it at once, so `caudra --session <id>`
@@ -200,7 +200,7 @@ A new session is named from its first prompt right away, trimmed to 100 characte
 
 While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. When Title has no binding of its own, it follows the Fast job. That request runs apart from the turn. It never delays a reply, and a failure or timeout leaves the trimmed title in place. It happens once per session, on the first prompt only.
 
-Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
+Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/api/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
 
 Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
@@ -212,7 +212,7 @@ Caudra sets the terminal window title to the title of the focused session. It up
 
 ## Pinned and archived sessions
 
-The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/#caudra-storage), which places it after the other pinned sessions. The [web server](/docs/serve/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
+The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/#caudra-storage), which places it after the other pinned sessions. The [web server](/docs/serve/api/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
 
 ## Message actions
 

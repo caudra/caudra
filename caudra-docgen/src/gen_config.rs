@@ -594,10 +594,10 @@ fn write_serve_section(out: &mut String) {
 fn write_link_section(out: &mut String) {
     write_section(out, "[link]", LinkConfig::FIELDS);
     out.push_str(
-        "This table chooses the hubs a [linked](/docs/serve/#linked-processes-experimental) \
+        "This table chooses the hubs a [linked](/docs/serve/nodes/) \
          process links to. Only the global `caudra.toml` may hold this \
          table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty \
-         one. The machine's [link limits](/docs/serve/#link-limits) set what a hub may do \
+         one. The machine's [link limits](/docs/serve/nodes/#link-limits) set what a hub may do \
          here, and the hub that manages the machine changes them.\n\n\
          ```toml\n\
          [link]\n\
@@ -1110,7 +1110,7 @@ const HOT_RELOAD_SECTION: &str = r#"## Hot reload
 
 While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`.
 
-`caudra serve`, `caudra node`, `caudra acp`, and headless runs watch only skills, system prompt profiles, and custom commands. They watch your personal directories, such as `~/.config/caudra/skills/`, and the copies a [hub library](/docs/skills/#hub-library) gave the machine, which the terminal UI watches too. An edit there applies as the table below says, and an ACP client gets a new `available_commands_update`. These processes read other config files once, at startup, except for changes made from the web UI's [node pages](/docs/serve/#manage-a-node).
+`caudra serve`, `caudra node`, `caudra acp`, and headless runs watch only skills, system prompt profiles, and custom commands. They watch your personal directories, such as `~/.config/caudra/skills/`, and the copies a [hub library](/docs/skills/#hub-library) gave the machine, which the terminal UI watches too. An edit there applies as the table below says, and an ACP client gets a new `available_commands_update`. These processes read other config files once, at startup, except for changes made from the web UI's [node pages](/docs/serve/nodes/#manage-a-node).
 
 A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
 
@@ -1411,7 +1411,7 @@ Settings go in `caudra.toml`. It has two places, and both are optional:
 
 When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental Lua setting](#experimental-features), which applies at startup.
 
-In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
+In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/node-settings/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
 
 Settings apply in this order, and each layer overrides the ones before it:
 

@@ -60,7 +60,7 @@ Inside Orca, Orca creates the worktree and lists it in its sidebar. Orca needs a
 
 The new pane runs the same Caudra executable. If an upgrade replaced it while Caudra was running, the pane runs the replacement at that path. If neither file remains, the pane runs `caudra` from `PATH`.
 
-An agent can also run `git worktree add` in its shell. Caudra records which session added the worktree, and the [web UI](/docs/serve/#projects-and-worktrees) lists the worktree under the checkout where that session worked when it added it.
+An agent can also run `git worktree add` in its shell. Caudra records which session added the worktree, and the [web UI](/docs/serve/projects/) lists the worktree under the checkout where that session worked when it added it.
 
 ## Closing a worktree
 

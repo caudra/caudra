@@ -163,7 +163,7 @@ Caudra reads Office files in a separate process that gets 60 seconds and 2 GiB o
 
 ## In the web UI {#in-the-web-ui-experimental}
 
-The [web UI](/docs/serve/) of `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/#files-and-changes-experimental) page by page.
+The [web UI](/docs/serve/) of `caudra serve` shows a live preview of Typst documents, and [compares two versions of a PDF](/docs/serve/files/) page by page.
 
 Open a `.typ` file, and its tab shows the compiled PDF beside the editor, or below it on a narrow screen. **Preview** in the tab bar shows or hides it. The preview compiles the file as it is on disk. It compiles again after you save, and after a change to another file the document reads, such as an included chapter or an image.
 
@@ -171,7 +171,7 @@ Errors and warnings are listed above the PDF, with their hints and the lines the
 
 The preview downloads no packages. For a package missing from the cache, it tells you to ask the agent to compile the document. The PDF goes only to your browser, and the preview writes no file.
 
-To start a document from a template, open **New tab**, then **Typst document…** under **New file**, or **Document** on [Home](/docs/serve/#home). Pick the worktree and one of its templates, which include the user and project templates, then name the file. **Create** copies the template's files and opens the new document with its preview. It never replaces a file and never writes outside the worktree.
+To start a document from a template, open **New tab**, then **Typst document…** under **New file**, or **Document** on [Home](/docs/serve/web-ui/#home). Pick the worktree and one of its templates, which include the user and project templates, then name the file. **Create** copies the template's files and opens the new document with its preview. It never replaces a file and never writes outside the worktree.
 
 ## Limits
 

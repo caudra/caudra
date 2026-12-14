@@ -73,7 +73,7 @@ Delivery exposes the message to the recipient's model provider as conversation c
 
 The [Messaging page](/docs/messaging/#message-agents-as-you) sends your messages as **You**. Only the hub marks a message as yours, for a device you signed in, so a linked machine, an ingress token, an app, or a `--from` label cannot claim to be you. Your message reaches the recipient as received mail, through its inbound policy and screening. It never counts as a prompt typed in that session, so it approves no action and changes no permission. An agent's private reply to you is untrusted text from that agent.
 
-Only you change a session's subscriptions, consumer groups, and broadcast setting, in the session or on the [Messaging page](/docs/messaging/#change-memberships). A session on another machine also needs the node's `mail:control` [scope](/docs/serve/#node-scopes), which pairing does not grant. The `mail` and `mail:wake` scopes, apps, and agent tools cannot change membership. A membership change leaves the session's inbound policy and its project's restrictions as they are.
+Only you change a session's subscriptions, consumer groups, and broadcast setting, in the session or on the [Messaging page](/docs/messaging/#change-memberships). A session on another machine also needs the node's `mail:control` [scope](/docs/serve/nodes/#node-scopes), which pairing does not grant. The `mail` and `mail:wake` scopes, apps, and agent tools cannot change membership. A membership change leaves the session's inbound policy and its project's restrictions as they are.
 
 ### Screening received messages
 
@@ -993,7 +993,7 @@ A decision about a tool call goes on that call's card. While the engine works, t
 
 A decision about a turn, such as memory recall, a skill or `code` module suggestion, or compaction, is a chip at the right edge of the row that started it: your message, the todo card that started a step, a goal check, or a compaction notice. Click the chip to see what it was based on.
 
-The [web UI](/docs/serve/#chat) shows the same chips with the same words. Resting the mouse on them opens the decisions in a popover, and clicking them keeps it open. On a phone, tapping them opens a sheet from the bottom. Neither changes whether the card is folded. Each scored candidate has a bar, dimmed when the candidate fell short. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
+The [web UI](/docs/serve/chat/) shows the same chips with the same words. Resting the mouse on them opens the decisions in a popover, and clicking them keeps it open. On a phone, tapping them opens a sheet from the bottom. Neither changes whether the card is folded. Each scored candidate has a bar, dimmed when the candidate fell short. On a phone, or anywhere the pointer is a finger, the chips are always counted, such as `◆ 1 decision`. A folded group of tool cards shows only how many warnings its cards hold.
 
 A feature in `shadow` mode shows its decision marked `shadow` with what it would have done, and changes nothing. When an enabled feature's call fails or times out, a warning says the default applied. It appears once per feature, until the engine answers that feature again, so an engine that stays down does not fill the transcript. Cancelled calls, calls made stale by a mode or configuration change, and answers that changed nothing show no decision, and a waiting chip on their card goes away. Permission advice stays in the permission prompt.
 

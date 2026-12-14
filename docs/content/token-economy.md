@@ -178,7 +178,7 @@ Press `g` in `/usage` to switch from this session to its project, then to everyt
 
 A long list of providers, models, projects, worktrees, or months shows the 8 that cost the most and ends in `... and N more`. Click that line to show the rest, and `show less` to fold it again, or press `e` to open or close every list at once. Purposes always show in full.
 
-In the web UI, the [Usage](/docs/serve/#usage) page shows the same ledger over time, with charts and filters, for the server and every node it manages.
+In the web UI, the [Usage](/docs/serve/usage/#usage) page shows the same ledger over time, with charts and filters, for the server and every node it manages.
 
 From the shell:
 

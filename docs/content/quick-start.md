@@ -134,7 +134,7 @@ caudra serve
 3. When the default model's provider has no account, select **Connect a model provider** and sign in or paste a key.
 4. Type a prompt in the box under the heading and press Enter.
 
-In the TUI, `/web` opens the web UI in your browser, and starts the server first when none runs. See [Web server](/docs/serve/) for the terminal's keys, other devices, and everything the web UI does.
+In the TUI, `/web` opens the web UI in your browser, and starts the server first when none runs. See [Caudra Serve](/docs/serve/) for the terminal's keys, other devices, and everything the web UI does.
 
 ## Default model (optional)
 

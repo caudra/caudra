@@ -64,7 +64,7 @@ The JSON fields, `--output-format` options, and `--verbose` behavior are the sam
 
 ## Agent messaging {#cross-session-messaging}
 
-Messages travel through a [hub](/docs/messaging/#the-hub), and these sessions take part once their process links to one: those that `caudra serve` and [`caudra node`](/docs/serve/#linked-processes-experimental) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
+Messages travel through a [hub](/docs/messaging/#the-hub), and these sessions take part once their process links to one: those that `caudra serve` and [`caudra node`](/docs/serve/nodes/) run, a one-shot `--print` run, an [SDK stream session](#sdk-stream-mode), and a session that a standalone [`caudra acp`](/docs/acp/) starts.
 
 The last three link to the hub that holds this machine's mail, picked as [The hub](/docs/messaging/#the-hub) describes. That link carries only messages. The hub shows neither the process nor its sessions in the web UI and opens nothing on the link. While the process runs, it dials again after a lost or failed link, so a hub started later picks it up. As it starts, the process waits at most one second for the hub. Without one it runs anyway, and a send fails with `Messaging needs a running hub`.
 

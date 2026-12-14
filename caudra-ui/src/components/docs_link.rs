@@ -100,7 +100,7 @@ impl DocsTopic {
             Self::Sessions => "commands#sessions",
             Self::Relocation => "sessions#moving-sessions-to-another-directory",
             Self::Worktrees => "worktrees#the-worktree-picker",
-            Self::Link => "serve#link-a-tui",
+            Self::Link => "serve/link-tui",
             Self::Review => "review",
             Self::Rewind => "sessions#conversation-revert",
             Self::MessageActions => "sessions#message-actions",

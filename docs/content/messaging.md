@@ -3,7 +3,7 @@ title: "Agent messaging"
 description: "Let sessions and persistent agents on your machines message each other and commission work through your hub, and let scripts and webhooks reach them."
 ---
 
-Agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/#linked-processes-experimental) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](#commissions) another one to do a piece of work and track it until the work ends. A script or a [webhook](#webhooks-and-machine-senders) can send to any of them. The web UI's [Messaging page](#the-messaging-page) shows all of this traffic, changes subscriptions on every machine, and lets you message agents yourself.
+Agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/nodes/) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](#commissions) another one to do a piece of work and track it until the work ends. A script or a [webhook](#webhooks-and-machine-senders) can send to any of them. The web UI's [Messaging page](#the-messaging-page) shows all of this traffic, changes subscriptions on every machine, and lets you message agents yourself.
 
 Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. Subagents cannot take part.
 
@@ -24,7 +24,7 @@ warning: No decision engine is configured, so messages are delivered unscreened.
 
 It checks these, in order:
 
-- Whether the [link limits](/docs/serve/#link-limits) serve `mail`.
+- Whether the [link limits](/docs/serve/nodes/#link-limits) serve `mail`.
 - The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
 - Whether the hub's owner paused mail.
 - This machine's [persistent agents](#persistent-agents), and whether mail wakes each one now.
@@ -35,7 +35,7 @@ The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/#linked-processes-experimental) to the same hub. Messages travel over that link, so they need its `mail` service, which the [link limits](/docs/serve/#link-limits) allow by default, and the hub's `mail` [scope](/docs/serve/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/nodes/) to the same hub. Messages travel over that link, so they need its `mail` service, which the [link limits](/docs/serve/nodes/#link-limits) allow by default, and the hub's `mail` [scope](/docs/serve/nodes/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
 
 A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine while it runs, else the only paired hub it links to. A TUI or `caudra node` moves its mail to the local server once that server starts, and back to the paired hub once it stops. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
 
@@ -81,11 +81,11 @@ Create one on the hub's machine with [`caudra agents`](/docs/cli/#caudra-agents)
 caudra agents create --alias release --cwd /home/me/src/app
 ```
 
-The hub gives the agent a permanent id, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`, and pins it to one machine. That is the hub's own machine, unless `--node` names a [paired node](/docs/serve/#linked-processes-experimental). The id never passes to another agent, to a fork, or to a replacement session. A hub keeps at most 256 persistent agents.
+The hub gives the agent a permanent id, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`, and pins it to one machine. That is the hub's own machine, unless `--node` names a [paired node](/docs/serve/nodes/). The id never passes to another agent, to a fork, or to a replacement session. A hub keeps at most 256 persistent agents.
 
 When mail reaches an agent with no live conversation, the hub wakes it. The pinned machine opens the agent's conversation in its `--cwd`, and the hub then delivers the mail to the conversation's inbox. The agent's inbound policy and your review apply to the message as they apply to any message, and the message never arrives as a prompt. The first wake creates the conversation, and each later wake opens the same one again. A reopened conversation keeps the model it was saved with. The inbound policy and the permission ceiling of the agent's current definition apply at every wake. The conversation stays open until you stop it.
 
-Only the server or a `caudra node` on the pinned machine opens the conversation, never a TUI. That process's [link policy](/docs/serve/#linked-processes-experimental) applies. A paused process or a `--cwd` outside its roots opens nothing, and the first wake also needs a process that takes new sessions. The mail stays queued at the hub, and the [inbox](#the-inbox-in-the-web-ui) shows why, in these cases:
+Only the server or a `caudra node` on the pinned machine opens the conversation, never a TUI. That process's [link policy](/docs/serve/nodes/) applies. A paused process or a `--cwd` outside its roots opens nothing, and the first wake also needs a process that takes new sessions. The mail stays queued at the hub, and the [inbox](#the-inbox-in-the-web-ui) shows why, in these cases:
 
 - The machine is not linked.
 - The machine is paused.
@@ -346,7 +346,7 @@ With `{ wait: true }`, `messaging.commission` returns once the commission finish
 
 The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
 
-[`caudra commissions`](/docs/cli/#caudra-commissions), the web UI's [inbox](#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/#api):
+[`caudra commissions`](/docs/cli/#caudra-commissions), the web UI's [inbox](#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/api/):
 
 | Route | What it does |
 |---|---|
@@ -390,7 +390,7 @@ When the commission finishes, the hub mails the requester its outcome once, even
 
 Once an assignee claims the commission, these also return `live`: the `session` and `node` it runs on, the `attempt`, `claimed_ms`, and `finished_ms` once the attempt ended. The hub's API adds `watch`, the node a browser reaches that session through: `self` with the hub's `machine` name, or a linked node's id. To watch that work, pass the session and the commission's id to [`_caudra/session/observe`](/docs/acp/#observing-a-session-experimental). The assignee's session marks where it worked on the commission. The markers show in your view, and the model never sees them.
 
-In the [web UI](/docs/serve/#commissions-experimental), **Watch** on a commission opens this view for you. It shows the assignee's messages and tool calls as they happen, read-only, on a connection of its own that never prompts or controls the session. **Show whole conversation** widens it to the rest of the session. When it cannot show the work live, it says why and still shows the hub's state and notes. A report or outcome that reaches a chat in the web UI shows the commission's card under the message, with **Watch** and **Live work**, which shows the same work inside the card.
+In the [web UI](/docs/serve/composer/#commissions-experimental), **Watch** on a commission opens this view for you. It shows the assignee's messages and tool calls as they happen, read-only, on a connection of its own that never prompts or controls the session. **Show whole conversation** widens it to the rest of the session. When it cannot show the work live, it says why and still shows the hub's state and notes. A report or outcome that reaches a chat in the web UI shows the commission's card under the message, with **Watch** and **Live work**, which shows the same work inside the card.
 
 #### Watch from the TUI
 
@@ -421,7 +421,7 @@ Guidance stays at the request's place in its chain of agent turns, as reports do
 
 ## The Messaging page
 
-**Messaging** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu opens a [server page](/docs/serve/#server-pages) at `/hub/messaging`. It covers the hub's own sessions and those of every linked machine. The hub answers for all of them, so the browser never connects to an agent. A node on the **Nodes** page and a session each link to the page, filtered to that machine or session.
+**Messaging** in the [web UI](/docs/serve/web-ui/)'s **Settings** menu opens a [server page](/docs/serve/web-ui/#server-pages) at `/hub/messaging`. It covers the hub's own sessions and those of every linked machine. The hub answers for all of them, so the browser never connects to an agent. A node on the **Nodes** page and a session each link to the page, filtered to that machine or session.
 
 The header picks the scope, **All machines**, **This hub**, or one node, and shows how fresh the hub's data is. It also holds **Compose** and **New topic**. The scope changes only what the page shows. It never narrows who receives what you send, so a preview also lists recipients outside the scope.
 
@@ -443,7 +443,7 @@ The page identifies a live copy of a session by its machine and process, and a p
 
 Open a message in **Activity** to read its thread, its actual recipients, the times the hub recorded, each recipient's outcome and reason, and the work it queued, with a link to its review when one waits. Each sender and recipient shows the name and machine it had when the message went out. A message that an earlier Caudra recorded shows them as unknown. Reading approves nothing, moves no session's catch-up, and starts no turn.
 
-**Participants** also creates, edits, pauses, resumes, retires, and reclaims persistent agents, as [`caudra agents`](/docs/cli/#caudra-agents) does, and shows what each change does before it saves. **Work** runs [group and work operations](/docs/cli/#consumer-groups-from-the-shell) after a confirmation that names their side effects, such as a retry that may repeat what an earlier attempt did. It reads the item's state again when you confirm. An action you cannot take is greyed out with the reason, such as a missing [grant](/docs/serve/#node-scopes).
+**Participants** also creates, edits, pauses, resumes, retires, and reclaims persistent agents, as [`caudra agents`](/docs/cli/#caudra-agents) does, and shows what each change does before it saves. **Work** runs [group and work operations](/docs/cli/#consumer-groups-from-the-shell) after a confirmation that names their side effects, such as a retry that may repeat what an earlier attempt did. It reads the item's state again when you confirm. An action you cannot take is greyed out with the reason, such as a missing [grant](/docs/serve/nodes/#node-scopes).
 
 ### Change memberships
 
@@ -465,7 +465,7 @@ A persistent agent keeps its memberships in its definition at the hub. The page 
 
 Each target reports its own result. A retry reads every target again and repeats only the changes that did not finish.
 
-A session on another machine changes only when the hub grants that node the `mail` and `mail:control` [scopes](/docs/serve/#node-scopes). Pairing does not grant `mail:control`, so add it under **Grants** on the node's page or with [`caudra serve nodes grant`](/docs/cli/#caudra-serve). The hub and the node both check the grant when a change runs, so revoking it stops the changes that have not run yet.
+A session on another machine changes only when the hub grants that node the `mail` and `mail:control` [scopes](/docs/serve/nodes/#node-scopes). Pairing does not grant `mail:control`, so add it under **Grants** on the node's page or with [`caudra serve nodes grant`](/docs/cli/#caudra-serve). The hub and the node both check the grant when a change runs, so revoking it stops the changes that have not run yet.
 
 ### Message agents as you
 
@@ -491,13 +491,13 @@ The hub keeps one inbox of what waits for you across every linked machine: held 
 
 ### The inbox in the web UI
 
-**Inbox** in the [web UI](/docs/serve/#web-ui)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub's mail is unavailable, **Inbox** says so. The [Messaging page](#the-messaging-page) shows the same items under **Inbox**, in **Needs review**.
+**Inbox** in the [web UI](/docs/serve/web-ui/)'s **Settings** menu groups the items under **Waiting for you**, for a persistent agent's conversation that waits on a permission, a question, or a sign-in, then **Commissions to approve**, **Failed commissions**, **Paused group work**, **Held for review**, **Not delivered yet**, **Expired**, and **Undeliverable**. Each item names its recipient, its age, its sender, and the reason. A message from a webhook, a script, or another machine says so after the sender's name. While the hub's mail is unavailable, **Inbox** says so. The [Messaging page](#the-messaging-page) shows the same items under **Inbox**, in **Needs review**.
 
 **Review** on a held message shows its text and approves or rejects it. The machine that holds the message decides with its own inbound policy. When the message changed there after you opened it, that machine refuses the decision, and the review shows the message as it is now. A held [thread](#threads) reply names the topic of its thread in the list and in the review.
 
 A paused [group work item](#consumer-groups) shows its group, its publisher, the start of its message, and why it paused. **Retry** hands it to the group's members again with a full set of attempts, and **Cancel** in its **⋯** menu gives up on it, as `/groups retry` and `/groups cancel` do. When the item changed after the list showed it, the hub refuses, and the list shows it as it is now. **Paused** at the top of the list shows only those items.
 
-A commission awaiting your approval is marked **Needs approval**. **Review** opens its whole request, who asked whom, and its due date, with **Approve** and **Reject…** together. Rejecting asks for a reason, which the requester reads. A commission that failed or that its assignee declined waits under **Failed commissions** with its reason until you select **Dismiss** in its **⋯** menu. A commission you rejected does not show there. **Commissions** lists every commission. One a machine started on has **Watch**, and one that is accepted or in progress has **Guide** in its **⋯** menu, as [Commissions](/docs/serve/#commissions-experimental) in the web UI describes.
+A commission awaiting your approval is marked **Needs approval**. **Review** opens its whole request, who asked whom, and its due date, with **Approve** and **Reject…** together. Rejecting asks for a reason, which the requester reads. A commission that failed or that its assignee declined waits under **Failed commissions** with its reason until you select **Dismiss** in its **⋯** menu. A commission you rejected does not show there. **Commissions** lists every commission. One a machine started on has **Watch**, and one that is accepted or in progress has **Guide** in its **⋯** menu, as [Commissions](/docs/serve/composer/#commissions-experimental) in the web UI describes.
 
 The list shows at most 200 commissions of each kind and 100 paused work items, and says how many more wait under each heading past that.
 
@@ -507,7 +507,7 @@ With [push notifications](/docs/mobile/#push-notifications-experimental) on, the
 
 ### Agents and the inbox over HTTP
 
-The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/#api). A path that names an agent takes its id or its messaging name. Every route but `GET /api/messaging/status` answers `503` with `{"reason": "mail_unavailable"}` while the hub's mail is unavailable because it failed to start.
+The hub serves its agents and its inbox under `/api`, with the same credential as the rest of the [API](/docs/serve/api/). A path that names an agent takes its id or its messaging name. Every route but `GET /api/messaging/status` answers `503` with `{"reason": "mail_unavailable"}` while the hub's mail is unavailable because it failed to start.
 
 | Route | What it does |
 |---|---|
@@ -533,7 +533,7 @@ A program that cannot run `caudra`, such as a CI service or a home automation sy
 caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 ```
 
-In the [web UI](/docs/serve/#web-ui), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub's mail is available.
+In the [web UI](/docs/serve/web-ui/), **Webhooks** in the sidebar's **Settings** menu lists, creates, changes, and revokes the same tokens. It shows a new token's secret and signing key once, in the dialog that creates the token. The menu offers **Webhooks** only while the hub's mail is available.
 
 The token reaches only the messaging names and topic patterns it lists. `POST /mail/send` sends to one name, and `POST /mail/publish` publishes on one topic:
 

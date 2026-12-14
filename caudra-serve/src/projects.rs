@@ -3499,7 +3499,7 @@ mod tests {
     #[cfg(unix)]
     const TERMINALS_LEFT_RUNNING: &str =
         "the stop left the terminals running while it waited for a worktree change";
-    const SERVE_DOCS: &str = include_str!("../../docs/content/serve.md");
+    const SERVE_API_DOCS: &str = include_str!("../../docs/content/serve/api.md");
     const STUCK_DOCS_BEFORE: &str = "So does one while ";
     const STUCK_DOCS_AFTER: &str =
         " git commands the server started are still starting, running or left behind";
@@ -7385,7 +7385,7 @@ mod tests {
 
     #[test]
     fn the_docs_say_how_many_git_commands_leave_changes_stuck() {
-        assert!(SERVE_DOCS.contains(&format!(
+        assert!(SERVE_API_DOCS.contains(&format!(
             "{STUCK_DOCS_BEFORE}{MAX_IN_FLIGHT}{STUCK_DOCS_AFTER}"
         )));
     }

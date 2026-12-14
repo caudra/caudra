@@ -93,9 +93,9 @@ The address of a deck opened from **Files** names the slide and the step, such a
 
 On a black or white screen, any key shows the slide again. On a touch screen, swipe sideways to step and up or down to change slides, or tap near the left or right edge to step. Hold the mouse button or a finger on the slide to point with a laser, whose trail fades and never reaches the file.
 
-The slide's number and title show for a moment after each change, and **Slides** shows every slide in a strip. **Add slide** adds a picture of the slide and a note that names the frame and its shapes by id to a [session](/docs/serve/#add-to-a-session). While Present runs, the screen stays on where the browser allows it, and the mouse pointer hides after 2 seconds without moving.
+The slide's number and title show for a moment after each change, and **Slides** shows every slide in a strip. **Add slide** adds a picture of the slide and a note that names the frame and its shapes by id to a [session](/docs/serve/composer/#add-to-a-session). While Present runs, the screen stays on where the browser allows it, and the mouse pointer hides after 2 seconds without moving.
 
-Transitions run when a slide comes in, and steps crossfade. With [**Effects**](/docs/serve/#web-ui) set to **Reduced** under **Appearance**, or with the system asking for reduced motion, every change is instant.
+Transitions run when a slide comes in, and steps crossfade. With [**Effects**](/docs/serve/web-ui/) set to **Reduced** under **Appearance**, or with the system asking for reduced motion, every change is instant.
 
 ## Presenter view
 
@@ -140,7 +140,7 @@ Ink stays on its slide until you leave Present, and the audience window shows it
 | **Slides as PNG (zip)** | One PNG per slide, named by number and title, such as `02-goals.png` |
 | **This slide as PNG** | The slide on screen at the step shown, in Present only. A slide with steps adds the step to the name, such as `02-goals-1.png` |
 
-The server prints the deck in a hidden tab of the project's [built-in browser](/docs/serve/#built-in-browser-experimental). The PDF's outline names each slide where that Chromium supports outlines. When the server has no browser to print in, the PDF items open your browser's print dialog instead, where **Save as PDF** saves the deck. A project exports one deck at a time and the server two, and an export started while those run fails at once.
+The server prints the deck in a hidden tab of the project's [built-in browser](/docs/serve/browser/). The PDF's outline names each slide where that Chromium supports outlines. When the server has no browser to print in, the PDF items open your browser's print dialog instead, where **Save as PDF** saves the deck. A project exports one deck at a time and the server two, and an export started while those run fails at once.
 
 The agent has two calls of its own:
 
