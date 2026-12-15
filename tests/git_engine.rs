@@ -217,9 +217,17 @@ const NO_GLOBAL_CONFIG: (&str, &str) = ("GIT_CONFIG_GLOBAL", "/dev/null");
 const NO_SYSTEM_CONFIG: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
 /// Commits in a history whose graph takes a walk several times [`BRIEF`] to lay out.
 const LONG_HISTORY: usize = 200_000;
+/// A time limit far below what laying out [`LONG_HISTORY`] or rebuilding [`slow_chain`] takes, so
+/// a job doing either ends at it however fast the machine.
 const BRIEF: Limits = Limits {
     time: Duration::from_millis(50),
     memory: WALK_LIMITS.memory,
+};
+/// What a write's engine may take when it must end at its time limit: [`SMALL`]'s memory and
+/// [`BRIEF`]'s time.
+const BRIEF_WRITE_LIMITS: Limits = Limits {
+    time: BRIEF.time,
+    memory: SMALL.memory,
 };
 /// Every this many commits of [`LONG_HISTORY`] merges the one before its parent too.
 const MERGE_EVERY: usize = 7;
@@ -348,8 +356,9 @@ impl Drawn {
     }
 }
 
-/// A chain the engine takes a while to rebuild: [`LINK`] doubled to [`SWOLLEN_DOUBLINGS`] times
-/// its size and back, over and over, up to [`MAX_DELTA_CHAIN`] links, ending in `tip`.
+/// A chain the engine takes a while to rebuild, over half a second on a CI runner: [`LINK`]
+/// doubled to [`SWOLLEN_DOUBLINGS`] times its size and back, over and over, up to
+/// [`MAX_DELTA_CHAIN`] links, ending in `tip`.
 #[cfg(target_os = "linux")]
 fn slow_chain(tip: &'static [u8]) -> Vec<Link> {
     let swell =
@@ -1525,19 +1534,19 @@ fn an_operation_whose_refs_peel_past_the_time_limit_is_refused_within_a_second_o
     operation: fn(&Repo) -> Result<GitOutput, OpsError>,
 ) {
     let dir = slow_tag();
-    start_from(PathBuf::from(BINARY), SHORT);
+    start_from(PathBuf::from(BINARY), BRIEF);
     let repo = Repo::discover(dir.path()).unwrap();
     let started = Instant::now();
     let refused = operation(&repo);
     assert!(
         matches!(
             refused,
-            Err(OpsError::Scm(ScmError::TimeLimit(seconds))) if seconds == SHORT.time.as_secs()
+            Err(OpsError::Scm(ScmError::TimeLimit(seconds))) if seconds == BRIEF.time.as_secs()
         ),
         "{refused:?}"
     );
     assert!(
-        started.elapsed() < SHORT.time + TIME_LIMIT_GRACE,
+        started.elapsed() < BRIEF.time + TIME_LIMIT_GRACE,
         "{:?}",
         started.elapsed()
     );
@@ -1710,11 +1719,11 @@ fn a_write_from_objects_rebuilt_past_the_memory_cap_is_refused(write: GitWrite) 
 #[test_case(GitWrite::StageHunk ; "a_hunk_staged")]
 #[test_case(GitWrite::Resolve ; "a_resolution")]
 fn a_write_whose_engine_ends_at_its_time_limit_writes_nothing(write: GitWrite) {
-    let written = Written::new(WRITE_LIMITS, SMALL_BASE, slow_chain, write.stages());
+    let written = Written::new(BRIEF_WRITE_LIMITS, SMALL_BASE, slow_chain, write.stages());
     let before = written.written();
     assert_eq!(
         written.refusal(write),
-        ScmError::TimeLimit(WRITE_LIMITS.time.as_secs()).to_string()
+        ScmError::TimeLimit(BRIEF_WRITE_LIMITS.time.as_secs()).to_string()
     );
     assert_eq!(written.written(), before);
     assert!(!before.2);
