@@ -14,6 +14,7 @@ import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
+import { until } from "#web/test/owner-agent"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 import { RESTART_PATH } from "@/store/shell"
 
@@ -294,6 +295,7 @@ test.each([
   expect(restarts).toEqual([])
   const start = toast.getHistory().length
   await act(async () => document.querySelector<HTMLElement>(CONFIRM_RESTART)!.click())
+  await until(() => toast.getHistory().length > start)
 
   expect(restarts).toEqual(["POST"])
   expect(toast.getHistory().slice(start).map((entry) => "title" in entry && entry.title)).toEqual([shown])
