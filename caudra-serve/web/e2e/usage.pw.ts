@@ -151,6 +151,8 @@ test("project totals include every checkout until a worktree is chosen", async (
 
 test("the chart stacks each key's bar in its own colour, a bar filters by its key, and a legend entry hides it", async ({ page }) => {
   await signIn(page)
+  // Each bar grows in on its own animation clock, so on a loaded machine stacked segments meet only once both settle.
+  await page.emulateMedia({ reducedMotion: "reduce" })
   await page.goto(`/usage?range=${encodeURIComponent('"7d"')}&measure=${encodeURIComponent('"tokens"')}&split=${encodeURIComponent('"provider_account"')}`)
   const chart = page.getByRole("main").getByTestId("usage-time-chart")
   const legend = chart.getByTestId("usage-chart-legend").getByRole("button")
