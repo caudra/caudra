@@ -15,7 +15,7 @@ test("resetting one endpoint keeps measurements for the other provider and the d
     import { Database } from 'bun:sqlite'
     const [root, model] = process.argv.slice(-2)
     const path = [...new Bun.Glob('**/caudra.db').scanSync({cwd: root, absolute: true})][0]
-    const db = new Database(path, {create: false})
+    const db = new Database(path, { readwrite: true, create: false })
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
     const endpoint = db.prepare("INSERT INTO speed_endpoints (kind, provider, origin, tier, model, fast, last_used) VALUES (?, ?, '', '', ?, 0, ?)")
     const sample = db.prepare("INSERT INTO speed_samples (endpoint, recorded_at, purpose, effort, outcome, flags, head_us, first_event_us, first_content_us, last_content_us, done_us, content_events, thinking_bytes, input, cache_read, cache_write, output, reasoning, predicted_ttft_us, predicted_total_us) VALUES (?, ?, ?, NULL, 0, ?, 100000, ?, 120000, ?, ?, ?, 0, 120, 0, 0, ?, 0, 150000, ?)")

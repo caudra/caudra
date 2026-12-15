@@ -47,7 +47,7 @@ async function seedUsage(runtime: Runtime) {
     import { Database } from "bun:sqlite"
     const [root, project, hour, twoDaysAgo, now, title] = process.argv.slice(-6)
     const file = [...new Bun.Glob("**/caudra.db").scanSync({ cwd: root, absolute: true })][0]
-    const db = new Database(file, { create: false })
+    const db = new Database(file, { readwrite: true, create: false })
     db.exec("PRAGMA busy_timeout = 5000")
     const linked = project + "/worktrees/${FEATURE}"
     const ledger = db.prepare("INSERT OR REPLACE INTO usage_ledger (bucket_start, provider, provider_account, model, cwd, project, worktree, purpose, ephemeral, subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns) VALUES (?, ?, ?, ?, ?, ?, ?, 'chat', 0, ?, 1000, 200, 0, 3000, ?, 2, 0)")

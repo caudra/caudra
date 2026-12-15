@@ -23,7 +23,7 @@ async function database(stateHome: string, sql: string, ...params: (string | num
     import { Database } from "bun:sqlite"
     const [root, sql, ...params] = JSON.parse(process.argv.at(-1))
     const file = [...new Bun.Glob("**/caudra.db").scanSync({ cwd: root, absolute: true })][0]
-    const db = new Database(file, { create: false })
+    const db = new Database(file, { readwrite: true, create: false })
     db.exec("PRAGMA busy_timeout = 5000")
     console.log(JSON.stringify(db.prepare(sql).all(...params)))
     db.close()

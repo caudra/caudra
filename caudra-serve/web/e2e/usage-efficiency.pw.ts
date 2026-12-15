@@ -15,7 +15,7 @@ test("efficiency groups seeded tasks by model, leaves mixed ones out until asked
     import { Database } from 'bun:sqlite'
     const [root, model] = process.argv.slice(-2)
     const path = [...new Bun.Glob('**/caudra.db').scanSync({cwd: root, absolute: true})][0]
-    const db = new Database(path, {create: false})
+    const db = new Database(path, { readwrite: true, create: false })
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON')
     const task = db.prepare("INSERT INTO efficiency_tasks (session_id, kind, started_at, closed_at, close_reason, outcome, outcome_source, confirmed, uncertain, turns, corrections, provider, model, effort, mixed, task_type, size, cwd, steps, tool_calls, tool_errors, input, cache_read, cache_write, output, reasoning, cost, unpriced, subscription, subagent_cost, compaction_cost, duration_ms) VALUES (randomblob(16), ?, ?, ?, 'new_request', ?, 'judge', 1, ?, 2, ?, ?, ?, 'high', ?, 'feature', 3, '/tmp/efficiency-e2e', 5, 7, 0, 1000, 20000, 500, 800, 100, 0.25, 0, 0, 0, 0, 60000)")
     const turn = db.prepare("INSERT INTO efficiency_turns (session_id, prompt_id, started_at, ended_at, cwd, origin, end_reason, tool_calls, tool_errors, settled_at, task) VALUES (randomblob(16), randomblob(16), ?1, ?1, '/tmp/efficiency-e2e', 'user', 'finished', 1, 0, ?1, ?2)")
