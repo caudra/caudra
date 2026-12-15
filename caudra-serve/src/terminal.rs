@@ -291,11 +291,9 @@ impl TerminalRefusal {
     fn start(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::Start(error.into())
     }
-}
 
-impl IntoResponse for TerminalRefusal {
-    fn into_response(self) -> Response {
-        let status = match self {
+    pub(crate) fn status(&self) -> StatusCode {
+        match self {
             Self::RelativeCwd(_)
             | Self::NoDirectory(_)
             | Self::BadSize
@@ -307,22 +305,29 @@ impl IntoResponse for TerminalRefusal {
             Self::Starting(_) | Self::BeingRemoved(_) => StatusCode::CONFLICT,
             Self::Stopping => StatusCode::SERVICE_UNAVAILABLE,
             #[cfg(unix)]
-            Self::NoReaper => {
-                tracing::error!(error = %self, "terminal refused");
-                StatusCode::SERVICE_UNAVAILABLE
-            }
-            #[cfg(unix)]
-            Self::LeftRunning => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoReaper | Self::LeftRunning => StatusCode::SERVICE_UNAVAILABLE,
             #[cfg(target_os = "macos")]
-            Self::Unwatchable(_) => {
-                tracing::error!(error = %self, "terminal refused");
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::Unwatchable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Start(_) | Self::Resize(_) | Self::Task(_) | Self::NoExecutable => {
-                tracing::error!(error = %self, "terminal route failed");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-        };
+        }
+    }
+}
+
+impl IntoResponse for TerminalRefusal {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        match self {
+            #[cfg(unix)]
+            Self::NoReaper => tracing::error!(error = %self, "terminal refused"),
+            #[cfg(target_os = "macos")]
+            Self::Unwatchable(_) => tracing::error!(error = %self, "terminal refused"),
+            _ if status == StatusCode::INTERNAL_SERVER_ERROR => {
+                tracing::error!(error = %self, "terminal route failed");
+            }
+            _ => {}
+        }
         (status, self.to_string()).into_response()
     }
 }
@@ -2072,6 +2077,11 @@ fn close_all(terminals: &[&Terminal]) -> usize {
         .map(|terminal| {
             terminal.closed.store(true, Ordering::Relaxed);
             drop(lock(&terminal.input).take());
+            #[cfg(target_os = "linux")]
+            if let Backend::Computer(computer) = &*terminal.backend {
+                computer.close();
+                return 0;
+            }
             #[cfg(unix)]
             if let Some(held) = terminal.held() {
                 return held.end(Some(holders_told));
@@ -2336,7 +2346,12 @@ impl Terminals {
         let mut inside: Vec<TerminalId> = open
             .places
             .iter()
-            .filter(|(_, place)| place.working.as_ref().is_some_and(|working| claimed.holds(working)))
+            .filter(|(_, place)| {
+                place
+                    .working
+                    .as_ref()
+                    .is_some_and(|working| claimed.holds(working))
+            })
             .map(|(&id, _)| id)
             .collect();
         if !inside.is_empty() {
@@ -2437,7 +2452,7 @@ impl Terminals {
     pub(crate) async fn start_in_computer<E, Started>(
         &self,
         computer: &str,
-        cwd: PathBuf,
+        cwd: String,
         start: impl FnOnce(ComputerPtySpec) -> Started,
     ) -> Result<TerminalInfo, E>
     where
@@ -2445,18 +2460,18 @@ impl Terminals {
         Started: Future<Output = Result<PtyJob, E>>,
     {
         if self.roots.is_some() {
-            return Err(TerminalRefusal::OutsideRoots(cwd).into());
+            return Err(TerminalRefusal::OutsideRoots(cwd.into()).into());
         }
         let reservation = self.reserve(None)?;
-        let job = start(computer::shell_spec()).await?;
+        let job = start(computer::shell_spec(&cwd)).await?;
         let started = computer::start(
             reservation.id,
             computer.to_owned(),
-            cwd,
+            cwd.into(),
             job,
             self.changes.clone(),
         );
-        Ok(reservation.settle(Ok(started))?)
+        Ok(reservation.settle(started)?)
     }
 
     /// What a terminal runs for `command` or for `resume`, and what it shows

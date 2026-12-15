@@ -12,9 +12,15 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
-pub const LOGIN_SHELL: &str = "if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi";
+pub const LOGIN_SHELL: &str =
+    "if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi";
+/// Typed into a [`LOGIN_SHELL`] to end it: Ctrl-U clears the line it holds, then `exit`. A
+/// program that holds the terminal, such as an editor, takes it as input instead.
+pub const END_SHELL: &[u8] = b"\x15exit\r";
 const GUEST_SHELL: &str = "/bin/sh";
 const SHELL_SCRIPT_FLAG: &str = "-c";
+/// How many bytes a UTF-8 character continues for after its first.
+const MAX_UTF8_CONTINUATION: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum BackendError {
@@ -160,6 +166,43 @@ pub struct ExecOutput {
     pub code: i32,
 }
 
+/// The end of a computer's log, within a budget of bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogTail {
+    pub bytes: Vec<u8>,
+    /// Older output was left out.
+    pub truncated: bool,
+}
+
+impl LogTail {
+    /// The last `max_bytes` of `chunks`, oldest first, from the first whole UTF-8 character
+    /// when the budget cut one. `older` says the chunks themselves leave older output out.
+    pub fn of(chunks: &[Bytes], max_bytes: usize, older: bool) -> Self {
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        let mut skip = total.saturating_sub(max_bytes);
+        let truncated = older || skip > 0;
+        let mut bytes = Vec::with_capacity(total.min(max_bytes));
+        for chunk in chunks {
+            let kept = &chunk[skip.min(chunk.len())..];
+            skip = skip.saturating_sub(chunk.len());
+            bytes.extend_from_slice(kept);
+        }
+        if truncated {
+            let continuing = bytes
+                .iter()
+                .take(MAX_UTF8_CONTINUATION)
+                .take_while(|byte| is_utf8_continuation(**byte))
+                .count();
+            bytes.drain(..continuing);
+        }
+        Self { bytes, truncated }
+    }
+}
+
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
+}
+
 /// Reads a command to its end.
 pub async fn collect(run: &mut dyn ExecRun) -> Result<ExecOutput, BackendError> {
     let mut output = ExecOutput {
@@ -253,6 +296,40 @@ pub trait ComputerBackend: Send + Sync {
     async fn inspect_image(&self, reference: &str) -> Result<ImageInfo, BackendError>;
     /// Loads a `docker save` or OCI layout archive and returns the references it held.
     async fn load_image(&self, archive: &Path) -> Result<Vec<String>, BackendError>;
-    /// The last `tail` chunks of output the computer's commands wrote.
-    async fn logs(&self, name: &str, tail: usize) -> Result<Vec<Bytes>, BackendError>;
+    /// The last `max_bytes` of output the computer's commands wrote.
+    async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, BackendError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use test_case::test_case;
+
+    use super::LogTail;
+
+    const ASCII: &[u8] = b"abc";
+    /// Three bytes, as `é` takes two.
+    const ACCENTED: &[u8] = "xé".as_bytes();
+
+    #[test_case(&[ASCII, ACCENTED], 10, false, "abcxé", false; "within_the_budget")]
+    #[test_case(&[ASCII, ACCENTED], 3, false, "xé", true; "older_chunks_cut")]
+    #[test_case(&[ACCENTED, ASCII], 4, false, "abc", true; "a_character_cut_in_two")]
+    #[test_case(&[ASCII], 10, true, "abc", true; "older_entries_left_out")]
+    fn a_log_tail_keeps_the_newest_whole_characters(
+        chunks: &[&[u8]],
+        max_bytes: usize,
+        older: bool,
+        expected: &str,
+        truncated: bool,
+    ) {
+        let chunks: Vec<Bytes> = chunks
+            .iter()
+            .map(|chunk| Bytes::from(chunk.to_vec()))
+            .collect();
+
+        let tail = LogTail::of(&chunks, max_bytes, older);
+
+        assert_eq!(String::from_utf8(tail.bytes).unwrap(), expected);
+        assert_eq!(tail.truncated, truncated);
+    }
 }

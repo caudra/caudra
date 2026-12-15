@@ -223,30 +223,48 @@ pub(crate) struct ChangeCounts {
 }
 
 /// Where a node's projects, terminals, browsers and computers say they
-/// changed, which the event stream wakes on to list or tell them again.
+/// changed, which the event stream wakes on to list or tell them again, and
+/// whether any event stream is open to hear it.
 #[derive(Clone, Default)]
-pub(crate) struct NodeChanges(Arc<watch::Sender<ChangeCounts>>);
+pub(crate) struct NodeChanges {
+    counts: Arc<watch::Sender<ChangeCounts>>,
+    watched: Arc<watch::Sender<bool>>,
+}
 
 impl NodeChanges {
     pub(crate) fn projects(&self) {
-        self.0.send_modify(|counts| counts.projects += 1);
+        self.counts.send_modify(|counts| counts.projects += 1);
     }
 
     pub(crate) fn terminals(&self) {
-        self.0.send_modify(|counts| counts.terminals += 1);
+        self.counts.send_modify(|counts| counts.terminals += 1);
     }
 
     pub(crate) fn browsers(&self) {
-        self.0.send_modify(|counts| counts.browsers += 1);
+        self.counts.send_modify(|counts| counts.browsers += 1);
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn computers(&self) {
-        self.0.send_modify(|counts| counts.computers += 1);
+        self.counts.send_modify(|counts| counts.computers += 1);
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ChangeCounts> {
-        self.0.subscribe()
+        self.counts.subscribe()
+    }
+
+    /// Says whether an event stream is open now.
+    pub(crate) fn watch(&self, open: bool) {
+        self.watched.send_if_modified(|watched| {
+            let changed = *watched != open;
+            *watched = open;
+            changed
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn watched(&self) -> watch::Receiver<bool> {
+        self.watched.subscribe()
     }
 }
 

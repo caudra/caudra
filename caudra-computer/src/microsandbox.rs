@@ -19,8 +19,8 @@ use thiserror::Error;
 
 use crate::backend::{
     BackendError, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent, ExecRun,
-    ExecSpec, ImageInfo, JobSummary, ProcessSpec, PtyAttachment, PtyEvent, PtyJob, PtySize,
-    PtySpec,
+    ExecSpec, ImageInfo, JobSummary, LogTail, ProcessSpec, PtyAttachment, PtyEvent, PtyJob,
+    PtySize, PtySpec,
 };
 use crate::runtime::home::{self, HomeError};
 use crate::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
@@ -30,6 +30,8 @@ pub const BACKEND_KIND: &str = "microsandbox";
 const CONFIG_FILE: &str = "config.json";
 const MIB_PER_GIB: u32 = 1024;
 const EMPTY_TERMINAL: &str = "a terminal needs at least one row and one column";
+/// The most log entries one read holds in memory, whatever its byte budget.
+const MAX_LOG_ENTRIES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum OpenError {
@@ -325,18 +327,23 @@ impl ComputerBackend for MicrosandboxBackend {
             .collect())
     }
 
-    async fn logs(&self, name: &str, tail: usize) -> Result<Vec<Bytes>, BackendError> {
+    async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, BackendError> {
+        let tail = max_bytes.min(MAX_LOG_ENTRIES);
         let options = LogOptions {
             tail: Some(tail),
             ..LogOptions::default()
         };
-        let entries = self
+        let chunks: Vec<Bytes> = self
             .sandbox(name)
             .await?
             .logs(&options)
             .await
-            .map_err(backend_error)?;
-        Ok(entries.into_iter().map(|entry| entry.data).collect())
+            .map_err(backend_error)?
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect();
+        let older = chunks.len() >= tail;
+        Ok(LogTail::of(&chunks, max_bytes, older))
     }
 }
 

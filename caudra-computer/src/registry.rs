@@ -9,19 +9,29 @@ use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerRecord, ComputerStore, ComputerStoreError};
 use caudra_storage::id::ComputerId;
+use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::backend::{
-    BackendError, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, ProcessSpec,
-    PtyJob, PtySpec,
+    BackendError, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, LogTail,
+    ProcessSpec, PtyJob, PtySpec,
 };
 use crate::catalog::{Catalog, CatalogError, ImageCapabilities};
 use crate::name::{self, NameError};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
+pub const MAX_CPUS: u32 = 64;
+pub const MAX_MEMORY_MIB: u32 = 256 * 1024;
+pub const MAX_DISK_GIB: u32 = 4096;
+/// Long enough for a registry host, a repository path, a tag and a digest.
+pub const MAX_IMAGE_REF_BYTES: usize = 512;
+pub const MAX_PROJECT_BYTES: usize = 4096;
 const HOME_ROOT: &str = "/home";
+const NO_IMAGE: &str = "a computer needs an image: a catalog id or an image reference";
+const NO_MEMORY_OR_DISK: &str = "a computer needs some memory and some disk";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -108,6 +118,9 @@ pub struct Computers {
     backend: Arc<dyn ComputerBackend>,
     config: ComputersConfig,
     catalog: Catalog,
+    /// Held through each create, start, stop and remove, so `max_running` holds and none of
+    /// them finds another half done.
+    lifecycle: AsyncMutex<()>,
 }
 
 impl Computers {
@@ -123,6 +136,7 @@ impl Computers {
             backend,
             catalog: Catalog::new(&config.images)?,
             config,
+            lifecycle: AsyncMutex::default(),
         };
         let missing: Vec<String> = computers
             .list()
@@ -148,7 +162,17 @@ impl Computers {
     /// Records the computer, then creates and boots it, forgetting the record if that fails.
     pub async fn create(&self, request: CreateRequest) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
+        if request
+            .project
+            .as_ref()
+            .is_some_and(|project| project.len() > MAX_PROJECT_BYTES)
+        {
+            return Err(RegistryError::Invalid(format!(
+                "a computer's project has at most {MAX_PROJECT_BYTES} bytes"
+            )));
+        }
         let image = self.catalog.resolve(&request.image);
+        validate_image(&image.reference)?;
         let settings = ComputerSettings {
             image_id: image.catalog_id,
             cpus: request.cpus.unwrap_or(self.config.cpus),
@@ -158,6 +182,7 @@ impl Computers {
             capabilities: ImageCapabilities::default(),
         };
         let spec = create_spec(&request.name, &image.reference, &settings)?;
+        let _lifecycle = self.lifecycle.lock().await;
         self.ensure_capacity().await?;
         let now = now_millis();
         let record = ComputerRecord {
@@ -186,6 +211,7 @@ impl Computers {
     }
 
     pub async fn start(&self, name: &str) -> Result<(), RegistryError> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.record(name).await?;
         let state = self.backend.info(name).await.map_err(gone(name))?.state;
         if !state.is_up() {
@@ -196,12 +222,14 @@ impl Computers {
     }
 
     pub async fn stop(&self, name: &str) -> Result<(), RegistryError> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.record(name).await?;
         self.backend.stop(name).await.map_err(gone(name))
     }
 
     /// Removes the computer and its disk. A running one is refused unless `stop_first`.
     pub async fn remove(&self, name: &str, stop_first: bool) -> Result<(), RegistryError> {
+        let _lifecycle = self.lifecycle.lock().await;
         self.record(name).await?;
         match self.backend.info(name).await {
             Ok(info) if info.state.is_up() && !stop_first => {
@@ -246,6 +274,12 @@ impl Computers {
             Err(error) => return Err(error.into()),
         };
         computer(record, state)
+    }
+
+    /// The end of the output the computer's commands wrote, at most `max_bytes`.
+    pub async fn logs(&self, name: &str, max_bytes: usize) -> Result<LogTail, RegistryError> {
+        self.record(name).await?;
+        self.backend.logs(name, max_bytes).await.map_err(gone(name))
     }
 
     /// Marks the computer used now, which the idle stop reads.
@@ -358,18 +392,27 @@ fn create_spec(
 ) -> Result<CreateSpec, RegistryError> {
     let cpus = u8::try_from(settings.cpus)
         .ok()
-        .filter(|cpus| *cpus > 0)
+        .filter(|cpus| (1..=MAX_CPUS).contains(&u32::from(*cpus)))
         .ok_or_else(|| {
             RegistryError::Invalid(format!(
-                "a computer has 1 to {} CPUs, not {}",
-                u8::MAX,
+                "a computer has 1 to {MAX_CPUS} CPUs, not {}",
                 settings.cpus
             ))
         })?;
     if settings.memory_mib == 0 || settings.disk_gib == 0 {
-        return Err(RegistryError::Invalid(
-            "a computer needs some memory and some disk".to_owned(),
-        ));
+        return Err(RegistryError::Invalid(NO_MEMORY_OR_DISK.to_owned()));
+    }
+    if settings.memory_mib > MAX_MEMORY_MIB {
+        return Err(RegistryError::Invalid(format!(
+            "a computer has at most {MAX_MEMORY_MIB} MiB of memory, not {}",
+            settings.memory_mib
+        )));
+    }
+    if settings.disk_gib > MAX_DISK_GIB {
+        return Err(RegistryError::Invalid(format!(
+            "a computer has at most {MAX_DISK_GIB} GiB of disk, not {}",
+            settings.disk_gib
+        )));
     }
     Ok(CreateSpec {
         name: name.to_owned(),
@@ -380,6 +423,21 @@ fn create_spec(
         network: settings.network,
         ports: Vec::new(),
         env: Vec::new(),
+    })
+}
+
+/// Refuses what no registry could pull before the backend sees it.
+fn validate_image(reference: &str) -> Result<(), RegistryError> {
+    if reference.trim().is_empty() {
+        return Err(RegistryError::Invalid(NO_IMAGE.to_owned()));
+    }
+    if reference.len() > MAX_IMAGE_REF_BYTES {
+        return Err(RegistryError::Invalid(format!(
+            "an image reference has at most {MAX_IMAGE_REF_BYTES} bytes"
+        )));
+    }
+    reference.parse::<Reference>().map(drop).map_err(|error| {
+        RegistryError::Invalid(format!("`{reference}` is not an image reference: {error}"))
     })
 }
 
@@ -428,10 +486,13 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{Computers, CreateRequest, Opened, RegistryError, USER_CREATOR};
+    use super::{
+        Computers, CreateRequest, MAX_CPUS, MAX_DISK_GIB, MAX_IMAGE_REF_BYTES, MAX_MEMORY_MIB,
+        MAX_PROJECT_BYTES, Opened, RegistryError, USER_CREATOR,
+    };
     use crate::backend::{
-        BackendError, Command, ComputerBackend, ComputerState, ExecSpec, ImageInfo, ProcessSpec,
-        PtyEvent, PtySize, PtySpec, collect,
+        BackendError, Command, ComputerBackend, ComputerState, END_SHELL, ExecSpec, ImageInfo,
+        ProcessSpec, PtyEvent, PtySize, PtySpec, collect,
     };
     use crate::catalog::{Catalog, USER_LABEL, VNC_LABEL};
     use crate::fake::{
@@ -453,6 +514,11 @@ mod tests {
     const SECOND_INPUT: &[u8] = b"second\r";
     const ROWS: u16 = 24;
     const COLS: u16 = 80;
+    const SHELL: &str = "exec bash";
+    const EMPTY_IMAGE: &str = " ";
+    const MALFORMED_IMAGE: &str = "not an image";
+    const LONG_IMAGE: &str = "a";
+    const LONG_PROJECT: &str = "p";
 
     struct Fixture {
         _state: TempDir,
@@ -500,6 +566,17 @@ mod tests {
 
     fn shell(script: &str) -> Command {
         Command::Shell(script.to_owned())
+    }
+
+    fn pty_spec() -> PtySpec {
+        PtySpec {
+            command: shell(SHELL),
+            process: ProcessSpec::default(),
+            size: PtySize {
+                rows: ROWS,
+                cols: COLS,
+            },
+        }
     }
 
     fn exec_spec(command: Command) -> ExecSpec {
@@ -633,6 +710,106 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_creates_never_run_past_max_running() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let config = ComputersConfig {
+                max_running: 1,
+                ..ComputersConfig::default()
+            };
+            let computers = fixture.open_with(config).await.computers;
+
+            let (first, second) = tokio::join!(
+                computers.create(request(NAME, IMAGE)),
+                computers.create(request(OTHER, IMAGE))
+            );
+
+            let refused = [&first, &second]
+                .into_iter()
+                .filter(|created| matches!(created, Err(RegistryError::TooManyRunning { max: 1 })))
+                .count();
+            assert_eq!(refused, 1, "{first:?} {second:?}");
+            assert_eq!(computers.list().await.unwrap().len(), 1);
+        });
+    }
+
+    #[test_case(CreateRequest { cpus: Some(MAX_CPUS + 1), ..request(NAME, IMAGE) }; "too_many_cpus")]
+    #[test_case(CreateRequest { memory_mib: Some(MAX_MEMORY_MIB + 1), ..request(NAME, IMAGE) }; "too_much_memory")]
+    #[test_case(CreateRequest { disk_gib: Some(MAX_DISK_GIB + 1), ..request(NAME, IMAGE) }; "too_much_disk")]
+    #[test_case(CreateRequest { project: Some(LONG_PROJECT.repeat(MAX_PROJECT_BYTES + 1)), ..request(NAME, IMAGE) }; "too_long_a_project")]
+    #[test_case(request(NAME, EMPTY_IMAGE); "no_image")]
+    #[test_case(request(NAME, MALFORMED_IMAGE); "a_malformed_image")]
+    #[test_case(request(NAME, &LONG_IMAGE.repeat(MAX_IMAGE_REF_BYTES + 1)); "too_long_an_image")]
+    fn a_create_out_of_bounds_is_refused_before_the_backend(request: CreateRequest) {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+
+            let refused = computers.create(request).await;
+
+            assert!(
+                matches!(refused, Err(RegistryError::Invalid(_))),
+                "{refused:?}"
+            );
+            assert!(fixture.backend.list().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn the_logs_of_a_computer_whose_vm_is_gone_say_it_is_missing() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            fixture.backend.forget(NAME);
+
+            let logs = computers.logs(NAME, REPLAY_BYTES).await;
+
+            assert!(matches!(logs, Err(RegistryError::Missing(name)) if name == NAME));
+        });
+    }
+
+    #[test]
+    fn a_stop_ends_the_terminal_jobs_its_viewers_watch() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
+
+            computers.stop(NAME).await.unwrap();
+
+            assert_eq!(
+                job.attachment.recv().await.unwrap(),
+                Some(PtyEvent::Exited(None))
+            );
+            assert_eq!(job.attachment.recv().await.unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn an_exit_line_ends_a_terminal_job() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
+
+            job.attachment.write(END_SHELL).await.unwrap();
+
+            assert_eq!(
+                job.attachment.recv().await.unwrap(),
+                Some(PtyEvent::Output(END_SHELL.into()))
+            );
+            assert_eq!(
+                job.attachment.recv().await.unwrap(),
+                Some(PtyEvent::Exited(Some(0)))
+            );
+            assert!(computers.backend().jobs(NAME).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
     fn a_failed_backend_create_leaves_no_record() {
         let fixture = Fixture::new();
         fixture.backend.fail_next_create();
@@ -742,15 +919,7 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            let spec = PtySpec {
-                command: shell("exec bash"),
-                process: ProcessSpec::default(),
-                size: PtySize {
-                    rows: ROWS,
-                    cols: COLS,
-                },
-            };
-            let job = computers.start_pty(NAME, spec).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
             job.attachment.write(FIRST_INPUT).await.unwrap();
             assert_eq!(
                 job.attachment.recv().await.unwrap(),

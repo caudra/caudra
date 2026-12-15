@@ -1,23 +1,30 @@
 //! A node's computers: the registry over `caudra.db` and the backend, opened on first use, the
 //! guest kernel's consent download, and the clock the event stream tells as computers change.
 
-use std::path::PathBuf;
+#[cfg(debug_assertions)]
+use std::env;
+use std::future::Future;
+#[cfg(debug_assertions)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_computer::backend::{ComputerBackend, ComputerState};
+use caudra_computer::backend::ComputerBackend;
 #[cfg(debug_assertions)]
 use caudra_computer::fake::FakeBackend;
 use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
 use caudra_computer::registry::{Computer, Computers, Opened};
-#[cfg(not(test))]
 use caudra_computer::runtime::home;
-use caudra_computer::runtime::kernel::{self, KernelStatus};
+use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
 use serde::Serialize;
+use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::watch;
+use tokio::task::JoinError;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
@@ -25,16 +32,19 @@ use super::ComputerRefusal;
 use crate::link::spawn_blocking;
 use crate::node::NodeChanges;
 
-/// Set to `1` in a debug build, computers run on the in-memory backend, for the web e2e tests.
+/// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
+/// kernel that starts missing, for the web e2e tests.
 #[cfg(debug_assertions)]
 const FAKE_VAR: &str = "CAUDRA_COMPUTERS_FAKE";
 #[cfg(debug_assertions)]
 const FAKE_ON: &str = "1";
-/// How often the computers are listed again once opened, to tell what changed elsewhere: a
-/// computer that crashed, or one `caudra computer` started or removed.
+/// How long the in-memory kernel takes to download.
+#[cfg(debug_assertions)]
+const FAKE_DOWNLOAD: Duration = Duration::from_secs(1);
+/// How often the computers are listed again while an event stream is open, to tell what
+/// changed elsewhere: a computer that crashed, or one `caudra computer` started or removed.
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
-#[cfg(test)]
-const TEST_HOME: &str = "msb";
+const KERNEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Where the guest kernel stands, and its download.
 #[derive(Debug, Serialize)]
@@ -57,33 +67,114 @@ pub(crate) enum Install {
     },
 }
 
+#[derive(Debug, Error)]
+enum DownloadError {
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+    #[error("the kernel download took longer than {} minutes", KERNEL_DOWNLOAD_TIMEOUT.as_secs() / 60)]
+    TimedOut,
+    #[error("the server stopped before the kernel downloaded")]
+    Stopped,
+    #[error("the kernel download stopped: {0}")]
+    Task(#[from] JoinError),
+    #[cfg(test)]
+    #[error("the in-memory kernel failed to download, as the test asked")]
+    Fake,
+}
+
+/// The kernel as it stands now.
+enum Kernel {
+    Installed,
+    Missing { url: String, download: Download },
+}
+
+/// What a consent downloads.
+enum Download {
+    Offer(KernelOffer),
+    #[cfg(debug_assertions)]
+    Fake(Arc<FakeKernel>),
+}
+
+impl Download {
+    async fn accept(self) -> Result<(), DownloadError> {
+        match self {
+            Self::Offer(offer) => {
+                let path = offer.accept().await?;
+                tracing::info!(path = %path.display(), "installed the computers' kernel");
+                Ok(())
+            }
+            #[cfg(debug_assertions)]
+            Self::Fake(fake) => {
+                time::sleep(FAKE_DOWNLOAD).await;
+                #[cfg(test)]
+                if fake.fails {
+                    return Err(DownloadError::Fake);
+                }
+                fake.installed.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A kernel that only says whether it is installed, which its download sets after
+/// [`FAKE_DOWNLOAD`] without touching the network.
+#[cfg(debug_assertions)]
+struct FakeKernel {
+    installed: AtomicBool,
+    #[cfg(test)]
+    fails: bool,
+}
+
+/// The computers as last listed, and the number of the listing that found them.
+#[derive(Default)]
+struct Seen {
+    generation: u64,
+    computers: Vec<Computer>,
+}
+
 pub(crate) struct ComputerService {
     state_dir: StateDir,
     config: ComputersConfig,
     changes: NodeChanges,
+    stop: CancellationToken,
+    /// Set when computers run on the in-memory backend.
     #[cfg(debug_assertions)]
-    fake: bool,
-    #[cfg(test)]
-    home: PathBuf,
+    fake: Option<Arc<FakeKernel>>,
     opened: AsyncMutex<Option<Arc<Computers>>>,
-    /// Each computer's state as last listed, oldest first.
-    seen: Mutex<Vec<(String, Option<ComputerState>)>>,
+    listings: AtomicU64,
+    seen: Mutex<Seen>,
     install: Mutex<Install>,
 }
 
 impl ComputerService {
-    /// Computers recorded in `state_dir`'s `caudra.db`, which tell `changes` as they change.
-    /// Tests run them on the in-memory backend, with the kernel looked for in `state_dir`.
-    pub(crate) fn new(state_dir: StateDir, config: ComputersConfig, changes: NodeChanges) -> Self {
+    /// Computers recorded in `state_dir`'s `caudra.db`, which tell `changes` as they change,
+    /// and whose kernel download ends at `stop`. Tests run them on the in-memory backend with
+    /// the kernel installed.
+    pub(crate) fn new(
+        state_dir: StateDir,
+        config: ComputersConfig,
+        changes: NodeChanges,
+        stop: CancellationToken,
+    ) -> Self {
+        #[cfg(debug_assertions)]
+        let fake =
+            (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
+                Arc::new(FakeKernel {
+                    installed: AtomicBool::new(cfg!(test)),
+                    #[cfg(test)]
+                    fails: false,
+                })
+            });
         Self {
-            #[cfg(debug_assertions)]
-            fake: cfg!(test) || std::env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON),
-            #[cfg(test)]
-            home: state_dir.persistent_path().join(TEST_HOME),
             state_dir,
             config,
             changes,
+            stop,
+            #[cfg(debug_assertions)]
+            fake,
             opened: AsyncMutex::default(),
+            listings: AtomicU64::default(),
             seen: Mutex::default(),
             install: Mutex::default(),
         }
@@ -113,10 +204,13 @@ impl ComputerService {
 
     async fn backend(&self) -> Result<Arc<dyn ComputerBackend>, ComputerRefusal> {
         #[cfg(debug_assertions)]
-        if self.fake {
-            return Ok(Arc::new(FakeBackend::new()));
+        if let Some(fake) = &self.fake {
+            return match fake.installed.load(Ordering::Relaxed) {
+                true => Ok(Arc::new(FakeBackend::new())),
+                false => Err(ComputerRefusal::RuntimeMissing),
+            };
         }
-        let home = self.home().await?;
+        let home = spawn_blocking(home::resolve).await??;
         match spawn_blocking(move || MicrosandboxBackend::open_in(home)).await? {
             Ok(backend) => Ok(Arc::new(backend)),
             Err(OpenError::KernelMissing(_)) => Err(ComputerRefusal::RuntimeMissing),
@@ -124,59 +218,84 @@ impl ComputerService {
         }
     }
 
-    #[cfg(test)]
-    async fn home(&self) -> Result<PathBuf, ComputerRefusal> {
-        Ok(self.home.clone())
-    }
-
-    #[cfg(not(test))]
-    async fn home(&self) -> Result<PathBuf, ComputerRefusal> {
-        Ok(spawn_blocking(home::resolve).await??)
-    }
-
-    /// Every computer, telling a change in which there are or how they stand.
+    /// Every computer, none while the kernel is missing, telling a change in which there are
+    /// or how they stand.
     pub(crate) async fn list(&self) -> Result<Vec<Computer>, ComputerRefusal> {
-        let listed = self.computers().await?.list().await?;
-        self.observe(&listed);
+        let computers = match self.computers().await {
+            Err(ComputerRefusal::RuntimeMissing) => return Ok(Vec::new()),
+            opened => opened?,
+        };
+        let listing = self.next_listing();
+        let listed = computers.list().await?;
+        self.observe(listing, &listed);
         Ok(listed)
     }
 
-    /// Tells the change just made, which listing again finds, or tells it anyway when the
-    /// list fails.
-    pub(crate) async fn changed(&self) {
-        if let Err(error) = self.list().await {
-            tracing::debug!(%error, "could not list the computers after a change");
-            self.changes.computers();
-        }
+    /// Runs `work` on the registry in a task of its own, which a dropped request does not
+    /// cancel, then tells the change it made.
+    pub(crate) async fn mutate<T, Work, Done>(
+        self: &Arc<Self>,
+        work: Work,
+    ) -> Result<T, ComputerRefusal>
+    where
+        T: Send + 'static,
+        Work: FnOnce(Arc<Computers>) -> Done + Send + 'static,
+        Done: Future<Output = Result<T, ComputerRefusal>> + Send,
+    {
+        let service = Arc::clone(self);
+        tokio::spawn(async move {
+            let done = work(service.computers().await?).await?;
+            service.changes.computers();
+            if let Err(error) = service.list().await {
+                tracing::debug!(%error, "could not list the computers after a change");
+            }
+            Ok(done)
+        })
+        .await?
     }
 
-    fn observe(&self, listed: &[Computer]) {
-        let states: Vec<(String, Option<ComputerState>)> = listed
-            .iter()
-            .map(|computer| (computer.record.name.clone(), computer.state))
-            .collect();
+    fn next_listing(&self) -> u64 {
+        self.listings.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Keeps what `listing` found unless a later listing was kept already, and tells a change.
+    fn observe(&self, listing: u64, listed: &[Computer]) {
         let mut seen = lock(&self.seen);
-        if *seen != states {
-            *seen = states;
+        if listing < seen.generation {
+            return;
+        }
+        seen.generation = listing;
+        if seen.computers != listed {
+            seen.computers = listed.to_vec();
             self.changes.computers();
         }
     }
 
-    /// Lists the computers each [`RECONCILE_EVERY`] once something opened them, until `stop`.
-    pub(crate) async fn reconcile(self: Arc<Self>, stop: CancellationToken) {
+    /// Lists the computers each [`RECONCILE_EVERY`] while an event stream is open and
+    /// something opened them, until the server stops.
+    pub(crate) async fn reconcile(self: Arc<Self>) {
+        let mut watched = self.changes.watched();
         let mut every = time::interval(RECONCILE_EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 _ = every.tick() => {}
-                () = stop.cancelled() => return,
+                () = self.stop.cancelled() => return,
+            }
+            tokio::select! {
+                open = opened(&mut watched) => if !open { return },
+                () = self.stop.cancelled() => return,
             }
             let Some(computers) = self.opened.lock().await.clone() else {
                 continue;
             };
-            match computers.list().await {
-                Ok(listed) => self.observe(&listed),
-                Err(error) => tracing::debug!(%error, "could not list the computers"),
+            let listing = self.next_listing();
+            tokio::select! {
+                listed = computers.list() => match listed {
+                    Ok(listed) => self.observe(listing, &listed),
+                    Err(error) => tracing::debug!(%error, "could not list the computers"),
+                },
+                () = self.stop.cancelled() => return,
             }
         }
     }
@@ -185,13 +304,15 @@ impl ComputerService {
         Ok(self.status_of(&self.kernel().await?))
     }
 
-    /// Starts the kernel download the user agreed to, unless it is installed or downloading.
-    /// The download runs on, and each step of it moves the computers clock.
+    /// Starts the kernel download the user agreed to, unless it is installed or downloading,
+    /// in a task a dropped request does not cancel. The download runs on until it ends, times
+    /// out or the server stops, and each step of it moves the computers clock.
     pub(crate) async fn install(self: &Arc<Self>) -> Result<RuntimeStatus, ComputerRefusal> {
-        let kernel = self.kernel().await?;
-        let KernelStatus::Missing(offer) = kernel else {
-            return Ok(self.status_of(&kernel));
-        };
+        let service = Arc::clone(self);
+        tokio::spawn(async move { service.start_install().await }).await?
+    }
+
+    async fn start_install(self: Arc<Self>) -> Result<RuntimeStatus, ComputerRefusal> {
         {
             let mut install = lock(&self.install);
             if *install == Install::Downloading {
@@ -199,49 +320,250 @@ impl ComputerService {
             }
             *install = Install::Downloading;
         }
-        let status = RuntimeStatus {
-            installed: false,
-            download: Some(offer.url().to_owned()),
-            install: Install::Downloading,
+        let (url, download) = match self.kernel().await {
+            Ok(Kernel::Missing { url, download }) => (url, download),
+            Ok(Kernel::Installed) => {
+                *lock(&self.install) = Install::Idle;
+                return Ok(self.status_of(&Kernel::Installed));
+            }
+            Err(error) => {
+                *lock(&self.install) = Install::Idle;
+                return Err(error);
+            }
         };
         self.changes.computers();
-        let service = Arc::clone(self);
+        let stop = self.stop.clone();
+        let downloading = tokio::spawn(async move {
+            tokio::select! {
+                done = time::timeout(KERNEL_DOWNLOAD_TIMEOUT, download.accept()) => {
+                    done.map_err(|_| DownloadError::TimedOut)?
+                }
+                () = stop.cancelled() => Err(DownloadError::Stopped),
+            }
+        });
+        let service = Arc::clone(&self);
         tokio::spawn(async move {
-            let done = match offer.accept().await {
-                Ok(path) => {
-                    tracing::info!(path = %path.display(), "installed the computers' kernel");
-                    Install::Idle
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "the computers' kernel did not install");
-                    Install::Failed {
-                        error: error.to_string(),
-                    }
-                }
+            let done = match downloading.await {
+                Ok(Ok(())) => Install::Idle,
+                Ok(Err(error)) => Install::Failed {
+                    error: error.to_string(),
+                },
+                Err(error) => Install::Failed {
+                    error: DownloadError::Task(error).to_string(),
+                },
             };
+            if let Install::Failed { error } = &done {
+                tracing::warn!(%error, "the computers' kernel did not install");
+            }
             *lock(&service.install) = done;
             service.changes.computers();
         });
-        Ok(status)
+        Ok(RuntimeStatus {
+            installed: false,
+            download: Some(url),
+            install: Install::Downloading,
+        })
     }
 
-    async fn kernel(&self) -> Result<KernelStatus, ComputerRefusal> {
-        let home = self.home().await?;
-        Ok(spawn_blocking(move || kernel::status(&home)).await??)
-    }
-
-    fn status_of(&self, kernel: &KernelStatus) -> RuntimeStatus {
-        RuntimeStatus {
-            installed: matches!(kernel, KernelStatus::Installed(_)),
-            download: match kernel {
-                KernelStatus::Installed(_) => None,
-                KernelStatus::Missing(offer) => Some(offer.url().to_owned()),
+    async fn kernel(&self) -> Result<Kernel, ComputerRefusal> {
+        #[cfg(debug_assertions)]
+        if let Some(fake) = &self.fake {
+            return Ok(match fake.installed.load(Ordering::Relaxed) {
+                true => Kernel::Installed,
+                false => Kernel::Missing {
+                    url: kernel::download_url()?,
+                    download: Download::Fake(Arc::clone(fake)),
+                },
+            });
+        }
+        let home = spawn_blocking(home::resolve).await??;
+        Ok(
+            match spawn_blocking(move || kernel::status(&home)).await?? {
+                KernelStatus::Installed(_) => Kernel::Installed,
+                KernelStatus::Missing(offer) => Kernel::Missing {
+                    url: offer.url().to_owned(),
+                    download: Download::Offer(offer),
+                },
             },
-            install: lock(&self.install).clone(),
+        )
+    }
+
+    /// Where `kernel` and its download stand, forgetting a failed download once a kernel is
+    /// installed after all.
+    fn status_of(&self, kernel: &Kernel) -> RuntimeStatus {
+        let mut install = lock(&self.install);
+        let download = match kernel {
+            Kernel::Installed => {
+                if matches!(*install, Install::Failed { .. }) {
+                    *install = Install::Idle;
+                }
+                None
+            }
+            Kernel::Missing { url, .. } => Some(url.clone()),
+        };
+        RuntimeStatus {
+            installed: download.is_none(),
+            download,
+            install: install.clone(),
         }
     }
 }
 
+/// Waits until an event stream is open, and says whether one may still open.
+async fn opened(watched: &mut watch::Receiver<bool>) -> bool {
+    watched.wait_for(|open| *open).await.is_ok()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    struct Rig {
+        _state: TempDir,
+        service: Arc<ComputerService>,
+        changes: NodeChanges,
+        stop: CancellationToken,
+    }
+
+    impl Rig {
+        /// A service whose in-memory kernel is missing, and whose download fails when `fails`.
+        fn missing(fails: bool) -> Self {
+            let state = TempDir::new().unwrap();
+            let (changes, stop) = (NodeChanges::default(), CancellationToken::new());
+            let mut service = ComputerService::new(
+                StateDir::from_path(state.path().to_owned()),
+                ComputersConfig::default(),
+                changes.clone(),
+                stop.clone(),
+            );
+            service.fake = Some(Arc::new(FakeKernel {
+                installed: AtomicBool::new(false),
+                fails,
+            }));
+            Self {
+                _state: state,
+                service: Arc::new(service),
+                changes,
+                stop,
+            }
+        }
+
+        fn fake(&self) -> &FakeKernel {
+            self.service.fake.as_deref().unwrap()
+        }
+
+        /// Where the kernel stands once its download ended.
+        async fn settled(&self) -> RuntimeStatus {
+            let mut counts = self.changes.subscribe();
+            loop {
+                let status = self.service.runtime().await.unwrap();
+                if status.install != Install::Downloading {
+                    return status;
+                }
+                counts.changed().await.unwrap();
+            }
+        }
+    }
+
+    fn run<F: Future>(future: F) -> F::Output {
+        Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn a_missing_kernel_lists_no_computers_and_offers_its_download() {
+        let rig = Rig::missing(false);
+
+        let (listed, runtime) = run(async {
+            (
+                rig.service.list().await.unwrap(),
+                rig.service.runtime().await.unwrap(),
+            )
+        });
+
+        assert!(listed.is_empty());
+        assert!(!runtime.installed);
+        assert_eq!(runtime.download, Some(kernel::download_url().unwrap()));
+        assert_eq!(runtime.install, Install::Idle);
+    }
+
+    #[test]
+    fn a_second_install_while_downloading_is_refused() {
+        let rig = Rig::missing(false);
+
+        let (first, second) = run(async {
+            let first = rig.service.install().await.unwrap();
+            (first, rig.service.install().await)
+        });
+
+        assert_eq!(first.install, Install::Downloading);
+        assert!(matches!(second, Err(ComputerRefusal::Installing)));
+    }
+
+    #[test]
+    fn an_install_downloads_the_kernel_and_opens_the_computers() {
+        let rig = Rig::missing(false);
+
+        let (settled, listed) = run(async {
+            rig.service.install().await.unwrap();
+            let settled = rig.settled().await;
+            (settled, rig.service.computers().await.map(drop))
+        });
+
+        assert!(settled.installed);
+        assert_eq!(settled.download, None);
+        assert_eq!(settled.install, Install::Idle);
+        assert!(listed.is_ok());
+    }
+
+    #[test_case(true, false, DownloadError::Fake; "a_failed_download")]
+    #[test_case(false, true, DownloadError::Stopped; "a_server_that_stops")]
+    fn an_install_fails_on(fails: bool, stops: bool, error: DownloadError) {
+        let rig = Rig::missing(fails);
+
+        let settled = run(async {
+            rig.service.install().await.unwrap();
+            if stops {
+                rig.stop.cancel();
+            }
+            rig.settled().await
+        });
+
+        assert!(!settled.installed);
+        assert_eq!(
+            settled.install,
+            Install::Failed {
+                error: error.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_install_is_forgotten_once_the_kernel_is_installed() {
+        let rig = Rig::missing(true);
+
+        let status = run(async {
+            rig.service.install().await.unwrap();
+            rig.settled().await;
+            rig.fake().installed.store(true, Ordering::Relaxed);
+            rig.service.runtime().await.unwrap()
+        });
+
+        assert!(status.installed);
+        assert_eq!(status.install, Install::Idle);
+    }
 }

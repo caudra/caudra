@@ -823,6 +823,7 @@ impl Sources {
         keep_alive.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let open = !streams.is_empty();
+            self.projects.changes().watch(open);
             let asking = open || !waiting.is_empty();
             let ends = streams
                 .iter()
@@ -1489,7 +1490,7 @@ mod tests {
 
     use super::*;
     #[cfg(target_os = "linux")]
-    use crate::computers::COMPUTERS_PATH;
+    use crate::computers::{COMPUTERS_PATH, NAME_PLACEHOLDER, STOP_PATH};
     use crate::devices::DEVICES_PATH;
     use crate::hub_name::HUB_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
@@ -2917,11 +2918,10 @@ mod tests {
                 .json(&json!({ "name": COMPUTER_NAME, "image": COMPUTER_IMAGE }))
         });
         let told_created = clock();
-        let stopped = server.send(
-            Method::POST,
-            &format!("{path}/{COMPUTER_NAME}/stop"),
-            |request| request.bearer_auth(&secret),
-        );
+        let stop_path = self_path(&STOP_PATH.replace(NAME_PLACEHOLDER, COMPUTER_NAME));
+        let stopped = server.send(Method::POST, &stop_path, |request| {
+            request.bearer_auth(&secret)
+        });
         let told_stopped = clock();
 
         assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);

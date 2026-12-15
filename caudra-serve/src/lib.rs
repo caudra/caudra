@@ -898,9 +898,10 @@ impl Server {
             state_dir.clone(),
             access.computers,
             projects.changes().clone(),
+            stop.clone(),
         ));
         #[cfg(target_os = "linux")]
-        runtime.spawn(Arc::clone(&computers).reconcile(stop.clone()));
+        runtime.spawn(Arc::clone(&computers).reconcile());
         let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
             signals,

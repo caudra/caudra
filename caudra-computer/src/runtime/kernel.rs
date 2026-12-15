@@ -2,6 +2,7 @@
 //! links it: the user agrees to a download of microsandbox's pinned build into the private home,
 //! checked against the digest the release published.
 
+use std::env::consts::ARCH;
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -83,16 +84,25 @@ pub fn status(home: &Path) -> Result<KernelStatus, KernelError> {
     if destination.is_file() {
         return Ok(KernelStatus::Installed(pair(destination)));
     }
-    let arch = std::env::consts::ARCH;
-    let sha256 = KERNEL_SHA256
-        .iter()
-        .find_map(|(known, digest)| (*known == arch).then_some(*digest))
-        .ok_or(KernelError::UnsupportedArch(arch))?;
+    let sha256 = pinned_sha256()?;
     Ok(KernelStatus::Missing(KernelOffer {
-        url: libkrunfw_download_url(PREBUILT_VERSION, arch, TARGET_OS),
+        url: download_url()?,
         destination,
         sha256,
     }))
+}
+
+/// Where the kernel for this machine's processors downloads from.
+pub fn download_url() -> Result<String, KernelError> {
+    pinned_sha256()?;
+    Ok(libkrunfw_download_url(PREBUILT_VERSION, ARCH, TARGET_OS))
+}
+
+fn pinned_sha256() -> Result<&'static str, KernelError> {
+    KERNEL_SHA256
+        .iter()
+        .find_map(|(known, digest)| (*known == ARCH).then_some(*digest))
+        .ok_or(KernelError::UnsupportedArch(ARCH))
 }
 
 impl KernelOffer {
@@ -123,11 +133,13 @@ impl KernelOffer {
             }
             bytes.extend_from_slice(&chunk);
         }
-        verify(&bytes, self.sha256)?;
-        let destination = self.destination;
-        tokio::task::spawn_blocking(move || install(&bytes, destination))
-            .await
-            .map_err(|error| KernelError::Interrupted(error.to_string()))?
+        let (sha256, destination) = (self.sha256, self.destination);
+        tokio::task::spawn_blocking(move || {
+            verify(&bytes, sha256)?;
+            install(&bytes, destination)
+        })
+        .await
+        .map_err(|error| KernelError::Interrupted(error.to_string()))?
     }
 }
 
@@ -184,7 +196,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{KernelError, KernelStatus, install, status, verify};
+    use super::{ARCH, KernelError, KernelStatus, download_url, install, status, verify};
 
     const KERNEL: &[u8] = b"not really a kernel";
     const KERNEL_SHA256: &str = "100d125cca4dd28597fbbbac418ec0091d3f121443803dc19156c766c432161e";
@@ -209,7 +221,8 @@ mod tests {
         let KernelStatus::Missing(offer) = status(home.path()).unwrap() else {
             panic!("an empty home has no kernel");
         };
-        assert!(offer.url().contains(std::env::consts::ARCH));
+        assert!(offer.url().contains(ARCH));
+        assert_eq!(download_url().unwrap(), offer.url());
         let installed = install(KERNEL, offer.destination).unwrap();
         assert_eq!(std::fs::read(&installed).unwrap(), KERNEL);
         let KernelStatus::Installed(path) = status(home.path()).unwrap() else {

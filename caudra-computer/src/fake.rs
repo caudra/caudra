@@ -1,17 +1,20 @@
 //! An in-memory backend for tests: computers change state as real ones do, commands replay the
-//! output a test gave them, terminals echo their input, and files live in a map.
+//! output a test gave them, terminals echo their input until an `exit` line or a stop ends them,
+//! and files live in a map.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::backend::{
     BackendError, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent,
-    ExecRun, ExecSpec, ImageInfo, JobSummary, PtyAttachment, PtyEvent, PtyJob, PtySize, PtySpec,
+    ExecRun, ExecSpec, ImageInfo, JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize,
+    PtySpec,
 };
 
 pub const BACKEND_KIND: &str = "fake";
@@ -19,6 +22,14 @@ pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
 const NO_SUCH_FILE: &str = "fake backend: no such file";
+const JOB_ENDED: &str = "fake backend: the terminal job ended";
+/// The output a terminal job keeps for viewers that attach later.
+const MAX_JOB_OUTPUT: usize = 64 * 1024;
+/// The events a viewer that falls behind holds before the job waits for it.
+const QUEUED_EVENTS: usize = 64;
+const EXIT_LINE: &[u8] = b"exit";
+/// Ctrl-U.
+const CLEAR_LINE: u8 = 0x15;
 
 /// The output a command replays.
 #[derive(Debug, Clone, Default)]
@@ -49,6 +60,14 @@ struct FakeComputer {
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
 
+impl FakeComputer {
+    fn end_jobs(&mut self) {
+        for job in mem::take(&mut self.jobs).into_values() {
+            job.end(None);
+        }
+    }
+}
+
 impl FakeBackend {
     pub fn new() -> Self {
         Self::default()
@@ -68,7 +87,9 @@ impl FakeBackend {
 
     /// Drops a computer as if the backend lost it.
     pub fn forget(&self, name: &str) {
-        self.state().computers.remove(name);
+        if let Some(mut computer) = self.state().computers.remove(name) {
+            computer.end_jobs();
+        }
     }
 
     pub fn image_of(&self, name: &str) -> Option<String> {
@@ -147,7 +168,7 @@ impl ComputerBackend for FakeBackend {
             .get_mut(name)
             .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
         computer.state = ComputerState::Stopped;
-        computer.jobs.clear();
+        computer.end_jobs();
         Ok(())
     }
 
@@ -225,8 +246,7 @@ impl ComputerBackend for FakeBackend {
         };
         let job = Arc::new(FakeJob {
             command,
-            output: Mutex::default(),
-            viewers: Mutex::default(),
+            ..FakeJob::default()
         });
         self.with_running(name, |computer| {
             computer.jobs.insert(id.clone(), Arc::clone(&job));
@@ -244,12 +264,14 @@ impl ComputerBackend for FakeBackend {
         job: &str,
         replay_bytes: usize,
     ) -> Result<Box<dyn PtyAttachment>, BackendError> {
-        let job =
-            self.with_running(name, |computer| {
-                computer.jobs.get(job).cloned().ok_or_else(|| {
-                    BackendError::Invalid(format!("no job `{job}` runs in `{name}`"))
-                })
-            })?;
+        let job = self.with_running(name, |computer| {
+            computer
+                .jobs
+                .get(job)
+                .filter(|job| !job.ended())
+                .cloned()
+                .ok_or_else(|| BackendError::Invalid(format!("no job `{job}` runs in `{name}`")))
+        })?;
         Ok(Box::new(job.attach(replay_bytes)))
     }
 
@@ -258,6 +280,7 @@ impl ComputerBackend for FakeBackend {
             Ok(computer
                 .jobs
                 .iter()
+                .filter(|(_, job)| !job.ended())
                 .map(|(id, job)| JobSummary {
                     id: id.clone(),
                     command: job.command.clone(),
@@ -325,8 +348,8 @@ impl ComputerBackend for FakeBackend {
         Ok(vec![reference])
     }
 
-    async fn logs(&self, name: &str, _tail: usize) -> Result<Vec<Bytes>, BackendError> {
-        self.info(name).await.map(|_| Vec::new())
+    async fn logs(&self, name: &str, _max_bytes: usize) -> Result<LogTail, BackendError> {
+        self.info(name).await.map(|_| LogTail::default())
     }
 }
 
@@ -339,53 +362,106 @@ impl ExecRun for FakeRun {
     }
 }
 
+/// A shell that echoes what is typed into it and exits on an `exit` line.
+#[derive(Default)]
 struct FakeJob {
     command: Vec<String>,
-    output: Mutex<Vec<u8>>,
-    viewers: Mutex<Vec<UnboundedSender<Bytes>>>,
+    state: Mutex<JobState>,
+}
+
+#[derive(Default)]
+struct JobState {
+    /// The last [`MAX_JOB_OUTPUT`] bytes it wrote, which a new viewer replays.
+    output: VecDeque<u8>,
+    line: Vec<u8>,
+    viewers: Vec<Sender<PtyEvent>>,
+    ended: bool,
 }
 
 impl FakeJob {
+    fn state(&self) -> MutexGuard<'_, JobState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ended(&self) -> bool {
+        self.state().ended
+    }
+
     fn attach(self: &Arc<Self>, replay_bytes: usize) -> FakeAttachment {
-        let (sender, receiver) = unbounded_channel();
-        let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-        let replay = &output[output.len().saturating_sub(replay_bytes)..];
+        let (sender, receiver) = channel(QUEUED_EVENTS);
+        let mut state = self.state();
+        let replay: Vec<u8> = state
+            .output
+            .iter()
+            .skip(state.output.len().saturating_sub(replay_bytes))
+            .copied()
+            .collect();
         if !replay.is_empty() {
-            let _ = sender.send(Bytes::copy_from_slice(replay));
+            let _ = sender.try_send(PtyEvent::Output(replay.into()));
         }
-        self.viewers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(sender);
+        if !state.ended {
+            state.viewers.push(sender);
+        }
         FakeAttachment {
             job: Arc::clone(self),
             receiver: tokio::sync::Mutex::new(receiver),
         }
     }
 
-    fn echo(&self, input: &[u8]) {
-        self.output
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(input);
+    /// Echoes `input` to every viewer, waiting for room in each, and ends the job on an `exit`
+    /// line.
+    async fn type_in(&self, input: &[u8]) -> Result<(), BackendError> {
+        let (viewers, exits) = {
+            let mut state = self.state();
+            if state.ended {
+                return Err(BackendError::Runtime(JOB_ENDED.to_owned()));
+            }
+            state.output.extend(input);
+            let overflow = state.output.len().saturating_sub(MAX_JOB_OUTPUT);
+            state.output.drain(..overflow);
+            let mut exits = false;
+            for byte in input {
+                match byte {
+                    b'\r' | b'\n' => {
+                        exits |= state.line == EXIT_LINE;
+                        state.line.clear();
+                    }
+                    &CLEAR_LINE => state.line.clear(),
+                    byte => state.line.push(*byte),
+                }
+            }
+            state.viewers.retain(|viewer| !viewer.is_closed());
+            (state.viewers.clone(), exits)
+        };
         let chunk = Bytes::copy_from_slice(input);
-        self.viewers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|viewer| viewer.send(chunk.clone()).is_ok());
+        for viewer in viewers {
+            let _ = viewer.send(PtyEvent::Output(chunk.clone())).await;
+        }
+        if exits {
+            self.end(Some(0));
+        }
+        Ok(())
+    }
+
+    /// Tells each viewer the job exited, then closes their streams.
+    fn end(&self, code: Option<i32>) {
+        let mut state = self.state();
+        state.ended = true;
+        for viewer in state.viewers.drain(..) {
+            let _ = viewer.try_send(PtyEvent::Exited(code));
+        }
     }
 }
 
 struct FakeAttachment {
     job: Arc<FakeJob>,
-    receiver: tokio::sync::Mutex<UnboundedReceiver<Bytes>>,
+    receiver: tokio::sync::Mutex<Receiver<PtyEvent>>,
 }
 
 #[async_trait]
 impl PtyAttachment for FakeAttachment {
     async fn write(&self, input: &[u8]) -> Result<(), BackendError> {
-        self.job.echo(input);
-        Ok(())
+        self.job.type_in(input).await
     }
 
     async fn resize(&self, _size: &PtySize) -> Result<(), BackendError> {
@@ -393,13 +469,7 @@ impl PtyAttachment for FakeAttachment {
     }
 
     async fn recv(&self) -> Result<Option<PtyEvent>, BackendError> {
-        Ok(self
-            .receiver
-            .lock()
-            .await
-            .recv()
-            .await
-            .map(PtyEvent::Output))
+        Ok(self.receiver.lock().await.recv().await)
     }
 
     async fn detach(&self) -> Result<(), BackendError> {
