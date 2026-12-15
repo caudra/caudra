@@ -56,6 +56,13 @@ const MAX_CONCURRENT_CALLS: usize = 8;
 const MAX_HOST_CALLS: u32 = 100;
 /// QuickJS interrupt polls one run may spend, about 10^9 bytecode operations.
 const POLL_BUDGET: u64 = 100_000;
+/// A loop that never ends, for tests whose run only its deadline may stop. A bare
+/// `while (true) {}` spends [`POLL_BUDGET`] in about three seconds on a fast machine, so the
+/// budget could stop it first. Each turn of this one scans a long string in one operation, so
+/// it would take hours to spend the budget.
+#[cfg(test)]
+pub(crate) const SPIN_UNTIL_STOPPED: &str =
+    "const haystack = \"x\".repeat(65536);\nwhile (haystack.indexOf(\"y\") < 0) {}";
 const BYTES_PER_MIB: usize = 1024 * 1024;
 /// Linear memory one run may grow to.
 const MEMORY_BYTES: usize = 256 * BYTES_PER_MIB;

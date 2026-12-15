@@ -89,7 +89,6 @@ const BOUND_SECOND: &str = "second";
 const NO_ARGUMENTS: &str = r#"{"args":[]}"#;
 const BUSY_LOOP: &str = "while (true) {}";
 const NOT_STOPPED: &str = "the cancelled run did not stop";
-const SPIN_AFTER_WRITE: &str = "try { await stub.write(); } catch {}\nwhile (true) {}";
 const RECORDED_TIMEOUT: Duration = Duration::from_secs(60);
 const DEADLINE_LEFT: Duration = Duration::from_secs(2);
 const UNAWAITED_ARGUMENT: &str =
@@ -1389,7 +1388,8 @@ fn gateway_ctx() -> ToolContext {
 #[test_case(DEADLINE_LEFT ; "still_ahead")]
 fn a_resumed_run_stops_at_its_recorded_deadline(left: Duration) {
     let stored = Stored::new();
-    let run_id = crash(SPIN_AFTER_WRITE, &stored, WRITE);
+    let code = format!("try {{ await stub.write(); }} catch {{}}\n{SPIN_UNTIL_STOPPED}");
+    let run_id = crash(&code, &stored, WRITE);
     let ctx = gateway_ctx();
     let deadline = RunDeadline {
         timeout: RECORDED_TIMEOUT,
@@ -1400,7 +1400,7 @@ fn a_resumed_run_stops_at_its_recorded_deadline(left: Duration) {
             &ctx,
             stored.state_dir.clone(),
             run_id,
-            SPIN_AFTER_WRITE.to_owned(),
+            code,
             Some(&deadline),
         ),
         async {

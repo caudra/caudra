@@ -1274,7 +1274,7 @@ mod tests {
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::editors::{EDITOR_SAVE_WAIT, EditorHost};
     use crate::code::hosted::HostedCall;
-    use crate::code::js::JsRunner;
+    use crate::code::js::{JsRunner, SPIN_UNTIL_STOPPED};
     use crate::code::output::{CodeCallStatus, CodeOutcome};
     use crate::code::runner::install;
     use crate::code::sheet::diff::tests::{ESCAPED_CLOSE, FORGED, RAW};
@@ -1332,17 +1332,13 @@ mod tests {
     const CODE_CALL_ID: &str = "code-call";
     /// Longer than any test snippet runs.
     const SNIPPET_SECS: u64 = 60;
-    /// Long enough for a warm runtime to start a snippet and edit, and short enough for a loop to
-    /// run past it well before the runtime's compute budget stops it, as in the runtime's own
-    /// deadline tests.
+    /// Long enough for a warm runtime to start a snippet and edit.
     const SPIN_SECS: u64 = 3;
     /// Loads the runtime and the type checker, so a timed snippet spends its time on its own work.
     const WARM_SNIPPET: &str = "return null;";
     /// The cell the snippets below edit, which an uncommitted run's next turn reports.
     const SNIPPET_CELL: &str = "Q1!D2";
     const EDIT_SNIPPET: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 5 });"#;
-    const EDIT_THEN_SPIN: &str = r#"await sheet.set("budget.xlsx", { "Q1!D2": 5 });
-while (true) {}"#;
     const WRITE_READ_FIX: &str = r#"await sheet.write("budget.xlsx", "Q1!A6", "Tax,=B4*0.1");
 const read = await sheet.read("budget.xlsx", "Q1!B6");
 await sheet.set("budget.xlsx", { "Q1!B6": "=B4*0.2" });
@@ -2254,7 +2250,7 @@ await Promise.all([
         project.created();
         project.edit_elsewhere(json!({"Q1!B2": 1350}));
         project.snippet(WARM_SNIPPET, SNIPPET_SECS);
-        let done = project.snippet(EDIT_THEN_SPIN, SPIN_SECS);
+        let done = project.snippet(&format!("{EDIT_SNIPPET}\n{SPIN_UNTIL_STOPPED}"), SPIN_SECS);
         assert!(
             matches!(&done.output, ToolOutput::Code(run) if matches!(run.outcome, CodeOutcome::TimedOut { .. })),
             "{:?}",
