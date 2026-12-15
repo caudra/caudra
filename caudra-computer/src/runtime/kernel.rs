@@ -1,0 +1,220 @@
+//! The guest kernel, libkrunfw, which the VMM opens at run time. It is GPL-2.0, so Caudra never
+//! links it: the user agrees to a download of microsandbox's pinned build into the private home,
+//! checked against the digest the release published.
+
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use caudra_config::client::{ClientError, builder, describe};
+use caudra_config::https_proxy_route;
+use microsandbox::config::set_sdk_libkrunfw_path;
+use microsandbox_utils::{
+    LIB_SUBDIR, PREBUILT_VERSION, libkrunfw_download_url, libkrunfw_filename,
+};
+use reqwest::redirect::{Attempt, Policy};
+use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+use thiserror::Error;
+
+const TARGET_OS: &str = "linux";
+const HTTPS_SCHEME: &str = "https";
+/// GitHub answers a release asset with a redirect to its download host.
+const MAX_REDIRECTS: usize = 5;
+/// The pinned builds are about 22 MB; anything far larger is not one of them.
+const MAX_KERNEL_BYTES: usize = 64 * 1024 * 1024;
+/// SHA-256 of `libkrunfw-linux-<arch>.so` in microsandbox's v0.8.5 `checksums.sha256`.
+const KERNEL_SHA256: [(&str, &str); 2] = [
+    (
+        "x86_64",
+        "2b7ac057570c7b83ea418ddb88e5b6f1767427c3bf341837cc47123fdc83e161",
+    ),
+    (
+        "aarch64",
+        "ac2410a99957b2737cc96600cb78e265e98c5cbad454313d2832db0970111b4b",
+    ),
+];
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("computers have no guest kernel for {0} processors")]
+    UnsupportedArch(&'static str),
+    #[error("cannot set up the kernel download: {0}")]
+    Client(#[from] ClientError),
+    #[error("the kernel download failed: {0}")]
+    Download(String),
+    #[error("the kernel download is larger than {MAX_KERNEL_BYTES} bytes")]
+    TooLarge,
+    #[error(
+        "the downloaded kernel has SHA-256 {actual}, but microsandbox {PREBUILT_VERSION} published {expected}"
+    )]
+    Digest {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("cannot install the kernel at {}: {source}", path.display())]
+    Install {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("the kernel install stopped: {0}")]
+    Interrupted(String),
+}
+
+pub enum KernelStatus {
+    Installed(PathBuf),
+    Missing(KernelOffer),
+}
+
+/// A download the user has not agreed to yet. Show [`KernelOffer::url`], and call
+/// [`KernelOffer::accept`] only once they agree.
+#[derive(Debug)]
+pub struct KernelOffer {
+    url: String,
+    destination: PathBuf,
+    sha256: &'static str,
+}
+
+/// Where the VMM looks for the kernel in `home`, and whether it is there. An installed kernel
+/// becomes the SDK's libkrunfw, the half of the runtime pair that this executable is not.
+pub fn status(home: &Path) -> Result<KernelStatus, KernelError> {
+    let destination = home.join(LIB_SUBDIR).join(libkrunfw_filename(TARGET_OS));
+    if destination.is_file() {
+        return Ok(KernelStatus::Installed(pair(destination)));
+    }
+    let arch = std::env::consts::ARCH;
+    let sha256 = KERNEL_SHA256
+        .iter()
+        .find_map(|(known, digest)| (*known == arch).then_some(*digest))
+        .ok_or(KernelError::UnsupportedArch(arch))?;
+    Ok(KernelStatus::Missing(KernelOffer {
+        url: libkrunfw_download_url(PREBUILT_VERSION, arch, TARGET_OS),
+        destination,
+        sha256,
+    }))
+}
+
+impl KernelOffer {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Downloads the kernel, checks its digest, and moves it into place in one rename.
+    pub async fn accept(self) -> Result<PathBuf, KernelError> {
+        let client = builder(&https_proxy_route())?
+            .redirect(Policy::custom(follow_https))
+            .build()
+            .map_err(|error| KernelError::Download(describe(error)))?;
+        let mut response = client
+            .get(&self.url)
+            .send()
+            .await
+            .and_then(|response| response.error_for_status())
+            .map_err(|error| KernelError::Download(describe(error)))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| KernelError::Download(describe(error)))?
+        {
+            if bytes.len() + chunk.len() > MAX_KERNEL_BYTES {
+                return Err(KernelError::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        verify(&bytes, self.sha256)?;
+        let destination = self.destination;
+        tokio::task::spawn_blocking(move || install(&bytes, destination))
+            .await
+            .map_err(|error| KernelError::Interrupted(error.to_string()))?
+    }
+}
+
+fn follow_https(attempt: Attempt) -> reqwest::redirect::Action {
+    if attempt.previous().len() >= MAX_REDIRECTS || attempt.url().scheme() != HTTPS_SCHEME {
+        attempt.stop()
+    } else {
+        attempt.follow()
+    }
+}
+
+fn verify(bytes: &[u8], expected: &'static str) -> Result<(), KernelError> {
+    let actual = Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    if actual != expected {
+        return Err(KernelError::Digest { expected, actual });
+    }
+    Ok(())
+}
+
+fn pair(kernel: PathBuf) -> PathBuf {
+    set_sdk_libkrunfw_path(&kernel);
+    kernel
+}
+
+fn install(bytes: &[u8], destination: PathBuf) -> Result<PathBuf, KernelError> {
+    let staged = destination
+        .parent()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+        .and_then(|directory| {
+            std::fs::create_dir_all(directory)?;
+            NamedTempFile::new_in(directory)
+        })
+        .and_then(|mut staged| {
+            staged.write_all(bytes)?;
+            staged.as_file().sync_all()?;
+            Ok(staged)
+        });
+    match staged.and_then(|staged| staged.persist(&destination).map_err(|error| error.error)) {
+        Ok(_) => Ok(pair(destination)),
+        Err(source) => Err(KernelError::Install {
+            path: destination,
+            source,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{KernelError, KernelStatus, install, status, verify};
+
+    const KERNEL: &[u8] = b"not really a kernel";
+    const KERNEL_SHA256: &str = "100d125cca4dd28597fbbbac418ec0091d3f121443803dc19156c766c432161e";
+    const OTHER_SHA256: &str = "2b7ac057570c7b83ea418ddb88e5b6f1767427c3bf341837cc47123fdc83e161";
+
+    #[test_case(KERNEL_SHA256, true; "matching digest")]
+    #[test_case(OTHER_SHA256, false; "another build")]
+    fn verify_accepts_only_the_pinned_digest(expected: &'static str, accepted: bool) {
+        match verify(KERNEL, expected) {
+            Ok(()) => assert!(accepted),
+            Err(KernelError::Digest { actual, .. }) => {
+                assert!(!accepted);
+                assert_eq!(actual, KERNEL_SHA256);
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+        }
+    }
+
+    #[test]
+    fn status_offers_the_kernel_until_it_is_installed() {
+        let home = TempDir::new().unwrap();
+        let KernelStatus::Missing(offer) = status(home.path()).unwrap() else {
+            panic!("an empty home has no kernel");
+        };
+        assert!(offer.url().contains(std::env::consts::ARCH));
+        let installed = install(KERNEL, offer.destination).unwrap();
+        assert_eq!(std::fs::read(&installed).unwrap(), KERNEL);
+        let KernelStatus::Installed(path) = status(home.path()).unwrap() else {
+            panic!("the kernel was installed");
+        };
+        assert_eq!(path, installed);
+    }
+}

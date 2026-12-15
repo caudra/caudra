@@ -1,0 +1,54 @@
+[package]
+name = "caudra-computer"
+description = "Computers: microVMs that agents and users drive together. Caudra runs them as its own microsandbox runtime."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The VMM entry vendored from microsandbox-cli passes VM networking only under that crate's `net`.
+[features]
+default = ["net"]
+net = []
+
+[dependencies]
+thiserror = { workspace = true }
+workspace-hack.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+caudra-config = { workspace = true }
+caudra-storage = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+microsandbox = { workspace = true }
+microsandbox-filesystem = { workspace = true }
+microsandbox-runtime = { workspace = true }
+microsandbox-utils = { workspace = true }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rusqlite = { workspace = true }
+test-case = { workspace = true }
+
+# The workspace lints, except that `unsafe_code` is deny rather than forbid: the runtime entry
+# carries the `.msbver` section, and the vendored VMM entry adopts the descriptors the SDK hands it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[lints.cargo]
+unused_dependencies = "allow"

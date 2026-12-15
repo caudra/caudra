@@ -144,6 +144,8 @@
           "sha256-PjuAUIedfnuk9I3rYzWjbqhdirzmyJBQWnbmbJKhVm4=";
         "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425" =
           "sha256-Dmz2HcEkIdypr3HVG4SlSwTu+e00psQVB9SUoCsXZ7Q=";
+        "git+https://github.com/superradcompany/libkrun?rev=39d0e41dfead1cecda876799d7a2c4c8fc9cf55a#39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" =
+          "sha256-jPerucCEfQoAhgjXsoGAJV6qYilH7OGNxGqEUGcK6yo=";
       };
 
       missingGitDepHashes = builtins.filter (s: !(builtins.hasAttr s gitDepHashes)) gitDepSources;
@@ -260,6 +262,20 @@
                 tar -xzOf $src package/lib/typescript.js | gzip -9n > $out/typescript.js.gz
               '';
 
+          # The pinned guest agent scripts/fetch-msb-agentd.py fetches, for the build's CPU.
+          msbAgentd =
+            let
+              arch = pkgs.stdenv.hostPlatform.parsed.cpu.name;
+              hashes = {
+                x86_64 = "sha256-XoCKyhRxahZzNydvNaixYv5YPsz5agiq0OLQkHSQxqY=";
+                aarch64 = "sha256-+1tPKTd5NatlcTXqvQj46JyoH5dV8ULYdPWx6cmzVt8=";
+              };
+            in
+            pkgs.fetchurl {
+              url = "https://github.com/superradcompany/microsandbox/releases/download/v0.8.5/agentd-${arch}";
+              hash = hashes.${arch};
+            };
+
           vendorDeps = craneLib.vendorCargoDeps {
             src = workspaceSrc;
             outputHashes = gitDepHashes;
@@ -363,6 +379,7 @@
             WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
             WORKCELL_SYNTAX_GUEST_WASM = "${syntaxGuest}/syntax-guest.wasm";
             WORKCELL_TYPESCRIPT_JS_GZ = "${typescriptJs}/typescript.js.gz";
+            MSB_EMBED_AGENTD_PATH = "${msbAgentd}";
             CARGO_PROFILE_RELEASE_STRIP = "none";
           };
 

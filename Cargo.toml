@@ -43,6 +43,7 @@ caudra-agent = { workspace = true }
 caudra-hooks = { workspace = true }
 caudra-acp = { workspace = true }
 caudra-browser = { workspace = true }
+caudra-computer = { workspace = true }
 caudra-config = { workspace = true }
 caudra-files = { workspace = true }
 caudra-providers = { workspace = true }
@@ -98,6 +99,9 @@ test-case = { workspace = true }
 tokio-tungstenite = { workspace = true }
 workcell-git = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+microsandbox = { workspace = true }
+
 [target.'cfg(caudra_dev_dylib)'.dev-dependencies]
 dev-dylib = { workspace = true }
 
@@ -116,6 +120,7 @@ members = [
   "caudra-apps",
   "caudra-browser",
   "caudra-code-intel",
+  "caudra-computer",
   "caudra-config",
   "caudra-connect",
   "caudra-decision",
@@ -210,6 +215,7 @@ caudra-apps = { path = "caudra-apps" }
 caudra-acp = { path = "caudra-acp" }
 caudra-browser = { path = "caudra-browser" }
 caudra-code-intel = { path = "caudra-code-intel" }
+caudra-computer = { path = "caudra-computer" }
 caudra-config = { path = "caudra-config" }
 caudra-connect = { path = "caudra-connect" }
 caudra-relay = { path = "caudra-relay" }
@@ -449,6 +455,11 @@ typst-render = "=0.15.1"
 typst-svg = "=0.15.1"
 # 0.7 makes `Config` fields private. `parallel` starts a rayon pool, and the default `embedded` brings Tokio.
 grafeo = { version = "=0.6.3", default-features = false, features = ["gql", "vector-index", "text-index", "hybrid-search", "algos", "spill"] }
+# One microsandbox release: the SDK checks that its runtime (the `caudra` binary) reports this version.
+microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
+microsandbox-runtime = { version = "=0.8.5", default-features = false, features = ["runner", "net", "embed-binaries"] }
+microsandbox-filesystem = { version = "=0.8.5", default-features = false, features = ["embed-binaries"] }
+microsandbox-utils = "=0.8.5"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -526,3 +537,8 @@ debug = false
 # delete vendor/crossterm, this patch, the workspace exclude, and the vendor filter in flake.nix.
 [patch.crates-io]
 crossterm = { path = "vendor/crossterm" }
+# microsandbox-runtime 0.8.5 does not compile against msb_krun 0.1.47 from crates.io. This is the
+# revision microsandbox's own workspace patches in. Delete both once a msb_krun release carries it
+# (superradcompany/libkrun#173) and the microsandbox crates require that release.
+msb_krun = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }
+msb_krun_utils = { git = "https://github.com/superradcompany/libkrun", rev = "39d0e41dfead1cecda876799d7a2c4c8fc9cf55a" }

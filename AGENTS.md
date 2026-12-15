@@ -50,7 +50,7 @@ On Unix, nextest gives each run fresh `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_S
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
-Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. They also depend on `syntax-guest`, which builds the tree-sitter guest wasm into `target/syntax-guest/` and exports `WORKCELL_SYNTAX_GUEST_WASM`. Before plain Cargo, run `make js-guest syntax-guest` once and export the three as `$PWD/target/js-guest/js-guest.wasm`, `$PWD/target/js-guest/typescript.js.gz` and `$PWD/target/syntax-guest/syntax-guest.wasm`. Keep build logic in Cargo and Python.
+Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. They also depend on `syntax-guest`, which builds the tree-sitter guest wasm into `target/syntax-guest/` and exports `WORKCELL_SYNTAX_GUEST_WASM`. And they depend on `msb-agentd`, which fetches microsandbox's pinned guest agent into `target/msb-agentd/` and exports `MSB_EMBED_AGENTD_PATH`, so `caudra-computer` can embed it. Before plain Cargo, run `make js-guest syntax-guest msb-agentd` once and export the four as `$PWD/target/js-guest/js-guest.wasm`, `$PWD/target/js-guest/typescript.js.gz`, `$PWD/target/syntax-guest/syntax-guest.wasm` and `$PWD/target/msb-agentd/agentd-$(uname -m)` (`aarch64` for `arm64`). Keep build logic in Cargo and Python.
 
 Make targets build with `--features caudra-serve/web-ui`, so they need bun on `PATH` or a stamped `CAUDRA_WEB_UI_DIST`. `WEB_UI=0` builds without the web UI. Pass the same feature to plain Cargo, or it builds `caudra-serve` and the `caudra` crate a second time.
 
@@ -85,6 +85,7 @@ Rust workspace, key crates in root dir:
 - caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) and the `user_agent()` string for Caudra's own HTTP clients, and `tls::crypto_provider()`, the AWS-LC rustls provider (X25519MLKEM768 first) that every TLS config between Caudra endpoints names. Never install it as the process default. `caudra-mobile-transport` uses the same AWS-LC provider, and `caudra-link` uses aws-lc-rs for the handshake's ML-KEM-768 while keeping ring for HKDF, Ed25519 and Noise
 - caudra-lua: Lua plugin system (API mirrored from neovim for plugin compatibility). `lua/caudra/` holds the embedded `require("caudra.*")` modules, `example/view_image.lua` is the example the plugin docs show, and `tests/lua/` holds the Lua specs
 - caudra-acp: ACP ndjson stdio server
+- caudra-computer: Computers, the microVMs agents and users drive together. On Linux the `caudra` binary is its own microsandbox runtime (`src/runtime/`): `dispatch_runtime`, first in `main`, runs the VMM, launch probe, or snapshot editor when the SDK executes it, and registers it as the SDK's runtime. `home` resolves the private microsandbox home and `kernel` offers the GPL libkrunfw as a pinned download, never linked
 - caudra-serve: The per-user web server behind `caudra serve`: axum on a tokio runtime thread of its own beside the smol agent side, the serve lock and `serve.json` record that keep one server per state directory, the secret, one-time login codes, and device tokens that authenticate `/api` (never a cookie), and the client a second `caudra serve` uses to reach the running one (over the state directory's Unix socket, checked by peer uid; TCP on Windows). Its React frontend lives in `caudra-serve/web` (Vite, Tailwind, shadcn/ui components added with the shadcn CLI into `web/src/components/ui/`; the DOM-free code it shares with caudra-mobile lives in `web/client/src/`, which `@/` names, while `#web/` names the web's own `web/src/`; state in the one zustand store `web/client/src/store/`; chat state changes only through the pure `update` in `web/client/src/chat/machine/`, whose effects `web/client/src/store/chat-runtime.ts` runs, told in story tests, and logged to `window.__caudraActions` in dev builds or with localStorage `caudra-action-log` set to `1`); the `web-ui` feature embeds it, and a build without the feature serves a placeholder page.
 - caudra-workcell: Native Workcell adapter, Caudra authorization integration, and tool-result presentation
 - caudra-docs: The user docs as data: pages, section addresses, the model index, the TUI display text, and full-text search. It embeds nothing. The binary embeds `docs/content` and `docs/navigation.json` (`src/docs.rs`, root `build.rs`), installs the `caudra-docs` builtin skill, and hands the same `Library` to caudra-ui for the `/docs` modal
@@ -123,12 +124,15 @@ A `curl` child gets the same settings through `ProxyEnv::configure_command`.
 
 `workcell/crates/js-guest` is QuickJS-NG on rquickjs, built for `wasm32-unknown-unknown` by
 `scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. Building it needs that
-rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in three places:
+rustup target and a clang with the WebAssembly backend. Caudra's unsafe code lives in four places:
 the JavaScript guest's `src/abi.rs` and the syntax guest's `src/exports.rs` and `src/allocator.rs`
 (a global allocator that hands out zeroed memory), each guarded by its own
-`[lints]` and the wasm32 Clippy run in `make lint`, and one `#[allow(unsafe_code)]` function in
-`workcell-wasm-host`'s `src/lib.rs` that calls `Module::deserialize` for both runtimes. That crate's
-`[lints]` lower `unsafe_code` from forbid to deny for it.
+`[lints]` and the wasm32 Clippy run in `make lint`; one `#[allow(unsafe_code)]` function in
+`workcell-wasm-host`'s `src/lib.rs` that calls `Module::deserialize` for both runtimes; and three
+`#[allow(unsafe_code)]` items in `caudra-computer/src/runtime/`: the `.msbver` static in `mod.rs`,
+`home::export`, an unsafe fn that sets `MSB_HOME`, and the `machine_cmd` module vendored from
+microsandbox's CLI, which adopts the descriptors the SDK hands the VMM. Both crates' `[lints]` lower
+`unsafe_code` from forbid to deny.
 `workcell-js-runtime` embeds the guest and the gzipped `typescript.js`. Its `build.rs` compiles the
 guest with wasmtime for the build's `TARGET` into `OUT_DIR`, and the crate embeds that too. Each
 process loads the precompiled guest once and keeps it in memory, never on disk. If the engine refuses

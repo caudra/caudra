@@ -3,8 +3,13 @@ include = [{ path = "dev-dylib.toml", optional = true }]
 
 [env]
 # The bundled SQLite opens every connection in defensive mode with an untrusted
-# schema, and leaves out the extension loader and the modules Caudra never uses.
-# A database file can come from elsewhere, such as a Chrome cookie store.
+# schema, and leaves out the modules Caudra never uses. A database file can come
+# from elsewhere, such as a Chrome cookie store. The extension loader stays
+# compiled in only because sqlx-sqlite, which microsandbox's database layer
+# uses, links `sqlite3_load_extension`. It stays disabled: SQLite starts every
+# connection with it off, nothing calls `sqlite3_enable_load_extension`, and
+# sqlx sets `SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION` only for the extensions a
+# caller lists, which microsandbox never does.
 # Memory statistics stay off: they put every SQLite allocation in the process
 # behind one mutex, so connections on different threads would take turns.
-LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_DEFENSIVE=1 -DSQLITE_TRUSTED_SCHEMA=0 -DSQLITE_DQS=0 -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX"
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_DEFAULT_DEFENSIVE=1 -DSQLITE_TRUSTED_SCHEMA=0 -DSQLITE_DQS=0 -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX"

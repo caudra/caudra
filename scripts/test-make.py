@@ -53,7 +53,8 @@ SCCACHE_RAN = "sccache-ran"
 MISSING_SCCACHE = "sccache not found"
 SWEEP = "sweep"
 DEV_DYLIB = "dev-dylib"
-SETUP_KINDS = (SWEEP, DEV_DYLIB)
+MSB_AGENTD = "msb-agentd"
+SETUP_KINDS = (SWEEP, DEV_DYLIB, MSB_AGENTD)
 WEB_UI = ["--features", "caudra-serve/web-ui"]
 NEXTEST_RUN = ["nextest", "run", "--workspace"]
 FULL_SUITE = "running the full suite"
@@ -73,6 +74,7 @@ is_syntax_guest = kind == 'python' and args == ['scripts/build-syntax-guest.py']
 is_syntax_guest_lint = kind == 'python' and args == ['scripts/build-syntax-guest.py', '--lint']
 is_sweep = kind == 'python' and args == ['scripts/sweep-target.py']
 is_dev_dylib = kind == 'python' and args == ['scripts/dev-dylib.py']
+is_msb_agentd = kind == 'python' and args[:1] == ['scripts/fetch-msb-agentd.py']
 is_jobserver = kind == 'python' and args == ['scripts/host-jobserver.py', 'ensure']
 with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         dir=os.environ['TEST_RECORDS'], suffix='.json', delete=False) as record:
@@ -80,7 +82,7 @@ with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
         else 'guest-lint' if is_guest_lint
         else {SYNTAX_GUEST!r} if is_syntax_guest
         else {SYNTAX_GUEST_LINT!r} if is_syntax_guest_lint else {SWEEP!r} if is_sweep
-        else {DEV_DYLIB!r} if is_dev_dylib
+        else {DEV_DYLIB!r} if is_dev_dylib else {MSB_AGENTD!r} if is_msb_agentd
         else {JOBSERVER!r} if is_jobserver else kind,
         'args': args, 'guest': guest, 'syntax_guest': syntax_guest,
         'jobserver': os.environ.get('CARGO_MAKEFLAGS'),

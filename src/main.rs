@@ -71,6 +71,10 @@ const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(code) = caudra_computer::runtime::dispatch_runtime() {
+        return code;
+    }
     #[cfg(debug_assertions)]
     if let Some(code) = session_test_engine::run_if_asked() {
         return code;
