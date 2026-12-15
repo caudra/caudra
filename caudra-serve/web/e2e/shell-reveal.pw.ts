@@ -36,7 +36,7 @@ test("a shell link opens the newest running command, and on a wide screen the Ta
   try {
     await page.getByTestId("prompt").fill(SHELL_REVEAL_PROMPT)
     await page.getByTestId("send").click()
-    const foreground = page.locator('[data-testid="tool-card"][data-tool="shell"][data-status="running"]')
+    const foreground = page.locator(`${SHELL_CARD}[data-status="running"]`).filter({ hasText: SHELL_REVEAL_RELEASE })
     await expect(foreground).toBeVisible()
     await expect(background).toBeVisible()
     if ((await foreground.getAttribute("data-open")) === "true") await foreground.locator(".tool-toggle").click()
