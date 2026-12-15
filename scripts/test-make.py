@@ -303,6 +303,7 @@ class MakeTests(unittest.TestCase):
             subprocess.run(
                 ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
                 cwd=self.root,
+                env=self.env,
                 check=True,
                 capture_output=True,
             )
@@ -467,10 +468,17 @@ class MakeTests(unittest.TestCase):
             "--manifest-path",
             SYNTAX_PARITY_MANIFEST,
             "--target-dir",
-            str(self.root / "target/syntax-parity"),
+            (self.root / "target/syntax-parity").resolve(),
         ]
         self.assertCountEqual(
-            [record["args"] for record in records if record["kind"] == "cargo"],
+            [
+                [
+                    Path(arg).resolve() if previous == "--target-dir" else arg
+                    for previous, arg in zip(["", *record["args"]], record["args"])
+                ]
+                for record in records
+                if record["kind"] == "cargo"
+            ],
             [
                 ["clippy", *isolated, "--tests", "--examples", *CLIPPY_TAIL],
                 ["nextest", "run", *isolated, "-E", "test(rust)"],
@@ -492,7 +500,8 @@ class MakeTests(unittest.TestCase):
     def test_cargo_targets_share_one_host_jobserver_unless_opted_out(self):
         self.assertEqual(self.jobserver_runs(), (0, {None}))
         del self.env["JOBSERVER"]
-        self.assertEqual(self.jobserver_runs(), (1, {JOBSERVER_FLAGS}))
+        shared = (0, {None}) if os.name == "nt" else (1, {JOBSERVER_FLAGS})
+        self.assertEqual(self.jobserver_runs(), shared)
         self.assertEqual(self.jobserver_runs("-j8"), (0, {"-j8"}))
 
     def test_help_starts_no_jobserver(self):
