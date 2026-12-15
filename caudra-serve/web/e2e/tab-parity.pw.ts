@@ -280,10 +280,11 @@ test("a note written on a TUI tab's question reaches the agent with the answer",
     await expect.poll(async () => (await toolResults()).some((result) => result.includes(ASK_NOTE) && result.includes(ASK_REGION.options[0].label))).toBe(true)
 
     if (info.project.name !== "phone") {
+      const heldRow = page.getByTestId("session-row").filter({ has: page.locator('[data-holder="terminal"]') }).first()
+      await expect(heldRow, "the row has left its working section, whose move would close its menu").not.toHaveAttribute("data-attention")
       const overflow = await holderOverflow(page)
       expect(overflow.text).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
       expect(overflow.box).toBeLessThanOrEqual(LAYOUT_SLACK_PX)
-      const heldRow = page.getByTestId("session-row").filter({ has: page.locator('[data-holder="terminal"]') }).first()
       await heldRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
       const deleteItem = page.getByRole("menuitem", { name: /^Delete…/ })
       await expect(deleteItem).toHaveAttribute("aria-disabled", "true")
