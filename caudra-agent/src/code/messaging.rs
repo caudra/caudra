@@ -1942,6 +1942,8 @@ mod tests {
         module: MessagingModule,
         tool: &'static str,
         waits: AtomicUsize,
+        /// When each wait asked for a read, every one but those a cancel had already stopped.
+        reads: Mutex<Vec<Instant>>,
         cancel_at: Option<usize>,
         trigger: Mutex<Option<CancelTrigger>>,
     }
@@ -1952,6 +1954,7 @@ mod tests {
                 module: MessagingModule::for_session(ctx),
                 tool,
                 waits: AtomicUsize::new(0),
+                reads: Mutex::default(),
                 cancel_at,
                 trigger: Mutex::default(),
             }
@@ -1980,10 +1983,13 @@ mod tests {
             let read = match ctx.cancel.is_cancelled() {
                 true => Err(ScriptError::new(ScriptErrorKind::Runtime, WAIT_CANCELLED)
                     .with_code(ErrorCode::Cancelled)),
-                false => Ok(ToolRead {
-                    tool: self.tool,
-                    input: json!({ ACTION_FIELD: SHOW_ACTION, COMMISSION_FIELD: handle[COMMISSION_FIELD] }),
-                }),
+                false => {
+                    self.reads.lock().unwrap().push(Instant::now());
+                    Ok(ToolRead {
+                        tool: self.tool,
+                        input: json!({ ACTION_FIELD: SHOW_ACTION, COMMISSION_FIELD: handle[COMMISSION_FIELD] }),
+                    })
+                }
             };
             Box::pin(future::ready(read))
         }
@@ -2013,7 +2019,8 @@ mod tests {
     }
 
     /// Outcome reads the hub keeps losing pause between tries, and stop at the call's deadline
-    /// or when the run is cancelled.
+    /// or when the run is cancelled. The deadline may cut the last pause short, so only the
+    /// pauses between reads count.
     #[test_case(Some(BACKOFF_TIMEOUT_SECONDS), None, ErrorCode::Timeout ; "at_the_deadline")]
     #[test_case(None, Some(CANCELLED_AT_WAIT), ErrorCode::Cancelled ; "on_a_cancel")]
     fn lost_outcome_reads_back_off(
@@ -2032,15 +2039,19 @@ mod tests {
             let module = Arc::new(Rereading::new(&ctx, COMMISSION_NAME, cancel_at));
             *module.trigger.lock().unwrap() = Some(trigger);
             let gateway = Gateway::new(ctx, vec![module.clone()]);
-            let started = Instant::now();
             let error = reattached(&gateway, id, timeout).await.unwrap_err();
             assert_eq!(error.code, Some(expected), "{error:?}");
             let waits = module.waits.load(Ordering::SeqCst);
             assert!((1..=MOST_BACKED_OFF_WAITS).contains(&waits), "{waits}");
-            let paused: Duration = (1..waits)
-                .map(|tried| LOST_READ_BACKOFF_FIRST * (1 << (tried - 1)))
-                .sum();
-            assert!(started.elapsed() >= paused, "{waits} waits without pausing");
+            let reads = module.reads.lock().unwrap();
+            for (tried, pair) in reads.windows(2).enumerate() {
+                let pause = LOST_READ_BACKOFF_FIRST * (1 << tried);
+                assert!(
+                    pair[1] - pair[0] >= pause,
+                    "read {} without pausing",
+                    tried + 2
+                );
+            }
         });
     }
 
