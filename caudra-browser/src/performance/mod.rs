@@ -55,6 +55,10 @@ const MAX_INSPECT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MAPPED: usize = 2000;
 const MAX_ELEMENT_CHARS: usize = 80;
 const TRACING_COMPLETE: &str = "Tracing.tracingComplete";
+/// Sent before `Profiler.start`: V8 never tells a new profile of the loop code it optimized
+/// before, and puts that code's samples on its caller, so the collection drops that code and V8
+/// optimizes it again while the profile listens.
+const COLLECT_GARBAGE: &str = "HeapProfiler.collectGarbage";
 /// What Chromium answers a `Tracing.start` while anything else traces the browser.
 const CHROMIUM_ALREADY_TRACING: &str = "Tracing has already been started";
 pub const NOT_RECORDABLE: &str =
@@ -165,6 +169,7 @@ impl Recorder {
                 json!({ "interval": interval_us }),
             )
             .await?;
+        session.call(COLLECT_GARBAGE, json!({})).await?;
         session.call("Profiler.start", json!({})).await?;
         let mut recorder = Self::Cpu {
             interval_us,

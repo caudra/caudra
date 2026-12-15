@@ -5,8 +5,8 @@
 
 use serde_json::{Value, json};
 
-use super::STOP_DEADLINE;
 use super::cpu::{ProfileError, Tree};
+use super::{COLLECT_GARBAGE, STOP_DEADLINE};
 use crate::CdpError;
 use crate::capture::CaptureSession;
 use crate::child::{self, ATTACHED, AUTO_ATTACH, ChildKind};
@@ -79,6 +79,7 @@ impl Threads {
                     "Profiler.setSamplingInterval",
                     json!({ "interval": interval_us }),
                 ),
+                (COLLECT_GARBAGE, json!({})),
                 ("Profiler.start", json!({})),
             ] {
                 session

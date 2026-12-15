@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::task;
 
 use super::snapshot::{HeapQuery, Snapshot, SnapshotError};
-use super::{BROWSER_CLOSED, MAX_RECORDING, bad_query};
+use super::{BROWSER_CLOSED, COLLECT_GARBAGE, MAX_RECORDING, bad_query};
 use crate::BrowserError;
 use crate::capture::{CaptureError, CaptureKind, CaptureSession, Spool};
 use crate::tabs::Browser;
@@ -24,9 +24,7 @@ pub const NOT_A_SNAPSHOT: &str = "heap_diff compares two heap_snapshot captures"
 pub(crate) async fn memory(browser: &Browser, tab: &str, gc: bool) -> Result<Value, BrowserError> {
     let session = CaptureSession::attach(browser, tab).await?;
     if gc {
-        session
-            .call("HeapProfiler.collectGarbage", json!({}))
-            .await?;
+        session.call(COLLECT_GARBAGE, json!({})).await?;
     }
     let heap = session.call("Runtime.getHeapUsage", json!({})).await?;
     let dom = session.call("Memory.getDOMCounters", json!({})).await?;
@@ -63,9 +61,7 @@ impl Browser {
             spool.finishing()?;
             let recording = CaptureSession::attach(self, tab).await?;
             if gc {
-                recording
-                    .call("HeapProfiler.collectGarbage", json!({}))
-                    .await?;
+                recording.call(COLLECT_GARBAGE, json!({})).await?;
             }
             Ok::<_, BrowserError>(recording)
         };
