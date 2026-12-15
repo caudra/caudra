@@ -1614,7 +1614,7 @@ impl Repo {
             .iter()
             .map(|path| root.present(path))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| self.file_error(error))?;
+            .map_err(|error| file_error(&root, error))?;
         // After `expected`, so a file written while it was hashed is refused here.
         for (seen, (_, entries)) in seen.iter().zip(&basis.entries) {
             if seen.entries != *entries
@@ -1670,22 +1670,9 @@ impl Repo {
         }
         let _locked = self.lock_index(&repo, Some(&basis))?;
         root.swap(swaps)
-            .map_err(|error| self.file_error(error))?
+            .map_err(|error| file_error(&root, error))?
             .keep();
         Ok(())
-    }
-
-    /// [`ScmError::Changed`] for a file a write found changed, else [`ScmError::Write`].
-    fn file_error(&self, error: confined::Error) -> ScmError {
-        match error {
-            confined::Error::Save(SaveError::Stale(path)) => ScmError::Changed(
-                path.strip_prefix(&self.workdir)
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string(),
-            ),
-            error => write_error(error),
-        }
     }
 
     fn open_index(&self, repo: &Repository) -> Result<gix::index::File, ScmError> {
@@ -3206,6 +3193,19 @@ fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
 
 fn write_error(error: impl Display) -> ScmError {
     ScmError::Write(error.to_string())
+}
+
+/// [`ScmError::Changed`] for a file of `root` a write found changed, else [`ScmError::Write`].
+fn file_error(root: &Root, error: confined::Error) -> ScmError {
+    match error {
+        confined::Error::Save(SaveError::Stale(path)) => ScmError::Changed(
+            path.strip_prefix(root.path())
+                .unwrap_or(&path)
+                .display()
+                .to_string(),
+        ),
+        error => write_error(error),
+    }
 }
 
 fn file_mode(metadata: &fs::Metadata) -> Mode {
