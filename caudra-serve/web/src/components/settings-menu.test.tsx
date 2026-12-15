@@ -2,7 +2,6 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { toast } from "sonner"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
 import { MESSAGING } from "#web/messaging/search"
@@ -15,6 +14,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { until } from "#web/test/owner-agent"
+import { toastsFromNow } from "#web/test/toasts"
 import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 import { RESTART_PATH } from "@/store/shell"
 
@@ -293,10 +293,10 @@ test.each([
   await select(menuItem(RESTART_SERVER))
   await settle()
   expect(restarts).toEqual([])
-  const start = toast.getHistory().length
+  const toasts = toastsFromNow()
   await act(async () => document.querySelector<HTMLElement>(CONFIRM_RESTART)!.click())
-  await until(() => toast.getHistory().length > start)
+  await until(() => toasts().length > 0)
 
   expect(restarts).toEqual(["POST"])
-  expect(toast.getHistory().slice(start).map((entry) => "title" in entry && entry.title)).toEqual([shown])
+  expect(toasts().map((entry) => "title" in entry && entry.title)).toEqual([shown])
 })
