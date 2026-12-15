@@ -1,5 +1,5 @@
 import type { Context } from "@/composer/draft"
-import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
+import { copiesText, MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 
 export const CITE_KEYS = "mod+shift+l"
 export const CITE_THINKING = "Thinking"
@@ -80,11 +80,14 @@ function sourceOf(node: Node): HTMLElement | null {
   )
 }
 
+/** Whether `range` cites only `source`: past its end it covers no text a copy
+ * keeps, such as the turn's time a triple-click on a reply's last paragraph
+ * reaches once the turn ends. */
 function holds(source: HTMLElement, range: Range): boolean {
   if (source.contains(range.endContainer)) return true
-  const inside = range.cloneRange()
-  inside.setEnd(source, source.childNodes.length)
-  return inside.toString().trim() === range.toString().trim()
+  const past = range.cloneRange()
+  past.setStart(source, source.childNodes.length)
+  return !copiesText(past)
 }
 
 export function citedRange(): Cited | null {

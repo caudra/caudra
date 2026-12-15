@@ -352,6 +352,12 @@ export function selectionMarkdown(range: Range, list: Element): string | null {
   return serialize(units[0]?.element ?? rows[0], range) || null
 }
 
+/** Whether a copy of `range` keeps any text, leaving out what it skips. */
+export function copiesText(range: Range): boolean {
+  const common = range.commonAncestorContainer
+  return serialize(isElement(common) ? common : common.parentElement, range) !== ""
+}
+
 /** Fills a copy from the conversation `list` with the selection as Markdown,
  * and its HTML as the browser would copy it. */
 export function copyAsMarkdown(event: ClipboardEvent, list: Element) {

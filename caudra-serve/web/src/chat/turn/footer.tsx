@@ -3,6 +3,7 @@ import { memo, useContext } from "react"
 
 import { TranscriptContext, useTranscript } from "@/chat/transcript"
 import { CountDetails } from "#web/chat/count-details"
+import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { COPY_RESPONSE, sameFacts, TURN_DETAILS, turnDetails, turnFacts, turnReply, turnSummary, type TurnFacts } from "@/chat/turn/facts"
 import { Button } from "#web/components/ui/button"
 import { copy } from "#web/lib/clipboard"
@@ -34,7 +35,7 @@ export const TurnFooter = memo(function TurnFooter({ messageId }: { messageId: s
   }) ?? false)
   if (facts === null) return null
   return (
-    <footer className="turn-footer" data-testid={facts.running ? undefined : TURN_USAGE} data-running={facts.running}>
+    <footer className="turn-footer" data-testid={facts.running ? undefined : TURN_USAGE} data-running={facts.running} {...{ [COPY_SKIP]: true }}>
       {!facts.running && <Facts facts={facts} />}
       {hasReply && <Button type="button" variant="ghost" size="icon-xs" className="turn-copy pointer-coarse:size-11" aria-label={COPY_RESPONSE} title={COPY_RESPONSE} onClick={() => void copy(turnReply(source.get(), promptKey), "Response", true)}><CopyIcon /></Button>}
     </footer>
