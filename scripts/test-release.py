@@ -1276,7 +1276,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for command in (
             "nix build --no-update-lock-file .#checks.x86_64-linux.git-dep-hashes",
             "nix build --no-update-lock-file .#checks.x86_64-linux.fmt",
-            "  nix build --no-update-lock-file --cores 2 -L\n",
+            " .#default; do\n",
+            '  nix build --no-update-lock-file --cores 2 -L "$target"\n',
             "            max-jobs = 1\n",
         ):
             self.assertIn(command, nix["build"])

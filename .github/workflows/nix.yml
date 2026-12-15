@@ -126,7 +126,11 @@ jobs:
           done &
           monitor=$!
           trap 'kill "$monitor"' EXIT
-          nix build --no-update-lock-file --cores 2 -L
+          # One nix build over the whole graph grows past the runner's 16 GB and the runner drops,
+          # so the vendored crates, the web UI and the dependencies build in processes of their own.
+          for target in .#default.cargoVendorDir .#web-ui .#default.cargoArtifacts .#default; do
+            nix build --no-update-lock-file --cores 2 -L "$target"
+          done
 
   ci-pass:
     name: Nix CI
