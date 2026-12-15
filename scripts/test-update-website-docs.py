@@ -753,6 +753,8 @@ class VerifyTests(unittest.TestCase):
             if job["name"] in UPDATER.REQUIRED_JOBS:
                 job["conclusion"] = "skipped"
                 job.pop("steps", None)
+            if job["name"] == UPDATER.DOCGEN_JOB:
+                job["name"] = UPDATER.SKIPPED_TEST_JOB
 
     def cli(self, event="workflow_run", verify_only=True):
         with TemporaryDirectory() as directory:

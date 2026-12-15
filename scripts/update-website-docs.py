@@ -29,6 +29,7 @@ INPUT = re.compile(
 SAFE_PATH = re.compile(r"[a-zA-Z0-9_./-]+")
 REQUIRED_INPUTS = {"docs/navigation.json", "install.sh", "install.ps1"}
 DOCGEN_JOB = "Test (shard 1)"
+SKIPPED_TEST_JOB = "Test (shard ${{ matrix.shard }})"
 REQUIRED_JOBS = {"Format (Rust)", "Lint", DOCGEN_JOB}
 DOCGEN_STEP = "Run make gen-docs-check"
 COMMIT_PREFIX = "docs: update source to "
@@ -163,6 +164,12 @@ def successful(item):
     return item.get("status") == "completed" and item.get("conclusion") == "success"
 
 
+def required_name(job):
+    if job["name"] == SKIPPED_TEST_JOB and job.get("conclusion") == "skipped":
+        return DOCGEN_JOB
+    return job["name"]
+
+
 def verified_source(source, run_id):
     require(type(run_id) is int and run_id > 0, "Expected a positive Rust run ID")
     workflow = source.request(SOURCE, "actions/workflows/rust.yml")
@@ -204,7 +211,7 @@ def verified_source(source, run_id):
         raise Refusal("Too many workflow jobs")
     required = []
     for name in REQUIRED_JOBS:
-        matches = [job for job in jobs if job["name"] == name]
+        matches = [job for job in jobs if required_name(job) == name]
         require(len(matches) == 1, "Required Rust job is missing or duplicated")
         required.append(matches[0])
     if all(
