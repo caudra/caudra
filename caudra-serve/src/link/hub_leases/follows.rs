@@ -699,7 +699,6 @@ fn work(follows: &Weak<Follows>, woken: &Receiver<()>) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -711,8 +710,8 @@ mod tests {
 
     use super::super::tests::pin;
     use super::{
-        ATTEMPTS, Failed, Follow, Followed, Follows, HUB_FOLLOWS_FILE, HUB_FOLLOWS_VERSION, Kind,
-        Named, Names, Step, managing,
+        ATTEMPTS, Failed, Follow, Followed, Follows, HUB_FOLLOWS_FILE, HUB_FOLLOWS_LIMIT,
+        HUB_FOLLOWS_VERSION, Kind, Named, Names, PrivateFile, Step, managing,
     };
     use crate::manage::Managers;
     use crate::test_server::private_dir;
@@ -943,13 +942,13 @@ mod tests {
     fn a_newer_file_is_refused_and_kept() {
         let rig = Rig::told_before(&[]);
         let newer = format!(r#"{{"version":{}}}"#, HUB_FOLLOWS_VERSION + 1);
-        let path = rig.root.join(HUB_FOLLOWS_FILE);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, &newer).unwrap();
+        let file = PrivateFile::new(rig.root.join(HUB_FOLLOWS_FILE), HUB_FOLLOWS_LIMIT).unwrap();
+        file.compare_exchange(&file.load().unwrap().revision, Some(newer.as_bytes()))
+            .unwrap();
 
         let opened = rig.open(&Machine::holding(&[]));
 
         assert!(matches!(opened, Err(LinkError::StoreVersion { .. })));
-        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+        assert_eq!(file.load().unwrap().data, Some(newer.into_bytes()));
     }
 }
