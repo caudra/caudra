@@ -140,6 +140,11 @@ impl Guest {
         &mut self,
         entry: impl FnOnce(&mut Store<HostState>, &Exports, Memory) -> wasmtime::Result<R>,
     ) -> Result<Option<R>, Error> {
+        if self.remaining.is_zero() {
+            self.ended = true;
+            self.store.data_mut().end(Termination::WallTime);
+            return Ok(None);
+        }
         let started = Instant::now();
         self.store.data_mut().deadline = started + self.remaining;
         self.store.set_epoch_deadline(EPOCH_TICKS);
