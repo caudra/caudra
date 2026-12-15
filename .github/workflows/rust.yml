@@ -206,10 +206,18 @@ jobs:
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings
 
   test:
-    name: Test
+    name: Test (shard ${{ matrix.shard }})
     needs: [changes, web-assets]
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64_heavy }}
+    # The whole suite takes over an hour on one runner, and a job's log only shows once it ends, so
+    # each shard runs a quarter of the tests to report failures sooner.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SHARDS: 4
     steps:
       - uses: actions/checkout@v7
         with:
@@ -220,7 +228,7 @@ jobs:
           python-version: "3.15.1"
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/web-ui
       - uses: taiki-e/install-action@v2
@@ -244,9 +252,9 @@ jobs:
         env:
           BUILD_JOBS: 2
           NEXTEST_TEST_THREADS: 2
-          NEXTEST_NO_FAIL_FAST: 1
+          SHARD: ${{ matrix.shard }}
         run: |
-          make test-all ARGS=--locked &
+          make test-all ARGS="--locked --no-fail-fast --partition count:$SHARD/$SHARDS" &
           tests=$!
           while sleep 10 && kill -0 "$tests" 2>/dev/null; do
             memory=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
@@ -265,6 +273,7 @@ jobs:
           wait "$tests"
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
+        if: matrix.shard == 1
         run: cargo run --locked -p caudra-docgen -- --check
 
   machete:

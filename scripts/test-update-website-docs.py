@@ -84,7 +84,7 @@ class FakeAPI:
         }
         self.jobs: list[dict] = [
             {"name": name, "status": "completed", "conclusion": "success"}
-            for name in ("Format (Rust)", "Lint", "Test")
+            for name in ("Format (Rust)", "Lint", UPDATER.DOCGEN_JOB)
         ]
         self.jobs[-1]["steps"] = [
             {

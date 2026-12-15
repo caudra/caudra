@@ -28,7 +28,8 @@ INPUT = re.compile(
 )
 SAFE_PATH = re.compile(r"[a-zA-Z0-9_./-]+")
 REQUIRED_INPUTS = {"docs/navigation.json", "install.sh", "install.ps1"}
-REQUIRED_JOBS = {"Format (Rust)", "Lint", "Test"}
+DOCGEN_JOB = "Test (shard 1)"
+REQUIRED_JOBS = {"Format (Rust)", "Lint", DOCGEN_JOB}
 DOCGEN_STEP = "Run make gen-docs-check"
 COMMIT_PREFIX = "docs: update source to "
 PAGE_SIZE = 100
@@ -222,7 +223,7 @@ def verified_source(source, run_id):
             successful(job),
             "Required Rust verification did not pass",
         )
-        if job["name"] == "Test":
+        if job["name"] == DOCGEN_JOB:
             steps = [
                 step for step in job.get("steps", []) if step["name"] == DOCGEN_STEP
             ]
