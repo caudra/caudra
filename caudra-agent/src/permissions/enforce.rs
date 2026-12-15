@@ -32,6 +32,7 @@ use crate::tools::{PermissionIntent, PermissionScopes, ToolContext};
 use crate::types::Answerer;
 use crate::{AgentEvent, EventSender};
 use caudra_config::{DefaultEffect, FILE_WRITE_TOOLS, ToolKey};
+use flume::Receiver;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -45,6 +46,7 @@ pub(super) const CURRENT_POLICY_DENIES_REQUEST: &str =
     "current permission policy denies this request";
 pub(super) const CURRENT_DEFAULT_DENIES_REQUEST: &str =
     "current permission default denies this request";
+const PERMISSION_CHANNEL_CLOSED: &str = "permission channel closed";
 const NO_INTENT_RESOURCES: &str = "tool permission intent did not identify any resources";
 const ACTIVE_PLAN_INTENT_MISMATCH: &str =
     "plan permission intent does not match the active target and requested action";
@@ -257,6 +259,23 @@ impl CurrentPolicy {
     }
 }
 
+/// The answer a prompt is given, or `None` once a change of policy wakes it,
+/// `source` then naming the request whose answer changed it.
+async fn answer_or_change(
+    answer_rx: &Receiver<PendingDecision>,
+    changed_rx: &Receiver<String>,
+    source: &mut String,
+) -> Result<Option<PendingDecision>, PermissionPolicyError> {
+    futures_lite::future::race(async { answer_rx.recv_async().await.map(Some) }, async {
+        changed_rx.recv_async().await.map(|changed| {
+            *source = changed;
+            None
+        })
+    })
+    .await
+    .map_err(|_| PermissionPolicyError(PERMISSION_CHANNEL_CLOSED.into()))
+}
+
 /// What woke a waiting prompt: the waiter's own sources, or autopilot's call
 /// ending, `None` when it was cut off.
 enum Woken {
@@ -315,6 +334,18 @@ fn human_answer(answer: &PermissionAnswer) -> String {
 }
 
 impl PendingRegistration<'_> {
+    /// Whether an answer to this prompt is being committed, which then either
+    /// delivers it or releases the prompt and says it changed.
+    fn answering(&self) -> bool {
+        self.manager
+            .pending()
+            .get(&self.manager.id)
+            .and_then(|requests| requests.get(self.request_id))
+            .is_some_and(|candidate| {
+                candidate.answering && candidate.sender.same_channel(&self.sender)
+            })
+    }
+
     /// Re-explains the waiting prompt under `current`. The autopilot note is
     /// the pending entry's own, set only by [`Self::note_autopilot`], so a
     /// refresh carries it over rather than writing back a copy that predates
@@ -1268,7 +1299,22 @@ impl PermissionManager {
                     return Ok::<_, PermissionPolicyError>(decision);
                 }
                 let revision = self.broker.revision.load(Ordering::Acquire);
-                let current = self.current_policy(&request, &context)?;
+                let current = match self.current_policy(&request, &context) {
+                    Ok(current) => current,
+                    // The rule an answer files may deny the request before the
+                    // answer arrives, but the answer, not the rule, settles it.
+                    Err(error) => {
+                        if registration.answering() {
+                            match answer_or_change(&answer_rx, &changed_rx, &mut source_request_id)
+                                .await?
+                            {
+                                Some(decision) => return Ok(decision),
+                                None => continue,
+                            }
+                        }
+                        return answer_rx.try_recv().map_err(|_| error);
+                    }
+                };
                 let Some((settled, refreshed)) =
                     registration.refresh(&mut request, &current, revision)
                 else {
@@ -1288,19 +1334,7 @@ impl PermissionManager {
                     )));
                 }
                 let wake = futures_lite::future::race(
-                    async {
-                        futures_lite::future::race(
-                            async { answer_rx.recv_async().await.map(Some) },
-                            async {
-                                changed_rx.recv_async().await.map(|source| {
-                                    source_request_id = source;
-                                    None
-                                })
-                            },
-                        )
-                        .await
-                        .map_err(|_| PermissionPolicyError("permission channel closed".into()))
-                    },
+                    answer_or_change(&answer_rx, &changed_rx, &mut source_request_id),
                     async {
                         smol::Timer::after(PERMISSION_POLL_INTERVAL).await;
                         self.poll_permission_changes()?;
