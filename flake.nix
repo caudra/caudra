@@ -418,6 +418,8 @@
               dontStrip = true;
               doCheck = false;
               doInstallCheck = true;
+              # The smoke run builds HTTP clients, which refuse to start without CA certificates.
+              SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               installCheckPhase = ''
                 runHook preInstallCheck
                 HOME="$(mktemp -d)"
