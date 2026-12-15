@@ -9,6 +9,9 @@ const FILE = "multi.txt"
 const LINES = ["foo one", "foo two", "foo three", "alpha", "beta", "gamma"]
 const PLATFORMS = { linux: "Linux x86_64", win: "Win32", mac: "MacIntel" } as const
 const exec = promisify(execFile)
+/** Completion while typing would take the Escape that collapses the cursors. */
+const AUTO_COMPLETION_KEY = "caudra-editor-auto-completion"
+const AUTO_COMPLETION_OFF = "off"
 
 async function openEditor(page: Page, platform: keyof typeof PLATFORMS) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -17,6 +20,7 @@ async function openEditor(page: Page, platform: keyof typeof PLATFORMS) {
   await writeFile(join(root, FILE), `${LINES.join("\n")}\n`)
   await exec("git", ["init", "-b", "multi-cursor"], { cwd: root, env: runtime.env })
   await page.addInitScript(value => Object.defineProperty(Navigator.prototype, "platform", { get: () => value }), PLATFORMS[platform])
+  await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [AUTO_COMPLETION_KEY, AUTO_COMPLETION_OFF])
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
