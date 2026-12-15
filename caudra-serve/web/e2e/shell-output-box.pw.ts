@@ -84,6 +84,7 @@ const BETWEEN = "output-box-between"
 const BETWEEN_ROW = `[data-row-key="agent:${BETWEEN}"]`
 /** Messages that arrive below the boxes while they grow, which change the timeline's rows as well as their sizes. */
 const LATER = "output-box-later"
+const LATER_TEXT = "Later message."
 const RESIZE_LOOP = "ResizeObserver loop"
 const PROBE_ID = "e2e-paint-probe"
 
@@ -509,6 +510,10 @@ test("a reader just below a running box never sees their place move, as it grows
   await page.getByTestId("message-list").evaluate((node, past) => { node.scrollTop += past }, PAST_BOX_PX)
   await paint(page)
   const sampled = await sampling(page, `${SHELL_ROW} ${BOX}`, BELOW_ROW)
+  // A message that lands just before the box grows: the timeline keeps the row
+  // it held when its rows last changed, which must be the reader's, not the one
+  // they scrolled away from.
+  await update(page, { sessionUpdate: "agent_message_chunk", messageId: LATER, content: { type: "text", text: LATER_TEXT } })
 
   await stream(page, FRAMES)
   await frames(page)

@@ -1,8 +1,16 @@
 diff --git a/react.js b/react.js
-index 4500177b44094138489d1581f6ece97e719dc4de..350d7c95c10dc8f7bae2cfb03818d84a7c8b138f 100644
+index 4500177b44094138489d1581f6ece97e719dc4de..b806a1f8966c9abbb351366d14fa660c9c55d13c 100644
 --- a/react.js
 +++ b/react.js
-@@ -5243,7 +5243,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
+@@ -1907,6 +1907,7 @@ function updateScroll(ctx, newScroll, forceUpdate, options) {
+   }
+   if (isUserScrollEvent) {
+     state.visibleContentAnchor = void 0;
++    state.mvcpAnchorLock = void 0;
+     if (!state.isDragging && !state.isMomentumScrolling && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - newScroll - state.scrollLength <= 1) {
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+@@ -5243,7 +5244,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
      if (((_a3 = state.userScrollAnchorReset) == null ? void 0 : _a3.keys.size) === 0) {
        state.userScrollAnchorReset = void 0;
      }
@@ -11,7 +19,7 @@ index 4500177b44094138489d1581f6ece97e719dc4de..350d7c95c10dc8f7bae2cfb03818d84a
      if (!state.scheduledWork.has("mvcpRecalculate")) {
        state.scheduledWork.frame(
          () => calculateItemsInView(ctx, { doMVCP: true, mvcpAdjustmentSource: "item-size" }),
-@@ -5871,19 +5871,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
+@@ -5871,19 +5872,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
  
  // src/hooks/createResizeObserver.ts
  var globalResizeObserver = null;
@@ -46,10 +54,18 @@ index 4500177b44094138489d1581f6ece97e719dc4de..350d7c95c10dc8f7bae2cfb03818d84a
    }
    return globalResizeObserver;
 diff --git a/react.mjs b/react.mjs
-index 1dab5e5a279a58ba07deb490aa87231415d37210..f6adfcebee5ed8f64c03b8ae1845f6c9158a3faf 100644
+index 1dab5e5a279a58ba07deb490aa87231415d37210..79af9601a88bf2db67eaa7c0eaf634e7ce4f775e 100644
 --- a/react.mjs
 +++ b/react.mjs
-@@ -5222,7 +5222,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
+@@ -1886,6 +1886,7 @@ function updateScroll(ctx, newScroll, forceUpdate, options) {
+   }
+   if (isUserScrollEvent) {
+     state.visibleContentAnchor = void 0;
++    state.mvcpAnchorLock = void 0;
+     if (!state.isDragging && !state.isMomentumScrolling && state.userScrollContentSize === void 0 && newScroll > prevScroll && getContentSize(ctx) - newScroll - state.scrollLength <= 1) {
+       state.endFollowInterrupted = false;
+       if (state.props.maintainScrollAtEnd) set$(ctx, "isFollowingEnd", true);
+@@ -5222,7 +5223,7 @@ function runOrScheduleMVCPRecalculate(ctx, isFollowingEnd) {
      if (((_a3 = state.userScrollAnchorReset) == null ? void 0 : _a3.keys.size) === 0) {
        state.userScrollAnchorReset = void 0;
      }
@@ -58,7 +74,7 @@ index 1dab5e5a279a58ba07deb490aa87231415d37210..f6adfcebee5ed8f64c03b8ae1845f6c9
      if (!state.scheduledWork.has("mvcpRecalculate")) {
        state.scheduledWork.frame(
          () => calculateItemsInView(ctx, { doMVCP: true, mvcpAdjustmentSource: "item-size" }),
-@@ -5850,19 +5850,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
+@@ -5850,19 +5851,25 @@ function Separator({ ItemSeparatorComponent, leadingItem }) {
  
  // src/hooks/createResizeObserver.ts
  var globalResizeObserver = null;
