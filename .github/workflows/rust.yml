@@ -111,6 +111,7 @@ jobs:
           echo "$RUNNER_TEMP/bun" >> "$GITHUB_PATH"
       # Fails when bun.lock and package.json disagree, then typechecks, tests, and builds.
       - run: make web
+        timeout-minutes: 30
       - run: python3 scripts/test-web-ui-stamp.py
       - run: python3 scripts/web-ui-stamp.py caudra-serve/web/dist
       - run: python3 scripts/web-ui-notices.py caudra-serve/web "$RUNNER_TEMP/web-ui-notices"
