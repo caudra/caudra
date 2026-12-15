@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { ALL_WORKTREES, MAIN_CHECKOUT, removeFilter, UNKNOWN_PROVIDER_ACCOUNT } from "../client/src/usage/text"
+import { ALL_WORKTREES, MAIN_CHECKOUT, NO_ACCOUNT, removeFilter } from "../client/src/usage/text"
 import { USAGE_OFFLINE } from "../client/src/usage/fleet"
 import { testNodeId } from "../client/src/test/ids"
 import { startSession } from "./actions"
@@ -17,6 +17,7 @@ const OPUS = "anthropic/opus"
 const MAX = "Anthropic · max"
 const WORK = "Anthropic · work"
 const GPT = "openai/gpt"
+const GPT_NO_ACCOUNT = `OpenAI · ${NO_ACCOUNT}`
 const FEATURE = "linked-feature"
 const FIXTURE_TITLE = "Usage fixture"
 /** Bun, which runs this file only when Playwright's runner is Bun itself. */
@@ -154,26 +155,26 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   const chart = page.getByRole("main").getByTestId("usage-time-chart")
   const legend = chart.getByTestId("usage-chart-legend").getByRole("button")
   const bars = chart.locator(".recharts-bar-rectangle path")
-  await expect(legend).toHaveText([UNKNOWN_PROVIDER_ACCOUNT, MAX, WORK])
+  await expect(legend).toHaveText([MAX, WORK, GPT_NO_ACCOUNT])
   await expect(bars).toHaveCount(3)
 
   const fills = () => bars.evaluateAll((paths) => paths.map((path) => getComputedStyle(path).fill))
   await expect.poll(async () => new Set(await fills()).size).toBe(3)
   expect(await fills()).not.toContain(BLACK)
-  const [, maxBar, workBar] = await bars.evaluateAll((paths) => paths.map((path) => path.getBoundingClientRect().toJSON() as DOMRect))
+  const [maxBar, workBar] = await bars.evaluateAll((paths) => paths.map((path) => path.getBoundingClientRect().toJSON() as DOMRect))
   expect(Math.abs(workBar!.x - maxBar!.x)).toBeLessThan(1)
   expect(Math.abs(workBar!.bottom - maxBar!.top)).toBeLessThan(1)
 
-  await bars.nth(2).hover()
+  await bars.nth(1).hover()
   const rows = page.getByTestId("usage-tooltip-row")
   await expect(rows).toHaveCount(2)
   await expect(rows.filter({ hasText: WORK })).toHaveCSS("opacity", "1")
   await expect(rows.filter({ hasText: MAX })).not.toHaveCSS("opacity", "1")
-  await bars.nth(1).hover()
+  await bars.nth(0).hover()
   await expect(rows.filter({ hasText: MAX })).toHaveCSS("opacity", "1")
   await expect(rows.filter({ hasText: WORK })).not.toHaveCSS("opacity", "1")
 
-  await bars.nth(1).click()
+  await bars.nth(0).click()
   await expect(page.getByRole("main").getByRole("button", { name: removeFilter("Provider account", MAX) })).toBeVisible()
   await page.goBack()
   await expect(bars).toHaveCount(3)
@@ -182,7 +183,7 @@ test("the chart stacks each key's bar in its own colour, a bar filters by its ke
   await expect(legend.filter({ hasText: WORK })).toHaveAttribute("aria-pressed", "false")
   await expect(legend).toHaveCount(3)
   await expect(bars).toHaveCount(2)
-  await legend.filter({ hasText: UNKNOWN_PROVIDER_ACCOUNT }).click()
+  await legend.filter({ hasText: GPT_NO_ACCOUNT }).click()
   await expect(bars).toHaveCount(1)
   await chart.getByTestId("usage-chart-show-all").click()
   await expect(bars).toHaveCount(3)
