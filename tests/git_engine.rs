@@ -225,6 +225,7 @@ const BRIEF: Limits = Limits {
 };
 /// What a write's engine may take when it must end at its time limit: [`SMALL`]'s memory and
 /// [`BRIEF`]'s time.
+#[cfg(target_os = "linux")]
 const BRIEF_WRITE_LIMITS: Limits = Limits {
     time: BRIEF.time,
     memory: SMALL.memory,
