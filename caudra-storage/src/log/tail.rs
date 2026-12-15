@@ -6,13 +6,17 @@
 //! out. Following reads only the bytes appended since the back cursor.
 
 use std::collections::VecDeque;
-use std::fs::{File, Metadata};
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::{file_path, record::Entry, record::Filter};
+#[cfg(windows)]
+use crate::nt;
 
 const CHUNK_BYTES: usize = 64 * 1024;
 /// A filter that matches almost nothing must not turn one keypress into a scan
@@ -127,7 +131,7 @@ impl LogTail {
             offset: end,
         };
         self.invalidate_reader();
-        self.reader_id = std::fs::metadata(self.path()).ok().map(|m| FileId::of(&m));
+        self.reader_id = FileId::at(&self.path()).ok();
         Ok(())
     }
 
@@ -314,7 +318,7 @@ impl LogTail {
             self.carry.clear();
         }
         if self.back.file == 0 {
-            self.reader_id = Some(FileId::of(&meta));
+            self.reader_id = Some(FileId::of(&file)?);
         }
         file.seek(SeekFrom::Start(self.back.offset))?;
         self.reader = Some(file);
@@ -327,10 +331,7 @@ impl LogTail {
         let Some(known) = self.reader_id else {
             return false;
         };
-        match std::fs::metadata(self.path()) {
-            Ok(meta) => FileId::of(&meta) != known,
-            Err(_) => false,
-        }
+        FileId::at(&self.path()).is_ok_and(|live| live != known)
     }
 
     /// Called when the held handle is at EOF. Returns whether reading should
@@ -378,28 +379,32 @@ impl LogTail {
     }
 }
 
-/// Identifies the file behind a path across renames. On unix that is the
-/// inode. Elsewhere only a shrink can be detected, so the creation time stands
-/// in and a rotation that preserves it degrades to the truncation check.
+/// Identifies the file behind a path across renames within the log folder: the
+/// inode on unix, the NTFS file ID on Windows. A creation time cannot stand in,
+/// since Windows hands a file created under a name just renamed away the
+/// creation time of the file that left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileId(u64);
+struct FileId(u128);
 
 impl FileId {
     #[cfg(unix)]
-    fn of(meta: &Metadata) -> Self {
-        Self(meta.ino())
+    fn of(file: &File) -> io::Result<Self> {
+        Ok(Self(file.metadata()?.ino().into()))
     }
 
-    #[cfg(not(unix))]
-    fn of(meta: &Metadata) -> Self {
-        use std::time::UNIX_EPOCH;
-        let nanos = meta
-            .created()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or_default();
-        Self(nanos)
+    #[cfg(unix)]
+    fn at(path: &Path) -> io::Result<Self> {
+        Ok(Self(fs::metadata(path)?.ino().into()))
+    }
+
+    #[cfg(windows)]
+    fn of(file: &File) -> io::Result<Self> {
+        nt::file_id(file).map(Self)
+    }
+
+    #[cfg(windows)]
+    fn at(path: &Path) -> io::Result<Self> {
+        Self::of(&File::open(path)?)
     }
 }
 

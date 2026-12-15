@@ -35,10 +35,10 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_FULL_DIR_INFO, FILE_INFO_BY_HANDLE_CLASS, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo,
-    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileStandardInfo,
-    GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FULL_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FileAttributeTagInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo,
+    FileStandardInfo, GetFileInformationByHandleEx, READ_CONTROL, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
 #[cfg(test)]
@@ -338,6 +338,12 @@ impl Facts {
     }
 }
 
+/// The ID of the file `handle` is open on, which names it within its volume across renames.
+pub(crate) fn file_id(handle: &impl AsRawHandle) -> io::Result<u128> {
+    let information: FILE_ID_INFO = file_information(handle, FileIdInfo)?;
+    Ok(u128::from_le_bytes(information.FileId.Identifier))
+}
+
 fn file_information<T: FileInformation>(
     handle: &impl AsRawHandle,
     class: FILE_INFO_BY_HANDLE_CLASS,
@@ -364,6 +370,7 @@ fn file_information<T: FileInformation>(
 trait FileInformation {}
 impl FileInformation for FILE_ATTRIBUTE_TAG_INFO {}
 impl FileInformation for FILE_STANDARD_INFO {}
+impl FileInformation for FILE_ID_INFO {}
 
 /// One name in a directory as a listing saw it.
 #[derive(Debug)]
