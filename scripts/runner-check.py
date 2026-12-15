@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.request
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -198,7 +198,7 @@ class Sampler(threading.Thread):
 
 
 @contextlib.contextmanager
-def jobserver(tokens: int) -> Iterator[str]:
+def jobserver(tokens: int) -> Generator[str]:
     """A jobserver of `tokens`, as the runner's fresh one has, instead of the one this host shares."""
     with tempfile.TemporaryDirectory(prefix="runner-check-jobserver-") as directory:
         fifo = Path(directory, "fifo")
