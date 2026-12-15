@@ -205,6 +205,7 @@ pylint:
 
 distribution-tests:
 	$(PYTHON) scripts/test-ci-runners.py
+	$(PYTHON) scripts/test-runner-check.py
 	$(PYTHON) scripts/test-sweep-target.py
 	$(PYTHON) scripts/test-dev-dylib.py
 	$(PYTHON) scripts/test-time-command.py
