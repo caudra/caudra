@@ -440,33 +440,44 @@ function playStretch(player: HTMLMediaElement, { start, end }: Stretch): () => v
   return stop
 }
 
-/** Waits until `player` fires `event`, and fails once it reports an error or `FRAME_WAIT_MS` pass. */
-function heard(player: HTMLMediaElement, event: string): Promise<void> {
+/** Waits until `listen` calls back, and fails once `player` reports an error or `FRAME_WAIT_MS`
+ * pass. `listen` returns what stops listening. */
+function heard(player: HTMLMediaElement, listen: (done: () => void) => () => void): Promise<void> {
   return new Promise((resolve, reject) => {
     const settle = (error?: Error) => {
       clearTimeout(timer)
-      player.removeEventListener(event, done)
+      unlisten()
       player.removeEventListener("error", fail)
       if (error) reject(error)
       else resolve()
     }
-    const done = () => settle()
     const fail = () => settle(new Error(FRAME_FAILED))
     const timer = setTimeout(fail, FRAME_WAIT_MS)
-    player.addEventListener(event, done)
     player.addEventListener("error", fail)
+    const unlisten = listen(() => settle())
   })
 }
 
+const fires = (player: HTMLMediaElement, name: string) => (done: () => void) => {
+  player.addEventListener(name, done)
+  return () => player.removeEventListener(name, done)
+}
+
+const showsFrame = (video: HTMLVideoElement) => (done: () => void) => {
+  const handle = video.requestVideoFrameCallback(done)
+  return () => video.cancelVideoFrameCallback(handle)
+}
+
 /** The frame `video` shows at `time`, in the video's own pixels, without the bars a player draws
- * around it. */
+ * around it. A player can finish seeking before the frame it found reaches the screen, and a frame
+ * drawn then comes out blank, so a player that reports its frames is waited on for one too. */
 async function frameAt(video: HTMLVideoElement, time: number) {
   if (video.error) throw new Error(FRAME_FAILED)
-  if (video.readyState < HAVE_METADATA) await heard(video, "loadedmetadata")
+  if (video.readyState < HAVE_METADATA) await heard(video, fires(video, "loadedmetadata"))
   if (video.readyState < HAVE_CURRENT_DATA || video.currentTime !== time) {
-    const seeked = heard(video, "seeked")
+    const shown = Promise.all([heard(video, fires(video, "seeked")), ...("requestVideoFrameCallback" in video ? [heard(video, showsFrame(video))] : [])])
     video.currentTime = time
-    await seeked
+    await shown
   }
   const canvas = document.createElement("canvas")
   canvas.width = video.videoWidth

@@ -60,6 +60,11 @@ const WORKBENCH = { batch: { sequence: 0, moved: 0, paths: new Set<string>(), gi
 let restore: (() => void)[] = []
 let strokes: unknown[][] = []
 let frameCallbacks: VideoFrameRequestCallback[] = []
+/** Frames players out of the page have yet to show while the test holds them, or `null` when they
+ * show each frame a moment after asking. */
+let heldFrames: (() => void)[] | null = null
+/** What the notes drew on canvases. */
+let drawn: CanvasImageSource[] = []
 let tickets: Mock<typeof globalThis.fetch>
 const times = new WeakMap<object, number>()
 
@@ -69,15 +74,18 @@ function stub(target: object, key: string, descriptor: PropertyDescriptor) {
   restore.push(() => (original ? Object.defineProperty(target, key, original) : Reflect.deleteProperty(target, key)))
 }
 
-/** Players as far as the notes reach them: each knows its media at once, seeks in a moment, and
- * shows its frames when the test says. */
+/** Players as far as the notes reach them: each knows its media at once and seeks in a moment. The
+ * player in the page shows its frames when the test says, and one out of it a moment after seeking. */
 beforeEach(() => {
   strokes = []
   frameCallbacks = []
+  heldFrames = null
+  drawn = []
   const noop = () => {}
   const strokeRect = (...args: unknown[]) => void strokes.push(args)
+  const drawImage = (image: CanvasImageSource) => void drawn.push(image)
   const context = spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((() =>
-    new Proxy({ measureText: () => ({ width: 10 }), strokeRect }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
+    new Proxy({ measureText: () => ({ width: 10 }), strokeRect, drawImage }, { get: (target, key) => Reflect.get(target, key) ?? noop })) as unknown as HTMLCanvasElement["getContext"])
   const encode = spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done: BlobCallback, type?: string) => done(new Blob([PNG], { type })))
   tickets = spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
     const { path, v } = JSON.parse(String(init?.body)) as { path: string; v: string }
@@ -99,7 +107,16 @@ beforeEach(() => {
   })
   stub(HTMLVideoElement.prototype, "videoWidth", { get: () => FRAME.width })
   stub(HTMLVideoElement.prototype, "videoHeight", { get: () => FRAME.height })
-  stub(HTMLVideoElement.prototype, "requestVideoFrameCallback", { writable: true, value: (callback: VideoFrameRequestCallback) => frameCallbacks.push(callback) })
+  stub(HTMLVideoElement.prototype, "requestVideoFrameCallback", {
+    writable: true,
+    value(this: HTMLVideoElement, callback: VideoFrameRequestCallback) {
+      if (this.isConnected) return frameCallbacks.push(callback)
+      const show = () => callback(0, { mediaTime: this.currentTime } as VideoFrameCallbackMetadata)
+      if (heldFrames) heldFrames.push(show)
+      else setTimeout(show)
+      return 0
+    }
+  })
   stub(HTMLVideoElement.prototype, "cancelVideoFrameCallback", { writable: true, value: noop })
   localStorage.setItem(DEVICE_TOKEN, TOKEN)
 })
@@ -249,6 +266,7 @@ test("Mark frame pauses on the frame where the marked stretch starts, and saving
   await press(player()!, "o", 5)
   player()!.currentTime = 8
   await click(MARK_FRAME)
+  await act(async () => frameCallbacks.at(-1)!(0, { mediaTime: 3 } as VideoFrameCallbackMetadata))
   await until(() => !!button(SAVE_NOTES))
 
   expect([player()!.currentTime, player()!.paused]).toEqual([3, true])
@@ -326,6 +344,21 @@ test("attaching notes made on the version shown adds the first four marked frame
   expect(strokes).toEqual([BOX_STROKE, BOX_STROKE, BOX_STROKE])
   const words = attachments.at(-1)
   expect(words?.kind === "text" && words.text).toBe(describeSidecar(notes, "matches"))
+})
+
+test("an attached frame is drawn once its player shows it, which can come after the player finished seeking", async () => {
+  const { store } = await mount(JSON.stringify(sidecar()), { session: true })
+  const held: (() => void)[] = []
+  heldFrames = held
+  await click(ADD_TO_TARGET)
+  await until(() => held.length > 0)
+  const offPage = () => drawn.filter(image => image instanceof HTMLVideoElement && !image.isConnected).length
+
+  expect(offPage()).toBe(0)
+  await act(async () => held.forEach(show => show()))
+  const attachments = await attached(store)
+  expect(attachments.map(item => item.name)).toEqual([`${frameName(NAME, 1)}${WITH_MARKS}`, notesName(NAME)])
+  expect(offPage()).toBe(1)
 })
 
 test("attaching notes made before the file changed adds them in words alone, with no frame", async () => {
