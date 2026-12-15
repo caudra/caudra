@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 
+import { BinaryDiff, PanePending } from "#web/binary/diff"
 import type { BinarySource } from "#web/binary/source"
 import { BINARY_CHANGED } from "#web/binary/summary"
 import { DiffPending } from "#web/diff/pending"
@@ -14,8 +15,8 @@ import type { WorktreeFile } from "@/sessions/source"
 import { summarized } from "@/workbench/summary"
 
 const DiffView = lazy(() => import("./diff-view"))
-const BinaryDiff = lazy(async () => ({ default: (await import("#web/binary/diff")).BinaryDiff }))
-const BinaryHex = lazy(async () => ({ default: (await import("#web/binary/hex")).BinaryHex }))
+const loadHex = () => import("#web/binary/hex")
+const BinaryHex = lazy(async () => ({ default: (await loadHex()).BinaryHex }))
 const VisualDiff = lazy(async () => ({ default: (await import("#web/diff/visual/visual-diff")).VisualDiff }))
 const TextVisualDiff = lazy(async () => ({ default: (await import("#web/diff/visual/visual-diff")).TextVisualDiff }))
 
@@ -84,10 +85,15 @@ function WorkbenchBinaryDiff({ origin, sides }: { origin: DiffOrigin; sides: Bin
   const source = useMemo(() => workbenchBinarySource(client, JSON.parse(key) as DiffQuery, sides), [client, key, sides])
   const kind = visualKindOf(query.path, [sides.old?.kind, sides.new?.kind])
   const hex = source.read ? hexView : undefined
-  return <Suspense fallback={<DiffPending />}>{kind ? <VisualDiff kind={kind} source={source} changes={changesOf(origin, sides)} hex={hex} summary />
-    : <BinaryDiff source={source} hex={hex} />}</Suspense>
+  return kind ? <Suspense fallback={<DiffPending />}><VisualDiff kind={kind} source={source} changes={changesOf(origin, sides)} hex={hex} summary /></Suspense>
+    : <BinaryDiff source={source} hex={hex} />
+}
+
+/** Loads the hex view ahead of a binary diff `diff` holds, so it draws with its diff. */
+export function preloadBinaryDiff(diff: DiffState) {
+  if (diff.kind === "ready" && diff.value.binary) void loadHex()
 }
 
 function hexView(source: BinarySource) {
-  return <Suspense fallback={<DiffPending />}><BinaryHex source={source} /></Suspense>
+  return <Suspense fallback={<PanePending />}><BinaryHex source={source} /></Suspense>
 }

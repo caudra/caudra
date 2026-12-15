@@ -1,11 +1,12 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
 
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
+import { DiffPending } from "#web/diff/pending"
 import { formatBytes } from "#web/lib/bytes"
 import { previewKind, type MediaItem, type MediaSource, type PreviewKind } from "@/media/model"
 import "#web/media/media.css"
 import { readableAsText } from "./encoding"
-import { SIDES, type BinarySideName, type BinarySource } from "./source"
+import { PANE, SIDES, type BinarySideName, type BinarySource } from "./source"
 import { BinarySummary } from "./summary"
 
 const Preview = lazy(() => import("#web/media/preview"))
@@ -42,6 +43,11 @@ export function binaryPreviewKind(source: BinarySource): PreviewKind | null {
  * views of the bytes when offered. */
 export function binaryModes(kind: PreviewKind | null, { hex, text }: { hex: boolean; text: boolean }): BinaryMode[] {
   return [...kind ? ["preview"] as const : [], ...hex ? ["hex"] as const : [], ...text ? ["text"] as const : []]
+}
+
+/** Where a hex or text view of the bytes will be, as tall as it will draw. */
+export function PanePending() {
+  return <div className={PANE}><DiffPending /></div>
 }
 
 function failure(error: unknown): string {
@@ -103,7 +109,7 @@ export function BinaryDiff({ source, hex }: BinaryDiffProps) {
       </ToggleGroup>}
     </div>
     {mode === "hex" ? hex?.(source)
-      : mode === "text" ? <Suspense fallback={<p className={NOTE}>{LOADING}</p>}><BinaryText source={source} /></Suspense>
+      : mode === "text" ? <Suspense fallback={<PanePending />}><BinaryText source={source} /></Suspense>
       : mode ? <SideBySide source={source} kind={kind!} urls={urls} />
       : null}
   </div>

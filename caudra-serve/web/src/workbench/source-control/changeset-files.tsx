@@ -11,7 +11,7 @@ import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { copy } from "#web/lib/clipboard"
 import { language } from "#web/workbench/language"
 import { COMPARE_TITLES, CompareItems } from "../compare-selection"
-import { DiffBody, useFileDiff } from "../diff-body"
+import { DiffBody, preloadBinaryDiff, useFileDiff } from "../diff-body"
 import type { Worktree } from "@/projects/api"
 import { worktreeFile } from "@/sessions/source"
 import type { DiffQuery, RangeFiles } from "@/workbench/schema"
@@ -71,6 +71,7 @@ function FileSection({ file, client, worktree, query, commands, refresh, open, t
   const read = approached && open
   const diff = useFileDiff(client, read ? query : null, refresh)
   useEffect(() => { if (read) void language(file.path) }, [read, file.path])
+  useEffect(() => preloadBinaryDiff(diff), [diff])
   const drawn = useMountTurn(element, seen && open && diff.kind !== "loading")
   const reserve = placeholderHeight(file)
   return <section ref={ref} aria-label={changeTitle(file)} className="border-b">
