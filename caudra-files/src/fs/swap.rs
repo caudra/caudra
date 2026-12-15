@@ -274,14 +274,15 @@ fn stage_link(_: &Path, _: &[u8]) -> Result<TempPath, Error> {
     Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
-/// The file at `path`, locked as an editor's save locks it, so neither replaces it while the other
-/// does. `None` when no regular file is there or the file system refuses the lock, and
-/// [`SaveError::Busy`] while another save or program holds it.
+/// The file at `path`, locked against an editor's save, so neither replaces it while the other
+/// does. The lock is shared: on Windows a lock binds every other handle, and the swap reads the
+/// file back through one. `None` when no regular file is there or the file system refuses the
+/// lock, and [`SaveError::Busy`] while another save or program holds it.
 fn hold(path: &Path) -> Result<Option<File>, Error> {
     let Ok(file) = open_no_follow(path) else {
         return Ok(None);
     };
-    match file.try_lock() {
+    match file.try_lock_shared() {
         Ok(()) => Ok(Some(file)),
         #[cfg(unix)]
         Err(TryLockError::WouldBlock) => Err(Error::Save(SaveError::Busy(path.to_path_buf()))),
