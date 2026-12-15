@@ -685,7 +685,7 @@ mod tests {
     #[test]
     fn a_read_gives_each_key_its_envelope_and_the_revision_as_etag() {
         let (server, _directory, _path, token) =
-            serving(Some(&current("[ui]\nupdate_check = false\n")));
+            serving(Some(&current("[storage.snapshots]\nenabled = false\n")));
 
         let (status, headers, body) = get(&server, &token, SETTINGS_PATH);
 
@@ -693,7 +693,7 @@ mod tests {
         let revision = body[REVISION_FIELD].as_str().unwrap();
         assert_eq!(headers[ETAG], format!("\"{revision}\""));
         assert_eq!(
-            body[SETTINGS_FIELD][UPDATE_CHECK],
+            body[SETTINGS_FIELD][SNAPSHOTS_ENABLED],
             json!({
                 "stored": { "state": "value", "value": false },
                 "effective": { "state": "value", "value": false },
