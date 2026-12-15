@@ -93,7 +93,7 @@ function ShellItems({ item, dialog }: { item: ToolItem; dialog: (dialog: Dialog)
   </>
 }
 
-function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId: string; nested: boolean; dialog: (dialog: Dialog) => void }) {
+function Actions({ item, sessionId, nested, dialog, handOff }: { item: RowItem; sessionId: string; nested: boolean; dialog: (dialog: Dialog) => void; handOff: () => void }) {
   const features = useApp((state) => sessionFeatures(state, sessionId))
   const ready = useApp((state) => idle(state, sessionId))
   const prompt = item.type === "message" && item.role === "user"
@@ -125,19 +125,22 @@ function Actions({ item, sessionId, nested, dialog }: { item: RowItem; sessionId
     {actions.includes("edit") && <DropdownMenuItem onSelect={() => dialog("edit")}><PencilIcon />{ACTION_LABELS.edit}</DropdownMenuItem>}
     {actions.includes("retry") && <DropdownMenuItem onSelect={() => void retry.retry()}><RotateCcwIcon />{ACTION_LABELS.retry}</DropdownMenuItem>}
     {forkAt && (actions.includes("forkBefore") || actions.includes("fork")) && (
-      <DropdownMenuItem onSelect={() => void fork(sessionId, forkAt, flat ? "tab" : undefined).catch(actionFailed)}><GitForkIcon />{ACTION_LABELS[prompt ? "forkBefore" : "fork"]}</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => {
+        handOff()
+        void fork(sessionId, forkAt, flat ? "tab" : undefined).catch(actionFailed)
+      }}><GitForkIcon />{ACTION_LABELS[prompt ? "forkBefore" : "fork"]}</DropdownMenuItem>
     )}
     {actions.includes("revert") && <DropdownMenuItem onSelect={() => dialog("revert")}><Undo2Icon />{ACTION_LABELS.revert}</DropdownMenuItem>}
     {actions.includes("undo") && <DropdownMenuItem onSelect={() => void unrevert(sessionId).then((text) => toast.success(text)).catch(actionFailed)}><Redo2Icon />{ACTION_LABELS.undo}</DropdownMenuItem>}
   </>
 }
 
-function RowContents({ rowKey, nested, dialog }: { rowKey: string; nested: boolean; dialog: (dialog: Dialog) => void }) {
+function RowContents({ rowKey, nested, dialog, handOff }: { rowKey: string; nested: boolean; dialog: (dialog: Dialog) => void; handOff: () => void }) {
   const item = useItem(rowKey)
   const store = useContext(StoreContext)
   const { sessionId } = useContext(ServicesContext)
   if (item?.type !== "message" && item?.type !== "tool") return null
-  return store && sessionId ? <Actions item={item} sessionId={sessionId} nested={nested} dialog={dialog} /> : <CopyItems item={item} />
+  return store && sessionId ? <Actions item={item} sessionId={sessionId} nested={nested} dialog={dialog} handOff={handOff} /> : <CopyItems item={item} />
 }
 
 /** A row's menu. `actions` lead it, as a card's own actions do. */
@@ -167,7 +170,7 @@ export function ChatRowMenu({ rowKey, nested = false, actions = [], ...props }: 
       }}
     >
       {actions.length > 0 && <><MenuActions kind="dropdown" actions={actions} beforeSelect={({ movesFocus }) => setHandedOff(Boolean(movesFocus))} /><DropdownMenuSeparator /></>}
-      <RowContents rowKey={rowKey} nested={child} dialog={setDialog} />
+      <RowContents rowKey={rowKey} nested={child} dialog={setDialog} handOff={() => setHandedOff(true)} />
     </RowDetails>
     {store && sessionId && !child && dialog === "edit" && <EditPromptDialog sessionId={sessionId} messageKey={rowKey} open onOpenChange={(open) => !open && setDialog(null)} />}
     {store && sessionId && !child && at && dialog === "revert" && <RevertRowDialog sessionId={sessionId} at={at} open onOpenChange={(open) => !open && setDialog(null)} />}

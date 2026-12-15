@@ -263,6 +263,17 @@ test.each(ANCHORS)("fork and revert send the same anchor for %o", async (item, a
   expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, at: anchor, mode: "conversation" }])
 })
 
+test("Fork gives no focus back to its row, whose pane would then take the fork's place", async () => {
+  const [store, agent] = await opened(listing(FEATURES))
+  agent.answers[FORK_METHOD] = { sessionId: CHILD, _meta: { caudra: { features: FEATURES, pendingRevert: false } } }
+  const container = await mount(store, PROMPT)
+  const trigger = container.querySelector('[data-testid="row-details"]')
+  const fork = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === "Fork before this prompt")!
+  await act(async () => fork.click())
+  await until(() => document.querySelector(PANEL) === null && agent.requests(FORK_METHOD).length > 0)
+  expect(document.activeElement === trigger).toBe(false)
+})
+
 test("old prompt Fork uses messageId, and prompt Revert is hidden", async () => {
   const [store, agent] = await opened(listing([FORK_FEATURE]))
   agent.answers[FORK_METHOD] = { sessionId: CHILD }
