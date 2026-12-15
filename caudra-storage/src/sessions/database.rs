@@ -9691,7 +9691,6 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::symlink;
-    #[cfg(unix)]
     use std::process;
     use std::ptr::null_mut;
     use std::rc::Rc;
@@ -9724,7 +9723,6 @@ mod tests {
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
-    #[cfg(unix)]
     use crate::sessions::try_serve_lock;
     use crate::sessions::{
         PermissionMode, RecordCoverage, Session, StoredPeerControls, StoredSubagentOutcome,
@@ -20700,7 +20698,6 @@ CREATE TABLE subagents (
         assert!(table.lines().all(|line| line == line.trim_end()), "{table}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn open_sessions_name_a_running_server_by_pid() {
         let (_temp, state_dir) = state_dir();

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -268,8 +268,8 @@ pub fn hold_instance(state_dir: &StateDir) -> Result<InstanceHold, StorageError>
 }
 
 /// Proof that this process is the one `caudra serve` of its state directory,
-/// held for the life of the server. The lock file names the holder, so a
-/// blocked migration can say which server to stop.
+/// held for the life of the server. A record beside the lock file names the
+/// holder, so a blocked migration can say which server to stop.
 #[derive(Debug)]
 pub struct ServeLock {
     _file: File,
@@ -313,16 +313,19 @@ fn node_lock_path(state_dir: &StateDir) -> PathBuf {
     state_dir.persistent_path().join(NODE_LOCK_FILE)
 }
 
-/// Takes the lock at `path` and writes this process's ID into it.
+/// Takes the lock at `path` and writes this process's ID beside it, never into it: on Windows
+/// the lock bars every other handle from reading the file it covers.
 fn try_owned_lock(path: &Path) -> Result<Option<File>, StorageError> {
     let Some(file) = try_exclusive_state_lock(path, OWNER_FILE_MODE)? else {
         return Ok(None);
     };
-    if let Err(error) = record_owner(&file) {
+    let owner = format!("{}\n", process::id());
+    if let Err(error) = atomic_write_volatile(&owner_path(path), owner.as_bytes(), OWNER_FILE_MODE)
+    {
         tracing::warn!(
             path = %path.display(),
             %error,
-            "could not record the process ID in the lock"
+            "could not record the process ID beside the lock"
         );
     }
     Ok(Some(file))
@@ -522,17 +525,6 @@ pub struct OpenSession {
     pub cwd: Option<PathBuf>,
 }
 
-/// Writes this process's ID into a lease file it holds the lock on, so a
-/// blocked migration can say which process to close.
-fn record_owner(mut file: &File) -> std::io::Result<()> {
-    file.set_len(0)?;
-    file.write_all(owner_line().as_bytes())
-}
-
-fn owner_line() -> String {
-    format!("{}\n", process::id())
-}
-
 fn owner_path(lock_path: &Path) -> PathBuf {
     let mut path = lock_path.as_os_str().to_owned();
     path.push(OWNER_SUFFIX);
@@ -572,7 +564,7 @@ fn read_lease_owner(lock_path: &Path) -> Result<Option<LeaseOwner>, StorageError
     Ok(Some(owner))
 }
 
-/// The process ID in the serve or node lock.
+/// The process ID the holder of the serve or node lock at `path` wrote beside it.
 fn read_owner_pid(path: &Path) -> Option<u32> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -580,7 +572,7 @@ fn read_owner_pid(path: &Path) -> Option<u32> {
     options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     let mut contents = String::new();
     options
-        .open(path)
+        .open(owner_path(path))
         .ok()?
         .take(MAX_PID_BYTES)
         .read_to_string(&mut contents)
@@ -1028,10 +1020,10 @@ mod tests {
     #[test_case("", None ; "empty")]
     #[test_case("abc", None ; "not_a_number")]
     #[test_case(OVERSIZED_PID, None ; "oversized")]
-    fn owner_pid_is_read_from_the_lease_file(contents: &str, expected: Option<u32>) {
+    fn owner_pid_is_read_from_the_record_beside_the_lock(contents: &str, expected: Option<u32>) {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join(ACTIVE_LEASE_CATALOG);
-        fs::write(&path, contents).unwrap();
+        let path = temp.path().join(NODE_LOCK_FILE);
+        fs::write(owner_path(&path), contents).unwrap();
 
         assert_eq!(read_owner_pid(&path), expected);
     }
