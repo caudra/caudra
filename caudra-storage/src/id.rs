@@ -156,6 +156,10 @@ id_kinds! {
     App / AppId => "app",
     /// One call of an app's tool.
     AppRun / AppRunId => "aprun",
+    /// A computer: a microVM `caudra serve` starts from an OCI image.
+    Computer / ComputerId => "pc" {
+        const BARE: bool = false;
+    },
     /// A link node or hub, named by the first bytes of the SHA-256 of its
     /// Ed25519 key. Before, its id was that whole digest in base64url.
     Node / NodeId => "node" {

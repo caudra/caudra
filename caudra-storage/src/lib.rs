@@ -24,6 +24,7 @@ pub mod columns;
 #[path = "sessions/commission_spans.rs"]
 pub mod commission_spans;
 pub mod commit_origins;
+pub mod computers;
 pub mod decision_log;
 pub mod decisions;
 pub mod deferred;

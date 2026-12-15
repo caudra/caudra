@@ -183,6 +183,14 @@ macro_rules! hooks_downgrade {
     };
 }
 
+/// Undoes schema 89.
+#[cfg(test)]
+macro_rules! computers_downgrade {
+    () => {
+        "DROP TABLE computers;\n"
+    };
+}
+
 /// Undoes schema 88.
 #[cfg(test)]
 macro_rules! agent_holder_downgrade {
@@ -330,11 +338,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 88 to 79, including the collection generation triggers.
+/// Undoes schemas 89 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            computers_downgrade!(),
             agent_holder_downgrade!(),
             endpoint_usage_downgrade!(),
             reasoning_estimated_downgrade!(),
@@ -835,11 +844,12 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = AGENT_HOLDER_VERSION;
+const SCHEMA_VERSION: i64 = COMPUTERS_VERSION;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
 const AGENT_HOLDER_VERSION: i64 = 88;
+const COMPUTERS_VERSION: i64 = 89;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1902,6 +1912,11 @@ const MIGRATIONS: &[Migration] = &[
         to: AGENT_HOLDER_VERSION,
         sql: crate::agents::HOLDER_SESSION,
     },
+    Migration {
+        from: AGENT_HOLDER_VERSION,
+        to: COMPUTERS_VERSION,
+        sql: crate::computers::TABLES,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2435,6 +2450,7 @@ fn full_schema() -> String {
             crate::messages::CONTROL_SCHEMA,
             crate::efficiency::REASONING_ESTIMATED,
             crate::agents::HOLDER_SESSION,
+            crate::computers::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -17828,6 +17844,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -17862,6 +17879,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated, lifecycle,
                      created_ms, seen_ms)
@@ -17887,6 +17905,26 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn computers_migration_adds_an_empty_table_matching_the_fresh_schema() {
+        let (_temp, state) = state_dir();
+        let db = SessionDatabase::open_state(&state).unwrap();
+        let fresh = schema_objects(&db);
+        db.connection.execute_batch(computers_downgrade!()).unwrap();
+        db.connection
+            .pragma_update(None, "user_version", AGENT_HOLDER_VERSION)
+            .unwrap();
+        drop(db);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(schema_objects(&migrated), fresh);
+        let count: i64 = migrated
+            .connection
+            .query_row("SELECT count(*) FROM computers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
     fn used_here_migration_keeps_every_collection_used_and_matches_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let db = SessionDatabase::open_state(&state).unwrap();
@@ -17894,6 +17932,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -17936,6 +17975,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!()
@@ -17958,6 +17998,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -20000,6 +20041,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::TABLES, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -20163,6 +20205,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::computers::TABLES, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -21238,6 +21281,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                computers_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -21434,7 +21478,7 @@ CREATE TABLE subagents (
         }
         database
             .connection
-            .execute_batch(agent_holder_downgrade!())
+            .execute_batch(concat!(computers_downgrade!(), agent_holder_downgrade!()))
             .unwrap();
         database
             .connection

@@ -682,6 +682,11 @@ reason = "The caudra.db schema version whose step records the session holding ea
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"
+const = "COMPUTERS_VERSION"
+reason = "The caudra.db schema version whose step adds the computers table, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
 const = "REASONING_ESTIMATED_VERSION"
 reason = "The caudra.db schema version whose step marks which efficiency rows estimated reasoning, tracked as SCHEMA_VERSION"
 
