@@ -90,7 +90,7 @@ import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
 import { machineLabel, NO_STATUS, projectsOf, terminalKey, useApp } from "@/store"
-import { terminalLabel } from "@/terminal/api"
+import { computerTerminalLabel, terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
 import { useHostedWorkbench } from "#web/workbench/editors"
 import { FileTabTools } from "#web/workbench/file-tab-tools"
@@ -264,8 +264,10 @@ export function useTabFace(tab: CenterTab): TabFace {
     case "terminal":
       return {
         icon: terminal?.computer === undefined ? <SquareTerminalIcon aria-hidden /> : <MonitorIcon aria-hidden />,
-        label: terminal?.computer ?? (status.title || (terminal ? terminalLabel(terminal) : "Terminal")),
-        ...(terminal?.computer !== undefined && status.title ? { title: status.title } : {}),
+        label:
+          terminal?.computer === undefined
+            ? status.title || (terminal ? terminalLabel(terminal) : "Terminal")
+            : computerTerminalLabel(terminal.computer, tab.id, status.title),
         place: [terminal && (terminal.computer ?? baseName(terminal.cwd)), machine],
         extra: (
           <>
@@ -414,16 +416,17 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
 /** The New tab menu: a plus button in a tab bar, or a labelled one that `wide` stretches across a list. */
 function NewTabMenu({ group, wide = false, opened }: { group: GroupId; wide?: boolean; opened?: () => void }) {
   const opening = useRef(false)
+  const [shown, setShown] = useState(false)
   const sections = useNewTabItems(group, () => {
     opening.current = true
     opened?.()
-  })
+  }, shown)
   // While the menu shrinks away, an item sliding off the pointer would focus the menu and take the new tab's keys.
   const keepNewTabFocus = (event: PointerEvent) => {
     if (opening.current) event.preventDefault()
   }
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={setShown}>
       <DropdownMenuTrigger asChild>
         {wide ? (
           <Button className="min-h-11 justify-start" variant="outline">

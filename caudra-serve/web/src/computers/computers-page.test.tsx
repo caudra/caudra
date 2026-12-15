@@ -8,7 +8,7 @@ import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { ComputersPage, NO_COMPUTERS, NO_SERVICE } from "./computers-page"
-import { DOWNLOAD_KERNEL, DOWNLOADING_KERNEL, KERNEL_FAILED, STOP_AND_REMOVE } from "./parts"
+import { DOWNLOAD_KERNEL, DOWNLOADING_KERNEL, KERNEL_FAILED, STOP_AND_REMOVE, TRY_AGAIN } from "./parts"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -28,7 +28,7 @@ interface Sent {
   body: unknown
 }
 
-type Answer = (path: string, method: string) => Response | undefined
+type Answer = (path: string, method: string) => Response | Promise<Response> | undefined
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -49,15 +49,14 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
 /** The Computers page on a server whose answers `answer` gives, the catalog empty, never answering what it leaves out. */
-async function mount(answer: Answer) {
+async function mount(answer: Answer, address = "/hub/computers") {
   const sent: Sent[] = []
   const store = createAppStore({
     fetch: async (requested, init) => {
       const path = String(requested)
       const method = init?.method ?? "GET"
       if (method !== "GET") sent.push({ path, method, body: init?.body ? (JSON.parse(String(init.body)) as unknown) : null })
-      if (path === IMAGES) return Response.json([])
-      return answer(path, method) ?? new Promise<Response>(() => undefined)
+      return answer(path, method) ?? (path === IMAGES ? Response.json([]) : new Promise<Response>(() => undefined))
     },
     storage: { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} },
     openSocket: () => new Promise(() => {}),
@@ -66,7 +65,7 @@ async function mount(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: ["/hub/computers"] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [address] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
@@ -81,14 +80,25 @@ async function mount(answer: Answer) {
   return { sent, store }
 }
 
-const server = (computers: Computer[], runtime: RuntimeStatus, more: Answer = () => undefined): Answer => (path, method) => {
-  if (path === LIST && method === "GET") return Response.json(computers)
-  if (path === RUNTIME) return Response.json(runtime)
+/** What the server holds, which an answer from `more` may change. */
+interface Held {
+  computers: Computer[]
+  runtime: RuntimeStatus
+}
+
+const server = (held: Held, more: Answer = () => undefined): Answer => (path, method) => {
+  if (path === LIST && method === "GET") return Response.json(held.computers)
+  if (path === RUNTIME) return Response.json(held.runtime)
   return more(path, method)
 }
 
 test("while the kernel is missing, the page asks to download it, sends the consent, and shows the download", async () => {
-  const { sent } = await mount(server([], MISSING, (path) => (path === INSTALL ? Response.json({ ...MISSING, install: { state: "downloading" } }, { status: 202 }) : undefined)))
+  const held: Held = { computers: [], runtime: MISSING }
+  const { sent } = await mount(server(held, (path) => {
+    if (path !== INSTALL) return undefined
+    held.runtime = { ...MISSING, install: { state: "downloading" } }
+    return Response.json(held.runtime, { status: 202 })
+  }))
   const card = testId("computers-runtime")!
   expect(card.textContent).toContain(KERNEL_URL)
   expect(testId("computer-new")!.hasAttribute("disabled")).toBe(true)
@@ -105,27 +115,33 @@ test("while the kernel is missing, the page asks to download it, sends the conse
 })
 
 test("a download that failed says why and offers to try again", async () => {
-  await mount(server([], { ...MISSING, install: { state: "failed", error: DISK_FULL } }))
+  await mount(server({ computers: [], runtime: { ...MISSING, install: { state: "failed", error: DISK_FULL } } }))
   expect(testId("computers-runtime")!.textContent).toContain(`${KERNEL_FAILED}: ${DISK_FULL}`)
 })
 
 test("the card leaves once the kernel is installed, and with no computers the page says how to get one", async () => {
-  await mount(server([], INSTALLED))
+  await mount(server({ computers: [], runtime: INSTALLED }))
   expect(testId("computers-runtime")).toBeNull()
   expect(testId("computers-empty")!.textContent).toContain(NO_COMPUTERS)
   expect(testId("computer-new")!.hasAttribute("disabled")).toBe(false)
 })
 
-test("a server that runs no computers says so, and offers none", async () => {
-  await mount((path) => (path === LIST ? Response.json({ error: "this server runs no computers", reason: "unavailable" }, { status: 404 }) : undefined))
+test.each([
+  ["with its reason", Response.json({ error: "this server runs no computers", reason: "unavailable" }, { status: 404 })],
+  ["as a bare 404, from a server without the routes", new Response("Not Found", { status: 404 })],
+])("a server that runs no computers says so %s, and offers none", async (_, refusal) => {
+  await mount((path) => (path === LIST ? refusal.clone() : undefined))
   expect(testId("computers-unavailable")!.textContent).toContain(NO_SERVICE)
   expect(testId("computer-new")).toBeNull()
 })
 
 test("each computer offers what its state allows, and removing a running one stops it first", async () => {
-  const { sent } = await mount(server([computer(NAME, "running"), computer(STOPPED_NAME, "stopped")], INSTALLED, (path, method) =>
-    path === `${computerPath(NAME)}?stop=true` && method === "DELETE" ? new Response(null, { status: NO_CONTENT }) : undefined
-  ))
+  const held: Held = { computers: [computer(NAME, "running"), computer(STOPPED_NAME, "stopped")], runtime: INSTALLED }
+  const { sent } = await mount(server(held, (path, method) => {
+    if (path !== `${computerPath(NAME)}?stop=true` || method !== "DELETE") return undefined
+    held.computers = held.computers.filter((known) => known.name !== NAME)
+    return new Response(null, { status: NO_CONTENT })
+  }))
   const rows = [...document.querySelectorAll<HTMLElement>('[data-testid="computer-row"]')]
   expect(rows.map((row) => row.dataset.computer)).toEqual([NAME, STOPPED_NAME])
   const [running, stopped] = rows as [HTMLElement, HTMLElement]
@@ -141,3 +157,72 @@ test("each computer offers what its state allows, and removing a running one sto
   expect(sent).toEqual([{ path: `${computerPath(NAME)}?stop=true`, method: "DELETE", body: null }])
   expect([...document.querySelectorAll<HTMLElement>('[data-testid="computer-row"]')].map((row) => row.dataset.computer)).toEqual([STOPPED_NAME])
 })
+
+test.each(["starting", "running", "paused"] as const)("a %s computer offers Stop, and removing it stops it first", async (state) => {
+  await mount(server({ computers: [computer(NAME, state)], runtime: INSTALLED }))
+  const row = testId("computer-row")!
+  expect(testId("computer-stop", row)).not.toBeNull()
+  expect(testId("computer-open-terminal", row) !== null).toBe(state === "running")
+
+  await act(async () => testId("computer-remove", row)!.click())
+  expect(testId("computer-remove-confirm")!.textContent).toBe(STOP_AND_REMOVE)
+})
+
+test("a kernel that does not read says why, and Try again reads it again", async () => {
+  let broken = true
+  await mount((path) => {
+    if (path === LIST) return Response.json([])
+    if (path === RUNTIME) return broken ? Response.json({ error: DISK_FULL, reason: "failed" }, { status: 500 }) : Response.json(INSTALLED)
+    return undefined
+  })
+  const failed = testId("computers-runtime-failed")!
+  expect(failed.textContent).toContain(DISK_FULL)
+
+  broken = false
+  await act(async () => within(failed.parentElement!, TRY_AGAIN).click())
+  await settled()
+  expect(testId("computers-runtime-failed")).toBeNull()
+  expect(testId("computers-empty")).not.toBeNull()
+})
+
+test("a stop shows the computer stopped as soon as the server answers, its button busy until then", async () => {
+  let answer: (response: Response) => void = () => undefined
+  let listed = false
+  await mount((path, method) => {
+    if (path === RUNTIME) return Response.json(INSTALLED)
+    if (path === LIST && method === "GET" && !listed) {
+      listed = true
+      return Response.json([computer(NAME, "running")])
+    }
+    if (path === `${computerPath(NAME)}/stop`) return new Promise<Response>((resolve) => { answer = resolve })
+    return undefined
+  })
+  await act(async () => testId("computer-stop")!.click())
+  expect(testId("computer-stop")!.getAttribute("aria-busy")).toBe("true")
+  expect(testId("computer-start")).toBeNull()
+
+  await act(async () => answer(Response.json(computer(NAME, "stopped"))))
+  await settled()
+  expect(testId("computer-state")!.dataset.state).toBe("stopped")
+  expect(testId("computer-start")!.getAttribute("aria-busy")).toBe("false")
+})
+
+test("a catalog that does not read says why, offers to read it again, and leaves an image reference to type", async () => {
+  let broken = true
+  await mount(server({ computers: [], runtime: INSTALLED }, (path) => {
+    if (path !== IMAGES) return undefined
+    return broken ? Response.json({ error: DISK_FULL, reason: "failed" }, { status: 500 }) : Response.json([])
+  }), "/hub/computers?create=true")
+  const failed = testId("computer-images-failed")!
+  expect(failed.textContent).toContain(DISK_FULL)
+  expect(testId("computer-create-reference")).not.toBeNull()
+
+  broken = false
+  await act(async () => within(failed.parentElement!, TRY_AGAIN).click())
+  await settled()
+  expect(testId("computer-images-failed")).toBeNull()
+})
+
+function within(parent: HTMLElement, text: string): HTMLElement {
+  return [...parent.querySelectorAll<HTMLElement>("button")].find((button) => button.textContent === text)!
+}

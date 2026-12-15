@@ -11,7 +11,8 @@ export function shellDirectories(projects: Project[] | null, instances?: NodeIns
   return [...new Set([...paths.filter(path => !roots || roots.some(root => withinRoot(path, root))), ...(roots ?? [])])]
 }
 
-/** A login shell `node` still runs in `cwd`, which the chat's Terminal action shows again instead of starting another. */
+/** A login shell `node` still runs in `cwd`, which the chat's Terminal action shows again instead of starting another.
+ * A shell inside a computer is in the computer's file system, so it never matches. */
 export function runningShell(terminals: readonly TerminalInfo[], node: NodeId, cwd: string): TerminalInfo | null {
-  return terminals.findLast((terminal) => nodeOf(terminal) === node && terminal.cwd === cwd && terminal.command === null && !terminal.exited) ?? null
+  return terminals.findLast((terminal) => nodeOf(terminal) === node && terminal.computer === undefined && terminal.cwd === cwd && terminal.command === null && !terminal.exited) ?? null
 }

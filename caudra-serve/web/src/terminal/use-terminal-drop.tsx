@@ -13,6 +13,7 @@ import { droppedItems, fromDrop, inside, joined, relativeTo } from "#web/workben
 import { shellQuoted } from "./drop"
 
 const DROP_TITLE = "Drop to upload here"
+export const NO_COMPUTER_DROPS = "Files can't be dropped into a computer's terminal."
 const outsideProjects = (directory: string) => `${directory} is outside every listed project, so files dropped on this terminal have nowhere to go.`
 
 /** The directory terminal `id` last said it is in, else the one it started in. */
@@ -28,7 +29,8 @@ function placeOfTerminal(state: AppState, id: number, node: NodeId) {
 
 /** Files dropped on terminal `id`'s `screen` upload to the directory it is in, when a listed
  * worktree holds it, and once there their paths are typed at the prompt with `type`. A terminal
- * inside a computer takes no drops, as its directory is in the computer.
+ * inside a computer turns drops away, as its directory is in the computer, still taking them so the
+ * browser does not open the files in place of the page.
  * Answers what the terminal renders. */
 export function useTerminalDrop(screen: HTMLElement | null, id: number, node: NodeId, type: (text: string) => void) {
   const store = useContext(StoreContext)!
@@ -36,6 +38,10 @@ export function useTerminalDrop(screen: HTMLElement | null, id: number, node: No
   const revealFolder = useRevealFolder()
   const flow = useUploadFlow()
   const dropped = async (transfer: DataTransfer) => {
+    if (inComputer) {
+      toast.error(NO_COMPUTER_DROPS)
+      return
+    }
     const set = await fromDrop("", transfer)
     const state = store.getState()
     const { directory, tree } = placeOfTerminal(state, id, node)
@@ -58,8 +64,8 @@ export function useTerminalDrop(screen: HTMLElement | null, id: number, node: No
       },
     }, folder, inside(folder, set))
   }
-  const box = useFilesOver(screen, transfer => { void dropped(transfer) }, !inComputer)
-  const shown = box && placeOfTerminal(store.getState(), id, node)
+  const box = useFilesOver(screen, transfer => { void dropped(transfer) })
+  const shown = box && !inComputer && placeOfTerminal(store.getState(), id, node)
   return <>
     {box && shown && shown.directory !== null && <DropOverlay box={box} title={DROP_TITLE}
       detail={shown.tree ? `Files upload to ${shown.directory}, and their paths are typed at the prompt.` : outsideProjects(shown.directory)} />}

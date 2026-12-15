@@ -4,7 +4,7 @@ import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { nodeOf, type NodeId } from "@/lib/node"
-import { newTerminalRefusal, remoteMachines, shownTerminals, StoreContext, terminalKey, useApp } from "@/store"
+import { newTerminalRefusal, remoteMachines, shownTerminals, StoreContext, terminalBeside, terminalKey, useApp } from "@/store"
 import { terminalLabel, type TerminalInfo } from "@/terminal/api"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
 import { nativeNotifier } from "~/servers/notifier"
@@ -27,11 +27,11 @@ function isShown(terminal: TerminalInfo, { node, id }: Pick<Shown, "node" | "id"
   return terminal.id === id && nodeOf(terminal) === node
 }
 
-function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "current"> & { starting: boolean; onNew: (cwd: string) => void; onClose: () => void }) {
+function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "current"> & { starting: boolean; onNew: () => void; onClose: () => void }) {
   const terminals = useApp(useShallow(shownTerminals))
   const remotes = useApp(useShallow(remoteMachines))
   const serverName = useServerName()
-  const cwd = useApp((state) => state.terminalStatus[terminalKey(id, node)]?.cwd ?? state.terminals.find((terminal) => isShown(terminal, { node, id }))?.cwd ?? null)
+  const place = useApp(useShallow((state) => terminalBeside(state, id, node)))
   const allowed = useApp((state) => state.connection === ONLINE && newTerminalRefusal(state, node) === null)
   const refreshTerminals = useApp((state) => state.refreshTerminals)
 
@@ -54,9 +54,7 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
         },
       }
     }),
-    { testID: "switch-terminal-new", icon: icons.add, title: NEW_TERMINAL, meta: cwd ?? undefined, disabled: !allowed || starting || cwd === null, onPress: () => {
-      if (cwd !== null) onNew(cwd)
-    } },
+    { testID: "switch-terminal-new", icon: icons.add, title: NEW_TERMINAL, meta: place === null ? undefined : place.kind === "computer" ? place.computer : place.cwd, disabled: !allowed || starting || place === null, onPress: onNew },
     { testID: "switch-terminal-all", icon: icons.forward, title: ALL_TERMINALS, onPress: () => router.dismissTo(TERMINALS_ROUTE) },
   ]
   return <ActionMenu title={SWITCH_TERMINAL} visible testID="switch-terminal-menu" onClose={onClose} actions={actions} />
@@ -64,20 +62,20 @@ function TerminalMenu({ node, id, starting, onNew, onClose }: Omit<Shown, "curre
 
 /**
  * The menu that switches the screen to another of the server's terminals in place, so Back still leaves where it did.
- * Its New terminal starts a login shell where the shown one is now, on the same machine.
+ * Its New terminal starts a login shell beside the shown one: in the same computer, or where it is now on the same machine.
  */
 function useTerminalMenu({ node, id, current }: Shown) {
   const store = useContext(StoreContext)
   const [choosing, setChoosing] = useState(false)
   const [starting, setStarting] = useState(false)
 
-  async function start(cwd: string) {
+  async function start() {
     if (store === null) return
     const still = current()
     setStarting(true)
     let started
     try {
-      started = await store.getState().openTerminal(cwd, undefined, node)
+      started = await store.getState().openTerminalBeside(id, node)
     } finally {
       setStarting(false)
     }
@@ -88,7 +86,7 @@ function useTerminalMenu({ node, id, current }: Shown) {
 
   return {
     show: () => setChoosing(true),
-    menu: choosing && <TerminalMenu node={node} id={id} starting={starting} onNew={(cwd) => void start(cwd)} onClose={() => setChoosing(false)} />,
+    menu: choosing && <TerminalMenu node={node} id={id} starting={starting} onNew={() => void start()} onClose={() => setChoosing(false)} />,
   }
 }
 

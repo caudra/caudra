@@ -35,6 +35,7 @@ test.each<[string, TerminalInfo[], TerminalInfo | null]>([
   ["no program but a shell", [{ ...SHELL, command: "caudra --resume s" }], null],
   ["no shell in another directory", [{ ...SHELL, cwd: "/tmp" }], null],
   ["no shell on another node", [{ ...SHELL, node: OTHER_NODE }], null],
+  ["no shell inside a computer at the same path", [{ ...SHELL, computer: "dev" }], null],
 ])("the running shell is %s", (_, terminals, expected) => {
   expect(runningShell(terminals, SELF_NODE, CWD)).toEqual(expected)
 })

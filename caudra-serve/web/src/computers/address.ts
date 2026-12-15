@@ -2,8 +2,9 @@ import { useRouter } from "@tanstack/react-router"
 
 import type { GroupId } from "@/center/model"
 import type { NodeId } from "@/lib/node"
-import { useApp } from "@/store"
-import { onFleetPage, useLeaveFleet, type AppRouter } from "#web/router"
+import { isComputerRefusal, useApp } from "@/store"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
+import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/router"
 
 export const COMPUTERS_PATH = "/hub/computers"
 
@@ -23,16 +24,29 @@ export function useNewComputer(): () => void {
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
 }
 
-/** Opens a terminal in computer `name` in a focused tab, leaving a server page for the workspace once it opened, and
- * answers why it did not open. */
-export function useOpenComputerTerminal(): (node: NodeId, name: string, group?: GroupId) => Promise<string | null> {
-  const open = useApp((state) => state.openComputerTerminal)
+/** Leaves a server page for the workspace to show a terminal tab, in the center panel on a phone, whose workspace may
+ * have been showing another. */
+export function useShowTerminalTab(): () => void {
   const router = useRouter({ warn: false }) as AppRouter | undefined
   const leave = useLeaveFleet()
+  const showPanel = useShowPanel()
+  const phone = usePhoneLayout()
+  return () => {
+    if (!router || !onFleetPage(router, router.latestLocation.pathname)) return
+    if (phone) showPanel("chat")
+    else leave()
+  }
+}
+
+/** Opens a terminal in computer `name` in a focused tab, shown as [`useShowTerminalTab`] shows it, and answers why
+ * it did not open. */
+export function useOpenComputerTerminal(): (node: NodeId, name: string, group?: GroupId) => Promise<string | null> {
+  const open = useApp((state) => state.openComputerTerminal)
+  const show = useShowTerminalTab()
   return async (node, name, group) => {
-    const refusal = await open(node, name, group)
-    if (refusal !== null) return refusal.error
-    if (router && onFleetPage(router, router.latestLocation.pathname)) leave()
+    const opened = await open(node, name, group)
+    if (isComputerRefusal(opened)) return opened.error
+    show()
     return null
   }
 }

@@ -58,7 +58,7 @@ import { newTerminalDirectory, newTerminalNode } from "#web/lib/session-director
 import { usePanel } from "#web/router"
 import { OPEN_IN_TERMINAL } from "#web/chat/chat-actions"
 import { LOADING_SESSION } from "#web/chat/chat-pane"
-import { newTerminalRefusal, StoreContext, terminalKey, terminalRefusal, useApp, type AppState } from "@/store"
+import { newTerminalRefusal, StoreContext, terminalBeside, terminalKey, terminalRefusal, useApp, type AppState } from "@/store"
 import { MODE_SETTINGS, type ModeSetting } from "@/terminal/adapt"
 import { PREDICT_SETTINGS, type PredictSetting } from "@/terminal/predict"
 import { hostedWorkbench, useHostedWorkbench } from "#web/workbench/editors"
@@ -77,6 +77,7 @@ const DRAWING_KIND: PreviewKind = "drawing"
 
 export const NOTIFY_ME = "Notify me when terminals ring"
 export const NEW_TERMINAL_HERE = "New terminal here"
+export const newTerminalIn = (computer: string) => `New terminal in ${computer}`
 export const LOCAL_ECHO = "Local echo"
 export const PREDICT_LABELS: Record<PredictSetting, string> = {
   adaptive: "On slow connections",
@@ -462,25 +463,19 @@ export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; ki
   const setPredict = useApp((state) => state.setTerminalPredict)
   const mode = useApp((state) => state.terminalMode)
   const setMode = useApp((state) => state.setTerminalMode)
-  const cwd = useApp((state) => terminalDirectory(state, id, node))
-  const computer = useApp((state) => state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.computer)
+  const place = useApp(useShallow((state) => terminalBeside(state, id, node)))
   const refusal = useApp((state) => newTerminalRefusal(state, node))
-  const openTerminal = useApp((state) => state.openTerminal)
-  const openComputerTerminal = useApp((state) => state.openComputerTerminal)
+  const openBeside = useApp((state) => state.openTerminalBeside)
   const [askToNotify, setAskToNotify] = useState(mayAskToNotify)
   const openHere = async () => {
-    if (computer === undefined) {
-      if (cwd !== undefined) await openTerminal(cwd, undefined, node)
-      return
-    }
-    const refused = await openComputerTerminal(node, computer)
-    if (refused !== null) toast.error(refused.error)
+    const opened = await openBeside(id, node)
+    if (place?.kind === "computer" && typeof opened === "string") toast.error(opened)
   }
   return (
     <>
-      <Item disabled={(computer === undefined && cwd === undefined) || refusal !== null} onSelect={() => void openHere()}>
+      <Item disabled={place === null || refusal !== null} onSelect={() => void openHere()}>
         <SquareTerminalIcon />
-        {NEW_TERMINAL_HERE}
+        {place?.kind === "computer" ? newTerminalIn(place.computer) : NEW_TERMINAL_HERE}
       </Item>
       {askToNotify && (
         <Item onSelect={() => void Notification.requestPermission().finally(() => setAskToNotify(mayAskToNotify()))}>

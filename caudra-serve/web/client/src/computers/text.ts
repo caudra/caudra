@@ -16,9 +16,14 @@ export const COMPUTER_STATE: Record<ComputerState, { label: string; tone: PillTo
   missing: { label: "Missing", tone: "error" },
 }
 
-/** Whether a computer runs, so it can be stopped and opens terminals. */
+/** Whether a computer runs, so it opens terminals. */
 export function isRunning(computer: Pick<Computer, "state">): boolean {
   return computer.state === "running"
+}
+
+/** Whether its VM is up, even starting or paused, so it can be stopped and is stopped before it is removed. */
+export function isUp(computer: Pick<Computer, "state">): boolean {
+  return computer.state === "starting" || computer.state === "running" || computer.state === "paused"
 }
 
 /** Whether it can be started: it is stopped, or its VM ended on its own. */

@@ -8,6 +8,11 @@ import type { TerminalInfo } from "@/terminal/api"
 const POST = "POST"
 const DELETE = "DELETE"
 const JSON_HEADERS = { "Content-Type": "application/json" }
+const NOT_FOUND = 404
+/** The refusal reason of a node that runs no computers. */
+export const UNAVAILABLE = "unavailable"
+/** What the server says when it runs no computers: `UNAVAILABLE_MESSAGE` in `caudra-serve/src/computers/unavailable.rs`. */
+const NO_COMPUTERS_HERE = "this server runs no computers"
 
 export const COMPUTER_STATES = ["starting", "running", "paused", "stopped", "crashed", "missing"] as const
 const stateSchema = z.enum(COMPUTER_STATES)
@@ -114,6 +119,19 @@ export function computerRefusal(error: unknown): ComputerRefusal {
   return { error: error instanceof Error ? error.message : String(error), reason: null }
 }
 
+/** What a collection route answered, refused as a node without computers when a server without the computer routes
+ * answered a bare 404. A bare 404 for one computer means that computer, so its routes leave it as it is. */
+async function collection(answer: Promise<unknown>): Promise<unknown> {
+  try {
+    return await answer
+  } catch (error) {
+    if (error instanceof Refused && error.status === NOT_FOUND && !refusalSchema.safeParse(error.details).success) {
+      throw new Refused(NO_COMPUTERS_HERE, NOT_FOUND, { error: NO_COMPUTERS_HERE, reason: UNAVAILABLE })
+    }
+    throw error
+  }
+}
+
 /** `node`'s computer routes, as the signed-in browser. */
 export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId): ComputersApi {
   const signed = signedIn(fetch, storage)
@@ -121,11 +139,11 @@ export function computersApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
   const read = async (path: string, init: RequestInit = {}) => (await signed(path, init)).json()
   const post = (path: string, body?: unknown) => read(path, { method: POST, ...(body === undefined ? {} : { headers: JSON_HEADERS, body: JSON.stringify(body) }) })
   return {
-    list: async () => z.array(computerSchema).parse(await read(base)),
-    images: async () => z.array(imageSchema).parse(await read(`${base}/images`)),
-    runtime: async () => runtimeSchema.parse(await read(`${base}/runtime`)),
-    install: async () => runtimeSchema.parse(await post(`${base}/runtime/install`, { consent: true })),
-    create: async (request) => computerSchema.parse(await post(base, request)),
+    list: async () => z.array(computerSchema).parse(await collection(read(base))),
+    images: async () => z.array(imageSchema).parse(await collection(read(`${base}/images`))),
+    runtime: async () => runtimeSchema.parse(await collection(read(`${base}/runtime`))),
+    install: async () => runtimeSchema.parse(await collection(post(`${base}/runtime/install`, { consent: true }))),
+    create: async (request) => computerSchema.parse(await collection(post(base, request))),
     start: async (name) => computerSchema.parse(await post(`${computerPath(name, node)}/start`)),
     stop: async (name) => computerSchema.parse(await post(`${computerPath(name, node)}/stop`)),
     remove: async (name, stop) => {

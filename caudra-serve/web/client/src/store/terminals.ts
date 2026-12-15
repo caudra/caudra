@@ -6,6 +6,7 @@ import type { ChatSession } from "@/chat/types"
 import { actionLogEnabled } from "@/lib/action-log"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { isRevoked, linkedMachines, machineReachable, remoteMachines, servesTerminals, type AppState } from "@/store"
+import { isComputerRefusal } from "@/store/computers"
 import { scopeHolds } from "@/store/projects"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo, type TerminalSize } from "@/terminal/api"
@@ -80,7 +81,11 @@ export interface TerminalsState {
   /** Shows `terminal`, which started another way, as inside a computer, in a focused tab, in pane
    * `group` when given. */
   showStartedTerminal: (terminal: TerminalInfo, group?: GroupId) => void
-  closeTerminal: (id: number, node?: NodeId) => Promise<void>
+  /** Starts a terminal where [`terminalBeside`] places one beside `node`'s terminal `id`, and shows it as
+   * [`openTerminal`] does. Answers the terminal, or why it did not start. */
+  openTerminalBeside: (id: number, node: NodeId, group?: GroupId) => Promise<TerminalInfo | string>
+  /** Answers why the terminal did not close, null once it did. */
+  closeTerminal: (id: number, node?: NodeId) => Promise<string | null>
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it, in the pane its chat tab was in. */
   openInTerminal: (sessionId: string) => Promise<void>
@@ -115,6 +120,19 @@ export interface TerminalsState {
   setTerminalFontSize: (size: number) => void
 }
 
+/** Where a new terminal beside another opens: inside the same computer, in its user's home, or on the same machine
+ * in the directory the other is in now. */
+export type TerminalPlace = { kind: "computer"; node: NodeId; computer: string } | { kind: "machine"; node: NodeId; cwd: string }
+
+/** Where a new terminal beside `node`'s terminal `id` opens, null while its directory is unknown. */
+export function terminalBeside(state: Pick<AppState, "terminals" | "terminalStatus">, id: number, node: NodeId): TerminalPlace | null {
+  const terminal = state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)
+  if (terminal?.computer !== undefined) return { kind: "computer", node, computer: terminal.computer }
+  const cwd = state.terminalStatus[terminalKey(id, node)]?.cwd ?? terminal?.cwd
+  return cwd === undefined ? null : { kind: "machine", node, cwd }
+}
+
+export const NO_PLACE_REFUSAL = "The terminal has not said which directory it is in."
 export const NOT_LINKED_REFUSAL = "This machine is not linked now."
 export const NO_TERMINALS_REFUSAL = "This machine runs no terminals for this server."
 
@@ -310,16 +328,24 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           return message(error)
         }
       },
+      openTerminalBeside: async (id, node, group) => {
+        const place = terminalBeside(get(), id, node)
+        if (place === null) return NO_PLACE_REFUSAL
+        if (place.kind === "machine") return get().openTerminal(place.cwd, undefined, node, group)
+        const opened = await get().openComputerTerminal(node, place.computer, group)
+        return isComputerRefusal(opened) ? opened.error : opened
+      },
       closeTerminal: async (id, node = SELF_NODE) => {
         try {
           await api(node).close(id)
         } catch (error) {
           if (!(error instanceof TerminalGone)) {
             set({ terminalError: message(error) })
-            return
+            return message(error)
           }
         }
         remove(id, node)
+        return null
       },
       openInTerminal: async (sessionId) => {
         const session = get().sessions[sessionId]

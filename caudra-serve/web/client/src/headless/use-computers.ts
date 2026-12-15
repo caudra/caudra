@@ -9,14 +9,20 @@ import type { TerminalInfo } from "@/terminal/api"
 
 export type LogsView = { state: "loading" } | { state: "ready"; logs: ComputerLogs } | { state: "failed"; message: string }
 
-/** What the page read of `node`'s computers and its image catalog, read again as the hook mounts. */
+/** Keeps `node`'s computers read while `watching`. */
+export function useWatchComputers(node: NodeId, watching = true) {
+  const watch = useApp((state) => state.watchComputers)
+  useEffect(() => (watching ? watch(node) : undefined), [watch, node, watching])
+}
+
+/** What the page read of `node`'s computers, kept read while the hook is mounted, and its image catalog, read as it
+ * mounts. */
 export function useNodeComputers(node: NodeId): NodeComputers {
-  const refresh = useApp((state) => state.refreshComputers)
   const readImages = useApp((state) => state.readComputerImages)
+  useWatchComputers(node)
   useEffect(() => {
-    void refresh(node)
     void readImages(node)
-  }, [refresh, readImages, node])
+  }, [readImages, node])
   return useApp((state) => nodeComputers(state, node))
 }
 

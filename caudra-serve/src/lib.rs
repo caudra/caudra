@@ -19,6 +19,9 @@ pub mod commissions;
 mod compression;
 #[cfg(target_os = "linux")]
 mod computers;
+#[cfg(not(target_os = "linux"))]
+#[path = "computers/unavailable.rs"]
+mod computers;
 mod connect;
 mod console;
 mod detect_language;

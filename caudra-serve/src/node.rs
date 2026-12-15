@@ -38,8 +38,9 @@ use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
+use crate::computers;
 #[cfg(target_os = "linux")]
-use crate::computers::{self, ComputerService};
+use crate::computers::ComputerService;
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     HubProviderAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
@@ -593,7 +594,6 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
     // open terminals.
-    #[cfg(target_os = "linux")]
     let terminals = terminals.merge(computers::routes());
     let credentialed = Router::new()
         .merge(compressed_reads(serving(

@@ -11,6 +11,7 @@ import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
 import { formatBytes } from "#web/lib/bytes"
+import { FailedRead } from "./parts"
 
 export const NEW_COMPUTER = "New computer"
 export const NEW_COMPUTER_DETAIL = "It starts as soon as it is created. Leave a size empty to use the server's default."
@@ -49,6 +50,8 @@ function imageLabel(image: ComputerImage): string {
 export function CreateComputerDialog({ node, close }: { node: NodeId; close: () => void }) {
   const id = useId()
   const images = useApp((state) => nodeComputers(state, node).images)
+  const imagesError = useApp((state) => nodeComputers(state, node).imagesError)
+  const readImages = useApp((state) => state.readComputerImages)
   const create = useApp((state) => state.createComputer)
   const [chosen, setChosen] = useState<string | null>(null)
   const [reference, setReference] = useState("")
@@ -58,7 +61,7 @@ export function CreateComputerDialog({ node, close }: { node: NodeId; close: () 
   const [disk, setDisk] = useState("")
   const [busy, setBusy] = useState(false)
   const [failure, setFailure] = useState<string | null>(null)
-  const image = chosen ?? images?.[0]?.id ?? (images === null ? "" : OTHER)
+  const image = chosen ?? images?.[0]?.id ?? (images === null && imagesError === null ? "" : OTHER)
   const custom = image === OTHER
   const sizes = { cpus: size(cpus), memory: size(memory), disk: size(disk) }
   const source = custom ? reference.trim() : image
@@ -105,6 +108,7 @@ export function CreateComputerDialog({ node, close }: { node: NodeId; close: () 
               </Select>
               {!custom && <span className="text-xs text-muted-foreground">{images?.find((listed) => listed.id === image)?.description}</span>}
             </div>
+            {imagesError && images === null && <FailedRead refusal={imagesError} retry={() => void readImages(node)} data-testid="computer-images-failed" />}
             {custom && (
               <Field id={`${id}-reference`} label={IMAGE_REFERENCE} hint={IMAGE_REFERENCE_HINT} problem={null}>
                 <Input id={`${id}-reference`} value={reference} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} onChange={(event) => setReference(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="computer-create-reference" />

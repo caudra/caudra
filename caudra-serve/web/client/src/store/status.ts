@@ -303,6 +303,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         return
       }
       clocks.clear()
+      get().forgetComputerClocks()
       set({ statusLive: false })
       if (error !== null) {
         console.debug("event stream dropped", error)
@@ -348,6 +349,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         dropHolds()
         retryMs = STATUS_RETRY_FIRST_MS
         clocks.clear()
+        get().forgetComputerClocks()
         set({ statusLive: false })
       },
     }

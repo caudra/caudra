@@ -232,7 +232,7 @@ impl ComputerService {
     }
 
     /// Runs `work` on the registry in a task of its own, which a dropped request does not
-    /// cancel, then tells the change it made.
+    /// cancel, and answers without waiting for the listing that then tells the change it made.
     pub(crate) async fn mutate<T, Work, Done>(
         self: &Arc<Self>,
         work: Work,
@@ -245,10 +245,12 @@ impl ComputerService {
         let service = Arc::clone(self);
         tokio::spawn(async move {
             let done = work(service.computers().await?).await?;
-            service.changes.computers();
-            if let Err(error) = service.list().await {
-                tracing::debug!(%error, "could not list the computers after a change");
-            }
+            tokio::spawn(async move {
+                if let Err(error) = service.list().await {
+                    tracing::debug!(%error, "could not list the computers after a change");
+                    service.changes.computers();
+                }
+            });
             Ok(done)
         })
         .await?

@@ -1,13 +1,14 @@
+import { useState } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { ArrowLeftIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
-import { creatorText, imageText, resourcesText } from "@/computers/text"
+import { creatorText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerLogs, useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
-import type { TerminalInfo } from "@/terminal/api"
+import { terminalName, type TerminalInfo } from "@/terminal/api"
 import { When } from "#web/apps/manage/parts"
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -16,18 +17,16 @@ import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { formatTime } from "@/devices/text"
 import { PageHeader } from "#web/fleet/layout"
-import { useLeaveFleet } from "#web/router"
-import { COMPUTERS_PATH } from "./address"
-import { ComputerActions, ComputerStatePill } from "./parts"
+import { COMPUTERS_PATH, useShowTerminalTab } from "./address"
+import { ComputerActions, ComputerStatePill, FailedRead } from "./parts"
 
 export const ALL_COMPUTERS = "All computers"
 export const TERMINALS = "Terminals"
 export const LOGS = "Logs"
-export const SETTINGS = "Settings"
+export const DETAILS = "Details"
 export const NO_TERMINALS = "No terminals open in this computer."
 export const NOT_RUNNING = "Start the computer to open a terminal in it."
 export const SHOW = "Show"
-export const CLOSE = "Close"
 export const EXITED = "Exited"
 export const REFRESH = "Refresh"
 export const NO_OUTPUT = "No output yet."
@@ -35,8 +34,8 @@ export const LOADING_LOGS = "Loading logs…"
 export const LOGS_TRUNCATED = "Only the end of the output is shown."
 export const LOADING_COMPUTER = "Loading the computer…"
 
-export function terminalName(id: number): string {
-  return `Terminal ${id}`
+export function closeTerminalLabel(id: number): string {
+  return `Close terminal ${id}`
 }
 
 export function noComputer(name: string): string {
@@ -47,28 +46,36 @@ function TerminalRow({ node, terminal }: { node: NodeId; terminal: TerminalInfo 
   const status = useApp((state) => state.terminalStatus[terminalKey(terminal.id, node)]) ?? NO_STATUS
   const open = useApp((state) => state.openCenterTab)
   const closeTerminal = useApp((state) => state.closeTerminal)
-  const leave = useLeaveFleet()
+  const showTab = useShowTerminalTab()
+  const [failure, setFailure] = useState<string | null>(null)
   const show = () => {
     open({ kind: "terminal", id: terminal.id, node }, { focus: true })
-    leave()
+    showTab()
+  }
+  const close = async () => {
+    setFailure(null)
+    setFailure(await closeTerminal(terminal.id, node))
   }
   return (
-    <li className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm" data-testid="computer-terminal" data-terminal={terminal.id}>
-      <SquareTerminalIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-      <span className="min-w-0 flex-1 truncate">{status.title ?? terminalName(terminal.id)}</span>
-      <span className="max-w-1/3 truncate font-mono text-xs text-muted-foreground">{status.cwd ?? terminal.cwd}</span>
-      {terminal.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
-      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={show}>{SHOW}</Button>
-      <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={CLOSE} onClick={() => void closeTerminal(terminal.id, node)}>
-        <XIcon />
-      </Button>
+    <li className="flex flex-col gap-2 rounded-lg border px-3 py-2 text-sm" data-testid="computer-terminal" data-terminal={terminal.id}>
+      <div className="flex items-center gap-2">
+        <SquareTerminalIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate">{status.title ?? terminalName(terminal.id)}</span>
+        <span className="max-w-1/3 truncate font-mono text-xs text-muted-foreground">{status.cwd ?? terminal.cwd}</span>
+        {terminal.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={show}>{SHOW}</Button>
+        <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={closeTerminalLabel(terminal.id)} onClick={() => void close()} data-testid="computer-terminal-close">
+          <XIcon />
+        </Button>
+      </div>
+      {failure && <Notice tone="danger" role="alert" data-testid="computer-terminal-close-failed">{failure}</Notice>}
     </li>
   )
 }
 
 function TerminalsSection({ node, computer }: { node: NodeId; computer: Computer }) {
   const terminals = useComputerTerminals(node, computer.name)
-  if (terminals.length === 0) return <EmptyState compact icon={SquareTerminalIcon}>{computer.state === "running" ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
+  if (terminals.length === 0) return <EmptyState compact icon={SquareTerminalIcon}>{isRunning(computer) ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
   return <ul className="flex flex-col gap-2" data-testid="computer-terminals">{terminals.map((terminal) => <TerminalRow key={terminal.id} node={node} terminal={terminal} />)}</ul>
 }
 
@@ -96,10 +103,10 @@ function LogsSection({ node, name }: { node: NodeId; name: string }) {
   )
 }
 
-function SettingsSection({ computer, images }: { computer: Computer; images: ComputerImage[] | null }) {
+function DetailsSection({ computer, images }: { computer: Computer; images: ComputerImage[] | null }) {
   const { capabilities } = computer
   return (
-    <DetailList testId="computer-settings">
+    <DetailList testId="computer-details">
       <DetailRow name="Image">{imageText(computer, images)}</DetailRow>
       <DetailRow name="Reference"><code className="break-all">{computer.image}</code></DetailRow>
       {computer.image_digest && <DetailRow name="Digest"><code className="break-all">{computer.image_digest}</code></DetailRow>}
@@ -118,6 +125,7 @@ function SettingsSection({ computer, images }: { computer: Computer; images: Com
 /** Computer `name` on `node`: its state and actions, its terminals, the end of its logs, and what it was created with. */
 export function ComputerDetailPage({ node, name }: { node: NodeId; name: string }) {
   const { listing, error, images } = useNodeComputers(node)
+  const refresh = useApp((state) => state.refreshComputers)
   const navigate = useNavigate()
   const computer = listing?.find((listed) => listed.name === name)
   return (
@@ -126,7 +134,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
         <ArrowLeftIcon aria-hidden className="size-4" />
         {ALL_COMPUTERS}
       </Link>
-      {error && <Notice tone="danger" role="alert">{error.error}</Notice>}
+      {error && <FailedRead refusal={error} retry={() => void refresh(node)} data-testid="computers-failed" />}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTER}</p>}
       {listing && !computer && <EmptyState data-testid="computer-missing">{noComputer(name)}</EmptyState>}
       {computer && (
@@ -138,11 +146,11 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
               <TabsTrigger value="terminals">{TERMINALS}</TabsTrigger>
               <TabsTrigger value="logs">{LOGS}</TabsTrigger>
-              <TabsTrigger value="settings">{SETTINGS}</TabsTrigger>
+              <TabsTrigger value="details">{DETAILS}</TabsTrigger>
             </TabsList>
             <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
             <TabsContent value="logs" className="pt-2"><LogsSection node={node} name={computer.name} /></TabsContent>
-            <TabsContent value="settings" className="pt-2"><SettingsSection computer={computer} images={images} /></TabsContent>
+            <TabsContent value="details" className="pt-2"><DetailsSection computer={computer} images={images} /></TabsContent>
           </Tabs>
         </>
       )}

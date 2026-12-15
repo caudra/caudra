@@ -16,6 +16,7 @@ import { checkouts } from "@/projects/api"
 import { usePanel } from "#web/router"
 import { everyProject, machineLabel, newTerminalRefusal, nodeComputers, StoreContext, useApp } from "@/store"
 import { useNewComputer, useOpenComputerTerminal } from "#web/computers/address"
+import { useWatchComputers } from "@/headless/use-computers"
 import { NEW_FILE_KINDS, NEW_FILE_TYPES, newFileName, type NewFileKind } from "@/workbench/new-file"
 
 export const NEW_FILE = "New file"
@@ -198,7 +199,7 @@ export function useCreateCommands(group: GroupId, opened: () => void = () => und
 
 /** What the `+` menu and the New picker offer for pane `group`, in sections. `opened`
  * runs first whenever an item opens a tab. */
-export function useNewTabItems(group: GroupId, opened: () => void = () => undefined): NewTabSection[] {
+export function useNewTabItems(group: GroupId, opened: () => void = () => undefined, shown = true): NewTabSection[] {
   const online = useApp((state) => state.connection === "online")
   const store = useContext(StoreContext)!
   const openTab = useApp((state) => state.openCenterTab)
@@ -215,7 +216,7 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
       openTab(newChatTab(store.getState()), { group, focus: true })
     },
   }
-  const computers = useComputerItems(group, opened)
+  const computers = useComputerItems(group, opened, shown)
   return [
     { id: "session", items: [chat] },
     { id: "open", label: OPEN_SECTION, items: open },
@@ -225,8 +226,9 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
 }
 
 /** New computer, and a terminal in one of the server's running computers, once the server listed its computers,
- * which it does only where it runs them. */
-function useComputerItems(group: GroupId, opened: () => void): NewTabItem[] | null {
+ * which it does only where it runs them. They are read while the menu `shown`. */
+function useComputerItems(group: GroupId, opened: () => void, shown: boolean): NewTabItem[] | null {
+  useWatchComputers(SELF_NODE, shown)
   const listed = useApp((state) => nodeComputers(state, SELF_NODE).listing !== null)
   const running = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter(isRunning).map((computer) => computer.name)))
   const online = useApp((state) => state.connection === "online")

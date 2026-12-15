@@ -1,9 +1,10 @@
-import { useState } from "react"
-import { DownloadIcon, PlayIcon, SquareIcon, SquareTerminalIcon, Trash2Icon } from "lucide-react"
+import { useState, type ComponentProps } from "react"
+import { cn } from "cn"
+import { DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import type { Computer, RuntimeStatus } from "@/computers/api"
-import { canStart, COMPUTER_STATE, isRunning } from "@/computers/text"
+import type { Computer, ComputerRefusal, RuntimeStatus } from "@/computers/api"
+import { canStart, COMPUTER_STATE, isRunning, isUp } from "@/computers/text"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -18,7 +19,7 @@ export const REMOVE = "Remove"
 export const STOP_AND_REMOVE = "Stop and remove"
 export const OPEN_TERMINAL = "Open terminal"
 export const RUNTIME_TITLE = "Computers need a Linux kernel"
-export const RUNTIME_DETAIL = "Each computer is a virtual machine that boots a Linux kernel. Caudra downloads the kernel once and checks it against its published digest."
+export const RUNTIME_DETAIL = "Caudra downloads the Linux kernel once and checks it against its published digest."
 export const DOWNLOAD_KERNEL = "Download kernel"
 export const DOWNLOADING_KERNEL = "Downloading the kernel…"
 export const KERNEL_FAILED = "The kernel did not download"
@@ -38,58 +39,64 @@ export function ComputerStatePill({ computer, className }: { computer: Pick<Comp
   return <StatusPill size="sm" tone={tone} label={label} live={isRunning(computer)} className={className} data-testid="computer-state" data-state={computer.state} />
 }
 
+/** Why a read failed, with a button that reads again. */
+export function FailedRead({ refusal, retry, ...props }: { refusal: ComputerRefusal; retry: () => void } & ComponentProps<"div">) {
+  return (
+    <Notice tone="danger" role="alert" action={<Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={retry}>{TRY_AGAIN}</Button>} {...props}>
+      {refusal.error}
+    </Notice>
+  )
+}
+
 /** Toasts a refusal's words, when there is one. */
 function said(refusal: { error: string } | string | null) {
   if (refusal !== null) toast.error(typeof refusal === "string" ? refusal : refusal.error)
 }
 
-/** Start or stop, a terminal while it runs, and remove after asking, which stops a running one first. Answers once
+type Action = "terminal" | "start" | "stop" | "remove"
+
+/** An action's button, which spins while its action runs and is disabled while any does. */
+function ActionButton({ action, busy, icon: Icon, label, className, ...props }: { action: Action; busy: Action | null; icon: LucideIcon; label: string } & ComponentProps<typeof Button>) {
+  const running = busy === action
+  return (
+    <Button size="sm" className={cn("pointer-coarse:min-h-11", className)} disabled={busy !== null} aria-busy={running} data-testid={ACTION_TEST_IDS[action]} {...props}>
+      {running ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Icon aria-hidden />}
+      {label}
+    </Button>
+  )
+}
+
+const ACTION_TEST_IDS: Record<Action, string> = { terminal: "computer-open-terminal", start: "computer-start", stop: "computer-stop", remove: "computer-remove" }
+
+/** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. Answers once
  * the computer is gone through `removed`. */
 export function ComputerActions({ node, computer, removed }: { node: NodeId; computer: Computer; removed?: () => void }) {
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
   const remove = useApp((state) => state.removeComputer)
   const openTerminal = useOpenComputerTerminal()
-  const [busy, setBusy] = useState(false)
-  const running = isRunning(computer)
-  const run = async (call: () => Promise<{ error: string } | string | null>) => {
-    setBusy(true)
+  const [busy, setBusy] = useState<Action | null>(null)
+  const up = isUp(computer)
+  const run = async (action: Action, call: () => Promise<{ error: string } | string | null>) => {
+    setBusy(action)
     try {
       said(await call())
     } finally {
-      setBusy(false)
+      setBusy(null)
     }
   }
   const removing = async () => {
-    const refusal = await remove(node, computer.name, running)
+    const refusal = await remove(node, computer.name, up)
     if (refusal === null) removed?.()
     return refusal
   }
   return (
     <div className="flex flex-wrap items-center gap-2" data-testid="computer-actions">
-      {running && (
-        <Button size="sm" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => void run(() => openTerminal(node, computer.name))} data-testid="computer-open-terminal">
-          <SquareTerminalIcon aria-hidden />
-          {OPEN_TERMINAL}
-        </Button>
-      )}
-      {canStart(computer) && (
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => void run(() => start(node, computer.name))} data-testid="computer-start">
-          <PlayIcon aria-hidden />
-          {START}
-        </Button>
-      )}
-      {running && (
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => void run(() => stop(node, computer.name))} data-testid="computer-stop">
-          <SquareIcon aria-hidden />
-          {STOP}
-        </Button>
-      )}
-      <ConfirmAction title={removeTitle(computer.name)} detail={removeDetail(running)} confirm={running ? STOP_AND_REMOVE : REMOVE} onConfirm={() => void run(removing)} testId="computer-remove-confirm">
-        <Button size="sm" variant="ghost" className="text-destructive pointer-coarse:min-h-11" disabled={busy} data-testid="computer-remove">
-          <Trash2Icon aria-hidden />
-          {REMOVE}
-        </Button>
+      {isRunning(computer) && <ActionButton action="terminal" busy={busy} icon={SquareTerminalIcon} label={OPEN_TERMINAL} onClick={() => void run("terminal", () => openTerminal(node, computer.name))} />}
+      {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer.name))} />}
+      {up && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={() => void run("stop", () => stop(node, computer.name))} />}
+      <ConfirmAction title={removeTitle(computer.name)} detail={removeDetail(up)} confirm={up ? STOP_AND_REMOVE : REMOVE} onConfirm={() => void run("remove", removing)} testId="computer-remove-confirm">
+        <ActionButton action="remove" busy={busy} icon={Trash2Icon} label={REMOVE} variant="ghost" className="text-destructive" />
       </ConfirmAction>
     </div>
   )

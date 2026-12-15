@@ -5,6 +5,7 @@
 //! dropped request does not cancel.
 
 mod service;
+mod unavailable;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinError;
+use workcell_output_filter::{render_terminal, strip_escape_sequences};
 
 use crate::auth::Principal;
 use crate::node::NodeState;
@@ -33,8 +35,9 @@ use crate::terminal::{TerminalInfo, TerminalRefusal};
 
 pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
+pub(crate) use unavailable::COMPUTERS_PATH;
+use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
 
-pub(crate) const COMPUTERS_PATH: &str = "/computers";
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
 const START_PATH: &str = "/computers/{name}/start";
 pub(crate) const STOP_PATH: &str = "/computers/{name}/stop";
@@ -55,7 +58,6 @@ const MAX_LOG_BYTES: usize = 1024 * 1024;
 /// Where a terminal starts in a computer whose image names no user.
 const GUEST_ROOT: &str = "/";
 
-const REASON_UNAVAILABLE: &str = "unavailable";
 const REASON_RUNTIME_MISSING: &str = "runtime_missing";
 const REASON_CONSENT_REQUIRED: &str = "consent_required";
 const REASON_DEVICE_ONLY: &str = "device_only";
@@ -78,7 +80,7 @@ const REASON_FAILED: &str = "failed";
 
 #[derive(Debug, Error)]
 pub(crate) enum ComputerRefusal {
-    #[error("this server runs no computers")]
+    #[error("{UNAVAILABLE_MESSAGE}")]
     Unavailable,
     #[error(transparent)]
     Registry(#[from] RegistryError),
@@ -124,12 +126,6 @@ impl From<QueryRejection> for ComputerRefusal {
             message: rejection.body_text(),
         }
     }
-}
-
-#[derive(Serialize)]
-struct ErrorReply {
-    error: String,
-    reason: &'static str,
 }
 
 impl ComputerRefusal {
@@ -427,9 +423,20 @@ async fn logs(
         .logs(&name, max_bytes)
         .await?;
     Ok(Json(Logs {
-        output: String::from_utf8_lossy(&tail.bytes).into_owned(),
+        output: plain_text(&tail.bytes),
         truncated: tail.truncated,
     }))
+}
+
+/// Output as a terminal would leave it on screen, without colours, cursor moves or other
+/// control characters a page would show as garbage.
+fn plain_text(output: &[u8]) -> String {
+    let (rendered, _) = render_terminal(&String::from_utf8_lossy(output));
+    let (stripped, _) = strip_escape_sequences(&rendered);
+    stripped
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect()
 }
 
 /// The images a computer may start from: the built-in catalog and `[computers] images`.
@@ -756,6 +763,14 @@ mod tests {
         assert_eq!(json_of(&logs), json!({ "output": "", "truncated": false }));
         assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.body);
         assert_eq!(json_of(&missing)[REASON_FIELD], REASON_NOT_FOUND);
+    }
+
+    #[test_case(b"\x1b[1;31mfailed\x1b[0m\n", "failed\n"; "colours")]
+    #[test_case(b"10%\r50%\r100%\n", "100%\n"; "a_progress_line")]
+    #[test_case(b"booted\r\n\x07ready\x1b]0;title\x07\n", "booted\nready\n"; "a_bell_and_a_title")]
+    #[test_case(b"\tindented\n", "\tindented\n"; "a_tab")]
+    fn logs_answer_plain_text(output: &[u8], plain: &str) {
+        assert_eq!(plain_text(output), plain);
     }
 
     #[test]
