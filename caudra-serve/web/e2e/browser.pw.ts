@@ -781,11 +781,6 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
   await devtools.click()
   const iframe = page.getByTitle("Browser DevTools")
   await expect(iframe).toBeVisible()
-  const before = (await iframe.boundingBox())!.height
-  const handle = page.getByRole("separator", { name: "Resize DevTools" })
-  await handle.focus()
-  await handle.press("ArrowUp")
-  await expect.poll(async () => (await iframe.boundingBox())!.height).toBeGreaterThan(before)
   await expect(iframe).toHaveAttribute(
     "sandbox",
     "allow-scripts allow-popups allow-modals allow-downloads"
@@ -800,6 +795,12 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
     "Pending R8: DevTools module assets lack Access-Control-Allow-Origin for the opaque sandbox"
   )
   await expect(frame.locator("body")).toBeVisible()
+  await expect(iframe, "DevTools takes focus once its UI starts, so a key pressed before then goes to it").toBeFocused()
+  const before = (await iframe.boundingBox())!.height
+  const handle = page.getByRole("separator", { name: "Resize DevTools" })
+  await handle.focus()
+  await handle.press("ArrowUp")
+  await expect.poll(async () => (await iframe.boundingBox())!.height).toBeGreaterThan(before)
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `browser-devtools-${info.project.name}.png`),
     animations: "disabled"
