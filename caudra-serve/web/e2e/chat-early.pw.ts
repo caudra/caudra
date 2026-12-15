@@ -464,10 +464,12 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   ])
   const filteredRow = await opened(callRow(page, FILTERED_COMMAND))
   if (info.project.use.hasTouch === true) expect(await touchReach(filteredRow.getByTestId("shell-reduction"))).toEqual({ width: true, height: true, pressable: true })
+  const reductionDetails = page.getByTestId("shell-reduction-details")
   await filteredRow.getByTestId("shell-reduction").click()
-  await expect(page.getByTestId("shell-reduction-details")).toBeVisible()
+  await expect(reductionDetails).toBeVisible()
   await shoot("11b-filtered-shell", filteredRow)
   await page.keyboard.press("Escape")
+  await expect(reductionDetails).toHaveCount(0)
 
   const worst = "shots-filtered-worst"
   await heard(page, [
@@ -477,14 +479,14 @@ test("early rows, for a person to look at", async ({ page }, info) => {
   ])
   const worstRow = await opened(callRow(page, WORST_FILTERED_COMMAND))
   await worstRow.getByTestId("shell-reduction").click()
-  const worstDetails = page.getByTestId("shell-reduction-details")
-  await expect(worstDetails).toBeVisible()
-  const [details, screen] = [(await worstDetails.boundingBox())!, page.viewportSize()!]
+  await expect(reductionDetails).toBeVisible()
+  const [details, screen] = [(await reductionDetails.boundingBox())!, page.viewportSize()!]
   expect(details.x).toBeGreaterThanOrEqual(0)
   expect(details.x + details.width).toBeLessThanOrEqual(screen.width)
-  expect(await worstDetails.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
+  expect(await reductionDetails.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await shoot("11c-filtered-shell-worst", worstRow)
   await page.keyboard.press("Escape")
+  await expect(reductionDetails).toHaveCount(0)
 
   const sized = "shots-estimate"
   await heard(page, [
