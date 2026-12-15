@@ -1,7 +1,6 @@
-//! The private `MSB_HOME` that holds microsandbox's database, images, and VM state, under
-//! Caudra's data directory. The user never manages it; Caudra's own records are the truth.
+//! The private microsandbox home that holds its database, images, and VM state, under Caudra's
+//! data directory. The user never manages it; Caudra's own records are the truth.
 
-use std::env;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -10,7 +9,6 @@ use microsandbox_runtime::ipc::CANONICAL_SOCKET_HASH_BYTES;
 use microsandbox_utils::RUN_SUBDIR;
 use thiserror::Error;
 
-pub const MSB_HOME_ENV: &str = "MSB_HOME";
 const HOME_DIR: &str = "msb";
 /// `sockaddr_un.sun_path` on Linux. A socket path must leave room for its NUL terminator.
 const SUN_PATH_CAPACITY: usize = 108;
@@ -61,21 +59,8 @@ pub fn resolve() -> Result<PathBuf, HomeError> {
     check_length(path)
 }
 
-/// Resolves the home and sets `MSB_HOME`, which the SDK and every VMM it starts read.
-///
-/// # Safety
-///
-/// Writes the process environment, so no other thread may be running. Every process Caudra
-/// starts afterwards inherits the variable, so call it only in a process that runs computers.
-#[allow(unsafe_code)]
-pub unsafe fn export() -> Result<PathBuf, HomeError> {
-    let home = resolve()?;
-    // SAFETY: the caller guarantees that no other thread is running.
-    unsafe { env::set_var(MSB_HOME_ENV, &home) };
-    Ok(home)
-}
-
-fn check_length(path: PathBuf) -> Result<PathBuf, HomeError> {
+/// Refuses a home too long for the sockets microsandbox derives from it.
+pub fn check_length(path: PathBuf) -> Result<PathBuf, HomeError> {
     let length = path.as_os_str().as_bytes().len();
     if length > MAX_HOME_BYTES {
         return Err(HomeError::TooLong { path, length });

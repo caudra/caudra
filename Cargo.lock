@@ -1756,16 +1756,20 @@ dependencies = [
 name = "caudra-computer"
 version = "0.3.0-preview.1"
 dependencies = [
+ "async-trait",
+ "bytes",
  "caudra-config",
  "caudra-storage",
  "clap",
  "libc",
  "microsandbox",
  "microsandbox-filesystem",
+ "microsandbox-image",
  "microsandbox-runtime",
  "microsandbox-utils",
  "reqwest",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -4024,6 +4028,7 @@ name = "dev-dylib"
 version = "0.3.0-preview.1"
 dependencies = [
  "caudra-agent",
+ "caudra-computer",
  "workspace-hack",
 ]
 

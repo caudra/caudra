@@ -1,18 +1,30 @@
-//! The built `caudra` binary as microsandbox's runtime: the SDK boots a computer from an OCI
-//! image by executing it, the way it executes `msb`. Needs `/dev/kvm`, access to Docker Hub and
-//! GitHub, and `CAUDRA_COMPUTER_KVM=1`; skipped otherwise.
+//! The built `caudra` binary as microsandbox's runtime, driven through Caudra's own backend and
+//! registry: boot, commands, a terminal that outlives its viewer, a stop and start that keep the
+//! disk, and a reopened registry that finds the computer again. Needs `/dev/kvm`, access to Docker
+//! Hub and GitHub, and `CAUDRA_COMPUTER_KVM=1`; skipped otherwise.
 
 #![cfg(target_os = "linux")]
 
 use std::env;
+use std::future::Future;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use caudra_computer::runtime::home::{MAX_HOME_BYTES, MSB_HOME_ENV};
+use caudra_computer::backend::{
+    Command, ComputerState, ExecOutput, ExecSpec, ProcessSpec, PtyAttachment, PtyEvent, PtySize,
+    PtySpec, collect,
+};
+use caudra_computer::microsandbox::MicrosandboxBackend;
+use caudra_computer::registry::{Computers, CreateRequest, Opened, USER_CREATOR};
+use caudra_computer::runtime::home::MAX_HOME_BYTES;
 use caudra_computer::runtime::kernel::{self, KernelStatus};
+use caudra_config::ComputersConfig;
+use caudra_storage::StateDir;
+use caudra_storage::computers::ComputerStore;
 use color_eyre::Result;
-use microsandbox::Sandbox;
+use color_eyre::eyre::{ensure, eyre};
 use microsandbox::config::set_sdk_msb_path;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
@@ -22,16 +34,32 @@ const KVM_DEVICE: &str = "/dev/kvm";
 /// The temp directory nextest picks is too deep for the sockets a home holds.
 const SHORT_TEMP_ROOT: &str = "/tmp";
 const HOME_PREFIX: &str = "caudra-msb";
-const SANDBOX_PREFIX: &str = "caudra-it";
+/// Where microsandbox keeps each VM inside its home.
+const SANDBOXES_DIR: &str = "sandboxes";
+const NAME_PREFIX: &str = "kvm-it";
 const IMAGE: &str = "ubuntu:24.04";
-const CPUS: u8 = 1;
+const CPUS: u32 = 1;
 const MEMORY_MIB: u32 = 512;
-const PROGRAM: &str = "uname";
-const ARGUMENT: &str = "-a";
-const KERNEL_NAME: &str = "Linux";
+const DISK_GIB: u32 = 2;
+const EXIT_SCRIPT: &str = "echo out; echo err >&2; exit 3";
+const EXIT_CODE: i32 = 3;
+const STDOUT: &[u8] = b"out\n";
+const STDERR: &[u8] = b"err\n";
+const PTY_SHELL: &str = "exec sh";
+const PTY_SIZE: PtySize = PtySize { rows: 24, cols: 80 };
+const FIRST_INPUT: &[u8] = b"echo first-$((6*7))\n";
+const FIRST_OUTPUT: &str = "first-42";
+const SECOND_INPUT: &[u8] = b"echo second-$((7*7))\n";
+const SECOND_OUTPUT: &str = "second-49";
+const EXIT_INPUT: &[u8] = b"exit\n";
+const REPLAY_BYTES: usize = 4096;
+const OUTPUT_WAIT: Duration = Duration::from_secs(30);
+const KEPT_FILE: &str = "/root/kept.txt";
+const KEPT: &[u8] = b"kept across a stop";
+const SUCCESS: &str = "true";
 
 #[test]
-fn caudra_boots_a_computer_as_its_own_runtime() {
+fn caudra_runs_computers_as_its_own_runtime() {
     if env::var(GATE_ENV).as_deref() != Ok(GATE_ON) || !Path::new(KVM_DEVICE).exists() {
         eprintln!("skipped: needs {KVM_DEVICE} and {GATE_ENV}={GATE_ON}");
         return;
@@ -41,54 +69,162 @@ fn caudra_boots_a_computer_as_its_own_runtime() {
         .tempdir_in(SHORT_TEMP_ROOT)
         .unwrap();
     assert!(home.path().as_os_str().as_bytes().len() <= MAX_HOME_BYTES);
-    // SAFETY: no other thread exists yet. nextest runs each test in a process of its own, and the
-    // runtime below starts after this write.
-    unsafe { env::set_var(MSB_HOME_ENV, home.path()) };
+    let state_dir = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(state_dir.path().to_owned());
     set_sdk_msb_path(BINARY);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(boot(home.path()));
+        .block_on(run(home.path(), &state));
 }
 
-async fn boot(home: &Path) {
+async fn run(home: &Path, state: &StateDir) {
     if let KernelStatus::Missing(offer) = kernel::status(home).unwrap() {
-        offer.accept().await.unwrap();
+        timed("downloaded the kernel", offer.accept())
+            .await
+            .unwrap();
     }
-    let name = format!("{SANDBOX_PREFIX}-{}", std::process::id());
-    let booted = create_and_run(&name).await;
-    let removed = stop_and_remove(&name).await;
-    let output = booted.unwrap();
+    let name = format!("{NAME_PREFIX}-{}", std::process::id());
+    let exercised = exercise(home, state, &name).await;
+    let removed = match open(home, state).await {
+        Ok(opened) => timed("removed", opened.computers.remove(&name, true))
+            .await
+            .map_err(Into::into),
+        Err(error) => Err(error),
+    };
+    exercised.unwrap();
     removed.unwrap();
-    assert!(output.starts_with(KERNEL_NAME), "{output}");
 }
 
-async fn create_and_run(name: &str) -> Result<String> {
-    let started = Instant::now();
-    let sandbox = Sandbox::builder(name)
-        .image(IMAGE)
-        .cpus(CPUS)
-        .memory(MEMORY_MIB)
-        .create_detached()
-        .await?;
-    eprintln!("created {name} from {IMAGE} in {:?}", started.elapsed());
-    let started = Instant::now();
-    let output = sandbox.exec(PROGRAM, [ARGUMENT]).await?.stdout()?;
-    eprintln!(
-        "ran {PROGRAM} in {:?}: {}",
-        started.elapsed(),
-        output.trim()
+/// Checks with `ensure!` rather than asserts, so the VM is removed whatever fails.
+async fn exercise(home: &Path, state: &StateDir, name: &str) -> Result<()> {
+    let Opened { computers, .. } = open(home, state).await?;
+    let created = timed("created", computers.create(request(name))).await?;
+    ensure!(created.state == Some(ComputerState::Running));
+    ensure!(
+        home.join(SANDBOXES_DIR).join(name).is_dir(),
+        "the VM lives outside the computers home"
     );
-    Ok(output)
+
+    let output = timed("ran a command", run_script(&computers, name, EXIT_SCRIPT)).await?;
+    ensure!(output.code == EXIT_CODE, "{output:?}");
+    ensure!(
+        output.stdout == STDOUT && output.stderr == STDERR,
+        "{output:?}"
+    );
+
+    timed("reattached a terminal", terminal(&computers, name)).await?;
+
+    computers
+        .backend()
+        .write_file(name, KEPT_FILE, KEPT)
+        .await?;
+    timed("stopped", computers.stop(name)).await?;
+    ensure!(computers.get(name).await?.state == Some(ComputerState::Stopped));
+    timed("started", computers.start(name)).await?;
+    let kept = computers.backend().read_file(name, KEPT_FILE).await?;
+    ensure!(kept.as_ref() == KEPT, "the disk lost {KEPT_FILE}");
+    drop(computers);
+
+    let reopened = timed("reopened", open(home, state)).await?;
+    ensure!(reopened.missing.is_empty(), "{:?}", reopened.missing);
+    let listed = reopened.computers.list().await?;
+    ensure!(
+        listed.iter().any(|computer| computer.record.name == name
+            && computer.state == Some(ComputerState::Running)),
+        "the reopened registry lost the computer"
+    );
+    let output = run_script(&reopened.computers, name, SUCCESS).await?;
+    ensure!(output.code == 0, "{output:?}");
+    Ok(())
 }
 
-async fn stop_and_remove(name: &str) -> Result<()> {
-    let started = Instant::now();
-    if let Ok(sandbox) = Sandbox::get(name).await {
-        sandbox.stop().await?;
-    }
-    Sandbox::remove(name).await?;
-    eprintln!("stopped and removed {name} in {:?}", started.elapsed());
+async fn terminal(computers: &Computers, name: &str) -> Result<()> {
+    let spec = PtySpec {
+        command: Command::Shell(PTY_SHELL.to_owned()),
+        process: ProcessSpec::default(),
+        size: PTY_SIZE,
+    };
+    let job = computers.start_pty(name, spec).await?;
+    job.attachment.write(FIRST_INPUT).await?;
+    read_until(job.attachment.as_ref(), FIRST_OUTPUT).await?;
+    job.attachment.detach().await?;
+
+    let again = computers
+        .backend()
+        .attach_pty(name, &job.id, REPLAY_BYTES)
+        .await?;
+    read_until(again.as_ref(), FIRST_OUTPUT).await?;
+    again.write(SECOND_INPUT).await?;
+    read_until(again.as_ref(), SECOND_OUTPUT).await?;
+    again.write(EXIT_INPUT).await?;
+    let exited = tokio::time::timeout(OUTPUT_WAIT, async {
+        loop {
+            match again.recv().await? {
+                Some(PtyEvent::Exited(code)) => return Ok(code),
+                Some(PtyEvent::Output(_)) => {}
+                None => return Err(eyre!("the terminal closed without an exit")),
+            }
+        }
+    })
+    .await??;
+    ensure!(exited == Some(0), "the shell exited with {exited:?}");
     Ok(())
+}
+
+/// Reads the terminal until `expected` shows up in its output.
+async fn read_until(attachment: &dyn PtyAttachment, expected: &str) -> Result<()> {
+    let mut seen = String::new();
+    tokio::time::timeout(OUTPUT_WAIT, async {
+        while let Some(event) = attachment.recv().await? {
+            if let PtyEvent::Output(chunk) = event {
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+                if seen.contains(expected) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(eyre!("the terminal ended before {expected}"))
+    })
+    .await
+    .map_err(|_| eyre!("no {expected} in {seen:?}"))?
+}
+
+async fn run_script(computers: &Computers, name: &str, script: &str) -> Result<ExecOutput> {
+    let spec = ExecSpec {
+        command: Command::Shell(script.to_owned()),
+        process: ProcessSpec::default(),
+        timeout: None,
+    };
+    let mut run = computers.exec(name, spec).await?;
+    Ok(collect(run.as_mut()).await?)
+}
+
+async fn open(home: &Path, state: &StateDir) -> Result<Opened> {
+    let backend = MicrosandboxBackend::open_in(home.to_owned())?;
+    let store = ComputerStore::open(state)?;
+    let config = ComputersConfig {
+        cpus: CPUS,
+        memory_mib: MEMORY_MIB,
+        disk_gib: DISK_GIB,
+        ..ComputersConfig::default()
+    };
+    Ok(Computers::open(store, Arc::new(backend), config).await?)
+}
+
+fn request(name: &str) -> CreateRequest {
+    CreateRequest {
+        name: name.to_owned(),
+        image: IMAGE.to_owned(),
+        created_by: USER_CREATOR.to_owned(),
+        ..CreateRequest::default()
+    }
+}
+
+async fn timed<T>(what: &str, work: impl Future<Output = T>) -> T {
+    let started = Instant::now();
+    let result = work.await;
+    eprintln!("{what} in {:?}", started.elapsed());
+    result
 }

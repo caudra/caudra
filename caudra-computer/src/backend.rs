@@ -1,0 +1,256 @@
+//! What Caudra needs from whatever runs its computers: their lifecycle, commands with streamed
+//! output, terminals that outlive their viewers, files, and images.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use caudra_config::computers::ComputerNetwork;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const GUEST_SHELL: &str = "/bin/sh";
+const SHELL_SCRIPT_FLAG: &str = "-c";
+
+#[derive(Debug, Error)]
+pub enum BackendError {
+    #[error("no computer named `{0}` exists")]
+    NotFound(String),
+    #[error("a computer named `{0}` already exists")]
+    AlreadyExists(String),
+    #[error("computer `{0}` is not running; start it first")]
+    NotRunning(String),
+    #[error("computer `{0}` is running; stop it first")]
+    StillRunning(String),
+    #[error("image `{0}` is not on this machine")]
+    ImageNotFound(String),
+    #[error("the command ran longer than {0:?} and was killed")]
+    TimedOut(Duration),
+    #[error("the command did not start: {0}")]
+    SpawnFailed(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("the computer runtime failed: {0}")]
+    Runtime(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerState {
+    Starting,
+    Running,
+    Paused,
+    Stopped,
+    Crashed,
+}
+
+impl ComputerState {
+    /// Whether the computer holds its CPUs and memory, which `max_running` counts.
+    pub fn is_up(self) -> bool {
+        matches!(self, Self::Starting | Self::Running | Self::Paused)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Crashed => "crashed",
+        }
+    }
+}
+
+/// A guest TCP port published on the host's loopback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedPort {
+    pub host: u16,
+    pub guest: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateSpec {
+    pub name: String,
+    pub image: String,
+    pub cpus: u8,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub network: ComputerNetwork,
+    pub ports: Vec<PublishedPort>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputerInfo {
+    pub name: String,
+    pub state: ComputerState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Command {
+    /// A program and its arguments, run without a shell.
+    Argv(Vec<String>),
+    /// A script for the guest's `/bin/sh -c`.
+    Shell(String),
+}
+
+impl Command {
+    /// The program and its arguments; a script runs under `/bin/sh -c`.
+    pub fn program_and_args(&self) -> Result<(&str, Vec<&str>), BackendError> {
+        match self {
+            Self::Argv(argv) => match argv.split_first() {
+                Some((program, args)) => Ok((program, args.iter().map(String::as_str).collect())),
+                None => Err(BackendError::Invalid("the command is empty".to_owned())),
+            },
+            Self::Shell(script) => Ok((GUEST_SHELL, vec![SHELL_SCRIPT_FLAG, script])),
+        }
+    }
+}
+
+/// Where and as whom a command runs. Unset fields take the image's defaults.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessSpec {
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub user: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecSpec {
+    pub command: Command,
+    pub process: ProcessSpec,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtySize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Debug, Clone)]
+pub struct PtySpec {
+    pub command: Command,
+    pub process: ProcessSpec,
+    pub size: PtySize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecEvent {
+    Stdout(Bytes),
+    Stderr(Bytes),
+    Exited(i32),
+}
+
+/// A running command. Dropping it stops reading its output, not the command.
+#[async_trait]
+pub trait ExecRun: Send {
+    /// The next output chunk, then `Exited` once, then `None`.
+    async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: i32,
+}
+
+/// Reads a command to its end.
+pub async fn collect(run: &mut dyn ExecRun) -> Result<ExecOutput, BackendError> {
+    let mut output = ExecOutput {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        code: 0,
+    };
+    while let Some(event) = run.next().await? {
+        match event {
+            ExecEvent::Stdout(chunk) => output.stdout.extend_from_slice(&chunk),
+            ExecEvent::Stderr(chunk) => output.stderr.extend_from_slice(&chunk),
+            ExecEvent::Exited(code) => output.code = code,
+        }
+    }
+    Ok(output)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyEvent {
+    Output(Bytes),
+    /// The job ended, with its exit code when the guest reported one.
+    Exited(Option<i32>),
+}
+
+/// One viewer of a terminal job. The job keeps running after [`PtyAttachment::detach`].
+#[async_trait]
+pub trait PtyAttachment: Send + Sync {
+    async fn write(&self, input: &[u8]) -> Result<(), BackendError>;
+    async fn resize(&self, size: &PtySize) -> Result<(), BackendError>;
+    /// The next output, then `Exited` once the job ends, then `None`.
+    async fn recv(&self) -> Result<Option<PtyEvent>, BackendError>;
+    async fn detach(&self) -> Result<(), BackendError>;
+}
+
+pub struct PtyJob {
+    pub id: String,
+    pub attachment: Box<dyn PtyAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSummary {
+    pub id: String,
+    pub command: Vec<String>,
+    pub tty: bool,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub digest: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[async_trait]
+pub trait ComputerBackend: Send + Sync {
+    /// The name Caudra records as each computer's backend.
+    fn kind(&self) -> &'static str;
+    /// Creates the computer, pulling its image when needed, and boots it.
+    async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError>;
+    /// Boots a stopped computer; one already up stays as it is.
+    async fn start(&self, name: &str) -> Result<(), BackendError>;
+    /// Shuts a computer down, keeping its disk; a stopped one stays as it is.
+    async fn stop(&self, name: &str) -> Result<(), BackendError>;
+    /// Deletes a stopped computer and its disk.
+    async fn remove(&self, name: &str) -> Result<(), BackendError>;
+    async fn info(&self, name: &str) -> Result<ComputerInfo, BackendError>;
+    async fn list(&self) -> Result<Vec<ComputerInfo>, BackendError>;
+    async fn exec(&self, name: &str, spec: &ExecSpec) -> Result<Box<dyn ExecRun>, BackendError>;
+    /// Starts a terminal job that outlives this attachment.
+    async fn start_pty(&self, name: &str, spec: &PtySpec) -> Result<PtyJob, BackendError>;
+    /// Attaches to a terminal job, first replaying up to `replay_bytes` of its recent output.
+    async fn attach_pty(
+        &self,
+        name: &str,
+        job: &str,
+        replay_bytes: usize,
+    ) -> Result<Box<dyn PtyAttachment>, BackendError>;
+    /// The jobs still running.
+    async fn jobs(&self, name: &str) -> Result<Vec<JobSummary>, BackendError>;
+    async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, BackendError>;
+    async fn write_file(&self, name: &str, path: &str, contents: &[u8])
+    -> Result<(), BackendError>;
+    async fn copy_from_host(
+        &self,
+        name: &str,
+        host: &Path,
+        guest: &str,
+    ) -> Result<(), BackendError>;
+    async fn copy_to_host(&self, name: &str, guest: &str, host: &Path) -> Result<(), BackendError>;
+    /// The digest and labels of an image already on this machine.
+    async fn inspect_image(&self, reference: &str) -> Result<ImageInfo, BackendError>;
+    /// Loads a `docker save` or OCI layout archive and returns the references it held.
+    async fn load_image(&self, archive: &Path) -> Result<Vec<String>, BackendError>;
+    /// The last `tail` chunks of output the computer's commands wrote.
+    async fn logs(&self, name: &str, tail: usize) -> Result<Vec<Bytes>, BackendError>;
+}

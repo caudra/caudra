@@ -459,6 +459,7 @@ grafeo = { version = "=0.6.3", default-features = false, features = ["gql", "vec
 microsandbox = { version = "=0.8.5", default-features = false, features = ["local", "net"] }
 microsandbox-runtime = { version = "=0.8.5", default-features = false, features = ["runner", "net", "embed-binaries"] }
 microsandbox-filesystem = { version = "=0.8.5", default-features = false, features = ["embed-binaries"] }
+microsandbox-image = "=0.8.5"
 microsandbox-utils = "=0.8.5"
 
 [workspace.lints.rust]

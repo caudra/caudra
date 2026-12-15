@@ -739,6 +739,75 @@ pub enum Command {
         #[command(subcommand)]
         action: BrowserAction,
     },
+    /// Create, run, and remove computers: VMs started from container images (Linux only for now)
+    Computer {
+        #[command(subcommand)]
+        action: ComputerAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ComputerAction {
+    /// List the computers and whether each runs
+    List {
+        /// Print each computer as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a computer and start it
+    Create {
+        /// Lowercase letters, digits and hyphens, starting with a letter
+        name: String,
+        /// A catalog image id, such as dev-ubuntu, or an image reference, such as ubuntu:24.04
+        #[arg(long)]
+        image: String,
+        /// Virtual CPUs; [computers] cpus when left out
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Memory in MiB; [computers] memory_mib when left out
+        #[arg(long)]
+        memory_mib: Option<u32>,
+        /// Disk size in GiB; [computers] disk_gib when left out
+        #[arg(long)]
+        disk_gib: Option<u32>,
+        /// What the computer may reach; [computers] network when left out
+        #[arg(long, value_enum)]
+        network: Option<ComputerNetworkArg>,
+    },
+    /// Start a stopped computer
+    Start { name: String },
+    /// Stop a computer, keeping its disk
+    Stop { name: String },
+    /// Remove a computer and its disk
+    Rm {
+        name: String,
+        /// Stop the computer first if it runs
+        #[arg(long, short)]
+        force: bool,
+    },
+    /// Run a command in a computer and exit with its exit code
+    Exec {
+        name: String,
+        /// The program and its arguments, after `--`
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Open a shell in a computer. Leave it with `exit`
+    Shell { name: String },
+    /// Download the Linux kernel that computers boot
+    InstallKernel {
+        /// Download without asking
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ComputerNetworkArg {
+    /// The internet, but not this machine or its private networks
+    Public,
+    /// No network
+    None,
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -866,6 +935,7 @@ impl Command {
                 | Self::Storage { .. }
                 | Self::Decisions { .. }
                 | Self::Message { .. }
+                | Self::Computer { .. }
         )
     }
 }
@@ -2385,6 +2455,8 @@ mod tests {
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
+    const COMPUTER: &str = "web-test";
+    const COMPUTER_IMAGE: &str = "dev-ubuntu";
     const PROJECT_DIR: &str = "/work/app";
     const EXTENSION_DIR: &str = "/work/extension";
     const COOKIES_FILE: &str = "/work/cookies.txt";
@@ -2589,6 +2661,30 @@ mod tests {
                 }
             }) if action == expected
         ));
+    }
+
+    #[test_case(&["caudra", "computer", "list", "--json"], ComputerAction::List { json: true } ; "list")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: None, memory_mib: None, disk_gib: None, network: None } ; "create_with_defaults")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--cpus", "4", "--memory-mib", "8192", "--disk-gib", "32", "--network", "none"], ComputerAction::Create { name: COMPUTER.to_owned(), image: COMPUTER_IMAGE.to_owned(), cpus: Some(4), memory_mib: Some(8192), disk_gib: Some(32), network: Some(ComputerNetworkArg::None) } ; "create_with_settings")]
+    #[test_case(&["caudra", "computer", "start", COMPUTER], ComputerAction::Start { name: COMPUTER.to_owned() } ; "start")]
+    #[test_case(&["caudra", "computer", "stop", COMPUTER], ComputerAction::Stop { name: COMPUTER.to_owned() } ; "stop")]
+    #[test_case(&["caudra", "computer", "rm", "-f", COMPUTER], ComputerAction::Rm { name: COMPUTER.to_owned(), force: true } ; "rm_force")]
+    #[test_case(&["caudra", "computer", "exec", COMPUTER, "--", "ls", "-la", "/"], ComputerAction::Exec { name: COMPUTER.to_owned(), command: vec!["ls".to_owned(), "-la".to_owned(), "/".to_owned()] } ; "exec")]
+    #[test_case(&["caudra", "computer", "shell", COMPUTER], ComputerAction::Shell { name: COMPUTER.to_owned() } ; "shell")]
+    #[test_case(&["caudra", "computer", "install-kernel", "--yes"], ComputerAction::InstallKernel { yes: true } ; "install_kernel")]
+    fn computer_actions_parse(args: &[&str], expected: ComputerAction) {
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Computer { action }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "computer", "exec", COMPUTER] ; "exec_without_a_command")]
+    #[test_case(&["caudra", "computer", "exec", COMPUTER, "ls"] ; "exec_without_the_separator")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER] ; "create_without_an_image")]
+    #[test_case(&["caudra", "computer", "create", COMPUTER, "--image", COMPUTER_IMAGE, "--network", "private"] ; "unknown_network")]
+    fn bad_computer_commands_are_refused(args: &[&str]) {
+        assert!(Cli::try_parse_from(args).is_err());
     }
 
     #[test_case(&["caudra", "browser", "profile", "cookies", "import", PROFILE, "--from", COOKIES_FILE] ; "without_a_domain")]

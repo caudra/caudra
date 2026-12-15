@@ -150,6 +150,14 @@ impl ComputerStore {
         )
     }
 
+    pub fn set_settings(&mut self, name: &str, settings: &str) -> Result<(), ComputerStoreError> {
+        self.update(
+            name,
+            "UPDATE computers SET settings = ?2 WHERE name = ?1",
+            settings,
+        )
+    }
+
     pub fn remove(&mut self, name: &str) -> Result<(), ComputerStoreError> {
         let removed = self
             .database
@@ -237,6 +245,7 @@ mod tests {
     const NAME: &str = "web-test";
     const IMAGE: &str = "ghcr.io/caudra/computer-desktop-ubuntu:latest";
     const SETTINGS: &str = r#"{"cpus":2}"#;
+    const NEW_SETTINGS: &str = r#"{"cpus":4}"#;
     const CREATED: u64 = 1_000;
     const LATER: u64 = 5_000;
     const DESKTOP_PORT: u16 = 40_123;
@@ -277,17 +286,19 @@ mod tests {
     }
 
     #[test]
-    fn touching_never_moves_last_use_back_and_ports_and_digests_are_kept() {
+    fn touching_never_moves_last_use_back_and_ports_digests_and_settings_are_kept() {
         let (_temp, mut store) = fixture();
         store.insert(&record(NAME)).unwrap();
         store.touch(NAME, LATER).unwrap();
         store.touch(NAME, CREATED).unwrap();
         store.set_desktop_port(NAME, Some(DESKTOP_PORT)).unwrap();
         store.set_image_digest(NAME, "sha256:abc").unwrap();
+        store.set_settings(NAME, NEW_SETTINGS).unwrap();
         let stored = store.get(NAME).unwrap().unwrap();
         assert_eq!(stored.used_ms, LATER);
         assert_eq!(stored.desktop_port, Some(DESKTOP_PORT));
         assert_eq!(stored.image_digest.as_deref(), Some("sha256:abc"));
+        assert_eq!(stored.settings, NEW_SETTINGS);
     }
 
     #[test]
