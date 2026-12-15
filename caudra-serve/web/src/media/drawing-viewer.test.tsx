@@ -514,6 +514,26 @@ test("an empty worktree drawing opens in the editor", async () => {
   expect(editor().initialData.elements).toEqual([])
 })
 
+const editorContainer = () => document.querySelector('[data-testid="excalidraw"]')
+
+test("the editor takes focus as it opens", async () => {
+  mount(FILE_ITEM, snapshot(drawing([BOX])))
+  await settled(() => editorContainer() !== null)
+
+  expect(document.activeElement === editorContainer()).toBe(true)
+})
+
+test("an editor that opens while a dialog holds focus, as Present's go-to box over a loading editor does, leaves focus where the person types", async () => {
+  const box = document.body.appendChild(document.createElement("div"))
+  box.setAttribute("role", "dialog")
+  const typing = box.appendChild(document.createElement("input"))
+  typing.focus()
+  mount(FILE_ITEM, snapshot(drawing([BOX])))
+  await settled(() => editorContainer() !== null)
+
+  expect(document.activeElement === typing).toBe(true)
+})
+
 test("the editor opens the file's scene with no way to open, export, share, embed the web, or reach a library, and the image tool kept", async () => {
   await editing()
   const props = editor()

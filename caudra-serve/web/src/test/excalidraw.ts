@@ -1,5 +1,5 @@
 import { mock } from "bun:test"
-import { createElement, type ReactNode } from "react"
+import { createElement, useLayoutEffect, useRef, type ReactNode } from "react"
 
 import { imageSize } from "@/drawing/image-size"
 
@@ -50,6 +50,7 @@ type Restore = { ids: string[]; options: unknown }
 export type EditorProps = Record<string, unknown> & {
   initialData: { elements: readonly Element[]; appState: Record<string, unknown>; files: Record<string, unknown>; scrollToContent?: boolean }
   onChange: (elements: readonly Element[], appState: Record<string, unknown>, files: Record<string, unknown>) => void
+  onMount?: (payload: { container: HTMLDivElement | null }) => void
   children?: ReactNode
 }
 
@@ -159,7 +160,8 @@ const FILED_STATE = ["viewBackgroundColor", "gridSize", "gridStep", "gridModeEna
  * size; a text measures `GLYPH_WIDTH` for each character of its longest line, and
  * its lines at its font size and line height; it must have loaded its fonts first, which load at once, unless it is in the local Helvetica; and a picture loads its images,
  * is recorded, and starts with the same bytes. The editor records the props it draws with, which
- * `shownDrawings.editor` holds, and draws its children; an element made anew is one version on;
+ * `shownDrawings.editor` holds, draws its children, and as it mounts focuses its container when
+ * `autoFocus` is set, then hands the container to `onMount`, as the pinned version does; an element made anew is one version on;
  * reconcile keeps each remote element in its order, or the local one the pinned version rule keeps,
  * then the local elements the remote lacks; and a file is the elements and the filed state as JSON. */
 void mock.module("@excalidraw/excalidraw", () => ({
@@ -188,7 +190,12 @@ void mock.module("@excalidraw/excalidraw", () => ({
   },
   Excalidraw: (props: EditorProps) => {
     shownDrawings.editor = props
-    return createElement("div", { "data-testid": "excalidraw" }, props.children)
+    const container = useRef<HTMLDivElement>(null)
+    useLayoutEffect(() => {
+      if (props.autoFocus) container.current?.focus()
+      props.onMount?.({ container: container.current })
+    }, [])
+    return createElement("div", { "data-testid": "excalidraw", tabIndex: 0, ref: container }, props.children)
   },
   MainMenu: Object.assign(({ children }: { children?: ReactNode }) => createElement("nav", { "data-testid": "main-menu" }, children), {
     DefaultItems: Object.fromEntries(

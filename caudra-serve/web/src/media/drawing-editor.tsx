@@ -58,6 +58,8 @@ const FNV_OFFSET = 0x811c9dc5
 const FNV_PRIME = 0x01000193
 /** What the person does in the editor that marks a change after it as theirs. */
 const TOUCHES = ["pointerdown", "keydown", "paste"] as const
+/** What holds the keys a person types while it shows, such as Present over the editor. */
+const DIALOG = '[role="dialog"], [role="alertdialog"]'
 
 type Scene = { elements: readonly OrderedExcalidrawElement[]; appState: AppState; files: BinaryFiles }
 /** A version of the drawing the agent wrote, by its hash, its text, the drawing the viewer admitted
@@ -76,6 +78,14 @@ type LockedDownApi = ExcalidrawImperativeAPI & {
 window.EXCALIDRAW_EXPORT_SOURCE = FILE_SOURCE
 window.EXCALIDRAW_LINK_HREF = (link) => linkable(link) ?? undefined
 const refuseEmbeds = () => false
+
+/** Focuses the editor's `container` as it opens, unless focus is in a dialog outside the editor,
+ * which keeps what the person types there while the editor loads behind it. */
+function takeFocus({ container }: { container: HTMLElement | null }) {
+  const holder = document.activeElement?.closest(DIALOG)
+  if (container === null || (holder && !holder.contains(container))) return
+  container.focus()
+}
 
 /** Excalidraw on the drawing `drawing`, as the viewer admitted it, whose changes `saver` saves, with
  * every way to open, export or share a drawing, embed the web, or reach a library taken out. Links
@@ -303,7 +313,7 @@ export default function DrawingEditor({
         initialData={initialData}
         name={title}
         theme={theme}
-        autoFocus
+        onMount={takeFocus}
         viewModeEnabled={locked || undefined}
         aiEnabled={false}
         UIOptions={UI_OPTIONS}
