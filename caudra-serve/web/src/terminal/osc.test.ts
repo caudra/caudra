@@ -51,15 +51,15 @@ test.each([
 })
 
 test.each([
-  [`c;${base64(COPIED)}`, COPIED],
-  [`;${base64(COPIED)}`, COPIED],
-  ["c;?", null],
-  ["c;", null],
-  ["c;not base64!", null],
-  [`c;${base64("a".repeat(MAX_CLIPBOARD_BYTES + 3))}`, null],
-  [`c;${btoa("\xff\xfe")}`, null],
-  ["no targets", null],
-])("OSC 52 %p copies %p, and a query copies nothing", (data, text) => {
+  ["text for the clipboard", `c;${base64(COPIED)}`, COPIED],
+  ["text with no target", `;${base64(COPIED)}`, COPIED],
+  ["a query", "c;?", null],
+  ["no data", "c;", null],
+  ["data that is not base64", "c;not base64!", null],
+  ["data past the clipboard limit", `c;${base64("a".repeat(MAX_CLIPBOARD_BYTES + 3))}`, null],
+  ["data that is not UTF-8", `c;${btoa("\xff\xfe")}`, null],
+  ["no targets", "no targets", null],
+])("OSC 52 with %s copies what it carries, and a query copies nothing", (_label, data, text) => {
   expect(parseClipboard(data)).toBe(text)
 })
 

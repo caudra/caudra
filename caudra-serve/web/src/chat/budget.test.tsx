@@ -285,11 +285,11 @@ describe("one-line summaries", () => {
   })
 
   test.each([
-    [null, UNTITLED_SESSION],
-    ["", UNTITLED_SESSION],
-    ["Explain the build", "Explain the build"],
-    [huge, `${"c".repeat(SUMMARY_CHARS)}…`],
-  ])("the header names a session titled %p as %p", (title, shown) => {
+    ["null", null, UNTITLED_SESSION],
+    ["empty", "", UNTITLED_SESSION],
+    ["short", "Explain the build", "Explain the build"],
+    ["huge", huge, `${"c".repeat(SUMMARY_CHARS)}…`],
+  ])("the header names a session with a %s title", (_label, title, shown) => {
     expect(sessionTitle({ title })).toBe(shown)
   })
 })
