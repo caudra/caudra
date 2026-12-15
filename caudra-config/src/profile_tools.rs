@@ -40,7 +40,7 @@ pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
     ),
     (
         ToolPolicyGroup::Execution,
-        &["shell", "execution_environment"],
+        &["shell", "execution_environment", "computer"],
     ),
     (ToolPolicyGroup::Delegation, &["task", "task_control"]),
     (

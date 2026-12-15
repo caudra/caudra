@@ -553,6 +553,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "browser",
     "code",
     "commission",
+    "computer",
     "docs",
     "drawing",
     "graph",
@@ -611,6 +612,7 @@ pub const CODE_TOOL_NAME: &str = "code";
 /// same as when the model called them.
 pub const CODE_HOSTED_TOOLS: &[&str] = &[
     "browser",
+    "computer",
     "html_render",
     "image_generate",
     "sheet",
@@ -3243,6 +3245,7 @@ impl ToolOutputLines {
                 "batch",
                 "browser",
                 "commission",
+                "computer",
                 "execution_environment",
                 "html_render",
                 "list_sessions",

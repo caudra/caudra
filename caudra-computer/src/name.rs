@@ -4,7 +4,7 @@ use thiserror::Error;
 
 pub const MAX_NAME_CHARS: usize = 63;
 /// Paths of the web API's computer routes that sit where a computer's name would.
-pub const RESERVED_NAMES: [&str; 2] = ["images", "runtime"];
+pub const RESERVED_NAMES: [&str; 3] = ["images", "runtime", "agent"];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NameError {
@@ -73,6 +73,7 @@ mod tests {
     #[test_case("wéb", NameError::Character('é'); "non_ascii")]
     #[test_case(RESERVED_NAMES[0], NameError::Reserved(RESERVED_NAMES[0]); "images_route")]
     #[test_case(RESERVED_NAMES[1], NameError::Reserved(RESERVED_NAMES[1]); "runtime_route")]
+    #[test_case(RESERVED_NAMES[2], NameError::Reserved(RESERVED_NAMES[2]); "agent_route")]
     fn bad_names_are_refused(name: &str, expected: NameError) {
         assert_eq!(validate(name), Err(expected));
     }

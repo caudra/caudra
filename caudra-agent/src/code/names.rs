@@ -21,6 +21,7 @@ pub const DOCS_MODULE: &str = "docs";
 pub const HOST_MODULE: &str = "host";
 pub const HOOK_MODULE: &str = "hooks";
 pub const BROWSER_MODULE: &str = "browser";
+pub const COMPUTER_MODULE: &str = "computer";
 pub const APPS_MODULE: &str = "apps";
 pub const INTEGRATIONS_MODULE: &str = "integrations";
 pub const SEARCH_HELPER: &str = "search";

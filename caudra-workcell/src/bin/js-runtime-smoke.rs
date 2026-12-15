@@ -13,5 +13,6 @@ fn main() -> ExitCode {
     js_runtime::production_host_runs_mcp_snippets_with_the_embedded_runtime();
     js_runtime::production_host_computes_a_sheet_through_the_code_tool();
     js_runtime::production_host_draws_through_the_code_tool();
+    js_runtime::production_host_runs_a_command_in_a_computer_through_the_code_tool();
     ExitCode::SUCCESS
 }

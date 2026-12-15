@@ -1,5 +1,5 @@
 //! Modules backed by a registered tool: `image`, `render`, `sheet`, `drawing`, `graph`, `typst`,
-//! `pdf`, `docs`, `host` and `browser`.
+//! `pdf`, `docs`, `host`, `browser` and `computer`.
 //! A member call becomes that tool's input, and the gateway runs it through tool dispatch, so the
 //! tool keeps its own permission rules, mode checks, change records, ledger name and card.
 
@@ -8,13 +8,15 @@ use serde_json::{Map, Value, json};
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
 use super::names::{
-    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE, IMAGE_MODULE,
-    PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
+    BROWSER_MODULE, COMPUTER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE,
+    IMAGE_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
-use crate::tools::native::{browser, docs, drawing, graph, html_render, pdf, sheet, typst};
+use crate::tools::native::{
+    browser, computer, docs, drawing, graph, html_render, pdf, sheet, typst,
+};
 use crate::tools::{EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext};
 use crate::types::ToolOutput;
 
@@ -2865,6 +2867,233 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
     }],
 };
 
+static COMPUTER: ToolBacking = ToolBacking {
+    doc: &COMPUTER_DOC,
+    tool: computer::NAME,
+    methods: &[
+        action("images"),
+        action("list"),
+        action("create"),
+        action("get"),
+        action("start"),
+        action("stop"),
+        action("remove"),
+        action("exec"),
+        action("read"),
+        action("write"),
+        action("upload"),
+        action("download"),
+        action("terminal"),
+        action("send"),
+        action("screen"),
+        action("since"),
+        action("resize"),
+    ],
+};
+
+const COMPUTER_NAME: Param = Param::required(NAME_PARAM, Type::Str, "The computer's name.");
+const GUEST_PATH: Param = Param::required(PATH_FIELD, Type::Str, "A file path in the computer.");
+const LOCAL_FILE: Param = Param::required(
+    "local",
+    Type::Str,
+    "A file on this machine, relative to the project unless absolute.",
+);
+const TERMINAL_ID: Param = Param::required("terminal", Type::Int, "A terminal id from `terminal`.");
+
+pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
+    cues: &["computer", "sandbox", "virtual machine", "linux box"],
+    namespace: COMPUTER_MODULE,
+    summary: "`computer`: Linux computers in microVMs that `caudra serve` runs; sandboxes, running commands, files, terminals",
+    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, always asks the user. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`.\n\
+Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await computer.exec(\"box\", \"uname -a\")` and `run.output`.",
+    members: &[
+        MemberDoc {
+            name: "images",
+            params: &[],
+            returns: Type::List(&Type::Dict),
+            replay_safe: true,
+            read_first: false,
+            page: "Returns the images a computer may boot from, each `{ id, ref, title, description, desktop }`.",
+        },
+        MemberDoc {
+            name: "list",
+            params: &[],
+            returns: Type::List(&Type::Dict),
+            replay_safe: true,
+            read_first: false,
+            page: "Returns every computer, each `{ name, image, state, cpus, memory_mib, disk_gib, network, created_by }`. `state` is `running`, `stopped` or `missing`.",
+        },
+        MemberDoc {
+            name: "create",
+            params: &[
+                COMPUTER_NAME,
+                Param::required("image", Type::Str, "An image id from `images`, or an OCI reference."),
+                Param::optional("cpus", Type::Int, Fallback::Null, "Virtual CPUs."),
+                Param::optional("memory_mib", Type::Int, Fallback::Null, "Memory in MiB."),
+                Param::optional("disk_gib", Type::Int, Fallback::Null, "Disk in GiB."),
+                Param::optional(
+                    "network",
+                    Type::OneOf(&["public", "none"]),
+                    Fallback::Null,
+                    "`none` cuts the computer off the network.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Creates and boots a computer, after the user agrees. Returns it as `list` does. A name is lowercase letters, digits and dashes.",
+        },
+        MemberDoc {
+            name: "get",
+            params: &[COMPUTER_NAME],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns the computer as `list` does.",
+        },
+        MemberDoc {
+            name: "start",
+            params: &[COMPUTER_NAME],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Boots a stopped computer, after the user agrees. Returns it as `list` does.",
+        },
+        MemberDoc {
+            name: "stop",
+            params: &[COMPUTER_NAME],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Shuts a computer down, after the user agrees. Its disk stays. Returns it as `list` does.",
+        },
+        MemberDoc {
+            name: "remove",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional("stop", Type::Bool, Fallback::Null, "Stop it first if it runs."),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Deletes a computer and its disk, after the user agrees. A running one is refused unless `stop` is set. Returns `{ removed }`.",
+        },
+        MemberDoc {
+            name: "exec",
+            params: &[
+                COMPUTER_NAME,
+                Param::required("command", Type::Str, "A shell command."),
+                Param::optional("cwd", Type::Str, Fallback::Null, "The directory it runs in."),
+                Param::optional("env", Type::Dict, Fallback::Null, "Environment variables, names to strings."),
+                Param::optional(
+                    "timeout_sec",
+                    Type::Int,
+                    Fallback::Null,
+                    "Seconds before it is stopped: 120 by default, at most 600.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Runs `command` with `sh -c` in a running computer and waits for it to end. Returns `{ exit_code, timed_out, output, output_id }`. `output` is stdout and stderr, filtered as `shell` filters its own. A command that fails still returns, with its `exit_code`. One that runs out of time throws with what it printed. When filtering or the size limit left something out, `output_id` names the full output, which `tool_output` reads.",
+        },
+        MemberDoc {
+            name: "read",
+            params: &[COMPUTER_NAME, GUEST_PATH],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ path, text }` of a UTF-8 file up to 16 MiB. Use `download` for any other file.",
+        },
+        MemberDoc {
+            name: "write",
+            params: &[
+                COMPUTER_NAME,
+                GUEST_PATH,
+                Param::required(TEXT_FIELD, Type::Str, "The file's text."),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Writes `text` to a file, replacing it. Returns `{ path, bytes }`.",
+        },
+        MemberDoc {
+            name: "upload",
+            params: &[COMPUTER_NAME, LOCAL_FILE, GUEST_PATH],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Copies `local` into the computer at `path`, after the user agrees, up to 16 MiB. Returns `{ path, bytes }`.",
+        },
+        MemberDoc {
+            name: "download",
+            params: &[COMPUTER_NAME, GUEST_PATH, LOCAL_FILE],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Copies the computer's file at `path` to `local`, up to 16 MiB. Returns `{ path, bytes }`, where `path` is the file written.",
+        },
+        MemberDoc {
+            name: "terminal",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional(
+                    "terminal",
+                    Type::Int,
+                    Fallback::Null,
+                    "A terminal already open in the computer, to use instead of opening one.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Opens a login shell in a running computer, which the user can watch on the Computers page. Returns `{ terminal, cols, rows }`; pass `terminal` to `send`, `since`, `screen` and `resize`.",
+        },
+        MemberDoc {
+            name: "send",
+            params: &[
+                TERMINAL_ID,
+                Param::required("keys", Type::Str, "What to type, with `\\r` for Enter and `\\u0003` for Ctrl-C."),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Types `keys` into the terminal, up to 64 KiB. Returns `{ bytes }`. Read what it printed with `since`.",
+        },
+        MemberDoc {
+            name: "screen",
+            params: &[TERMINAL_ID],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ text, cols, rows, exited }`: the screen as it shows now, one line per row. Suits full-screen programs such as `top` or an editor.",
+        },
+        MemberDoc {
+            name: "since",
+            params: &[
+                TERMINAL_ID,
+                Param::optional("cursor", Type::Int, Fallback::Null, "The `cursor` the last `since` returned."),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Returns `{ text, cursor, from, exited }`: what the terminal printed after `cursor`, or everything it kept, as plain text without colours, with progress bars collapsed, up to 256 KiB. Pass the returned `cursor` to the next call. `from` is later than `cursor` when older output was dropped.",
+        },
+        MemberDoc {
+            name: "resize",
+            params: &[
+                TERMINAL_ID,
+                Param::required("cols", Type::Int, "Columns."),
+                Param::required("rows", Type::Int, "Rows."),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Resizes the terminal. Returns `{ cols, rows }`.",
+        },
+    ],
+};
+
 /// A tool-backed module as one run sees it: the tool's availability is taken when the run starts.
 pub struct ToolModule {
     backing: &'static ToolBacking,
@@ -2917,6 +3146,16 @@ impl ToolModule {
             None => Self::of(ctx, &BROWSER, browser::UNAVAILABLE, true),
             Some(reason) => Self {
                 backing: &BROWSER,
+                unavailable: Some(reason),
+            },
+        }
+    }
+
+    pub fn computer(ctx: &ToolContext) -> Self {
+        match computer::unavailable() {
+            None => Self::of(ctx, &COMPUTER, computer::UNAVAILABLE, true),
+            Some(reason) => Self {
+                backing: &COMPUTER,
                 unavailable: Some(reason),
             },
         }
@@ -3076,6 +3315,7 @@ mod tests {
     #[test_case(&DOCS ; "docs")]
     #[test_case(&HOST ; "host")]
     #[test_case(&BROWSER ; "browser")]
+    #[test_case(&COMPUTER ; "computer")]
     fn every_documented_member_is_a_tool_call(backing: &ToolBacking) {
         let documented: Vec<&str> = backing.doc.member_names().collect();
         let methods: Vec<&str> = backing.methods.iter().map(|method| method.member).collect();

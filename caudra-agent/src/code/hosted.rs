@@ -12,8 +12,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::names::{
-    BROWSER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE, IMAGE_MODULE,
-    MESSAGING_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
+    BROWSER_MODULE, COMPUTER_MODULE, DOCS_MODULE, DRAWING_MODULE, GRAPH_MODULE, HOST_MODULE,
+    IMAGE_MODULE, MESSAGING_MODULE, PDF_MODULE, RENDER_MODULE, SHEET_MODULE, TYPST_MODULE,
 };
 use crate::tools::native::peers::{
     COMMISSION_NAME, LIST_NAME, PUBLISH_NAME, READ_NAME, SEND_NAME, WORK_NAME,
@@ -48,6 +48,7 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         "await host.environment()",
     ),
     ("browser", BROWSER_MODULE, "await browser.<action>(...)"),
+    ("computer", COMPUTER_MODULE, "await computer.<action>(...)"),
     (LIST_NAME, MESSAGING_MODULE, "await messaging.sessions()"),
     (
         SEND_NAME,

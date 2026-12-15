@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bytes::Bytes;
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
@@ -298,6 +299,24 @@ impl Computers {
     ) -> Result<Box<dyn ExecRun>, RegistryError> {
         self.prepare(name, &mut spec.process).await?;
         self.backend.exec(name, &spec).await.map_err(gone(name))
+    }
+
+    pub async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, RegistryError> {
+        self.record(name).await?;
+        self.backend.read_file(name, path).await.map_err(gone(name))
+    }
+
+    pub async fn write_file(
+        &self,
+        name: &str,
+        path: &str,
+        contents: &[u8],
+    ) -> Result<(), RegistryError> {
+        self.record(name).await?;
+        self.backend
+            .write_file(name, path, contents)
+            .await
+            .map_err(gone(name))
     }
 
     /// Starts a terminal job, with the same user defaults as [`Computers::exec`].

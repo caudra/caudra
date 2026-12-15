@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
 use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
-use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
 use caudra_storage::id::{MailTokenId, SessionId, SessionRef};
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
@@ -294,17 +293,19 @@ impl Client {
         .map(drop)
     }
 
-    /// Runs one agent call on the browser of the call's project in the process `record` names,
-    /// dropping the request once `cancelled` resolves, which ends that process's work on it.
-    pub(crate) fn browser(
+    /// Runs one agent call, posted to `path` below the server's own node, in the process
+    /// `record` names, dropping the request once `cancelled` resolves, which ends that process's
+    /// work on it.
+    pub(crate) fn agent_call<R: DeserializeOwned>(
         &self,
         record: &impl Endpoint,
-        call: &AgentCall,
+        path: &str,
+        call: &impl Serialize,
         timeout: Duration,
         cancelled: impl Future<Output = ()>,
-    ) -> Result<AgentReply, ServeError> {
+    ) -> Result<R, ServeError> {
         let body = serde_json::to_vec(call).map_err(failed(record))?;
-        let path = format!("{SELF_PREFIX}{AGENT_PATH}");
+        let path = format!("{SELF_PREFIX}{path}");
         let body = Body::from(body);
         let exchanged = exchange(record, Method::POST, &path, body, MAX_AGENT_REPLY_BYTES);
         let reply = self.runtime.block_on(async {

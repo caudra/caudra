@@ -39,6 +39,7 @@ Every tool the model can call is declared in the request upfront. These built-in
 | Tool | Module call |
 |------|-------------|
 | `browser` | `await browser.<action>(...)` |
+| `computer` | `await computer.<action>(...)` |
 | `html_render` | `await render.html(html, { title })` |
 | `image_generate` | `await image.generate(prompt, out)` |
 | `sheet` | `await sheet.<action>(...)` |

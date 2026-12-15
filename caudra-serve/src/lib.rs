@@ -17,6 +17,7 @@ mod browser;
 mod client;
 pub mod commissions;
 mod compression;
+mod computer_reach;
 #[cfg(target_os = "linux")]
 mod computers;
 #[cfg(not(target_os = "linux"))]
@@ -191,6 +192,7 @@ pub use browser::{
     use_browser_profile,
 };
 pub use caudra_link::{CloseCode, LinkError};
+pub use computer_reach::computer_reach;
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
 pub use connect::{
@@ -594,6 +596,8 @@ pub struct Server {
     triggers: Arc<Triggers>,
     #[cfg(test)]
     state: Weak<AppState>,
+    #[cfg(all(test, target_os = "linux"))]
+    computers: Arc<ComputerService>,
 }
 
 /// Whom a server answers besides loopback and the addresses it listens on:
@@ -905,6 +909,8 @@ impl Server {
         ));
         #[cfg(target_os = "linux")]
         runtime.spawn(Arc::clone(&computers).reconcile());
+        #[cfg(all(test, target_os = "linux"))]
+        let computers_held = Arc::clone(&computers);
         let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
             signals,
@@ -912,7 +918,7 @@ impl Server {
             Arc::clone(&changing),
             cause.clone(),
         ));
-        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::new(NodeState {
+        let node_state = Arc::new(NodeState {
             auth: Arc::clone(&auth),
             stop: stop.clone(),
             sockets: Arc::clone(&sockets),
@@ -943,7 +949,10 @@ impl Server {
             library,
             #[cfg(target_os = "linux")]
             computers: Some(computers),
-        })));
+        });
+        #[cfg(target_os = "linux")]
+        computer_reach::serve_sessions(&node_state, runtime.handle().clone());
+        let own_node: Arc<dyn Node> = Arc::new(LocalNode::new(node_state));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
@@ -1068,7 +1077,14 @@ impl Server {
             triggers: triggers_held,
             #[cfg(test)]
             state: state_held,
+            #[cfg(all(test, target_os = "linux"))]
+            computers: computers_held,
         })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn computers(&self) -> &Arc<ComputerService> {
+        &self.computers
     }
 
     /// What the routes serve from, while the server runs.

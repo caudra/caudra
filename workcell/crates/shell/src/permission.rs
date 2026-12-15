@@ -206,14 +206,7 @@ impl ShellPermissionPolicy {
                 } else {
                     ShellPolicyDecision::deny(AuthorizationError::Opaque.to_string())
                 };
-                (
-                    ShellCommandAnalysis {
-                        scopes: Vec::new(),
-                        opaque: true,
-                    },
-                    Err(error),
-                    decision,
-                )
+                (opaque_analysis(), Err(error), decision)
             }
         }
     }
@@ -244,12 +237,19 @@ impl ShellPermissionPolicy {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn inspect(command: &str) -> ShellCommandAnalysis {
-    analyze(command).unwrap_or_else(|_| ShellCommandAnalysis {
+/// The command scopes `command` runs, read as the shell tool reads it before running it, and
+/// opaque when it cannot be read. `home` is the `HOME` the command will run with, which a leading
+/// `~` names.
+#[must_use]
+pub fn analyze_command(command: &str, home: Option<&str>) -> ShellCommandAnalysis {
+    analyze_with_program(command, home).map_or_else(|_| opaque_analysis(), |(analysis, _)| analysis)
+}
+
+const fn opaque_analysis() -> ShellCommandAnalysis {
+    ShellCommandAnalysis {
         scopes: Vec::new(),
         opaque: true,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -522,7 +522,7 @@ mod tests {
     /// Whether a host could tell that `command` runs `rm`: a scope names it, or the command hides
     /// what it runs.
     fn names_rm(command: &str) -> bool {
-        let analysis = inspect(command);
+        let analysis = analyze_command(command, None);
         analysis.opaque
             || analysis
                 .scopes
@@ -820,5 +820,36 @@ mod tests {
     fn commands_that_hide_nothing_stay_classified(command: &str) {
         let (analysis, _, _) = ShellPermissionPolicy::restricted().prepare(command, None);
         assert!(!analysis.opaque, "{command:?}");
+    }
+
+    #[test_case("cargo build", &["cargo build"]; "one_scope")]
+    #[test_case("cargo build 2>&1 | tail", &["cargo build", "tail"]; "pipeline")]
+    fn the_public_analysis_names_each_scope(command: &str, normalized: &[&str]) {
+        let analysis = analyze_command(command, None);
+        assert!(!analysis.opaque);
+        assert_eq!(
+            analysis
+                .scopes
+                .iter()
+                .map(|scope| scope.normalized.as_str())
+                .collect::<Vec<_>>(),
+            normalized
+        );
+    }
+
+    #[test_case("echo $(whoami)"; "substitution")]
+    #[test_case("echo 'unterminated"; "unparsable")]
+    fn the_public_analysis_is_opaque_when_it_cannot_read_the_command(command: &str) {
+        assert!(analyze_command(command, None).opaque);
+    }
+
+    #[test]
+    fn the_public_analysis_expands_home() {
+        const HOME: &str = "/home/agent";
+        let scope = analyze_command("cat ~/notes", Some(HOME)).scopes.remove(0);
+        assert_eq!(
+            scope.arguments,
+            Some(vec![ShellWord::Literal(format!("{HOME}/notes"))])
+        );
     }
 }

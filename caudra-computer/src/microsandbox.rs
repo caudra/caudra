@@ -119,9 +119,6 @@ impl ComputerBackend for MicrosandboxBackend {
     }
 
     async fn start(&self, name: &str) -> Result<(), BackendError> {
-        if self.info(name).await?.state.is_up() {
-            return Ok(());
-        }
         self.sandboxes
             .start_detached(name)
             .await

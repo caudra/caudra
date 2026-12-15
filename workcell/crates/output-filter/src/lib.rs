@@ -48,6 +48,7 @@ mod pipeline;
 mod progress;
 mod rule;
 mod terminal;
+mod utf8;
 
 pub use compile::{Corpus, Rule, builtin};
 pub use escape::{incomplete_escape_start, strip_escape_sequences};
@@ -55,3 +56,4 @@ pub use pipeline::Filtered;
 pub use progress::collapse_progress_lines;
 pub use rule::RuleTest;
 pub use terminal::{RowRenderer, render_terminal};
+pub use utf8::decode_utf8_prefix;

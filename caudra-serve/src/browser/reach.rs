@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_agent::tools::native::browser::{Answer, BrowserReach};
-use caudra_browser::agent::{AgentCall, AgentReply};
+use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
 use caudra_browser::deck_export::EXPORT_DEADLINE;
 use caudra_browser::discover::{self, Places};
 use caudra_storage::StateDir;
@@ -236,7 +236,9 @@ fn ask(
     unreached: &Unreached,
 ) -> Result<AgentReply, String> {
     Client::new()
-        .and_then(|client| client.browser(record, call, AGENT_CALL_TIMEOUT, cancelled))
+        .and_then(|client| {
+            client.agent_call(record, AGENT_PATH, call, AGENT_CALL_TIMEOUT, cancelled)
+        })
         .map_err(|error| format!("{}: {error}", unreached.unreachable))
 }
 

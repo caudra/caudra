@@ -63,7 +63,9 @@ use crate::peers::{
 use crate::permissions::PermissionRequest;
 use crate::session::{EnvelopeSender, SessionStateChange, WeakEnvelopeSender};
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
-use crate::tools::{TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure};
+use crate::tools::{
+    TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure, humanize_duration,
+};
 
 pub const NO_FILES_FOUND: &str = "No files found";
 pub const IMAGE_NOT_VISIBLE_NOTE: &str =
@@ -205,6 +207,8 @@ const STATE_SUMMARY_FIELD: &str = "summary";
 const TOKEN_SIZED_KINDS: &[&str] = &["webfetch", "websearch", TASK_TOOL_NAME];
 
 const MILLIS_PER_SECOND: u128 = 1_000;
+/// A command that ran at least this long says how long in its status line.
+const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
 const SECONDS_PER_MINUTE: u64 = 60;
 const TALLY_SEPARATOR: &str = " · ";
 const THOUGHT_TITLE_FENCE: &str = "**";
@@ -930,16 +934,43 @@ impl ShellOutput {
             .saturating_add(self.stderr_redraws_collapsed)
     }
 
-    pub fn raw_text(&self) -> String {
-        match (self.stdout.is_empty(), self.stderr.is_empty()) {
-            (false, true) => self.stdout.clone(),
-            (true, false) => self.stderr.clone(),
-            (false, false) => format!(
-                "stdout tail:\n{}\nstderr tail:\n{}",
-                self.stdout, self.stderr
-            ),
-            (true, true) => String::new(),
+    /// `[shell status: …]`: how the command ended, and how long it took once that reaches a
+    /// second.
+    pub fn status_line(&self) -> String {
+        let secs = Duration::from_millis(self.duration_ms).as_secs();
+        let took = humanize_duration(Duration::from_secs(secs));
+        let mut statuses = Vec::new();
+        if self.timed_out {
+            statuses.push(format!("timed out after {took}"));
         }
+        if self.output_limit_exceeded {
+            statuses.push("output limit exceeded".into());
+        }
+        if let Some(exit_code) = self.exit_code {
+            statuses.push(format!("exit code {exit_code}"));
+        } else if let Some(signal) = self.signal {
+            statuses.push(format!("signal {signal}"));
+        } else if statuses.is_empty() {
+            statuses.push("exit unknown".into());
+        }
+        if !self.timed_out && secs >= SHELL_DURATION_SHOWN_FROM_SECS {
+            statuses.push(format!("took {took}"));
+        }
+        format!("[shell status: {}]", statuses.join("; "))
+    }
+
+    pub fn raw_text(&self) -> String {
+        streams_text(&self.stdout, &self.stderr)
+    }
+}
+
+/// A command's two streams as one text, each labelled only when both wrote.
+pub fn streams_text(stdout: &str, stderr: &str) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, true) => stdout.to_owned(),
+        (true, false) => stderr.to_owned(),
+        (false, false) => format!("stdout tail:\n{stdout}\nstderr tail:\n{stderr}"),
+        (true, true) => String::new(),
     }
 }
 
@@ -4967,6 +4998,23 @@ mod tests {
                 filtered_utf8_bytes: 20,
             }),
         }
+    }
+
+    #[test_case(10, false, Some(0) => "[shell status: exit code 0]" ; "a_quick_run_states_no_duration")]
+    #[test_case(192_400, false, Some(0) => "[shell status: exit code 0; took 3m12s]" ; "a_long_run_states_its_duration")]
+    #[test_case(120_000, true, None => "[shell status: timed out after 2m]" ; "a_timeout_states_when_it_was_cut_off")]
+    fn the_status_line_states_how_long_a_command_ran(
+        duration_ms: u64,
+        timed_out: bool,
+        exit_code: Option<i32>,
+    ) -> String {
+        ShellOutput {
+            duration_ms,
+            timed_out,
+            exit_code,
+            ..shell_output()
+        }
+        .status_line()
     }
 
     const EXPECT_UNCLASSIFIED: &str =

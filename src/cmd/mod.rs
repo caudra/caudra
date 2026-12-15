@@ -547,6 +547,9 @@ fn configure_native_tools(config: &Config) {
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
     if let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir()) {
+        caudra_agent::tools::native::computer::install(caudra_serve::computer_reach(
+            storage.clone(),
+        ));
         browser::install(caudra_serve::browser_reach(
             storage,
             agent.browser.executable.clone(),

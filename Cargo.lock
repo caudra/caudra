@@ -1656,6 +1656,7 @@ dependencies = [
  "url",
  "workcell-git",
  "workcell-js-runtime",
+ "workcell-shell",
  "workcell-syntax-runtime",
  "workcell-tool-contract",
  "workcell-web",

@@ -49,7 +49,7 @@ use tracing::warn;
 const MAX_LOCAL_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 /// Tools that read files to send them elsewhere, which the file tools' denials hold but whose
 /// calls no file tool allow covers.
-const FILE_SENDING_TOOLS: &[&str] = &[native::browser::NAME];
+const FILE_SENDING_TOOLS: &[&str] = &[native::browser::NAME, native::computer::NAME];
 const LOCAL_SOURCE_PATH_CHANGED: &str = "local policy source path differs from verified loading";
 const LOCAL_SOURCE_TOO_LARGE: &str = "local policy source exceeds its bound";
 const LOCAL_SOURCE_CHANGED: &str = "local policy source changed since verified loading";

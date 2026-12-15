@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::mpsc,
 };
-use workcell_output_filter::RowRenderer;
+use workcell_output_filter::{RowRenderer, decode_utf8_prefix};
 
 pub(crate) const STREAM_CAPTURE_BYTES: usize = 1_048_576;
 pub(crate) const FALLBACK_PREVIEW_BYTES: usize = 24 * 1024;
@@ -140,7 +140,7 @@ pub(crate) async fn read_stream(
         }
         pending_raw_bytes += count;
         pending_bytes.extend_from_slice(&buffer[..count]);
-        let consumed = decode_available(&pending_bytes, &mut pending_text);
+        let consumed = decode_utf8_prefix(&pending_bytes, &mut pending_text);
         pending_bytes.drain(..consumed);
         if !emit_full_chunks(&mut pending_text, &mut pending_raw_bytes, stream, &sender).await {
             return;
@@ -150,27 +150,6 @@ pub(crate) async fn read_stream(
         pending_text.push_str(&String::from_utf8_lossy(&pending_bytes));
     }
     let _ = emit_remainder(&mut pending_text, &mut pending_raw_bytes, stream, &sender).await;
-}
-
-fn decode_available(bytes: &[u8], text: &mut String) -> usize {
-    // An incomplete suffix stays buffered for the next read; a proven-invalid sequence is replaced
-    // now so later valid bytes continue to make progress.
-    match std::str::from_utf8(bytes) {
-        Ok(decoded) => {
-            text.push_str(decoded);
-            bytes.len()
-        }
-        Err(error) if error.error_len().is_none() => {
-            let valid = error.valid_up_to();
-            text.push_str(std::str::from_utf8(&bytes[..valid]).expect("validated prefix"));
-            valid
-        }
-        Err(error) => {
-            let end = error.valid_up_to() + error.error_len().unwrap_or(1);
-            text.push_str(&String::from_utf8_lossy(&bytes[..end]));
-            end
-        }
-    }
 }
 
 async fn emit_full_chunks(

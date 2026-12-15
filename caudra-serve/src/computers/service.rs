@@ -118,9 +118,11 @@ impl Download {
 }
 
 /// A kernel that only says whether it is installed, which its download sets after
-/// [`FAKE_DOWNLOAD`] without touching the network.
+/// [`FAKE_DOWNLOAD`] without touching the network, and the one in-memory backend the
+/// computers run on once it is.
 #[cfg(debug_assertions)]
 struct FakeKernel {
+    backend: Arc<FakeBackend>,
     installed: AtomicBool,
     #[cfg(test)]
     fails: bool,
@@ -161,6 +163,7 @@ impl ComputerService {
         let fake =
             (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
                 Arc::new(FakeKernel {
+                    backend: Arc::default(),
                     installed: AtomicBool::new(cfg!(test)),
                     #[cfg(test)]
                     fails: false,
@@ -182,6 +185,12 @@ impl ComputerService {
 
     pub(crate) fn config(&self) -> &ComputersConfig {
         &self.config
+    }
+
+    /// The in-memory backend the computers run on, for a test to set what commands print.
+    #[cfg(test)]
+    pub(crate) fn fake_backend(&self) -> Option<&Arc<FakeBackend>> {
+        self.fake.as_ref().map(|fake| &fake.backend)
     }
 
     /// The registry, opened on first use. A kernel that is missing is refused each time until
@@ -206,7 +215,7 @@ impl ComputerService {
         #[cfg(debug_assertions)]
         if let Some(fake) = &self.fake {
             return match fake.installed.load(Ordering::Relaxed) {
-                true => Ok(Arc::new(FakeBackend::new())),
+                true => Ok(Arc::clone(&fake.backend) as Arc<dyn ComputerBackend>),
                 false => Err(ComputerRefusal::RuntimeMissing),
             };
         }
@@ -449,6 +458,7 @@ mod tests {
                 stop.clone(),
             );
             service.fake = Some(Arc::new(FakeKernel {
+                backend: Arc::default(),
                 installed: AtomicBool::new(false),
                 fails,
             }));

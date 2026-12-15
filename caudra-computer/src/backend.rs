@@ -262,7 +262,8 @@ pub trait ComputerBackend: Send + Sync {
     fn kind(&self) -> &'static str;
     /// Creates the computer, pulling its image when needed, and boots it.
     async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError>;
-    /// Boots a stopped computer; one already up stays as it is.
+    /// Boots a stopped computer. The registry calls it only after reading that the computer is
+    /// down.
     async fn start(&self, name: &str) -> Result<(), BackendError>;
     /// Shuts a computer down, keeping its disk; a stopped one stays as it is.
     async fn stop(&self, name: &str) -> Result<(), BackendError>;

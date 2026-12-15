@@ -59,6 +59,7 @@ use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
 use crate::auth::{Auth, Secret};
 use crate::browser::{self, Browsers};
+use crate::computer_reach;
 use crate::console::{self, Look, NodeScreen};
 use crate::devices::Devices;
 use crate::instance::SERVE_DIRECTORY;
@@ -679,6 +680,7 @@ impl LinkedProcess {
         terminals.adopt();
         let cause = StopCause::default();
         if kind == ProcessKind::Headless {
+            computer_reach::serve_no_sessions(stop.clone());
             let _context = runtime.enter();
             let signals = StopSignals::register()?;
             runtime.spawn(hear_stop_requests(

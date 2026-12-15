@@ -115,6 +115,13 @@ impl InputSource {
         self.queued.fetch_max(seq, Ordering::SeqCst) < seq
     }
 
+    /// The number of an input that follows every one queued before, for a source that never
+    /// resends, which counts as queued from now.
+    #[cfg(target_os = "linux")]
+    pub(super) fn next(&self) -> u64 {
+        self.queued.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
     #[cfg(unix)]
     pub(super) fn client(&self) -> &str {
         &self.client

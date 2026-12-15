@@ -4,6 +4,7 @@
 //! `{error, reason}`. Each change and each terminal start runs in a task of its own, which a
 //! dropped request does not cancel.
 
+mod agent;
 mod service;
 mod unavailable;
 
@@ -14,6 +15,8 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use base64::DecodeError;
+use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
 use caudra_computer::microsandbox::OpenError;
@@ -33,6 +36,7 @@ use crate::auth::Principal;
 use crate::node::NodeState;
 use crate::terminal::{TerminalInfo, TerminalRefusal};
 
+pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
 pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
 pub(crate) use unavailable::COMPUTERS_PATH;
@@ -108,6 +112,14 @@ pub(crate) enum ComputerRefusal {
     Terminal(#[from] TerminalRefusal),
     #[error("a computer task stopped: {0}")]
     Task(#[from] JoinError),
+    #[error("{path} is {bytes} bytes, more than the {MAX_FILE_BYTES} a file may be")]
+    TooLarge { path: String, bytes: usize },
+    #[error("{0} is not UTF-8 text; use download for it")]
+    NotText(String),
+    #[error("the data to upload is not base64: {0}")]
+    NotBase64(#[from] DecodeError),
+    #[error("terminal {terminal} runs in computer {computer}")]
+    OtherComputer { terminal: u64, computer: String },
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -145,6 +157,9 @@ impl ComputerRefusal {
                 (StatusCode::NOT_FOUND, REASON_NOT_FOUND)
             }
             Self::Terminal(refusal) => (refusal.status(), terminal_reason(refusal)),
+            Self::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, REASON_INVALID),
+            Self::NotText(_) | Self::NotBase64(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
+            Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
             Self::Open(_)
             | Self::Home(_)
             | Self::Kernel(_)
@@ -352,13 +367,20 @@ async fn create(
         project: body.project,
         created_by: USER_CREATOR.to_owned(),
     };
-    let created = service(&state)?
-        .mutate(|computers| async move { Ok(computers.create(request).await?) })
-        .await?;
+    let created = created(service(&state)?, request).await?;
     Ok((
         StatusCode::CREATED,
         Json(ComputerView::from(&created)).into_response(),
     ))
+}
+
+async fn created(
+    service: &Arc<ComputerService>,
+    request: CreateRequest,
+) -> Result<Computer, ComputerRefusal> {
+    service
+        .mutate(|computers| async move { Ok(computers.create(request).await?) })
+        .await
 }
 
 async fn computer(
@@ -373,26 +395,40 @@ async fn start(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = service(&state)?
+    let computer = started(service(&state)?, name).await?;
+    Ok(Json(ComputerView::from(&computer)).into_response())
+}
+
+async fn started(
+    service: &Arc<ComputerService>,
+    name: String,
+) -> Result<Computer, ComputerRefusal> {
+    service
         .mutate(|computers| async move {
             computers.start(&name).await?;
             Ok(computers.get(&name).await?)
         })
-        .await?;
-    Ok(Json(ComputerView::from(&computer)).into_response())
+        .await
 }
 
 async fn stop(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = service(&state)?
+    let computer = stopped(service(&state)?, name).await?;
+    Ok(Json(ComputerView::from(&computer)).into_response())
+}
+
+async fn stopped(
+    service: &Arc<ComputerService>,
+    name: String,
+) -> Result<Computer, ComputerRefusal> {
+    service
         .mutate(|computers| async move {
             computers.stop(&name).await?;
             Ok(computers.get(&name).await?)
         })
-        .await?;
-    Ok(Json(ComputerView::from(&computer)).into_response())
+        .await
 }
 
 /// Removes a computer and its disk.
@@ -431,7 +467,11 @@ async fn logs(
 /// Output as a terminal would leave it on screen, without colours, cursor moves or other
 /// control characters a page would show as garbage.
 fn plain_text(output: &[u8]) -> String {
-    let (rendered, _) = render_terminal(&String::from_utf8_lossy(output));
+    plain(&String::from_utf8_lossy(output))
+}
+
+fn plain(output: &str) -> String {
+    let (rendered, _) = render_terminal(output);
     let (stripped, _) = strip_escape_sequences(&rendered);
     stripped
         .chars()
@@ -487,7 +527,11 @@ async fn open_terminal(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<TerminalInfo>), ComputerRefusal> {
-    let info = tokio::spawn(async move {
+    Ok((StatusCode::CREATED, Json(terminal_in(state, name).await?)))
+}
+
+async fn terminal_in(state: Arc<NodeState>, name: String) -> Result<TerminalInfo, ComputerRefusal> {
+    tokio::spawn(async move {
         let computers = service(&state)?.computers().await?;
         let computer = computers.get(&name).await?;
         let cwd = computer
@@ -501,8 +545,7 @@ async fn open_terminal(
             })
             .await
     })
-    .await??;
-    Ok((StatusCode::CREATED, Json(info)))
+    .await?
 }
 
 #[cfg(test)]

@@ -141,11 +141,7 @@ pub(crate) async fn limit_named(
     }
 
     let producer = producer.unwrap_or(&done.tool);
-    let label = if producer.is_empty() || producer == "unknown" {
-        OUTPUT_LABEL.to_owned()
-    } else {
-        format!("{OUTPUT_LABEL}-{producer}")
-    };
+    let label = output_label(producer);
     let output_ref = if pre_persisted && done.output.instructions().is_some() {
         let output_ref = persist(ctx, full_model_output, label).await;
         if output_ref.is_some() {
@@ -319,7 +315,19 @@ fn effective_limits(
     }
 }
 
-async fn persist(ctx: &ToolContext, text: String, label: String) -> Option<ToolOutputRef> {
+/// The label a saved output of `producer` carries, which its id starts with.
+pub(crate) fn output_label(producer: &str) -> String {
+    match producer {
+        "" | "unknown" => OUTPUT_LABEL.to_owned(),
+        producer => format!("{OUTPUT_LABEL}-{producer}"),
+    }
+}
+
+pub(crate) async fn persist(
+    ctx: &ToolContext,
+    text: String,
+    label: String,
+) -> Option<ToolOutputRef> {
     let (Some(session_id), Some(store)) = (&ctx.session_id, &ctx.tool_output_store) else {
         return None;
     };

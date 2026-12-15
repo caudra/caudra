@@ -585,7 +585,10 @@ fn services(state: Arc<NodeState>) -> Router {
             browser::unless_served_elsewhere,
         ))
     };
-    let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
+    let command_line = browser::command_line_routes();
+    #[cfg(target_os = "linux")]
+    let command_line = command_line.merge(computers::command_line_routes());
+    let command_line = command_line.route_layer(middleware::from_fn(require_cli));
     let terminals = Router::new()
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))

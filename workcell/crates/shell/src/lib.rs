@@ -20,7 +20,7 @@ mod workdir;
 pub use capture::{CapturedOutput, OutputCapture, OutputFilter};
 pub use catalog::{TOOL_NAME, specs};
 pub use group::{ShellBuildError, ShellEnvironment, ShellPreparationError, ShellToolGroup};
-pub use permission::ShellPermissionPolicy;
+pub use permission::{ShellPermissionPolicy, analyze_command};
 // These limits are public because hosts may need to describe the same contract.
 pub use progress::ShellProgressSink;
 pub use types::{

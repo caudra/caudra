@@ -73,6 +73,10 @@ use crate::removals::{Working, judged};
 use crate::roots::Roots;
 
 mod acks;
+#[cfg(target_os = "linux")]
+mod agent;
+#[cfg(target_os = "linux")]
+pub(crate) use agent::Printed;
 mod boundary;
 #[cfg(target_os = "linux")]
 mod computer;
@@ -283,6 +287,15 @@ pub(crate) enum TerminalRefusal {
     LeftRunning,
     #[error("the terminal did not resize: {0}")]
     Resize(Box<dyn Error + Send + Sync>),
+    #[cfg(target_os = "linux")]
+    #[error("terminal {} runs on this machine, not inside a computer", .0.0)]
+    NotInComputer(TerminalId),
+    #[cfg(target_os = "linux")]
+    #[error("terminal {} closed", .0.0)]
+    Closed(TerminalId),
+    #[cfg(target_os = "linux")]
+    #[error("keys are limited to {MAX_INPUT_BYTES} bytes at once")]
+    InputTooLarge,
     #[error("terminal task: {0}")]
     Task(#[from] JoinError),
 }
@@ -300,6 +313,12 @@ impl TerminalRefusal {
             | Self::BadSession(_)
             | Self::CommandAndResume => StatusCode::BAD_REQUEST,
             Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
+            #[cfg(target_os = "linux")]
+            Self::NotInComputer(_) => StatusCode::FORBIDDEN,
+            #[cfg(target_os = "linux")]
+            Self::Closed(_) => StatusCode::CONFLICT,
+            #[cfg(target_os = "linux")]
+            Self::InputTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
             Self::Unknown(_) => StatusCode::NOT_FOUND,
             Self::Starting(_) | Self::BeingRemoved(_) => StatusCode::CONFLICT,

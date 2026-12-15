@@ -270,7 +270,7 @@ mod tests {
         exit_code: Option<i32>,
         enabled: bool,
     ) -> String {
-        let analysis = crate::permission::inspect(command);
+        let analysis = crate::permission::analyze_command(command, None);
         let mut capture = OutputCapture::default();
         capture.push(ShellStream::Stdout, stdout);
         capture.push(ShellStream::Stderr, stderr);
@@ -348,7 +348,7 @@ mod tests {
     #[test_case(true; "filtered")]
     #[test_case(false; "filter_off")]
     fn output_so_far_is_reduced_like_the_final_result(enabled: bool) {
-        let analysis = crate::permission::inspect("make build");
+        let analysis = crate::permission::analyze_command("make build", None);
         let reduced = OutputFilter::for_command(&analysis, enabled).apply(MAKE_OUTPUT);
         assert_eq!(
             !reduced.contains("Entering directory"),
