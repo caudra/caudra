@@ -10,6 +10,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use caudra_agent::StoredSession;
@@ -17,6 +18,7 @@ use caudra_agent::peers::NO_HUB;
 use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START};
 use caudra_config::CODE_TOOL_NAME;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, INIT_LUA_FILE};
+use caudra_providers::manifest::ManifestRegistry;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Value, json};
@@ -50,7 +52,7 @@ const CONFIG_HOME: &str = "config";
 const STATE_HOME: &str = "state";
 const WORK_DIR: &str = "work";
 const CASSETTE: &str = "cassette.json";
-const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
+const PROVIDER: &str = "anthropic";
 /// The lane a request that offers tools is answered from.
 const WITH_TOOLS: &str = " with tools";
 const UNKNOWN_TOOL: &str = "no_such_tool";
@@ -85,9 +87,22 @@ const FULL_CONTEXT: u64 = 4_000_000;
 const RESULT: &str = "result";
 const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its failure before it stores the turn, so the turn keeps its length";
 
+/// A chat model the catalog prices cache reads for, so a compaction repeats the chat request on
+/// the tools lane. Found rather than named, so a pin that retires one model picks another.
+static MODEL_SPEC: LazyLock<String> = LazyLock::new(|| {
+    let entry = ManifestRegistry::get(PROVIDER)
+        .and_then(|manifest| {
+            manifest
+                .listed_models()
+                .find(|entry| !entry.small && entry.pricing.cache_read > 0.0)
+        })
+        .expect("the catalog lists a chat model that reads its cache");
+    format!("{PROVIDER}/{}", entry.prefixes[0])
+});
+
 fn answer(content: Value, stop_reason: &str) -> Value {
     json!({
-        "lane": format!("{MODEL_SPEC}{WITH_TOOLS}"),
+        "lane": format!("{}{WITH_TOOLS}", *MODEL_SPEC),
         "message": {"role": "assistant", "content": content},
         "usage": {
             "input_tokens": REQUEST_TOKENS,
@@ -107,7 +122,7 @@ fn calling(tool: &str, input: Value) -> Value {
 }
 
 fn write_cassette(home: &Path, answers: &[Value]) {
-    let cassette = json!({"model": MODEL_SPEC, "answers": answers});
+    let cassette = json!({"model": *MODEL_SPEC, "answers": answers});
     fs::write(home.join(CASSETTE), cassette.to_string()).expect("cassette");
 }
 
@@ -146,7 +161,7 @@ fn print_run(home: &Path, format: &str, flags: &[&str]) -> Output {
         .args([
             "-p",
             "-m",
-            MODEL_SPEC,
+            MODEL_SPEC.as_str(),
             "--output-format",
             format,
             "--prompt",

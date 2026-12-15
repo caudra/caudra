@@ -180,6 +180,8 @@ use caudra_lua::{
     BuiltinAction, FloatConfig, HintReader, KeymapReader, LuaCommandInfo, LuaCommandReader,
 };
 
+use caudra_providers::manifest::ManifestRegistry;
+
 use caudra_providers::model_registry::{self, Binding};
 
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -496,6 +498,10 @@ const FIRST_TURN_PROMPT: &str = "the turn that earns a row";
 
 const SONNET_SPEC: &str = "anthropic/claude-sonnet-4-5";
 
+const ANTHROPIC_PROVIDER: &str = "anthropic";
+
+const OPENAI_PROVIDER: &str = "openai";
+
 const GOAL_CONDITION: &str = "all focused tests pass";
 
 const QUEUED_PROMPT: &str = "queued after the reopen";
@@ -537,6 +543,17 @@ const CHAT_CONTEXT_WINDOW: u32 = 128_000;
 
 fn set_zone(app: &mut App, zone: SelectionZone, area: Rect) {
     app.zones.push(SelectableZone { area, zone });
+}
+
+/// A model `slug` lists with or without a fast tier, found in the bundled
+/// catalog rather than named, so a pin that moves one model's tier picks another.
+fn listed_spec(slug: &str, fast: bool) -> String {
+    let entry = ManifestRegistry::get(slug)
+        .unwrap()
+        .listed_models()
+        .find(|entry| entry.pricing.fast.is_some() == fast)
+        .unwrap();
+    format!("{slug}/{}", entry.prefixes[0])
 }
 
 fn build_app(dir: StateDir, writer: Arc<SessionWriter>) -> App {

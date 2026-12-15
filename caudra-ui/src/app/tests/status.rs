@@ -1029,11 +1029,11 @@ fn any_other_key_dismisses_the_flash() {
     assert!(!app.thinking_picker.is_visible(), "{FLASH_STOLE_KEYS}");
 }
 
-#[test_case(SONNET_SPEC ; "anthropic_model_without_a_fast_tier")]
-#[test_case("openai/gpt-5.5" ; "openai_model_without_a_fast_tier")]
-fn fast_flashes_error_on_ineligible_model(spec: &str) {
+#[test_case(ANTHROPIC_PROVIDER ; "anthropic_model_without_a_fast_tier")]
+#[test_case(OPENAI_PROVIDER ; "openai_model_without_a_fast_tier")]
+fn fast_flashes_error_on_ineligible_model(slug: &str) {
     let mut app = test_app();
-    app.state.model = caudra_providers::Model::from_spec(spec).unwrap();
+    app.state.model = caudra_providers::Model::from_spec(&listed_spec(slug, false)).unwrap();
 
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);

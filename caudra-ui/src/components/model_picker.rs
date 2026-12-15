@@ -1647,6 +1647,7 @@ mod tests {
     const OPUS_SPEC: &str = "anthropic/claude-opus-4-6-20260101";
     const MISSING_SPEC: &str = "catalog-provider/vendor/model";
     const UNCLASSIFIED_SPEC: &str = "anthropic/claude-nothing-curated";
+    const CURATED_PROVIDER: &str = "anthropic";
     const MODEL_QUERY: &str = "view";
     const BEST_MATCH_SPEC: &str = "anthropic/view";
     const WEAKER_MATCH_SPEC: &str = "zai/xxview";
@@ -2232,8 +2233,9 @@ mod tests {
     /// a row says what it is worth before you bind anything to it.
     #[test]
     fn a_curated_model_shows_its_class() {
+        let curated = Model::curated_default(CURATED_PROVIDER, ModelPurpose::Best).unwrap();
         assert_eq!(
-            parse_model_entry(SONNET_SPEC, &ProvidersConfig::default())
+            parse_model_entry(&curated.spec(), &ProvidersConfig::default())
                 .unwrap()
                 .detail,
             ModelPurpose::Best.label()

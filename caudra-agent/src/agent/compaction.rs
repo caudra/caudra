@@ -1164,6 +1164,7 @@ mod tests {
     const KEPT_PROMPT: &str = "keep this turn";
     const CACHING_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const OTHER_MODEL_SPEC: &str = "anthropic/claude-opus-4-1";
+    const CACHE_READ_RATE: f64 = 0.3;
     const IMAGE_DATA: &str = "aGVsbG8=";
 
     pub(super) struct MockProvider {
@@ -2820,7 +2821,9 @@ mod tests {
     }
 
     fn caching_model() -> Model {
-        Model::from_spec(CACHING_MODEL_SPEC).unwrap()
+        let mut model = Model::from_spec(CACHING_MODEL_SPEC).unwrap();
+        model.pricing.cache_read = CACHE_READ_RATE;
+        model
     }
 
     fn uncached_model() -> Model {

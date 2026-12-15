@@ -3463,7 +3463,7 @@ fn thinking_restored_from_session_meta() {
 fn fast_restored_from_session_meta() {
     let tmp = TempDir::new().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
-    let mut session = AppSession::new("anthropic/claude-opus-4-8", "/tmp/test");
+    let mut session = AppSession::new(&listed_spec(ANTHROPIC_PROVIDER, true), "/tmp/test");
     session.meta.fast = true;
 
     let state = SessionState::from_session(

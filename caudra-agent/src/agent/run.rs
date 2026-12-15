@@ -6770,6 +6770,17 @@ mod tests {
     use crate::{Envelope, QueueItemId, StoredSession};
     use caudra_storage::id::SessionId;
 
+    const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
+    const DEFAULT_MODEL_PRICING: ModelPricing = ModelPricing {
+        input: 3.0,
+        output: 15.0,
+        cache_write: 3.75,
+        cache_read: 0.3,
+        fast: None,
+        tiers: ModelPricing::UNTIERED,
+    };
+    const DEFAULT_MODEL_CONTEXT_WINDOW: u32 = 200_000;
+    const DEFAULT_MODEL_MAX_OUTPUT: u32 = 64_000;
     const AUTH_ERROR_STATUS: u16 = 401;
     const CONNECTION_FAILED: &str = "connection refused";
     const REFRESHED_SYSTEM: &str = "fresh system prefix";
@@ -10055,8 +10066,15 @@ mod tests {
         }
     }
 
+    /// Priced and sized here rather than by the bundled catalog, so retiring
+    /// or repricing the model in a later pin leaves the spend and compaction
+    /// tests standing.
     fn default_model() -> Model {
-        Model::from_spec("anthropic/claude-sonnet-4-5").unwrap()
+        let mut model = Model::from_spec(DEFAULT_MODEL_SPEC).unwrap();
+        model.pricing = DEFAULT_MODEL_PRICING;
+        model.context_window = DEFAULT_MODEL_CONTEXT_WINDOW;
+        model.max_output_tokens = Some(DEFAULT_MODEL_MAX_OUTPUT);
+        model
     }
 
     #[derive(Clone, Copy)]
@@ -10078,9 +10096,9 @@ mod tests {
 
     #[test_case(TestBinding::None, TestBinding::None, PLAN_MODEL_SPEC ; "unbound_inherits_effective_plan")]
     #[test_case(TestBinding::Exact(PROFILE_MODEL_SPEC), TestBinding::None, PROFILE_MODEL_SPEC ; "global_exact_override")]
-    #[test_case(TestBinding::Chat, TestBinding::None, "anthropic/claude-sonnet-4-5" ; "global_same_chat_override")]
+    #[test_case(TestBinding::Chat, TestBinding::None, DEFAULT_MODEL_SPEC ; "global_same_chat_override")]
     #[test_case(TestBinding::Exact(PLAN_MODEL_SPEC), TestBinding::Exact(PROFILE_MODEL_SPEC), PROFILE_MODEL_SPEC ; "profile_exact_override")]
-    #[test_case(TestBinding::Exact(PLAN_MODEL_SPEC), TestBinding::Chat, "anthropic/claude-sonnet-4-5" ; "profile_same_chat_override")]
+    #[test_case(TestBinding::Exact(PLAN_MODEL_SPEC), TestBinding::Chat, DEFAULT_MODEL_SPEC ; "profile_same_chat_override")]
     fn subagent_binding_uses_effective_default_and_selected_chat_anchor(
         global: TestBinding,
         profile: TestBinding,
@@ -10243,7 +10261,12 @@ mod tests {
     fn unchanged_model_revision_preserves_context_and_instances(independent: bool) {
         smol::block_on(async {
             let mut history = History::new(vec![Message::user(GO.into())]);
-            let (mut agent, _) = make_agent(MockProvider::new(vec![]), &mut history);
+            let (mut agent, _) =
+                make_agent_configured(MockProvider::new(vec![]), &mut history, |params| {
+                    let resolved = Model::from_spec(DEFAULT_MODEL_SPEC).unwrap();
+                    params.model = resolved.clone();
+                    params.chat_model = resolved;
+                });
             if independent {
                 agent.chat_model = Arc::new((*agent.model).clone());
                 agent.home_model = Some(Arc::new((*agent.model).clone()));

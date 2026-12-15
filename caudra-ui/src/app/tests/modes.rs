@@ -32,8 +32,6 @@ const VIEW_STATE_KEY: StateKey = StateKey {
 
 const UNKNOWN_VIEW_MODE: &str = "unknown-view";
 
-const OPUS_SPEC: &str = "anthropic/claude-opus-4-8";
-
 const PLAIN_MODEL_SPEC: &str = "ollama/qwen3";
 
 const MAIN_CONTEXT_SPEC: &str = "test/main-context";
@@ -1766,14 +1764,15 @@ fn the_thinking_key_no_longer_toggles_the_plan_form() {
     assert!(app.plan_form.is_visible(), "{PLAN_STOLE_THINKING}");
 }
 
-fn set_opus_model(app: &mut App) {
-    app.state.model = caudra_providers::Model::from_spec(OPUS_SPEC).unwrap();
+fn set_fast_model(app: &mut App) {
+    app.state.model =
+        caudra_providers::Model::from_spec(&listed_spec(ANTHROPIC_PROVIDER, true)).unwrap();
 }
 
 #[test]
 fn fast_toggle_on_off_on_opus() {
     let mut app = test_app();
-    set_opus_model(&mut app);
+    set_fast_model(&mut app);
     assert!(!app.state.fast);
 
     app.execute_command(cmd("/fast"), 0);
@@ -1788,7 +1787,7 @@ fn fast_toggle_on_off_on_opus() {
 #[test]
 fn clicking_the_fast_chip_turns_it_off() {
     let mut app = test_app();
-    set_opus_model(&mut app);
+    set_fast_model(&mut app);
     app.execute_command(cmd("/fast"), 0);
     let hit = status_hit(&mut app, StatusBarHitTarget::Fast);
     app.update(mouse_event(MouseEventKind::Moved, hit.area.x, hit.area.y));
@@ -1824,15 +1823,17 @@ fn model_state_reports_the_model_and_what_it_supports() {
         })
     );
 
-    set_opus_model(&mut app);
+    let fast_spec = listed_spec(ANTHROPIC_PROVIDER, true);
+    let (_, fast_id) = fast_spec.split_once('/').unwrap();
+    app.state.model = caudra_providers::Model::from_spec(&fast_spec).unwrap();
     app.set_thinking("high").unwrap();
     app.set_fast(true).unwrap();
     assert_eq!(
         app.model_state(),
         serde_json::json!({
-            "spec": OPUS_SPEC,
-            "id": "claude-opus-4-8",
-            "provider": "anthropic",
+            "spec": fast_spec,
+            "id": fast_id,
+            "provider": ANTHROPIC_PROVIDER,
             "thinking": "high",
             "fast": true,
             "supports_thinking": true,
@@ -1869,7 +1870,7 @@ fn set_thinking_toggles_on_blank_input() {
 #[test]
 fn fast_turns_off_on_a_model_that_lost_fast_support() {
     let mut app = test_app();
-    set_opus_model(&mut app);
+    set_fast_model(&mut app);
     app.execute_command(cmd("/fast"), 0);
     assert!(app.state.fast);
 
@@ -1882,7 +1883,7 @@ fn fast_turns_off_on_a_model_that_lost_fast_support() {
 #[test]
 fn update_model_to_ineligible_resets_fast() {
     let mut app = test_app();
-    set_opus_model(&mut app);
+    set_fast_model(&mut app);
     app.state.fast = true;
 
     let sonnet = caudra_providers::Model::from_spec(SONNET_SPEC).unwrap();

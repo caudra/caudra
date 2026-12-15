@@ -21,12 +21,15 @@
       "name": "gpt-5",
       "provider": "openai",
       "providerName": "OpenAI",
-      "contextWindow": 272000,
+      "contextWindow": 200000,
       "efforts": [
+        "off",
         "minimal",
         "low",
         "medium",
-        "high"
+        "high",
+        "xhigh",
+        "max"
       ],
       "fast": false,
       "favorite": true
