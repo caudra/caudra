@@ -244,6 +244,7 @@ jobs:
         env:
           BUILD_JOBS: 2
           NEXTEST_TEST_THREADS: 2
+          NEXTEST_NO_FAIL_FAST: 1
         run: |
           make test-all ARGS=--locked &
           tests=$!
