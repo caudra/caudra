@@ -237,6 +237,13 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(5);
 const GONE_POLL: Duration = Duration::from_millis(20);
 #[cfg(target_os = "linux")]
 const ZOMBIE: &str = "Z";
+#[cfg(target_os = "linux")]
+const PROCESSES: &str = "/proc";
+#[cfg(target_os = "linux")]
+const OWN_THREADS: &str = "/proc/self/task";
+/// The file, in a thread's directory under [`OWN_THREADS`], that lists the children it started.
+#[cfg(target_os = "linux")]
+const CHILDREN: &str = "children";
 /// The first commit of [`long_history`].
 const ROOT_REF: &str = "refs/heads/root";
 const ORIGIN: &str = "origin";
@@ -363,14 +370,25 @@ fn never() -> bool {
     false
 }
 
-/// The children of this process, those ended but not yet waited for included.
+/// The children of this process at one moment, those ended but not yet waited for included. Each
+/// thread lists its own, and one may wait for a child and start the next between two threads'
+/// lists, so only the children still there once every list is read count.
 #[cfg(target_os = "linux")]
 fn children() -> usize {
-    fs::read_dir("/proc/self/task")
+    let listed: HashSet<String> = fs::read_dir(OWN_THREADS)
         .unwrap()
-        .map(|task| fs::read_to_string(task.unwrap().path().join("children")).unwrap_or_default())
-        .map(|children| children.split_whitespace().count())
-        .sum()
+        .map(|task| fs::read_to_string(task.unwrap().path().join(CHILDREN)).unwrap_or_default())
+        .flat_map(|children| {
+            children
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    listed
+        .iter()
+        .filter(|child| Path::new(PROCESSES).join(child).exists())
+        .count()
 }
 
 /// The most memory this process has held at once.
