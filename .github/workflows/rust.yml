@@ -231,7 +231,22 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
-      - run: make test-all ARGS=--locked
+      # Linking the test binaries peaks past the hosted runner's 16 GB, and a runner out of memory
+      # drops without an error. Extra swap turns that into a slower run.
+      - name: Add swap for the test build
+        run: |
+          sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
+          sudo chmod 600 "$RUNNER_TEMP/caudra-test.swap"
+          sudo mkswap "$RUNNER_TEMP/caudra-test.swap"
+          sudo swapon "$RUNNER_TEMP/caudra-test.swap"
+      - name: Run make test-all
+        run: |
+          while sleep 60; do
+            echo "resources: $(free -m | awk '/^Mem:/ {printf "memory used %s MiB, available %s MiB", $3, $7} /^Swap:/ {printf ", swap used %s MiB", $3}'), $(df -BG --output=avail / | tail -1 | tr -d ' ') free on /"
+          done &
+          monitor=$!
+          trap 'kill "$monitor"' EXIT
+          make test-all ARGS=--locked
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         run: cargo run --locked -p caudra-docgen -- --check
