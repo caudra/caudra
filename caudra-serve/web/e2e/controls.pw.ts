@@ -144,9 +144,8 @@ test("a server session offers only its own controls, fences Stop to the seen run
 
     const features = answered.find((entry) => entry.method === "session/new")?.result?._meta?.caudra?.features ?? []
     expect(features).toEqual(
-      expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, GOAL_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE]),
+      expect.arrayContaining([CANCEL_FEATURE, COMPACT_FEATURE, QUEUE_LANES_FEATURE, AUTOPILOT_FEATURE, GOAL_FEATURE, LIVE_SWITCH_FEATURE, RETRY_NOW_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE, BTW_TASKS_FEATURE, BTW_NEW_THREAD_FEATURE, HOOK_FEATURE]),
     )
-    expect(features).not.toContain(HOOK_FEATURE)
     await chatAction(page, "open-controls", phone)
     await expect(page.getByRole("button", { name: AUTOPILOT_LABEL, exact: true })).toHaveAttribute("aria-pressed", "false")
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
