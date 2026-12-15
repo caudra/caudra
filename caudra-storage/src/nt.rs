@@ -12,7 +12,7 @@ use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 #[cfg(test)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::process::Command;
 use std::time::Duration;
@@ -518,14 +518,17 @@ pub(crate) fn under_wine() -> bool {
     .is_some()
 }
 
+/// A junction at `link` to `target`, both spelled with backslashes alone, since `cmd` reads what
+/// follows a `/` as a switch.
 #[cfg(test)]
 pub(crate) fn junction(link: &Path, target: &Path) {
+    let native = |path: &Path| path.components().collect::<PathBuf>();
     let created = Command::new("cmd")
         .arg("/C")
         .arg("mklink")
         .arg("/J")
-        .arg(link)
-        .arg(target)
+        .arg(native(link))
+        .arg(native(target))
         .output()
         .unwrap();
     assert!(created.status.success(), "{created:?}");

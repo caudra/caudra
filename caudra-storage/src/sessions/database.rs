@@ -15290,12 +15290,17 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(SessionDatabase::open(&state_dir).is_err());
     }
 
+    /// Every file in `state_dir` with its bytes, the database lock with its length alone: on
+    /// Windows a lock held on it bars reading it.
     fn database_file_snapshot(state_dir: &StateDir) -> HashMap<PathBuf, Vec<u8>> {
         fs::read_dir(state_dir.path())
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
-                let bytes = fs::read(&path).unwrap();
+                let bytes = match path.ends_with(SESSIONS_DB_LOCK_FILE) {
+                    true => fs::metadata(&path).unwrap().len().to_le_bytes().to_vec(),
+                    false => fs::read(&path).unwrap(),
+                };
                 (path, bytes)
             })
             .collect()
