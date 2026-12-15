@@ -1,13 +1,15 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { tabId } from "@/center/model"
+import { maxWidthQuery, SMALL_SCREEN_PX } from "#web/lib/breakpoints"
 import { SELF_NODE } from "@/lib/node"
 import type { Project } from "@/projects/api"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext } from "@/store"
+import type { TextView } from "@/store/center"
 import { workbenchClient } from "@/workbench/client"
 import { EMPTY_DRAWING, type NewFileKind } from "@/workbench/new-file"
 import { PLAN_CHANGED_REASON } from "@/workbench/typst"
@@ -33,11 +35,13 @@ declare global {
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const realFetch = globalThis.fetch
 const mounted: Root[] = []
+const spies: { mockRestore: () => void }[] = []
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
   globalThis.fetch = realFetch
+  for (const spy of spies.splice(0)) spy.mockRestore()
 })
 
 type Sent = { url: string; method: string; body: unknown }
@@ -129,14 +133,18 @@ async function submitDialog(status: number) {
   return { store, sent }
 }
 
-test("a Markdown file made opens kept in its pane, its editor beside its preview, and counts as one opened lately", async () => {
+test.each<[string, boolean, TextView]>([
+  ["beside its preview", false, "split"],
+  ["alone on a small screen", true, "source"],
+])("a Markdown file made opens kept in its pane, its editor %s, and counts as one opened lately", async (_, small, view) => {
+  if (small) spies.push(spyOn(window, "matchMedia").mockImplementation(query => ({ matches: query === maxWidthQuery(SMALL_SCREEN_PX), media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList))
   const { store } = await submitDialog(200)
 
   const file = tabId({ kind: "file", node: SELF_NODE, worktree: TREE, path: NEW_NAME })
   const pane = store.getState().center.groups[GROUP]!
   expect(pane.active).toBe(file)
   expect(pane.preview).not.toBe(file)
-  expect(store.getState().textView[file]).toBe("split")
+  expect(store.getState().textView[file]).toBe(view)
   expect(store.getState().recentFiles.map(({ path }) => path)).toEqual([NEW_NAME])
   expect(store.getState().creatingFile).toBeNull()
 })
