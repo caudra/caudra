@@ -21,6 +21,8 @@ const exec = promisify(execFile)
 const SEARCH_WORD = "woven-saffron"
 const MAIN_BRANCH = "session-main"
 const ONE_DELETE = /^Delete “.+”\?$/
+/** The sidebar's empty list, as `NO_SESSIONS` in src/sessions/session-list.tsx, which Node cannot load. */
+const NO_SESSIONS = "No sessions yet."
 
 test("manage conversations, search messages, fork and finish a background turn", async ({
   page,
@@ -393,7 +395,8 @@ test("manage conversations, search messages, fork and finish a background turn",
   }
   await page.reload()
   await sidebar()
-  await expect(page.getByTestId("sessions").getByTestId("session-row").first()).toBeVisible()
+  if (phone) await expect(row(first)).toBeVisible()
+  else await expect(page.getByText(NO_SESSIONS, { exact: true }).filter({ visible: true })).toBeVisible()
   const deleted = phone ? [fork, inWorktree] : [fork, inWorktree, first, second]
   for (const id of deleted) await expect(row(id)).toHaveCount(0)
   expect(errors).toEqual([])
