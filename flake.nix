@@ -80,6 +80,8 @@
             || (builtins.match ".*/decisions/questions/.*" path != null)
             || (builtins.match ".*/caudra-(hooks|apps)/(skill|tests/examples)/.*" path != null)
             || (builtins.match ".*/caudra-typst/(skill|templates)/.*" path != null)
+            || (builtins.match ".*/caudra-graph/presets/.*" path != null)
+            || (builtins.match ".*/caudra-agent/src/code/drawing/(skill/.*|text-metrics\\.json)" path != null)
             || (
               builtins.match ".*/caudra-(emil|knowledge-work|mattpocock|pstack)/(upstream|translated|caudra|apps)/.*" path
               != null
