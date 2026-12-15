@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -13,8 +14,8 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::backend::{
     BackendError, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent,
-    ExecRun, ExecSpec, ImageInfo, JobSummary, LogTail, PtyAttachment, PtyEvent, PtyJob, PtySize,
-    PtySpec,
+    ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, PtyAttachment,
+    PtyEvent, PtyJob, PtySize, PtySpec,
 };
 
 pub const BACKEND_KIND: &str = "fake";
@@ -22,6 +23,9 @@ pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
 const NO_SUCH_FILE: &str = "fake backend: no such file";
+const HUGE_FILE_READ: &str = "fake backend: a huge file was read past its size check";
+/// The exit code a killed command reports, as a shell reports SIGKILL.
+pub const KILLED_EXIT: i32 = 137;
 const JOB_ENDED: &str = "fake backend: the terminal job ended";
 /// The output a terminal job keeps for viewers that attach later.
 const MAX_JOB_OUTPUT: usize = 64 * 1024;
@@ -37,11 +41,25 @@ pub struct CannedExec {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub code: i32,
+    /// After its output, the command runs until it is killed.
+    pub hangs: bool,
+}
+
+/// A file in a fake computer.
+#[derive(Debug, Clone)]
+pub enum FakeFile {
+    Regular(Bytes),
+    /// A device, socket or directory.
+    Special,
+    /// A file of this many bytes, which a read past the size check fails on.
+    Huge(u64),
 }
 
 #[derive(Default)]
 pub struct FakeBackend {
     inner: Mutex<FakeState>,
+    execs: AtomicUsize,
+    kills: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -56,7 +74,7 @@ struct FakeState {
 struct FakeComputer {
     state: ComputerState,
     image: String,
-    files: BTreeMap<String, Bytes>,
+    files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
 
@@ -90,6 +108,24 @@ impl FakeBackend {
         if let Some(mut computer) = self.state().computers.remove(name) {
             computer.end_jobs();
         }
+    }
+
+    /// Puts `file` at `path` in a running computer.
+    pub fn put_file(&self, name: &str, path: &str, file: FakeFile) -> Result<(), BackendError> {
+        self.with_running(name, |computer| {
+            computer.files.insert(path.to_owned(), file);
+            Ok(())
+        })
+    }
+
+    /// How many commands started.
+    pub fn execs(&self) -> usize {
+        self.execs.load(Ordering::SeqCst)
+    }
+
+    /// How many commands were killed.
+    pub fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
     }
 
     pub fn image_of(&self, name: &str) -> Option<String> {
@@ -218,9 +254,9 @@ impl ComputerBackend for FakeBackend {
             .get(&spec.command)
             .cloned()
             .unwrap_or_else(|| CannedExec {
-                stdout: Vec::new(),
                 stderr: UNKNOWN_COMMAND_STDERR.as_bytes().to_vec(),
                 code: UNKNOWN_COMMAND_EXIT,
+                ..CannedExec::default()
             });
         let mut events = VecDeque::new();
         if !output.stdout.is_empty() {
@@ -229,8 +265,15 @@ impl ComputerBackend for FakeBackend {
         if !output.stderr.is_empty() {
             events.push_back(ExecEvent::Stderr(output.stderr.into()));
         }
-        events.push_back(ExecEvent::Exited(output.code));
-        Ok(Box::new(FakeRun(events)))
+        if !output.hangs {
+            events.push_back(ExecEvent::Exited(output.code));
+        }
+        self.execs.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeRun {
+            events,
+            hangs: output.hangs,
+            kills: Arc::clone(&self.kills),
+        }))
     }
 
     async fn start_pty(&self, name: &str, spec: &PtySpec) -> Result<PtyJob, BackendError> {
@@ -291,13 +334,36 @@ impl ComputerBackend for FakeBackend {
         })
     }
 
-    async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, BackendError> {
-        self.with_running(name, |computer| {
+    async fn read_file(
+        &self,
+        name: &str,
+        path: &str,
+        read: FileRead,
+    ) -> Result<FileSlice, BackendError> {
+        let file = self.with_running(name, |computer| {
             computer
                 .files
                 .get(path)
                 .cloned()
                 .ok_or_else(|| BackendError::Runtime(format!("{NO_SUCH_FILE}: {path}")))
+        })?;
+        let bytes = match file {
+            FakeFile::Special => return Err(BackendError::NotAFile(path.to_owned())),
+            FakeFile::Huge(size) => {
+                read.check(path, size)?;
+                return Err(BackendError::Runtime(HUGE_FILE_READ.to_owned()));
+            }
+            FakeFile::Regular(bytes) => bytes,
+        };
+        let size = bytes.len() as u64;
+        read.check(path, size)?;
+        let start = usize::try_from(read.offset)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let end = start.saturating_add(read.length).min(bytes.len());
+        Ok(FileSlice {
+            bytes: bytes.slice(start..end),
+            size,
         })
     }
 
@@ -308,9 +374,10 @@ impl ComputerBackend for FakeBackend {
         contents: &[u8],
     ) -> Result<(), BackendError> {
         self.with_running(name, |computer| {
-            computer
-                .files
-                .insert(path.to_owned(), Bytes::copy_from_slice(contents));
+            computer.files.insert(
+                path.to_owned(),
+                FakeFile::Regular(Bytes::copy_from_slice(contents)),
+            );
             Ok(())
         })
     }
@@ -327,7 +394,12 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn copy_to_host(&self, name: &str, guest: &str, host: &Path) -> Result<(), BackendError> {
-        let contents = self.read_file(name, guest).await?;
+        let whole = FileRead {
+            offset: 0,
+            length: usize::MAX,
+            max_size: u64::MAX,
+        };
+        let contents = self.read_file(name, guest, whole).await?.bytes;
         std::fs::write(host, contents).map_err(|error| BackendError::Runtime(error.to_string()))
     }
 
@@ -353,12 +425,27 @@ impl ComputerBackend for FakeBackend {
     }
 }
 
-struct FakeRun(VecDeque<ExecEvent>);
+struct FakeRun {
+    events: VecDeque<ExecEvent>,
+    hangs: bool,
+    kills: Arc<AtomicUsize>,
+}
 
 #[async_trait]
 impl ExecRun for FakeRun {
+    /// The canned events, then, for a command that hangs, nothing until it is killed.
     async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
-        Ok(self.0.pop_front())
+        match self.events.pop_front() {
+            None if self.hangs => std::future::pending().await,
+            event => Ok(event),
+        }
+    }
+
+    async fn kill(&mut self) -> Result<(), BackendError> {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        self.hangs = false;
+        self.events = VecDeque::from([ExecEvent::Exited(KILLED_EXIT)]);
+        Ok(())
     }
 }
 

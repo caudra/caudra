@@ -579,6 +579,11 @@ pub trait ToolInvocation: Send + Sync {
     fn shell_timeout(&self) -> Option<Duration> {
         None
     }
+    /// What the saved full output of a call that runs a command is named after, when it is not
+    /// the shell tool's command.
+    fn output_label(&self) -> Option<String> {
+        None
+    }
     /// Reduces what a shell command has printed so far as its final result
     /// will be reduced, so output shown before the command ends costs no more.
     /// Taken before `execute` consumes the invocation.

@@ -5,44 +5,47 @@ pub mod wire;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, Metadata};
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
-use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_storage::paths::incremental_canonicalize;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use tempfile::Builder;
 use workcell_shell::{
-    OutputCapture, OutputFilter, ShellCommandAnalysis, ShellStream, analyze_command,
+    OutputCapture, OutputFilter, ShellCommandAnalysis, ShellExecution, ShellOutput as RanOutput,
+    analyze_command,
 };
 
 use self::wire::{
-    AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, ExecReply, MAX_FILE_BYTES,
-    PROTOCOL_VERSION,
+    AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, ExecReply,
+    MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
-use crate::secrets::redact::Redactor;
 use crate::shell_environment::LocalShell;
-use crate::tool_output::{output_label, persist, shell_output_label};
+use crate::tool_output::shell_output_label;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
     PermissionScopes, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
+use crate::tools::shell_result::shell_result;
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
-use crate::types::{ShellFilterInfo, ShellOutput, TextOutput, ToolOutput, streams_text};
+use crate::types::{TextOutput, ToolOutput};
 
 pub const NAME: &str = "computer";
-pub const DESCRIPTION: &str = "Create, run and control the Linux computers of `caudra serve` through the `computer` module in the code tool: `await computer.exec(name, command)`, then `read`, `write`, `terminal` and the rest. See `help(\"computer\")` in a snippet.";
-pub const UNAVAILABLE: &str =
-    "computer is unavailable: it needs a `caudra serve` with computers running for this state directory";
+pub const DESCRIPTION: &str = "Create, run and control the Linux computers of `caudra serve` through the `computer` module in the code tool: `await computer.exec(name, command)`, then `read`, `write`, `terminal` and the rest. See `help(\"computer\")` in a snippet. Creating, starting, stopping, removing and uploading ask the user every time, unless Caudra runs with `--yolo`.";
+pub const UNAVAILABLE: &str = "computer is unavailable: it needs a `caudra serve` with computers running for this state directory";
 const ACTION_FIELD: &str = "action";
 const TERMINAL_FIELD: &str = "terminal";
 const EXEC_ACTION: &str = "exec";
@@ -50,11 +53,18 @@ const UPLOAD_ACTION: &str = "upload";
 const DOWNLOAD_ACTION: &str = "download";
 const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const TOO_LARGE: &str = "is larger than the 16 MiB a computer moves at once";
+const NOT_A_FILE: &str = "is not a regular file";
+const MOVED: &str = "changed after it was approved: a link or another file took its place";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
+const DOWNLOAD_PREFIX: &str = ".caudra-download-";
+/// What a file a download creates may be, before the umask.
+#[cfg(unix)]
+const NEW_FILE_MODE: u32 = 0o666;
+const DEFAULT_SETTING: &str = "default";
 const ACTIONS: &[&str] = &[
     "images", "list", "create", "get", "start", "stop", "remove", "exec", "read", "write",
-    "upload", "download", "terminal", "send", "screen", "since", "resize",
+    "upload", "download", "terminal", "send", "screen", "since", "resize", "close",
 ];
 const NETWORKS: &[&str] = &["public", "none"];
 
@@ -103,11 +113,19 @@ static ENV_PARAM: ParamSchema = ParamSchema::Any {
 };
 static TIMEOUT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
-    description: "For exec, seconds before the command is stopped, 120 by default, at most 600.",
+    description: "For exec, seconds before the command is stopped, from 1 to 600: 120 by default.",
 };
 static PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "A file path in the computer.",
+};
+static OFFSET_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For read, the byte to start at.",
+};
+static LENGTH_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For read, the bytes to read: 256 KiB by default, at most 1 MiB.",
 };
 static TEXT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -151,6 +169,8 @@ static PROPERTIES: &[Property] = &[
     ("env", &ENV_PARAM, false, &[]),
     ("timeout_sec", &TIMEOUT_PARAM, false, &[]),
     ("path", &PATH_PARAM, false, &[]),
+    ("offset", &OFFSET_PARAM, false, &[]),
+    ("length", &LENGTH_PARAM, false, &[]),
     ("text", &TEXT_PARAM, false, &[]),
     ("local", &LOCAL_PARAM, false, &[]),
     (TERMINAL_FIELD, &TERMINAL_PARAM, false, &[]),
@@ -225,6 +245,7 @@ impl Tool for ComputerTool {
             Some(EXEC_ACTION) => {
                 fields.remove(ACTION_FIELD);
                 let exec: Exec = parsed(fields)?;
+                exec_timeout_secs(exec.timeout_sec)?;
                 let analysis = analyze_command(&exec.command, None);
                 Request::Exec { exec, analysis }
             }
@@ -245,6 +266,15 @@ impl Tool for ComputerTool {
 fn parsed<T: DeserializeOwned>(fields: Map<String, Value>) -> Result<T, ParseError> {
     serde_json::from_value(Value::Object(fields))
         .map_err(|error| ParseError::custom(error.to_string()))
+}
+
+fn exec_timeout_secs(timeout_sec: Option<u64>) -> Result<u64, ParseError> {
+    match timeout_sec.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS) {
+        secs @ MIN_EXEC_TIMEOUT_SECS..=MAX_EXEC_TIMEOUT_SECS => Ok(secs),
+        secs => Err(ParseError::custom(format!(
+            "timeout_sec must be from {MIN_EXEC_TIMEOUT_SECS} to {MAX_EXEC_TIMEOUT_SECS} seconds, not {secs}"
+        ))),
+    }
 }
 
 enum Request {
@@ -310,6 +340,13 @@ struct ComputerCall {
 impl ToolInvocation for ComputerCall {
     fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(header(&self.request)))
+    }
+
+    fn output_label(&self) -> Option<String> {
+        match &self.request {
+            Request::Exec { exec, .. } => Some(shell_output_label(&exec.command)),
+            _ => None,
+        }
     }
 
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
@@ -382,7 +419,10 @@ impl ToolInvocation for ComputerCall {
                 Request::Upload(transfer) => upload(ctx, transfer).await,
                 Request::Download(transfer) => match download(ctx, &transfer).await {
                     Ok(answer) => {
-                        written = transfer.resolved.get().map(|path| path.display().to_string());
+                        written = transfer
+                            .resolved
+                            .get()
+                            .map(|path| path.display().to_string());
                         Ok(answer)
                     }
                     Err(message) => Err(message),
@@ -416,19 +456,16 @@ fn asks(request: &Request) -> Option<PermissionScopes> {
         Request::Agent(request) => request,
     };
     match request {
-        AgentRequest::Create { name, .. }
-        | AgentRequest::Start { name }
-        | AgentRequest::Stop { name }
-        | AgentRequest::Remove { name, .. } => Some(PermissionScopes::force_prompt(format!(
-            "{} {name}",
-            action(request)
-        ))),
+        AgentRequest::Create { .. }
+        | AgentRequest::Start { .. }
+        | AgentRequest::Stop { .. }
+        | AgentRequest::Remove { .. } => Some(PermissionScopes::force_prompt(lifecycle(request))),
         AgentRequest::Write { name, path, .. } => {
             Some(PermissionScopes::single(format!("{name}:{path}")))
         }
         AgentRequest::Terminal { name, .. } => Some(PermissionScopes::single(name.clone())),
         AgentRequest::Send { keys, .. } => Some(PermissionScopes::single(keys.clone())),
-        AgentRequest::Resize { terminal, .. } => {
+        AgentRequest::Resize { terminal, .. } | AgentRequest::Close { terminal } => {
             Some(PermissionScopes::single(terminal.to_string()))
         }
         AgentRequest::Images
@@ -440,6 +477,35 @@ fn asks(request: &Request) -> Option<PermissionScopes> {
         | AgentRequest::Exec { .. }
         | AgentRequest::Upload { .. }
         | AgentRequest::Download { .. } => None,
+    }
+}
+
+/// The line a lifecycle prompt shows: the action and the computer, and for a create what it
+/// will be given.
+fn lifecycle(request: &AgentRequest) -> String {
+    let action = action(request);
+    match request {
+        AgentRequest::Create {
+            name,
+            image,
+            cpus,
+            memory_mib,
+            disk_gib,
+            network,
+        } => {
+            let setting = |value: Option<String>| value.unwrap_or_else(|| DEFAULT_SETTING.into());
+            let network = network
+                .and_then(|network| serde_json::to_value(network).ok())
+                .and_then(|network| network.as_str().map(str::to_owned));
+            format!(
+                "{action} {name} · image {image} · CPUs {} · memory {} · disk {} · network {}",
+                setting(cpus.map(|cpus| cpus.to_string())),
+                setting(memory_mib.map(|mib| format!("{mib} MiB"))),
+                setting(disk_gib.map(|gib| format!("{gib} GiB"))),
+                setting(network),
+            )
+        }
+        _ => format!("{action} {}", request.computer().unwrap_or_default()),
     }
 }
 
@@ -485,19 +551,24 @@ async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> 
         .into()
 }
 
-/// Runs a command and answers as the shell tool does: the model reads the output reduced by the
-/// same filter and redaction, with the same status line, while the card shows it raw. When the
-/// filter or the preview left something out, the raw output is saved for `tool_output`.
+/// Runs a command and answers as the shell tool does, through the same capture, filter,
+/// redaction and result: the server rendered each stream as the shell tool renders its own. The
+/// snippet's deadline bounds the command's timeout.
 async fn run(ctx: &ToolContext, exec: Exec, analysis: &ShellCommandAnalysis) -> ToolExecResult {
-    let label = output_label(&shell_output_label(&exec.command));
-    let timeout_ms = exec.timeout_sec.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS) * MILLIS_PER_SECOND;
-    let started = Instant::now();
+    let redactor = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref()).redactor;
+    let asked = exec_timeout_secs(exec.timeout_sec).unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
+    let timeout_secs = match ctx.deadline.remaining() {
+        Ok(Some(remaining)) => asked.min(remaining.as_secs().max(MIN_EXEC_TIMEOUT_SECS)),
+        Ok(None) => asked,
+        Err(message) => return ToolExecResult::failed(ToolFailure::Timeout, message),
+    };
+    let relative_workdir = exec.cwd.clone().unwrap_or_else(|| GUEST_WORKDIR.to_owned());
     let request = AgentRequest::Exec {
         name: exec.name,
         command: exec.command,
         cwd: exec.cwd,
         env: exec.env,
-        timeout_sec: exec.timeout_sec,
+        timeout_sec: Some(timeout_secs),
     };
     let reply = match ask(ctx, request).await.and_then(|answer| {
         serde_json::from_value::<ExecReply>(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())
@@ -505,81 +576,58 @@ async fn run(ctx: &ToolContext, exec: Exec, analysis: &ShellCommandAnalysis) -> 
         Ok(reply) => reply,
         Err(message) => return ToolExecResult::failed(ToolFailure::Other, message),
     };
-    let redactor = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref()).redactor;
-    let filter = OutputFilter::for_command(analysis, ctx.config.shell_output_filter);
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (output, filtered) = shell_output(&reply, filter, &redactor, timeout_ms, duration_ms);
-    let left_out = output.filter.is_some()
-        || output.stdout_preview_truncated
-        || output.stderr_preview_truncated;
-    let output_id = match left_out {
-        true => {
-            let raw = redactor.owned(streams_text(&reply.stdout, &reply.stderr));
-            persist(ctx, raw, label).await.map(|saved| saved.id)
-        }
-        false => None,
-    };
+    let execution = execution(
+        reply,
+        OutputFilter::for_command(analysis, ctx.config.shell_output_filter),
+        relative_workdir,
+        timeout_secs.saturating_mul(MILLIS_PER_SECOND),
+    );
     if let Some(hosted) = &ctx.hosted {
         hosted.offer(json!({
-            "exit_code": reply.exit_code,
-            "timed_out": reply.timed_out,
-            "output": filtered,
-            "output_id": output_id,
+            "exit_code": execution.output.exit_code,
+            "timed_out": execution.output.timed_out,
+            "output": redactor.owned(execution.model_text.clone()),
+            "output_id": Value::Null,
         }));
     }
-    let model_text = output.model_text.clone();
-    let result = ToolExecResult::from(Ok::<_, String>(ToolOutput::Shell(output)))
-        .with_model_output(Some(model_text));
-    match reply.timed_out {
-        true => result.with_failure(ToolFailure::Timeout),
-        false => result,
-    }
+    shell_result(execution, &redactor)
 }
 
-/// `reply` as the shell tool's card, and the reduced output the model reads in it before the
-/// status line.
-fn shell_output(
-    reply: &ExecReply,
+/// `reply` as the shell tool's own run of the command would have ended.
+fn execution(
+    reply: ExecReply,
     filter: OutputFilter,
-    redactor: &Redactor,
+    relative_workdir: String,
     timeout_ms: u64,
-    duration_ms: u64,
-) -> (ShellOutput, String) {
-    let mut capture = OutputCapture::default();
-    capture.push(ShellStream::Stdout, &reply.stdout);
-    capture.push(ShellStream::Stderr, &reply.stderr);
-    let captured = capture.finish(reply.exit_code, filter);
-    let filtered = redactor.owned(captured.model_text);
-    let mut output = ShellOutput {
-        model_text: filtered.clone(),
-        relative_workdir: GUEST_WORKDIR.to_owned(),
-        timeout_ms,
-        duration_ms,
-        exit_code: reply.exit_code,
-        signal: None,
-        timed_out: reply.timed_out,
-        output_limit_exceeded: false,
-        final_sequence: 0,
-        stdout_utf8_bytes: reply.stdout_bytes,
-        stderr_utf8_bytes: reply.stderr_bytes,
-        stdout: redactor.owned(captured.stdout),
-        stderr: redactor.owned(captured.stderr),
-        stdout_capture_truncated: reply.stdout_truncated || captured.stdout_capture_truncated,
-        stderr_capture_truncated: reply.stderr_truncated || captured.stderr_capture_truncated,
-        stdout_preview_truncated: captured.stdout_preview_truncated,
-        stderr_preview_truncated: captured.stderr_preview_truncated,
-        stdout_redraws_collapsed: captured.stdout_redraws_collapsed,
-        stderr_redraws_collapsed: captured.stderr_redraws_collapsed,
-        filter: captured.filter.map(|filter| ShellFilterInfo {
-            stages: filter.stages,
-            unfiltered_utf8_bytes: filter.unfiltered_utf8_bytes,
-            filtered_utf8_bytes: filter.filtered_utf8_bytes,
-        }),
-    };
-    let status = output.status_line();
-    output.model_text.push_str("\n\n");
-    output.model_text.push_str(&status);
-    (output, filtered)
+) -> ShellExecution {
+    let captured =
+        OutputCapture::from_rendered(reply.stdout, reply.stderr).finish(reply.exit_code, filter);
+    ShellExecution {
+        output: RanOutput {
+            version: RanOutput::VERSION,
+            kind: RanOutput::KIND,
+            relative_workdir,
+            timeout_ms,
+            duration_ms: reply.duration_ms,
+            exit_code: reply.exit_code,
+            signal: None,
+            timed_out: reply.timed_out,
+            output_limit_exceeded: reply.output_limit_exceeded,
+            final_sequence: reply.chunks,
+            stdout_utf8_bytes: reply.stdout_utf8_bytes,
+            stderr_utf8_bytes: reply.stderr_utf8_bytes,
+            stdout: captured.stdout,
+            stderr: captured.stderr,
+            stdout_capture_truncated: captured.stdout_capture_truncated,
+            stderr_capture_truncated: captured.stderr_capture_truncated,
+            stdout_preview_truncated: captured.stdout_preview_truncated,
+            stderr_preview_truncated: captured.stderr_preview_truncated,
+            stdout_redraws_collapsed: captured.stdout_redraws_collapsed,
+            stderr_redraws_collapsed: captured.stderr_redraws_collapsed,
+        },
+        model_text: captured.model_text,
+        filter: captured.filter,
+    }
 }
 
 /// Reads the project file `transfer` names, and has the server write it into the computer.
@@ -589,7 +637,7 @@ async fn upload(ctx: &ToolContext, transfer: Transfer) -> Result<Value, String> 
         .await
         .map_err(|error| error.message)?
         .to_owned();
-    let bytes = smol::unblock(move || read_bounded(&local)).await?;
+    let bytes = smol::unblock(move || read_approved(&local)).await?;
     ask(
         ctx,
         AgentRequest::Upload {
@@ -601,12 +649,61 @@ async fn upload(ctx: &ToolContext, transfer: Transfer) -> Result<Value, String> 
     .await
 }
 
-fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+/// The regular file at `path`, the one the user approved: refused when a link, a directory or a
+/// device is there now, when another file took its place, or when it holds more than
+/// [`MAX_FILE_BYTES`].
+fn read_approved(path: &Path) -> Result<Vec<u8>, String> {
     let failed = |error: io::Error| format!("{}: {error}", path.display());
-    if fs::metadata(path).map_err(failed)?.len() > MAX_FILE_BYTES as u64 {
-        return Err(format!("{} {TOO_LARGE}", path.display()));
+    let file = open_unfollowed(path).map_err(failed)?;
+    let opened = file.metadata().map_err(failed)?;
+    if !opened.is_file() {
+        return Err(format!("{} {NOT_A_FILE}", path.display()));
     }
-    fs::read(path).map_err(failed)
+    if !unmoved(path) || !same_file(path, &opened).map_err(failed)? {
+        return Err(format!("{} {MOVED}", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    match bytes.len() > MAX_FILE_BYTES {
+        true => Err(format!("{} {TOO_LARGE}", path.display())),
+        false => Ok(bytes),
+    }
+}
+
+/// Opens `path` to read without following a link at its end, and without waiting on a pipe.
+#[cfg(unix)]
+fn open_unfollowed(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_unfollowed(path: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(path)?.file_type().is_symlink() {
+        true => Err(io::Error::new(io::ErrorKind::InvalidInput, MOVED)),
+        false => File::open(path),
+    }
+}
+
+/// Whether `path` still resolves to itself, through no link on the way.
+fn unmoved(path: &Path) -> bool {
+    incremental_canonicalize(path).as_deref() == Some(path)
+}
+
+#[cfg(unix)]
+fn same_file(path: &Path, opened: &Metadata) -> io::Result<bool> {
+    let now = fs::metadata(path)?;
+    Ok(now.dev() == opened.dev() && now.ino() == opened.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(path: &Path, opened: &Metadata) -> io::Result<bool> {
+    let now = fs::metadata(path)?;
+    Ok(now.len() == opened.len() && now.modified().ok() == opened.modified().ok())
 }
 
 #[derive(Deserialize)]
@@ -635,26 +732,48 @@ async fn download(ctx: &ToolContext, transfer: &Transfer) -> Result<Value, Strin
         .ok_or(UNREADABLE_ANSWER)?;
     let size = bytes.len();
     let path = local.clone();
-    smol::unblock(move || {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, bytes)
-    })
-    .await
-    .map_err(|error| format!("{}: {error}", local.display()))?;
+    smol::unblock(move || write_approved(&path, &bytes))
+        .await
+        .map_err(|error| format!("{}: {error}", local.display()))?;
     Ok(json!({ "path": local, "bytes": size }))
+}
+
+/// Writes `bytes` to the approved `path` whole or not at all: into a file beside it, renamed over
+/// it, so a link at `path` is replaced rather than followed. Refused when a link now leads the
+/// way to `path`.
+fn write_approved(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, NOT_A_FILE))?;
+    fs::create_dir_all(parent)?;
+    let mut builder = Builder::new();
+    builder.prefix(DOWNLOAD_PREFIX);
+    #[cfg(unix)]
+    builder.permissions(fs::Permissions::from_mode(NEW_FILE_MODE));
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && existing.is_file()
+    {
+        builder.permissions(existing.permissions());
+    }
+    let mut staged = builder.tempfile_in(parent)?;
+    if !unmoved(parent) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, MOVED));
+    }
+    staged.write_all(bytes)?;
+    staged.as_file().sync_data()?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) mod testing {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use async_lock::{Mutex as TurnLock, MutexGuard};
 
     use super::wire::{AgentCall, AgentReply};
-    use super::{Answer, ComputerReach, install};
+    use super::{Answer, ComputerReach, REACH, install};
 
     /// Every test installs its own reach in the one process-wide slot, so they take turns.
     static SLOT: TurnLock<()> = TurnLock::new(());
@@ -684,11 +803,24 @@ pub(crate) mod testing {
         }
     }
 
+    /// A test's turn at the slot, which takes its reach out again when it ends.
+    pub(crate) struct Turn {
+        _held: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            *REACH.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
     pub(crate) fn installed(
         reason: Option<&'static str>,
         replies: Vec<AgentReply>,
-    ) -> (Arc<Fake>, MutexGuard<'static, ()>) {
-        let turn = SLOT.lock_blocking();
+    ) -> (Arc<Fake>, Turn) {
+        let turn = Turn {
+            _held: SLOT.lock_blocking(),
+        };
         let fake = Arc::new(Fake {
             reason,
             replies: Mutex::new(replies.into()),
@@ -699,94 +831,79 @@ pub(crate) mod testing {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use std::sync::Arc;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    use caudra_storage::StateDir;
-    use caudra_storage::id::{SessionId, SessionRef};
-    use caudra_storage::tool_outputs::ToolOutputStore;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use workcell_shell::{OutputCapture, RenderedStream, ShellStream};
 
     use super::testing::installed;
-    use super::*;
+    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES};
+    use super::{
+        ComputerTool, EXEC_ACTION, MOVED, NAME, NOT_A_FILE, TOO_LARGE, read_approved, unavailable,
+        write_approved,
+    };
+    use crate::AgentMode;
     use crate::code::hosted::HostedCall;
-    use crate::{AgentMode, StoredSession};
-    use crate::code::module::HostModule;
-    use crate::code::tool_module::ToolModule;
+    use crate::permissions::PermissionRisk;
+    use crate::tool_output::shell_output_label;
+    use crate::tools::registry::{Tool, ToolEffect, ToolExecResult, ToolFailure};
     use crate::tools::test_support::stub_ctx;
+    use crate::tools::{Deadline, ToolContext};
+    use crate::types::ToolOutput;
 
     const NO_SERVER: &str = "no server runs";
     const BOX: &str = "box";
     const CARGO_BUILD: &str = "cargo build";
     const PIPED_BUILD: &str = "cargo build 2>&1 | tail";
     const CARGO_OK: &str = "cargo: ok";
+    const CARGO_FILTERED: &str = "[filtered: cargo-build]";
     const FILTERED_NOTICE: &str = "[filtered:";
     const CALLED_AS: &str = "computer.exec";
     const CRATES: usize = 40;
+    const BUILD_FAILED: i32 = 101;
+    const COMPILE_ERROR: &str = "error[E0308]: mismatched types\n";
+    const PARTIAL: &str = "partial\n";
+    const SNIPPET_SECS_LEFT: u64 = 30;
+    const NOTES: &str = "notes.txt";
+    const ELSEWHERE: &str = "elsewhere.txt";
+    const APPROVED_TEXT: &str = "approved";
+    const OTHER_TEXT: &str = "not approved";
+    const DOWNLOADED: &[u8] = b"from the computer";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
         let mut stderr: String = (0..CRATES)
-            .map(|crate_index| format!("   Compiling dependency-{crate_index} v1.0.{crate_index}\n"))
+            .map(|crate_index| {
+                format!("   Compiling dependency-{crate_index} v1.0.{crate_index}\n")
+            })
             .collect();
         stderr.push_str("    Finished dev [unoptimized + debuginfo] target(s) in 4.20s\n");
         stderr
     }
 
-    fn built() -> ExecReply {
-        let stderr = clean_build();
+    /// `stderr` rendered as the server renders a stream.
+    fn rendered(stderr: &str) -> (RenderedStream, RenderedStream) {
+        let mut capture = OutputCapture::default();
+        capture.push(ShellStream::Stderr, stderr);
+        capture.into_rendered()
+    }
+
+    fn reply(stderr: &str, exit_code: Option<i32>) -> ExecReply {
+        let (stdout, rendered_stderr) = rendered(stderr);
         ExecReply {
-            stderr_bytes: stderr.len() as u64,
-            stderr,
-            exit_code: Some(0),
+            stdout,
+            stderr: rendered_stderr,
+            stderr_utf8_bytes: stderr.len() as u64,
+            exit_code,
             ..ExecReply::default()
-        }
-    }
-
-    /// A session with a tool-output store, inside a `code` call of `computer.exec`.
-    struct Session {
-        _temp: TempDir,
-        ctx: ToolContext,
-        store: Arc<ToolOutputStore>,
-        id: SessionId,
-    }
-
-    impl Session {
-        fn new(filter: bool) -> Self {
-            let temp = TempDir::new().unwrap();
-            let dir = StateDir::from_path(temp.path().to_owned());
-            let mut session = StoredSession::new("test-model", temp.path().to_str().unwrap());
-            session.save(&dir).unwrap();
-            let store = Arc::new(ToolOutputStore::new(dir));
-            let id = session.id;
-            let mut ctx = served_ctx();
-            ctx.config.shell_output_filter = filter;
-            ctx.tool_output_store = Some(Arc::clone(&store));
-            ctx.session_id = Some(SessionRef::from_id(id));
-            ctx.hosted = Some(HostedCall::new(NAME, CALLED_AS.to_owned()));
-            Self {
-                _temp: temp,
-                ctx,
-                store,
-                id,
-            }
-        }
-
-        fn exec(&self, command: &str, reply: ExecReply) -> (ToolExecResult, Value) {
-            let (_fake, _turn) = installed(
-                None,
-                vec![AgentReply::Ok(serde_json::to_value(reply).unwrap())],
-            );
-            let result = smol::block_on(
-                ComputerTool
-                    .parse(&json!({"action": EXEC_ACTION, "name": BOX, "command": command}))
-                    .unwrap()
-                    .execute(&self.ctx),
-            );
-            let offered = self.ctx.hosted.as_ref().unwrap().take().unwrap();
-            (result, offered)
         }
     }
 
@@ -796,108 +913,153 @@ mod tests {
         ctx
     }
 
-    /// What the shell tool's capture makes of `reply` for `command`.
-    fn as_the_shell_filters(command: &str, reply: &ExecReply, enabled: bool) -> String {
-        let mut capture = OutputCapture::default();
-        capture.push(ShellStream::Stdout, &reply.stdout);
-        capture.push(ShellStream::Stderr, &reply.stderr);
-        let filter = OutputFilter::for_command(&analyze_command(command, None), enabled);
-        capture.finish(reply.exit_code, filter).model_text
+    /// Runs `input` inside a `code` call of `computer.exec`, against a server that answers `reply`:
+    /// the result, what the snippet was offered, and what the server was asked.
+    fn exec(
+        input: Value,
+        reply: ExecReply,
+        prepare: impl FnOnce(&mut ToolContext),
+    ) -> (ToolExecResult, Value, AgentRequest) {
+        let mut ctx = served_ctx();
+        ctx.hosted = Some(HostedCall::new(NAME, CALLED_AS.to_owned()));
+        prepare(&mut ctx);
+        let (fake, _turn) = installed(None, vec![AgentReply::Ok(json!(reply))]);
+        let result = smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
+        let offered = ctx.hosted.as_ref().unwrap().take().unwrap();
+        let asked = fake.calls.lock().unwrap().remove(0).request;
+        (result, offered, asked)
+    }
+
+    fn exec_of(command: &str) -> Value {
+        json!({"action": EXEC_ACTION, "name": BOX, "command": command})
+    }
+
+    fn filtering(enabled: bool) -> impl FnOnce(&mut ToolContext) {
+        move |ctx| ctx.config.shell_output_filter = enabled
     }
 
     #[test_case(Some(NO_SERVER), Some(NO_SERVER) ; "no_server_reachable")]
     #[test_case(None, None ; "server_reachable_with_computers")]
     fn the_module_answers_only_with_a_server_reachable(
         reach_says: Option<&'static str>,
-        unavailable: Option<&str>,
+        expected: Option<&str>,
     ) {
         let (_fake, _turn) = installed(reach_says, Vec::new());
-        let ctx = served_ctx();
 
-        assert_eq!(
-            ToolModule::computer(&ctx).unavailable().as_deref(),
-            unavailable
-        );
+        assert_eq!(unavailable().as_deref(), expected);
+    }
+
+    #[test]
+    fn a_finished_turn_takes_its_reach_out() {
+        drop(installed(None, Vec::new()));
+
+        assert_eq!(unavailable().as_deref(), Some(super::UNAVAILABLE));
     }
 
     #[test]
     fn exec_output_reaches_the_model_filtered_as_the_shell_filters_it() {
-        let session = Session::new(true);
-        let reply = built();
+        let (result, offered, _) = exec(
+            exec_of(CARGO_BUILD),
+            reply(&clean_build(), Some(0)),
+            filtering(true),
+        );
 
-        let (result, offered) = session.exec(CARGO_BUILD, reply.clone());
-
-        let filtered = as_the_shell_filters(CARGO_BUILD, &reply, true);
-        assert!(filtered.starts_with(CARGO_OK), "{filtered}");
-        assert!(filtered.contains("[filtered: cargo-build]"), "{filtered}");
+        let output = offered["output"].as_str().unwrap();
+        assert!(output.starts_with(CARGO_OK), "{output}");
+        assert!(output.contains(CARGO_FILTERED), "{output}");
         assert_eq!(
             result.model_output.as_deref(),
-            Some(format!("{filtered}\n\n[shell status: exit code 0]").as_str())
+            Some(format!("{output}\n\n[shell status: exit code 0]").as_str())
         );
         assert!(!result.is_error);
-        assert_eq!(offered["output"], filtered);
         assert_eq!(offered["exit_code"], 0);
+        assert_eq!(offered["output_id"], Value::Null);
         let Ok(ToolOutput::Shell(card)) = result.output else {
             panic!("a shell card");
         };
-        assert_eq!(card.stderr, reply.stderr);
+        assert_eq!(card.stderr, clean_build());
         assert_eq!(card.filter.unwrap().stages, ["cargo-build"]);
-    }
-
-    #[test]
-    fn the_raw_output_of_a_filtered_exec_is_pageable() {
-        let session = Session::new(true);
-        let reply = built();
-
-        let (_, offered) = session.exec(CARGO_BUILD, reply.clone());
-
-        let id = offered["output_id"].as_str().expect("an output id");
-        let saved = session.store.load_text(session.id, id.parse().unwrap()).unwrap();
-        assert_eq!(saved, reply.stderr);
     }
 
     #[test_case(PIPED_BUILD, true ; "a_pipeline_gets_no_rule")]
     #[test_case(CARGO_BUILD, false ; "the_filter_turned_off")]
-    fn exec_output_stays_raw(command: &str, filter: bool) {
-        let session = Session::new(filter);
-        let reply = built();
-
-        let (_, offered) = session.exec(command, reply.clone());
+    fn exec_output_stays_raw(command: &str, enabled: bool) {
+        let (_, offered, _) = exec(
+            exec_of(command),
+            reply(&clean_build(), Some(0)),
+            filtering(enabled),
+        );
 
         let output = offered["output"].as_str().unwrap();
-        assert_eq!(output, as_the_shell_filters(command, &reply, filter));
-        assert!(!output.contains(CARGO_OK), "{output}");
+        assert!(output.contains(&clean_build()), "{output}");
         assert!(!output.contains(FILTERED_NOTICE), "{output}");
     }
 
     #[test]
-    fn a_failing_command_is_an_answer_not_an_error() {
-        let session = Session::new(true);
-        let reply = ExecReply {
-            stderr: "error[E0308]: mismatched types\n".to_owned(),
-            exit_code: Some(101),
-            ..ExecReply::default()
-        };
+    fn a_failing_command_answers_with_its_exit_code_and_fails_as_the_shell_does() {
+        let (result, offered, _) = exec(
+            exec_of(CARGO_BUILD),
+            reply(COMPILE_ERROR, Some(BUILD_FAILED)),
+            filtering(true),
+        );
 
-        let (result, offered) = session.exec(CARGO_BUILD, reply);
-
-        assert!(!result.is_error);
-        assert_eq!(offered["exit_code"], 101);
+        assert!(result.is_error);
+        assert_eq!(result.failure, None);
+        assert_eq!(offered["exit_code"], BUILD_FAILED);
     }
 
     #[test]
     fn a_command_out_of_time_fails_as_a_timeout() {
-        let session = Session::new(true);
         let reply = ExecReply {
-            stdout: "partial\n".to_owned(),
             timed_out: true,
-            ..ExecReply::default()
+            ..reply(PARTIAL, None)
         };
 
-        let (result, _) = session.exec("sleep 900", reply);
+        let (result, _, _) = exec(exec_of(CARGO_BUILD), reply, filtering(true));
 
         assert_eq!(result.failure, Some(ToolFailure::Timeout));
-        assert!(result.model_output.unwrap().contains("partial"));
+        assert!(result.model_output.unwrap().contains(PARTIAL));
+    }
+
+    #[test]
+    fn the_snippets_deadline_bounds_the_commands_timeout() {
+        let input =
+            json!({"action": EXEC_ACTION, "name": BOX, "command": CARGO_BUILD, "timeout_sec": 600});
+
+        let (result, _, asked) = exec(input, reply(PARTIAL, Some(0)), |ctx| {
+            ctx.deadline = Deadline::after(Duration::from_secs(SNIPPET_SECS_LEFT));
+        });
+
+        let AgentRequest::Exec {
+            timeout_sec: Some(secs),
+            ..
+        } = asked
+        else {
+            panic!("an exec with a timeout");
+        };
+        assert!(secs < SNIPPET_SECS_LEFT, "{secs}");
+        let Ok(ToolOutput::Shell(card)) = result.output else {
+            panic!("a shell card");
+        };
+        assert_eq!(card.timeout_ms, secs * 1_000);
+    }
+
+    #[test_case(0 ; "zero")]
+    #[test_case(601 ; "past_the_most")]
+    fn a_timeout_out_of_range_is_refused(timeout_sec: u64) {
+        let input = json!({"action": EXEC_ACTION, "name": BOX, "command": CARGO_BUILD, "timeout_sec": timeout_sec});
+
+        let Err(error) = ComputerTool.parse(&input) else {
+            panic!("refused");
+        };
+        assert!(error.to_string().contains("from 1 to 600"), "{error}");
+    }
+
+    #[test]
+    fn an_execs_saved_output_is_named_as_the_shells() {
+        let call = ComputerTool.parse(&exec_of(CARGO_BUILD)).unwrap();
+
+        assert_eq!(call.output_label(), Some(shell_output_label(CARGO_BUILD)));
     }
 
     #[test_case(json!({"action": "create", "name": BOX, "image": "ubuntu"}), true ; "create")]
@@ -906,7 +1068,8 @@ mod tests {
     #[test_case(json!({"action": "remove", "name": BOX}), true ; "remove")]
     #[test_case(json!({"action": "exec", "name": BOX, "command": "ls"}), false ; "exec")]
     #[test_case(json!({"action": "send", "terminal": 3, "keys": "ls\r"}), false ; "send")]
-    fn lifecycle_calls_always_ask(input: Value, forced: bool) {
+    #[test_case(json!({"action": "close", "terminal": 3}), false ; "close")]
+    fn lifecycle_calls_ask_every_time(input: Value, forced: bool) {
         let call = ComputerTool.parse(&input).unwrap();
         let ctx = stub_ctx(&AgentMode::Build);
 
@@ -915,8 +1078,20 @@ mod tests {
         assert_eq!(scopes.force_prompt, forced);
     }
 
+    #[test_case(json!({"action": "create", "name": BOX, "image": "ubuntu", "cpus": 2, "memory_mib": 4096, "network": "none"}),
+        "create box · image ubuntu · CPUs 2 · memory 4096 MiB · disk default · network none" ; "create_with_settings")]
+    #[test_case(json!({"action": "stop", "name": BOX}), "stop box" ; "stop")]
+    fn a_lifecycle_prompt_names_what_it_does(input: Value, expected: &str) {
+        let call = ComputerTool.parse(&input).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
+
+        assert_eq!(scopes.scopes, [expected]);
+    }
+
     #[test_case(json!({"action": "list"}) ; "list")]
-    #[test_case(json!({"action": "read", "name": BOX, "path": "/etc/hostname"}) ; "read")]
+    #[test_case(json!({"action": "read", "name": BOX, "path": "/etc/hostname", "offset": 10, "length": 20}) ; "read")]
     #[test_case(json!({"action": "since", "terminal": 3}) ; "since")]
     #[test_case(json!({"action": "screen", "terminal": 3}) ; "screen")]
     fn reads_are_read_only(input: Value) {
@@ -928,11 +1103,13 @@ mod tests {
     #[test]
     fn an_upload_always_asks_to_read_the_file() {
         let temp = TempDir::new().unwrap();
-        let file = temp.path().canonicalize().unwrap().join("notes.txt");
-        fs::write(&file, "hi").unwrap();
+        let file = temp.path().canonicalize().unwrap().join(NOTES);
+        fs::write(&file, APPROVED_TEXT).unwrap();
         let ctx = stub_ctx(&AgentMode::Build);
         let call = ComputerTool
-            .parse(&json!({"action": "upload", "name": BOX, "local": file, "path": "/tmp/notes.txt"}))
+            .parse(
+                &json!({"action": "upload", "name": BOX, "local": file, "path": "/tmp/notes.txt"}),
+            )
             .unwrap();
 
         let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
@@ -942,9 +1119,137 @@ mod tests {
         assert_eq!(call.read_targets(&ctx), [file]);
     }
 
+    /// A directory with the approved file in it, and another file elsewhere.
+    struct Files {
+        _temp: TempDir,
+        root: PathBuf,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            fs::create_dir(root.join(BOX)).unwrap();
+            fs::write(root.join(BOX).join(NOTES), APPROVED_TEXT).unwrap();
+            fs::write(root.join(ELSEWHERE), OTHER_TEXT).unwrap();
+            Self { _temp: temp, root }
+        }
+
+        fn approved(&self) -> PathBuf {
+            self.root.join(BOX).join(NOTES)
+        }
+
+        fn elsewhere(&self) -> PathBuf {
+            self.root.join(ELSEWHERE)
+        }
+
+        /// Puts a link to a directory holding another file where the approved file's directory was.
+        fn swap_directory(&self) -> PathBuf {
+            let other = self.root.join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join(NOTES), OTHER_TEXT).unwrap();
+            fs::remove_dir_all(self.root.join(BOX)).unwrap();
+            symlink(&other, self.root.join(BOX)).unwrap();
+            other
+        }
+    }
+
+    #[test]
+    fn an_upload_reads_the_approved_file() {
+        let files = Files::new();
+
+        assert_eq!(
+            read_approved(&files.approved()).unwrap(),
+            APPROVED_TEXT.as_bytes()
+        );
+    }
+
+    #[test]
+    fn an_upload_refuses_a_link_swapped_in() {
+        let files = Files::new();
+        fs::remove_file(files.approved()).unwrap();
+        symlink(files.elsewhere(), files.approved()).unwrap();
+
+        assert!(read_approved(&files.approved()).is_err());
+    }
+
+    #[test]
+    fn an_upload_refuses_a_directory_swapped_for_a_link() {
+        let files = Files::new();
+        files.swap_directory();
+
+        let error = read_approved(&files.approved()).unwrap_err();
+
+        assert!(error.ends_with(MOVED), "{error}");
+    }
+
+    #[test]
+    fn an_upload_refuses_a_directory() {
+        let files = Files::new();
+        let directory = files.root.join(BOX);
+
+        let error = read_approved(&directory).unwrap_err();
+
+        assert!(error.ends_with(NOT_A_FILE), "{error}");
+    }
+
+    #[test]
+    fn an_upload_refuses_a_socket() {
+        let files = Files::new();
+        let socket = files.root.join("socket");
+        let _listener = UnixListener::bind(&socket).unwrap();
+
+        assert!(read_approved(&socket).is_err());
+    }
+
+    #[test]
+    fn an_upload_refuses_a_file_past_the_limit() {
+        let files = Files::new();
+        fs::File::options()
+            .write(true)
+            .open(files.approved())
+            .unwrap()
+            .set_len(MAX_FILE_BYTES as u64 + 1)
+            .unwrap();
+
+        let error = read_approved(&files.approved()).unwrap_err();
+
+        assert!(error.ends_with(TOO_LARGE), "{error}");
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        fs::read(path).unwrap()
+    }
+
+    #[test]
+    fn a_download_replaces_a_link_rather_than_following_it() {
+        let files = Files::new();
+        fs::remove_file(files.approved()).unwrap();
+        symlink(files.elsewhere(), files.approved()).unwrap();
+
+        write_approved(&files.approved(), DOWNLOADED).unwrap();
+
+        assert!(fs::symlink_metadata(files.approved()).unwrap().is_file());
+        assert_eq!(read(&files.approved()), DOWNLOADED);
+        assert_eq!(read(&files.elsewhere()), OTHER_TEXT.as_bytes());
+    }
+
+    #[test]
+    fn a_download_refuses_a_directory_swapped_for_a_link() {
+        let files = Files::new();
+        let other = files.swap_directory();
+
+        let error = write_approved(&files.approved(), DOWNLOADED).unwrap_err();
+
+        assert_eq!(error.to_string(), MOVED);
+        assert_eq!(read(&other.join(NOTES)), OTHER_TEXT.as_bytes());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+    }
+
     #[test_case(json!({"action": "upload", "name": BOX, "path": "/tmp/x"}) ; "upload_without_a_local_file")]
     #[test_case(json!({"action": "exec", "name": BOX}) ; "exec_without_a_command")]
     #[test_case(json!({"action": "send", "keys": "ls"}) ; "send_without_a_terminal")]
+    #[test_case(json!({"action": "close"}) ; "close_without_a_terminal")]
     #[test_case(json!({"action": "get", "name": BOX, "command": "ls"}) ; "a_field_of_another_action")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());

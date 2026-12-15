@@ -6,23 +6,27 @@ use std::collections::BTreeMap;
 use caudra_config::computers::ComputerNetwork;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
-/// The most of each stream of a command's output an `exec` answers, its newest bytes, as much as
-/// the shell tool keeps of a stream.
-pub const MAX_STREAM_BYTES: usize = 1024 * 1024;
-/// The largest file `read`, `write`, `upload` and `download` move.
+/// The largest file `write`, `upload` and `download` move.
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// The bytes of a file one `read` answers when the call names no `length`.
+pub const DEFAULT_READ_BYTES: usize = 256 * 1024;
+/// The most one `read` answers: a page of control characters, each escaped to six bytes in JSON,
+/// still fits the 8 MiB a `code` call may return.
+pub const MAX_READ_BYTES: usize = 1024 * 1024;
 /// The most terminal output one `since` answers, its newest bytes.
 pub const MAX_SINCE_BYTES: usize = 256 * 1024;
 /// The most a `send` types at once, as much as one page's input message holds.
 pub const MAX_KEYS_BYTES: usize = 64 * 1024;
 /// How long an `exec` runs when the call names no `timeout_sec`, as the shell tool's default.
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
+pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,9 +79,14 @@ pub enum AgentRequest {
         #[serde(default)]
         timeout_sec: Option<u64>,
     },
+    /// `length` bytes of the file from `offset`, as text.
     Read {
         name: String,
         path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        length: Option<usize>,
     },
     Write {
         name: String,
@@ -117,6 +126,9 @@ pub enum AgentRequest {
         cols: u16,
         rows: u16,
     },
+    Close {
+        terminal: u64,
+    },
 }
 
 impl AgentRequest {
@@ -140,7 +152,8 @@ impl AgentRequest {
             | Self::Send { .. }
             | Self::Screen { .. }
             | Self::Since { .. }
-            | Self::Resize { .. } => None,
+            | Self::Resize { .. }
+            | Self::Close { .. } => None,
         }
     }
 }
@@ -161,21 +174,31 @@ impl From<AgentReply> for Result<Value, String> {
     }
 }
 
-/// What an `exec` answers: the newest [`MAX_STREAM_BYTES`] of each stream, decoded lossily, and
-/// how the command ended.
+/// What an `exec` answers: each stream rendered as the shell tool renders it, its newest bytes
+/// kept, and how the command ended.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExecReply {
-    pub stdout: String,
-    pub stderr: String,
-    /// Older output of the stream was left out.
-    pub stdout_truncated: bool,
-    pub stderr_truncated: bool,
-    /// Every byte the stream wrote, kept or not.
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
-    /// `None` when the command ran out of time.
+    pub stdout: RenderedStream,
+    pub stderr: RenderedStream,
+    /// The UTF-8 bytes each stream decoded to, kept or not.
+    pub stdout_utf8_bytes: u64,
+    pub stderr_utf8_bytes: u64,
+    /// The decoded chunks the command wrote.
+    pub chunks: u64,
+    /// `None` when the command was killed for its time or its output.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
+    pub output_limit_exceeded: bool,
+    pub duration_ms: u64,
+}
+
+/// What `read` answers: the text from `offset` up to `next`, where the next page starts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadReply {
+    pub text: String,
+    pub offset: u64,
+    pub next: u64,
+    pub eof: bool,
 }
 
 /// What `since` answers: terminal output from `from` up to `cursor`, as text with escape

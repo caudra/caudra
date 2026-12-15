@@ -1221,13 +1221,15 @@ async fn run_inner(
             }
         };
 
-        let output_label = invocation.shell_timeout().and_then(|_| {
-            invocation
-                .permission_input()
-                .unwrap_or(input)
-                .get(BASH_COMMAND_FIELD)
-                .and_then(Value::as_str)
-                .map(crate::tool_output::shell_output_label)
+        let output_label = invocation.output_label().or_else(|| {
+            invocation.shell_timeout().and_then(|_| {
+                invocation
+                    .permission_input()
+                    .unwrap_or(input)
+                    .get(BASH_COMMAND_FIELD)
+                    .and_then(Value::as_str)
+                    .map(crate::tool_output::shell_output_label)
+            })
         });
         let owned_shell = invocation.shell_timeout().zip(ctx.job_scope());
         if let Some((timeout, scope)) = owned_shell {

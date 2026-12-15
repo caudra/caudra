@@ -9,7 +9,9 @@ use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
-use microsandbox::sandbox::{ExecOptionsBuilder, MAX_SANDBOX_LIST_LIMIT, SandboxStatus};
+use microsandbox::sandbox::{
+    ExecOptionsBuilder, FsEntryKind, MAX_SANDBOX_LIST_LIMIT, SandboxStatus,
+};
 use microsandbox::{
     Context, ExecEvent as SdkExecEvent, ExecHandle, Image, JobAttachment, JobError, LocalContext,
     MicrosandboxError, Sandbox, Sandboxes,
@@ -19,8 +21,8 @@ use thiserror::Error;
 
 use crate::backend::{
     BackendError, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent, ExecRun,
-    ExecSpec, ImageInfo, JobSummary, LogTail, ProcessSpec, PtyAttachment, PtyEvent, PtyJob,
-    PtySize, PtySpec,
+    ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, ProcessSpec, PtyAttachment,
+    PtyEvent, PtyJob, PtySize, PtySpec,
 };
 use crate::runtime::home::{self, HomeError};
 use crate::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
@@ -248,9 +250,36 @@ impl ComputerBackend for MicrosandboxBackend {
             .collect())
     }
 
-    async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, BackendError> {
+    /// Streams the file from its start, skipping to `offset`, and stops at `length` bytes, so a
+    /// file that grew after it was measured is still read only that far.
+    async fn read_file(
+        &self,
+        name: &str,
+        path: &str,
+        read: FileRead,
+    ) -> Result<FileSlice, BackendError> {
         let sandbox = self.running(name).await?;
-        sandbox.fs().read(path).await.map_err(backend_error)
+        let fs = sandbox.fs();
+        let metadata = fs.stat(path).await.map_err(backend_error)?;
+        if metadata.kind != FsEntryKind::File {
+            return Err(BackendError::NotAFile(path.to_owned()));
+        }
+        read.check(path, metadata.size)?;
+        let mut stream = fs.read_stream(path).await.map_err(backend_error)?;
+        let mut skip = read.offset;
+        let mut bytes = Vec::new();
+        while bytes.len() < read.length
+            && let Some(chunk) = stream.recv().await.map_err(backend_error)?
+        {
+            let skipped = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
+            skip -= skipped as u64;
+            let kept = &chunk[skipped..];
+            bytes.extend_from_slice(&kept[..kept.len().min(read.length - bytes.len())]);
+        }
+        Ok(FileSlice {
+            bytes: Bytes::from(bytes),
+            size: metadata.size,
+        })
     }
 
     async fn write_file(
@@ -373,6 +402,10 @@ impl ExecRun for MicrosandboxRun {
         Err(BackendError::Runtime(
             "the command's output ended before it exited".to_owned(),
         ))
+    }
+
+    async fn kill(&mut self) -> Result<(), BackendError> {
+        self.handle.kill().await.map_err(backend_error)
     }
 }
 

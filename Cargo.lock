@@ -2529,6 +2529,7 @@ dependencies = [
  "workcell-code-intel",
  "workcell-net",
  "workcell-output-filter",
+ "workcell-shell",
  "workcell-tool-contract",
  "workspace-hack",
  "x509-parser",

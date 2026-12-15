@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_computer::backend::{
-    Command, ComputerState, ExecOutput, ExecSpec, ProcessSpec, PtyAttachment, PtyEvent, PtySize,
-    PtySpec, collect,
+    BackendError, Command, ComputerState, ExecEvent, ExecOutput, ExecSpec, FileRead, ProcessSpec,
+    PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
 };
 use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, Opened, USER_CREATOR};
@@ -57,6 +57,15 @@ const OUTPUT_WAIT: Duration = Duration::from_secs(30);
 const KEPT_FILE: &str = "/root/kept.txt";
 const KEPT: &[u8] = b"kept across a stop";
 const SUCCESS: &str = "true";
+/// A file that never ends, which a read must refuse before reading.
+const ENDLESS_FILE: &str = "/dev/zero";
+const HANGING_SCRIPT: &str = "sleep 600";
+const KILL_WAIT: Duration = Duration::from_secs(30);
+const WHOLE_FILE: FileRead = FileRead {
+    offset: 0,
+    length: KEPT.len(),
+    max_size: KEPT.len() as u64,
+};
 
 #[test]
 fn caudra_runs_computers_as_its_own_runtime() {
@@ -97,6 +106,29 @@ async fn run(home: &Path, state: &StateDir) {
     removed.unwrap();
 }
 
+/// Starts a command that would run for ten minutes and kills it.
+async fn killed(computers: &Computers, name: &str) -> Result<()> {
+    let mut run = computers
+        .exec(
+            name,
+            ExecSpec {
+                command: Command::Shell(HANGING_SCRIPT.to_owned()),
+                process: ProcessSpec::default(),
+                timeout: None,
+            },
+        )
+        .await?;
+    run.kill().await?;
+    loop {
+        match tokio::time::timeout(KILL_WAIT, run.next()).await {
+            Ok(Ok(Some(ExecEvent::Exited(_)) | None)) => return Ok(()),
+            Ok(Ok(Some(_))) => {}
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err(eyre!("the killed command kept running")),
+        }
+    }
+}
+
 /// Checks with `ensure!` rather than asserts, so the VM is removed whatever fails.
 async fn exercise(home: &Path, state: &StateDir, name: &str) -> Result<()> {
     let Opened { computers, .. } = open(home, state).await?;
@@ -123,8 +155,20 @@ async fn exercise(home: &Path, state: &StateDir, name: &str) -> Result<()> {
     timed("stopped", computers.stop(name)).await?;
     ensure!(computers.get(name).await?.state == Some(ComputerState::Stopped));
     timed("started", computers.start(name)).await?;
-    let kept = computers.backend().read_file(name, KEPT_FILE).await?;
-    ensure!(kept.as_ref() == KEPT, "the disk lost {KEPT_FILE}");
+    let kept = computers
+        .backend()
+        .read_file(name, KEPT_FILE, WHOLE_FILE)
+        .await?;
+    ensure!(kept.bytes.as_ref() == KEPT, "the disk lost {KEPT_FILE}");
+    let endless = computers
+        .backend()
+        .read_file(name, ENDLESS_FILE, WHOLE_FILE)
+        .await;
+    ensure!(
+        matches!(endless, Err(BackendError::NotAFile(_))),
+        "{endless:?}"
+    );
+    timed("killed a command", killed(&computers, name)).await?;
     drop(computers);
 
     let reopened = timed("reopened", open(home, state)).await?;

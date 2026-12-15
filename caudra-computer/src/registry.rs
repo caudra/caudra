@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use bytes::Bytes;
 use caudra_config::ComputersConfig;
 use caudra_config::computers::ComputerNetwork;
 use caudra_storage::auth::now_millis;
@@ -16,14 +15,16 @@ use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::backend::{
-    BackendError, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, LogTail,
-    ProcessSpec, PtyJob, PtySpec,
+    BackendError, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, FileRead,
+    FileSlice, LogTail, ProcessSpec, PtyJob, PtySpec,
 };
 use crate::catalog::{Catalog, CatalogError, ImageCapabilities};
 use crate::name::{self, NameError};
 
 /// `created_by` for a computer a person made rather than a session.
 pub const USER_CREATOR: &str = "user";
+/// `created_by` for a computer an agent made outside any session.
+pub const AGENT_CREATOR: &str = "agent";
 pub const MAX_CPUS: u32 = 64;
 pub const MAX_MEMORY_MIB: u32 = 256 * 1024;
 pub const MAX_DISK_GIB: u32 = 4096;
@@ -75,7 +76,7 @@ pub struct CreateRequest {
     pub disk_gib: Option<u32>,
     pub network: Option<ComputerNetwork>,
     pub project: Option<String>,
-    /// [`USER_CREATOR`] or a session id.
+    /// [`USER_CREATOR`], [`AGENT_CREATOR`] or a session id.
     pub created_by: String,
 }
 
@@ -301,9 +302,17 @@ impl Computers {
         self.backend.exec(name, &spec).await.map_err(gone(name))
     }
 
-    pub async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, RegistryError> {
+    pub async fn read_file(
+        &self,
+        name: &str,
+        path: &str,
+        read: FileRead,
+    ) -> Result<FileSlice, RegistryError> {
         self.record(name).await?;
-        self.backend.read_file(name, path).await.map_err(gone(name))
+        self.backend
+            .read_file(name, path, read)
+            .await
+            .map_err(gone(name))
     }
 
     pub async fn write_file(
@@ -888,8 +897,8 @@ mod tests {
             command.clone(),
             CannedExec {
                 stdout: STDOUT.to_vec(),
-                stderr: Vec::new(),
                 code,
+                ..CannedExec::default()
             },
         );
         block_on(async {

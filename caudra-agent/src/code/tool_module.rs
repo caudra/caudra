@@ -2888,6 +2888,7 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("screen"),
         action("since"),
         action("resize"),
+        action("close"),
     ],
 };
 
@@ -2904,7 +2905,7 @@ pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
     cues: &["computer", "sandbox", "virtual machine", "linux box"],
     namespace: COMPUTER_MODULE,
     summary: "`computer`: Linux computers in microVMs that `caudra serve` runs; sandboxes, running commands, files, terminals",
-    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, always asks the user. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`.\n\
+    page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`.\n\
 Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await computer.exec(\"box\", \"uname -a\")` and `run.output`.",
     members: &[
         MemberDoc {
@@ -2921,13 +2922,17 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             returns: Type::List(&Type::Dict),
             replay_safe: true,
             read_first: false,
-            page: "Returns every computer, each `{ name, image, state, cpus, memory_mib, disk_gib, network, created_by }`. `state` is `running`, `stopped` or `missing`.",
+            page: "Returns every computer, each `{ name, image, state, cpus, memory_mib, disk_gib, network, created_by }`. `state` is `starting`, `running`, `paused`, `stopped`, `crashed` or `missing`.",
         },
         MemberDoc {
             name: "create",
             params: &[
                 COMPUTER_NAME,
-                Param::required("image", Type::Str, "An image id from `images`, or an OCI reference."),
+                Param::required(
+                    "image",
+                    Type::Str,
+                    "An image id from `images`, or an OCI reference.",
+                ),
                 Param::optional("cpus", Type::Int, Fallback::Null, "Virtual CPUs."),
                 Param::optional("memory_mib", Type::Int, Fallback::Null, "Memory in MiB."),
                 Param::optional("disk_gib", Type::Int, Fallback::Null, "Disk in GiB."),
@@ -2971,7 +2976,12 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             name: "remove",
             params: &[
                 COMPUTER_NAME,
-                Param::optional("stop", Type::Bool, Fallback::Null, "Stop it first if it runs."),
+                Param::optional(
+                    "stop",
+                    Type::Bool,
+                    Fallback::Null,
+                    "Stop it first if it runs.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -2983,27 +2993,52 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             params: &[
                 COMPUTER_NAME,
                 Param::required("command", Type::Str, "A shell command."),
-                Param::optional("cwd", Type::Str, Fallback::Null, "The directory it runs in."),
-                Param::optional("env", Type::Dict, Fallback::Null, "Environment variables, names to strings."),
+                Param::optional(
+                    "cwd",
+                    Type::Str,
+                    Fallback::Null,
+                    "The directory it runs in.",
+                ),
+                Param::optional(
+                    "env",
+                    Type::Dict,
+                    Fallback::Null,
+                    "Environment variables, names to strings.",
+                ),
                 Param::optional(
                     "timeout_sec",
                     Type::Int,
                     Fallback::Null,
-                    "Seconds before it is stopped: 120 by default, at most 600.",
+                    "Seconds before it is stopped, from 1 to 600: 120 by default.",
                 ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Runs `command` with `sh -c` in a running computer and waits for it to end. Returns `{ exit_code, timed_out, output, output_id }`. `output` is stdout and stderr, filtered as `shell` filters its own. A command that fails still returns, with its `exit_code`. One that runs out of time throws with what it printed. When filtering or the size limit left something out, `output_id` names the full output, which `tool_output` reads.",
+            page: "Runs `command` with `sh -c` in a running computer and waits for it to end. Returns `{ exit_code, timed_out, output, output_id }`. `output` is stdout and stderr, filtered as `shell` filters its own. A command that fails still returns, with its `exit_code`. One that runs out of time, or prints more than 100 MiB, is killed and throws with what it printed. The snippet's own `timeoutSec` (120 by default) bounds the command too, so raise it for a long one. When the output was long, `output_id` names a saved copy, which `tool_output` reads.",
         },
         MemberDoc {
             name: "read",
-            params: &[COMPUTER_NAME, GUEST_PATH],
+            params: &[
+                COMPUTER_NAME,
+                GUEST_PATH,
+                Param::optional(
+                    "offset",
+                    Type::Int,
+                    Fallback::Null,
+                    "The byte to start at: 0 by default.",
+                ),
+                Param::optional(
+                    "length",
+                    Type::Int,
+                    Fallback::Null,
+                    "The bytes to read: 256 KiB by default, at most 1 MiB.",
+                ),
+            ],
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ path, text }` of a UTF-8 file up to 16 MiB. Use `download` for any other file.",
+            page: "Returns `{ text, offset, next, eof }`: a page of a UTF-8 file, from `offset` up to `next`, kept whole at character boundaries. Pass `next` as the next `offset` until `eof`. Use `download` for a file that is not text.",
         },
         MemberDoc {
             name: "write",
@@ -3047,13 +3082,17 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Opens a login shell in a running computer, which the user can watch on the Computers page. Returns `{ terminal, cols, rows }`; pass `terminal` to `send`, `since`, `screen` and `resize`.",
+            page: "Opens a login shell in a running computer, which the user can watch on the Computers page. Returns `{ terminal, cols, rows }`; pass `terminal` to `send`, `since`, `screen`, `resize` and `close`.",
         },
         MemberDoc {
             name: "send",
             params: &[
                 TERMINAL_ID,
-                Param::required("keys", Type::Str, "What to type, with `\\r` for Enter and `\\u0003` for Ctrl-C."),
+                Param::required(
+                    "keys",
+                    Type::Str,
+                    "What to type, with `\\r` for Enter and `\\u0003` for Ctrl-C.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
@@ -3072,7 +3111,12 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             name: "since",
             params: &[
                 TERMINAL_ID,
-                Param::optional("cursor", Type::Int, Fallback::Null, "The `cursor` the last `since` returned."),
+                Param::optional(
+                    "cursor",
+                    Type::Int,
+                    Fallback::Null,
+                    "The `cursor` the last `since` returned.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: true,
@@ -3090,6 +3134,14 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: false,
             read_first: false,
             page: "Resizes the terminal. Returns `{ cols, rows }`.",
+        },
+        MemberDoc {
+            name: "close",
+            params: &[TERMINAL_ID],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Closes the terminal and ends its shell. Returns `{ closed }`.",
         },
     ],
 };

@@ -28,11 +28,14 @@ mod tests {
     use super::decode_utf8_prefix;
 
     const SMILE: &str = "🙂";
+    const PLAIN: &str = "plain";
+    const CUT_SMILE: &[u8] = &[b'a', 0xF0, 0x9F];
+    const INVALID: &[u8] = &[b'a', 0xFF, b'b'];
 
-    #[test_case(b"plain", "plain", 5 ; "complete text is consumed whole")]
-    #[test_case(&[b'a', 0xF0, 0x9F], "a", 1 ; "a cut character waits for more bytes")]
-    #[test_case(&[b'a', 0xFF, b'b'], "a\u{FFFD}", 2 ; "an invalid byte is replaced at once")]
-    #[test_case(&[], "", 0 ; "nothing decodes nothing")]
+    #[test_case(PLAIN.as_bytes(), PLAIN, PLAIN.len() ; "complete_text_is_consumed_whole")]
+    #[test_case(CUT_SMILE, "a", 1 ; "a_cut_character_waits_for_more_bytes")]
+    #[test_case(INVALID, "a\u{FFFD}", 2 ; "an_invalid_byte_is_replaced_at_once")]
+    #[test_case(&[], "", 0 ; "nothing_decodes_nothing")]
     fn decodes_the_available_prefix(bytes: &[u8], expected: &str, consumed: usize) {
         let mut text = String::new();
         assert_eq!(decode_utf8_prefix(bytes, &mut text), consumed);

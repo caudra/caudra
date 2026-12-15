@@ -351,8 +351,8 @@ impl ShellToolGroup {
             OutputFilter::for_command(&analysis, output_filter),
         );
         let output = ShellOutput {
-            version: 1,
-            kind: "shell",
+            version: ShellOutput::VERSION,
+            kind: ShellOutput::KIND,
             relative_workdir,
             timeout_ms,
             duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),

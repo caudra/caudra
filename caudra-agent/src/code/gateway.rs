@@ -61,6 +61,7 @@ use crate::restart::RunDeadline;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
+use crate::types::ToolOutput;
 use crate::{AgentEvent, ToolStartEvent};
 
 /// A result larger than this throws rather than reaching the snippet.
@@ -72,6 +73,9 @@ pub const DECISIONS_ROW: &str = "decisions";
 
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
+/// The field of a hosted value that names its tool's saved full output, filled in once dispatch
+/// saved it.
+const OUTPUT_ID_FIELD: &str = "output_id";
 pub(super) const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";
@@ -1110,7 +1114,15 @@ impl Gateway {
             (true, outcome) => Some(outcome.map_or(ToolFailure::Other, failure_of)),
         };
         let text = done.composed_model_output();
-        let structured = hosted.take().or_else(|| output_value(&done.output));
+        let mut offered = hosted.take();
+        let exited = offered.is_some()
+            && matches!(&done.output, ToolOutput::Shell(shell) if shell.exit_code.is_some());
+        if let (Some(Value::Object(fields)), Some(saved)) = (&mut offered, &done.output_ref)
+            && fields.contains_key(OUTPUT_ID_FIELD)
+        {
+            fields.insert(OUTPUT_ID_FIELD.into(), saved.id.to_string().into());
+        }
+        let structured = offered.or_else(|| output_value(&done.output));
         let card = Some(Box::new(HostedResult {
             source: done.accounting.source.as_deref().map(str::to_owned),
             output: Some(done.output),
@@ -1120,6 +1132,7 @@ impl Gateway {
         Ok(HostedAnswer {
             lost: failure.is_some() && hosted.is_lost(),
             failure,
+            exited,
             text,
             screened,
             structured,
@@ -1138,6 +1151,7 @@ impl Gateway {
     ) -> ScriptReply {
         let HostedAnswer {
             failure,
+            exited,
             text,
             screened,
             structured,
@@ -1155,7 +1169,7 @@ impl Gateway {
             },
             Screened::Quiet => structured.unwrap_or_else(|| Value::String(text.clone())),
         };
-        let (status, error) = match failure {
+        let (status, error) = match failure.filter(|_| !exited) {
             None => {
                 let size = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
                 if size <= MAX_RESULT_BYTES {
@@ -1163,7 +1177,11 @@ impl Gateway {
                         index,
                         started,
                         Ending {
-                            status: CodeCallStatus::Success,
+                            status: match failure {
+                                None => CodeCallStatus::Success,
+                                Some(_) => CodeCallStatus::Error,
+                            },
+                            failure,
                             hosted: card,
                             ..Ending::default()
                         },
@@ -1462,6 +1480,9 @@ enum Hosting {
 /// What a hosted tool answered a module call, before the call's row settles.
 struct HostedAnswer {
     failure: Option<ToolFailure>,
+    /// A command the tool ran exited, so its value answers the snippet whatever its exit code,
+    /// while the row shows the failure as the shell tool's card does.
+    exited: bool,
     /// The tool failed because the service it reads could not answer it yet.
     lost: bool,
     text: String,

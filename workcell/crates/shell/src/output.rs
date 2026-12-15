@@ -5,6 +5,7 @@
 //! decoded replacement characters must not let malformed output evade the combined byte budget.
 
 use crate::types::{OutputEvent, ShellStream};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
@@ -12,16 +13,51 @@ use tokio::{
 };
 use workcell_output_filter::{RowRenderer, decode_utf8_prefix};
 
-pub(crate) const STREAM_CAPTURE_BYTES: usize = 1_048_576;
+/// The newest rendered bytes kept of each stream.
+pub const STREAM_CAPTURE_BYTES: usize = 1_048_576;
 pub(crate) const FALLBACK_PREVIEW_BYTES: usize = 24 * 1024;
 const CHUNK_BYTES: usize = 16 * 1024;
 const CHUNK_IDLE_FLUSH: std::time::Duration = std::time::Duration::from_millis(10);
+/// The raw bytes a command may write across both streams before it is killed.
+pub const OUTPUT_LIMIT_BYTES: u64 = 100 * 1024 * 1024;
 #[cfg(not(test))]
-pub(crate) const COMBINED_OUTPUT_BYTES: u64 = 100 * 1024 * 1024;
+pub(crate) const COMBINED_OUTPUT_BYTES: u64 = OUTPUT_LIMIT_BYTES;
 // Keep lifecycle coverage fast while exercising the same production limit path.
 #[cfg(test)]
 pub(crate) const COMBINED_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const OUTPUT_CHANNEL_CAPACITY: usize = 32;
+
+/// A stream's retained window once rendered, for a host that renders where the
+/// command runs and finishes the capture elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderedStream {
+    /// The window, decoded lossily where it cut a character.
+    pub text: String,
+    pub truncated: bool,
+    pub redraws: u64,
+}
+
+/// Decodes one pipe's bytes as the shell tool does, holding back a character a
+/// read cut in two.
+#[derive(Default)]
+pub struct StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl StreamDecoder {
+    pub fn push(&mut self, bytes: &[u8], text: &mut String) {
+        self.pending.extend_from_slice(bytes);
+        let consumed = decode_utf8_prefix(&self.pending, text);
+        self.pending.drain(..consumed);
+    }
+
+    /// Decodes what a stream that ended held back, lossily.
+    pub fn finish(&mut self, text: &mut String) {
+        if !self.pending.is_empty() {
+            text.push_str(&String::from_utf8_lossy(&std::mem::take(&mut self.pending)));
+        }
+    }
+}
 
 /// The retained window of one stream, rendered as a terminal would show it.
 ///
@@ -39,8 +75,31 @@ pub(crate) struct Tail {
     bytes: VecDeque<u8>,
     renderer: RowRenderer,
     pub(crate) truncated: bool,
+    /// Redraws a window rendered elsewhere absorbed.
+    rendered_redraws: u64,
 }
+
+impl From<RenderedStream> for Tail {
+    fn from(rendered: RenderedStream) -> Self {
+        Self {
+            bytes: rendered.text.into_bytes().into(),
+            renderer: RowRenderer::default(),
+            truncated: rendered.truncated,
+            rendered_redraws: rendered.redraws,
+        }
+    }
+}
+
 impl Tail {
+    /// The window after [`Tail::finish`].
+    pub(crate) fn rendered(&self) -> RenderedStream {
+        RenderedStream {
+            text: self.text(),
+            truncated: self.truncated,
+            redraws: self.redraws(),
+        }
+    }
+
     pub(crate) fn push(&mut self, text: &str) {
         let mut rendered = String::new();
         self.renderer.push(text, &mut rendered);
@@ -59,7 +118,9 @@ impl Tail {
 
     /// Redraw frames absorbed by rendering, for disclosure to the caller.
     pub(crate) const fn redraws(&self) -> u64 {
-        self.renderer.redraws()
+        self.renderer
+            .redraws()
+            .saturating_add(self.rendered_redraws)
     }
 
     fn append(&mut self, bytes: &[u8]) {
@@ -109,7 +170,7 @@ pub(crate) async fn read_stream(
     sender: mpsc::Sender<OutputEvent>,
 ) {
     let mut buffer = [0_u8; CHUNK_BYTES];
-    let mut pending_bytes = Vec::new();
+    let mut decoder = StreamDecoder::default();
     let mut pending_text = String::new();
     let mut pending_raw_bytes = 0;
     loop {
@@ -139,16 +200,12 @@ pub(crate) async fn read_stream(
             break;
         }
         pending_raw_bytes += count;
-        pending_bytes.extend_from_slice(&buffer[..count]);
-        let consumed = decode_utf8_prefix(&pending_bytes, &mut pending_text);
-        pending_bytes.drain(..consumed);
+        decoder.push(&buffer[..count], &mut pending_text);
         if !emit_full_chunks(&mut pending_text, &mut pending_raw_bytes, stream, &sender).await {
             return;
         }
     }
-    if !pending_bytes.is_empty() {
-        pending_text.push_str(&String::from_utf8_lossy(&pending_bytes));
-    }
+    decoder.finish(&mut pending_text);
     let _ = emit_remainder(&mut pending_text, &mut pending_raw_bytes, stream, &sender).await;
 }
 

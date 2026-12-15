@@ -5,6 +5,8 @@
 //! dropped request does not cancel.
 
 mod agent;
+#[cfg(test)]
+mod parity;
 mod service;
 mod unavailable;
 
@@ -16,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use base64::DecodeError;
-use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
+use caudra_agent::tools::native::computer::wire::{
+    MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS,
+};
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
 use caudra_computer::microsandbox::OpenError;
@@ -120,6 +124,10 @@ pub(crate) enum ComputerRefusal {
     NotBase64(#[from] DecodeError),
     #[error("terminal {terminal} runs in computer {computer}")]
     OtherComputer { terminal: u64, computer: String },
+    #[error(
+        "timeout_sec must be from {MIN_EXEC_TIMEOUT_SECS} to {MAX_EXEC_TIMEOUT_SECS} seconds, not {0}"
+    )]
+    Timeout(u64),
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -158,7 +166,9 @@ impl ComputerRefusal {
             }
             Self::Terminal(refusal) => (refusal.status(), terminal_reason(refusal)),
             Self::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, REASON_INVALID),
-            Self::NotText(_) | Self::NotBase64(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
+            Self::NotText(_) | Self::NotBase64(_) | Self::Timeout(_) => {
+                (StatusCode::BAD_REQUEST, REASON_INVALID)
+            }
             Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
             Self::Open(_)
             | Self::Home(_)
@@ -173,8 +183,12 @@ impl ComputerRefusal {
 fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
     match error {
         RegistryError::Name(_) => (StatusCode::BAD_REQUEST, REASON_INVALID_NAME),
-        RegistryError::Invalid(_) | RegistryError::Backend(BackendError::Invalid(_)) => {
+        RegistryError::Invalid(_)
+        | RegistryError::Backend(BackendError::Invalid(_) | BackendError::NotAFile(_)) => {
             (StatusCode::BAD_REQUEST, REASON_INVALID)
+        }
+        RegistryError::Backend(BackendError::TooLarge { .. }) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, REASON_INVALID)
         }
         RegistryError::Store(ComputerStoreError::Unknown(_))
         | RegistryError::Backend(BackendError::NotFound(_)) => {

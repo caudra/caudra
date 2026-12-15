@@ -40,6 +40,10 @@ pub enum BackendError {
     SpawnFailed(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("`{0}` is not a regular file")]
+    NotAFile(String),
+    #[error("`{path}` holds {size} bytes, more than the {max} one call moves")]
+    TooLarge { path: String, size: u64, max: u64 },
     #[error("the computer runtime failed: {0}")]
     Runtime(String),
 }
@@ -152,11 +156,13 @@ pub enum ExecEvent {
     Exited(i32),
 }
 
-/// A running command. Dropping it stops reading its output, not the command.
+/// A running command. Dropping it stops reading its output, not the command; [`ExecRun::kill`]
+/// stops the command.
 #[async_trait]
 pub trait ExecRun: Send {
     /// The next output chunk, then `Exited` once, then `None`.
     async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError>;
+    async fn kill(&mut self) -> Result<(), BackendError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,6 +256,36 @@ pub struct JobSummary {
     pub running: bool,
 }
 
+/// Which bytes of a guest file a read takes: at most `length` from `offset`, of a regular file
+/// no larger than `max_size`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRead {
+    pub offset: u64,
+    pub length: usize,
+    pub max_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSlice {
+    pub bytes: Bytes,
+    /// The whole file's size.
+    pub size: u64,
+}
+
+impl FileRead {
+    /// Refuses a file of `size` bytes past [`FileRead::max_size`].
+    pub fn check(&self, path: &str, size: u64) -> Result<(), BackendError> {
+        match size > self.max_size {
+            true => Err(BackendError::TooLarge {
+                path: path.to_owned(),
+                size,
+                max: self.max_size,
+            }),
+            false => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageInfo {
     pub digest: Option<String>,
@@ -283,7 +319,14 @@ pub trait ComputerBackend: Send + Sync {
     ) -> Result<Box<dyn PtyAttachment>, BackendError>;
     /// The jobs still running.
     async fn jobs(&self, name: &str) -> Result<Vec<JobSummary>, BackendError>;
-    async fn read_file(&self, name: &str, path: &str) -> Result<Bytes, BackendError>;
+    /// Reads part of a regular file, refusing any other kind of file and one past the read's
+    /// `max_size` before reading it.
+    async fn read_file(
+        &self,
+        name: &str,
+        path: &str,
+        read: FileRead,
+    ) -> Result<FileSlice, BackendError>;
     async fn write_file(&self, name: &str, path: &str, contents: &[u8])
     -> Result<(), BackendError>;
     async fn copy_from_host(

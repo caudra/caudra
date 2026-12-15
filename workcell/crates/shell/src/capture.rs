@@ -5,7 +5,7 @@
 //! finishes it with the [`OutputFilter`] chosen from the command's analysis.
 
 use crate::{
-    output::{FALLBACK_PREVIEW_BYTES, Tail},
+    output::{FALLBACK_PREVIEW_BYTES, RenderedStream, Tail},
     types::{ShellCommandAnalysis, ShellFilterInfo, ShellStream},
 };
 use workcell_output_filter::{Rule as FilterRule, collapse_progress_lines, strip_escape_sequences};
@@ -83,6 +83,23 @@ impl OutputCapture {
         match stream {
             ShellStream::Stdout => self.stdout.push(text),
             ShellStream::Stderr => self.stderr.push(text),
+        }
+    }
+
+    /// The rendered windows of stdout and stderr, which
+    /// [`OutputCapture::from_rendered`] finishes as this capture would finish.
+    #[must_use]
+    pub fn into_rendered(mut self) -> (RenderedStream, RenderedStream) {
+        self.stdout.finish();
+        self.stderr.finish();
+        (self.stdout.rendered(), self.stderr.rendered())
+    }
+
+    #[must_use]
+    pub fn from_rendered(stdout: RenderedStream, stderr: RenderedStream) -> Self {
+        Self {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
         }
     }
 
@@ -343,6 +360,38 @@ mod tests {
         let rendered = render("make build", MAKE_OUTPUT, "warning: deprecated", Some(0));
         assert!(rendered.contains("gcc -O2 foo.c"), "{rendered}");
         assert!(rendered.contains("warning: deprecated"), "{rendered}");
+    }
+
+    fn redrawn_build(rows: usize) -> String {
+        (0..rows)
+            .map(|row| format!("{row:>6}%\r[{:=<60}]\rcompiled unit {row:<70}\n", ""))
+            .collect()
+    }
+
+    #[test_case(MAKE_OUTPUT.to_owned(), Some(0); "short_output")]
+    #[test_case(redrawn_build(20_000), Some(0); "redraws_past_the_window")]
+    #[test_case(redrawn_build(10), Some(2); "a_failure")]
+    fn a_capture_rendered_elsewhere_finishes_the_same(stdout: String, exit_code: Option<i32>) {
+        let filter = OutputFilter::for_command(
+            &crate::permission::analyze_command("make build", None),
+            true,
+        );
+        let fill = |capture: &mut OutputCapture| {
+            for chunk in stdout.as_bytes().chunks(4_096) {
+                capture.push(ShellStream::Stdout, std::str::from_utf8(chunk).unwrap());
+            }
+            capture.push(ShellStream::Stderr, CARGO_TEST_STDERR);
+        };
+        let mut direct = OutputCapture::default();
+        fill(&mut direct);
+        let mut remote = OutputCapture::default();
+        fill(&mut remote);
+
+        let (out, err) = remote.into_rendered();
+        let expected = direct.finish(exit_code, filter);
+        let restored = OutputCapture::from_rendered(out, err).finish(exit_code, filter);
+
+        assert_eq!(format!("{restored:?}"), format!("{expected:?}"));
     }
 
     #[test_case(true; "filtered")]

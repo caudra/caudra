@@ -80,6 +80,11 @@ pub struct ShellOutput {
     pub stderr_redraws_collapsed: u64,
 }
 
+impl ShellOutput {
+    pub const VERSION: u8 = 1;
+    pub const KIND: &'static str = "shell";
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ShellStream {

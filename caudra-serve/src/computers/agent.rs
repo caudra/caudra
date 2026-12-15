@@ -1,7 +1,7 @@
 //! The calls a session's `computer` module sends over the command line's secret, each answered
 //! with an [`AgentReply`], a refusal as much as a result.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,20 +13,25 @@ use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, ExecReply,
-    MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_SINCE_BYTES, MAX_STREAM_BYTES, PROTOCOL_VERSION,
-    SinceReply,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_READ_BYTES,
+    ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES, MAX_SINCE_BYTES,
+    MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
 };
-use caudra_computer::backend::{BackendError, Command, ExecEvent, ExecSpec, LogTail, ProcessSpec};
+use caudra_computer::backend::{
+    BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
+};
 use caudra_computer::catalog::Catalog;
-use caudra_computer::registry::{Computers, CreateRequest, RegistryError, USER_CREATOR};
+use caudra_computer::registry::{AGENT_CREATOR, Computers, CreateRequest, RegistryError};
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::time::{self, Instant};
 use workcell_output_filter::{
     collapse_progress_lines, decode_utf8_prefix, incomplete_escape_start,
 };
+use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecoder};
 
 use super::{
     ComputerRefusal, ComputerService, ComputerView, created, plain, service, started, stopped,
@@ -34,7 +39,7 @@ use super::{
 };
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
-use crate::terminal::{Printed, TerminalId};
+use crate::terminal::{Printed, TerminalId, TerminalInfo};
 
 /// How long past its own timeout a command's output is awaited before it counts as out of time.
 const EXEC_GRACE: Duration = Duration::from_secs(5);
@@ -43,10 +48,14 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(MAX_EXEC_TIMEOUT_S
 /// The largest call is an upload of the largest file in base64; the rest fits in the headroom.
 const AGENT_BODY_LIMIT: usize = MAX_FILE_BYTES.div_ceil(3) * 4 + AGENT_CALL_HEADROOM;
 const AGENT_CALL_HEADROOM: usize = 64 * 1024;
-/// The most bytes of a character cut off before the start of a terminal's output.
+/// The most bytes a UTF-8 character continues for after its first.
 const MAX_CONTINUATION_BYTES: usize = 3;
+const NEWLINE: u8 = b'\n';
+const TERMINAL_LOST: &str = "the terminal's start ended without an answer";
 
-/// The routes only the command line's secret opens.
+/// The routes only the command line's secret opens. A session's agent sends the secret it read
+/// from the server's record, as `caudra computer` does, so the server answers its calls as it
+/// answers that command.
 pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
     Router::new().route(
         AGENT_PATH,
@@ -125,7 +134,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 disk_gib,
                 network,
                 project: None,
-                created_by: call.session.unwrap_or_else(|| USER_CREATOR.to_owned()),
+                created_by: call.session.unwrap_or_else(|| AGENT_CREATOR.to_owned()),
             };
             json!(ComputerView::from(&created(service, request).await?))
         }
@@ -152,15 +161,16 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             env,
             timeout_sec,
         } => {
+            let timeout = exec_timeout(timeout_sec)?;
             let computers = service.computers().await?;
-            json!(exec(&computers, &name, command, cwd, env, timeout_sec).await?)
+            json!(exec(&computers, &name, command, cwd, env, timeout).await?)
         }
-        AgentRequest::Read { name, path } => {
-            let bytes = read(service, &name, &path).await?;
-            let text = String::from_utf8(bytes.into())
-                .map_err(|_| ComputerRefusal::NotText(path.clone()))?;
-            json!({ "path": path, "text": text })
-        }
+        AgentRequest::Read {
+            name,
+            path,
+            offset,
+            length,
+        } => json!(read_page(service, &name, &path, offset, length).await?),
         AgentRequest::Write { name, path, text } => {
             write(service, &name, &path, text.as_bytes()).await?;
             json!({ "path": path, "bytes": text.len() })
@@ -171,13 +181,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             json!({ "path": path, "bytes": bytes.len() })
         }
         AgentRequest::Download { name, path } => {
-            let bytes = read(service, &name, &path).await?;
+            let bytes = read_whole(service, &name, &path).await?;
             json!({ "data": STANDARD.encode(&bytes), "bytes": bytes.len() })
         }
         AgentRequest::Terminal { name, terminal } => {
             let id = match terminal {
                 Some(id) => TerminalId::from(id),
-                None => terminal_in(Arc::clone(state), name.clone()).await?.id,
+                None => delivered_terminal(state, name.clone()).await?.id,
             };
             let placed = state.terminals.placed(id)?;
             if let Some(asked) = terminal
@@ -199,7 +209,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             json!({ "bytes": bytes })
         }
         AgentRequest::Screen { terminal } => {
-            let shown = state.terminals.shown(TerminalId::from(terminal))?;
+            let shown = state.terminals.shown(TerminalId::from(terminal)).await?;
             json!({ "text": shown.text, "cols": shown.cols, "rows": shown.rows, "exited": shown.exited })
         }
         AgentRequest::Since { terminal, cursor } => {
@@ -216,14 +226,111 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         } => {
             state
                 .terminals
-                .resize_in_computer(TerminalId::from(terminal), cols, rows)?;
+                .resize_in_computer(TerminalId::from(terminal), cols, rows)
+                .await?;
             json!({ "cols": cols, "rows": rows })
+        }
+        AgentRequest::Close { terminal } => {
+            let id = TerminalId::from(terminal);
+            Arc::clone(&state.terminals).close_in_computer(id).await?;
+            json!({ "closed": terminal })
         }
     })
 }
 
-async fn read(service: &ComputerService, name: &str, path: &str) -> Result<Bytes, ComputerRefusal> {
-    let bytes = service.computers().await?.read_file(name, path).await?;
+/// Opens a terminal in computer `name`, closing it again when the call that asked was dropped
+/// before the terminal started, so no terminal runs that nobody holds.
+async fn delivered_terminal(
+    state: &Arc<NodeState>,
+    name: String,
+) -> Result<TerminalInfo, ComputerRefusal> {
+    let (deliver, delivered) = oneshot::channel();
+    let opening = Arc::clone(state);
+    tokio::spawn(async move {
+        let opened = terminal_in(Arc::clone(&opening), name).await;
+        if let Err(Ok(undelivered)) = deliver.send(opened) {
+            let terminals = Arc::clone(&opening.terminals);
+            let id = undelivered.id;
+            if let Err(error) = terminals.close_in_computer(id).await {
+                tracing::warn!(%error, terminal = ?id, "an undelivered terminal stayed open");
+            }
+        }
+    });
+    delivered.await.map_err(|_| ComputerRefusal::Request {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: TERMINAL_LOST.to_owned(),
+    })?
+}
+
+/// The page of a UTF-8 file from `offset`: `length` bytes, run on to the end of a character the
+/// page cuts, and from the start of the next character when `offset` falls inside one.
+async fn read_page(
+    service: &ComputerService,
+    name: &str,
+    path: &str,
+    offset: Option<u64>,
+    length: Option<usize>,
+) -> Result<ReadReply, ComputerRefusal> {
+    let offset = offset.unwrap_or_default();
+    let length = length
+        .unwrap_or(DEFAULT_READ_BYTES)
+        .clamp(1, MAX_READ_BYTES);
+    let read = FileRead {
+        offset,
+        length: length + 2 * MAX_CONTINUATION_BYTES,
+        max_size: u64::MAX,
+    };
+    let slice = service
+        .computers()
+        .await?
+        .read_file(name, path, read)
+        .await?;
+    let skipped = match offset {
+        0 => 0,
+        _ => continuations(&slice.bytes),
+    };
+    let body = &slice.bytes[skipped..];
+    let end = length.min(body.len());
+    let end = end + continuations(&body[end..]);
+    let text =
+        std::str::from_utf8(&body[..end]).map_err(|_| ComputerRefusal::NotText(path.to_owned()))?;
+    let start = offset + skipped as u64;
+    let next = start + end as u64;
+    Ok(ReadReply {
+        text: text.to_owned(),
+        offset: start,
+        next,
+        eof: next >= slice.size,
+    })
+}
+
+/// How many of the first bytes continue a character that started before them.
+fn continuations(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .take(MAX_CONTINUATION_BYTES)
+        .take_while(|byte| **byte & 0xC0 == 0x80)
+        .count()
+}
+
+/// A whole file of at most [`MAX_FILE_BYTES`], refused when it grew past them after it was
+/// measured.
+async fn read_whole(
+    service: &ComputerService,
+    name: &str,
+    path: &str,
+) -> Result<Bytes, ComputerRefusal> {
+    let read = FileRead {
+        offset: 0,
+        length: MAX_FILE_BYTES + 1,
+        max_size: MAX_FILE_BYTES as u64,
+    };
+    let bytes = service
+        .computers()
+        .await?
+        .read_file(name, path, read)
+        .await?
+        .bytes;
     bounded(path, bytes.len())?;
     Ok(bytes)
 }
@@ -252,21 +359,23 @@ fn bounded(path: &str, bytes: usize) -> Result<(), ComputerRefusal> {
     }
 }
 
-/// Runs `command` with `sh -c` to its end or its timeout, keeping the newest
-/// [`MAX_STREAM_BYTES`] of each stream.
+fn exec_timeout(timeout_sec: Option<u64>) -> Result<Duration, ComputerRefusal> {
+    match timeout_sec.unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS) {
+        secs @ MIN_EXEC_TIMEOUT_SECS..=MAX_EXEC_TIMEOUT_SECS => Ok(Duration::from_secs(secs)),
+        secs => Err(ComputerRefusal::Timeout(secs)),
+    }
+}
+
+/// Runs `command` with `sh -c` to its end, its timeout, or as much output as the shell tool lets
+/// a command write, rendering each stream as the shell tool renders its own.
 async fn exec(
     computers: &Computers,
     name: &str,
     command: String,
     cwd: Option<String>,
     env: BTreeMap<String, String>,
-    timeout_sec: Option<u64>,
+    timeout: Duration,
 ) -> Result<ExecReply, ComputerRefusal> {
-    let timeout = Duration::from_secs(
-        timeout_sec
-            .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
-            .min(MAX_EXEC_TIMEOUT_SECS),
-    );
     let spec = ExecSpec {
         command: Command::Shell(command),
         process: ProcessSpec {
@@ -276,86 +385,173 @@ async fn exec(
         },
         timeout: Some(timeout),
     };
-    let mut run = computers.exec(name, spec).await?;
-    let deadline = Instant::now() + timeout + EXEC_GRACE;
-    let (mut stdout, mut stderr) = (Tail::default(), Tail::default());
+    let started = Instant::now();
+    let mut run = Running(Some(computers.exec(name, spec).await?));
+    let deadline = started + timeout + EXEC_GRACE;
+    let mut capture = Capture::default();
     let mut exit_code = None;
-    let timed_out = loop {
+    let (timed_out, output_limit_exceeded) = loop {
         match time::timeout_at(deadline, run.next()).await {
-            Ok(Ok(Some(ExecEvent::Stdout(chunk)))) => stdout.push(chunk),
-            Ok(Ok(Some(ExecEvent::Stderr(chunk)))) => stderr.push(chunk),
+            Ok(Ok(Some(ExecEvent::Stdout(chunk)))) => {
+                if !capture.push(ShellStream::Stdout, &chunk) {
+                    break (false, true);
+                }
+            }
+            Ok(Ok(Some(ExecEvent::Stderr(chunk)))) => {
+                if !capture.push(ShellStream::Stderr, &chunk) {
+                    break (false, true);
+                }
+            }
             Ok(Ok(Some(ExecEvent::Exited(code)))) => exit_code = Some(code),
-            Ok(Ok(None)) => break false,
-            Ok(Err(BackendError::TimedOut(_))) | Err(_) => break true,
+            Ok(Ok(None)) => break (false, false),
+            Ok(Err(BackendError::TimedOut(_))) | Err(_) => break (true, false),
             Ok(Err(error)) => return Err(RegistryError::Backend(error).into()),
         }
     };
-    let (stdout, stdout_truncated, stdout_bytes) = stdout.finish();
-    let (stderr, stderr_truncated, stderr_bytes) = stderr.finish();
-    Ok(ExecReply {
-        stdout,
-        stderr,
-        stdout_truncated,
-        stderr_truncated,
-        stdout_bytes,
-        stderr_bytes,
-        exit_code: exit_code.filter(|_| !timed_out),
+    match timed_out || output_limit_exceeded {
+        true => run.kill().await,
+        false => run.ended(),
+    }
+    let killed = timed_out || output_limit_exceeded;
+    Ok(capture.reply(Ended {
+        exit_code: exit_code.filter(|_| !killed),
         timed_out,
-    })
+        output_limit_exceeded,
+        duration: started.elapsed(),
+    }))
 }
 
-/// The newest [`MAX_STREAM_BYTES`] of a stream, and how much it wrote.
-#[derive(Default)]
-struct Tail {
-    chunks: VecDeque<Bytes>,
-    kept: usize,
-    written: u64,
-    dropped: bool,
-}
+/// A command the server killed unless it ended, so a call that is dropped or runs out of time
+/// stops it.
+struct Running(Option<Box<dyn ExecRun>>);
 
-impl Tail {
-    fn push(&mut self, chunk: Bytes) {
-        self.written += chunk.len() as u64;
-        self.kept += chunk.len();
-        self.chunks.push_back(chunk);
-        while let Some(oldest) = self.chunks.front()
-            && self.kept - oldest.len() >= MAX_STREAM_BYTES
-        {
-            self.kept -= oldest.len();
-            self.chunks.pop_front();
-            self.dropped = true;
+impl Running {
+    async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
+        match &mut self.0 {
+            Some(run) => run.next().await,
+            None => Ok(None),
         }
     }
 
-    /// The kept text, decoded lossily, whether older output was left out, and every byte written.
-    fn finish(mut self) -> (String, bool, u64) {
-        let tail = LogTail::of(
-            self.chunks.make_contiguous(),
-            MAX_STREAM_BYTES,
-            self.dropped,
-        );
-        (
-            String::from_utf8_lossy(&tail.bytes).into_owned(),
-            tail.truncated,
-            self.written,
-        )
+    fn ended(&mut self) {
+        self.0 = None;
+    }
+
+    async fn kill(&mut self) {
+        if let Some(mut run) = self.0.take() {
+            kill(run.as_mut()).await;
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut run) = self.0.take()
+            && let Ok(runtime) = Handle::try_current()
+        {
+            runtime.spawn(async move { kill(run.as_mut()).await });
+        }
+    }
+}
+
+async fn kill(run: &mut dyn ExecRun) {
+    if let Err(error) = run.kill().await {
+        tracing::warn!(%error, "a computer command was not killed");
+    }
+}
+
+/// How a command ended.
+struct Ended {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    output_limit_exceeded: bool,
+    duration: Duration,
+}
+
+/// A command's output as the shell tool takes in a process's: each stream decoded as its pipe
+/// would be and rendered as a terminal shows it, with every byte counted.
+#[derive(Default)]
+struct Capture {
+    output: OutputCapture,
+    stdout: StreamDecoder,
+    stderr: StreamDecoder,
+    stdout_utf8_bytes: u64,
+    stderr_utf8_bytes: u64,
+    raw_bytes: u64,
+    chunks: u64,
+}
+
+impl Capture {
+    /// Takes in `chunk`, and says whether the command may write on: both streams together stay
+    /// within [`OUTPUT_LIMIT_BYTES`].
+    fn push(&mut self, stream: ShellStream, chunk: &[u8]) -> bool {
+        self.raw_bytes = self.raw_bytes.saturating_add(chunk.len() as u64);
+        let mut text = String::new();
+        self.decoder(stream).push(chunk, &mut text);
+        self.render(stream, &text);
+        self.raw_bytes <= OUTPUT_LIMIT_BYTES
+    }
+
+    fn decoder(&mut self, stream: ShellStream) -> &mut StreamDecoder {
+        match stream {
+            ShellStream::Stdout => &mut self.stdout,
+            ShellStream::Stderr => &mut self.stderr,
+        }
+    }
+
+    fn render(&mut self, stream: ShellStream, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.chunks += 1;
+        let bytes = match stream {
+            ShellStream::Stdout => &mut self.stdout_utf8_bytes,
+            ShellStream::Stderr => &mut self.stderr_utf8_bytes,
+        };
+        *bytes = bytes.saturating_add(text.len() as u64);
+        self.output.push(stream, text);
+    }
+
+    fn reply(mut self, ended: Ended) -> ExecReply {
+        for stream in [ShellStream::Stdout, ShellStream::Stderr] {
+            let mut text = String::new();
+            self.decoder(stream).finish(&mut text);
+            self.render(stream, &text);
+        }
+        let (stdout, stderr) = self.output.into_rendered();
+        ExecReply {
+            stdout,
+            stderr,
+            stdout_utf8_bytes: self.stdout_utf8_bytes,
+            stderr_utf8_bytes: self.stderr_utf8_bytes,
+            chunks: self.chunks,
+            exit_code: ended.exit_code,
+            timed_out: ended.timed_out,
+            output_limit_exceeded: ended.output_limit_exceeded,
+            duration_ms: u64::try_from(ended.duration.as_millis()).unwrap_or(u64::MAX),
+        }
     }
 }
 
 /// Terminal output as text: without colours, cursor moves or controls, with progress frames
-/// collapsed. A character or an escape sequence the end cuts short waits for the next call.
+/// collapsed. A character or an escape sequence the end cuts short waits for the next call, until
+/// the terminal exited, when nothing more can finish it. A window that starts after output the
+/// terminal dropped starts at its first line.
 fn since(printed: Printed) -> SinceReply {
     let Printed {
         bytes,
         from,
         exited,
+        cut,
     } = printed;
-    let cut_character = bytes
-        .iter()
-        .take(MAX_CONTINUATION_BYTES)
-        .take_while(|byte| *byte & 0xC0 == 0x80)
-        .count();
-    let bytes = &bytes[cut_character..];
+    let skipped = match cut {
+        true => bytes
+            .iter()
+            .position(|byte| *byte == NEWLINE)
+            .map_or_else(|| continuations(&bytes), |newline| newline + 1),
+        false => 0,
+    };
+    let bytes = &bytes[skipped..];
     let mut text = String::new();
     let mut consumed = 0;
     while consumed < bytes.len() {
@@ -364,14 +560,17 @@ fn since(printed: Printed) -> SinceReply {
             decoded => consumed += decoded,
         }
     }
-    if text.len() == consumed
-        && let Some(escape) = incomplete_escape_start(&text)
+    if exited {
+        text.push_str(&String::from_utf8_lossy(&bytes[consumed..]));
+        consumed = bytes.len();
+    } else if let Some(escape) = incomplete_escape_start(&text)
+        && text[escape..].is_ascii()
     {
+        consumed -= text.len() - escape;
         text.truncate(escape);
-        consumed = escape;
     }
     let (text, _) = collapse_progress_lines(&plain(&text));
-    let from = from + cut_character as u64;
+    let from = from + skipped as u64;
     SinceReply {
         text,
         cursor: from + consumed as u64,
@@ -382,13 +581,27 @@ fn since(printed: Printed) -> SinceReply {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::tools::native::computer::wire::MAX_KEYS_BYTES;
-    use caudra_computer::fake::CannedExec;
-    use http::Method;
-    use test_case::test_case;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
 
-    use super::*;
-    use crate::terminal::TerminalRefusal;
+    use axum::body::Bytes;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use caudra_agent::tools::native::computer::wire::{
+        AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, MAX_KEYS_BYTES,
+        PROTOCOL_VERSION, ReadReply, SinceReply,
+    };
+    use caudra_computer::backend::{BackendError, Command};
+    use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
+    use caudra_computer::registry::AGENT_CREATOR;
+    use http::{Method, StatusCode};
+    use serde_json::{Value, json};
+    use test_case::test_case;
+    use tokio::time::{self, Instant};
+    use workcell_shell::{OutputCapture, ShellStream};
+
+    use super::{ComputerRefusal, since};
+    use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
 
     const CURSOR: u64 = 100;
@@ -397,19 +610,25 @@ mod tests {
     const IMAGE: &str = "docker.io/library/debian:stable";
     const SESSION: &str = "session-1";
     const COMMAND: &str = "cargo build";
+    const HANGING: &str = "sleep infinity";
     const STDOUT: &str = "   Compiling app v0.1.0\n    Finished `dev` profile\n";
     const STDERR: &str = "warning: unused variable\n";
     const EXIT_CODE: i32 = 3;
     const FILE: &str = "/tmp/notes.txt";
+    const DEVICE: &str = "/dev/zero";
     const TEXT: &str = "written by an agent\n";
+    /// One character of each UTF-8 length: bytes 0, 1..3, 3..6, 6..10 and 10.
+    const WIDE_TEXT: &str = "aé€😀z";
     const BINARY: &[u8] = &[0xFF, 0xFE, 0x00];
     const TYPED: &str = "typed by an agent";
     const NO_TERMINAL: u64 = 9_999;
     const COLS: u16 = 100;
     const ROWS: u16 = 30;
     const RUNNING: &str = "running";
+    const PAST_THE_LONGEST: u64 = 601;
     /// Long enough for the fake terminal's echo, so one that never answers fails the test.
     const WAIT: Duration = Duration::from_secs(30);
+    const POLL: Duration = Duration::from_millis(10);
 
     struct Rig {
         server: TestServer,
@@ -422,18 +641,22 @@ mod tests {
             }
         }
 
+        fn secret(&self) -> String {
+            self.server.server.secret().expose().to_owned()
+        }
+
         fn post(&self, body: &Value) -> Reply {
-            let secret = self.server.server.secret().expose().to_owned();
+            let secret = self.secret();
             self.server
                 .send_without_origin(Method::POST, &self_path(AGENT_PATH), |request| {
                     request.bearer_auth(secret).json(body)
                 })
         }
 
-        fn call(&self, request: AgentRequest) -> Result<Value, String> {
+        fn call_as(&self, session: Option<&str>, request: AgentRequest) -> Result<Value, String> {
             let call = AgentCall {
                 version: PROTOCOL_VERSION,
-                session: Some(SESSION.to_owned()),
+                session: session.map(str::to_owned),
                 request,
             };
             let reply = self.post(&json!(call));
@@ -443,16 +666,16 @@ mod tests {
                 .into()
         }
 
+        fn call(&self, request: AgentRequest) -> Result<Value, String> {
+            self.call_as(Some(SESSION), request)
+        }
+
+        fn backend(&self) -> &FakeBackend {
+            self.server.server.computers().fake_backend().unwrap()
+        }
+
         fn created(&self, name: &str) -> Value {
-            self.call(AgentRequest::Create {
-                name: name.to_owned(),
-                image: IMAGE.to_owned(),
-                cpus: None,
-                memory_mib: None,
-                disk_gib: None,
-                network: None,
-            })
-            .unwrap()
+            self.call(create(name)).unwrap()
         }
 
         fn terminal(&self, name: &str) -> u64 {
@@ -463,6 +686,23 @@ mod tests {
                 })
                 .unwrap();
             opened["terminal"].as_u64().unwrap()
+        }
+
+        fn read(&self, offset: Option<u64>, length: Option<usize>) -> Result<ReadReply, String> {
+            self.call(AgentRequest::Read {
+                name: NAME.to_owned(),
+                path: FILE.to_owned(),
+                offset,
+                length,
+            })
+            .map(|read| serde_json::from_value(read).unwrap())
+        }
+
+        fn download(&self, path: &str) -> Result<Value, String> {
+            self.call(AgentRequest::Download {
+                name: NAME.to_owned(),
+                path: path.to_owned(),
+            })
         }
 
         /// What the terminal printed once it shows `expected`, read with `since` from its start.
@@ -477,6 +717,38 @@ mod tests {
                 cursor = Some(since.cursor);
             }
             text
+        }
+
+        /// Waits up to [`WAIT`] for `done` to hold.
+        fn until(&self, done: impl Fn() -> bool) -> bool {
+            self.server.block_on(async {
+                let started = Instant::now();
+                while !done() && started.elapsed() < WAIT {
+                    time::sleep(POLL).await;
+                }
+                done()
+            })
+        }
+    }
+
+    fn create(name: &str) -> AgentRequest {
+        AgentRequest::Create {
+            name: name.to_owned(),
+            image: IMAGE.to_owned(),
+            cpus: None,
+            memory_mib: None,
+            disk_gib: None,
+            network: None,
+        }
+    }
+
+    fn exec(command: &str, timeout_sec: Option<u64>) -> AgentRequest {
+        AgentRequest::Exec {
+            name: NAME.to_owned(),
+            command: command.to_owned(),
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_sec,
         }
     }
 
@@ -494,44 +766,95 @@ mod tests {
     }
 
     #[test]
-    fn exec_answers_what_the_command_printed_and_its_exit_code() {
+    fn a_computer_created_outside_a_session_names_the_agent() {
+        let rig = Rig::start();
+
+        let created = rig.call_as(None, create(NAME)).unwrap();
+
+        assert_eq!(created["created_by"], AGENT_CREATOR);
+    }
+
+    #[test]
+    fn exec_answers_each_stream_rendered_as_the_shell_renders_it() {
         let rig = Rig::start();
         rig.created(NAME);
-        rig.server
-            .server
-            .computers()
-            .fake_backend()
-            .unwrap()
-            .on_exec(
-                Command::Shell(COMMAND.to_owned()),
-                CannedExec {
-                    stdout: STDOUT.as_bytes().to_vec(),
-                    stderr: STDERR.as_bytes().to_vec(),
-                    code: EXIT_CODE,
-                },
-            );
+        rig.backend().on_exec(
+            Command::Shell(COMMAND.to_owned()),
+            CannedExec {
+                stdout: STDOUT.as_bytes().to_vec(),
+                stderr: STDERR.as_bytes().to_vec(),
+                code: EXIT_CODE,
+                hangs: false,
+            },
+        );
 
-        let ran = rig
-            .call(AgentRequest::Exec {
-                name: NAME.to_owned(),
-                command: COMMAND.to_owned(),
-                cwd: None,
-                env: BTreeMap::new(),
-                timeout_sec: None,
-            })
-            .unwrap();
+        let ran: ExecReply =
+            serde_json::from_value(rig.call(exec(COMMAND, None)).unwrap()).unwrap();
 
+        let mut capture = OutputCapture::default();
+        capture.push(ShellStream::Stdout, STDOUT);
+        capture.push(ShellStream::Stderr, STDERR);
+        let (stdout, stderr) = capture.into_rendered();
         assert_eq!(
-            serde_json::from_value::<ExecReply>(ran).unwrap(),
+            ran,
             ExecReply {
-                stdout: STDOUT.to_owned(),
-                stderr: STDERR.to_owned(),
-                stdout_bytes: STDOUT.len() as u64,
-                stderr_bytes: STDERR.len() as u64,
+                stdout,
+                stderr,
+                stdout_utf8_bytes: STDOUT.len() as u64,
+                stderr_utf8_bytes: STDERR.len() as u64,
+                chunks: 2,
                 exit_code: Some(EXIT_CODE),
+                duration_ms: ran.duration_ms,
                 ..ExecReply::default()
             }
         );
+    }
+
+    #[test_case(0 ; "zero")]
+    #[test_case(PAST_THE_LONGEST ; "past_the_longest")]
+    fn an_exec_timeout_out_of_range_is_refused(timeout_sec: u64) {
+        let rig = Rig::start();
+        rig.created(NAME);
+
+        let refused = rig.call(exec(COMMAND, Some(timeout_sec)));
+
+        assert_eq!(
+            refused,
+            Err(ComputerRefusal::Timeout(timeout_sec).to_string())
+        );
+    }
+
+    #[test]
+    fn a_dropped_exec_call_kills_its_command() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        rig.backend().on_exec(
+            Command::Shell(HANGING.to_owned()),
+            CannedExec {
+                hangs: true,
+                ..CannedExec::default()
+            },
+        );
+        let call = AgentCall {
+            version: PROTOCOL_VERSION,
+            session: Some(SESSION.to_owned()),
+            request: exec(HANGING, None),
+        };
+        let request = rig
+            .server
+            .request(Method::POST, &self_path(AGENT_PATH))
+            .bearer_auth(rig.secret())
+            .json(&call);
+
+        let calling = rig
+            .server
+            .block_on(async { tokio::spawn(request.send()).abort_handle() });
+        let started = rig.until(|| rig.backend().execs() == 1);
+        calling.abort();
+        let killed = rig.until(|| rig.backend().kills() == 1);
+
+        assert!(started);
+        assert!(killed);
     }
 
     #[test]
@@ -544,20 +867,52 @@ mod tests {
             path: FILE.to_owned(),
             text: TEXT.to_owned(),
         });
-        let read = rig.call(AgentRequest::Read {
-            name: NAME.to_owned(),
-            path: FILE.to_owned(),
-        });
-        let downloaded = rig.call(AgentRequest::Download {
-            name: NAME.to_owned(),
-            path: FILE.to_owned(),
-        });
+        let read = rig.read(None, None);
+        let downloaded = rig.download(FILE);
 
         assert_eq!(written, Ok(json!({ "path": FILE, "bytes": TEXT.len() })));
-        assert_eq!(read, Ok(json!({ "path": FILE, "text": TEXT })));
+        assert_eq!(
+            read,
+            Ok(ReadReply {
+                text: TEXT.to_owned(),
+                offset: 0,
+                next: TEXT.len() as u64,
+                eof: true,
+            })
+        );
         assert_eq!(
             downloaded,
             Ok(json!({ "data": STANDARD.encode(TEXT), "bytes": TEXT.len() }))
+        );
+    }
+
+    #[test_case(None, Some(2), "aé", 0, 3, false ; "a_page_runs_on_to_the_end_of_a_character")]
+    #[test_case(Some(2), Some(3), "€", 3, 6, false ; "a_page_starts_at_the_next_character")]
+    #[test_case(Some(6), None, "😀z", 6, 11, true ; "the_last_page")]
+    fn a_file_reads_in_pages_of_whole_characters(
+        offset: Option<u64>,
+        length: Option<usize>,
+        text: &str,
+        starts: u64,
+        next: u64,
+        eof: bool,
+    ) {
+        let rig = Rig::start();
+        rig.created(NAME);
+        rig.backend()
+            .put_file(NAME, FILE, FakeFile::Regular(Bytes::from(WIDE_TEXT)))
+            .unwrap();
+
+        let read = rig.read(offset, length);
+
+        assert_eq!(
+            read,
+            Ok(ReadReply {
+                text: text.to_owned(),
+                offset: starts,
+                next,
+                eof,
+            })
         );
     }
 
@@ -571,14 +926,8 @@ mod tests {
             path: FILE.to_owned(),
             data: STANDARD.encode(BINARY),
         });
-        let read = rig.call(AgentRequest::Read {
-            name: NAME.to_owned(),
-            path: FILE.to_owned(),
-        });
-        let downloaded = rig.call(AgentRequest::Download {
-            name: NAME.to_owned(),
-            path: FILE.to_owned(),
-        });
+        let read = rig.read(None, None);
+        let downloaded = rig.download(FILE);
 
         assert_eq!(uploaded, Ok(json!({ "path": FILE, "bytes": BINARY.len() })));
         assert_eq!(
@@ -589,7 +938,45 @@ mod tests {
     }
 
     #[test]
-    fn a_file_past_the_limit_is_refused() {
+    fn a_special_file_is_refused_before_it_is_read() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        rig.backend()
+            .put_file(NAME, DEVICE, FakeFile::Special)
+            .unwrap();
+
+        let downloaded = rig.download(DEVICE);
+
+        assert_eq!(
+            downloaded,
+            Err(BackendError::NotAFile(DEVICE.to_owned()).to_string())
+        );
+    }
+
+    #[test]
+    fn a_download_past_the_limit_is_refused_before_it_is_read() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let size = MAX_FILE_BYTES as u64 + 1;
+        rig.backend()
+            .put_file(NAME, FILE, FakeFile::Huge(size))
+            .unwrap();
+
+        let downloaded = rig.download(FILE);
+
+        assert_eq!(
+            downloaded,
+            Err(BackendError::TooLarge {
+                path: FILE.to_owned(),
+                size,
+                max: MAX_FILE_BYTES as u64,
+            }
+            .to_string())
+        );
+    }
+
+    #[test]
+    fn a_write_past_the_limit_is_refused() {
         let rig = Rig::start();
         rig.created(NAME);
         let text = "x".repeat(MAX_FILE_BYTES + 1);
@@ -653,6 +1040,19 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_terminal_is_gone() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let terminal = rig.terminal(NAME);
+
+        let closed = rig.call(AgentRequest::Close { terminal });
+        let screen = rig.call(AgentRequest::Screen { terminal });
+
+        assert_eq!(closed, Ok(json!({ "closed": terminal })));
+        assert!(screen.is_err(), "{screen:?}");
+    }
+
+    #[test]
     fn a_terminal_of_another_computer_is_refused() {
         let rig = Rig::start();
         rig.created(NAME);
@@ -688,13 +1088,12 @@ mod tests {
         assert_eq!(refused, Err(TerminalRefusal::InputTooLarge.to_string()));
     }
 
-    #[test]
-    fn an_unknown_terminal_is_refused() {
+    #[test_case(AgentRequest::Screen { terminal: NO_TERMINAL } ; "screen")]
+    #[test_case(AgentRequest::Close { terminal: NO_TERMINAL } ; "close")]
+    fn an_unknown_terminal_is_refused(request: AgentRequest) {
         let rig = Rig::start();
 
-        let refused = rig.call(AgentRequest::Screen {
-            terminal: NO_TERMINAL,
-        });
+        let refused = rig.call(request);
 
         assert!(refused.is_err(), "{refused:?}");
     }
@@ -703,13 +1102,7 @@ mod tests {
     fn exec_in_a_missing_computer_is_refused() {
         let rig = Rig::start();
 
-        let refused = rig.call(AgentRequest::Exec {
-            name: NAME.to_owned(),
-            command: COMMAND.to_owned(),
-            cwd: None,
-            env: BTreeMap::new(),
-            timeout_sec: None,
-        });
+        let refused = rig.call(exec(COMMAND, None));
 
         assert!(refused.is_err(), "{refused:?}");
     }
@@ -746,48 +1139,45 @@ mod tests {
         );
     }
 
-    #[test_case(b"\x1b[32mok\x1b[0m\n", "ok\n", 12; "colours_are_stripped")]
-    #[test_case(b"10%\r50%\r100%\n", "100%\n", 13; "progress_frames_collapse")]
-    #[test_case(b"done\n\x1b[3", "done\n", 5; "a_cut_escape_waits")]
-    #[test_case(&[b'a', 0xF0, 0x9F], "a", 1; "a_cut_character_waits")]
-    fn since_answers_plain_text(bytes: &[u8], text: &str, consumed: u64) {
-        let reply = since(Printed {
+    fn printed(bytes: &[u8], exited: bool, cut: bool) -> SinceReply {
+        since(Printed {
             bytes: bytes.to_vec(),
             from: CURSOR,
-            exited: false,
-        });
+            exited,
+            cut,
+        })
+    }
+
+    #[test_case(b"\x1b[32mok\x1b[0m\n", "ok\n", 12 ; "colours_are_stripped")]
+    #[test_case(b"10%\r50%\r100%\n", "100%\n", 13 ; "progress_frames_collapse")]
+    #[test_case(b"done\n\x1b[3", "done\n", 5 ; "a_cut_escape_waits")]
+    #[test_case(&[b'a', 0xF0, 0x9F], "a", 1 ; "a_cut_character_waits")]
+    #[test_case(&[0xFF, b'o', b'k', 0x1B, b'['], "\u{FFFD}ok", 3 ; "a_cut_escape_waits_after_a_replaced_byte")]
+    fn since_answers_plain_text(bytes: &[u8], text: &str, consumed: u64) {
+        let reply = printed(bytes, false, false);
 
         assert_eq!(reply.text, text);
         assert_eq!(reply.from, CURSOR);
         assert_eq!(reply.cursor, CURSOR + consumed);
     }
 
-    #[test]
-    fn since_skips_a_character_cut_before_its_start() {
-        let reply = since(Printed {
-            bytes: [&"🙂".as_bytes()[1..], b"ok"].concat(),
-            from: CURSOR,
-            exited: true,
-        });
+    #[test_case(b"done\n\x1b[3", "done\n", 8 ; "an_unfinished_escape")]
+    #[test_case(&[b'a', 0xF0, 0x9F], "a\u{FFFD}", 3 ; "an_unfinished_character")]
+    fn an_exited_terminal_answers_all_it_printed(bytes: &[u8], text: &str, consumed: u64) {
+        let reply = printed(bytes, true, false);
 
-        assert_eq!(reply.text, "ok");
-        assert_eq!(reply.from, CURSOR + 3);
-        assert_eq!(reply.cursor, CURSOR + 5);
+        assert_eq!(reply.text, text);
+        assert_eq!(reply.cursor, CURSOR + consumed);
         assert!(reply.exited);
     }
 
-    #[test]
-    fn a_stream_keeps_its_newest_bytes() {
-        let mut tail = Tail::default();
-        let chunk = Bytes::from(vec![b'x'; MAX_STREAM_BYTES / 2]);
+    #[test_case(b"[0m of a line\nnext\n", "next\n", 14 ; "at_its_first_line")]
+    #[test_case(&[0x9F, 0x99, 0x82, b'o', b'k'], "ok", 3 ; "after_a_cut_character")]
+    fn a_window_after_dropped_output_starts_on_a_boundary(bytes: &[u8], text: &str, skipped: u64) {
+        let reply = printed(bytes, false, true);
 
-        for _ in 0..4 {
-            tail.push(chunk.clone());
-        }
-        let (text, truncated, written) = tail.finish();
-
-        assert_eq!(text.len(), MAX_STREAM_BYTES);
-        assert!(truncated);
-        assert_eq!(written, 2 * MAX_STREAM_BYTES as u64);
+        assert_eq!(reply.text, text);
+        assert_eq!(reply.from, CURSOR + skipped);
+        assert_eq!(reply.cursor, CURSOR + bytes.len() as u64);
     }
 }

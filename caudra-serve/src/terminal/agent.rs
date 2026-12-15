@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use tokio::task;
 use tokio_tungstenite::tungstenite::Bytes;
 
 use super::screen::Screen;
@@ -19,6 +20,9 @@ pub(crate) struct Printed {
     pub bytes: Vec<u8>,
     pub from: u64,
     pub exited: bool,
+    /// The ring dropped output between the cursor and `from`, so `bytes` may start inside a
+    /// character or an escape sequence.
+    pub cut: bool,
 }
 
 /// A terminal's screen as text, and its size.
@@ -115,41 +119,51 @@ impl Terminals {
             bytes,
             from,
             exited: output.exited,
+            cut: from > cursor.unwrap_or_default(),
         })
     }
 
     /// The screen a page shows, or one drawn now from what the ring holds when no page shows it.
-    pub(crate) fn shown(&self, id: TerminalId) -> Result<Shown, TerminalRefusal> {
+    /// The drawing runs off the async workers, with no lock held.
+    pub(crate) async fn shown(&self, id: TerminalId) -> Result<Shown, TerminalRefusal> {
         let terminal = self.in_computer(id)?;
         let shared = &terminal.shared;
-        let drawing = shared.screen();
-        let text = match &drawing.drawn {
-            Some(drawn) => drawn.screen.text(),
-            None => {
-                let held = {
-                    let output = shared.output();
-                    let ring = &output.ring;
-                    let start = output.boundaries.start(ring.start_offset());
-                    let mut held = start.restore;
-                    let len = usize::try_from(ring.end_offset() - start.at).unwrap_or_default();
-                    ring.copy(start.at, len, &mut held);
-                    held
-                };
-                let mut screen =
-                    Screen::new(drawing.size.rows, drawing.size.cols, drawing.pixels.clone());
-                screen.feed(&held);
-                screen.text()
+        let (size, pixels) = {
+            let drawing = shared.screen();
+            if let Some(drawn) = &drawing.drawn {
+                return Ok(Shown {
+                    text: drawn.screen.text(),
+                    cols: drawing.size.cols,
+                    rows: drawing.size.rows,
+                    exited: shared.exited(),
+                });
             }
+            (drawing.size, drawing.pixels.clone())
         };
+        let (held, exited) = {
+            let output = shared.output();
+            let ring = &output.ring;
+            let start = output.boundaries.start(ring.start_offset());
+            let mut held = start.restore;
+            let len = usize::try_from(ring.end_offset() - start.at).unwrap_or_default();
+            ring.copy(start.at, len, &mut held);
+            (held, output.exited)
+        };
+        let text = task::spawn_blocking(move || {
+            let mut screen = Screen::new(size.rows, size.cols, pixels);
+            screen.feed(&held);
+            screen.text()
+        })
+        .await?;
         Ok(Shown {
             text,
-            cols: drawing.size.cols,
-            rows: drawing.size.rows,
-            exited: shared.exited(),
+            cols: size.cols,
+            rows: size.rows,
+            exited,
         })
     }
 
-    pub(crate) fn resize_in_computer(
+    pub(crate) async fn resize_in_computer(
         &self,
         id: TerminalId,
         cols: u16,
@@ -157,6 +171,14 @@ impl Terminals {
     ) -> Result<(), TerminalRefusal> {
         let terminal = self.in_computer(id)?;
         let pixels = terminal.shared.screen().pixels.clone();
-        terminal.resize(&TerminalSize { cols, rows, pixels })
+        task::spawn_blocking(move || terminal.resize(&TerminalSize { cols, rows, pixels })).await?
+    }
+
+    pub(crate) async fn close_in_computer(
+        self: Arc<Self>,
+        id: TerminalId,
+    ) -> Result<(), TerminalRefusal> {
+        self.in_computer(id)?;
+        task::spawn_blocking(move || self.close(id)).await?
     }
 }

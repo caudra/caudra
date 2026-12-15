@@ -562,6 +562,7 @@ mod tests {
         "computer.terminal",
         "computer.send",
         "computer.resize",
+        "computer.close",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

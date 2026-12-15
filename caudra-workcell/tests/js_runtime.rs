@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
+use workcell::shell::RenderedStream;
 
 const CODE: &str = "console.log('summing');\nreturn [1, 2, 3, 4].reduce((sum, n) => sum + n, 0);";
 const EXPECTED_RESULT: &str = "10";
@@ -134,8 +135,12 @@ struct PrintingComputers;
 impl ComputerReach for PrintingComputers {
     fn call(&self, _: AgentCall) -> Answer {
         let reply = ExecReply {
-            stdout: COMPUTER_STDOUT.to_owned(),
-            stdout_bytes: COMPUTER_STDOUT.len() as u64,
+            stdout: RenderedStream {
+                text: COMPUTER_STDOUT.to_owned(),
+                truncated: false,
+                redraws: 0,
+            },
+            stdout_utf8_bytes: COMPUTER_STDOUT.len() as u64,
             exit_code: Some(0),
             ..ExecReply::default()
         };

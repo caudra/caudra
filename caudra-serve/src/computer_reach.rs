@@ -7,6 +7,8 @@ use std::sync::Weak;
 use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use caudra_agent::tools::native::computer::wire::AGENT_PATH;
@@ -38,6 +40,10 @@ const NOT_SERVING: &str = "computer is unavailable: no `caudra serve` is running
 const UNREACHABLE: &str = "could not reach `caudra serve`";
 #[cfg(target_os = "linux")]
 const CALL_LOST: &str = "the computer call ended without an answer";
+/// How long what the server's record said answers [`ComputerReach::unavailable`] before a
+/// thread reads it again.
+#[cfg(target_os = "linux")]
+const RECORD_FRESH: Duration = Duration::from_secs(2);
 const ON_NODE: &str = "computer is unavailable in sessions `caudra node` runs for a hub; use it from a session on the machine that runs `caudra serve`";
 #[cfg(not(target_os = "linux"))]
 const NOT_LINUX: &str = "computer is unavailable: computers run only on Linux";
@@ -78,10 +84,44 @@ impl ComputerReach for InProcess {
     }
 }
 
-/// A terminal's sessions reach the computers of the `caudra serve` of `state_dir`.
+/// A terminal's sessions reach the computers of the `caudra serve` of `state_dir`. The server's
+/// record is read on threads of its own, never on the async worker that asks whether computers
+/// are reachable.
 #[cfg(target_os = "linux")]
 struct OverSocket {
     state_dir: StateDir,
+    known: Arc<Mutex<Known>>,
+}
+
+/// What the server's record last said.
+#[cfg(target_os = "linux")]
+struct Known {
+    unavailable: Option<String>,
+    read_at: Instant,
+    reading: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl OverSocket {
+    fn new(state_dir: StateDir) -> Self {
+        let known = Known {
+            unavailable: served(&state_dir).err(),
+            read_at: Instant::now(),
+            reading: false,
+        };
+        Self {
+            state_dir,
+            known: Arc::new(Mutex::new(known)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn note(known: &Mutex<Known>, unavailable: Option<String>) {
+    let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
+    known.unavailable = unavailable;
+    known.read_at = Instant::now();
+    known.reading = false;
 }
 
 #[cfg(target_os = "linux")]
@@ -90,9 +130,12 @@ impl ComputerReach for OverSocket {
     /// the answer.
     fn call(&self, call: AgentCall) -> Answer {
         let state_dir = self.state_dir.clone();
+        let known = Arc::clone(&self.known);
         let (mut answered, answer) = oneshot::channel();
         thread::spawn(move || {
-            let reply = served(&state_dir).and_then(|record| {
+            let record = served(&state_dir);
+            note(&known, record.as_ref().err().cloned());
+            let reply = record.and_then(|record| {
                 Client::new()
                     .and_then(|client| {
                         client.agent_call(
@@ -114,8 +157,16 @@ impl ComputerReach for OverSocket {
         })
     }
 
+    /// What the record said when last read, which a thread reads again once that is stale.
     fn unavailable(&self) -> Option<String> {
-        served(&self.state_dir).err()
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if known.read_at.elapsed() >= RECORD_FRESH && !known.reading {
+            known.reading = true;
+            let state_dir = self.state_dir.clone();
+            let rereading = Arc::clone(&self.known);
+            thread::spawn(move || note(&rereading, served(&state_dir).err()));
+        }
+        known.unavailable.clone()
     }
 }
 
@@ -173,7 +224,7 @@ pub fn computer_reach(state_dir: StateDir) -> Arc<dyn ComputerReach> {
 
 #[cfg(target_os = "linux")]
 fn over_socket(state_dir: StateDir) -> Arc<dyn ComputerReach> {
-    Arc::new(OverSocket { state_dir })
+    Arc::new(OverSocket::new(state_dir))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -183,11 +234,24 @@ fn over_socket(_: StateDir) -> Arc<dyn ComputerReach> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use caudra_agent::tools::native::computer::wire::{AgentRequest, PROTOCOL_VERSION};
+    use std::fs;
+    use std::sync::Arc;
+
+    use caudra_agent::tools::native::computer::ComputerReach;
+    use caudra_agent::tools::native::computer::wire::{
+        AgentCall, AgentReply, AgentRequest, PROTOCOL_VERSION,
+    };
+    use caudra_storage::StateDir;
     use futures_lite::future;
     use tempfile::TempDir;
+    use tokio_util::sync::CancellationToken;
 
-    use super::*;
+    use super::{
+        NOT_SERVING, ON_NODE, OverSocket, UNREACHABLE, computer_reach, record_path,
+        serve_no_sessions,
+    };
+
+    const NOT_A_RECORD: &str = "not a record";
 
     fn state_dir() -> (TempDir, StateDir) {
         let dir = TempDir::new().unwrap();
@@ -226,5 +290,21 @@ mod tests {
         assert_eq!(on_node.unavailable().as_deref(), Some(ON_NODE));
         assert_eq!(listed(&*on_node), AgentReply::Error(ON_NODE.to_owned()));
         assert_eq!(after.unavailable().as_deref(), Some(NOT_SERVING));
+    }
+
+    #[test]
+    fn whether_a_server_runs_is_read_off_the_asking_thread() {
+        let (_dir, state_dir) = state_dir();
+        let reach = Arc::new(OverSocket::new(state_dir.clone()));
+        let record = record_path(&state_dir);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, NOT_A_RECORD).unwrap();
+
+        let before_a_call = reach.unavailable();
+        listed(&*reach);
+        let after_a_call = reach.unavailable().unwrap();
+
+        assert_eq!(before_a_call.as_deref(), Some(NOT_SERVING));
+        assert!(after_a_call.starts_with(UNREACHABLE), "{after_a_call}");
     }
 }
