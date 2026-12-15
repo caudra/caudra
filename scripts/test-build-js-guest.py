@@ -157,6 +157,24 @@ class BuildJsGuestTests(unittest.TestCase):
             environment[SHARED.CFLAGS_VARIABLE],
         )
 
+    def test_wasi_libc_include_names_the_quickjs_headers_plainly(self):
+        metadata = {
+            "packages": [
+                {"name": "guest", "manifest_path": str(self.guest / "Cargo.toml")},
+                {
+                    "name": GUEST.QUICKJS_SYS,
+                    "manifest_path": "C:/cargo/registry/rquickjs-sys-0.14.0/Cargo.toml",
+                },
+            ]
+        }
+        with patch.object(
+            GUEST.subprocess, "check_output", return_value=json.dumps(metadata)
+        ):
+            self.assertEqual(
+                GUEST.wasi_libc_include(self.guest),
+                "-isystemC:/cargo/registry/rquickjs-sys-0.14.0/vendor/wasi-libc/include",
+            )
+
     def test_configured_compiler_wins(self):
         configured = {SHARED.CC_VARIABLE: CLANG, SHARED.AR_VARIABLE: ARCHIVER}
         with patch.dict(os.environ, configured):

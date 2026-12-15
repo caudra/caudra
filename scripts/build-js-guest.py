@@ -1,6 +1,9 @@
 import argparse
 import gzip
+import json
+import os
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.request
@@ -29,6 +32,33 @@ TYPESCRIPT_OUTPUT = "typescript.js.gz"
 TYPESCRIPT_STAMP = "typescript-fingerprint"
 TYPESCRIPT_GZIP_LEVEL = 9
 FETCH_TIMEOUT_SECONDS = 120
+QUICKJS_SYS = "rquickjs-sys"
+WASI_LIBC_INCLUDE = ("vendor", "wasi-libc", "include")
+
+
+def wasi_libc_include(crate: Path) -> str:
+    """On Windows, rquickjs-sys hands clang its libc headers as a canonicalized `\\\\?\\` path,
+    under which clang cannot open `bits/alltypes.h`, so name the same directory plainly too."""
+    metadata = json.loads(
+        subprocess.check_output(
+            [
+                "cargo",
+                "metadata",
+                "--locked",
+                "--format-version",
+                "1",
+                "--manifest-path",
+                str(crate / "Cargo.toml"),
+            ],
+            cwd=crate,
+        )
+    )
+    manifest = next(
+        Path(package["manifest_path"])
+        for package in metadata["packages"]
+        if package["name"] == QUICKJS_SYS
+    )
+    return f"-isystem{manifest.parent.joinpath(*WASI_LIBC_INCLUDE).as_posix()}"
 
 
 def fetch(url: str, destination: Path, expected: str) -> None:
@@ -86,6 +116,8 @@ def main() -> None:
     parser.add_argument("--lint", action="store_true")
     args = parser.parse_args()
     guest = replace(GUEST, crate=args.guest.resolve())
+    if os.name == "nt":
+        guest = replace(guest, cflags=(wasi_libc_include(guest.crate),))
     if args.lint:
         wasm_guest_build.lint(guest, args.target_dir.resolve())
         return
