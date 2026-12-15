@@ -53,8 +53,12 @@ export default function SessionStarter({
     window.addEventListener("focus", refreshSetup)
     return () => window.removeEventListener("focus", refreshSetup)
   }, [refreshSetup])
+  const listed = useApp((state) => state.projectTree !== null || state.projectsError !== null)
   const [choosing, setChoosing] = useState<boolean | null>(null)
-  const picking = choosing ?? target === null
+  // The picker opens itself only once the places are listed and none is offered, and then stays
+  // open until the person picks or closes it, so a place that arrives later never closes it under them.
+  if (choosing === null && listed && target === null) setChoosing(true)
+  const picking = choosing === true
   const label = useApp((state) => {
     if (target === null) return CHOOSE_PLACE
     const where = placeLabel(target.cwd, everyProject(state))
@@ -93,6 +97,7 @@ export default function SessionStarter({
           size="sm"
           className="min-w-0 max-w-full"
           aria-expanded={picking}
+          aria-busy={target === null && !listed}
           data-testid="place-chip"
           ref={placeChip}
           title={target?.cwd}

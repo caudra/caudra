@@ -23,7 +23,7 @@ afterEach(() => {
   mock.restore()
 })
 
-function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string; sends?: boolean; projectTree?: Project[]; setup?: () => Response } = {}) {
+function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string; sends?: boolean; projectTree?: Project[] | null; setup?: () => Response } = {}) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise<Response>(() => undefined)) as unknown as typeof globalThis.fetch)
   const store = createAppStore({
     fetch: (async (path: string) => path === "/api/setup" && setup ? setup() : Response.json([])) as unknown as typeof globalThis.fetch,
@@ -53,8 +53,10 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup }: { cwd?: string
       </StoreContext.Provider>
     )
   )
-  return { container, newSession, submitDraft, setDraft, complete }
+  return { store, container, newSession, submitDraft, setDraft, complete }
 }
+
+const chip = (container: HTMLElement) => container.querySelector('[data-testid="place-chip"]')!
 
 function write(container: HTMLElement, text: string) {
   const field = container.querySelector<HTMLTextAreaElement>('[data-testid="starter-prompt"]')!
@@ -103,9 +105,26 @@ test("a starter that does not send leaves what was written in the chat's compose
 test("with no place known it asks for one, and cannot start until one is picked", () => {
   const { container } = mountStarter({ projectTree: [] })
 
-  expect(container.querySelector('[data-testid="place-chip"]')!.textContent).toBe(CHOOSE_PLACE)
-  expect(container.querySelector('[data-testid="place-chip"]')!.getAttribute("aria-expanded")).toBe("true")
+  expect(chip(container).textContent).toBe(CHOOSE_PLACE)
+  expect(chip(container).getAttribute("aria-expanded")).toBe("true")
   expect(container.querySelector<HTMLButtonElement>('[data-testid="new-session"]')!.disabled).toBe(true)
+})
+
+test("while the places are not yet listed the picker stays closed and its chip busy, and the place they offer shows once listed", () => {
+  const { store, container } = mountStarter({ projectTree: null })
+  expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("aria-busy")]).toEqual(["false", "true"])
+
+  act(() => store.setState({ projectTree: [APP] }))
+
+  expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("aria-busy"), chip(container).getAttribute("title")]).toEqual(["false", "false", APP.root])
+})
+
+test("the picker that opened for want of a place stays open when a place arrives later", () => {
+  const { store, container } = mountStarter({ projectTree: [] })
+
+  act(() => store.setState({ projectTree: [APP] }))
+
+  expect([chip(container).getAttribute("aria-expanded"), chip(container).getAttribute("title")]).toEqual(["true", APP.root])
 })
 
 test("a missing provider account blocks submit; a failed check on focus unblocks it", async () => {

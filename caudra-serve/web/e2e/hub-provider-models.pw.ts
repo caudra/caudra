@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
 import { P } from "../client/src/providers/text"
+import { openPlacePicker } from "./actions"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
@@ -60,7 +61,7 @@ test("a model of a provider the hub lends a running node shows in the model sear
     const flow = page.getByTestId("new-session-flow").filter({ visible: true })
     const chip = flow.getByTestId("place-chip")
     await expect(chip).toBeVisible()
-    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+    await openPlacePicker(chip)
     await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(linked.id)
     const project = flow.getByRole("combobox", { name: "Project", exact: true })
     await expect(project.getByRole("option", { name: machine.root, exact: true })).toBeAttached()

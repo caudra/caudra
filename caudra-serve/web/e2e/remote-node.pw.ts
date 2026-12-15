@@ -6,6 +6,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { LIMITS_SAVED } from "../client/src/limits/form"
+import { openPlacePicker } from "./actions"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
 import { openSettings } from "./settings"
@@ -196,7 +197,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       const flow = page.getByTestId("new-session-flow").filter({ visible: true })
       const chip = flow.getByTestId("place-chip")
       await expect(chip).toBeVisible()
-      if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+      await openPlacePicker(chip)
       await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(id)
       const project = flow.getByRole("combobox", { name: "Project", exact: true })
       await expect(project.getByRole("option", { name: machine.root, exact: true })).toBeAttached()

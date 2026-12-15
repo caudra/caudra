@@ -14,7 +14,7 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY,
 } from "./model"
-import { sessionAfter, startSession } from "./actions"
+import { openPlacePicker, sessionAfter, startSession } from "./actions"
 import { captureSessionSocket, closeSession } from "./session-socket"
 
 const exec = promisify(execFile)
@@ -79,7 +79,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     await appAction(page, "New session")
     const chip = flow.getByTestId("place-chip")
     await expect(chip).toBeVisible()
-    if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+    await openPlacePicker(chip)
     await flow
       .getByLabel("Project", { exact: true })
       .selectOption({ label: `sessions-${info.project.name}` })

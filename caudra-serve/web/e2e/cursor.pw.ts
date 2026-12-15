@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { startSession } from "./actions"
+import { openPlacePicker, startSession } from "./actions"
 
 const COMMIT = "test: cursor fixture"
 const FILE = "README.md"
@@ -40,7 +40,7 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   const chip = page.getByTestId("place-chip")
   await expect(chip).toHaveCSS("cursor", POINTER)
-  if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+  await openPlacePicker(chip)
   await expect(page.getByRole("button", { name: "Browse folders…" })).toHaveCSS("cursor", POINTER)
   await startSession(page, root)
   const input = page.getByTestId("prompt")

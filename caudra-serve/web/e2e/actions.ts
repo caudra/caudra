@@ -50,7 +50,7 @@ export async function choosePlace(scope: Page | Locator, root: string): Promise<
   const flow = scope.getByTestId("new-session-flow").filter({ visible: true })
   await expect(flow).toBeVisible()
   const chip = flow.getByTestId("place-chip")
-  if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+  await openPlacePicker(chip)
   await flow.getByRole("button", { name: "Browse folders…" }).click()
   const folders = flow.page().getByTestId("folder-picker")
   await expect(folders.getByTestId("folder-pick")).toBeEnabled()
@@ -59,6 +59,13 @@ export async function choosePlace(scope: Page | Locator, root: string): Promise<
   await expect(chip).toHaveAttribute("title", root, { timeout: PICK_STEP_MS })
   await expect(chip).toHaveAttribute("aria-expanded", "false")
   return flow
+}
+
+/** Opens the place picker of the session starter whose place chip is `chip`, unless it is open,
+ * once the starter knows its places: until then the picker may still open itself. */
+export async function openPlacePicker(chip: Locator): Promise<void> {
+  await expect(chip).toHaveAttribute("aria-busy", "false")
+  if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
 }
 
 /** The effects of `type` the page's chat ran so far, as its action log summarized them. */

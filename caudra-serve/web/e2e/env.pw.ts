@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 import { SAVE } from "../client/src/chat/ask-words"
 import { STATUS_LABELS } from "../client/src/env/text"
+import { openPlacePicker } from "./actions"
 import { ASK_SECRET, WEB_SECRET_PROMPT, WEB_SECRET_REPLY } from "./model"
 import { openServerPage } from "./settings"
 
@@ -244,7 +245,7 @@ test("the hub lends two entries of one name to two nodes, switches one, and a no
       const flow = page.getByTestId("new-session-flow").filter({ visible: true })
       const chip = flow.getByTestId("place-chip")
       await expect(chip).toBeVisible()
-      if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
+      await openPlacePicker(chip)
       await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(prod.id)
       const project = flow.getByRole("combobox", { name: "Project", exact: true })
       await expect(project.getByRole("option", { name: machines[0]!.root, exact: true })).toBeAttached()
