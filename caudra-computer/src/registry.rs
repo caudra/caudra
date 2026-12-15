@@ -81,6 +81,14 @@ pub struct ComputerSettings {
     pub capabilities: ImageCapabilities,
 }
 
+impl ComputerSettings {
+    /// The home of the image's user, where its commands and terminals start.
+    pub fn home(&self) -> Option<String> {
+        let user = self.capabilities.user.as_deref()?;
+        Some(format!("{HOME_ROOT}/{user}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Computer {
     pub record: ComputerRecord,
@@ -271,12 +279,10 @@ impl Computers {
         let record = self.record(name).await?;
         let settings = decode(&record)?;
         if process.user.is_none()
-            && let Some(user) = settings.capabilities.user
+            && let Some(home) = settings.home()
         {
-            process
-                .cwd
-                .get_or_insert_with(|| format!("{HOME_ROOT}/{user}"));
-            process.user = Some(user);
+            process.cwd.get_or_insert(home);
+            process.user = settings.capabilities.user;
         }
         self.touch(name).await
     }

@@ -11,6 +11,8 @@ use caudra_config::computers::ComputerNetwork;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
+pub const LOGIN_SHELL: &str = "if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi";
 const GUEST_SHELL: &str = "/bin/sh";
 const SHELL_SCRIPT_FLAG: &str = "-c";
 

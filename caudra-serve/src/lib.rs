@@ -17,6 +17,8 @@ mod browser;
 mod client;
 pub mod commissions;
 mod compression;
+#[cfg(target_os = "linux")]
+mod computers;
 mod connect;
 mod console;
 mod detect_language;
@@ -107,7 +109,7 @@ use caudra_agent::apps::release as release_apps;
 use caudra_agent::library::LibraryRoots;
 use caudra_agent::peers::PeerHost;
 use caudra_agent::session::persist::SessionWriter;
-use caudra_config::{ConnectConfig, MessagingConfig, PushConfig};
+use caudra_config::{ComputersConfig, ConnectConfig, MessagingConfig, PushConfig};
 use caudra_docs::DocsLibrary;
 use caudra_integrations::Hub;
 use caudra_integrations::connection::Http;
@@ -148,6 +150,8 @@ use apps::AppFrames;
 #[cfg(feature = "web-ui")]
 use assets::{print_assets, web_ui_build};
 use auth::{Auth, Hosts, Principal, Secret};
+#[cfg(target_os = "linux")]
+use computers::ComputerService;
 use connect::Connect;
 use device_proof::{KeyAge, PairingKey, PairingUnavailable};
 use device_sessions::DeviceSessions;
@@ -611,6 +615,8 @@ pub struct Access {
     pub memory: bool,
     /// How the server restarts in place, `None` when it cannot.
     pub restarts: Option<Restarts>,
+    /// What the computers this machine runs get by default, and how many may run.
+    pub computers: ComputersConfig,
     /// Where app frames read their runtime, in place of the embedded web UI build.
     #[cfg(test)]
     pub(crate) app_frame_runtime: Option<PathBuf>,
@@ -887,6 +893,14 @@ impl Server {
         let browsers = projects.browsers();
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
+        #[cfg(target_os = "linux")]
+        let computers = Arc::new(ComputerService::new(
+            state_dir.clone(),
+            access.computers,
+            projects.changes().clone(),
+        ));
+        #[cfg(target_os = "linux")]
+        runtime.spawn(Arc::clone(&computers).reconcile(stop.clone()));
         let cause = StopCause::default();
         runtime.spawn(hear_stop_requests(
             signals,
@@ -923,6 +937,8 @@ impl Server {
             hub_links: links.as_ref().ok().map(Arc::downgrade),
             tuis: None,
             library,
+            #[cfg(target_os = "linux")]
+            computers: Some(computers),
         })));
         if let Ok(links) = &links {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());

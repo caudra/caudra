@@ -257,6 +257,7 @@ fn node_parts(
         forks: _,
         peer_host,
         messaging: _,
+        computers: _,
     } = served;
     let defaults = LimitDefaults {
         allow_new_sessions: NODE_ALLOWS_NEW_SESSIONS,

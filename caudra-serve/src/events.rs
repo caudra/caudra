@@ -86,6 +86,8 @@ pub(crate) const PROJECTS_EVENT: &str = "projects";
 pub(crate) const TERMINALS_EVENT: &str = "terminals";
 pub(crate) const SESSIONS_EVENT: &str = "sessions";
 pub(crate) const BROWSER_EVENT: &str = "browser";
+/// A node's computers changed: its computers clock moved.
+pub(crate) const COMPUTERS_EVENT: &str = "computers";
 pub(crate) const NODE_EVENT: &str = "node";
 pub(crate) const NODES_EVENT: &str = "nodes";
 /// The signed-in devices changed: their clock moved.
@@ -469,6 +471,8 @@ pub(crate) struct Lists {
     /// Moves as the session list may have changed.
     pub clock: Option<u64>,
     pub browsers: BTreeMap<String, BrowserState>,
+    /// Moves as the node's computers may have changed.
+    pub computers: Option<u64>,
 }
 
 /// A `projects` event: what `GET /projects` answers.
@@ -497,6 +501,13 @@ struct SessionsTold<'a> {
 struct BoardTold<'a> {
     node: &'a str,
     repository: &'a str,
+    clock: u64,
+}
+
+/// A `computers` event: what `GET /computers` answers may have changed.
+#[derive(Serialize)]
+struct ComputersTold<'a> {
+    node: &'a str,
     clock: u64,
 }
 
@@ -882,6 +893,7 @@ impl Sources {
             if listed_statuses(&sent.sessions).ne(listed_statuses(&sessions)) {
                 opened += 1;
             }
+            let counts = changes.borrow_and_update().clone();
             let current = Told {
                 sessions,
                 nodes: self
@@ -891,6 +903,7 @@ impl Sources {
                     .unwrap_or_default(),
                 lists: Lists {
                     clock: lists.clock.map(|clock| clock + opened),
+                    computers: cfg!(target_os = "linux").then_some(counts.computers),
                     ..lists.clone()
                 },
                 linked: self
@@ -902,7 +915,6 @@ impl Sources {
                 devices: *devices.borrow_and_update(),
                 apps: Arc::clone(&seen.apps),
             };
-            let counts = changes.borrow_and_update().clone();
             let asking = !streams.is_empty() || !waiting.is_empty();
             if let Some(clock) = lists.clock
                 && asking
@@ -944,6 +956,9 @@ impl Sources {
         let terminals =
             before.is_none_or(|before| before.counts.terminals != wanted.counts.terminals);
         let browsers = before.is_none_or(|before| before.counts.browsers != wanted.counts.browsers);
+        if !(projects || terminals || browsers) {
+            return;
+        }
         let node = Arc::clone(&self.projects);
         listings.spawn_blocking(move || Listed {
             projects: projects.then(|| {
@@ -1287,6 +1302,10 @@ fn list_changes<'a>(
         .clock
         .filter(|clock| before.clock != Some(*clock))
         .map(move |clock| told_clock(node, clock));
+    let computers = now
+        .computers
+        .filter(|clock| before.computers != Some(*clock))
+        .map(move |clock| (COMPUTERS_EVENT, json(&ComputersTold { node, clock })));
     let browsers = now
         .browsers
         .values()
@@ -1306,13 +1325,17 @@ fn list_changes<'a>(
                 },
             )
         });
-    lists.chain(clock).chain(browsers).chain(gone)
+    lists
+        .chain(clock)
+        .chain(computers)
+        .chain(browsers)
+        .chain(gone)
 }
 
 /// The events a stream opens with: `info`, every session in `current`,
 /// every node presence in it, when it has any, then the lists of the
 /// server's own node and of each linked node: its projects, its terminals,
-/// its session list clock, then each of its browsers, the clock of the
+/// its session list clock, its computers clock, then each of its browsers, the clock of the
 /// signed-in devices, and last where each app stands.
 /// However many there are, a stream opens with them all, ahead of its
 /// buffer.
@@ -1465,6 +1488,8 @@ mod tests {
     use tokio::runtime::Builder;
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::computers::COMPUTERS_PATH;
     use crate::devices::DEVICES_PATH;
     use crate::hub_name::HUB_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
@@ -1497,18 +1522,24 @@ mod tests {
     const HUB_LABEL_FIELD: &str = "label";
     const HUB_NAME_FIELD: &str = "name";
     /// The server's info, a snapshot of the sessions, one list of the nodes,
-    /// the devices clock and where each app stands.
-    const OPENING_EVENTS: usize = 5;
-    /// The server's info, a snapshot of the sessions, the projects, the
-    /// terminals, the session list clock, the devices clock and where each
-    /// app stands.
-    const LISTED_OPENING_EVENTS: usize = 7;
+    /// the own node's computers clock, the devices clock and where each app
+    /// stands.
+    const OPENING_EVENTS: usize = 6;
     /// A node's projects, terminals, session list clock and one browser.
     const NODE_LIST_EVENTS: usize = 4;
     const LINKED_NODES: usize = 30;
     const SERVER_INFO: &str = r#"{"version":"test"}"#;
     const PROJECTS_DATA: &str = r#"{"node":"self","tree":[]}"#;
     const TERMINALS_DATA: &str = r#"{"node":"self","terminals":[]}"#;
+    const COMPUTERS_CLOCK: u64 = 3;
+    #[cfg(target_os = "linux")]
+    const NODE_FIELD: &str = "node";
+    #[cfg(target_os = "linux")]
+    const CLOCK_FIELD: &str = "clock";
+    #[cfg(target_os = "linux")]
+    const COMPUTER_NAME: &str = "dev";
+    #[cfg(target_os = "linux")]
+    const COMPUTER_IMAGE: &str = "docker.io/library/debian:stable";
     const PROJECT_ID: &str = "project-1";
     const STANDUP: &str = "../caudra-apps/tests/examples/standup";
     const APP_NAME: &str = "standup";
@@ -2498,7 +2529,7 @@ mod tests {
                 .collect(),
             linked: ids
                 .into_iter()
-                .map(|node| (node, listing(1, &[PROJECT_ID]).lists))
+                .map(|node| (node, linked_listing()))
                 .collect(),
             ..listing(1, &[PROJECT_ID])
         }
@@ -2524,7 +2555,7 @@ mod tests {
     #[test]
     fn a_linked_nodes_lists_are_told_under_its_name_until_it_goes() {
         let linked = Told {
-            linked: BTreeMap::from([(LINKED_NODE.to_owned(), listing(1, &[PROJECT_ID]).lists)]),
+            linked: BTreeMap::from([(LINKED_NODE.to_owned(), linked_listing())]),
             ..Told::default()
         };
 
@@ -2557,6 +2588,15 @@ mod tests {
         }
     }
 
+    /// What a linked node lists: [`listing`]'s, but no computers, which a
+    /// link does not carry yet.
+    fn linked_listing() -> Lists {
+        Lists {
+            computers: None,
+            ..listing(1, &[PROJECT_ID]).lists
+        }
+    }
+
     /// What a node lists with the browsers of `projects` running, at
     /// `clock`.
     fn listing(clock: u64, projects: &[&str]) -> Told {
@@ -2569,6 +2609,7 @@ mod tests {
                     .iter()
                     .map(|&project| (project.to_owned(), running(project)))
                     .collect(),
+                computers: Some(COMPUTERS_CLOCK),
             },
             ..Told::default()
         }
@@ -2590,6 +2631,7 @@ mod tests {
                 PROJECTS_EVENT,
                 TERMINALS_EVENT,
                 SESSIONS_EVENT,
+                COMPUTERS_EVENT,
                 BROWSER_EVENT,
                 DEVICES_EVENT,
                 APPS_SNAPSHOT_EVENT
@@ -2600,7 +2642,12 @@ mod tests {
         assert_eq!(opened[3].1, TERMINALS_DATA);
         let clock: Value = serde_json::from_str(&opened[4].1).unwrap();
         assert_eq!(clock, json!({"node": SELF_NODE, "clock": 1}));
-        let browser: Value = serde_json::from_str(&opened[5].1).unwrap();
+        let computers: Value = serde_json::from_str(&opened[5].1).unwrap();
+        assert_eq!(
+            computers,
+            json!({"node": SELF_NODE, "clock": COMPUTERS_CLOCK})
+        );
+        let browser: Value = serde_json::from_str(&opened[6].1).unwrap();
         assert_eq!(
             browser,
             json!({
@@ -2625,6 +2672,11 @@ mod tests {
         Told { boards: Arc::new(BTreeMap::from([(BOARD_REPOSITORY.to_owned(), 1)])), ..listing(1, &[PROJECT_ID]) },
         &[BOARD_EVENT];
         "a_board_changed"
+    )]
+    #[test_case(
+        Told { lists: Lists { computers: Some(COMPUTERS_CLOCK + 1), ..listing(1, &[PROJECT_ID]).lists }, ..Told::default() },
+        &[COMPUTERS_EVENT];
+        "the_computers_changed"
     )]
     #[test_case(Told { devices: 1, ..listing(1, &[PROJECT_ID]) }, &[DEVICES_EVENT]; "the_devices_changed")]
     #[test_case(Told { apps: app_clocks(1), ..listing(1, &[PROJECT_ID]) }, &[APPS_EVENT]; "an_app_changed")]
@@ -2845,6 +2897,42 @@ mod tests {
         assert!(told > opened, "{told} <= {opened}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_computer_created_then_stopped_is_told_to_an_open_stream() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let mut events = Events::open(&server);
+        let mut clock = || {
+            let told = events.next_named(&server, COMPUTERS_EVENT);
+            assert_eq!(told[NODE_FIELD], SELF_NODE);
+            told[CLOCK_FIELD].as_u64().unwrap()
+        };
+        let secret = server.server.secret().expose().to_owned();
+        let path = self_path(COMPUTERS_PATH);
+        let opened = clock();
+
+        let created = server.send(Method::POST, &path, |request| {
+            request
+                .bearer_auth(&secret)
+                .json(&json!({ "name": COMPUTER_NAME, "image": COMPUTER_IMAGE }))
+        });
+        let told_created = clock();
+        let stopped = server.send(
+            Method::POST,
+            &format!("{path}/{COMPUTER_NAME}/stop"),
+            |request| request.bearer_auth(&secret),
+        );
+        let told_stopped = clock();
+
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+        assert!(told_created > opened, "{told_created} <= {opened}");
+        assert!(
+            told_stopped > told_created,
+            "{told_stopped} <= {told_created}"
+        );
+    }
+
     #[test]
     fn a_renamed_hub_is_told_to_an_open_stream() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
@@ -2893,24 +2981,28 @@ mod tests {
     fn a_stream_opens_with_the_lists_of_the_node() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut events = Events::open(&server);
-        let mut opened = Vec::new();
-        while opened.len() < LISTED_OPENING_EVENTS {
+        let mut opened: Vec<(String, Value)> = Vec::new();
+        while opened
+            .last()
+            .is_none_or(|(name, _)| name != APPS_SNAPSHOT_EVENT)
+        {
             opened.push(events.next(&server).expect(NEVER_SENT));
         }
 
         let opened_names: Vec<&str> = opened.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            opened_names,
-            [
-                INFO_EVENT,
-                SNAPSHOT_EVENT,
-                PROJECTS_EVENT,
-                TERMINALS_EVENT,
-                SESSIONS_EVENT,
-                DEVICES_EVENT,
-                APPS_SNAPSHOT_EVENT
-            ]
-        );
+        let computers = cfg!(target_os = "linux").then_some(COMPUTERS_EVENT);
+        let expected: Vec<&str> = [
+            INFO_EVENT,
+            SNAPSHOT_EVENT,
+            PROJECTS_EVENT,
+            TERMINALS_EVENT,
+            SESSIONS_EVENT,
+        ]
+        .into_iter()
+        .chain(computers)
+        .chain([DEVICES_EVENT, APPS_SNAPSHOT_EVENT])
+        .collect();
+        assert_eq!(opened_names, expected);
         assert_eq!(opened[0].1["pid"], process::id());
         assert_eq!(opened[2].1, json!({"node": SELF_NODE, "tree": []}));
         assert_eq!(opened[3].1, json!({"node": SELF_NODE, "terminals": []}));

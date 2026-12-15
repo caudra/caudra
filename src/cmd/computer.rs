@@ -31,8 +31,8 @@ mod linux {
 
     use caudra_agent::tools::ToolRegistry;
     use caudra_computer::backend::{
-        Command as GuestCommand, ExecEvent, ExecSpec, ProcessSpec, PtyAttachment, PtyEvent,
-        PtySize, PtySpec,
+        Command as GuestCommand, ExecEvent, ExecSpec, LOGIN_SHELL, ProcessSpec, PtyAttachment,
+        PtyEvent, PtySize, PtySpec,
     };
     use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
     use caudra_computer::name;
@@ -62,8 +62,6 @@ mod linux {
     const KERNEL_DECLINED: &str = "the kernel was not downloaded";
     const SHELL_NEEDS_TERMINAL: &str =
         "`caudra computer shell` needs a terminal; use `caudra computer exec` in scripts";
-    const LOGIN_SHELL: &str =
-        "if command -v bash >/dev/null; then exec bash -l; else exec sh -l; fi";
     const TERM_VAR: &str = "TERM";
     const DEFAULT_TERM: &str = "xterm-256color";
     const YES_ANSWERS: [&str; 2] = ["y", "yes"];

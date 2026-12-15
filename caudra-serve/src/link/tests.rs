@@ -545,6 +545,8 @@ impl TestNode {
                 hub_links: None,
                 tuis: None,
                 library: test_library_roots(state_dir.persistent_path()),
+                #[cfg(target_os = "linux")]
+                computers: None,
             }));
             let sessions = HostedSessions::new(agent, feed, state_dir.clone());
             (

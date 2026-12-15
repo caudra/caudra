@@ -1,6 +1,6 @@
 //! Browser terminals: a shell on a pseudo terminal per terminal, run as the
-//! server's user, whose output a ring keeps for pages to replay from any
-//! offset it still holds, over a WebSocket of its own.
+//! server's user, or inside a computer, whose output a ring keeps for pages
+//! to replay from any offset it still holds, over a WebSocket of its own.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+#[cfg(target_os = "linux")]
+use caudra_computer::backend::{PtyJob, PtySpec as ComputerPtySpec};
 use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
 use caudra_storage::id::SessionId;
@@ -72,6 +74,8 @@ use crate::roots::Roots;
 
 mod acks;
 mod boundary;
+#[cfg(target_os = "linux")]
+mod computer;
 #[cfg(unix)]
 mod held;
 mod open;
@@ -81,6 +85,8 @@ use acks::{
     Hello, InputSource, InputSources, MAX_CLIENT_ID, Mode, PageControl, PageLink, QUEUED_PONGS,
 };
 use boundary::Boundaries;
+#[cfg(target_os = "linux")]
+use computer::InComputer;
 #[cfg(unix)]
 pub use held::TerminalHolders;
 #[cfg(unix)]
@@ -911,9 +917,13 @@ impl OpenRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TerminalInfo {
     pub id: TerminalId,
+    /// In the computer's file system for a terminal inside one.
     pub cwd: PathBuf,
     pub command: Option<String>,
     pub exited: bool,
+    /// The computer the terminal runs inside, `None` for one on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
 }
 
 /// A page's terminal in cells, and in CSS pixels as its renderer measured
@@ -945,6 +955,7 @@ pub(crate) struct Terminal {
     /// that resolves them.
     asks: Mutex<Option<mpsc::Receiver<OpenFile>>>,
     closed: AtomicBool,
+    computer: Option<String>,
 }
 
 /// Where a terminal's pseudo terminal lives.
@@ -954,6 +965,8 @@ enum Backend {
     /// In a holder process, which outlives this server.
     #[cfg(unix)]
     Held(Held),
+    #[cfg(target_os = "linux")]
+    Computer(InComputer),
 }
 
 /// A pseudo terminal this server opened, and what runs on it.
@@ -975,6 +988,8 @@ enum Resizing<'a> {
     Pty(MutexGuard<'a, Option<Box<dyn MasterPty + Send>>>),
     #[cfg(unix)]
     Held(MutexGuard<'a, held::Sending>),
+    #[cfg(target_os = "linux")]
+    Computer(&'a InComputer),
 }
 
 impl Backend {
@@ -983,6 +998,8 @@ impl Backend {
             Self::Pty(pty) => Resizing::Pty(lock(&pty.master)),
             #[cfg(unix)]
             Self::Held(held) => Resizing::Held(held.sending()),
+            #[cfg(target_os = "linux")]
+            Self::Computer(computer) => Resizing::Computer(computer),
         }
     }
 }
@@ -994,6 +1011,8 @@ impl Resizing<'_> {
             Self::Pty(master) => master.is_some(),
             #[cfg(unix)]
             Self::Held(sending) => sending.attached(),
+            #[cfg(target_os = "linux")]
+            Self::Computer(computer) => computer.attached(),
         }
     }
 
@@ -1005,6 +1024,11 @@ impl Resizing<'_> {
             },
             #[cfg(unix)]
             Self::Held(sending) => Ok(sending.resize(held::holder_size(size))?),
+            #[cfg(target_os = "linux")]
+            Self::Computer(computer) => {
+                computer.resize(size);
+                Ok(())
+            }
         }
     }
 }
@@ -1075,6 +1099,7 @@ impl Terminal {
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
             closed: AtomicBool::new(false),
+            computer: None,
         };
         #[cfg(unix)]
         {
@@ -1124,6 +1149,7 @@ impl Terminal {
             cwd: self.cwd.clone(),
             command: self.command.clone(),
             exited: self.shared.exited(),
+            computer: self.computer.clone(),
         }
     }
 
@@ -1154,6 +1180,8 @@ impl Terminal {
             Backend::Pty(pty) => Some(pty),
             #[cfg(unix)]
             Backend::Held(_) => None,
+            #[cfg(target_os = "linux")]
+            Backend::Computer(_) => None,
         }
     }
 
@@ -1162,6 +1190,8 @@ impl Terminal {
         match &*self.backend {
             Backend::Held(held) => Some(held),
             Backend::Pty(_) => None,
+            #[cfg(target_os = "linux")]
+            Backend::Computer(_) => None,
         }
     }
 }
@@ -2134,9 +2164,10 @@ struct Open {
 }
 
 /// Where a terminal started, which holds a worktree it is in, and the
-/// terminal, `None` while it is starting.
+/// terminal, `None` while it is starting. A terminal inside a computer
+/// works in none of this machine's directories.
 struct Place {
-    working: Working,
+    working: Option<Working>,
     terminal: Option<Arc<Terminal>>,
 }
 
@@ -2218,7 +2249,7 @@ impl Terminals {
                 open.places.insert(
                     terminal.id,
                     Place {
-                        working: Working::new(&terminal.cwd),
+                        working: Some(Working::new(&terminal.cwd)),
                         terminal: Some(Arc::new(terminal)),
                     },
                 );
@@ -2305,7 +2336,7 @@ impl Terminals {
         let mut inside: Vec<TerminalId> = open
             .places
             .iter()
-            .filter(|(_, place)| claimed.holds(&place.working))
+            .filter(|(_, place)| place.working.as_ref().is_some_and(|working| claimed.holds(working)))
             .map(|(&id, _)| id)
             .collect();
         if !inside.is_empty() {
@@ -2355,7 +2386,7 @@ impl Terminals {
         if let Some(reserving) = &self.reserving {
             reserving();
         }
-        let reservation = self.reserve(working)?;
+        let reservation = self.reserve(Some(working))?;
         #[cfg(test)]
         if let Some(reserved) = &self.reserved {
             reserved();
@@ -2399,6 +2430,35 @@ impl Terminals {
         reservation.settle(started)
     }
 
+    /// Takes a place under the limit, then has `start` start a login shell
+    /// in `computer` on the spec given it, which starts in `cwd` there. A
+    /// node held to roots reaches no computer.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn start_in_computer<E, Started>(
+        &self,
+        computer: &str,
+        cwd: PathBuf,
+        start: impl FnOnce(ComputerPtySpec) -> Started,
+    ) -> Result<TerminalInfo, E>
+    where
+        E: From<TerminalRefusal>,
+        Started: Future<Output = Result<PtyJob, E>>,
+    {
+        if self.roots.is_some() {
+            return Err(TerminalRefusal::OutsideRoots(cwd).into());
+        }
+        let reservation = self.reserve(None)?;
+        let job = start(computer::shell_spec()).await?;
+        let started = computer::start(
+            reservation.id,
+            computer.to_owned(),
+            cwd,
+            job,
+            self.changes.clone(),
+        );
+        Ok(reservation.settle(Ok(started))?)
+    }
+
     /// What a terminal runs for `command` or for `resume`, and what it shows
     /// it runs. A resume needs the executable the server started from to be
     /// there still, which an upgrade may have removed.
@@ -2427,7 +2487,7 @@ impl Terminals {
 
     /// Holds a place under the limit for a terminal that starts in
     /// `working`, unless too many threads of closed terminals still run.
-    fn reserve(&self, working: Working) -> Result<Reservation<'_>, TerminalRefusal> {
+    fn reserve(&self, working: Option<Working>) -> Result<Reservation<'_>, TerminalRefusal> {
         #[cfg(unix)]
         {
             let left_running = self.left_running.load(Ordering::Acquire);
@@ -2444,7 +2504,9 @@ impl Terminals {
         if open.closed {
             return Err(TerminalRefusal::Stopping);
         }
-        if let Some(claimed) = open.claims.iter().find(|claimed| claimed.holds(&working)) {
+        if let Some(working) = &working
+            && let Some(claimed) = open.claims.iter().find(|claimed| claimed.holds(working))
+        {
             return Err(TerminalRefusal::BeingRemoved(claimed.roots[0].clone()));
         }
         let replaced = Self::take_replaced(&mut open);
@@ -2552,7 +2614,9 @@ impl Terminals {
                 .places
                 .iter()
                 .filter(|(_, place)| {
-                    place.working.below(&below).is_some() && place.working.below(except).is_none()
+                    place.working.as_ref().is_some_and(|working| {
+                        working.below(&below).is_some() && working.below(except).is_none()
+                    })
                 })
                 .map(|(id, _)| *id)
                 .collect();
@@ -5386,7 +5450,7 @@ mod tests {
 
     /// Holds a place for a terminal starting where no worktree is removed.
     fn reserved(terminals: &Terminals) -> Result<Reservation<'_>, TerminalRefusal> {
-        terminals.reserve(Working::new(&env::temp_dir()))
+        terminals.reserve(Some(Working::new(&env::temp_dir())))
     }
 
     #[test]
@@ -6551,12 +6615,14 @@ mod tests {
                     cwd: cwd.clone(),
                     command: Some(WAITS_FOR_INPUT.to_owned()),
                     exited: false,
+                    computer: None,
                 },
                 TerminalInfo {
                     id: second,
                     cwd,
                     command: None,
                     exited: false,
+                    computer: None,
                 },
             ]
         );

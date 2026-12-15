@@ -45,6 +45,7 @@ const QUEUED_OPENS: usize = 8;
 const MAX_OPENED_ROOTS: usize = 64;
 pub(crate) const NO_FILE: &str = "No such file";
 pub(crate) const NOT_A_FILE: &str = "Not a file";
+const IN_A_COMPUTER: &str = "The editor cannot open files inside a computer";
 pub(crate) const TERMINALS_OFF: &str =
     "Terminals are off on this machine, so it opens no file outside its projects";
 
@@ -342,6 +343,10 @@ pub(crate) async fn open_clicked(
         Ok(terminal) => terminal,
         Err(refusal) => return refusal.into_response(),
     };
+    if terminal.computer.is_some() {
+        let refused = OpenRefused::new(Path::new(&clicked.path), IN_A_COMPUTER);
+        return Json(Notice::OpenRefused(refused)).into_response();
+    }
     let directory = clicked
         .cwd
         .filter(|cwd| cwd.is_absolute())

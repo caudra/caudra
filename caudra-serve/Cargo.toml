@@ -85,6 +85,9 @@ workspace-hack.workspace = true
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "net", "std", "system"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+caudra-computer = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 

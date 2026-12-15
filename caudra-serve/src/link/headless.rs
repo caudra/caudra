@@ -805,6 +805,8 @@ impl LinkedProcess {
             hub_links: None,
             tuis: relayed.as_ref().map(|relayed| Arc::clone(&relayed.tuis)),
             library: library::own_roots(&state_dir),
+            #[cfg(target_os = "linux")]
+            computers: None,
         });
         let node: Arc<dyn Node> = Arc::new(LocalNode::new(Arc::clone(&node_state)));
         let dialer = Arc::new(Dialer {

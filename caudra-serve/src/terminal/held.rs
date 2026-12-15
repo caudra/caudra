@@ -470,6 +470,7 @@ impl Holding {
             opens: Arc::new(Opens::new()),
             asks: Mutex::new(Some(asked)),
             closed: AtomicBool::new(false),
+            computer: None,
         };
         let reading = Arc::clone(&link);
         let output = spawn(OUTPUT_THREAD, left_running, move || {

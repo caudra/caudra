@@ -38,6 +38,8 @@ use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::compression::compressed;
+#[cfg(target_os = "linux")]
+use crate::computers::{self, ComputerService};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::link::{
     HubProviderAccountsStore, LinkHub, LinkingUnavailable, LiveNodePolicy, NodeLimits, PAUSED,
@@ -217,10 +219,11 @@ pub(crate) struct ChangeCounts {
     pub projects: u64,
     pub terminals: u64,
     pub browsers: u64,
+    pub computers: u64,
 }
 
-/// Where a node's projects, terminals and browsers say they changed, which
-/// the event stream wakes on to list them again.
+/// Where a node's projects, terminals, browsers and computers say they
+/// changed, which the event stream wakes on to list or tell them again.
 #[derive(Clone, Default)]
 pub(crate) struct NodeChanges(Arc<watch::Sender<ChangeCounts>>);
 
@@ -235,6 +238,11 @@ impl NodeChanges {
 
     pub(crate) fn browsers(&self) {
         self.0.send_modify(|counts| counts.browsers += 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn computers(&self) {
+        self.0.send_modify(|counts| counts.computers += 1);
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<ChangeCounts> {
@@ -452,6 +460,9 @@ pub(crate) struct NodeState {
     /// Where `manage/library` reads and writes the node's skills, profiles
     /// and commands, and the copies its hub assigned it.
     pub library: LibraryRoots,
+    /// The computers the node runs, `None` on a process that runs none.
+    #[cfg(target_os = "linux")]
+    pub computers: Option<Arc<ComputerService>>,
 }
 
 impl NodeState {
@@ -562,6 +573,10 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
         .route(TERMINAL_CONNECT_PATH, websocket::route(terminal::connect))
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
+    // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
+    // open terminals.
+    #[cfg(target_os = "linux")]
+    let terminals = terminals.merge(computers::routes());
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
             LinkService::Workbench,

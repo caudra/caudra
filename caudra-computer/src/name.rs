@@ -3,11 +3,15 @@
 use thiserror::Error;
 
 pub const MAX_NAME_CHARS: usize = 63;
+/// Paths of the web API's computer routes that sit where a computer's name would.
+pub const RESERVED_NAMES: [&str; 2] = ["images", "runtime"];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NameError {
     #[error("a computer needs a name")]
     Empty,
+    #[error("`{0}` is reserved; pick another name")]
+    Reserved(&'static str),
     #[error("a computer name has at most {MAX_NAME_CHARS} characters")]
     TooLong,
     #[error("a computer name starts with a lowercase letter")]
@@ -37,6 +41,9 @@ pub fn validate(name: &str) -> Result<(), NameError> {
     if name.ends_with('-') {
         return Err(NameError::TrailingHyphen);
     }
+    if let Some(reserved) = RESERVED_NAMES.into_iter().find(|reserved| *reserved == name) {
+        return Err(NameError::Reserved(reserved));
+    }
     Ok(())
 }
 
@@ -44,7 +51,7 @@ pub fn validate(name: &str) -> Result<(), NameError> {
 mod tests {
     use test_case::test_case;
 
-    use super::{MAX_NAME_CHARS, NameError, validate};
+    use super::{MAX_NAME_CHARS, NameError, RESERVED_NAMES, validate};
 
     #[test_case("a"; "one_letter")]
     #[test_case("web-test-2"; "letters_digits_hyphens")]
@@ -64,6 +71,8 @@ mod tests {
     #[test_case("Web", NameError::Character('W'); "uppercase")]
     #[test_case("web_test", NameError::Character('_'); "underscore")]
     #[test_case("wéb", NameError::Character('é'); "non_ascii")]
+    #[test_case(RESERVED_NAMES[0], NameError::Reserved(RESERVED_NAMES[0]); "images_route")]
+    #[test_case(RESERVED_NAMES[1], NameError::Reserved(RESERVED_NAMES[1]); "runtime_route")]
     fn bad_names_are_refused(name: &str, expected: NameError) {
         assert_eq!(validate(name), Err(expected));
     }
