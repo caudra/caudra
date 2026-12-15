@@ -256,7 +256,8 @@ function LinkSession({ tree, linked, disabled, link }: { tree: Worktree; linked:
     if (!open) return
     let current = true
     const api = sessionsApi(fetch, localStorage, nodeOf(tree))
-    const checkouts = project?.worktrees?.map(worktree => ({ checkout: worktreeName(worktree), group: worktree.main ? projectGroup(project) : worktreeGroup(worktree) }))
+    // The main checkout's group lists every checkout's sessions, so it reads last and names only the rest.
+    const checkouts = project?.worktrees?.toSorted((a, b) => Number(a.main) - Number(b.main)).map(worktree => ({ checkout: worktreeName(worktree), group: worktree.main ? projectGroup(project) : worktreeGroup(worktree) }))
       ?? [{ checkout: worktreeName(tree), group: worktreeGroup(tree) }]
     void Promise.allSettled(checkouts.map(async ({ checkout, group }) => ({ checkout, sessions: (await api.grouped(group.sessions)).sessions }))).then(read => {
       for (const failed of read) if (failed.status === "rejected") console.debug("Caudra did not list a checkout's sessions to link", failed.reason)
