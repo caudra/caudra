@@ -277,6 +277,8 @@ test("streaming follows, releases across late media sizes, resumes, and saved te
   await say(page, "![Earlier image](missing.png)\n\n```mermaid\nflowchart LR\n A --> B\n```", "earlier-media")
   await say(page, Array.from({ length: 30 }, (_, i) => `Reading paragraph ${i}.\n\n`).join(""))
   await expect(page.getByText("Reading paragraph 29.", { exact: true })).toBeVisible()
+  // A diagram drawn late, after the reader lets go, rightly scrolls the list by its height to hold the reader's rows.
+  await expect(page.getByTestId("mermaid").getByRole("img", { name: "Diagram", exact: true })).toBeVisible()
   await atEnd(page)
   await say(page, "```typescript\nconst answer = 42\n")
   await expect(page.locator(".code-token[style]").first()).toBeAttached()
