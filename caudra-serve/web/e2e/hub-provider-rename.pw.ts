@@ -3,13 +3,16 @@ import type { ChildProcess } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 
-import { nodesFollow } from "../client/src/providers/rename"
+import { nodesFollow, warningText } from "../client/src/providers/rename"
 import { P } from "../client/src/providers/text"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 import { openServerPage } from "./settings"
 
 const NODE_TIMEOUT = 30_000
 const RELOAD_EVERY = 2_000
+
+/** The variable a keyed custom provider falls back to for its key, as `custom_api_key_env` names it. */
+const keyVariable = (slug: string) => `${slug.toUpperCase().replaceAll("-", "_")}_API_KEY`
 
 /** Reloads the page until `provider` shows among the node's providers. */
 async function listedOnNode(page: Page, provider: string) {
@@ -63,6 +66,8 @@ test("a hub renames a custom provider it lends, and the node keeps its account u
     await expect(dialog.getByTestId("rename-provider-nodes")).toHaveText(nodesFollow(1))
     await dialog.getByTestId("rename-provider-slug").fill(to)
     await dialog.getByTestId("rename-provider-submit").click()
+    await expect(dialog.getByTestId("rename-provider-warnings")).toContainText(warningText({ kind: "env_name", from: keyVariable(slug), to: keyVariable(to), set: false })!)
+    await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: P.close, exact: true }).click()
     await expect(dialog).toHaveCount(0)
 
     await page.goto(`/nodes/${linked.id}/providers`)
