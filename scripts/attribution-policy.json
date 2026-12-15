@@ -1025,6 +1025,53 @@
         "manifest_sha256": "91bdc089f715e247ecbb99f9588dbc6dab8ce07f1fe581c23e28a6191ea708ce",
         "verification": "The published archive SHA-256 matches Cargo.lock. All 760 original packaged files, Cargo.toml.orig and 759 others, match the crates/grafeo-engine directory at the exact upstream revision; the remaining three are Cargo's generated manifest, lockfile and VCS metadata. The original manifest takes its version and license from the upstream workspace, whose root Cargo.toml declares Apache-2.0 at that revision. LICENSE and NOTICE at the repository root are the only legal files covering the Rust crates; the other LICENSE files belong to the Dart binding and the dataset packages. Four integration tests (tests/path_semantics.rs, tests/values_and_types.rs, tests/group_by_names.rs, tests/group_by_keys_beside_aggregates.rs) quote queries from Microsoft Fabric's GQL documentation, noted there as MIT, Copyright (c) Microsoft Corporation; Cargo builds no integration test into a dependent, so none ships. No other copyright or license notice was found in the published source."
       }
+    },
+    "asn1-rs-impl@0.2.0": {
+      "reason": "The published crate omits license texts. The exact upstream revision's root LICENSE-APACHE and LICENSE-MIT cover its impl directory, which declares MIT/Apache-2.0. Preserve both texts verbatim, including the MIT copyright notice; do not infer copyright ownership from author metadata.",
+      "provenance": {
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "checksum": "7b18050c2cd6fe86c3a76584ef5e0baf286d038cda203eb6223df2cc413565f7",
+        "declared_license": "MIT/Apache-2.0",
+        "cargo_vcs_info": {
+          "git": {
+            "sha1": "a20e5f7319c896737ad0f2557037817b91ad854f"
+          },
+          "path_in_vcs": "impl"
+        }
+      },
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/asn1-rs-impl-0.2.0/LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES/dependencies/asn1-rs-impl-0.2.0/LICENSE-MIT",
+          "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+        }
+      ],
+      "required_files": [
+        "supplements/THIRD_PARTY_LICENSES/dependencies/asn1-rs-impl-0.2.0/LICENSE-APACHE",
+        "supplements/THIRD_PARTY_LICENSES/dependencies/asn1-rs-impl-0.2.0/LICENSE-MIT"
+      ],
+      "review_evidence": {
+        "repository": "https://github.com/rusticata/asn1-rs",
+        "upstream_revision": "a20e5f7319c896737ad0f2557037817b91ad854f",
+        "upstream_files": [
+          {
+            "upstream_path": "LICENSE-APACHE",
+            "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+            "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+          },
+          {
+            "upstream_path": "LICENSE-MIT",
+            "git_blob_sha1": "290e7b9be19d39a81c8eb24c75a6b5f1e57fea71",
+            "sha256": "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513"
+          }
+        ],
+        "manifest_git_blob_sha1": "f28a806bdf03a1f112e311f9d27f68dfe3ebdc3c",
+        "manifest_sha256": "f4d839a0543fac286eb3be3b6c56cb75bb5910f3cb8a98f44a448ff36a8e50ec",
+        "verification": "The published archive SHA-256 matches Cargo.lock. All three original packaged files, Cargo.toml.orig, src/lib.rs and tests/test_oid.rs, match the impl directory at the exact upstream revision, the asn1-rs-0.6.0 release commit; the remaining two are Cargo's generated manifest and VCS metadata. The original manifest does not inherit from an upstream workspace. The root LICENSE-APACHE and LICENSE-MIT are the only upstream legal files at that revision, and no NOTICE was found in the pinned repository or published source. Upstream commit 8750624225a91258e1f771558765b3dafc2c6830, after this release, added impl/LICENSE-APACHE and impl/LICENSE-MIT as symlinks to these root files."
+      }
     }
   },
   "native_license_reviews": {
@@ -1210,6 +1257,12 @@
         "path": "LICENSE",
         "sha256": "cb992345949ccd6e8394b2cd6c465f7b897c864f845937dbf64e8997f389e164",
         "reason": "The text is the BSD 2-Clause license that package.json declares, with both conditions and the disclaimer, but its disclaimer reads \"THIS IS PROVIDED BY\" where the standard text reads \"THIS SOFTWARE IS PROVIDED BY\". parse5 depends on it, and the Markdown HTML preview bundles parse5."
+      },
+      "argparse@3.0.4": {
+        "license": "PSF-2.0",
+        "path": "LICENSE",
+        "sha256": "ab745c5061d1dea43a3885e5b4b6befc7e983954954775c5736debeefcdfd89b",
+        "reason": "The text is the Python Software Foundation License Version 2 that package.json declares as PSF-2.0, all eight clauses with the PSF copyright notice the second clause requires keeping. The package is a JavaScript port of Python's argparse. js-yaml depends on it, and comark depends on js-yaml; js-yaml imports it only from its bin/js-yaml.mjs command-line tool."
       }
     }
   }
