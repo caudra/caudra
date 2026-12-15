@@ -231,22 +231,31 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
-      # Linking the test binaries peaks past the hosted runner's 16 GB, and a runner out of memory
-      # drops without an error. Extra swap turns that into a slower run.
-      - name: Add swap for the test build
+      # The debug test build outgrows the hosted runner's free disk, and a runner out of disk drops
+      # without a log, so remove the preinstalled SDKs this job never uses.
+      - name: Free disk for the test build
         run: |
-          sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
-          sudo chmod 600 "$RUNNER_TEMP/caudra-test.swap"
-          sudo mkswap "$RUNNER_TEMP/caudra-test.swap"
-          sudo swapon "$RUNNER_TEMP/caudra-test.swap"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          df -h /
       - name: Run make test-all
         run: |
-          while sleep 60; do
-            echo "resources: $(free -m | awk '/^Mem:/ {printf "memory used %s MiB, available %s MiB", $3, $7} /^Swap:/ {printf ", swap used %s MiB", $3}'), $(df -BG --output=avail / | tail -1 | tr -d ' ') free on /"
-          done &
-          monitor=$!
-          trap 'kill "$monitor"' EXIT
-          make test-all ARGS=--locked
+          make test-all ARGS=--locked &
+          tests=$!
+          while sleep 30 && kill -0 "$tests" 2>/dev/null; do
+            memory=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+            disk=$(df -BM --output=avail / | tail -1 | tr -dc 0-9)
+            echo "resources: ${memory} MiB memory available, ${disk} MiB free on /"
+            if [ "$memory" -lt 512 ] || [ "$disk" -lt 2048 ]; then
+              ps -eo rss,comm --sort=-rss | head -15
+              du -sh target ~/.cache/sccache 2>/dev/null
+              pkill -P "$tests"
+              kill "$tests"
+              echo "::error::stopped make test-all before the runner ran out of memory or disk"
+              exit 1
+            fi
+          done
+          wait "$tests"
       # Lives here to reuse the warm target dir instead of building the graph twice.
       - name: Run make gen-docs-check
         run: cargo run --locked -p caudra-docgen -- --check
