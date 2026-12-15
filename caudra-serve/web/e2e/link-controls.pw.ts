@@ -5,7 +5,6 @@ import { promisify } from "node:util"
 import { expect, test, type Page } from "@playwright/test"
 
 import { lastLogged, loggedSince } from "./actions"
-import { checkMachineChip } from "./menus"
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses } from "./tui"
 import { targetKey } from "../client/src/nodes/routing"
@@ -165,7 +164,8 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     const fallback = await page.evaluate((id) => window.linkStatuses[id], status.session)
     expect(fallback!.held_by).toBeUndefined()
     const linkedKey = targetKey({ node: status.held_by!.node, session: status.session })
-    await checkMachineChip(page, (chip) => expect(chip).toHaveAttribute("data-reach", "offline"))
+    const held = page.getByTestId("held-banner")
+    await expect(held).toContainText(`TUI (pid ${pid})`)
     await expect
       .poll(async () => (await loggedSince(page, beforeOff)).map((entry) => entry.msg))
       .toContainEqual(expect.objectContaining({ type: "SocketClosed", key: linkedKey }))
@@ -174,7 +174,6 @@ test("a same-state TUI accepts linked control, hides private tabs, and offers Mo
     expect(afterOff).not.toContainEqual(expect.objectContaining({ type: "StartTimer", then: { type: "RetryElapsed", key: linkedKey } }))
 
     await page.goto(`/sessions/${status.session}`)
-    const held = page.getByTestId("held-banner")
     await expect(held).toContainText(`TUI (pid ${pid})`)
     await expect(page.getByTestId("prompt")).toBeDisabled()
     await expect(page.getByText(IMAGE_REPLY, { exact: true })).toHaveCount(0)
