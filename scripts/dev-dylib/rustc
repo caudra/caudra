@@ -11,11 +11,18 @@ It also links std into libdev_dylib.so dynamically, as the test binaries that li
 of std inside it would collide with the one each binary links: "cannot satisfy dependencies so
 `std` only shows up once".
 
+With CAUDRA_SERIAL_HEAVY_UNITS=1, which only CI's Test job sets, each of the HEAVY_UNITS compiles
+and links alone: it takes a lock in the profile directory exclusively, which every other workspace
+unit takes shared, so light units still build in parallel. A turnstile keeps a stream of light
+units from starving a waiting heavy one. rustc inherits the locked fd, so the lock lasts until
+rustc and its linker exit.
+
 Python rather than sh: dash drops environment variables whose names are not identifiers, such as
 `CARGO_BIN_EXE_caudra-terminal-holder-test`, which `env!` reads. sccache, as RUSTC_WRAPPER, probes
 this script as the compiler itself before it passes rustc's path.
 """
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -29,10 +36,61 @@ DEV_DYLIB_CFG = ("--cfg", "caudra_dev_dylib")
 LINKER = Path(__file__).resolve().with_name("cc")
 TARGET_FLAG = "--target"
 HOST_PREFIX = "host: "
+SERIAL_VARIABLE = "CAUDRA_SERIAL_HEAVY_UNITS"
+OUT_DIR_FLAG = "--out-dir"
+TEST_FLAG = "--test"
+# Cargo's build-dir layout: <build-dir>/<profile>/build/<package>/<hash>/out.
+PROFILE_DIR_DEPTH = 3
+TURNSTILE_FILE = "serial-units.turnstile"
+LOCK_FILE = "serial-units.lock"
+LOCK_MODE = 0o600
+# (crate, built with --test): peaks above 2 GiB, link included, in `scripts/runner-check.py build`.
+HEAVY_UNITS = frozenset(
+    {
+        ("caudra_agent", True),
+        ("caudra_serve", True),
+        ("caudra_agent", False),
+        ("caudra_ui", True),
+        ("caudra_serve", False),
+        ("caudra_acp", True),
+        ("caudra_storage", True),
+        ("caudra_ui", False),
+        ("dev_dylib", False),
+        ("caudra", False),
+        ("caudra", True),
+        ("js_runtime_smoke", False),
+    }
+)
 
 
 def value_of(command: list[str], flag: str) -> str | None:
     return next((value for name, value in pairwise(command) if name == flag), None)
+
+
+def serial_lock(command: list[str]) -> tuple[Path, int] | None:
+    """The directory whose lock this unit takes and the flock mode, or None to take none.
+
+    Cargo's own probes name no output directory and take none.
+    """
+    crate = value_of(command, CRATE_NAME_FLAG)
+    out_dir = value_of(command, OUT_DIR_FLAG)
+    if os.environ.get(SERIAL_VARIABLE) != "1" or crate is None or out_dir is None:
+        return None
+    heavy = (crate, TEST_FLAG in command) in HEAVY_UNITS
+    return (
+        Path(out_dir).parents[PROFILE_DIR_DEPTH],
+        fcntl.LOCK_EX if heavy else fcntl.LOCK_SH,
+    )
+
+
+def hold_lock(directory: Path, mode: int) -> None:
+    """Take the lock in `mode` on an fd that rustc inherits, so it lasts until rustc exits."""
+    turnstile = os.open(directory / TURNSTILE_FILE, os.O_RDWR | os.O_CREAT, LOCK_MODE)
+    fcntl.flock(turnstile, fcntl.LOCK_EX)
+    lock = os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT, LOCK_MODE)
+    fcntl.flock(lock, mode)
+    os.close(turnstile)
+    os.set_inheritable(lock, True)
 
 
 def builds_for_host(command: list[str]) -> bool:
@@ -45,11 +103,18 @@ def builds_for_host(command: list[str]) -> bool:
     return f"{HOST_PREFIX}{target}" in version.splitlines()
 
 
-command = sys.argv[1:]
-if command and command[0].startswith("-"):
-    command.insert(0, "rustc")
-if builds_for_host(command):
-    command += [*DEV_DYLIB_CFG, f"-Clinker={LINKER}"]
-    if value_of(command, CRATE_NAME_FLAG) == LIBRARY_CRATE:
-        command.append(PREFER_DYNAMIC)
-os.execvp(command[0], command)
+def main() -> None:
+    command = sys.argv[1:]
+    if command and command[0].startswith("-"):
+        command.insert(0, "rustc")
+    if builds_for_host(command):
+        command += [*DEV_DYLIB_CFG, f"-Clinker={LINKER}"]
+        if value_of(command, CRATE_NAME_FLAG) == LIBRARY_CRATE:
+            command.append(PREFER_DYNAMIC)
+    if lock := serial_lock(command):
+        hold_lock(*lock)
+    os.execvp(command[0], command)
+
+
+if __name__ == "__main__":
+    main()

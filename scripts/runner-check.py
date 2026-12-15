@@ -12,6 +12,7 @@ beside busy loops, with the workflow's bun and the fonts Playwright installs on 
 """
 
 import argparse
+import contextlib
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,7 +34,11 @@ BUDGET_GIB = 14.0
 SAMPLE_SECONDS = 0.2
 PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
 GIB = 1024**3
-TOP_UNITS = 8
+TOP_UNITS = 16
+CRATE_NAME_FLAG = "--crate-name"
+SERIAL_VARIABLE = "CAUDRA_SERIAL_HEAVY_UNITS"
+JOBSERVER_TOKEN = b"+"
+FIFO_MODE = 0o600
 DEFAULT_LOAD = 2
 CACHE = (
     Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
@@ -88,23 +94,39 @@ def workflow_value(block: str, key: str) -> str:
 
 def unit_label(cmdline: list[str]) -> str:
     name = os.path.basename(cmdline[0]) if cmdline else "?"
-    if "--crate-name" in cmdline:
-        crate = cmdline[cmdline.index("--crate-name") + 1]
+    if CRATE_NAME_FLAG in cmdline:
+        crate = cmdline[cmdline.index(CRATE_NAME_FLAG) + 1]
         return f"rustc {crate}{' --test' if '--test' in cmdline else ''}"
     return name
 
 
-def descendants(root: int) -> list[int]:
-    children: dict[int, list[int]] = {}
+def parents() -> dict[int, int]:
+    found = {}
     for entry in os.scandir("/proc"):
         if not entry.name.isdigit():
             continue
         try:
-            stat = Path(entry.path, "stat").read_text()
+            stat = Path(entry.path, "stat").read_bytes()
         except OSError:
             continue
-        parent = int(stat[stat.rindex(")") + 2 :].split()[1])
-        children.setdefault(parent, []).append(int(entry.name))
+        found[int(entry.name)] = int(stat[stat.rindex(b")") + 2 :].split()[1])
+    return found
+
+
+def unit_of(pid: int, parent_of: dict[int, int], cmdlines: dict[int, list[str]]) -> int:
+    """The outermost compiler process above `pid`, so a linker counts toward the unit it links."""
+    unit = current = pid
+    while current in cmdlines:
+        if CRATE_NAME_FLAG in cmdlines[current]:
+            unit = current
+        current = parent_of.get(current, 0)
+    return unit
+
+
+def descendants(root: int, parent_of: dict[int, int]) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for pid, parent in parent_of.items():
+        children.setdefault(parent, []).append(pid)
     tree, pending = [], [root]
     while pending:
         pid = pending.pop()
@@ -125,12 +147,12 @@ def command_line(pid: int) -> list[str]:
         return []
 
 
-def resident(pid: int) -> tuple[int, str] | None:
+def resident(pid: int) -> int | None:
     try:
         pages = int(Path(f"/proc/{pid}/statm").read_text().split()[1])
     except (OSError, IndexError, ValueError):
         return None
-    return pages * PAGE_BYTES, unit_label(command_line(pid))
+    return pages * PAGE_BYTES
 
 
 def compilers_for(target_dir: str) -> set[int]:
@@ -156,14 +178,37 @@ class Sampler(threading.Thread):
 
     def run(self) -> None:
         while not self.stopped.wait(SAMPLE_SECONDS):
-            pids = set(descendants(self.root)) | compilers_for(self.target_dir)
-            units = [sample for pid in pids if (sample := resident(pid))]
+            parent_of = parents()
+            pids = set(descendants(self.root, parent_of)) | compilers_for(
+                self.target_dir
+            )
+            cmdlines = {pid: command_line(pid) for pid in pids}
+            unit_rss: dict[int, int] = {}
+            for pid in pids:
+                if rss := resident(pid):
+                    unit = unit_of(pid, parent_of, cmdlines)
+                    unit_rss[unit] = unit_rss.get(unit, 0) + rss
+            units = [(rss, unit_label(cmdlines[pid])) for pid, rss in unit_rss.items()]
             total = sum(rss for rss, _ in units)
             for rss, label in units:
                 self.unit_peaks[label] = max(rss, self.unit_peaks.get(label, 0))
             if total > self.peak:
                 self.peak = total
                 self.peak_units = sorted(units, reverse=True)[:TOP_UNITS]
+
+
+@contextlib.contextmanager
+def jobserver(tokens: int) -> Iterator[str]:
+    """A jobserver of `tokens`, as the runner's fresh one has, instead of the one this host shares."""
+    with tempfile.TemporaryDirectory(prefix="runner-check-jobserver-") as directory:
+        fifo = Path(directory, "fifo")
+        os.mkfifo(fifo, FIFO_MODE)
+        descriptor = os.open(fifo, os.O_RDWR)
+        try:
+            os.write(descriptor, JOBSERVER_TOKEN * tokens)
+            yield f"-j --jobserver-auth=fifo:{fifo}"
+        finally:
+            os.close(descriptor)
 
 
 def gib(size: int) -> str:
@@ -181,6 +226,7 @@ def build(args: argparse.Namespace) -> int:
         **os.environ,
         "BUILD_JOBS": workflow_value(test_job, "BUILD_JOBS"),
         "NEXTEST_TEST_THREADS": workflow_value(test_job, "NEXTEST_TEST_THREADS"),
+        SERIAL_VARIABLE: workflow_value(test_job, SERIAL_VARIABLE),
         "CARGO_INCREMENTAL": "0",
         "CARGO_TARGET_DIR": str(args.target_dir),
     }
@@ -197,13 +243,15 @@ def build(args: argparse.Namespace) -> int:
         f"ARGS={make_args}",
     ]
     print(
-        f"runner-check: {' '.join(command)} (BUILD_JOBS={env['BUILD_JOBS']}, target {args.target_dir})"
+        f"runner-check: {' '.join(command)} (BUILD_JOBS={env['BUILD_JOBS']}, "
+        f"{SERIAL_VARIABLE}={env[SERIAL_VARIABLE]}, target {args.target_dir})"
     )
     started = time.monotonic()
-    process = subprocess.Popen(command, env=env)
-    sampler = Sampler(process.pid, str(args.target_dir))
-    sampler.start()
-    status = process.wait()
+    with jobserver(int(env["BUILD_JOBS"])) as makeflags:
+        process = subprocess.Popen(command, env={**env, "CARGO_MAKEFLAGS": makeflags})
+        sampler = Sampler(process.pid, str(args.target_dir))
+        sampler.start()
+        status = process.wait()
     sampler.stopped.set()
     sampler.join()
     print(
