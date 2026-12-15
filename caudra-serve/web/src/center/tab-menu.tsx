@@ -19,6 +19,7 @@ import {
 } from "lucide-react"
 import { Fragment, useContext, useState, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { toast } from "sonner"
 
 import { bulkTargets, closeWaits, plural, useCloseTabs } from "#web/center/close-tabs"
 import { CenterContext } from "#web/center/context"
@@ -462,12 +463,22 @@ export function TerminalItems({ id, node, kind }: { id: number; node: NodeId; ki
   const mode = useApp((state) => state.terminalMode)
   const setMode = useApp((state) => state.setTerminalMode)
   const cwd = useApp((state) => terminalDirectory(state, id, node))
+  const computer = useApp((state) => state.terminals.find((listed) => listed.id === id && nodeOf(listed) === node)?.computer)
   const refusal = useApp((state) => newTerminalRefusal(state, node))
   const openTerminal = useApp((state) => state.openTerminal)
+  const openComputerTerminal = useApp((state) => state.openComputerTerminal)
   const [askToNotify, setAskToNotify] = useState(mayAskToNotify)
+  const openHere = async () => {
+    if (computer === undefined) {
+      if (cwd !== undefined) await openTerminal(cwd, undefined, node)
+      return
+    }
+    const refused = await openComputerTerminal(node, computer)
+    if (refused !== null) toast.error(refused.error)
+  }
   return (
     <>
-      <Item disabled={cwd === undefined || refusal !== null} onSelect={() => cwd !== undefined && void openTerminal(cwd, undefined, node)}>
+      <Item disabled={(computer === undefined && cwd === undefined) || refusal !== null} onSelect={() => void openHere()}>
         <SquareTerminalIcon />
         {NEW_TERMINAL_HERE}
       </Item>

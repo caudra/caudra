@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
-import { ArrowLeftIcon, BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
 
 import { NOTIFICATIONS } from "#web/components/settings-menu"
 import { Button } from "#web/components/ui/button"
@@ -16,6 +16,7 @@ import { MEMORY_TITLE } from "@/memory/text"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { PROVIDERS } from "@/providers/text"
 import { MESSAGING } from "#web/messaging/search"
+import { COMPUTERS_TITLE } from "@/computers/text"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
 
 const DocsPanel = lazy(() => import("#web/docs/panel"))
@@ -24,7 +25,7 @@ export const WORKSPACE = "Workspace"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/usage" | "/hub/messaging" | "/hub/providers" | "/hub/mcp" | "/hub/env" | "/hub/library" | "/hub/memory" | "/hub/projects" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/connect" | "/hub/push"
+export type FleetAddress = "/nodes" | "/usage" | "/hub/messaging" | "/hub/providers" | "/hub/mcp" | "/hub/env" | "/hub/library" | "/hub/memory" | "/hub/projects" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/computers" | "/hub/connect" | "/hub/push"
 export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
   { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
@@ -38,6 +39,7 @@ export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: L
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },
   { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon },
+  { id: "computers", to: "/hub/computers", label: COMPUTERS_TITLE, icon: MonitorIcon },
   { id: "connect", to: "/hub/connect", label: CONNECT_INTERFACE, icon: RadioTowerIcon },
   { id: "push", to: "/hub/push", label: NOTIFICATIONS, icon: BellIcon },
 ]

@@ -1,0 +1,107 @@
+import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router"
+import { MonitorIcon, PlusIcon } from "lucide-react"
+
+import type { Computer, ComputerImage } from "@/computers/api"
+import { COMPUTERS_TITLE, creatorText, imageText, resourcesText } from "@/computers/text"
+import { useNodeComputers } from "@/headless/use-computers"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import { machineLabel, useApp } from "@/store"
+import { When } from "#web/apps/manage/parts"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard } from "#web/components/surfaces/list-card"
+import { Notice } from "#web/components/surfaces/notice"
+import { Button } from "#web/components/ui/button"
+import { PageHeader } from "#web/fleet/layout"
+import { computersSearch, COMPUTERS_PATH } from "./address"
+import { CreateComputerDialog, NEW_COMPUTER } from "./create-dialog"
+import { ComputerActions, ComputerStatePill, RuntimeCard } from "./parts"
+
+export const COMPUTERS_DETAIL = "Virtual machines on this server. Each has its own disk and terminals, and you and your agents share them."
+export const NO_COMPUTERS = "No computers yet. Create one to get a Linux machine separate from this server."
+export const NO_SERVICE = "This server does not run computers."
+export const LOADING_COMPUTERS = "Loading computers…"
+export const DESKTOP = "Desktop"
+/** The refusal reason of a node that runs no computers. */
+const UNAVAILABLE = "unavailable"
+
+function usedText(computer: Computer) {
+  return <span>Used <When at={computer.used_ms} /></span>
+}
+
+function ComputerCard({ node, computer, images }: { node: NodeId; computer: Computer; images: ComputerImage[] | null }) {
+  const navigate = useNavigate()
+  const machine = useApp((state) => machineLabel(state, node))
+  return (
+    <ListCard
+      icon={MonitorIcon}
+      title={computer.name}
+      onOpen={() => void navigate({ to: "/hub/computers/$node/$name", params: { node, name: computer.name } })}
+      pills={
+        <>
+          <ComputerStatePill computer={computer} />
+          {computer.capabilities.desktop && <span className="text-xs text-muted-foreground">{DESKTOP}</span>}
+        </>
+      }
+      meta={
+        <span className="flex flex-wrap gap-x-3 gap-y-0.5" data-testid="computer-meta">
+          {machine && <span>{machine}</span>}
+          <span className="break-all">{imageText(computer, images)}</span>
+          <span>{resourcesText(computer)}</span>
+          {computer.project && <span className="break-all">{computer.project}</span>}
+          <span>{creatorText(computer.created_by)}</span>
+          {usedText(computer)}
+        </span>
+      }
+      data-testid="computer-row"
+      data-computer={computer.name}
+    >
+      <div className="mt-2">
+        <ComputerActions node={node} computer={computer} />
+      </div>
+    </ListCard>
+  )
+}
+
+/** The computers of the server's own node, the kernel's consent card while it is missing, and the New computer dialog,
+ * which the address opens. */
+export function ComputersPage() {
+  const node = SELF_NODE
+  const { listing, error, runtime, images } = useNodeComputers(node)
+  const router = useRouter()
+  const creating = useRouterState({ select: (state) => computersSearch(state.location.search).create === true })
+  const showCreate = (open: boolean) => void router.navigate({ to: COMPUTERS_PATH, search: open ? { create: true } : {}, replace: !open })
+  const unavailable = error?.reason === UNAVAILABLE
+  const installed = runtime?.installed ?? false
+  return (
+    <>
+      <PageHeader
+        title={COMPUTERS_TITLE}
+        description={COMPUTERS_DETAIL}
+        actions={
+          !unavailable && (
+            <Button size="sm" className="pointer-coarse:min-h-11" disabled={!installed} onClick={() => showCreate(true)} data-testid="computer-new">
+              <PlusIcon aria-hidden />
+              {NEW_COMPUTER}
+            </Button>
+          )
+        }
+      />
+      {unavailable ? (
+        <EmptyState icon={MonitorIcon} data-testid="computers-unavailable">{NO_SERVICE}</EmptyState>
+      ) : (
+        <>
+          {error && <Notice tone="danger" role="alert">{error.error}</Notice>}
+          {runtime && <RuntimeCard node={node} runtime={runtime} />}
+          {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTERS}</p>}
+          {listing?.length === 0 && installed && <EmptyState icon={MonitorIcon} data-testid="computers-empty">{NO_COMPUTERS}</EmptyState>}
+          {listing && listing.length > 0 && (
+            <ul className="flex flex-col gap-2" data-testid="computers">
+              {listing.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={images} />)}
+            </ul>
+          )}
+        </>
+      )}
+      {creating && installed && <CreateComputerDialog node={node} close={() => showCreate(false)} />}
+    </>
+  )
+}

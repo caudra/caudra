@@ -14,6 +14,7 @@ import {
   LoaderCircleIcon,
   MessageSquareIcon,
   MessageSquarePlusIcon,
+  MonitorIcon,
   PinIcon,
   PlusIcon,
   SquareTerminalIcon,
@@ -262,9 +263,10 @@ export function useTabFace(tab: CenterTab): TabFace {
       return { icon: <AppWindowIcon aria-hidden />, label: tab.app, data: { "data-testid": "app-tab" } }
     case "terminal":
       return {
-        icon: <SquareTerminalIcon aria-hidden />,
-        label: status.title || (terminal ? terminalLabel(terminal) : "Terminal"),
-        place: [terminal && baseName(terminal.cwd), machine],
+        icon: terminal?.computer === undefined ? <SquareTerminalIcon aria-hidden /> : <MonitorIcon aria-hidden />,
+        label: terminal?.computer ?? (status.title || (terminal ? terminalLabel(terminal) : "Terminal")),
+        ...(terminal?.computer !== undefined && status.title ? { title: status.title } : {}),
+        place: [terminal && (terminal.computer ?? baseName(terminal.cwd)), machine],
         extra: (
           <>
             {machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>}
@@ -280,7 +282,7 @@ export function useTabFace(tab: CenterTab): TabFace {
             {terminal?.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
           </>
         ),
-        data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node },
+        data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node, "data-computer": terminal?.computer },
       }
     case "browser":
       return {
@@ -390,7 +392,7 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
       <DropdownMenuPortal>
         <DropdownMenuSubContent className="max-h-(--radix-dropdown-menu-content-available-height) max-w-80 overflow-y-auto">
           {places.length === 0 ? (
-            <DropdownMenuItem disabled>{NO_PROJECTS}</DropdownMenuItem>
+            <DropdownMenuItem disabled>{item.empty ?? NO_PROJECTS}</DropdownMenuItem>
           ) : (
             places.map((place) => {
               const refusal = item.refuses ? refusals[place.node] : null

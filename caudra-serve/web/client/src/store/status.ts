@@ -5,6 +5,7 @@ import {
   APPS_SNAPSHOT_EVENT,
   BOARD_EVENT,
   BROWSER_EVENT,
+  COMPUTERS_EVENT,
   DEVICES_EVENT,
   INFO_EVENT,
   NODE_EVENT,
@@ -243,6 +244,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
         get().hearBrowser(event.browser)
       } else if (event.kind === BOARD_EVENT) {
         set({ boardClocks: { ...get().boardClocks, [boardKey(event.node, event.repository)]: event.clock } })
+      } else if (event.kind === COMPUTERS_EVENT) {
+        get().hearComputers(event.node, event.clock)
       } else if (event.kind === DEVICES_EVENT) {
         if (devicesClock === event.clock) return
         devicesClock = event.clock

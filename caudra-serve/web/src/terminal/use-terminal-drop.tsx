@@ -2,7 +2,7 @@ import { useContext } from "react"
 import { toast } from "sonner"
 
 import { nodeOf, type NodeId } from "@/lib/node"
-import { StoreContext, type AppState } from "@/store"
+import { StoreContext, useApp, type AppState } from "@/store"
 import { terminalKey } from "@/store/terminals"
 import { hostedWorkbench } from "#web/workbench/editors"
 import { useRevealFolder } from "#web/workbench/open"
@@ -27,10 +27,12 @@ function placeOfTerminal(state: AppState, id: number, node: NodeId) {
 }
 
 /** Files dropped on terminal `id`'s `screen` upload to the directory it is in, when a listed
- * worktree holds it, and once there their paths are typed at the prompt with `type`.
+ * worktree holds it, and once there their paths are typed at the prompt with `type`. A terminal
+ * inside a computer takes no drops, as its directory is in the computer.
  * Answers what the terminal renders. */
 export function useTerminalDrop(screen: HTMLElement | null, id: number, node: NodeId, type: (text: string) => void) {
   const store = useContext(StoreContext)!
+  const inComputer = useApp(state => state.terminals.some(terminal => terminal.id === id && nodeOf(terminal) === node && terminal.computer !== undefined))
   const revealFolder = useRevealFolder()
   const flow = useUploadFlow()
   const dropped = async (transfer: DataTransfer) => {
@@ -56,7 +58,7 @@ export function useTerminalDrop(screen: HTMLElement | null, id: number, node: No
       },
     }, folder, inside(folder, set))
   }
-  const box = useFilesOver(screen, transfer => { void dropped(transfer) })
+  const box = useFilesOver(screen, transfer => { void dropped(transfer) }, !inComputer)
   const shown = box && placeOfTerminal(store.getState(), id, node)
   return <>
     {box && shown && shown.directory !== null && <DropOverlay box={box} title={DROP_TITLE}

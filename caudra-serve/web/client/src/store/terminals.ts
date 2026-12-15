@@ -77,6 +77,9 @@ export interface TerminalsState {
    * shows it in a tab, in pane `group` when given. Answers the terminal, or
    * why it did not start. */
   openTerminal: (cwd: string, resume?: string, node?: NodeId, group?: GroupId) => Promise<TerminalInfo | string>
+  /** Shows `terminal`, which started another way, as inside a computer, in a focused tab, in pane
+   * `group` when given. */
+  showStartedTerminal: (terminal: TerminalInfo, group?: GroupId) => void
   closeTerminal: (id: number, node?: NodeId) => Promise<void>
   /** Opens the session in Caudra's terminal UI in a new terminal, once the
    * chat here let go of it, in the pane its chat tab was in. */
@@ -252,8 +255,19 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           tab.kind === "terminal" &&
           (answered.includes(tab.node) || isRevoked(get(), tab.node)) &&
           !shown.some((terminal) => isTerminal(terminal, tab.id, tab.node)),
-        shown.filter((terminal) => scopeHolds(get(), nodeOf(terminal), terminal.cwd)).map((terminal) => terminalTab(terminal.id, nodeOf(terminal)))
+        shown.filter(inScope).map((terminal) => terminalTab(terminal.id, nodeOf(terminal)))
       )
+    }
+
+    /** A terminal inside a computer has its directory in the computer, which no project on the node holds. */
+    function inScope(terminal: TerminalInfo): boolean {
+      return terminal.computer === undefined ? scopeHolds(get(), nodeOf(terminal), terminal.cwd) : get().group === null
+    }
+
+    function showStartedTerminal(terminal: TerminalInfo, group?: GroupId) {
+      const node = nodeOf(terminal)
+      set({ terminals: [...get().terminals.filter((known) => !isTerminal(known, terminal.id, node)), terminal], terminalError: null })
+      get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
     }
 
     /** Lists the terminals of every linked machine that runs them. One that
@@ -285,12 +299,11 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
       terminalError: null,
       refreshTerminals,
       hearTerminals,
+      showStartedTerminal,
       openTerminal: async (cwd, resume, node = SELF_NODE, group) => {
         try {
           const terminal = await api(node).open(cwd, resume)
-          const others = get().terminals.filter((known) => known.id !== terminal.id || nodeOf(known) !== node)
-          set({ terminals: [...others, terminal], terminalError: null })
-          get().openCenterTab(terminalTab(terminal.id, node), { group, focus: true })
+          showStartedTerminal(terminal, group)
           return terminal
         } catch (error) {
           set({ terminalError: message(error) })

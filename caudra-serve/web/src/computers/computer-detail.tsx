@@ -1,0 +1,159 @@
+import { Link, useNavigate, useParams } from "@tanstack/react-router"
+import { ArrowLeftIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
+
+import type { Computer, ComputerImage } from "@/computers/api"
+import { creatorText, imageText, resourcesText } from "@/computers/text"
+import { useComputerLogs, useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
+import { nodeIdSchema, type NodeId } from "@/lib/node"
+import { useApp } from "@/store"
+import { NO_STATUS, terminalKey } from "@/store/terminals"
+import type { TerminalInfo } from "@/terminal/api"
+import { When } from "#web/apps/manage/parts"
+import { DetailList, DetailRow } from "#web/components/surfaces/details"
+import { EmptyState } from "#web/components/surfaces/empty-state"
+import { Notice } from "#web/components/surfaces/notice"
+import { Button } from "#web/components/ui/button"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
+import { formatTime } from "@/devices/text"
+import { PageHeader } from "#web/fleet/layout"
+import { useLeaveFleet } from "#web/router"
+import { COMPUTERS_PATH } from "./address"
+import { ComputerActions, ComputerStatePill } from "./parts"
+
+export const ALL_COMPUTERS = "All computers"
+export const TERMINALS = "Terminals"
+export const LOGS = "Logs"
+export const SETTINGS = "Settings"
+export const NO_TERMINALS = "No terminals open in this computer."
+export const NOT_RUNNING = "Start the computer to open a terminal in it."
+export const SHOW = "Show"
+export const CLOSE = "Close"
+export const EXITED = "Exited"
+export const REFRESH = "Refresh"
+export const NO_OUTPUT = "No output yet."
+export const LOADING_LOGS = "Loading logs…"
+export const LOGS_TRUNCATED = "Only the end of the output is shown."
+export const LOADING_COMPUTER = "Loading the computer…"
+
+export function terminalName(id: number): string {
+  return `Terminal ${id}`
+}
+
+export function noComputer(name: string): string {
+  return `No computer named ${name}.`
+}
+
+function TerminalRow({ node, terminal }: { node: NodeId; terminal: TerminalInfo }) {
+  const status = useApp((state) => state.terminalStatus[terminalKey(terminal.id, node)]) ?? NO_STATUS
+  const open = useApp((state) => state.openCenterTab)
+  const closeTerminal = useApp((state) => state.closeTerminal)
+  const leave = useLeaveFleet()
+  const show = () => {
+    open({ kind: "terminal", id: terminal.id, node }, { focus: true })
+    leave()
+  }
+  return (
+    <li className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm" data-testid="computer-terminal" data-terminal={terminal.id}>
+      <SquareTerminalIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate">{status.title ?? terminalName(terminal.id)}</span>
+      <span className="max-w-1/3 truncate font-mono text-xs text-muted-foreground">{status.cwd ?? terminal.cwd}</span>
+      {terminal.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
+      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={show}>{SHOW}</Button>
+      <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={CLOSE} onClick={() => void closeTerminal(terminal.id, node)}>
+        <XIcon />
+      </Button>
+    </li>
+  )
+}
+
+function TerminalsSection({ node, computer }: { node: NodeId; computer: Computer }) {
+  const terminals = useComputerTerminals(node, computer.name)
+  if (terminals.length === 0) return <EmptyState compact icon={SquareTerminalIcon}>{computer.state === "running" ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
+  return <ul className="flex flex-col gap-2" data-testid="computer-terminals">{terminals.map((terminal) => <TerminalRow key={terminal.id} node={node} terminal={terminal} />)}</ul>
+}
+
+function LogsSection({ node, name }: { node: NodeId; name: string }) {
+  const { view, reload } = useComputerLogs(node, name)
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center gap-2">
+        {view.state === "ready" && view.logs.truncated && <span className="text-xs text-muted-foreground">{LOGS_TRUNCATED}</span>}
+        <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" disabled={view.state === "loading"} onClick={reload} data-testid="computer-logs-refresh">
+          <RefreshCwIcon aria-hidden />
+          {REFRESH}
+        </Button>
+      </div>
+      {view.state === "loading" && <p role="status" className="text-sm text-muted-foreground">{LOADING_LOGS}</p>}
+      {view.state === "failed" && <Notice tone="danger" role="alert">{view.message}</Notice>}
+      {view.state === "ready" && (
+        view.logs.output === "" ? (
+          <EmptyState compact>{NO_OUTPUT}</EmptyState>
+        ) : (
+          <pre className="max-h-[60vh] overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-all" data-testid="computer-logs">{view.logs.output}</pre>
+        )
+      )}
+    </div>
+  )
+}
+
+function SettingsSection({ computer, images }: { computer: Computer; images: ComputerImage[] | null }) {
+  const { capabilities } = computer
+  return (
+    <DetailList testId="computer-settings">
+      <DetailRow name="Image">{imageText(computer, images)}</DetailRow>
+      <DetailRow name="Reference"><code className="break-all">{computer.image}</code></DetailRow>
+      {computer.image_digest && <DetailRow name="Digest"><code className="break-all">{computer.image_digest}</code></DetailRow>}
+      <DetailRow name="Resources">{`${resourcesText(computer)} · ${computer.disk_gib} GiB disk`}</DetailRow>
+      <DetailRow name="Network">{computer.network === "public" ? "Internet, not this machine's network" : "None"}</DetailRow>
+      <DetailRow name="Desktop">{capabilities.desktop ? "Yes" : "No"}</DetailRow>
+      {capabilities.user && <DetailRow name="User">{capabilities.user}</DetailRow>}
+      {computer.project && <DetailRow name="Project">{computer.project}</DetailRow>}
+      <DetailRow name="Created">{`${formatTime(computer.created_ms)} · ${creatorText(computer.created_by).toLowerCase()}`}</DetailRow>
+      <DetailRow name="Last used"><When at={computer.used_ms} /></DetailRow>
+      <DetailRow name="ID"><code className="break-all">{computer.id}</code></DetailRow>
+    </DetailList>
+  )
+}
+
+/** Computer `name` on `node`: its state and actions, its terminals, the end of its logs, and what it was created with. */
+export function ComputerDetailPage({ node, name }: { node: NodeId; name: string }) {
+  const { listing, error, images } = useNodeComputers(node)
+  const navigate = useNavigate()
+  const computer = listing?.find((listed) => listed.name === name)
+  return (
+    <>
+      <Link to={COMPUTERS_PATH} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-computers">
+        <ArrowLeftIcon aria-hidden className="size-4" />
+        {ALL_COMPUTERS}
+      </Link>
+      {error && <Notice tone="danger" role="alert">{error.error}</Notice>}
+      {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTER}</p>}
+      {listing && !computer && <EmptyState data-testid="computer-missing">{noComputer(name)}</EmptyState>}
+      {computer && (
+        <>
+          <PageHeader title={computer.name} description={`${imageText(computer, images)} · ${resourcesText(computer)}`} />
+          <ComputerStatePill computer={computer} className="self-start" />
+          <ComputerActions node={node} computer={computer} removed={() => void navigate({ to: COMPUTERS_PATH })} />
+          <Tabs defaultValue="terminals">
+            <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
+              <TabsTrigger value="terminals">{TERMINALS}</TabsTrigger>
+              <TabsTrigger value="logs">{LOGS}</TabsTrigger>
+              <TabsTrigger value="settings">{SETTINGS}</TabsTrigger>
+            </TabsList>
+            <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
+            <TabsContent value="logs" className="pt-2"><LogsSection node={node} name={computer.name} /></TabsContent>
+            <TabsContent value="settings" className="pt-2"><SettingsSection computer={computer} images={images} /></TabsContent>
+          </Tabs>
+        </>
+      )}
+    </>
+  )
+}
+
+export function ComputerDetailRoute() {
+  const params = useParams({ strict: false }) as { node?: string; name?: string }
+  const node = nodeIdSchema.safeParse(params.node)
+  const name = params.name ?? ""
+  if (!node.success) return <EmptyState data-testid="computer-missing">{noComputer(name)}</EmptyState>
+  return <ComputerDetailPage key={`${node.data}/${name}`} node={node.data} name={name} />
+}

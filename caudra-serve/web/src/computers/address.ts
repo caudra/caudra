@@ -1,0 +1,38 @@
+import { useRouter } from "@tanstack/react-router"
+
+import type { GroupId } from "@/center/model"
+import type { NodeId } from "@/lib/node"
+import { useApp } from "@/store"
+import { onFleetPage, useLeaveFleet, type AppRouter } from "#web/router"
+
+export const COMPUTERS_PATH = "/hub/computers"
+
+/** What the Computers page's address keeps: whether the New computer dialog is open. */
+export interface ComputersSearch {
+  create?: true
+}
+
+export function computersSearch(search: Record<string, unknown>): ComputersSearch {
+  return search.create === true || search.create === "true" ? { create: true } : {}
+}
+
+/** Shows the Computers page with the New computer dialog open, from a component that may render outside the router, as
+ * in its own tests, where it does nothing. */
+export function useNewComputer(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
+}
+
+/** Opens a terminal in computer `name` in a focused tab, leaving a server page for the workspace once it opened, and
+ * answers why it did not open. */
+export function useOpenComputerTerminal(): (node: NodeId, name: string, group?: GroupId) => Promise<string | null> {
+  const open = useApp((state) => state.openComputerTerminal)
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  const leave = useLeaveFleet()
+  return async (node, name, group) => {
+    const refusal = await open(node, name, group)
+    if (refusal !== null) return refusal.error
+    if (router && onFleetPage(router, router.latestLocation.pathname)) leave()
+    return null
+  }
+}

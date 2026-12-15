@@ -15,11 +15,13 @@ export interface TerminalInfo {
   exited: boolean
   /** The node that runs it, the server's own when absent. */
   node?: NodeId
+  /** The computer it runs inside, whose file system `cwd` is in; absent for one on the node itself. */
+  computer?: string
 }
 
-/** What a terminal's tab is named: its command, else its directory's name. */
-export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "command">): string {
-  return command ?? baseName(cwd)
+/** What a terminal's tab is named: its computer, else its command, else its directory's name. */
+export function terminalLabel({ cwd, command, computer }: Pick<TerminalInfo, "cwd" | "command" | "computer">): string {
+  return computer ?? command ?? baseName(cwd)
 }
 
 /** A terminal's size in cells, and in CSS pixels as its renderer measured

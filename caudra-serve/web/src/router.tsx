@@ -2,6 +2,7 @@ import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirec
 
 import { App } from "#web/App"
 import { appSearch } from "#web/apps/manage/address"
+import { computersSearch } from "#web/computers/address"
 import { AppError } from "#web/components/app-error"
 import { FleetLayout } from "#web/fleet/layout"
 import { ConnectPage, DevicesPage, IntegrationsPage, PushPage } from "#web/fleet/hub-pages"
@@ -84,6 +85,8 @@ const messagingRoute = createRoute({
 })
 const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
 const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
+const computersRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers", validateSearch: computersSearch, component: lazyRouteComponent(() => import("#web/computers/computers-page"), "ComputersPage") })
+const computerRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers/$node/$name", component: lazyRouteComponent(() => import("#web/computers/computer-detail"), "ComputerDetailRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
@@ -108,6 +111,8 @@ const routeTree = rootRoute.addChildren([
     messagingRoute,
     appsRoute,
     appRoute,
+    computersRoute,
+    computerRoute,
   ]),
 ])
 /** The workspace address each router showed last, which a fleet page leaves the workspace at. */
