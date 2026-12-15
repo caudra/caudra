@@ -356,14 +356,21 @@ jobs:
         run: cargo check --locked --release --workspace --lib --bins --examples --bench '*' --features caudra-serve/web-ui
 
   web-e2e:
-    name: Web e2e (Chromium)
+    name: Web e2e (Chromium, shard ${{ matrix.shard }})
     needs: [changes, web-assets, build]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Every spec takes 13 to 15 min locally. A hosted runner is slower.
+    # One after another the specs take over two hours locally, diff-scroll alone 20 min, so it runs
+    # on a shard of its own and the others share the rest.
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       BUN_VERSION: "1.4.3"
+      SHARDS: 8
+      SOLO_SPEC: e2e/diff-scroll.pw.ts
     steps:
       - uses: actions/checkout@v7
         with:
@@ -405,12 +412,23 @@ jobs:
         env:
           CAUDRA_BIN: ${{ runner.temp }}/bin/caudra
           TMPDIR: ${{ runner.temp }}/e2e
+          SHARD: ${{ matrix.shard }}
         run: |
           mkdir -p "$TMPDIR"
+          specs=()
+          index=0
+          for spec in e2e/*.pw.ts; do
+            if [ "$spec" = "$SOLO_SPEC" ]; then
+              [ "$SHARD" -eq 1 ] && specs+=("$spec")
+              continue
+            fi
+            [ $((index % (SHARDS - 1) + 2)) -eq "$SHARD" ] && specs+=("$spec")
+            index=$((index + 1))
+          done
           failed=()
-          for path in e2e/*.pw.ts; do
-            spec=$(basename "$path")
+          for spec in "${specs[@]}"; do
             echo "::group::$spec"
+            # A bare file name matches by substring: controls.pw.ts would also run link-controls.pw.ts.
             bun e2e/run.ts "$spec" || failed+=("$spec")
             echo "::endgroup::"
           done
@@ -421,7 +439,7 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: web-e2e-artifacts
+          name: web-e2e-artifacts-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/e2e/*/playwright
             ${{ runner.temp }}/e2e/*/server.log
