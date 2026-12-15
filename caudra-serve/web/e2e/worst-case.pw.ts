@@ -107,18 +107,23 @@ function ownScroller(element: Locator): Promise<boolean> {
   })
 }
 
-/** Whether `element`'s first line sits against its right edge, as a right-to-left line does. */
-function startsRight(element: Locator): Promise<boolean> {
-  return element.evaluate((node) => {
-    const range = document.createRange()
-    range.selectNodeContents(node)
-    const rects = [...range.getClientRects()]
-    const top = Math.min(...rects.map((rect) => rect.top))
-    const line = rects.filter((rect) => rect.top === top)
-    const [left, right] = [Math.min(...line.map((rect) => rect.left)), Math.max(...line.map((rect) => rect.right))]
-    const box = node.getBoundingClientRect()
-    return box.right - right < left - box.left
-  })
+/**
+ * Whether `element`'s text begins at the right end of its first line, as a right-to-left paragraph's does.
+ * Asks of the first character rather than of the line's slack: a line the message's actions button
+ * shortens, or one the fonts fill to both edges, has no slack to read the direction from.
+ */
+function startsRight(element: Locator, slack: number): Promise<boolean> {
+  return element.evaluate((node, slack) => {
+    const text = document.createTreeWalker(node, NodeFilter.SHOW_TEXT, { acceptNode: (each) => (each.textContent?.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT) }).nextNode()!
+    const first = document.createRange()
+    first.setStart(text, text.textContent!.search(/\S/))
+    first.setEnd(text, first.startOffset + 1)
+    const glyph = first.getBoundingClientRect()
+    const all = document.createRange()
+    all.selectNodeContents(node)
+    const line = [...all.getClientRects()].filter((rect) => rect.width > 0 && (rect.top + rect.bottom) / 2 > glyph.top && (rect.top + rect.bottom) / 2 < glyph.bottom)
+    return glyph.right >= Math.max(...line.map((rect) => rect.right)) - slack
+  }, slack)
 }
 
 test("a long prompt with an unbroken token, right-to-left text with emoji, a 2,000-character diff line and a 120-character tool name stay inside the timeline", async ({ page }, info) => {
@@ -143,8 +148,8 @@ test("a long prompt with an unbroken token, right-to-left text with emoji, a 2,0
   for (const each of [rtlPrompt, rtlReply, rtlTarget]) await expect(each).toBeVisible()
   await fits(page, rtlPrompt)
   await fits(page, rtlReply)
-  expect(await startsRight(rtlReply.locator("p"))).toBe(true)
-  expect(await startsRight(rtlPrompt.locator("p"))).toBe(true)
+  expect(await startsRight(rtlReply.locator("p"), SLACK_PX)).toBe(true)
+  expect(await startsRight(rtlPrompt.locator("p"), SLACK_PX)).toBe(true)
   await shoot(page, info, SHOTS, "02-rtl-emoji")
 
   await backToLatest(page)
