@@ -19,6 +19,7 @@ const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)
 const FENCE_LINE = /^\s*```/m
 const MARKUP_SLACK = 4 * 1024
 const SOURCE_SPANS = / data-source-(?:start|end|atomic)="[^"]*"/g
+const TEXT_SEPARATOR = "<!-- -->"
 const HUGE_BYTES = 8 * 1024 * 1024
 const REPLY = [
   "Here is **bold** text.",
@@ -59,6 +60,8 @@ const ESCAPED_LABEL = ["Read [the docs][a\\]b].", "", "Then build.", "", "[a\\]b
 const FRAGMENT_LINKS = "[Verify](#code=abc) or [the note](#user-content-fn-1)"
 const NOTED = (note: string) => `A claim.[^1]\n\n[^1]: ${note}`
 const NOTES = ["The first reply's note.", "The second reply's note."]
+const INLINE_MATH = '<math xmlns="http://www.w3.org/1998/Math/MathML"><semantics>'
+const DISPLAY_MATH = '<math xmlns="http://www.w3.org/1998/Math/MathML" display="block">'
 
 /** `text` rendered as a document with HTML, once its parser has loaded. */
 async function asDocument(text: string): Promise<string> {
@@ -71,6 +74,12 @@ const withoutSources = (markup: string) => markup.replace(SOURCE_SPANS, "")
 
 const said = (role: Role, text: string) =>
   withoutSources(renderToStaticMarkup(<MessageList transcript={sourceOf([{ type: "message", key: "m", role, text }])} />))
+
+/** What the agent said, once the renderers it loads lazily have loaded. */
+async function saidLoaded(text: string): Promise<string> {
+  const { prelude } = await prerender(<MessageList transcript={sourceOf([{ type: "message", key: "m", role: "agent", text }])} />)
+  return withoutSources(await new Response(prelude).text()).replaceAll(TEXT_SEPARATOR, "")
+}
 
 /** The rendered markup of each agent reply in `texts`, rendered together. */
 function replies(texts: string[]): string[] {
@@ -243,13 +252,13 @@ describe("Markdown from the agent", () => {
   })
 
   test.each([
-    ["money stays text", "It costs $5 and $10.", "$5 and $10", "<code>"],
-    ["a dollar equation is inline math", "Grows as $2^n$ here.", "<code>2^n</code>", "<pre>"],
-    ["a lone $$ paragraph is display math", "$$x^2$$", "<pre>x^2</pre>", "<p class"],
-    ["LaTeX inline delimiters are inline math", "Take \\(x\\) here.", "<code>x</code>", "\\("],
-    ["LaTeX display delimiters are display math", "\\[\nx\n\\]", "<pre>x</pre>", "\\["],
-  ])("%s", (_name, text, shown, absent) => {
-    const markup = said("agent", text)
+    ["money stays text", "It costs $5 and $10.", "$5 and $10", "<math"],
+    ["a dollar equation is inline math", "Grows as $2^n$ here.", INLINE_MATH, DISPLAY_MATH],
+    ["a lone $$ paragraph is display math", "$$x^2$$", DISPLAY_MATH, "<p class"],
+    ["LaTeX inline delimiters are inline math", "Take \\(x\\) here.", INLINE_MATH, "\\("],
+    ["LaTeX display delimiters are display math", "\\[\nx\n\\]", DISPLAY_MATH, "\\["],
+  ])("%s", async (_name, text, shown, absent) => {
+    const markup = await saidLoaded(text)
 
     expect(markup).toContain(shown)
     expect(markup).not.toContain(absent)

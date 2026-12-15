@@ -398,27 +398,33 @@ test("? opens the shortcut list", async () => {
   expect(help?.textContent).toContain("Ctrl+Shift+Z")
 })
 
-test("the size menu sets the size of new marks and of the selected one", async () => {
+/** Picks `label` from the size menu, which each test opens once. */
+async function pickSize(label: string) {
+  const trigger = document.querySelector<HTMLButtonElement>('button[aria-label^="Size:"]')!
+  await act(async () => {
+    trigger.focus()
+    trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
+  })
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(
+    (element) => element.textContent === label
+  )!
+  await act(async () => {
+    item.focus()
+    item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }))
+  })
+}
+
+test("the size menu sets the size of new marks", async () => {
   const view = await mount()
-  const pickSize = async (label: string) => {
-    const trigger = document.querySelector<HTMLButtonElement>('button[aria-label^="Size:"]')!
-    await act(async () => {
-      trigger.focus()
-      trigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
-    })
-    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find(
-      (element) => element.textContent === label
-    )!
-    await act(async () => {
-      item.focus()
-      item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }))
-    })
-  }
   await pickSize("Large")
   expect(view.button("Size: Large")).not.toBeNull()
   view.click(view.button("Numbered marker"))
   view.pointer("pointerdown", [70, 70])
   expect(view.confirmed()?.map((mark) => mark.size)).toEqual(["large"])
+})
+
+test("the size menu sets the size of the selected mark", async () => {
+  const view = await mount([{ kind: "marker", color: "red", size: "large", at: { x: 100, y: 100 }, n: 1 }])
   view.click(view.button("Select"))
   view.drag([70, 70], [70, 70])
   await pickSize("Small")
