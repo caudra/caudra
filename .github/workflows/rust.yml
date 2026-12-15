@@ -231,8 +231,9 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
-      # Four parallel builds of the top crates and their test binaries exhaust the hosted runner's
-      # 16 GB, and a runner out of memory drops without a log. Two jobs and swap fit.
+      # Four parallel builds or test processes exhaust the hosted runner's 16 GB, and a runner out of
+      # memory, or thrashing its swap, drops without a log. Swap only absorbs a spike: the watchdog
+      # judges by RAM and stops the run with a report before the runner stalls.
       - name: Add swap for the test build
         run: |
           sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
@@ -242,13 +243,15 @@ jobs:
       - name: Run make test-all
         env:
           BUILD_JOBS: 2
+          NEXTEST_TEST_THREADS: 2
         run: |
           make test-all ARGS=--locked &
           tests=$!
           while sleep 10 && kill -0 "$tests" 2>/dev/null; do
-            memory=$(awk '/^(MemAvailable|SwapFree):/ {total += $2} END {print int(total / 1024)}' /proc/meminfo)
+            memory=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+            swap=$(awk '/^SwapTotal:/ {total = $2} /^SwapFree:/ {free = $2} END {print int((total - free) / 1024)}' /proc/meminfo)
             disk=$(df -BM --output=avail / | tail -1 | tr -dc 0-9)
-            echo "resources: ${memory} MiB memory and swap available, ${disk} MiB free on /"
+            echo "resources: ${memory} MiB memory available, ${swap} MiB swap used, ${disk} MiB free on /"
             if [ "$memory" -lt 1024 ] || [ "$disk" -lt 2048 ]; then
               ps -eo rss,comm --sort=-rss | head -15
               du -sh target ~/.cache/sccache 2>/dev/null
