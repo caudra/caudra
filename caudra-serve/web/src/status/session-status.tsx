@@ -84,7 +84,7 @@ export function SessionHolder({ id, node, quiet = false }: { id: string; node: N
   }
   return (
     <span
-      className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden"
+      className="flex min-w-3 shrink items-center gap-1.5 overflow-hidden"
       data-testid="session-status"
       data-holder={status?.holder ?? (held ? "terminal" : undefined)}
       data-offline={offline || undefined}
