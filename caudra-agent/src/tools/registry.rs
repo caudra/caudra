@@ -533,6 +533,8 @@ pub struct PermissionIntent {
     pub mcp: Option<McpCallFacts>,
     /// What the prompt says the call does, one line each, in place of the tool's own summary.
     pub action: Option<String>,
+    /// Where the call runs when that is not this machine, a line the prompt shows under the action.
+    pub place: Option<String>,
 }
 
 impl PermissionIntent {
@@ -548,6 +550,7 @@ impl PermissionIntent {
             authority: PermissionAuthorityProfile::default(),
             mcp: None,
             action: None,
+            place: None,
         }
     }
 
@@ -558,6 +561,11 @@ impl PermissionIntent {
 
     pub fn with_action(mut self, action: String) -> Self {
         self.action = Some(action);
+        self
+    }
+
+    pub fn with_place(mut self, place: String) -> Self {
+        self.place = Some(place);
         self
     }
 }

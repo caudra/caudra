@@ -223,7 +223,12 @@ impl PermissionPrompt {
             return Vec::new();
         };
         let project = request.presentation.project.as_deref();
-        let mut context = Vec::new();
+        let mut context: Vec<Note> = request
+            .presentation
+            .place
+            .iter()
+            .map(|place| Note::muted(review_text(place)))
+            .collect();
         if request.tool.is_mcp() {
             context.push(Note::muted(FROM_MCP_SNIPPET));
         }

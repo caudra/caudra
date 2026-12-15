@@ -27,11 +27,15 @@ use workcell_shell::{
 };
 
 use self::wire::{
-    AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, ExecReply,
+    AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
     MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
 };
 use super::typst::{canonical, filesystem_intent};
-use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
+use crate::permissions::{
+    COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
+    ComputerAction, NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource,
+    PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+};
 use crate::shell_environment::LocalShell;
 use crate::tool_output::shell_output_label;
 use crate::tools::registry::{
@@ -67,6 +71,15 @@ const ACTIONS: &[&str] = &[
     "upload", "download", "terminal", "send", "screen", "since", "resize", "close",
 ];
 const NETWORKS: &[&str] = &["public", "none"];
+const KEYS_RESOURCE: &str = "computer_keys";
+const FILE_RESOURCE: &str = "computer_file";
+const TERMINAL_RESOURCE: &str = "computer_terminal";
+const ENV_SEPARATOR: &str = ",";
+/// The keys that end a line, which a terminal's shell then runs.
+const ENTER_KEYS: [char; 2] = ['\n', '\r'];
+const ISOLATION: &str = "isolated VM";
+const NO_HOST_FOLDERS: &str = "no host folders";
+const ANOTHER_SESSIONS: &str = "opened by another session";
 
 static ACTION_PARAM: ParamSchema = ParamSchema::Enum {
     variants: ACTIONS,
@@ -259,7 +272,10 @@ impl Tool for ComputerTool {
             }
             _ => Request::Agent(parsed(fields)?),
         };
-        Ok(Box::new(ComputerCall { request }))
+        Ok(Box::new(ComputerCall {
+            request,
+            approved: OnceLock::new(),
+        }))
     }
 }
 
@@ -335,6 +351,162 @@ impl Transfer {
 
 struct ComputerCall {
     request: Request,
+    /// The ID of the computer the user was asked about, which the server checks the call
+    /// still acts in.
+    approved: OnceLock<String>,
+}
+
+/// The computer a call acts in, as the server describes it.
+#[derive(Deserialize)]
+struct Placed {
+    id: String,
+    name: String,
+    image: String,
+    #[serde(default)]
+    image_id: Option<String>,
+    network: String,
+}
+
+impl Placed {
+    /// The line a prompt shows under the call: which computer, booted from what, and what it
+    /// can reach.
+    fn place(&self) -> String {
+        format!(
+            "In computer `{}` ({} · {ISOLATION} · network: {} · {NO_HOST_FOLDERS})",
+            self.name,
+            self.image_id.as_deref().unwrap_or(&self.image),
+            self.network
+        )
+    }
+
+    fn attributes(&self, action: ComputerAction) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (COMPUTER_ATTRIBUTE.to_owned(), self.id.clone()),
+            (
+                COMPUTER_ACTION_ATTRIBUTE.to_owned(),
+                action.as_str().to_owned(),
+            ),
+        ])
+    }
+
+    /// The intent of a call that does `action` to the one resource `name` names here.
+    fn intent(
+        &self,
+        name: &str,
+        value: String,
+        access: PermissionResourceAccess,
+        action: ComputerAction,
+    ) -> PermissionIntent {
+        let reads = access == PermissionResourceAccess::Read;
+        let resource = PermissionResource {
+            kind: PermissionResourceKind::Custom { name: name.into() },
+            value,
+            access: Some(access),
+            protected: false,
+            requires_prompt: reads,
+            attributes: self.attributes(action),
+        };
+        let risk = match reads {
+            true => PermissionRisk::Low,
+            false => PermissionRisk::High,
+        };
+        PermissionIntent::new(
+            PermissionScopes::single(resource.value.clone()),
+            vec![resource],
+            risk,
+        )
+        .with_place(self.place())
+    }
+
+    /// The intent of running `line`, a command line `analysis` read, with `attributes` besides
+    /// the computer's: one command resource for each command in it, or the whole line, asked
+    /// about as it is, when it could not be read.
+    fn commands(
+        &self,
+        line: &str,
+        analysis: &ShellCommandAnalysis,
+        action: ComputerAction,
+        attributes: BTreeMap<String, String>,
+    ) -> PermissionIntent {
+        let mut attributes_here = self.attributes(action);
+        attributes_here.extend(attributes);
+        let opaque = analysis.opaque || analysis.scopes.is_empty();
+        let resource = |value: &str, normalized: Option<&str>| {
+            let mut attributes = attributes_here.clone();
+            if let Some(normalized) = normalized {
+                attributes.insert(
+                    NORMALIZED_COMMAND_ATTRIBUTE.to_owned(),
+                    normalized.to_owned(),
+                );
+            }
+            PermissionResource {
+                kind: PermissionResourceKind::Command,
+                value: value.to_owned(),
+                access: Some(PermissionResourceAccess::Execute),
+                protected: opaque,
+                requires_prompt: opaque,
+                attributes,
+            }
+        };
+        let resources: Vec<PermissionResource> = match opaque {
+            true => vec![resource(line, None)],
+            false => analysis
+                .scopes
+                .iter()
+                .map(|scope| resource(&scope.source, Some(&scope.normalized)))
+                .collect(),
+        };
+        let risk = match opaque {
+            true => PermissionRisk::Critical,
+            false => PermissionRisk::High,
+        };
+        PermissionIntent::new(
+            PermissionScopes {
+                scopes: resources
+                    .iter()
+                    .map(|resource| resource.value.clone())
+                    .collect(),
+                ..PermissionScopes::default()
+            },
+            resources,
+            risk,
+        )
+        .with_authority(PermissionAuthorityProfile::Shell)
+        .with_place(self.place())
+    }
+}
+
+/// A terminal as the server describes it.
+struct Described {
+    computer: Placed,
+    /// Whether this session opened it.
+    owned: bool,
+}
+
+impl Described {
+    fn place(&self, terminal: u64) -> String {
+        let place = self.computer.place();
+        match self.owned {
+            true => format!("{place} · terminal {terminal}"),
+            false => format!("{place} · terminal {terminal}, {ANOTHER_SESSIONS}"),
+        }
+    }
+
+    /// The intent of a call that does `action` to `terminal`, which always asks when another
+    /// session opened it.
+    fn intent(
+        &self,
+        terminal: u64,
+        access: PermissionResourceAccess,
+        action: ComputerAction,
+    ) -> PermissionIntent {
+        let changes = access != PermissionResourceAccess::Read;
+        let mut intent =
+            self.computer
+                .intent(TERMINAL_RESOURCE, terminal.to_string(), access, action);
+        intent.scopes.force_prompt = !self.owned && changes;
+        intent.with_place(self.place(terminal))
+    }
 }
 
 impl ToolInvocation for ComputerCall {
@@ -370,28 +542,116 @@ impl ToolInvocation for ComputerCall {
         Box::pin(std::future::ready(asks(&self.request)))
     }
 
-    /// Asks to read the file an upload sends, at the risk of a write since it leaves the machine,
-    /// and to write the file a download brings.
+    /// What the user is asked before a call that acts in a computer, naming the computer by its
+    /// ID: a command by each command it runs, keys holding a line break by the commands typed
+    /// before the last one, and the file an upload sends, at the risk of a write since it leaves
+    /// the machine, or a download brings. A terminal another session opened is asked about
+    /// before each change, and before the first read in this session. Lifecycle calls ask
+    /// through [`ToolInvocation::permission_scopes`].
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            let (transfer, access) = match &self.request {
-                Request::Upload(transfer) => (transfer, PermissionResourceAccess::Read),
-                Request::Download(transfer) => (transfer, PermissionResourceAccess::Write),
-                Request::Agent(_) | Request::Exec { .. } => return Ok(None),
+            let intent = match &self.request {
+                Request::Upload(transfer) | Request::Download(transfer) => {
+                    let placed = self.placed(ctx, &transfer.name).await?;
+                    let access = match self.request {
+                        Request::Upload(_) => PermissionResourceAccess::Read,
+                        _ => PermissionResourceAccess::Write,
+                    };
+                    let local = transfer.local(ctx).await?;
+                    let mut intent = filesystem_intent(
+                        PermissionResourceKind::File,
+                        &[(local, access.clone())],
+                        &ctx.permissions.project_cwd(),
+                    );
+                    if access == PermissionResourceAccess::Read {
+                        intent.risk = PermissionRisk::High;
+                        intent.scopes.force_prompt = true;
+                    }
+                    intent.with_place(placed.place())
+                }
+                Request::Exec { exec, analysis } => {
+                    let env: Vec<&str> = exec.env.keys().map(String::as_str).collect();
+                    let attributes = BTreeMap::from([
+                        (
+                            COMPUTER_CWD_ATTRIBUTE.to_owned(),
+                            exec.cwd.clone().unwrap_or_else(|| GUEST_WORKDIR.to_owned()),
+                        ),
+                        (COMPUTER_ENV_ATTRIBUTE.to_owned(), env.join(ENV_SEPARATOR)),
+                    ]);
+                    self.placed(ctx, &exec.name).await?.commands(
+                        &exec.command,
+                        analysis,
+                        ComputerAction::Exec,
+                        attributes,
+                    )
+                }
+                Request::Agent(request) => match request {
+                    AgentRequest::Write { name, path, .. } => self.placed(ctx, name).await?.intent(
+                        FILE_RESOURCE,
+                        path.clone(),
+                        PermissionResourceAccess::Write,
+                        ComputerAction::Write,
+                    ),
+                    AgentRequest::Terminal {
+                        name,
+                        terminal: None,
+                    } => self.placed(ctx, name).await?.intent(
+                        TERMINAL_RESOURCE,
+                        name.clone(),
+                        PermissionResourceAccess::Execute,
+                        ComputerAction::Open,
+                    ),
+                    AgentRequest::Send { terminal, keys } => {
+                        let described = self.described(ctx, *terminal).await?;
+                        let mut intent = match keys.rfind(ENTER_KEYS) {
+                            Some(end) => {
+                                let line = keys[..end].replace(ENTER_KEYS[1], "\n");
+                                described.computer.commands(
+                                    &line,
+                                    &analyze_command(&line, None),
+                                    ComputerAction::Send,
+                                    BTreeMap::new(),
+                                )
+                            }
+                            None => described.computer.intent(
+                                KEYS_RESOURCE,
+                                keys.clone(),
+                                PermissionResourceAccess::Write,
+                                ComputerAction::Send,
+                            ),
+                        };
+                        intent.scopes.force_prompt = !described.owned;
+                        intent.with_place(described.place(*terminal))
+                    }
+                    AgentRequest::Resize { terminal, .. } | AgentRequest::Close { terminal } => {
+                        self.described(ctx, *terminal).await?.intent(
+                            *terminal,
+                            PermissionResourceAccess::Write,
+                            ComputerAction::Steer,
+                        )
+                    }
+                    AgentRequest::Terminal {
+                        terminal: Some(terminal),
+                        ..
+                    }
+                    | AgentRequest::Screen { terminal }
+                    | AgentRequest::Since { terminal, .. } => {
+                        let described = self.described(ctx, *terminal).await?;
+                        if described.owned {
+                            return Ok(None);
+                        }
+                        described.intent(
+                            *terminal,
+                            PermissionResourceAccess::Read,
+                            ComputerAction::Read,
+                        )
+                    }
+                    _ => return Ok(None),
+                },
             };
-            let local = transfer.local(ctx).await?;
-            let mut intent = filesystem_intent(
-                PermissionResourceKind::File,
-                &[(local, access)],
-                &ctx.permissions.project_cwd(),
-            );
-            if matches!(self.request, Request::Upload(_)) {
-                intent.risk = PermissionRisk::High;
-                intent.scopes.force_prompt = true;
-            }
             Ok(Some(intent))
         })
     }
@@ -413,11 +673,16 @@ impl ToolInvocation for ComputerCall {
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
             let mut written = None;
-            let answer = match self.request {
-                Request::Exec { exec, analysis } => return run(ctx, exec, &analysis).await,
-                Request::Agent(request) => ask(ctx, request).await,
-                Request::Upload(transfer) => upload(ctx, transfer).await,
-                Request::Download(transfer) => match download(ctx, &transfer).await {
+            let ComputerCall { request, approved } = *self;
+            let approved = approved.into_inner();
+            let approved = approved.as_ref();
+            let answer = match request {
+                Request::Exec { exec, analysis } => {
+                    return run(ctx, exec, &analysis, approved).await;
+                }
+                Request::Agent(request) => ask(ctx, request, approved).await,
+                Request::Upload(transfer) => upload(ctx, transfer, approved).await,
+                Request::Download(transfer) => match download(ctx, &transfer, approved).await {
                     Ok(answer) => {
                         written = transfer
                             .resolved
@@ -443,40 +708,18 @@ impl ToolInvocation for ComputerCall {
     }
 }
 
-/// What the user is asked before a call runs: the one place that decides it. Creating,
-/// starting, stopping or removing a computer always asks, as an upload does through its
-/// [`PermissionIntent`]. A command or keys typed into a terminal ask as any change does, and so
-/// does a write. A call that only reads asks nothing of its own.
+/// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
+/// computer asks every time. Every other call that changes something asks through its
+/// [`PermissionIntent`].
 fn asks(request: &Request) -> Option<PermissionScopes> {
-    let request = match request {
-        Request::Exec { exec, .. } => {
-            return Some(PermissionScopes::single(exec.command.clone()));
-        }
-        Request::Upload(_) | Request::Download(_) => return None,
-        Request::Agent(request) => request,
-    };
     match request {
-        AgentRequest::Create { .. }
-        | AgentRequest::Start { .. }
-        | AgentRequest::Stop { .. }
-        | AgentRequest::Remove { .. } => Some(PermissionScopes::force_prompt(lifecycle(request))),
-        AgentRequest::Write { name, path, .. } => {
-            Some(PermissionScopes::single(format!("{name}:{path}")))
-        }
-        AgentRequest::Terminal { name, .. } => Some(PermissionScopes::single(name.clone())),
-        AgentRequest::Send { keys, .. } => Some(PermissionScopes::single(keys.clone())),
-        AgentRequest::Resize { terminal, .. } | AgentRequest::Close { terminal } => {
-            Some(PermissionScopes::single(terminal.to_string()))
-        }
-        AgentRequest::Images
-        | AgentRequest::List
-        | AgentRequest::Get { .. }
-        | AgentRequest::Read { .. }
-        | AgentRequest::Screen { .. }
-        | AgentRequest::Since { .. }
-        | AgentRequest::Exec { .. }
-        | AgentRequest::Upload { .. }
-        | AgentRequest::Download { .. } => None,
+        Request::Agent(
+            request @ (AgentRequest::Create { .. }
+            | AgentRequest::Start { .. }
+            | AgentRequest::Stop { .. }
+            | AgentRequest::Remove { .. }),
+        ) => Some(PermissionScopes::force_prompt(lifecycle(request))),
+        _ => None,
     }
 }
 
@@ -538,13 +781,55 @@ fn header(request: &Request) -> String {
     }
 }
 
-/// Sends `request` to the server's computers and returns its answer.
-async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+impl ComputerCall {
+    /// The computer `name`, which the call is then approved in.
+    async fn placed(&self, ctx: &ToolContext, name: &str) -> Result<Placed, ToolError> {
+        let answer = ask(
+            ctx,
+            AgentRequest::Get {
+                name: name.to_owned(),
+            },
+            None,
+        )
+        .await;
+        let placed: Placed = read_answer(answer)?;
+        let _ = self.approved.set(placed.id.clone());
+        Ok(placed)
+    }
+
+    /// The terminal numbered `terminal`, whose computer the call is then approved in.
+    async fn described(&self, ctx: &ToolContext, terminal: u64) -> Result<Described, ToolError> {
+        let answer = ask(ctx, AgentRequest::Describe { terminal }, None).await;
+        let reply: DescribeReply = read_answer(answer)?;
+        let computer: Placed = read_answer(Ok(reply.computer))?;
+        let session = ctx.session_id.as_ref().map(ToString::to_string);
+        let _ = self.approved.set(computer.id.clone());
+        Ok(Described {
+            owned: reply.opener.is_some() && reply.opener == session,
+            computer,
+        })
+    }
+}
+
+fn read_answer<T: DeserializeOwned>(answer: Result<Value, String>) -> Result<T, ToolError> {
+    answer
+        .and_then(|value| serde_json::from_value(value).map_err(|_| UNREADABLE_ANSWER.to_owned()))
+        .map_err(|message| ToolError::new(ToolFailure::Other, message))
+}
+
+/// Sends `request` to the server's computers and returns its answer, refused when it acts in
+/// another computer than `approved`, the one the user was asked about.
+async fn ask(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
     reach
         .call(AgentCall {
             version: PROTOCOL_VERSION,
             session: ctx.session_id.as_ref().map(ToString::to_string),
+            computer: approved.cloned(),
             request,
         })
         .await
@@ -554,7 +839,12 @@ async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> 
 /// Runs a command and answers as the shell tool does, through the same capture, filter,
 /// redaction and result: the server rendered each stream as the shell tool renders its own. The
 /// snippet's deadline bounds the command's timeout.
-async fn run(ctx: &ToolContext, exec: Exec, analysis: &ShellCommandAnalysis) -> ToolExecResult {
+async fn run(
+    ctx: &ToolContext,
+    exec: Exec,
+    analysis: &ShellCommandAnalysis,
+    approved: Option<&String>,
+) -> ToolExecResult {
     let redactor = LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref()).redactor;
     let asked = exec_timeout_secs(exec.timeout_sec).unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS);
     let timeout_secs = match ctx.deadline.remaining() {
@@ -570,7 +860,7 @@ async fn run(ctx: &ToolContext, exec: Exec, analysis: &ShellCommandAnalysis) -> 
         env: exec.env,
         timeout_sec: Some(timeout_secs),
     };
-    let reply = match ask(ctx, request).await.and_then(|answer| {
+    let reply = match ask(ctx, request, approved).await.and_then(|answer| {
         serde_json::from_value::<ExecReply>(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())
     }) {
         Ok(reply) => reply,
@@ -631,7 +921,11 @@ fn execution(
 }
 
 /// Reads the project file `transfer` names, and has the server write it into the computer.
-async fn upload(ctx: &ToolContext, transfer: Transfer) -> Result<Value, String> {
+async fn upload(
+    ctx: &ToolContext,
+    transfer: Transfer,
+    approved: Option<&String>,
+) -> Result<Value, String> {
     let local = transfer
         .local(ctx)
         .await
@@ -645,6 +939,7 @@ async fn upload(ctx: &ToolContext, transfer: Transfer) -> Result<Value, String> 
             path: transfer.path,
             data: STANDARD.encode(bytes),
         },
+        approved,
     )
     .await
 }
@@ -712,7 +1007,11 @@ struct Downloaded {
 }
 
 /// Has the server read the computer's file `transfer` names, and writes it into the project.
-async fn download(ctx: &ToolContext, transfer: &Transfer) -> Result<Value, String> {
+async fn download(
+    ctx: &ToolContext,
+    transfer: &Transfer,
+    approved: Option<&String>,
+) -> Result<Value, String> {
     let local = transfer
         .local(ctx)
         .await
@@ -724,6 +1023,7 @@ async fn download(ctx: &ToolContext, transfer: &Transfer) -> Result<Value, Strin
             name: transfer.name.clone(),
             path: transfer.path.clone(),
         },
+        approved,
     )
     .await?;
     let bytes = serde_json::from_value::<Downloaded>(answer)
@@ -833,12 +1133,17 @@ pub(crate) mod testing {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use caudra_storage::id::{SessionId, SessionRef};
+    use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -847,17 +1152,25 @@ mod tests {
     use super::testing::installed;
     use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES};
     use super::{
-        ComputerTool, EXEC_ACTION, MOVED, NAME, NOT_A_FILE, TOO_LARGE, read_approved, unavailable,
-        write_approved,
+        ANOTHER_SESSIONS, ComputerTool, EXEC_ACTION, GUEST_WORKDIR, MOVED, NAME, NOT_A_FILE,
+        TOO_LARGE, read_approved, unavailable, write_approved,
     };
-    use crate::AgentMode;
     use crate::code::hosted::HostedCall;
     use crate::permissions::PermissionRisk;
+    use crate::permissions::{
+        COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
+        ComputerAction, NORMALIZED_COMMAND_ATTRIBUTE, PermissionAnswer, PermissionAuthorityProfile,
+        PermissionExecutorKind, PermissionLifetime, PermissionManager, PermissionRequest,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRuleRecord,
+        PermissionSubject, StructuredPermissionEffect, UnaskedStanding,
+    };
     use crate::tool_output::shell_output_label;
+    use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use crate::tools::registry::{Tool, ToolEffect, ToolExecResult, ToolFailure};
     use crate::tools::test_support::stub_ctx;
     use crate::tools::{Deadline, ToolContext};
     use crate::types::ToolOutput;
+    use crate::{AgentEvent, AgentMode, AnswerBroker, CancelToken, EventSender};
 
     const NO_SERVER: &str = "no server runs";
     const BOX: &str = "box";
@@ -877,6 +1190,27 @@ mod tests {
     const APPROVED_TEXT: &str = "approved";
     const OTHER_TEXT: &str = "not approved";
     const DOWNLOADED: &[u8] = b"from the computer";
+    const COMPUTER_ID: &str = "0f3c9a52";
+    const REUSED_ID: &str = "7d21e6b0";
+    const IMAGE_ID: &str = "desktop-ubuntu";
+    const PLACE: &str =
+        "In computer `box` (desktop-ubuntu · isolated VM · network: public · no host folders)";
+    const TERMINAL: u64 = 3;
+    const OTHER_SESSION: &str = "another-session";
+    const LISTING: &str = "ls -la";
+    const RELEASE_BUILD: &str = "cargo build --release";
+    const REMOVAL: &str = "rm -rf /srv/data";
+    const REMOVAL_RULE: &str = "rm *";
+    const BUILD_RULE: &str = "cargo *";
+    const EXACT_OPTION: &str = "allow_exact";
+    const PATTERNS_OPTION: &str = "allow_command_patterns";
+    const ANY_COMMAND_OPTION: &str = "allow_any_command";
+    const SHELL: &str = "shell";
+    const SHELL_OWNER: &str = "workcell";
+    const SHELL_CONTRACT: &str = "shell.execution.v1";
+    const SHELL_WORKDIR: &str = "/tmp";
+    const WORKDIR_ATTRIBUTE: &str = "workdir";
+    const REQUEST_ID: &str = "computer-request";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -1062,20 +1396,27 @@ mod tests {
         assert_eq!(call.output_label(), Some(shell_output_label(CARGO_BUILD)));
     }
 
-    #[test_case(json!({"action": "create", "name": BOX, "image": "ubuntu"}), true ; "create")]
-    #[test_case(json!({"action": "start", "name": BOX}), true ; "start")]
-    #[test_case(json!({"action": "stop", "name": BOX}), true ; "stop")]
-    #[test_case(json!({"action": "remove", "name": BOX}), true ; "remove")]
-    #[test_case(json!({"action": "exec", "name": BOX, "command": "ls"}), false ; "exec")]
-    #[test_case(json!({"action": "send", "terminal": 3, "keys": "ls\r"}), false ; "send")]
-    #[test_case(json!({"action": "close", "terminal": 3}), false ; "close")]
-    fn lifecycle_calls_ask_every_time(input: Value, forced: bool) {
+    #[test_case(json!({"action": "create", "name": BOX, "image": "ubuntu"}) ; "create")]
+    #[test_case(json!({"action": "start", "name": BOX}) ; "start")]
+    #[test_case(json!({"action": "stop", "name": BOX}) ; "stop")]
+    #[test_case(json!({"action": "remove", "name": BOX}) ; "remove")]
+    fn lifecycle_calls_ask_every_time(input: Value) {
         let call = ComputerTool.parse(&input).unwrap();
         let ctx = stub_ctx(&AgentMode::Build);
 
         let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
 
-        assert_eq!(scopes.force_prompt, forced);
+        assert!(scopes.force_prompt);
+    }
+
+    #[test_case(json!({"action": "exec", "name": BOX, "command": "ls"}) ; "exec")]
+    #[test_case(json!({"action": "send", "terminal": TERMINAL, "keys": "ls\r"}) ; "send")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}) ; "close")]
+    fn other_calls_ask_through_their_intent(input: Value) {
+        let call = ComputerTool.parse(&input).unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+
+        assert!(smol::block_on(call.permission_scopes(&ctx)).is_none());
     }
 
     #[test_case(json!({"action": "create", "name": BOX, "image": "ubuntu", "cpus": 2, "memory_mib": 4096, "network": "none"}),
@@ -1112,9 +1453,12 @@ mod tests {
             )
             .unwrap();
 
+        let (_fake, turn) = installed(None, vec![computer(COMPUTER_ID)]);
         let intent = smol::block_on(call.preflight(&ctx)).unwrap().unwrap();
+        drop(turn);
 
         assert!(intent.scopes.force_prompt);
+        assert_eq!(intent.place.as_deref(), Some(PLACE));
         assert_eq!(intent.risk, PermissionRisk::High);
         assert_eq!(call.read_targets(&ctx), [file]);
     }
@@ -1253,5 +1597,481 @@ mod tests {
     #[test_case(json!({"action": "get", "name": BOX, "command": "ls"}) ; "a_field_of_another_action")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());
+    }
+
+    fn computer_view(id: &str) -> Value {
+        json!({"id": id, "name": BOX, "image": "ubuntu", "image_id": IMAGE_ID, "network": "public"})
+    }
+
+    fn computer(id: &str) -> AgentReply {
+        AgentReply::Ok(computer_view(id))
+    }
+
+    fn terminal_in(id: &str, opener: &str) -> AgentReply {
+        AgentReply::Ok(json!({"computer": computer_view(id), "opener": opener}))
+    }
+
+    fn session_ctx() -> ToolContext {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        ctx
+    }
+
+    fn session_of(ctx: &ToolContext) -> String {
+        ctx.session_id.as_ref().unwrap().to_string()
+    }
+
+    /// What `input` asks the user, the server answering what the call asks it before.
+    fn intent_of(
+        ctx: &ToolContext,
+        input: Value,
+        replies: Vec<AgentReply>,
+    ) -> Option<PermissionIntent> {
+        let call = ComputerTool.parse(&input).unwrap();
+        let (_fake, _turn) = installed(None, replies);
+        smol::block_on(call.preflight(ctx)).unwrap()
+    }
+
+    fn exec_in(id: &str, command: &str) -> PermissionIntent {
+        let ctx = stub_ctx(&AgentMode::Build);
+        intent_of(&ctx, exec_of(command), vec![computer(id)]).unwrap()
+    }
+
+    /// `keys` typed into a terminal of computer `id` this session opened.
+    fn keys_in(id: &str, keys: &str) -> PermissionIntent {
+        let ctx = session_ctx();
+        let opener = session_of(&ctx);
+        let input = json!({"action": "send", "terminal": TERMINAL, "keys": keys});
+        intent_of(&ctx, input, vec![terminal_in(id, &opener)]).unwrap()
+    }
+
+    fn computer_identity() -> (PermissionSubject, PermissionExecutorKind) {
+        let contract = super::super::permission_contract(&ComputerTool, ToolEffect::Mutating);
+        (
+            PermissionSubject::Native {
+                owner: super::super::OWNER.into(),
+                contract,
+            },
+            PermissionExecutorKind::Native,
+        )
+    }
+
+    fn shell_identity() -> (PermissionSubject, PermissionExecutorKind) {
+        (
+            PermissionSubject::Native {
+                owner: SHELL_OWNER.into(),
+                contract: SHELL_CONTRACT.into(),
+            },
+            PermissionExecutorKind::Native,
+        )
+    }
+
+    /// `command` as the shell tool asks about it on this machine.
+    fn shell_intent(command: &str) -> PermissionIntent {
+        let resource = PermissionResource {
+            kind: PermissionResourceKind::Command,
+            value: command.into(),
+            access: Some(PermissionResourceAccess::Execute),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::from([
+                (WORKDIR_ATTRIBUTE.into(), SHELL_WORKDIR.into()),
+                (NORMALIZED_COMMAND_ATTRIBUTE.into(), command.into()),
+            ]),
+        };
+        PermissionIntent::new(
+            PermissionScopes::single(command.into()),
+            vec![resource],
+            PermissionRisk::High,
+        )
+        .with_authority(PermissionAuthorityProfile::Shell)
+    }
+
+    fn manager_with(rules: Vec<PermissionRule>, yolo: bool) -> PermissionManager {
+        let config = PermissionsConfig {
+            rules,
+            yolo,
+            ..PermissionsConfig::default()
+        };
+        PermissionManager::new_nonpersistent(config, PathBuf::from(SHELL_WORKDIR), Arc::default())
+    }
+
+    fn shell_rule(scope: &str, effect: Effect) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(SHELL),
+            scope: Some(scope.into()),
+            effect,
+        }
+    }
+
+    fn allow(option: &str, lifetime: PermissionLifetime) -> PermissionAnswer {
+        PermissionAnswer::AllowOption {
+            option_id: option.into(),
+            lifetime,
+        }
+    }
+
+    /// Enforces `intent` as `tool` asks under `identity`, answering the prompt it raises, if
+    /// any, with `answer`: the prompt, and whether the call may run.
+    fn enforced_as(
+        manager: &PermissionManager,
+        tool: &str,
+        identity: (PermissionSubject, PermissionExecutorKind),
+        intent: &PermissionIntent,
+        answer: PermissionAnswer,
+    ) -> (Option<Box<PermissionRequest>>, bool) {
+        let (sender, events) = flume::unbounded();
+        let sender = EventSender::new(sender, 0);
+        let answers = AnswerBroker::default();
+        let cancel = CancelToken::none();
+        let tool = ToolKey::native(tool);
+        let mut enforcing = Box::pin(manager.enforce_with_intent(
+            &tool,
+            intent,
+            &Value::Null,
+            &sender,
+            Some(&answers),
+            REQUEST_ID,
+            &cancel,
+            None,
+            Some(identity),
+            true,
+        ));
+        let prompt = smol::block_on(future::race(
+            async { Err(enforcing.as_mut().await) },
+            async {
+                loop {
+                    if let AgentEvent::PermissionRequest(request) =
+                        events.recv_async().await.unwrap().event
+                    {
+                        break Ok(request);
+                    }
+                }
+            },
+        ));
+        match prompt {
+            Err(outcome) => (None, outcome.is_ok()),
+            Ok(request) => {
+                assert!(manager.answer(REQUEST_ID, answer));
+                (Some(request), smol::block_on(enforcing).is_ok())
+            }
+        }
+    }
+
+    fn enforced(
+        manager: &PermissionManager,
+        intent: &PermissionIntent,
+        answer: PermissionAnswer,
+    ) -> (Option<Box<PermissionRequest>>, bool) {
+        enforced_as(manager, NAME, computer_identity(), intent, answer)
+    }
+
+    fn runs_unasked(manager: &PermissionManager, intent: &PermissionIntent) -> bool {
+        let tool = ToolKey::native(NAME);
+        manager.allows_unasked(&tool, intent, &Value::Null, Some(computer_identity()), true)
+    }
+
+    fn standing(manager: &PermissionManager, intent: &PermissionIntent) -> UnaskedStanding {
+        let tool = ToolKey::native(NAME);
+        manager.standing_unasked(&tool, intent, &Value::Null, Some(computer_identity()), true)
+    }
+
+    #[test]
+    fn a_command_asks_under_the_computers_id_and_names_where_it_runs() {
+        let intent = exec_in(COMPUTER_ID, LISTING);
+
+        let [resource] = intent.resources.as_slice() else {
+            panic!("one command, one resource: {:?}", intent.resources);
+        };
+        assert_eq!(intent.place.as_deref(), Some(PLACE));
+        assert_eq!(intent.authority, PermissionAuthorityProfile::Shell);
+        assert_eq!(resource.kind, PermissionResourceKind::Command);
+        assert_eq!(resource.attributes[COMPUTER_ATTRIBUTE], COMPUTER_ID);
+        assert_eq!(
+            resource.attributes[COMPUTER_ACTION_ATTRIBUTE],
+            ComputerAction::Exec.as_str()
+        );
+        assert_eq!(resource.attributes[COMPUTER_CWD_ATTRIBUTE], GUEST_WORKDIR);
+    }
+
+    #[test]
+    fn a_command_offers_once_its_pattern_and_every_command_in_the_computer() {
+        let manager = manager_with(Vec::new(), false);
+
+        let (prompt, _) = enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, RELEASE_BUILD),
+            PermissionAnswer::Deny,
+        );
+
+        let offered: Vec<(String, Vec<PermissionLifetime>)> = prompt
+            .unwrap()
+            .options
+            .into_iter()
+            .filter(|option| option.rule.effect == StructuredPermissionEffect::Allow)
+            .map(|option| (option.id, option.allowed_lifetimes))
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                (EXACT_OPTION.to_owned(), vec![PermissionLifetime::Once]),
+                (
+                    PATTERNS_OPTION.to_owned(),
+                    vec![PermissionLifetime::Conversation]
+                ),
+                (
+                    COMPUTER_OPTION.to_owned(),
+                    vec![
+                        PermissionLifetime::Conversation,
+                        PermissionLifetime::Project,
+                        PermissionLifetime::Global,
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grant_on_this_machine_reaches_no_computer() {
+        let manager = manager_with(Vec::new(), false);
+        let host = shell_intent(CARGO_BUILD);
+
+        let (_, ran) = enforced_as(
+            &manager,
+            SHELL,
+            shell_identity(),
+            &host,
+            allow(ANY_COMMAND_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(ran);
+        assert!(!runs_unasked(&manager, &exec_in(COMPUTER_ID, CARGO_BUILD)));
+    }
+
+    #[test]
+    fn a_grant_in_a_computer_reaches_no_command_on_this_machine() {
+        let manager = manager_with(Vec::new(), false);
+
+        let (_, ran) = enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, CARGO_BUILD),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        let tool = ToolKey::native(SHELL);
+        let host = shell_intent(CARGO_BUILD);
+        assert!(ran);
+        assert!(!manager.allows_unasked(&tool, &host, &Value::Null, Some(shell_identity()), true));
+    }
+
+    #[test]
+    fn a_shell_allow_rule_reaches_no_computer() {
+        let manager = manager_with(vec![shell_rule(BUILD_RULE, Effect::Allow)], false);
+
+        assert!(!runs_unasked(&manager, &exec_in(COMPUTER_ID, CARGO_BUILD)));
+    }
+
+    #[test_case(&|| exec_in(COMPUTER_ID, REMOVAL), true ; "a_command")]
+    #[test_case(&|| keys_in(COMPUTER_ID, "rm -rf /srv/data\n"), true ; "keys_ending_a_line")]
+    #[test_case(&|| keys_in(COMPUTER_ID, "rm -rf /srv/data\r"), true ; "keys_ending_with_a_carriage_return")]
+    #[test_case(&|| keys_in(COMPUTER_ID, "rm -rf /srv/data\nls"), true ; "keys_that_run_a_line_then_type_more")]
+    #[test_case(&|| keys_in(COMPUTER_ID, "rm -rf /srv/data"), false ; "keys_that_run_nothing_yet")]
+    #[test_case(&|| exec_in(COMPUTER_ID, LISTING), false ; "another_command")]
+    fn a_shell_deny_rule_holds_in_a_computer(intent: &dyn Fn() -> PermissionIntent, denied: bool) {
+        let manager = manager_with(vec![shell_rule(REMOVAL_RULE, Effect::Deny)], false);
+
+        let standing = standing(&manager, &intent());
+
+        assert_eq!(matches!(standing, UnaskedStanding::Denies(_)), denied);
+    }
+
+    #[test]
+    fn a_stored_shell_denial_holds_in_a_computer() {
+        let manager = manager_with(Vec::new(), false);
+        let (subject, executor) = shell_identity();
+        let host = PermissionRequest::from_intent_with_identity(
+            REQUEST_ID.into(),
+            ToolKey::native(SHELL),
+            &shell_intent(REMOVAL),
+            Value::Null,
+            Path::new(SHELL_WORKDIR),
+            subject,
+            executor,
+        );
+        let mut denial = host
+            .option_rule(EXACT_OPTION, PermissionLifetime::Conversation)
+            .unwrap();
+        denial.effect = StructuredPermissionEffect::Deny;
+        manager.load_structured_conversation_rules(vec![
+            PermissionRuleRecord::conversation(denial).unwrap(),
+        ]);
+
+        let standing = standing(&manager, &exec_in(COMPUTER_ID, REMOVAL));
+
+        assert!(
+            matches!(standing, UnaskedStanding::Denies(_)),
+            "{standing:?}"
+        );
+    }
+
+    #[test]
+    fn a_grant_reaches_only_the_computer_it_names() {
+        let manager = manager_with(Vec::new(), false);
+
+        enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, CARGO_BUILD),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(runs_unasked(&manager, &exec_in(COMPUTER_ID, LISTING)));
+        assert!(!runs_unasked(&manager, &exec_in(REUSED_ID, LISTING)));
+    }
+
+    #[test]
+    fn a_session_grant_ends_with_the_session() {
+        let manager = manager_with(Vec::new(), false);
+
+        enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, CARGO_BUILD),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(!runs_unasked(
+            &manager.fork(),
+            &exec_in(COMPUTER_ID, LISTING)
+        ));
+    }
+
+    #[test_case(PATTERNS_OPTION ; "its_pattern")]
+    #[test_case(COMPUTER_OPTION ; "every_command_in_the_computer")]
+    fn a_command_grant_does_not_reach_keys(option: &str) {
+        let manager = manager_with(Vec::new(), false);
+
+        enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, RELEASE_BUILD),
+            allow(option, PermissionLifetime::Conversation),
+        );
+
+        assert!(runs_unasked(&manager, &exec_in(COMPUTER_ID, RELEASE_BUILD)));
+        assert!(!runs_unasked(
+            &manager,
+            &keys_in(COMPUTER_ID, "cargo build --release\n")
+        ));
+    }
+
+    #[test_case(json!({"action": "send", "terminal": TERMINAL, "keys": "q"}) ; "send")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": 80, "rows": 24}) ; "resize")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}) ; "close")]
+    fn another_sessions_terminal_asks_before_each_change(input: Value) {
+        let ctx = session_ctx();
+        let own = intent_of(
+            &ctx,
+            input.clone(),
+            vec![terminal_in(COMPUTER_ID, &session_of(&ctx))],
+        )
+        .unwrap();
+        let manager = manager_with(Vec::new(), false);
+        enforced(
+            &manager,
+            &own,
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        let theirs = intent_of(&ctx, input, vec![terminal_in(COMPUTER_ID, OTHER_SESSION)]).unwrap();
+
+        assert!(!own.scopes.force_prompt);
+        assert!(runs_unasked(&manager, &own));
+        assert!(theirs.scopes.force_prompt);
+        assert!(theirs.place.as_deref().unwrap().ends_with(ANOTHER_SESSIONS));
+        assert!(!runs_unasked(&manager, &theirs));
+    }
+
+    #[test_case(json!({"action": "screen", "terminal": TERMINAL}) ; "screen")]
+    #[test_case(json!({"action": "since", "terminal": TERMINAL}) ; "since")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}) ; "attach")]
+    fn reading_another_sessions_terminal_asks_once_a_session(input: Value) {
+        let ctx = session_ctx();
+        let manager = manager_with(Vec::new(), false);
+        let own = intent_of(
+            &ctx,
+            input.clone(),
+            vec![terminal_in(COMPUTER_ID, &session_of(&ctx))],
+        );
+        let theirs = intent_of(&ctx, input, vec![terminal_in(COMPUTER_ID, OTHER_SESSION)]).unwrap();
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &theirs,
+            allow(EXACT_OPTION, PermissionLifetime::Conversation),
+        );
+
+        let exact = prompt
+            .unwrap()
+            .options
+            .into_iter()
+            .find(|option| option.id == EXACT_OPTION)
+            .unwrap();
+        assert!(own.is_none());
+        assert!(ran);
+        assert_eq!(exact.allowed_lifetimes, [PermissionLifetime::Conversation]);
+        assert!(runs_unasked(&manager, &theirs));
+        assert!(!runs_unasked(&manager.fork(), &theirs));
+    }
+
+    #[test_case(false, false ; "asks_without_yolo")]
+    #[test_case(true, true ; "runs_with_yolo")]
+    fn a_lifecycle_call_asks_unless_yolo(yolo: bool, runs: bool) {
+        let manager = manager_with(Vec::new(), yolo);
+        let call = ComputerTool
+            .parse(&json!({"action": "remove", "name": BOX}))
+            .unwrap();
+        let scopes = smol::block_on(call.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
+        let (sender, _events) = flume::unbounded();
+        let (subject, executor) = computer_identity();
+
+        let enforced = smol::block_on(manager.enforce_with_identity(
+            &ToolKey::native(NAME),
+            &scopes,
+            &Value::Null,
+            &EventSender::new(sender, 0),
+            None,
+            REQUEST_ID,
+            &CancelToken::none(),
+            None,
+            Some((subject, executor)),
+            true,
+            None,
+        ));
+
+        assert_eq!(enforced.is_ok(), runs);
+    }
+
+    #[test]
+    fn a_shell_deny_rule_holds_with_yolo() {
+        let manager = manager_with(vec![shell_rule(REMOVAL_RULE, Effect::Deny)], true);
+
+        let standing = standing(&manager, &exec_in(COMPUTER_ID, REMOVAL));
+
+        assert!(
+            matches!(standing, UnaskedStanding::Denies(_)),
+            "{standing:?}"
+        );
+    }
+
+    #[test_case(exec_of(LISTING), AgentReply::Ok(json!(reply("", Some(0)))) ; "exec")]
+    #[test_case(json!({"action": "write", "name": BOX, "path": "/tmp/notes", "text": APPROVED_TEXT}), AgentReply::Ok(json!({})) ; "write")]
+    fn an_approved_call_names_its_computer_to_the_server(input: Value, answer: AgentReply) {
+        let ctx = served_ctx();
+        let call = ComputerTool.parse(&input).unwrap();
+        let (fake, _turn) = installed(None, vec![computer(COMPUTER_ID), answer]);
+
+        smol::block_on(call.preflight(&ctx)).unwrap();
+        smol::block_on(call.execute(&ctx));
+
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls[1].computer.as_deref(), Some(COMPUTER_ID));
     }
 }

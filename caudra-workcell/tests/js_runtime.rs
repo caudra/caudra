@@ -12,7 +12,7 @@ use caudra_agent::code::runner::{
 use caudra_agent::code::sheet::engine;
 use caudra_agent::tools::native as native_tools;
 use caudra_agent::tools::native::code::CodeTool;
-use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply, ExecReply};
+use caudra_agent::tools::native::computer::wire::{AgentCall, AgentReply, AgentRequest, ExecReply};
 use caudra_agent::tools::native::computer::{self, Answer, ComputerReach};
 use caudra_agent::tools::{CODE_TOOL_NAME, Tool, ToolRegistry, cli_tool_ctx};
 use caudra_agent::types::ToolOutput;
@@ -53,6 +53,9 @@ const COMPUTER_STDOUT: &str = "hi\n";
 const COMPUTER_SNIPPET: &str = r#"const run = await computer.exec("box", "echo hi");
 return run.exit_code === 0 && run.output.includes("\nhi\n");"#;
 const COMPUTER_RAN: &str = "true";
+const COMPUTER_ID: &str = "0f3c9a52";
+const COMPUTER_IMAGE: &str = "ubuntu";
+const COMPUTER_NETWORK: &str = "public";
 
 /// Plain computation runs through the `code` tool on the embedded JavaScript runtime, and
 /// Workcell's own isolated `code` is not registered in its place.
@@ -129,11 +132,16 @@ pub fn production_host_draws_through_the_code_tool() {
     assert!(root.path().join(DRAWING_FILE).exists());
 }
 
-/// A `caudra serve` whose every command prints [`COMPUTER_STDOUT`] and exits 0.
+/// A `caudra serve` with one computer, whose every command prints [`COMPUTER_STDOUT`] and
+/// exits 0.
 struct PrintingComputers;
 
 impl ComputerReach for PrintingComputers {
-    fn call(&self, _: AgentCall) -> Answer {
+    fn call(&self, call: AgentCall) -> Answer {
+        if let AgentRequest::Get { name } = call.request {
+            let computer = json!({"id": COMPUTER_ID, "name": name, "image": COMPUTER_IMAGE, "network": COMPUTER_NETWORK});
+            return Box::pin(async move { AgentReply::Ok(computer) });
+        }
         let reply = ExecReply {
             stdout: RenderedStream {
                 text: COMPUTER_STDOUT.to_owned(),

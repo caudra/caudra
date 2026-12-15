@@ -124,6 +124,8 @@ pub(crate) enum ComputerRefusal {
     NotBase64(#[from] DecodeError),
     #[error("terminal {terminal} runs in computer {computer}")]
     OtherComputer { terminal: u64, computer: String },
+    #[error("computer {0} was removed and another took its name since the call was approved")]
+    Replaced(String),
     #[error(
         "timeout_sec must be from {MIN_EXEC_TIMEOUT_SECS} to {MAX_EXEC_TIMEOUT_SECS} seconds, not {0}"
     )]
@@ -169,7 +171,9 @@ impl ComputerRefusal {
             Self::NotText(_) | Self::NotBase64(_) | Self::Timeout(_) => {
                 (StatusCode::BAD_REQUEST, REASON_INVALID)
             }
-            Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
+            Self::OtherComputer { .. } | Self::Replaced(_) => {
+                (StatusCode::CONFLICT, REASON_INVALID)
+            }
             Self::Open(_)
             | Self::Home(_)
             | Self::Kernel(_)

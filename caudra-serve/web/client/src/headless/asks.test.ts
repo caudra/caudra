@@ -18,10 +18,12 @@ const SCOPES = 'Permission scopes:\n[\n  "pwd"\n]'
 const HEREDOC = "cat <<'EOF' > notes.txt\n\tfirst\nEOF"
 const TWO_LINES = "echo first\necho second"
 const OTHER_WORKDIR = "/repo/sub"
+const COMPUTER_PLACE = "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)"
 const OPTIONS = [
   { kind: "allow_once", optionId: "once", name: "Allow once" },
   { kind: "reject_once", optionId: "deny", name: "Reject once" },
 ] as const
+const CAUDRA_META = { permissionTool: "shell", permissionTargets: [{ access: "execute", kind: "command", target: "pwd" }] }
 
 function ask(rawInput: unknown, content = [{ type: "content", content: { type: "text", text: SCOPES } }] as PermissionAsk["toolCall"]["content"]): PermissionAsk {
   return {
@@ -32,7 +34,7 @@ function ask(rawInput: unknown, content = [{ type: "content", content: { type: "
       title: "Run it",
       rawInput,
       content,
-      _meta: { caudra: { permissionTool: "shell", permissionTargets: [{ access: "execute", kind: "command", target: "pwd" }] } },
+      _meta: { caudra: CAUDRA_META },
     },
     options: [...OPTIONS],
   }
@@ -45,6 +47,23 @@ test("a shell command shows whole, with its working directory and the rest of it
   expect(review.notes).toBeNull()
   expect(review.scopes).toEqual([])
   expect(review.faithful).toBe(true)
+})
+
+function placed(place: unknown): PermissionAsk {
+  const asked = ask({ command: "pwd" })
+  return { ...asked, toolCall: { ...asked.toolCall, _meta: { caudra: { ...CAUDRA_META, permissionPlace: place } } } }
+}
+
+test("a call in a computer names the computer", () => {
+  expect(permissionReview(placed(COMPUTER_PLACE)).place).toBe(COMPUTER_PLACE)
+})
+
+test.each([[null], [42], ["  "], ["In computer `a\u202e`"]])("a place the sheet cannot show safely is left out: %p", (place) => {
+  expect(permissionReview(placed(place)).place).toBeNull()
+})
+
+test("a call on this machine names no place", () => {
+  expect(permissionReview(ask({ command: "pwd" })).place).toBeNull()
 })
 
 test("an edit shows its diff and keeps flags it does not draw", () => {

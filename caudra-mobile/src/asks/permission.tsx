@@ -106,7 +106,7 @@ export function PermissionCard(props: PermissionProps) {
 function PermissionReview({ ask, answer, asker }: PermissionProps) {
   const [seen, setSeen] = useState(false)
   const [confirm, setConfirm] = useState<PermissionOption | null>(null)
-  const { faithful, title, targets, action, input, notes, scopes } = useMemo(() => permissionReview(ask), [ask])
+  const { faithful, title, place, targets, action, input, notes, scopes } = useMemo(() => permissionReview(ask), [ask])
   const once = ask.options.find((option) => option.kind === "allow_once")
   const deny = ask.options.find((option) => option.kind === "reject_once")
   const select = (option: PermissionOption) => answer(ask.requestId, { outcome: { outcome: "selected", optionId: option.optionId } })
@@ -123,6 +123,7 @@ function PermissionReview({ ask, answer, asker }: PermissionProps) {
     </>}>
       <Text className="text-sm text-muted-foreground">Requested by {asker}</Text>
       <Text className="text-base font-semibold text-foreground">{title}</Text>
+      {place && <Text testID="permission-place" selectable className="text-sm text-muted-foreground">{place}</Text>}
       {action && <Action action={action} />}
       {input && <>
         <Text className="text-sm text-muted-foreground">{OTHER_INPUT}</Text>

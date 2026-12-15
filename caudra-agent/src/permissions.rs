@@ -16,14 +16,15 @@ pub use caudra_storage::permission_state::{
 pub use caudra_storage::sessions::PermissionMode;
 pub use command_pattern::{PatternFault, PatternGrade, PatternParts, grade_command_pattern};
 pub use sed_script::{sed_only_prints, sed_written_files};
-use structured::NORMALIZED_COMMAND_ATTRIBUTE;
 pub(crate) use structured::hex_encode;
 pub use structured::{
     ALL_PROJECTS_HISTORY, AutoNote, AutopilotNote, BOARD_RESOURCE, COMMAND_EXACT_PREFIX,
     COMMAND_GROUP_PREFIX, COMMAND_OBSERVATION_ATTRIBUTE, COMMAND_OBSERVATION_BINDING_ATTRIBUTE,
     COMMAND_PATTERN_PREFIX, COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS,
-    CONFINED_READ_AUTHORITY, ComposedAnswerError, ComposedRow, EngineFlag, MCP_SERVER_READS_OPTION,
-    MCP_SERVER_RESOURCE, OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
+    COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
+    COMPUTER_OPTION, CONFINED_READ_AUTHORITY, ComposedAnswerError, ComposedRow, ComputerAction,
+    EngineFlag, MCP_SERVER_READS_OPTION, MCP_SERVER_RESOURCE, NORMALIZED_COMMAND_ATTRIBUTE,
+    OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionArgumentConstraint,
     PermissionAuthorityProfile, PermissionCapabilityFamily, PermissionCaution,
     PermissionExecutorKind, PermissionLifetime, PermissionOptionGroup, PermissionPresentation,
     PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,

@@ -205,6 +205,7 @@ pub(super) fn presentation_for(
         advisories: Vec::new(),
         auto: None,
         autopilot: None,
+        place: None,
         resources: resources
             .iter()
             .map(|resource| {
@@ -427,6 +428,7 @@ mod tests {
             advisories: Vec::new(),
             auto: None,
             autopilot: None,
+            place: None,
         };
         let granted = ResourceCoverage {
             origin: RuleOrigin::Project,

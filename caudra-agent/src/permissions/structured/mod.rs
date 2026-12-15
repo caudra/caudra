@@ -61,8 +61,8 @@ pub(super) use options::BROAD_SHELL_PHRASE;
 use options::rule_options;
 pub use options::{
     ALL_PROJECTS_HISTORY, BOARD_RESOURCE, COMMAND_EXACT_PREFIX, COMMAND_GROUP_PREFIX,
-    COMMAND_PATTERN_PREFIX, COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS,
-    MCP_SERVER_READS_OPTION, MCP_SERVER_RESOURCE, READ_ONLY_MCP_TOOL_OPTION,
+    COMMAND_PATTERN_PREFIX, COMMAND_TEMPLATE_PREFIX, COMPOSABLE_SHELL_OPTIONS, COMPUTER_OPTION,
+    ComputerAction, MCP_SERVER_READS_OPTION, MCP_SERVER_RESOURCE, READ_ONLY_MCP_TOOL_OPTION,
     SESSION_HISTORY_READS_OPTION, SESSION_HISTORY_RESOURCE,
 };
 #[cfg(test)]
@@ -103,12 +103,20 @@ const FILE_READ_TOOLS: &[&str] = &["file_read", "file_index", "read", "view_imag
 const DIRECTORY_READ_TOOLS: &[&str] = &["list"];
 const FILE_SEARCH_TOOLS: &[&str] = &["file_glob", "file_grep", "glob", "grep"];
 pub(in crate::permissions) const WORKDIR_ATTRIBUTE: &str = "workdir";
+/// The computer a call acts in, by its ID, so a grant never reaches another computer that later
+/// takes the same name.
+pub const COMPUTER_ATTRIBUTE: &str = "computer";
+/// What a call does in a computer, so a grant for one action never covers another.
+pub const COMPUTER_ACTION_ATTRIBUTE: &str = "computer_action";
+pub const COMPUTER_CWD_ATTRIBUTE: &str = "computer_cwd";
+/// The names of the variables a command in a computer is given, comma-separated.
+pub const COMPUTER_ENV_ATTRIBUTE: &str = "computer_env";
 /// How coverage names the builtin rule for confined read-only commands.
 pub const CONFINED_READ_AUTHORITY: &str = "reads inside the project";
 /// The executable-name-resolved form of a command, set by the shell tool.
 /// Restrictive policy is matched against it as well as the reviewed text, so a
 /// deny cannot be dodged by spelling the executable as a path.
-pub(super) const NORMALIZED_COMMAND_ATTRIBUTE: &str = "normalized_command";
+pub const NORMALIZED_COMMAND_ATTRIBUTE: &str = "normalized_command";
 pub const COMMAND_OBSERVATION_ATTRIBUTE: &str = "command_observation";
 pub const COMMAND_OBSERVATION_BINDING_ATTRIBUTE: &str = "command_observation_binding";
 pub(super) const POSSIBLE_WORKDIRS_ATTRIBUTE: &str = "possible_workdirs";
@@ -366,6 +374,9 @@ pub struct PermissionPresentation {
     pub auto: Option<AutoNote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autopilot: Option<AutopilotNote>,
+    /// Where the call runs when that is not this machine, such as a computer and what it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
@@ -569,6 +580,7 @@ impl PermissionRequest {
         if let Some(action) = &intent.action {
             request.presentation.action = action_summary(action);
         }
+        request.presentation.place.clone_from(&intent.place);
         request
     }
     /// Shows the call as its caller wrote it, such as a `code` module call, instead of the
@@ -646,6 +658,7 @@ pub fn mcp_permission_intent(
         authority: legacy_authority_profile(tool),
         mcp: facts,
         action: None,
+        place: None,
     }
 }
 pub fn prepared_command_binding(resource_value: &str, input: &Value) -> String {

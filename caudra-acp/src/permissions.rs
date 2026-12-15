@@ -1,18 +1,33 @@
 use agent_client_protocol_schema::v1::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
 };
-use caudra_agent::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
+use caudra_agent::permissions::{
+    PermissionAnswer, PermissionLifetime, PermissionRequest, StructuredPermissionEffect,
+};
 
 const ALLOW_ONCE_ID: &str = "allow_once";
 const ALLOW_ALWAYS_ID: &str = "allow_always";
 const REJECT_ONCE_ID: &str = "reject_once";
 const REJECT_ALWAYS_ID: &str = "reject_always";
+const ALLOW_ONCE: &str = "Allow once";
+/// Starts the ID of an option that picks one of the request's own options for one lifetime, as
+/// `allow:<lifetime>:<option>`.
+const OPTION_PREFIX: &str = "allow:";
+const OPTION_SEPARATOR: char = ':';
+/// The lifetimes a computer's options are offered for. A computer's ID names one computer
+/// wherever the project is, so a grant for every project would reach no further than one for
+/// this project.
+const COMPUTER_LIFETIMES: [PermissionLifetime; 3] = [
+    PermissionLifetime::Once,
+    PermissionLifetime::Conversation,
+    PermissionLifetime::Project,
+];
 
 pub fn permission_options() -> Vec<PermissionOption> {
-    vec![
+    let mut options = vec![
         PermissionOption::new(
             PermissionOptionId::from(ALLOW_ONCE_ID),
-            "Allow once",
+            ALLOW_ONCE,
             PermissionOptionKind::AllowOnce,
         ),
         PermissionOption::new(
@@ -20,6 +35,13 @@ pub fn permission_options() -> Vec<PermissionOption> {
             "Allow exact call for conversation",
             PermissionOptionKind::AllowAlways,
         ),
+    ];
+    options.extend(reject_options());
+    options
+}
+
+fn reject_options() -> [PermissionOption; 2] {
+    [
         PermissionOption::new(
             PermissionOptionId::from(REJECT_ONCE_ID),
             "Reject once",
@@ -31,6 +53,76 @@ pub fn permission_options() -> Vec<PermissionOption> {
             PermissionOptionKind::RejectAlways,
         ),
     ]
+}
+
+/// The options a call in a computer offers: each of the request's own grants for each lifetime
+/// it allows, so a client can remember a command pattern or every such call in that computer
+/// and not only the exact call.
+pub fn computer_options(request: &PermissionRequest) -> Vec<PermissionOption> {
+    let mut options: Vec<PermissionOption> = request
+        .options
+        .iter()
+        .filter(|option| option.rule.effect == StructuredPermissionEffect::Allow)
+        .flat_map(|option| {
+            COMPUTER_LIFETIMES
+                .iter()
+                .filter(|lifetime| option.allowed_lifetimes.contains(lifetime))
+                .map(move |lifetime| {
+                    let (name, kind) = match lifetime {
+                        PermissionLifetime::Once => {
+                            (ALLOW_ONCE.to_owned(), PermissionOptionKind::AllowOnce)
+                        }
+                        PermissionLifetime::Conversation => (
+                            format!("Allow {} this session", option.label),
+                            PermissionOptionKind::AllowAlways,
+                        ),
+                        PermissionLifetime::Project | PermissionLifetime::Global => (
+                            format!("Always allow {}", option.label),
+                            PermissionOptionKind::AllowAlways,
+                        ),
+                    };
+                    PermissionOption::new(
+                        PermissionOptionId::from(format!(
+                            "{OPTION_PREFIX}{}{OPTION_SEPARATOR}{}",
+                            lifetime_id(lifetime),
+                            option.id
+                        )),
+                        name,
+                        kind,
+                    )
+                })
+        })
+        .collect();
+    options.extend(reject_options());
+    options
+}
+
+fn lifetime_id(lifetime: &PermissionLifetime) -> &'static str {
+    match lifetime {
+        PermissionLifetime::Once => "once",
+        PermissionLifetime::Conversation => "conversation",
+        PermissionLifetime::Project => "project",
+        PermissionLifetime::Global => "global",
+    }
+}
+
+/// The request's option and lifetime an `allow:<lifetime>:<option>` ID picks.
+fn picked_option(option_id: &str) -> Option<PermissionAnswer> {
+    let (lifetime, option_id) = option_id
+        .strip_prefix(OPTION_PREFIX)?
+        .split_once(OPTION_SEPARATOR)?;
+    let lifetime = [
+        PermissionLifetime::Once,
+        PermissionLifetime::Conversation,
+        PermissionLifetime::Project,
+        PermissionLifetime::Global,
+    ]
+    .into_iter()
+    .find(|candidate| lifetime_id(candidate) == lifetime)?;
+    Some(PermissionAnswer::AllowOption {
+        option_id: option_id.to_owned(),
+        lifetime,
+    })
 }
 
 /// Whether picking `option_id` rejects the call.
@@ -50,7 +142,7 @@ pub fn outcome_to_answer(
             REJECT_ONCE_ID => PermissionAnswer::Deny,
             REJECT_ALWAYS_ID if exact_project_deny => PermissionAnswer::DenyAlwaysLocal,
             REJECT_ALWAYS_ID => PermissionAnswer::Deny,
-            _ => PermissionAnswer::Deny,
+            picked => picked_option(picked).unwrap_or(PermissionAnswer::Deny),
         },
         _ => PermissionAnswer::Deny,
     }
@@ -74,13 +166,127 @@ pub fn exact_project_deny_is_representable(request: &PermissionRequest) -> bool 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
+    use caudra_agent::permissions::{
+        COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_OPTION, ComputerAction,
+        NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionExecutorKind,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        PermissionSubject,
+    };
+    use caudra_agent::tools::{PermissionIntent, PermissionScopes};
     use caudra_config::ToolKey;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
+
+    const COMMAND: &str = "cargo build --release";
+    const COMPUTER_ID: &str = "0f3c9a52";
+    const PLACE: &str =
+        "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
+    const COMPUTER_TOOL: &str = "computer";
+    const PROJECT: &str = "/project";
+    const OWNER: &str = "caudra";
+
+    fn computer_request() -> PermissionRequest {
+        let resource = PermissionResource {
+            kind: PermissionResourceKind::Command,
+            value: COMMAND.into(),
+            access: Some(PermissionResourceAccess::Execute),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::from([
+                (COMPUTER_ATTRIBUTE.into(), COMPUTER_ID.into()),
+                (
+                    COMPUTER_ACTION_ATTRIBUTE.into(),
+                    ComputerAction::Exec.as_str().into(),
+                ),
+                (NORMALIZED_COMMAND_ATTRIBUTE.into(), COMMAND.into()),
+            ]),
+        };
+        let intent = PermissionIntent::new(
+            PermissionScopes::single(COMMAND.into()),
+            vec![resource],
+            PermissionRisk::High,
+        )
+        .with_authority(PermissionAuthorityProfile::Shell)
+        .with_place(PLACE.into());
+        PermissionRequest::from_intent_with_identity(
+            COMPUTER_TOOL.into(),
+            ToolKey::native(COMPUTER_TOOL),
+            &intent,
+            json!({"command": COMMAND}),
+            Path::new(PROJECT),
+            PermissionSubject::Native {
+                owner: OWNER.into(),
+                contract: COMPUTER_TOOL.into(),
+            },
+            PermissionExecutorKind::Native,
+        )
+    }
+
+    fn selected(option_id: &str) -> RequestPermissionOutcome {
+        serde_json::from_value(json!({"outcome": "selected", "optionId": option_id})).unwrap()
+    }
+
+    #[test]
+    fn a_computer_call_offers_each_grant_for_each_lifetime_it_allows() {
+        let ids: Vec<String> = computer_options(&computer_request())
+            .into_iter()
+            .map(|option| option.option_id.0.to_string())
+            .collect();
+
+        assert_eq!(
+            ids,
+            [
+                "allow:once:allow_exact".to_owned(),
+                "allow:conversation:allow_command_patterns".to_owned(),
+                format!("allow:conversation:{COMPUTER_OPTION}"),
+                format!("allow:project:{COMPUTER_OPTION}"),
+                REJECT_ONCE_ID.to_owned(),
+                REJECT_ALWAYS_ID.to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_computer_option_answers_with_its_grant_and_lifetime() {
+        let request = computer_request();
+
+        for option in computer_options(&request) {
+            let id = option.option_id.0.to_string();
+            let answer = outcome_to_answer(&selected(&id), false);
+            if rejects(&id) {
+                assert_eq!(answer, PermissionAnswer::Deny);
+                continue;
+            }
+            let PermissionAnswer::AllowOption {
+                option_id,
+                lifetime,
+            } = answer
+            else {
+                panic!("{id} answered {answer:?}");
+            };
+            let offered = request
+                .options
+                .iter()
+                .find(|offered| offered.id == option_id)
+                .unwrap();
+            assert!(offered.allowed_lifetimes.contains(&lifetime), "{id}");
+        }
+    }
+
+    #[test_case("allow:forever:allow_exact" ; "an_unknown_lifetime")]
+    #[test_case("allow:once" ; "no_option")]
+    #[test_case("pick:once:allow_exact" ; "another_prefix")]
+    fn a_malformed_option_rejects(option_id: &str) {
+        assert_eq!(
+            outcome_to_answer(&selected(option_id), false),
+            PermissionAnswer::Deny
+        );
+    }
 
     #[test_case(vec!["cargo test".into()] ; "exact_scope")]
     #[test_case(vec!["cargo *".into()] ; "broad_command_scope")]

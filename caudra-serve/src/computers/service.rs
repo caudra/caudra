@@ -1,6 +1,7 @@
 //! A node's computers: the registry over `caudra.db` and the backend, opened on first use, the
 //! guest kernel's consent download, and the clock the event stream tells as computers change.
 
+use std::collections::HashMap;
 #[cfg(debug_assertions)]
 use std::env;
 use std::future::Future;
@@ -31,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::ComputerRefusal;
 use crate::link::spawn_blocking;
 use crate::node::NodeChanges;
+use crate::terminal::TerminalId;
 
 /// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
 /// kernel that starts missing, for the web e2e tests.
@@ -147,6 +149,8 @@ pub(crate) struct ComputerService {
     listings: AtomicU64,
     seen: Mutex<Seen>,
     install: Mutex<Install>,
+    /// The session that opened each terminal a session's agent opened.
+    openers: Mutex<HashMap<TerminalId, String>>,
 }
 
 impl ComputerService {
@@ -180,11 +184,29 @@ impl ComputerService {
             listings: AtomicU64::default(),
             seen: Mutex::default(),
             install: Mutex::default(),
+            openers: Mutex::default(),
         }
     }
 
     pub(crate) fn config(&self) -> &ComputersConfig {
         &self.config
+    }
+
+    pub(crate) fn opened(&self, terminal: TerminalId, session: String) {
+        self.openers().insert(terminal, session);
+    }
+
+    /// The session whose agent opened `terminal`, `None` for one a person opened.
+    pub(crate) fn opener(&self, terminal: TerminalId) -> Option<String> {
+        self.openers().get(&terminal).cloned()
+    }
+
+    pub(crate) fn closed(&self, terminal: TerminalId) {
+        self.openers().remove(&terminal);
+    }
+
+    fn openers(&self) -> MutexGuard<'_, HashMap<TerminalId, String>> {
+        self.openers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The in-memory backend the computers run on, for a test to set what commands print.

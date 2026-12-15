@@ -1,17 +1,17 @@
 use super::POSSIBLE_WORKDIRS_ATTRIBUTE;
 use super::canonical_json_sha256;
 use super::{
-    BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE, GIT_METADATA_DIR,
-    PermissionArgumentConstraint, PermissionAuthorityProfile, PermissionCapabilityFamily,
-    PermissionCaution, PermissionExecutorKind, PermissionLifetime, PermissionOptionGroup,
-    PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourceSelector, PermissionRuleOption, PermissionSubject,
-    StructuredPermissionEffect, StructuredPermissionRule, WORKDIR_ATTRIBUTE,
-    exact_resource_constraints, filesystem_subtree_digest, is_filesystem_browse_subject,
-    is_filesystem_read_access, is_filesystem_read_kind, is_filesystem_read_subject,
-    listed_commands, normalized_filesystem_path, pinned_digest, resource_constraint,
-    resource_value_digest, safe_summary, selected_input_digest, strict_http_url, url_origin_digest,
-    url_subtree_digest, url_subtree_roots,
+    BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE, COMPUTER_ACTION_ATTRIBUTE,
+    COMPUTER_ATTRIBUTE, GIT_METADATA_DIR, PermissionArgumentConstraint, PermissionAuthorityProfile,
+    PermissionCapabilityFamily, PermissionCaution, PermissionExecutorKind, PermissionLifetime,
+    PermissionOptionGroup, PermissionResource, PermissionResourceAccess,
+    PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
+    PermissionRuleOption, PermissionSubject, StructuredPermissionEffect, StructuredPermissionRule,
+    WORKDIR_ATTRIBUTE, exact_resource_constraints, filesystem_subtree_digest,
+    is_filesystem_browse_subject, is_filesystem_read_access, is_filesystem_read_kind,
+    is_filesystem_read_subject, listed_commands, normalized_filesystem_path, pinned_digest,
+    resource_constraint, resource_value_digest, safe_summary, selected_input_digest,
+    strict_http_url, url_origin_digest, url_subtree_digest, url_subtree_roots,
 };
 use super::{
     PermissionRequest, ResourceCoverage,
@@ -129,7 +129,64 @@ const PROJECT_LABEL: &str = "this project";
 const FILESYSTEM_ROOT_LABEL: &str = "anything under /";
 const HOME_PREFIX: &str = "~/";
 const HTTPS_SCHEME: &str = "https://";
+pub const COMPUTER_OPTION: &str = "allow_in_computer";
+const IN_COMPUTER_SUFFIX: &str = " in this computer";
 const IMPORTED_PATTERN_CONTEXT: &str = "Historical execution context and tool identity are unverified. Analysis assumes standard Bash startup, no aliases, functions, traps or command-not-found hook, default shell options and standard builtins, standard directory variables, empty CDPATH, disabled lastpipe, and logical PWD matching the initial cwd. The session's current stored cwd approximates its historical project; paths are interpreted lexically without filesystem resolution. These assumptions do not verify the historical environment.";
+
+/// What a call does in a computer, which its resources carry as [`COMPUTER_ACTION_ATTRIBUTE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerAction {
+    Exec,
+    Send,
+    Write,
+    /// Opening a terminal.
+    Open,
+    /// Resizing or closing a terminal.
+    Steer,
+    /// Reading a terminal another session opened.
+    Read,
+}
+
+impl ComputerAction {
+    const ALL: [Self; 6] = [
+        Self::Exec,
+        Self::Send,
+        Self::Write,
+        Self::Open,
+        Self::Steer,
+        Self::Read,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Send => "send",
+            Self::Write => "write",
+            Self::Open => "terminal",
+            Self::Steer => "steer",
+            Self::Read => "read",
+        }
+    }
+
+    fn of(resource: &PermissionResource) -> Option<Self> {
+        let action = resource.attributes.get(COMPUTER_ACTION_ATTRIBUTE)?;
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == action)
+    }
+
+    /// What a grant of every such call in one computer reaches.
+    const fn scope(self) -> &'static str {
+        match self {
+            Self::Exec => "any command in this computer",
+            Self::Send => "any keys typed into this computer's terminals",
+            Self::Write => "any file written in this computer",
+            Self::Open => "opening terminals in this computer",
+            Self::Steer => "resizing and closing this computer's terminals",
+            Self::Read => "reading any terminal in this computer",
+        }
+    }
+}
 
 impl CandidateEvidence {
     pub fn review_origin(&self) -> &'static str {
@@ -500,6 +557,15 @@ pub(super) fn rule_options(
         ),
     ];
 
+    if !resources.is_empty()
+        && resources
+            .iter()
+            .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
+    {
+        add_computer_options(&mut options, resources, &reusable);
+        return options;
+    }
+
     if matches!(authority, PermissionAuthorityProfile::Url)
         && let [resource] = resources
         && resource.kind == PermissionResourceKind::Url
@@ -678,24 +744,8 @@ pub(super) fn rule_options(
                 false,
                 None,
             ));
-            let mut patterns = Vec::new();
-            let mut exact_fallbacks = Vec::new();
-            let pattern_constraints = exact_resource_constraints(resources)
-                .into_iter()
-                .zip(resources)
-                .map(|(mut constraint, resource)| {
-                    if let Some(pattern) = reusable_prefix(&resource.value) {
-                        if !patterns.contains(&pattern) {
-                            patterns.push(pattern.clone());
-                        }
-                        constraint.selector =
-                            PermissionResourceSelector::CommandPattern { pattern };
-                    } else {
-                        exact_fallbacks.push(resource.value.as_str());
-                    }
-                    constraint
-                })
-                .collect();
+            let (pattern_constraints, patterns, exact_fallbacks) =
+                command_pattern_constraints(resources);
             if !patterns.is_empty() {
                 let label = if patterns.len() == 1 && exact_fallbacks.is_empty() {
                     format!("{}{shared_suffix}", safe_summary(&patterns[0]))
@@ -917,6 +967,134 @@ pub(super) fn rule_options(
         exact.is_default = !laddered;
     }
     options
+}
+
+/// Each command's constraint with its reusable prefix as a pattern, attributes kept, the patterns
+/// offered, and the commands that have none and stay exact.
+fn command_pattern_constraints(
+    resources: &[PermissionResource],
+) -> (Vec<PermissionResourceConstraint>, Vec<String>, Vec<&str>) {
+    let mut patterns = Vec::new();
+    let mut exact_fallbacks = Vec::new();
+    let constraints = exact_resource_constraints(resources)
+        .into_iter()
+        .zip(resources)
+        .map(|(mut constraint, resource)| {
+            if let Some(pattern) = reusable_prefix(&resource.value) {
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern.clone());
+                }
+                constraint.selector = PermissionResourceSelector::CommandPattern { pattern };
+            } else {
+                exact_fallbacks.push(resource.value.as_str());
+            }
+            constraint
+        })
+        .collect();
+    (constraints, patterns, exact_fallbacks)
+}
+
+/// What a call in a computer can be remembered as: the call itself this once, its command
+/// patterns for this session, or every call of its kind in this computer for this session or for
+/// good. Each grant names the computer by its ID and the action, so it reaches no other computer,
+/// no other kind of call, and none of this machine's commands. A read of another session's
+/// terminal is remembered for the session, so it asks once.
+fn add_computer_options(
+    options: &mut Vec<PermissionRuleOption>,
+    resources: &[PermissionResource],
+    reusable: &[PermissionLifetime],
+) {
+    let Some(exact) = options
+        .iter_mut()
+        .find(|option| option.id == EXACT_CALL_OPTION)
+    else {
+        return;
+    };
+    let reads = resources
+        .iter()
+        .all(|resource| resource.access == Some(PermissionResourceAccess::Read));
+    exact.allowed_lifetimes = vec![if reads {
+        PermissionLifetime::Conversation
+    } else {
+        PermissionLifetime::Once
+    }];
+    let template = PermissionRuleOption {
+        broad: true,
+        is_default: false,
+        ..exact.clone()
+    };
+    let grant = |id: &str,
+                 label: String,
+                 description: String,
+                 resources: Vec<PermissionResourceConstraint>,
+                 allowed_lifetimes: Vec<PermissionLifetime>| PermissionRuleOption {
+        id: id.into(),
+        label,
+        description,
+        rule: StructuredPermissionRule {
+            resources,
+            arguments: PermissionArgumentConstraint::Unconstrained,
+            ..template.rule.clone()
+        },
+        allowed_lifetimes,
+        ..template.clone()
+    };
+    if resources
+        .iter()
+        .all(|resource| resource.kind == PermissionResourceKind::Command && !resource.protected)
+    {
+        let (constraints, patterns, exact_fallbacks) = command_pattern_constraints(resources);
+        if !patterns.is_empty() {
+            let label = match (patterns.as_slice(), exact_fallbacks.is_empty()) {
+                ([pattern], true) => format!("{}{IN_COMPUTER_SUFFIX}", safe_summary(pattern)),
+                _ => format!("{COMMAND_PATTERNS_LABEL}{IN_COMPUTER_SUFFIX}"),
+            };
+            let summaries = patterns
+                .iter()
+                .map(|pattern| safe_summary(pattern))
+                .collect::<Vec<_>>()
+                .join(", ");
+            options.push(grant(
+                COMMAND_PATTERNS_OPTION,
+                label,
+                format!("Allow commands matching these patterns in this computer: {summaries}."),
+                constraints,
+                vec![PermissionLifetime::Conversation],
+            ));
+        }
+    }
+    if let Some(action) = resources.first().and_then(ComputerAction::of) {
+        let mut constraints: Vec<PermissionResourceConstraint> = Vec::new();
+        for resource in resources {
+            let mut constraint = resource_constraint(resource);
+            constraint.selector = PermissionResourceSelector::Any;
+            constraint.protected = None;
+            constraint
+                .attributes
+                .retain(|name, _| name == COMPUTER_ATTRIBUTE || name == COMPUTER_ACTION_ATTRIBUTE);
+            if !constraints.contains(&constraint) {
+                constraints.push(constraint);
+            }
+        }
+        options.push(grant(
+            COMPUTER_OPTION,
+            action.scope().to_owned(),
+            format!("Allow {}. It reaches no other computer.", action.scope()),
+            constraints,
+            reusable.to_vec(),
+        ));
+    }
+    let ladder = match reads {
+        true => Some(EXACT_CALL_OPTION),
+        false => [COMMAND_PATTERNS_OPTION, COMPUTER_OPTION]
+            .into_iter()
+            .find(|id| options.iter().any(|option| option.id == *id)),
+    };
+    if let Some(ladder) = ladder {
+        for option in options.iter_mut() {
+            option.is_default = option.id == ladder;
+        }
+    }
 }
 
 /// How a workdir reads in a sentence, or a stand-in when the resource carries

@@ -1,10 +1,11 @@
 use std::path::Path;
 
 use caudra_agent::permissions::{
-    PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily, PermissionExecutorKind,
-    PermissionLifetime, PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourceSelector, PermissionReview, PermissionReviewResource,
-    PermissionRuleOption, PermissionSubject, StructuredPermissionRule,
+    COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily,
+    PermissionExecutorKind, PermissionLifetime, PermissionRequest, PermissionResourceAccess,
+    PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
+    PermissionReview, PermissionReviewResource, PermissionRuleOption, PermissionSubject,
+    StructuredPermissionRule,
     review::{command_template_phrase, command_template_values, recovered_value, review_for_rule},
 };
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -102,11 +103,14 @@ fn start(
     resource: &PermissionResourceConstraint,
     shown: Option<&PermissionReviewResource>,
 ) -> Start {
-    let Some(selector) = resource.attributes.get(WORKDIR_ATTRIBUTE) else {
+    let Some((name, selector)) = [WORKDIR_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE]
+        .into_iter()
+        .find_map(|name| Some((name, resource.attributes.get(name)?)))
+    else {
         return Start::Anywhere;
     };
     shown
-        .and_then(|shown| shown.attributes.get(WORKDIR_ATTRIBUTE))
+        .and_then(|shown| shown.attributes.get(name))
         .and_then(|label| recovered_value(selector, label))
         .map_or(Start::Hidden, |workdir| Start::In(workdir.to_owned()))
 }
@@ -269,7 +273,9 @@ pub(crate) fn rule_summary(
                 Start::Anywhere => sentence.push_str(", started in any folder"),
                 Start::In(workdir) => {
                     sentence.push_str(&format!(", started in {}", tilde(&workdir)));
-                    if here.is_some_and(|here| Path::new(&workdir) == here) {
+                    if resource.attributes.contains_key(WORKDIR_ATTRIBUTE)
+                        && here.is_some_and(|here| Path::new(&workdir) == here)
+                    {
                         sentence.push_str(THIS_PROJECT);
                     }
                 }

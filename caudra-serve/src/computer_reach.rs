@@ -263,6 +263,7 @@ mod tests {
         future::block_on(reach.call(AgentCall {
             version: PROTOCOL_VERSION,
             session: None,
+            computer: None,
             request: AgentRequest::List,
         }))
     }

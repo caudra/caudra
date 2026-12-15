@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -35,6 +35,10 @@ pub struct AgentCall {
     /// The session whose agent makes the call, which a computer it creates records as its creator.
     #[serde(default)]
     pub session: Option<String>,
+    /// The ID of the computer the user approved the call in, which the server refuses the call
+    /// for when another computer has since taken its name.
+    #[serde(default)]
+    pub computer: Option<String>,
     pub request: AgentRequest,
 }
 
@@ -129,6 +133,10 @@ pub enum AgentRequest {
     Close {
         terminal: u64,
     },
+    /// The computer a terminal runs in, and the session that opened it.
+    Describe {
+        terminal: u64,
+    },
 }
 
 impl AgentRequest {
@@ -153,7 +161,33 @@ impl AgentRequest {
             | Self::Screen { .. }
             | Self::Since { .. }
             | Self::Resize { .. }
-            | Self::Close { .. } => None,
+            | Self::Close { .. }
+            | Self::Describe { .. } => None,
+        }
+    }
+
+    /// The terminal the request acts on, as the server numbers it.
+    pub fn terminal(&self) -> Option<u64> {
+        match self {
+            Self::Terminal { terminal, .. } => *terminal,
+            Self::Send { terminal, .. }
+            | Self::Screen { terminal }
+            | Self::Since { terminal, .. }
+            | Self::Resize { terminal, .. }
+            | Self::Close { terminal }
+            | Self::Describe { terminal } => Some(*terminal),
+            Self::Images
+            | Self::List
+            | Self::Create { .. }
+            | Self::Get { .. }
+            | Self::Start { .. }
+            | Self::Stop { .. }
+            | Self::Remove { .. }
+            | Self::Exec { .. }
+            | Self::Read { .. }
+            | Self::Write { .. }
+            | Self::Upload { .. }
+            | Self::Download { .. } => None,
         }
     }
 }
@@ -199,6 +233,15 @@ pub struct ReadReply {
     pub offset: u64,
     pub next: u64,
     pub eof: bool,
+}
+
+/// What `describe` answers: the computer as `get` answers it, and the session that opened the
+/// terminal, `None` when a person or a call outside a session did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DescribeReply {
+    pub computer: Value,
+    #[serde(default)]
+    pub opener: Option<String>,
 }
 
 /// What `since` answers: terminal output from `from` up to `cursor`, as text with escape

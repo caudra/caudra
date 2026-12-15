@@ -28,6 +28,7 @@ const ADDED = "+ edited line"
 const WRITTEN = ["+ first line", "+ second line"]
 const OPTION_NAMES = ["Allow once", "Allow exact call for conversation", "Reject once", "Reject exact call for project"]
 const SCOPES_HEADING = "Permission scopes:"
+const COMPUTER_PLACE = "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)"
 
 type Recorded = Record<"edit" | "write" | "shell", { id: number; params: RequestPermissionRequest }>
 
@@ -95,6 +96,21 @@ describe("an approval card", () => {
     for (const name of OPTION_NAMES) {
       expect(markup).toContain(`>${name}</button>`)
     }
+  })
+
+  test("names the computer a call runs in under its title", () => {
+    const ask: Extract<Ask, { kind: "permission" }> = {
+      kind: "permission",
+      requestId: 1,
+      toolCall: { toolCallId: "call", title: "Run make", rawInput: { command: "make" }, _meta: { caudra: { permissionPlace: COMPUTER_PLACE } } },
+      options: [],
+    }
+
+    expect(render(ask)).toContain(`data-testid="permission-place">${COMPUTER_PLACE}</p>`)
+  })
+
+  test("names no place for a call on this machine", async () => {
+    expect(render(askOf((await recorded()).shell))).not.toContain('data-testid="permission-place"')
   })
 
   test("opens the raw input of a call it has no preview for", async () => {

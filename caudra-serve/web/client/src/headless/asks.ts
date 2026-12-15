@@ -71,6 +71,14 @@ export function safePreview(value: unknown): boolean {
   return !value || typeof value !== "object" || Object.entries(value).every(([key, item]) => safePreview(key) && safePreview(item))
 }
 
+/** Where the call runs when it is not this machine, as the server names it:
+ * the computer, what it booted from and what it can reach. */
+export function permissionPlace(toolCall: PermissionAsk["toolCall"]): string | null {
+  const meta = toolCall._meta?.caudra
+  const place = meta && typeof meta === "object" && "permissionPlace" in meta ? meta.permissionPlace : null
+  return typeof place === "string" && place.trim() && safePreview(place) ? place : null
+}
+
 /** One target the call reaches: how and what kind, then the target itself,
  * which a command may spread over lines, and what else a person needs to
  * know about it, such as where it runs. */
@@ -365,7 +373,7 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
   const shownCommands = shownTargets.filter(({ kind }) => kind === "command").length
   const title = titleOf(tool, serverTitle, question(reached, shownCommands))
   const shownScopes = scopes.map((scope) => (scope.workdir !== null && scope.workdir === shared ? { ...scope, workdir: null } : scope))
-  return { faithful, title, targets, action: shownAction, input, notes: clippedNotes, scopes: shownScopes }
+  return { faithful, title, place: permissionPlace(toolCall), targets, action: shownAction, input, notes: clippedNotes, scopes: shownScopes }
 }
 
 /** A title a person reads at a glance, as the TUI's permission prompt words

@@ -14,8 +14,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_READ_BYTES,
-    ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES, MAX_SINCE_BYTES,
-    MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
+    DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES,
+    MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
 };
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
@@ -112,6 +112,10 @@ pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply
 
 async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
+    if let Some(approved) = &call.computer {
+        unreplaced(state, service, &call.request, approved).await?;
+    }
+    let session = call.session;
     Ok(match call.request {
         AgentRequest::Images => json!(Catalog::new(&service.config().images)?.images()),
         AgentRequest::List => {
@@ -134,7 +138,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 disk_gib,
                 network,
                 project: None,
-                created_by: call.session.unwrap_or_else(|| AGENT_CREATOR.to_owned()),
+                created_by: session.unwrap_or_else(|| AGENT_CREATOR.to_owned()),
             };
             json!(ComputerView::from(&created(service, request).await?))
         }
@@ -187,7 +191,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::Terminal { name, terminal } => {
             let id = match terminal {
                 Some(id) => TerminalId::from(id),
-                None => delivered_terminal(state, name.clone()).await?.id,
+                None => {
+                    let id = delivered_terminal(state, name.clone()).await?.id;
+                    if let Some(session) = session {
+                        service.opened(id, session);
+                    }
+                    id
+                }
             };
             let placed = state.terminals.placed(id)?;
             if let Some(asked) = terminal
@@ -233,9 +243,39 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::Close { terminal } => {
             let id = TerminalId::from(terminal);
             Arc::clone(&state.terminals).close_in_computer(id).await?;
+            service.closed(id);
             json!({ "closed": terminal })
         }
+        AgentRequest::Describe { terminal } => {
+            let id = TerminalId::from(terminal);
+            let placed = state.terminals.placed(id)?;
+            let computer = service.computers().await?.get(&placed.computer).await?;
+            json!(DescribeReply {
+                computer: json!(ComputerView::from(&computer)),
+                opener: service.opener(id),
+            })
+        }
     })
+}
+
+/// Refuses a call the user approved in the computer `approved` names when the computer it acts
+/// in is no longer that one: removed, and another created with its name.
+async fn unreplaced(
+    state: &Arc<NodeState>,
+    service: &ComputerService,
+    request: &AgentRequest,
+    approved: &str,
+) -> Result<(), ComputerRefusal> {
+    let name = match (request.computer(), request.terminal()) {
+        (Some(name), _) => name.to_owned(),
+        (None, Some(terminal)) => state.terminals.placed(TerminalId::from(terminal))?.computer,
+        (None, None) => return Ok(()),
+    };
+    let computer = service.computers().await?.get(&name).await?;
+    match computer.record.id.to_string() == approved {
+        true => Ok(()),
+        false => Err(ComputerRefusal::Replaced(name)),
+    }
 }
 
 /// Opens a terminal in computer `name`, closing it again when the call that asked was dropped
@@ -588,8 +628,8 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
-        AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, MAX_KEYS_BYTES,
-        PROTOCOL_VERSION, ReadReply, SinceReply,
+        AGENT_PATH, AgentCall, AgentReply, AgentRequest, DescribeReply, ExecReply, MAX_FILE_BYTES,
+        MAX_KEYS_BYTES, PROTOCOL_VERSION, ReadReply, SinceReply,
     };
     use caudra_computer::backend::{BackendError, Command};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
@@ -601,7 +641,7 @@ mod tests {
     use workcell_shell::{OutputCapture, ShellStream};
 
     use super::{ComputerRefusal, since};
-    use crate::terminal::{Printed, TerminalRefusal};
+    use crate::terminal::{Printed, TerminalId, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
 
     const CURSOR: u64 = 100;
@@ -654,9 +694,20 @@ mod tests {
         }
 
         fn call_as(&self, session: Option<&str>, request: AgentRequest) -> Result<Value, String> {
+            self.approved_in(session, None, request)
+        }
+
+        /// `request` from `session`, approved in the computer whose ID is `computer`.
+        fn approved_in(
+            &self,
+            session: Option<&str>,
+            computer: Option<&str>,
+            request: AgentRequest,
+        ) -> Result<Value, String> {
             let call = AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
+                computer: computer.map(str::to_owned),
                 request,
             };
             let reply = self.post(&json!(call));
@@ -838,6 +889,7 @@ mod tests {
         let call = AgentCall {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
+            computer: None,
             request: exec(HANGING, None),
         };
         let request = rig
@@ -1050,6 +1102,74 @@ mod tests {
 
         assert_eq!(closed, Ok(json!({ "closed": terminal })));
         assert!(screen.is_err(), "{screen:?}");
+    }
+
+    #[test]
+    fn a_terminal_names_its_computer_and_the_session_that_opened_it() {
+        let rig = Rig::start();
+        let created = rig.created(NAME);
+        let terminal = rig.terminal(NAME);
+
+        let described: DescribeReply =
+            serde_json::from_value(rig.call(AgentRequest::Describe { terminal }).unwrap()).unwrap();
+        rig.call(AgentRequest::Close { terminal }).unwrap();
+
+        assert_eq!(described.computer["id"], created["id"]);
+        assert_eq!(described.opener.as_deref(), Some(SESSION));
+        assert!(
+            rig.server
+                .server
+                .computers()
+                .opener(TerminalId::from(terminal))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_terminal_opened_outside_a_session_has_no_opener() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let opened = rig
+            .call_as(
+                None,
+                AgentRequest::Terminal {
+                    name: NAME.to_owned(),
+                    terminal: None,
+                },
+            )
+            .unwrap();
+        let terminal = opened["terminal"].as_u64().unwrap();
+
+        let described = rig.call(AgentRequest::Describe { terminal }).unwrap();
+
+        assert_eq!(described["opener"], Value::Null);
+    }
+
+    #[test]
+    fn a_call_approved_in_a_computer_since_replaced_is_refused() {
+        let rig = Rig::start();
+        let approved = rig.created(NAME)["id"].as_str().unwrap().to_owned();
+        rig.call(AgentRequest::Remove {
+            name: NAME.to_owned(),
+            stop: true,
+        })
+        .unwrap();
+        let reused = rig.created(NAME)["id"].as_str().unwrap().to_owned();
+
+        let refused = rig.approved_in(Some(SESSION), Some(&approved), exec(COMMAND, None));
+        let allowed = rig.approved_in(
+            Some(SESSION),
+            Some(&reused),
+            AgentRequest::Get {
+                name: NAME.to_owned(),
+            },
+        );
+
+        assert_eq!(
+            refused,
+            Err(ComputerRefusal::Replaced(NAME.to_owned()).to_string())
+        );
+        assert!(allowed.is_ok(), "{allowed:?}");
     }
 
     #[test]

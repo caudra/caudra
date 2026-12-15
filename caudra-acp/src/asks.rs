@@ -73,6 +73,8 @@ const CANCEL_ACTION: &str = "cancel";
 const TOOL_CALL_FIELD: &str = "toolCall";
 const MOBILE_TARGETS: &str = "permissionTargets";
 const MOBILE_TOOL: &str = "permissionTool";
+/// Where a call runs when it is not this machine, as the prompt's line under the action says.
+const PERMISSION_PLACE: &str = "permissionPlace";
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
@@ -777,10 +779,35 @@ fn permission_request(
         fields.remove(MOBILE_TARGETS);
         fields.remove(MOBILE_TOOL);
     }
+    let options = match &request.presentation.place {
+        Some(place) => {
+            if let Some(fields) = tool_call
+                .meta
+                .get_or_insert_with(Default::default)
+                .entry(META_NAMESPACE.to_owned())
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+            {
+                fields.insert(PERMISSION_PLACE.into(), json!(place));
+            }
+            permissions::computer_options(request)
+        }
+        None => {
+            if let Some(fields) = tool_call
+                .meta
+                .as_mut()
+                .and_then(|meta| meta.get_mut(META_NAMESPACE))
+                .and_then(Value::as_object_mut)
+            {
+                fields.remove(PERMISSION_PLACE);
+            }
+            permissions::permission_options()
+        }
+    };
     AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
         sid.clone(),
         tool_call,
-        permissions::permission_options(),
+        options,
     ))
 }
 
@@ -1067,6 +1094,8 @@ mod tests {
     const OTHER_CLIENT: &str = "zed";
     const CLIENT_VERSION: &str = "0.0.0";
     const MCP_NOTE: &str = "Home Assistant lock devices always ask";
+    const COMPUTER_PLACE: &str =
+        "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const MCP_SERVER: &str = "deploys";
     const MCP_URL: &str = "https://example.com/authorize";
     const MCP_ELICITATION_ID: &str = "server-elicitation-1";
@@ -1179,6 +1208,32 @@ mod tests {
         } else {
             assert_eq!(text, permission_scope_summary(&request.scopes));
         }
+    }
+
+    #[test_case(Some(COMPUTER_PLACE) ; "in_a_computer")]
+    #[test_case(None ; "on_this_machine")]
+    fn the_place_a_call_runs_reaches_the_client(place: Option<&str>) {
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        request.presentation.place = place.map(str::to_owned);
+        let sid = SessionId::from(SessionRef::generate().to_string());
+
+        let AgentRequest::RequestPermissionRequest(asked) =
+            permission_request(&sid, CAUDRA_REQUEST_ID.into(), &request, None)
+        else {
+            panic!("not a permission request");
+        };
+
+        let meta = serde_json::to_value(&asked.tool_call.meta).unwrap();
+        assert_eq!(
+            meta[META_NAMESPACE][PERMISSION_PLACE].as_str(),
+            place,
+            "{meta}"
+        );
+        let offered = match place {
+            Some(_) => permissions::computer_options(&request),
+            None => permissions::permission_options(),
+        };
+        assert_eq!(asked.options, offered);
     }
 
     #[test]
