@@ -468,7 +468,7 @@ impl Root {
         if directory {
             fs::create_dir(path)?;
         } else {
-            File::create_new(path)?;
+            create_new(&path)?;
         }
         Ok(())
     }
@@ -492,7 +492,7 @@ impl Root {
         unix::create_file(&path, contents.as_bytes())?;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let mut file = File::create_new(&path)?;
+            let mut file = create_new(&path)?;
             if let Err(error) = file
                 .write_all(contents.as_bytes())
                 .and_then(|()| file.sync_all())
@@ -834,6 +834,19 @@ fn listed(directory: &Path) -> impl Iterator<Item = OsString> {
 fn modified_ms(metadata: &fs::Metadata) -> Option<u64> {
     let since_epoch = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(since_epoch.as_millis()).ok()
+}
+
+/// [`File::create_new`], refusing an entry already there as [`io::ErrorKind::AlreadyExists`]
+/// even where Windows refuses a folder as access denied.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn create_new(path: &Path) -> io::Result<File> {
+    File::create_new(path).map_err(|error| {
+        let taken = fs::symlink_metadata(path).is_ok();
+        match error.kind() == io::ErrorKind::PermissionDenied && taken {
+            true => io::ErrorKind::AlreadyExists.into(),
+            false => error,
+        }
+    })
 }
 
 #[cfg(unix)]
