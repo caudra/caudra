@@ -239,9 +239,11 @@ jobs:
       - run: python3 scripts/test-build-js-guest.py
       - run: python3 scripts/test-build-syntax-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
-      # Four parallel builds or test processes exhaust the hosted runner's 16 GB, and a runner out of
-      # memory, or thrashing its swap, drops without a log. Swap only absorbs a spike: the watchdog
-      # judges by RAM and stops the run with a report before the runner stalls.
+      # Parallel builds or test processes exhaust the hosted runner's 16 GB, and a runner out of
+      # memory, or thrashing its swap, drops without a log. One build job still lets Cargo run two
+      # rustc, and caudra-agent's unit tests alone take 10 GB (`scripts/runner-check.py build`). Swap
+      # only absorbs a spike: the watchdog judges by RAM and stops the run with a report before the
+      # runner stalls.
       - name: Add swap for the test build
         run: |
           sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
@@ -250,7 +252,7 @@ jobs:
           sudo swapon "$RUNNER_TEMP/caudra-test.swap"
       - name: Run make test-all
         env:
-          BUILD_JOBS: 2
+          BUILD_JOBS: 1
           NEXTEST_TEST_THREADS: 2
           SHARD: ${{ matrix.shard }}
         run: |

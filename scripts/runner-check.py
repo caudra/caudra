@@ -172,8 +172,8 @@ def gib(size: int) -> str:
 
 def build(args: argparse.Namespace) -> int:
     test_job = job_block(WORKFLOW.read_text(), "test")
-    make_args = "--locked --no-fail-fast " + (
-        f"--partition count:{args.shard}/{workflow_value(test_job, 'SHARDS')}"
+    make_args = "--locked " + (
+        f"--no-fail-fast --partition count:{args.shard}/{workflow_value(test_job, 'SHARDS')}"
         if args.shard
         else "--no-run"
     )
