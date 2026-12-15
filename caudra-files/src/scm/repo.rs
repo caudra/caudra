@@ -4875,9 +4875,17 @@ mod tests {
         commit_at(&clone, "tagged", TEST_SECONDS + 3);
         git(&clone, &["tag", "v0"]);
         git(&clone, &["checkout", "-q", MAIN]);
-        git(
-            &clone,
-            &["remote", "add", NESTED_REMOTE, fork.to_str().unwrap()],
+        // Recent git refuses to `remote add` a name nested in another remote's.
+        let config = |key: &str, value: &str| {
+            git(
+                &clone,
+                &["config", &format!("remote.{NESTED_REMOTE}.{key}"), value],
+            )
+        };
+        config("url", fork.to_str().unwrap());
+        config(
+            "fetch",
+            &format!("+refs/heads/*:refs/remotes/{NESTED_REMOTE}/*"),
         );
         git(&clone, &["fetch", "-q", NESTED_REMOTE]);
         let repo = Repo::discover(&clone).unwrap();
@@ -5438,6 +5446,14 @@ mod tests {
         let (tmp, _origin, clone) = cloned(&["first"]);
         let url = format!("file://{}", tmp.path().join(ORIGIN).display());
         git(&clone, &["remote", "add", FORK, &url]);
+        git(
+            &clone,
+            &[
+                "config",
+                &format!("remote.{FORK}.followRemoteHEAD"),
+                "never",
+            ],
+        );
         git(&clone, &["fetch", "-q", FORK]);
         git(
             &clone,

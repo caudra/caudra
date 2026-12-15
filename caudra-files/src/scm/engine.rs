@@ -2833,8 +2833,10 @@ mod tests {
         );
 
         let too_large = names_too_large(MAX_NAMED_REFS * length);
+        let refused_as_too_large =
+            matches!(&refused, Err(ScmError::Read(why)) if *why == too_large);
         assert!(
-            matches!(&refused, Err(ScmError::Read(why)) if (*why == too_large) != starts),
+            refused.is_err() && refused_as_too_large != starts,
             "{refused:?}"
         );
     }
