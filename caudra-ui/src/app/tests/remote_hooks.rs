@@ -13,7 +13,7 @@ use caudra_agent::session::control::{
     ControlReply, SessionCommand, Transition, WorkspaceRebindTarget,
 };
 use caudra_config::PermissionsConfig;
-use caudra_hooks::snapshot::{Availability, HookState, PauseSource};
+use caudra_hooks::snapshot::{Availability, HookState, HookStatus, PauseSource};
 use caudra_hooks::spec::HookSpec;
 use caudra_storage::hooks::MAX_FIRINGS_PER_LOAD;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
@@ -160,15 +160,26 @@ fn mirrored(remote: &App, host: &App) -> bool {
     remote.hook_state().is_some() && remote.hook_state() == host.hook_state()
 }
 
+/// Whether [`COURIER`]'s firing queued its message and finished, and the hook went idle: the
+/// runtime publishes each of those apart, so a mirror that matched before the last of them may
+/// still lag the host's tab after it.
+fn fired_and_idle(state: &HookState) -> bool {
+    state.outbox.len() == 1
+        && state
+            .recent
+            .first()
+            .is_some_and(|firing| firing.finished_at.is_some())
+        && state
+            .find(COURIER)
+            .is_some_and(|hook| hook.status == HookStatus::Idle)
+}
+
 #[test]
 fn a_remote_tab_shows_its_hosts_hooks_as_the_hosts_tab_does() {
     let mut app = test_app();
     let fixture = scripts();
     let mut linked = linked(&mut app, &fixture, &[COURIER], None);
-    let queued = within(|| {
-        app.hook_state()
-            .is_some_and(|state| state.outbox.len() == 1)
-    });
+    let settled = within(|| app.hook_state().is_some_and(|state| fired_and_idle(&state)));
     let converged = within(|| mirrored(&linked.remote_app, &app));
     let outbox = linked
         .remote_app
@@ -182,7 +193,7 @@ fn a_remote_tab_shows_its_hosts_hooks_as_the_hosts_tab_does() {
     let remotely = hooks_shown(&mut linked.remote_app, COURIER, now);
     linked.close();
 
-    assert!(queued && converged, "{MIRROR_DIVERGED}");
+    assert!(settled && converged, "{MIRROR_DIVERGED}");
     assert_eq!(outbox, Some(1), "{MIRROR_DIVERGED}");
     assert_eq!(remotely, locally, "{SHOWN_DIVERGED}");
 }
