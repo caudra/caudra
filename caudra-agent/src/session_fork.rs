@@ -592,7 +592,7 @@ impl ReachableTasks {
             if ids.contains(&subagent.tool_use_id)
                 && !versions.contains_key(&subagent.tool_use_id)
                 && let Some(version_id) = &subagent.parent_tool_use_id
-                && session.subagent_messages().contains_key(version_id)
+                && session.has_subagent_stream(version_id)
             {
                 versions.insert(subagent.tool_use_id.clone(), version_id.clone());
             }
@@ -610,7 +610,7 @@ impl ReachableTasks {
             .versions
             .iter()
             .filter_map(|(task_id, version_id)| {
-                (task_id != version_id && session.subagent_messages().contains_key(version_id))
+                (task_id != version_id && session.has_subagent_stream(version_id))
                     .then_some(version_id.as_str())
             })
             .collect();
@@ -667,8 +667,7 @@ pub(crate) fn reachable_subagent_ids(
     walk.reach_all(generic);
     if legacy_fallback {
         let legacy: Vec<String> = session
-            .subagent_messages()
-            .keys()
+            .subagent_stream_ids()
             .filter(|task_id| !session.subagent_task_specs().contains_key(*task_id))
             .filter(|task_id| {
                 let task_id = task_id.as_str();

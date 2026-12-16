@@ -4,7 +4,7 @@ use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
     Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
-    SessionOpenRetry,
+    SessionOpenRetry, SessionRows,
 };
 
 use crate::ToolOutput;
@@ -328,6 +328,21 @@ fn read_stored_session_with_cursor(
     })();
     progress(SessionOpenEvent::Finished);
     result
+}
+
+/// [`open_stored_session_with_cursor`] reading in only the tool outputs and
+/// subagent histories `wanted` names, asked again after each read. The rest
+/// stays stored: saves keep it, and [`SessionDatabase::hydrate`] reads it in.
+pub fn open_stored_session_selective_with_cursor(
+    id: SessionId,
+    storage: &StateDir,
+    wanted: impl Fn(&StoredSession) -> SessionRows,
+) -> Result<(StoredSession, SessionCursor), SessionError> {
+    let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
+    let database = SessionDatabase::open_for_session(storage, &retry)?;
+    let loaded = database.load_selective_for_session(id, &retry, wanted)?;
+    database.mark_opened_for_session(id, &retry)?;
+    Ok(loaded)
 }
 
 /// The user opening the session to read it, as [`open_stored_session`]

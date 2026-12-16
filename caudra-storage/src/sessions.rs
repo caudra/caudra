@@ -5,7 +5,7 @@
 
 use std::cmp::{self, Reverse};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
@@ -106,6 +106,10 @@ const ARCHIVE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_UNRECORDED_CALLS: usize = 512;
 const LISTING_CURSOR_SEPARATOR: char = '.';
 const LISTING_CURSOR_PARTS: usize = 3;
+const AMENDED_UNREAD_RECORD: &str =
+    "refused to amend the record of a tool output that was never read in";
+const PRUNE_SKIPPED_UNREAD: &str =
+    "kept orphan tool outputs: a kept subagent stream was never read in";
 
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
@@ -187,6 +191,14 @@ pub enum SessionError {
     LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
     BackgroundTasksPending { id: SessionId },
+    #[error(
+        "session {id} was loaded without some of its stored rows and cannot start a new record without them"
+    )]
+    DeferredRows { id: SessionId },
+    #[error(
+        "session {id} holds rows unread that a newer save of it replaced or removed; reopen it to read them"
+    )]
+    StaleUnreadRows { id: SessionId },
     #[error(
         "child invocation {invocation_id} is already checkpointed for a different task than {task_id}"
     )]
@@ -932,6 +944,45 @@ pub struct Session<M, U, T> {
     /// by the same save with each one's transcript and receipts.
     #[serde(skip)]
     forked_tasks: Option<Arc<ForkedTasks>>,
+    /// What the record stores that a selective load left unread: present to
+    /// every save, which never rewrites or drops it unless the session
+    /// replaces or removes it, and read in by [`SessionDatabase::hydrate`].
+    #[serde(skip)]
+    deferred: Arc<Deferred>,
+}
+
+/// The stored tool outputs and subagent streams a session holds without
+/// having read them. Disjoint from the ones it holds in memory.
+#[derive(Debug, Clone, Default)]
+struct Deferred {
+    /// Ordered, so the nested calls of one call are a range.
+    tool_outputs: BTreeSet<String>,
+    /// Outputs replaced in memory while unread, whose stored records were
+    /// never read: a save writes each one's stored record with it.
+    records: BTreeSet<String>,
+    /// Each stream's stored item count.
+    streams: HashMap<String, usize>,
+}
+
+/// What a session held unread when the handle was taken. Two handles are
+/// equal only while neither session has changed what it holds unread, so a
+/// reader that read a copy's rows later can tell that no save of the session
+/// since replaced or removed one of them.
+#[derive(Clone)]
+pub struct UnreadRows(Arc<Deferred>);
+
+impl PartialEq for UnreadRows {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The stored rows a read of a session takes in: the outputs of `calls` and
+/// of the calls nested in them, and the histories of `streams`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionRows {
+    pub calls: Vec<String>,
+    pub streams: Vec<String>,
 }
 
 /// Removing a tool output or stream stamps it too: one re-added under the same
@@ -991,6 +1042,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             forked_outputs: self.forked_outputs.clone(),
             unreadable_tool_outputs: self.unreadable_tool_outputs.clone(),
             forked_tasks: self.forked_tasks.clone(),
+            deferred: Arc::clone(&self.deferred),
         }
     }
 }
@@ -1001,6 +1053,152 @@ fn default_write_version() -> AtomicI64 {
 
 fn new_write_version() -> Arc<AtomicI64> {
     Arc::new(AtomicI64::new(-1))
+}
+
+impl<M, U, T> Session<M, U, T> {
+    /// Every tool output the record stores, read in or not.
+    pub fn tool_output_ids(&self) -> impl Iterator<Item = &String> {
+        self.tool_outputs.keys().chain(&self.deferred.tool_outputs)
+    }
+
+    /// Whether the record stores an output under `id`, read in or not.
+    pub fn has_tool_output(&self, id: &str) -> bool {
+        self.tool_outputs.contains_key(id) || self.deferred.tool_outputs.contains(id)
+    }
+
+    /// Every subagent stream the record stores, read in or not.
+    pub fn subagent_stream_ids(&self) -> impl Iterator<Item = &String> {
+        self.subagent_messages
+            .keys()
+            .chain(self.deferred.streams.keys())
+    }
+
+    /// Whether the record stores the subagent stream `id`, read in or not.
+    pub fn has_subagent_stream(&self, id: &str) -> bool {
+        self.subagent_messages.contains_key(id) || self.deferred.streams.contains_key(id)
+    }
+
+    /// Whether the output stored under `id` is not read in.
+    pub fn is_deferred_output(&self, id: &str) -> bool {
+        self.deferred.tool_outputs.contains(id)
+    }
+
+    /// Whether the subagent stream `id` is stored but not read in.
+    pub fn is_deferred_stream(&self, id: &str) -> bool {
+        self.deferred.streams.contains_key(id)
+    }
+
+    /// The stored subagent streams not read in.
+    pub fn deferred_streams(&self) -> impl Iterator<Item = &String> {
+        self.deferred.streams.keys()
+    }
+
+    pub fn deferred_tool_output_count(&self) -> usize {
+        self.deferred.tool_outputs.len()
+    }
+
+    pub fn deferred_stream_count(&self) -> usize {
+        self.deferred.streams.len()
+    }
+
+    pub fn unread_rows(&self) -> UnreadRows {
+        UnreadRows(Arc::clone(&self.deferred))
+    }
+
+    /// Whether everything the record stores is read in.
+    pub fn is_fully_read(&self) -> bool {
+        self.deferred.tool_outputs.is_empty()
+            && self.deferred.records.is_empty()
+            && self.deferred.streams.is_empty()
+    }
+
+    /// Whether the stored record of call `id` is not read in.
+    fn has_unread_record(&self, id: &str) -> bool {
+        self.deferred.tool_outputs.contains(id) || self.deferred.records.contains(id)
+    }
+
+    fn stored_tool_output_count(&self) -> usize {
+        self.tool_outputs.len() + self.deferred.tool_outputs.len()
+    }
+
+    fn stored_subagent_item_count(&self) -> usize {
+        self.subagent_messages
+            .values()
+            .map(|items| items.len())
+            .chain(self.deferred.streams.values().copied())
+            .sum()
+    }
+
+    fn stored_stream_len(&self, id: &str) -> Option<usize> {
+        self.subagent_messages
+            .get(id)
+            .map(|items| items.len())
+            .or_else(|| self.deferred.streams.get(id).copied())
+    }
+
+    /// Takes the output `id` out of the deferred ones, answering whether it was one.
+    fn undefer_output(&mut self, id: &str) -> bool {
+        self.deferred.tool_outputs.contains(id)
+            && Arc::make_mut(&mut self.deferred).tool_outputs.remove(id)
+    }
+
+    /// Takes the stream `id` out of the deferred ones, answering whether it was one.
+    fn undefer_stream(&mut self, id: &str) -> bool {
+        self.deferred.streams.contains_key(id)
+            && Arc::make_mut(&mut self.deferred)
+                .streams
+                .remove(id)
+                .is_some()
+    }
+
+    /// Reads in deferred outputs as they are stored, so the next save writes
+    /// nothing for them. An output this build cannot read joins the unreadable
+    /// ones, which the next save drops as a load's would be, and keeps its
+    /// record as a load keeps it.
+    fn adopt_outputs(
+        &mut self,
+        readable: Vec<(String, T)>,
+        unreadable: Vec<String>,
+        mut records: HashMap<String, ToolCallRecord>,
+    ) {
+        let mut adopt_record = |session: &mut Self, id: &String| {
+            if let Some(record) = records.remove(id) {
+                session.tool_records.insert(id.clone(), record);
+            }
+        };
+        for (id, output) in readable {
+            if self.undefer_output(&id) {
+                adopt_record(self, &id);
+                self.tool_outputs.insert(id, Arc::new(output));
+            }
+        }
+        for id in unreadable {
+            if self.undefer_output(&id) {
+                adopt_record(self, &id);
+                self.unreadable_tool_outputs.push(id);
+            }
+        }
+    }
+
+    /// Takes in the stored records of `read`, outputs replaced while unread,
+    /// `records` holding those that have one.
+    fn adopt_records(&mut self, read: &[String], mut records: HashMap<String, ToolCallRecord>) {
+        for id in read {
+            if Arc::make_mut(&mut self.deferred).records.remove(id)
+                && let Some(record) = records.remove(id)
+            {
+                self.tool_records.entry(id.clone()).or_insert(record);
+            }
+        }
+    }
+
+    /// Reads in a deferred stream as it is stored, so the next save writes
+    /// nothing for it.
+    fn adopt_stream(&mut self, id: String, items: Vec<M>) {
+        if self.undefer_stream(&id) {
+            self.subagent_messages.insert(id, Arc::new(items));
+        }
+    }
 }
 
 fn add_turn_request_in(
@@ -1641,6 +1839,7 @@ where
             forked_outputs: None,
             unreadable_tool_outputs: Vec::new(),
             forked_tasks: None,
+            deferred: Arc::default(),
         }
     }
 
@@ -1957,12 +2156,26 @@ where
     }
 
     /// A change under an existing id is not expressible as an append, so it
-    /// is stamped for the next save to replace; a new id is a pure append.
+    /// is stamped for the next save to replace; a new id is a pure append. An
+    /// id whose stored output this build cannot read is stored, so it is
+    /// replaced too.
     pub fn insert_tool_output(&mut self, id: String, output: T) {
+        let unread = self.undefer_output(&id);
+        if unread {
+            Arc::make_mut(&mut self.deferred).records.insert(id.clone());
+        }
+        let unreadable = self
+            .unreadable_tool_outputs
+            .iter()
+            .position(|stored| *stored == id)
+            .map(|position| self.unreadable_tool_outputs.swap_remove(position))
+            .is_some();
         if self
             .tool_outputs
             .insert(id.clone(), Arc::new(output))
             .is_some()
+            || unread
+            || unreadable
         {
             let tick = self.rewrite();
             self.rewritten.tool_outputs.insert(id, tick);
@@ -1973,8 +2186,16 @@ where
 
     /// Changes what is known of how call `id` went. A record whose output is
     /// already stored is stamped for the next save to replace with it; one
-    /// without an output is written when its output is.
+    /// without an output is written when its output is. The record of an
+    /// output not read in is unknown here, so its output is read in first;
+    /// an amendment without it is refused rather than written over the stored one.
     pub fn amend_tool_record(&mut self, id: &str, amend: impl FnOnce(&mut ToolCallRecord)) {
+        let unread = self.has_unread_record(id);
+        debug_assert!(!unread, "{AMENDED_UNREAD_RECORD}: {id}");
+        if unread {
+            warn!(session_id = %self.id, tool_id = id, "{AMENDED_UNREAD_RECORD}");
+            return;
+        }
         let mut record = self.tool_records.get(id).cloned().unwrap_or_default();
         amend(&mut record);
         if self.tool_records.get(id) == Some(&record) {
@@ -1998,22 +2219,26 @@ where
         msgs: Vec<M>,
         spec: Option<StoredSubagentTaskSpec>,
     ) {
-        let append_only = self.subagent_messages.get(&id).is_none_or(|stored| {
-            let Some(prefix) = msgs.get(..stored.len()) else {
-                return false;
-            };
-            match (
-                serde_json::to_vec(stored.as_slice()),
-                serde_json::to_vec(prefix),
-            ) {
-                (Ok(stored), Ok(prefix)) => stored == prefix,
-                _ => false,
-            }
-        });
-        let changed = self
-            .subagent_messages
-            .get(&id)
-            .is_none_or(|stored| stored.len() != msgs.len() || !append_only);
+        // A stream never read in cannot be shown to be a prefix, so it is replaced.
+        let unread = self.undefer_stream(&id);
+        let append_only = !unread
+            && self.subagent_messages.get(&id).is_none_or(|stored| {
+                let Some(prefix) = msgs.get(..stored.len()) else {
+                    return false;
+                };
+                match (
+                    serde_json::to_vec(stored.as_slice()),
+                    serde_json::to_vec(prefix),
+                ) {
+                    (Ok(stored), Ok(prefix)) => stored == prefix,
+                    _ => false,
+                }
+            });
+        let changed = unread
+            || self
+                .subagent_messages
+                .get(&id)
+                .is_none_or(|stored| stored.len() != msgs.len() || !append_only);
         let previous_spec = self.subagent_task_specs.get(&id);
         let spec_changed = previous_spec != spec.as_ref();
         self.subagent_messages.insert(id.clone(), Arc::new(msgs));
@@ -2197,21 +2422,40 @@ where
     /// reachable from `messages`.
     ///
     /// If you add another field keyed by tool_use_id, prune it here too.
+    ///
+    /// Outputs stay while a kept stream is not read in, since the calls in it
+    /// are unknown.
     pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
         let tick = self.rewrite();
         let main_ids: HashSet<String> = self.messages.iter().flat_map(&tool_ids).collect();
         let streams = &mut self.rewritten.streams;
-        self.subagent_messages.retain(|id, _| {
+        let mut keep_stream = |id: &String| {
             let keep = main_ids.contains(id);
             if !keep {
                 streams.insert(id.clone(), tick);
             }
             keep
-        });
+        };
+        self.subagent_messages.retain(|id, _| keep_stream(id));
+        if self
+            .deferred
+            .streams
+            .keys()
+            .any(|id| !main_ids.contains(id))
+        {
+            Arc::make_mut(&mut self.deferred)
+                .streams
+                .retain(|id, _| keep_stream(id));
+        }
+        let (resident, deferred) = (&self.subagent_messages, &self.deferred);
         self.subagent_task_specs
-            .retain(|id, _| self.subagent_messages.contains_key(id));
+            .retain(|id, _| resident.contains_key(id) || deferred.streams.contains_key(id));
         self.subagents
             .retain(|sa| main_ids.contains(&sa.tool_use_id));
+        if !self.deferred.streams.is_empty() {
+            warn!(session_id = %self.id, "{PRUNE_SKIPPED_UNREAD}");
+            return;
+        }
 
         let live: HashSet<String> = self
             .subagent_messages
@@ -2221,13 +2465,29 @@ where
             .chain(main_ids)
             .collect();
         let outputs = &mut self.rewritten.tool_outputs;
-        self.tool_outputs.retain(|id, _| {
+        let mut keep_output = |id: &String| {
             let keep = live.contains(id);
             if !keep {
                 outputs.insert(id.clone(), tick);
             }
             keep
-        });
+        };
+        self.tool_outputs.retain(|id, _| keep_output(id));
+        if self
+            .deferred
+            .tool_outputs
+            .iter()
+            .any(|id| !live.contains(id))
+        {
+            Arc::make_mut(&mut self.deferred)
+                .tool_outputs
+                .retain(|id| keep_output(id));
+        }
+        if self.deferred.records.iter().any(|id| !live.contains(id)) {
+            Arc::make_mut(&mut self.deferred)
+                .records
+                .retain(|id| live.contains(id));
+        }
         self.tool_records.retain(|id, _| live.contains(id));
     }
 

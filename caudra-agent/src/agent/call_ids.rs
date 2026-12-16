@@ -2,11 +2,22 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use async_lock::OnceCell;
 use caudra_providers::{ContentBlock, HistoryItemKind, ProviderEvent, StreamResponse};
-use caudra_storage::id::CallId;
+use caudra_storage::StateDir;
+use caudra_storage::id::{CallId, SessionId};
+use caudra_storage::sessions::{SessionDatabase, SessionError};
+use flume::Receiver;
+use serde::Deserialize;
 use tracing::warn;
 
 use crate::stored_session::StoredSession;
+
+/// The `type` tags of the history items that carry a call id.
+const CALL_ITEM_TYPES: [&str; 2] = ["tool_call", "tool_result"];
+const SCAN_FAILED: &str = "could not read the call ids of the subagent histories the session left unread; minting fresh ones";
+
+type Scan = Receiver<Result<HashSet<String>, SessionError>>;
 
 /// Every call id a session tree went by: its main agent's, its subagents' and
 /// its background tasks'. One map stores all their outputs, so a child must
@@ -14,16 +25,42 @@ use crate::stored_session::StoredSession;
 /// provider numbers its calls alone, as some local OpenAI-compatible servers
 /// do (`call_0` for every conversation's first call). Shared like the path
 /// locks.
-#[derive(Default)]
-pub struct SessionCallIds(Mutex<HashSet<String>>);
+pub struct SessionCallIds {
+    ids: Mutex<HashSet<String>>,
+    /// The read of the calls in the subagent histories the session's load
+    /// left unread, until [`Self::scanned`] takes it in.
+    scan: Mutex<Option<Scan>>,
+    /// Set once `ids` holds every id the record went by, or the read of them
+    /// failed: whether a provider's id may be kept.
+    complete: OnceCell<bool>,
+}
+
+impl Default for SessionCallIds {
+    fn default() -> Self {
+        Self {
+            ids: Mutex::default(),
+            scan: Mutex::default(),
+            complete: OnceCell::from(true),
+        }
+    }
+}
+
+/// The part of a stored history item that names a call.
+#[derive(Deserialize)]
+struct CallRef {
+    #[serde(rename = "type")]
+    kind: String,
+    call_id: Option<String>,
+}
 
 impl SessionCallIds {
     /// The ids `session`'s record went by: every stored output's, those this
     /// build cannot read among them, every call and result its conversations
     /// hold, every subagent history's, the calls each subagent ran under, the
     /// subagents whose unsent messages it keeps, and every call that ran
-    /// without a change record.
-    pub(crate) fn stored(session: &StoredSession) -> Arc<Self> {
+    /// without a change record. The calls of the subagent histories the
+    /// session holds unread are read from the record in `dir` meanwhile.
+    pub(crate) fn stored(session: &StoredSession, dir: &StateDir) -> Arc<Self> {
         let histories = session.subagent_messages();
         let calls = session
             .messages()
@@ -41,20 +78,69 @@ impl SessionCallIds {
         });
         let unrecorded = session.meta.unrecorded.iter().map(|gap| &gap.call_id);
         let ids = session
-            .tool_outputs()
-            .keys()
+            .tool_output_ids()
             .chain(session.unreadable_tool_outputs())
             .chain(session.meta.unsent_subagent_messages.keys())
-            .chain(histories.keys())
+            .chain(session.subagent_stream_ids())
             .chain(subagents)
             .chain(unrecorded)
             .chain(calls)
             .cloned()
             .collect();
-        Arc::new(Self(Mutex::new(ids)))
+        let unread: Vec<String> = session.deferred_streams().cloned().collect();
+        if unread.is_empty() {
+            return Arc::new(Self {
+                ids: Mutex::new(ids),
+                ..Self::default()
+            });
+        }
+        let (sender, receiver) = flume::bounded(1);
+        let (dir, id) = (dir.clone(), session.id);
+        smol::unblock(move || {
+            let _ = sender.send(unread_call_ids(&dir, id, &unread));
+        })
+        .detach();
+        Arc::new(Self {
+            ids: Mutex::new(ids),
+            scan: Mutex::new(Some(receiver)),
+            complete: OnceCell::new(),
+        })
     }
 
-    /// A fresh id, which the session goes by from then on.
+    /// Waits until the session holds the ids of the subagent histories its
+    /// load left unread. A provider's id claimed before keeps none of its own.
+    pub(crate) async fn scanned(&self) {
+        self.complete
+            .get_or_init(|| async {
+                let scan = self
+                    .scan
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                let Some(scan) = scan else {
+                    return true;
+                };
+                let scanned = scan
+                    .recv_async()
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|scanned| scanned.map_err(|error| error.to_string()));
+                match scanned {
+                    Ok(scanned) => {
+                        self.ids().extend(scanned);
+                        true
+                    }
+                    Err(error) => {
+                        warn!(error, "{SCAN_FAILED}");
+                        false
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// A fresh id, which the session goes by from then on. Minted ids grow
+    /// with time, so one can never be an id the unread histories went by.
     pub fn fresh(&self) -> String {
         mint(&mut self.ids())
     }
@@ -71,8 +157,9 @@ impl SessionCallIds {
     /// `raw` unless it is empty or the session went by it already, else a
     /// fresh id. The session goes by the answer from then on.
     fn claim(&self, raw: &str) -> String {
+        let complete = self.complete.get().copied().unwrap_or_default();
         let mut ids = self.ids();
-        if !raw.is_empty() && !ids.contains(raw) {
+        if complete && !raw.is_empty() && !ids.contains(raw) {
             ids.insert(raw.to_owned());
             return raw.to_owned();
         }
@@ -82,13 +169,32 @@ impl SessionCallIds {
     }
 
     fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     pub(crate) fn held(&self) -> HashSet<String> {
         self.ids().clone()
     }
+}
+
+/// The ids of the calls and results in the stored histories of `streams`,
+/// read one stream at a time from one read of the record.
+fn unread_call_ids(
+    dir: &StateDir,
+    session: SessionId,
+    streams: &[String],
+) -> Result<HashSet<String>, SessionError> {
+    let mut ids = HashSet::new();
+    SessionDatabase::open(dir)?.each_subagent_history::<CallRef>(session, streams, |items| {
+        ids.extend(
+            items
+                .into_iter()
+                .filter(|item| CALL_ITEM_TYPES.contains(&item.kind.as_str()))
+                .filter_map(|item| item.call_id),
+        );
+    })?;
+    Ok(ids)
 }
 
 /// A generated id none of `ids` holds, which `ids` holds from then on.
@@ -205,9 +311,11 @@ mod tests {
     use caudra_providers::{InvalidToolInput, Message, Role};
     use caudra_storage::id::ItemId;
     use caudra_storage::sessions::{
-        StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome, UnrecordedCall,
+        SessionOpenRetry, SessionRows, StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome,
+        UnrecordedCall,
     };
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -236,6 +344,12 @@ mod tests {
             id: id.into(),
             delta: "{}".into(),
         }
+    }
+
+    fn state_dir() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        (temp, dir)
     }
 
     fn event_id(event: &ProviderEvent) -> &str {
@@ -426,9 +540,53 @@ mod tests {
     #[test_case(Record::UnsentSubagentMessage ; "a_subagent_with_an_unsent_message")]
     #[cfg_attr(debug_assertions, test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read"))]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
-        let session = SessionCallIds::stored(&recorded(record));
+        let (_temp, dir) = state_dir();
+        let session = SessionCallIds::stored(&recorded(record), &dir);
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
         assert_ne!(call_ids(&response), [EARLIER]);
+    }
+
+    /// A record whose subagent history `TASK` holds the unanswered call
+    /// `EARLIER`, opened without reading that history in.
+    fn opened_with_an_unread_history(dir: &StateDir) -> StoredSession {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let unanswered = History::new(vec![response(&[EARLIER]).message]).into_items();
+        session.set_subagent_history(TASK.into(), unanswered, None);
+        session.save(dir).unwrap();
+        let retry = SessionOpenRetry::new(session.id, &|_| {}, &|| false);
+        let (loaded, _) = SessionDatabase::open(dir)
+            .unwrap()
+            .load_selective_for_session(session.id, &retry, |_| SessionRows::default())
+            .unwrap();
+        assert!(loaded.is_deferred_stream(TASK));
+        loaded
+    }
+
+    #[test_case(EARLIER, false ; "an_id_an_unread_history_went_by")]
+    #[test_case(FRESH, true ; "an_id_no_history_went_by")]
+    fn a_provider_id_is_kept_only_when_no_unread_history_went_by_it(raw: &str, kept: bool) {
+        let (_temp, dir) = state_dir();
+        let ids = SessionCallIds::stored(&opened_with_an_unread_history(&dir), &dir);
+
+        smol::block_on(ids.scanned());
+        let (_, response) = stream(&mut CallIds::new([], &ids), &[raw]);
+
+        assert_eq!(call_ids(&response) == [raw], kept);
+    }
+
+    #[test]
+    fn every_provider_id_is_replaced_when_an_unread_history_is_gone() {
+        let (_temp, dir) = state_dir();
+        let loaded = opened_with_an_unread_history(&dir);
+        let mut stored = crate::load_stored_session(loaded.id, &dir).unwrap();
+        stored.set_subagent_history(TASK.into(), Vec::new(), None);
+        stored.save(&dir).unwrap();
+        let ids = SessionCallIds::stored(&loaded, &dir);
+
+        smol::block_on(ids.scanned());
+        let (_, response) = stream(&mut CallIds::new([], &ids), &[FRESH]);
+
+        assert_ne!(call_ids(&response), [FRESH]);
     }
 
     #[test]

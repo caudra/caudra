@@ -13,7 +13,7 @@ use async_lock::Mutex;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    AutopilotConfig, HooksConfig, ModelPolicy, ResumeInterrupted, SnapshotsConfig,
+    AutopilotConfig, CODE_TOOL_NAME, HooksConfig, ModelPolicy, ResumeInterrupted, SnapshotsConfig,
 };
 use caudra_hooks::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
 use caudra_hooks::request::OutboxClaim;
@@ -39,8 +39,8 @@ use caudra_storage::permission_state::mutation::{
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
     MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, SessionMeta, StoredMode, StoredOpenRun, StoredSeenVersions, StoredSubagent,
-    StoredSubagentOutcome, normalize_title,
+    SessionLease, SessionMeta, SessionRows, StoredMode, StoredOpenRun, StoredSeenVersions,
+    StoredSubagent, StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -122,10 +122,13 @@ use crate::session_fork::{
     SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
     fork_stored_session_through, last_prompt, stored_anchor_target, stored_prompt,
 };
+use crate::stored_session::open_stored_session_selective_with_cursor;
 use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
+use crate::tools::native::{drawing, sheet};
 use crate::tools::{
-    FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext, ToolFilter, ToolRegistry,
+    BATCH_TOOL_NAME, FileReadTracker, LocalTools, PathLocks, TODOWRITE_TOOL_NAME, ToolAudience,
+    ToolContext, ToolFilter, ToolRegistry,
 };
 use crate::types::{AutopilotEvent, HOST_EVENT_RUN_ID, TodoItem};
 use crate::{
@@ -133,8 +136,7 @@ use crate::{
     DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle, McpSession, OpenTurn,
     PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox, SettingsChange, SharedHistory,
     StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
-    ToolDoneEvent, ToolOutputLines, commits, mentions, open_stored_session_with_cursor,
-    record_tool_call, template,
+    ToolDoneEvent, ToolOutputLines, commits, mentions, record_tool_call, template,
 };
 #[cfg(debug_assertions)]
 use crate::{AgentError, ExtractedCommand, InterruptSource};
@@ -166,6 +168,15 @@ const TEST_SUPPORT_MODEL: &str = "anthropic/claude-test";
 const UNBOUND_PROVIDER: &str = "a test handle binds no provider";
 
 const PERSIST_UNAVAILABLE: &str = "Session persistence unavailable";
+
+/// How many times a fork reads what the session holds unread before giving up on a
+/// session that keeps changing it meanwhile.
+const FORK_READ_ATTEMPTS: usize = 3;
+const FORK_READ_RACED: &str =
+    "The session kept changing while the fork read its record. Try the fork again";
+
+/// The tools whose outputs can hold a `sheet` or `drawing` call's.
+const FILE_VERSION_TOOLS: [&str; 4] = [sheet::NAME, drawing::NAME, CODE_TOOL_NAME, BATCH_TOOL_NAME];
 
 const MILLIS_PER_SECOND: i64 = 1_000;
 
@@ -417,9 +428,11 @@ impl SessionStore {
         lease: Arc<SessionLease>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
-        match open_stored_session_with_cursor(session_id, &dir) {
+        let started = Instant::now();
+        match open_stored_session_selective_with_cursor(session_id, &dir, start_rows) {
             Ok((session, cursor)) => {
-                let store = Self::from_session(dir, session, false, lease);
+                let load_ms = started.elapsed().as_millis() as u64;
+                let store = Self::restored(dir, session, false, lease, load_ms);
                 store.writer.adopt_cursor(cursor);
                 Ok(store)
             }
@@ -438,9 +451,20 @@ impl SessionStore {
 
     fn from_session(
         dir: StateDir,
+        session: StoredSession,
+        created: bool,
+        lease: Arc<SessionLease>,
+    ) -> Self {
+        Self::restored(dir, session, created, lease, 0)
+    }
+
+    /// `load_ms` is how long reading `session` from the record took.
+    fn restored(
+        dir: StateDir,
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
+        load_ms: u64,
     ) -> Self {
         let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
@@ -477,6 +501,11 @@ impl SessionStore {
             session_id = %session.id,
             reachable_ids = tasks.ids.len(),
             subagent_streams = subagent_messages.len(),
+            resident_outputs = session.tool_outputs().len(),
+            resident_streams = session.subagent_messages().len(),
+            deferred_outputs = session.deferred_tool_output_count(),
+            deferred_streams = session.deferred_stream_count(),
+            load_ms,
             reachability_ms,
             subagent_restore_ms = restore_started.elapsed().as_millis() as u64,
             total_ms = started.elapsed().as_millis() as u64,
@@ -530,6 +559,17 @@ impl SessionStore {
         self.database
             .clone()
             .ok_or_else(|| StorageError::Io(io::Error::other(SESSION_DATABASE_UNAVAILABLE)).into())
+    }
+
+    /// Reads in what the record stores of `rows` that the session never read.
+    fn hydrate(&mut self, rows: &SessionRows) -> Result<(), SessionError> {
+        if self.session.is_fully_read() {
+            return Ok(());
+        }
+        self.database()?
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .hydrate(&mut self.session, rows)
     }
 
     /// Tells the session's readers whether its record stands in a revert.
@@ -885,7 +925,7 @@ impl SessionStore {
 
     /// A plan write the session already holds was counted when it first arrived.
     fn counted(&self, done: &ToolDoneEvent) -> bool {
-        &*done.tool == plan::NAME && self.session.tool_outputs().contains_key(&done.id)
+        &*done.tool == plan::NAME && self.session.has_tool_output(&done.id)
     }
 
     /// Folds what `envelope` spent, the context its main chat now takes and the calls it
@@ -1042,6 +1082,19 @@ impl SessionStore {
         self.session.set_model(model_spec);
         let snapshot = self.subagent_history.snapshot();
         if snapshot.revision() != self.persisted_subagent_history.revision() {
+            self.hydrate(&SessionRows {
+                calls: Vec::new(),
+                streams: snapshot
+                    .records()
+                    .iter()
+                    .filter(|(task_id, record)| {
+                        record
+                            .version_id()
+                            .is_some_and(|version| version != *task_id)
+                    })
+                    .map(|(task_id, _)| task_id.clone())
+                    .collect(),
+            })?;
             for (task_id, record) in snapshot.records() {
                 let unchanged = self
                     .persisted_subagent_history
@@ -1172,7 +1225,16 @@ impl SessionStore {
         );
         let seen = self.seen.stored();
         self.session.meta.rewrite_generation = rewrite_generation;
-        let saved = match self.stage(&history, pending, saving.model_spec, saving.permissions) {
+        let staged = self
+            .stage(&history, pending, saving.model_spec, saving.permissions)
+            .and_then(|()| {
+                let calls = transcript_calls(&self.session, self.history_head(), |_| true);
+                self.hydrate(&SessionRows {
+                    calls,
+                    streams: Vec::new(),
+                })
+            });
+        let saved = match staged {
             Ok(()) => {
                 self.retrace_seen();
                 self.barrier().acked().await
@@ -1347,6 +1409,7 @@ impl SessionStore {
     }
 
     fn record(&mut self, envelope: &Envelope) -> Result<(), SessionError> {
+        self.hydrate(&event_rows(&envelope.event))?;
         self.write_goal_log();
         self.record_ledgers(&envelope.event);
         let folded = self.fold_usage(envelope);
@@ -1507,6 +1570,83 @@ impl SessionStore {
         }
         self.submit()
     }
+}
+
+/// What the record must have read in before `event` changes it: the record of the call it
+/// tells of, or the stored history of the task whose new version it stores.
+fn event_rows(event: &AgentEvent) -> SessionRows {
+    let call = match event {
+        AgentEvent::ToolStart(start) => Some(&start.id),
+        AgentEvent::ToolDone(done) => Some(&done.id),
+        AgentEvent::ToolAdopted { id, .. } | AgentEvent::ToolAbandoned { id, .. } => Some(id),
+        _ => None,
+    };
+    let stream = match event {
+        AgentEvent::SubagentHistory {
+            task_id,
+            parent_tool_use_id,
+            ..
+        } if parent_tool_use_id != task_id => Some(task_id),
+        _ => None,
+    };
+    SessionRows {
+        calls: call.into_iter().cloned().collect(),
+        streams: stream.into_iter().cloned().collect(),
+    }
+}
+
+/// The stored rows a session store reads in to start: the histories of the tasks its active
+/// history reaches, and the outputs of those tasks, of the active history's calls and of the
+/// transcript's calls that may have set the todo list, and of those that may have seen a file
+/// when the file versions its record keeps were not taken at its head and must be retraced.
+fn start_rows(session: &StoredSession) -> SessionRows {
+    let head = resolve_history_head(
+        session.messages(),
+        session.meta.history_head,
+        session.meta.pending_revert.is_some(),
+    );
+    let active = active_history_items(session.messages(), head).unwrap_or_default();
+    let tasks = ReachableTasks::of(&active, session);
+    let retrace = [&session.meta.sheet_seen, &session.meta.drawing_seen]
+        .iter()
+        .any(|seen| seen.head != head);
+    let mut calls = crate::history_tool_call_ids(&active);
+    calls.extend(tasks.ids.iter().cloned());
+    calls.extend(transcript_calls(session, head, |name| {
+        name == TODOWRITE_TOOL_NAME
+            || name == BATCH_TOOL_NAME
+            || (retrace && FILE_VERSION_TOOLS.contains(&name))
+    }));
+    SessionRows {
+        calls: calls.into_iter().collect(),
+        streams: tasks
+            .ids
+            .into_iter()
+            .chain(tasks.versions.into_values())
+            .collect(),
+    }
+}
+
+/// The calls of `session`'s transcript at `head` whose tool names `wanted` takes, none when
+/// the transcript cannot be read.
+fn transcript_calls(
+    session: &StoredSession,
+    head: Option<ItemId>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    transcript_history_items(session.messages(), head)
+        .map(|transcript| {
+            transcript
+                .into_iter()
+                .filter_map(|item| match item.kind {
+                    HistoryItemKind::ToolCall { call_id, name, .. } if wanted(&name) => {
+                        Some(call_id)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The workbook and drawing versions `session`'s conversation at `head` had seen: for each kind,
@@ -1767,7 +1907,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 timeouts: params.timeouts,
                 file_tracker: FileReadTracker::fresh(),
                 path_locks: PathLocks::fresh(),
-                call_ids: SessionCallIds::stored(&store.session),
+                call_ids: SessionCallIds::stored(&store.session, &store.dir),
                 changes,
                 prompt_slots: Arc::new(params.prompt_slots.clone()),
                 prompt_profiles: Arc::clone(&params.prompt_profiles),
@@ -3253,6 +3393,12 @@ impl TaskSwitch {
         let store = store
             .as_mut()
             .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
+        store
+            .hydrate(&SessionRows {
+                calls: Vec::new(),
+                streams: vec![task_id.clone()],
+            })
+            .map_err(|error| ControlError::Failed(format!("{PERSIST_FAILED}: {error}")))?;
         let messages = store
             .session
             .subagent_messages()
@@ -4570,13 +4716,28 @@ struct ForkRequest {
     keeps_item_ids: bool,
 }
 
-/// Writes the fork [`InteractiveHandle::fork`] describes and reads it back.
+/// `source` with everything it holds unread read in from the record in `dir`.
+fn read_in_everything(
+    dir: &StateDir,
+    mut source: StoredSession,
+) -> Result<StoredSession, ControlError> {
+    if !source.is_fully_read() {
+        SessionDatabase::open(dir)
+            .and_then(|database| database.hydrate_all(&mut source))
+            .map_err(|error| ControlError::Failed(error.to_string()))?;
+    }
+    Ok(source)
+}
+
+/// Writes the fork [`InteractiveHandle::fork`] describes and reads it back. What `source`
+/// holds unread is read in first, so the fork carries every output and stream.
 fn fork_session(
     dir: &StateDir,
-    source: &StoredSession,
+    source: StoredSession,
     request: ForkRequest,
 ) -> Result<ForkedSession, ControlError> {
     let failed = |error: &dyn Display| ControlError::Failed(error.to_string());
+    let source = &read_in_everything(dir, source)?;
     let unknown = |error| match error {
         SessionForkError::UnknownPrompt(message) => {
             ControlError::Rewind(RewindError::UnknownPrompt(message))
@@ -6658,7 +6819,7 @@ mod tests {
                         name: "researcher".into(),
                         model: MODEL_SPEC.into(),
                         messages: vec![Message::user("investigate".into())],
-                        spec: Some(crate::SubagentTaskSpec::default()),
+                        spec: Some(SubagentTaskSpec::default()),
                     },
                     subagent: None,
                     run_id: 0,
@@ -7924,5 +8085,304 @@ mod tests {
             wakes_deliver: true,
         }
         .holds_adoption(&queue, &latch)
+    }
+
+    mod selective_open {
+        use caudra_providers::{ContentBlock, HistoryItemKind, Message, Role};
+        use caudra_storage::StateDir;
+        use caudra_storage::id::ItemId;
+        use caudra_storage::sessions::{
+            PermissionMode, StoredSeenVersions, StoredSubagentTaskSpec,
+        };
+        use serde_json::json;
+        use tempfile::TempDir;
+
+        use crate::agent::History;
+        use crate::headless::test_support::{
+            CWD, MODEL_SPEC, load, permission_manager, session_id, store_in,
+        };
+        use crate::headless::{ForkRequest, fork_session};
+        use crate::session::anchor::HistoryAnchor;
+        use crate::tools::native::drawing;
+        use crate::{
+            AgentEvent, Envelope, StoredSession, SubagentTaskSpec, TextOutput, ToolOutput,
+        };
+
+        const UNREAD_TASK: &str = "unread-task";
+        const VERSION_CALL: &str = "version-call";
+        const MAIN_CALL: &str = "main-call";
+        const STRAY_CALL: &str = "stray-call";
+        const SHELL_TOOL: &str = "shell";
+        const RESEARCHER: &str = "researcher";
+        const ORIGINAL_ASK: &str = "investigate";
+        const CONTINUED_ASK: &str = "and then the logs";
+        const CALL_OUTPUT: &str = "done";
+        const KEPT_HISTORY: &str = "a task's new version must leave its stored history in place";
+        const BRANCH_CALL: &str = "branch-call";
+        const BRANCH_OUTPUT: &str = "what the earlier branch's call wrote";
+        const EARLIER_ASK: &str = "the branch a rewind left";
+        const LATER_ASK: &str = "the branch after the rewind";
+        const FORK_CARRIES_UNREAD: &str =
+            "a fork must carry the stored output of a call the open left unread";
+        const ARCHIVED_SHELL_CALL: &str = "archived-shell-call";
+        const ARCHIVED_DRAWING_CALL: &str = "archived-drawing-call";
+        const COMPACTION_SUMMARY: &str = "what the compaction kept";
+
+        fn output(text: &str) -> ToolOutput {
+            ToolOutput::Plain(TextOutput {
+                text: text.into(),
+                instructions: None,
+                state: None,
+                lua_provenance: None,
+            })
+        }
+
+        /// A record whose task `UNREAD_TASK` its conversation no longer reaches, beside a call
+        /// it does and an output nothing names.
+        fn saved_record(tmp: &TempDir) {
+            let mut session = StoredSession::new(MODEL_SPEC, CWD);
+            session.id = session_id();
+            let messages = vec![
+                Message::user(ORIGINAL_ASK.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(MAIN_CALL, SHELL_TOOL, json!({}))],
+                    ..Default::default()
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: MAIN_CALL.into(),
+                        content: CALL_OUTPUT.into(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                },
+            ];
+            for item in History::new(messages).into_items() {
+                session.push_message(item);
+            }
+            session.insert_tool_output(MAIN_CALL.into(), output(CALL_OUTPUT));
+            session.insert_tool_output(STRAY_CALL.into(), output(CALL_OUTPUT));
+            session.set_subagent_history(
+                UNREAD_TASK.into(),
+                History::new(vec![Message::user(ORIGINAL_ASK.into())]).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+        }
+
+        #[test]
+        fn opening_leaves_unreached_rows_unread() {
+            let tmp = TempDir::new().unwrap();
+            saved_record(&tmp);
+
+            let store = store_in(&tmp);
+
+            assert!(store.session.tool_outputs().contains_key(MAIN_CALL));
+            assert!(store.session.is_deferred_output(STRAY_CALL));
+            assert!(store.session.is_deferred_stream(UNREAD_TASK));
+        }
+
+        #[test]
+        fn a_new_version_of_an_unread_task_continues_its_stored_history() {
+            let tmp = TempDir::new().unwrap();
+            saved_record(&tmp);
+            let mut store = store_in(&tmp);
+
+            store
+                .record_event(&Envelope {
+                    event: AgentEvent::SubagentHistory {
+                        task_id: UNREAD_TASK.into(),
+                        parent_tool_use_id: VERSION_CALL.into(),
+                        root_tool_use_id: VERSION_CALL.into(),
+                        name: RESEARCHER.into(),
+                        model: MODEL_SPEC.into(),
+                        messages: vec![
+                            Message::user(ORIGINAL_ASK.into()),
+                            Message::user(CONTINUED_ASK.into()),
+                        ],
+                        spec: Some(SubagentTaskSpec::default()),
+                    },
+                    subagent: None,
+                    run_id: 0,
+                    task: None,
+                })
+                .unwrap();
+            store.save().unwrap();
+
+            let loaded = load(&tmp);
+            let original =
+                History::restored(loaded.subagent_messages()[UNREAD_TASK].to_vec()).unwrap();
+            let continued =
+                History::restored(loaded.subagent_messages()[VERSION_CALL].to_vec()).unwrap();
+            let texts = |history: &History| -> Vec<Option<String>> {
+                history
+                    .as_slice()
+                    .iter()
+                    .map(|message| message.user_text().map(str::to_owned))
+                    .collect()
+            };
+            assert_eq!(
+                texts(&original),
+                [Some(ORIGINAL_ASK.into())],
+                "{KEPT_HISTORY}"
+            );
+            assert_eq!(
+                texts(&continued),
+                [Some(ORIGINAL_ASK.into()), Some(CONTINUED_ASK.into())]
+            );
+        }
+
+        /// A record whose conversation a rewind took back to before its first prompt, leaving
+        /// the call `BRANCH_CALL` on the earlier branch, and the item holding that call's result.
+        fn rewound_record(tmp: &TempDir) -> ItemId {
+            let mut session = StoredSession::new(MODEL_SPEC, CWD);
+            session.id = session_id();
+            let earlier = History::new(vec![
+                Message::user(EARLIER_ASK.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(BRANCH_CALL, SHELL_TOOL, json!({}))],
+                    ..Default::default()
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: BRANCH_CALL.into(),
+                        content: BRANCH_OUTPUT.into(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                },
+            ])
+            .into_items();
+            let result = earlier
+                .iter()
+                .find(|item| matches!(item.kind, HistoryItemKind::ToolResult { .. }))
+                .unwrap()
+                .id;
+            let later = History::new(vec![Message::user(LATER_ASK.into())]).into_items();
+            session.meta.history_head = later.last().map(|item| item.id);
+            for item in earlier.into_iter().chain(later) {
+                session.push_message(item);
+            }
+            session.insert_tool_output(BRANCH_CALL.into(), output(BRANCH_OUTPUT));
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+            result
+        }
+
+        #[test]
+        fn a_fork_through_an_earlier_branch_carries_the_output_the_open_left_unread() {
+            let tmp = TempDir::new().unwrap();
+            let result = rewound_record(&tmp);
+            let dir = StateDir::from_path(tmp.path().to_path_buf());
+            let store = store_in(&tmp);
+            assert!(store.session.is_deferred_output(BRANCH_CALL));
+
+            let fork = fork_session(
+                &dir,
+                store.session.clone(),
+                ForkRequest {
+                    at: Some(HistoryAnchor::Item { item_id: result }),
+                    into: None,
+                    permission_mode: PermissionMode::Ask,
+                    running: None,
+                    mode: None,
+                    keeps_item_ids: false,
+                },
+            )
+            .unwrap()
+            .session;
+
+            let carried = fork
+                .tool_outputs()
+                .get(BRANCH_CALL)
+                .map(|carried| serde_json::to_value(carried.as_ref()).unwrap());
+            assert_eq!(
+                carried,
+                Some(serde_json::to_value(output(BRANCH_OUTPUT)).unwrap()),
+                "{FORK_CARRIES_UNREAD}"
+            );
+            assert!(fork.messages().iter().any(|item| matches!(
+                &item.kind,
+                HistoryItemKind::ToolResult { call_id, .. } if call_id == BRANCH_CALL
+            )));
+        }
+
+        fn call_and_result(call_id: &str, tool: &str) -> [Message; 2] {
+            [
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(call_id, tool, json!({}))],
+                    ..Default::default()
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: call_id.into(),
+                        content: CALL_OUTPUT.into(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                },
+            ]
+        }
+
+        /// A record whose compaction archived a `shell` call and a `drawing` call, and which
+        /// kept no file versions, as an older build's record.
+        fn compacted_record(tmp: &TempDir) {
+            let mut store = store_in(tmp);
+            let mut history = History::new(
+                [Message::user(ORIGINAL_ASK.into())]
+                    .into_iter()
+                    .chain(call_and_result(ARCHIVED_SHELL_CALL, SHELL_TOOL))
+                    .chain(call_and_result(ARCHIVED_DRAWING_CALL, drawing::NAME))
+                    .collect(),
+            );
+            store
+                .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+                .unwrap();
+            let replaced = history.item_head();
+            history.replace_superseding(vec![Message::user(COMPACTION_SUMMARY.into())], replaced);
+            store
+                .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+                .unwrap();
+            store.save().unwrap();
+            drop(store);
+
+            let mut session = load(tmp);
+            for call_id in [ARCHIVED_SHELL_CALL, ARCHIVED_DRAWING_CALL] {
+                session.insert_tool_output(call_id.into(), output(CALL_OUTPUT));
+            }
+            session.meta.sheet_seen = StoredSeenVersions::default();
+            session.meta.drawing_seen = StoredSeenVersions::default();
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+        }
+
+        #[test]
+        fn retracing_file_versions_reads_in_only_the_archived_calls_that_may_have_seen_a_file() {
+            let tmp = TempDir::new().unwrap();
+            compacted_record(&tmp);
+
+            let store = store_in(&tmp);
+
+            assert!(store.session.is_deferred_output(ARCHIVED_SHELL_CALL));
+            assert!(
+                store
+                    .session
+                    .tool_outputs()
+                    .contains_key(ARCHIVED_DRAWING_CALL)
+            );
+        }
     }
 }

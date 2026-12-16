@@ -1919,6 +1919,8 @@ fn retryable(error: &SessionError) -> bool {
         SessionError::AlreadyExists { .. }
             | SessionError::SessionInUse { .. }
             | SessionError::ConcurrentSessionWriter { .. }
+            | SessionError::DeferredRows { .. }
+            | SessionError::StaleUnreadRows { .. }
             | SessionError::UnsupportedSchemaVersion { .. }
             | SessionError::CorruptDatabaseValue { .. }
             | SessionError::LimitExceeded { .. }

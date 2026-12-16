@@ -2933,6 +2933,7 @@ impl<'h> Agent<'h> {
                 SpeculativeRuns::new(&ctx, self.mcp.clone()).with_recent(self.recent_calls.clone()),
             )
         });
+        self.call_ids.scanned().await;
         let mut stream_retry = mem::take(&mut self.stream_retry);
         let boundary = if self.num_turns == 0 {
             Boundary::NewRun

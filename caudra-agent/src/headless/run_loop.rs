@@ -408,7 +408,7 @@ pub(super) async fn spawn_prepared_session(
 
     let session_lease = Arc::clone(&params.session_lease);
     let subagent_history = store.subagent_history.clone();
-    let call_ids = SessionCallIds::stored(&store.session);
+    let call_ids = SessionCallIds::stored(&store.session, &store.dir);
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
