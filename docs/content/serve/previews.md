@@ -3,112 +3,283 @@ title: "Previews and artifacts"
 description: "Viewers for images, PDFs, HTML pages, workbooks, drawings, and media, and the Artifacts panel."
 ---
 
-Click an image thumbnail to open a lightbox. This works in the main chat, a subagent's conversation, and a side question. Zoom with the controls, the mouse wheel, or a pinch, and drag a zoomed image to pan. The arrow keys and image buttons move between images in the session. On a touch screen, drag an unzoomed image sideways to move between them. The image follows your finger, and the one beside it slides in. **Download** saves the image. **Copy image** appears when the browser supports image clipboard writes. Escape closes the viewer and returns focus to its thumbnail.
+Open media in [chat](#media-in-the-conversation), [Files](/docs/serve/files/), or [Artifacts](#artifacts) to preview it.
 
-Stored PDF attachments open in a PDF viewer with text selection, zoom, and download. The pages scroll in one column, and the page number follows the page that fills most of the view. The arrows, the page number, and the thumbnails go to a page. The thumbnail strip opens by itself for a PDF of more than one page when the viewer is at least 480 pixels tall and 640 pixels wide, so it stays closed on phones. After you open or close the strip, the viewer keeps your choice. The magnifier, or `Mod+F` while the viewer has focus, opens **Find in PDF**. It counts the matches and highlights them. Enter goes to the next match, Shift+Enter to the previous one, and Escape closes the bar. **Print current page** prints the page the page number shows. Large PDFs load byte ranges as needed and draw only the pages near the view. The composer can [attach a PDF](/docs/serve/composer/#composer) to a prompt. A PDF tab in **Files** can also keep [notes on its pages](/docs/serve/files/#pdf-notes).
+## Images
 
-CSV and TSV files open as tables with a fixed header and a row count. The preview reads at most 2 MiB and shows up to 10,000 data rows and 128 columns. The toolbar says when a preview reaches a limit. A quoted field stays in one cell, even when it contains separators or newlines. Markdown files use the chat renderer, with highlighted code, math, and sanitized diagrams. HTML in a Markdown file renders through GitHub's allow-list, which drops scripts, styles, frames, and event handlers. Headings get the same anchors as on GitHub, so a `#` link scrolls to its heading. An image with a relative path loads from the Markdown file's folder. A web image shows as a link until you load [remote content](#remote-content). In a workbench tab, a relative link opens the file it names in another tab. The outline button lists the headings, beside the preview on wide screens and in a popover on narrow ones. A Markdown preview shows the whole file, however long.
+Click an image thumbnail in the main chat, a subagent conversation, or a side question to open the viewer.
+
+| Control | Action |
+| --- | --- |
+| Zoom controls, mouse wheel, or pinch | Zoom. Drag a zoomed image to pan. |
+| Arrow keys or image buttons | Move between session images. On touch screens, drag an unzoomed image sideways to slide the next image into view. |
+| `Download`, `Copy image` | Save the image or copy it if the browser supports image clipboard writes. |
+| `Escape` | Close the viewer and return focus to the thumbnail. |
+
+## PDFs
+
+Open a stored [PDF attachment](/docs/serve/composer/#composer) to select text, zoom, or download. Pages scroll in one column. The page number follows the page that fills most of the view.
+
+| Control | Action |
+| --- | --- |
+| Arrows, page number, or thumbnails | Go to a page. For multiple pages the thumbnail strip opens automatically at 640 pixels wide and 480 pixels tall or larger. It starts closed on phones. The viewer remembers your choice. |
+| Magnifier or `Mod+F` with viewer focus | Open `Find in PDF` to highlight and count matches. |
+| `Enter`, `Shift+Enter`, `Escape` | Go to the next or previous match, or close the search bar. |
+| `Print current page` | Print the numbered page. |
+
+In `Files`, you can also [annotate PDF pages](/docs/serve/files/#pdf-notes).
+
+## Tables and Markdown
+
+CSV and TSV previews show a fixed header and row count. Quoted fields stay in one cell even with separators or newlines. A preview reads at most 2 MiB and shows up to 10,000 data rows and 128 columns, and the toolbar says when it reaches a limit.
+
+Markdown previews show the whole file with chat formatting, highlighted code, math, and sanitized diagrams.
+
+- The outline button lists headings beside a wide preview or in a popover on narrow screens. `#` links jump to GitHub-style heading anchors.
+- Relative images load from the Markdown file's folder. In a workbench tab, relative file links open another tab. Web images appear as links until you allow [remote content](#remote-content).
+- GitHub's HTML allow-list excludes scripts, styles, frames, and event handlers.
 
 ## HTML files
 
-An `.html` or `.htm` file in a worktree opens as a live page. Its scripts run, and the stylesheets, scripts, images, and fonts it names with relative paths load from the worktree. The page runs in a sandbox with an origin of its own, so it cannot read Caudra's storage or device token or call Caudra's API. Fetch, XHR, WebSocket, and form submissions are blocked, and windows the page opens stay in the sandbox. A link to a website opens in a new browser tab. A link to another HTML file in the worktree opens in the frame, and a link to any other worktree file opens that file in a workbench tab. A file or folder whose name starts with a dot, such as `.env` or `.git`, never loads, not even through a symlink. Files a page cannot use, such as JSON or text files, never load either.
+Worktree `.html` and `.htm` files open as live pages with scripts enabled. Preview only files you would open in your browser.
 
-The toolbar reloads the page and sets the frame's width to the pane or to 1280, 768, or 390 pixels. It also shows the page on the whole screen, opens it in a new browser tab, and downloads the file. A file an agent reads or writes shows the same page in its chat card and in **Artifacts**. On a phone, **Tap to interact** gives the card's frame touch input.
+The preview address grants access to the worktree's HTML, CSS, JavaScript, images, fonts, and media to anyone who can reach `caudra serve`. Access lasts until 15 minutes after closing the preview. Scripts can read the address and send it elsewhere by navigating their own frame. Even with [remote content](#remote-content) blocked, hostile scripts can contact servers through methods such as WebRTC.
 
-A page's scripts can read their own address, and they can move their own frame to another website, which can carry that address with it. A browser cannot stop a frame from navigating itself. Whoever has the address and can reach `caudra serve` can load the worktree's HTML, CSS, JavaScript, images, fonts, and media until the preview has been closed for 15 minutes. Blocking remote content also stops images and styles from the web, but a hostile script still has ways to reach a server, such as WebRTC. Preview an HTML file only when you would also open it in your browser.
+| Page action | Behavior |
+| --- | --- |
+| Load relative stylesheets, scripts, images, or fonts | Read from the worktree. Dot files and folders such as `.env` and `.git` stay blocked even through symlinks. Unsupported resources such as JSON and plain text also stay blocked. |
+| Follow a link | Websites open in a new browser tab, worktree HTML in the frame, and other worktree files in workbench tabs. |
+| Run scripts or open windows | The page and its windows stay in a sandbox isolated from Caudra storage, device token, and API. Fetch, XHR, WebSocket, and form submissions are blocked. |
+
+Use the toolbar to reload, fit the pane, set the frame to 1280, 768, or 390 pixels wide, enter fullscreen, open a browser tab, or download the file. Agent reads and writes also show the page in chat cards and `Artifacts`. On phones, use `Tap to interact` in the card.
 
 ## Remote content
 
-Previews block images, stylesheets, scripts, fonts, and frames from the web, as an email client does, because loading them tells those servers that you opened the file. A bar counts what the preview blocked and names the servers. **Load remote content** loads it for this view only. **Always for this file** loads it every time the file opens. Another HTML file that the page links to keeps its own choice, so its remote content stays blocked unless you chose **Always for this file** for that file. While remote content loads, a shield shows in the toolbar, and **Block again** blocks it and forgets the choice. The server that holds the worktree keeps each choice by the file's absolute path, outside the worktree, so a repository cannot allow its own remote content.
+Previews block web images, stylesheets, scripts, fonts, and frames by default because loading them tells remote servers you opened the file. The bar counts blocked items and names their servers.
 
-An HTML page loads remote content straight from the web, and its scripts still cannot use fetch, XHR, or WebSocket. A Markdown preview loads each web image through `caudra serve`, so the image's server sees `caudra serve` rather than your browser. The server connects to the image's server directly, without a configured proxy, and fetches only from public addresses. It accepts PNG, JPEG, GIF, WebP, AVIF, and other raster images up to 10 MiB each, never SVG, and gives each 10 seconds. If the server sits behind a proxy it cannot bypass, web images in Markdown do not load.
+| Control | Effect |
+| --- | --- |
+| `Load remote content` | Allow this view only. A toolbar shield indicates remote loading. |
+| `Always for this file` | Remember permission on the worktree's server by absolute path. Linked HTML files need their own permission. A repository cannot authorize itself. |
+| `Block again` | Block remote content and forget permission. |
 
-SVG files open in an isolated, script-free viewer with zoom, reload, and download. Inline styles and embedded stylesheets keep their colors and layout. Scripts and external resources stay blocked. **Source** in the tab bar shows the original text. Save SVG edits before previewing them. **Download** saves the original file. Audio and video play in place with seeking and download. Playback renews expired tickets and resumes at the same position. Stored media downloads up to 64 MiB, and a worktree file downloads at any size. Playback streams files of any size. An audio or video tab in **Files** can also keep [notes on stretches of the file](/docs/serve/files/#audio-and-video-notes).
+HTML loads directly from the web. Its scripts still cannot use fetch, XHR, or WebSocket.
+
+A Markdown preview loads each web image through `caudra serve`, so the image's server sees `caudra serve` rather than your browser. The server connects to the image's server directly, without a configured proxy, and fetches only from public addresses. If the server sits behind a proxy it cannot bypass, web images in Markdown do not load.
+
+The server accepts PNG, JPEG, GIF, WebP, AVIF, and other raster images up to 10 MiB each, never SVG, and gives each 10 seconds.
+
+## SVG, audio, and video
+
+SVG previews preserve inline styles and embedded stylesheets while blocking scripts and external resources. Zoom or reload in the isolated viewer. Edit the original text in `Source` and save before previewing. `Download` saves the original file.
+
+Play or seek through audio and video of any size in place. Playback resumes at the same position after access expires and renews. Downloads allow stored media up to 64 MiB and worktree files of any size. In `Files`, [annotate an interval](/docs/serve/files/#audio-and-video-notes).
 
 ## Workbooks
 
-`.xlsx` workbooks open in IronCalc, the engine the `code` tool's `sheet` module computes with, so formulas show the values the agent read. The tabs below the grid switch sheets. The arrow keys move the selection, and the bar above the grid shows the selected cell's formula or value. When you start editing a formula with F2, a double-click, or a click in that bar, the grid boxes each cell or range on the same sheet that it refers to in its own color. In a view you cannot edit, such as a stored version or a workbook on a phone, selecting a formula cell boxes them. The toolbar names the parts of the file that IronCalc leaves out, such as charts and pivot tables. A workbook over 8 MiB does not open. The server computes each workbook in a separate process that gets 30 seconds and 1 GiB of memory. A workbook that needs more does not open, and neither does one with a formula over Excel's limits of 8,192 characters and 64 nested levels. The error names the limit, unless the system ends the process first. A save can write a formula longer than it was in the file, as when it quotes a sheet name. When a save would write one past 8,192 characters, the workbook still opens and stays editable. A notice names that formula, and saves fail until you shorten it. A diff of a workbook shows no preview, and `.ods` files have no viewer.
+An `.xlsx` workbook opens in IronCalc, the engine the `code` tool's `sheet` module computes with, so formulas show the values the agent read. [Workbook diffs](/docs/serve/changes/#workbook-diffs) compare versions. `.ods` files have no viewer.
 
-A `sheet` call's card shows up to 20 rows and 8 columns from the top left of the sheet the call worked on, under the sheet's own column letters and row numbers. **Open in Artifacts** on the card opens the workbook as that call left it, and the viewer shows the card's cells until the workbook loads. A stored version opens while a session refers to it. Until the session saves the call, such as while the `code` snippet that made it still runs, the viewer reads the file instead, and only while the file still holds that version. **Retry** loads a workbook again after an error. When the call edited a workbook it had read before, the card lists the first three changes from that earlier version, and counts the rest. A `drawing` call that edited a drawing does the same. The lines are the change summary that **Summary** shows in a diff.
+| Control | Action |
+| --- | --- |
+| Tabs below the grid | Switch sheets. |
+| Arrow keys | Move the selection. The bar above the grid shows the cell's formula or value. |
+| `F2`, double-click, or click the formula bar | Edit a formula. Colored boxes identify referenced cells and ranges on this sheet. In read-only views, select the formula cell to see the boxes. |
 
-A workbook file in the worktree opens for editing in a **Files** tab, and in **Artifacts** while the panel follows the latest version of a workbook in the session's worktree. Edits save to the file a second after the last one, and the toolbar shows **Unsaved edits**, **Saving…**, or **Saved**. A prompt you send to any session while edits are unsaved waits for the save, and stays unsent if the save fails. A failed save shows **Not saved** with the reason, and **Retry** saves again. Leaving the page with unsaved edits asks first. When the file changes on disk and the view has no unsaved edits, the view reloads on the same sheet and cell. Its own saves do not reload it. If a `sheet` call in a session used the workbook before, that session's next turn starts with the cells you changed, as long as its rules let it read the workbook without asking. A turn starts with at most five such workbooks and says how many more changed, and a later turn reports those.
+The toolbar names the parts of the file that IronCalc leaves out, such as charts and pivot tables. A workbook past one of these limits does not open. The error names the limit, unless the system ends the computation first.
 
-If the file changes on disk before the view saves your edits, the view stops saving and keeps your edits. **Save as copy** writes them to a new file beside the original, under an unused name such as `budget (copy).xlsx`, which you can change. The view then shows the original as it is on disk, and **Open** in the confirmation opens the copy. **Reload** asks first, then replaces your edits with the file on disk.
+| Limit | Maximum |
+| --- | --- |
+| File size | 8 MiB |
+| Computation on the server | 30 seconds and 1 GiB of memory |
+| Formula (Excel's limits) | 8,192 characters and 64 nested levels |
 
-Closing the view first saves the edits it holds. If the file refuses them, or the save fails, the page says so and keeps them until it reloads. The file's next view then offers **Save as copy** and **Discard**, which asks first and leaves the file as it is.
+A save can write a formula longer than it was in the file, as when it quotes a sheet name. When a save would write one past 8,192 characters, the workbook still opens and stays editable. A notice names that formula, and saves fail until you shorten it.
 
-While an agent's `sheet` call writes the workbook, or the model is writing a `code` snippet that writes to it, the view saves the edits you entered, and the call waits up to 2 seconds for that save, so it works on them. The view turns read-only and drops any text you were still typing in a cell. Its toolbar says **Agent is editing**, and **Stop** stops that turn. Once the call ends, the view reloads and you can edit again. A workbook also stays read-only on a phone, and in an earlier version or the version a chat card opened, until **Show latest** returns to the newest one. A file with features that IronCalc leaves out, such as charts, tables, filters, or data validation, stays read-only too, because a save would drop them. A save also drops print and page settings, headers and footers, page breaks, tab colors, zoom, and outline grouping, but these leave the view editable. The toolbar says why the view is read-only.
+### Workbook and drawing cards
 
-The browser runs IronCalc on far less stack than the server does. A formula that nests deeper than 400 levels, counting each operator as one level and each function call as eight, would stop the browser's engine, and so would a `LAMBDA` that calls itself. A sum of more than about 400 terms nests that deep. A workbook with such formulas opens as a **Read-only copy**. Their cells hold the values the server computed, the copy leaves out such defined names and conditional formats, and a notice names up to five of them. Leaving out a defined name can change how another formula reads, so the server checks the copy again. If four checks still find such formulas, every cell of the copy holds its value and the copy has no formulas. A save from the viewer never overwrites that file. The copy offers no way to save, and the server refuses a save over the file. The `sheet` module still edits the file in full. The viewer also refuses such a formula when you type, paste, or name it, says why, and offers to copy it. If an engine stops anyway, only that view stops. Its toolbar says **Engine stopped**, edits it had not saved are lost, and **Reload** opens the file again on a new engine. For a week, a view of the version that stopped the engine shows **Open anyway** in place of the grid, so a reload of the page does not stop it again. A changed file opens as usual. A version that was open in a tab the browser froze or discarded in the background can also show **Open anyway** on your next visit. If the browser keeps the page from writing to its storage, the view says so, and a version that crashes the tab opens again without asking.
+A `sheet` card previews up to 20 rows and 8 columns from the top left of the affected sheet with its own row numbers and column letters. The preview stays visible while the workbook loads.
 
-**Changes**, beside the grid or below it in a narrow view, lists what one turn did to the workbook. It shows the latest turn of the open session that wrote the workbook. When that session never wrote it, the list shows the latest such turn among the other sessions this page has loaded. A stored version shows the turn of the call that left it, up to that call. The list names the session and when the turn ran, then shows each changed cell once, with what the turn found in it and what it left. Where a formula's value changed, the row also shows the value before and after. The list leaves out a cell the turn put back as it found it, and counts the cells whose formatting alone changed in one line per sheet. It names up to 200 cells and counts the rest. Select a row to select its cells in the grid.
+- `Open in Artifacts` on a `sheet` or `drawing` card opens the version the call read or wrote. A stored version opens while a session refers to it. Until the session saves the call, such as while the `code` snippet that made it still runs, the card and the viewer read the file instead, and only while the file still holds that version.
+- `Retry` reloads after an error.
+- If a call edits a file it read earlier, the card shows the first three changes and counts the rest. The lines match the diff's [Summary](/docs/serve/changes/#drawing-and-workbook-summaries).
 
-In a view of the file on disk, **Revert these changes** asks first, then writes back the version the turn started from, and the view reloads. If the file changes while the revert runs, Caudra writes nothing and says so. The button is unavailable on a phone, while the view has unsaved edits, while an agent call writes the workbook, and once the file no longer holds the version the turn left. It is also unavailable when the turn created the file, when something else changed the file between the turn's writes, or when the version the turn started from is over 8 MiB. The list says why below the button.
+### Save workbook and drawing edits
 
-**Add selection to** and a session's title, in the toolbar, adds the selected cells to that [session](/docs/serve/composer/#add-to-a-session) as text. The text names the file and the range, then lists each cell that holds anything with what is typed in it, and the value its format shows where that differs. Caudra quotes text from the file and tells the model to treat it as data. Past 400 cells or 8 KiB, the text counts the cells it left out and names the `sheet.read` call that reads them. Unsaved edits save first. If that save fails, Caudra adds nothing and says why. The button works on a phone too.
+A workbook in the worktree opens for editing in a `Files` tab, and in `Artifacts` while the panel follows the latest version of a workbook in the session's worktree. Workbook and [drawing](#drawings) edits save to the file one second after the last edit, and when you close the view. Opening and closing a drawing without editing writes nothing.
 
-In a **Files** tab, **Add note** puts a note on the selected cells. Notes save to a notes file beside the workbook, such as `budget.xlsx.caudra.json`, as [image notes](/docs/serve/files/#image-notes) do. Notes leave the workbook unchanged and need only a writable worktree, so a read-only view such as a phone's takes them too. Each note names its range, and **Select** selects that range in the grid. When the workbook changed after the notes were made, a line below them says so. **Add notes to** and a session's title adds the notes in words to that session. The agent sees notes only when you add them.
+```mermaid
+stateDiagram-v2
+  state "Unsaved edits" as Draft
+  state "Saving…" as Saving
+  state "Not saved" as Failed
+  Draft --> Saving : pause or close
+  Saving --> Saved : success
+  Saving --> Failed : error
+  Failed --> Saving : Retry
+  Saved --> Draft : edit again
+```
+
+The workbook toolbar shows save status and failure reasons. Choose `Retry` to save again. Prompts to any session wait for pending saves and remain unsent after a failed workbook save. Leaving the page with unsaved edits asks first.
+
+- A workbook changed elsewhere reloads at the same sheet and cell if you have no edits. Your own saves do not reload it.
+- If another program changes the file on disk before the view saves your edits, the view stops saving and keeps them. `Save as copy` writes them to a new file beside the original, under an unused name such as `budget (copy).xlsx`, which you can change. The view then shows the original as it is on disk, and `Open` in the confirmation opens the copy. `Reload` asks first, then replaces your edits with the file on disk.
+- If the file refuses the edits on close, or the save fails, the page says so and keeps them until the page reloads. The file's next view then offers `Save as copy` and `Discard`, which asks first and leaves the file as it is.
+
+### When an agent edits a workbook or drawing
+
+`Agent is editing` makes the view read-only while the agent writes a `code` snippet that edits the file or a `sheet` or `drawing` call writes it. `Stop` ends that turn.
+
+- The view saves the edits you entered first, so the call works on them. A workbook view drops any text you were still typing in a cell. Once the call ends, the workbook reloads and you can edit again.
+- The drawing editor merges each version such a call writes, once, and shows what the agent added, changed, or removed while keeping the edits you made since. Undo and redo skip the agent's changes. The editor saves after a merge only when you had unsaved edits. When the file later goes back to a version the editor already merged, or to one an agent wrote before you opened the drawing, the editor treats it as another program's change.
+- If the new drawing cannot open, the editor closes with a reason and retains [unsaved edits](#save-workbook-and-drawing-edits).
+
+After a session uses `sheet` or `drawing` on a file, its next turn receives your changed cells or added, changed, and removed elements if permission rules allow reading without asking. A turn starts with at most five such workbooks and says how many more changed, and a later turn reports those.
+
+### Read-only workbooks
+
+The toolbar explains why you cannot edit a workbook.
+
+| Reason | Details |
+| --- | --- |
+| A phone, an earlier version, or the version a chat card opened | `Show latest` returns to the newest version. A phone view stays read-only. |
+| Features that IronCalc leaves out, such as charts, tables, filters, or data validation | A save would drop them. A save also drops print and page settings, headers and footers, page breaks, tab colors, zoom, and outline grouping, but these leave the view editable. |
+| `Read-only copy` | A formula nests deeper than 400 levels, counting each operator as one level and each function call as eight, or a `LAMBDA` calls itself. A sum of more than about 400 terms nests that deep. The copy offers no way to save, and the server refuses a save over the file. The `sheet` module still edits the file in full. |
+
+In a read-only copy, the cells of such formulas hold the values the server computed, the copy leaves out such defined names and conditional formats, and a notice names up to five of them. When the copy still holds such formulas after that, every cell holds its value and the copy has no formulas. When you type, paste, or name such a formula, the viewer refuses it, says why, and offers to copy it.
+
+If the engine stops anyway, only that view stops. Its toolbar says `Engine stopped`, edits it had not saved are lost, and `Reload` opens the file again on a new engine.
+
+- For a week, a view of the version that stopped the engine shows `Open anyway` in place of the grid, so a page reload does not stop it again. A changed file opens as usual. A version that was open in a tab the browser froze or discarded in the background can also show `Open anyway`.
+- If the browser keeps the page from writing to its storage, the view says so, and a version that crashes the tab opens again without asking.
+
+### Review and revert workbook changes
+
+`Changes` beside the grid or below it in narrow views lists one turn's edits with the session and time.
+
+| Version | Turn shown |
+| --- | --- |
+| Current file | Latest write by the open session. If none, the most recent write among other sessions loaded on this page. |
+| Stored version | The turn up to the call that produced this version. |
+
+Each changed cell appears once, with what the turn found in it and what it left, and the value before and after where a formula's value changed. The list leaves out a cell the turn put back as it found it, and counts the cells whose formatting alone changed in one line per sheet. It names up to 200 cells and counts the rest. Select a row to select its cells in the grid.
+
+In a view of the file on disk, `Revert these changes` asks first, then writes back the version the turn started from, and the view reloads. If the file changes while the revert runs, Caudra writes nothing and says so. The button is unavailable in these cases, and the list says why below it:
+
+- You are on a phone, edits remain unsaved, or an agent is writing the file.
+- The file no longer holds the version the turn left, or something else changed the file between the turn's writes.
+- The turn created the file, or the version the turn started from is over 8 MiB.
+
+### Send workbook cells and notes
+
+Choose `Add selection to` with a [session title](/docs/serve/composer/#add-to-a-session) in the toolbar, including on phones. Edits save first. A failed save prevents adding cells and explains why.
+
+- The text names the file and range, then lists each nonempty cell's input and any different displayed value. Caudra quotes text from the file and tells the model to treat it as data. Past 400 cells or 8 KiB, the text counts the cells it left out and names the `sheet.read` call that reads them.
+- In `Files`, choose `Add note` for selected cells. Like [image notes](/docs/serve/files/#image-notes), notes save to a notes file beside the workbook, such as `budget.xlsx.caudra.json`. They leave the workbook unchanged and need only a writable worktree, so a read-only view such as a phone's takes them too.
+- Each note names its range, and `Select` selects that range in the grid. When the workbook changed after the notes were made, a line below them says so. `Add notes to` with a session title adds the notes in words to that session. The agent sees notes only when you add them.
 
 ## Drawings
 
-The agent creates and edits Excalidraw `.excalidraw` drawings through the `code` tool's `drawing` module. Each `drawing` call in a session stores the version of the file it read or wrote. If you then change the drawing in Excalidraw or another editor, the session's next turn starts with the elements you added, changed, or removed. The session sees these changes only when its rules let it read the drawing without asking.
+A worktree `.excalidraw` file opens in Excalidraw in a `Files` tab. The agent creates and edits drawings through the `code` tool's `drawing` module. See [saving edits](#save-workbook-and-drawing-edits) and [agent edits](#when-an-agent-edits-a-workbook-or-drawing).
 
-A drawing file from the worktree opens in Excalidraw in a **Files** tab. A stored version in **Artifacts**, a read-only drawing, a drawing on a phone, and a drawing whose tab has unsaved text edits open as a picture with zoom controls instead. The picture draws text in Excalidraw's own fonts, which Caudra serves itself, so a drawing never loads anything from another site. Chinese, Japanese, and Korean text uses the system's fonts. **Source** in the tab bar shows the file's text. Save edits to the text before you view them as a picture. A `drawing` call's card shows a picture of the version the call read or wrote, framed on the area its `cameraUpdate` named, if it named one. **Open in Artifacts** on the card opens that version. As with a workbook, until the session saves the call, the card and the viewer read the file instead, and only while the file still holds that version. **Retry** on the card or in the viewer reads the drawing again after an error. While the model is still writing a `code` snippet, its card shows a greyed picture of the elements each `drawing.add` or `drawing.create` call would add, from the elements written in full so far. The picture shows only elements written out as plain values: a call that builds them with variables, functions, or spreads shows none. It goes away once the snippet runs or is cancelled, and nothing is in the file until then. The phone app opens a drawing as text.
+| View | What opens |
+| --- | --- |
+| Stored version in `Artifacts`, read-only file, web UI on a phone, or tab with unsaved text edits | A picture with zoom controls. Text draws in Excalidraw's own fonts, which Caudra serves itself, so a drawing never loads anything from another site. Chinese, Japanese, and Korean text uses the system's fonts. |
+| `Source` or phone app | Drawing text. Save text edits to see them in the picture. |
+| `drawing` call card | A picture of the [call's version](#workbook-and-drawing-cards), framed by `cameraUpdate` if supplied. `Retry` works on the card or in the viewer. |
+| While the model writes `drawing.add` or `drawing.create` | A gray preview of complete elements written as plain values. Variables, functions, and spreads prevent the preview. Running or canceling clears it. No changes reach the file before execution. |
 
-The editor leaves out what would open, export, or share a drawing, the library, web embeds, Mermaid, and AI tools. Links in the drawing open in a new tab, and links to the docs open in the **Docs** panel. A link the page may not open, such as one to Caudra's own API, opens nothing. You can add PNG, JPEG, GIF, and WebP images with the image tool, by pasting them, or by dropping image files. The editor takes a file only when its bytes are an image of the type it claims, whatever its name. Excalidraw shrinks an image file to 1,440 pixels on its longest side when it can, and refuses one over 4 MiB. An image pasted with Excalidraw elements goes in at its own size, and the editor refuses it over 4 MiB, without its file, or when its file is a link rather than the image itself. The editor also leaves out an image that would keep the drawing from opening as a picture, because you could then no longer edit it here. A notice says why: the drawing would be too heavy to show, or the image cannot be read. Images save into the drawing file, so the file still opens in Excalidraw and Obsidian. The editor refuses a drop of anything other than image files. A PNG that holds a whole Excalidraw drawing goes in as an image and never replaces the drawing you are editing. It also refuses a paste of web embeds, AI frames, or HTML with images from the web. Plain text and spreadsheets paste as Excalidraw pastes them.
+The editor omits open, export, share, library, web embeds, Mermaid, and AI tools. Links open in a new tab, and links to the docs open in the `Docs` panel. A link the page may not open, such as one to Caudra's own API, opens nothing.
 
-Edits save to the file a second after the last one, as a workbook's do, and opening and closing the editor without editing writes nothing. A prompt you send to any session waits for the save, and leaving the page with unsaved edits asks first. If another program changes the file on disk before the editor saves your edits, the editor stops saving and keeps them, and offers **Save as copy** and **Reload** as a workbook's view does. Closing the drawing's tab saves the edits the editor holds, and a prompt you send waits for that save. An image still on its way in when you close the tab does not go into the file. If the file refuses the edits, the page keeps them until it reloads, and the drawing's next view offers **Save as copy** and **Discard**.
+### Add images to a drawing
 
-While an agent's `drawing` call writes the drawing open in the editor, or the model is writing a `code` snippet that writes to it, the editor saves the edits it holds, and the call waits up to 2 seconds for that save, so it works on them. The editor turns view-only. Its toolbar says **Agent is editing**, and **Stop** stops that turn. You can edit again once the call ends. The editor merges each version such a call writes, once. When the file later goes back to a version the editor already merged, or to one an agent wrote before you opened the drawing, the editor treats it as another program's change. A change that appears while a turn runs waits up to 5 seconds for the agent's call to claim it. The merge shows what the agent added, changed, or removed, and keeps the edits you made since. Undo and redo skip the agent's changes. The editor saves after a merge only when you had unsaved edits. If the agent's version no longer opens in the editor, the editor closes, says why, and keeps your unsaved edits as it does when another program changes the file.
+Use the image tool, paste, or drop PNG, JPEG, GIF, or WebP files. The contents must match the claimed type regardless of filename. Images save inside the drawing for Excalidraw and Obsidian.
 
-**Add to** and a session's title in a drawing's toolbar, or **Add to session** in its tab's menu, adds a PNG picture of the drawing and a note that names its file to that [session](/docs/serve/composer/#add-to-a-session), so the agent can read and edit it with the `drawing` module. **Add selection**, in the toolbar and in the context menu of selected shapes, adds a picture of only those shapes and a note that lists each shape's id, type, position, size, and label, up to 200 shapes and 8 KiB. The agent can pass those ids to `drawing.update` and `drawing.delete`. The note quotes labels as data from the drawing, not instructions. Both save the editor's edits first, and draw the picture as **Artifacts** does.
+- Excalidraw shrinks files to 1,440 pixels on the longest side when possible and refuses images over 4 MiB. Images pasted with elements keep their size and must include the actual file under the same limit, not a link.
+- A notice explains skipped images that cannot load or would make the drawing too large to preview. Closing the tab before an image finishes adding leaves it out.
+- Drops accept image files only. A PNG containing an Excalidraw drawing adds an image without replacing the open drawing.
+- Plain text and spreadsheets paste as in Excalidraw. Web embeds, AI frames, and HTML containing web images cannot paste.
 
-**Present** in the toolbar of a drawing with at least one frame shows each frame as a slide over the whole page, in the editor, a picture, a stored version in **Artifacts**, and on a phone. Frames whose names start with a number, such as `1 Intro` or `2. Goals`, come first in that number's order. The rest follow from top to bottom, then left to right. The order lives in the names, so the file stays as excalidraw.com and Obsidian read it. A slide shows only its frame, cut at the frame's edge, with the shapes the frame holds and the shapes in no frame that overlap it. A shape another frame holds stops at that frame's edge, so it never shows on this slide. Each slide is checked against the [picture limits](/docs/serve/previews/) on its own, so a deck too large to draw whole still presents, and a slide over the limits says why in place of its picture. [Presentations](/docs/presentations/) describes Present's keys, steps, speaker notes, the presenter view, and ink. **Add slide** adds a picture of the slide and a note that names the frame and each shape the slide shows by id, as **Add selection** does.
+### Send a drawing to a session
 
-**Export** beside **Present**, and in Present's top bar, downloads the deck as a PDF, a handout with notes, or PNGs, as [Export](/docs/presentations/#export) describes. The server prints the deck in a hidden tab of the project's browser, and without one the PDF items open your browser's print dialog. The agent writes the same files with `drawing.export`, and `drawing.render` saves PNGs of slides for it to look at.
+Drawing actions save edits first and attach a PNG as [Artifacts](#artifacts) does.
 
-The toolbar says when a drawing is read-only and why. A stored version is read-only, and so is a file that the `drawing` module refuses to edit, such as one with arrow bindings from another Excalidraw version. Web embeds draw as empty boxes, and their pages never load. AI frames draw as plain frames. The picture also draws an image as an empty box in these cases:
+| Control | Attachment |
+| --- | --- |
+| `Add to` with a session title in the toolbar or `Add to session` in the tab menu | The drawing and a note naming the file so the agent can read and edit it |
+| `Add selection` in the toolbar or selected shapes' context menu | Only the selected shapes, with IDs, types, positions, sizes, and labels up to 200 shapes and 8 KiB. Labels are quoted as data. The agent can use IDs with `drawing.update` and `drawing.delete`. |
+| `Add slide` | The slide and a note naming the frame and visible shapes by ID as for `Add selection` |
 
-- The file does not hold the image itself.
-- The image is not a whole PNG, JPEG, GIF, or WebP file, or the browser fails to decode or load it.
-- The image is over 16 megapixels. A GIF, or an animated PNG or WebP, counts as large as its frames reach.
-- The image would bring the drawing's images over 32 megapixels together.
+### Present and export slides
 
-An animated image shows its first frame. The picture cuts a frame's name short when the name is wider than the frame. The toolbar names what shows as empty boxes or plain frames, and the frames whose names the picture cuts short. The card names them along the bottom of its picture. A drawing with any of these is read-only.
+Choose `Present` for a drawing with at least one frame to fill the page with one frame per slide. This works in the editor, pictures, stored versions, and on phones. See [Presentations](/docs/presentations/) for keys, steps, speaker notes, presenter view, and ink.
 
-A file that cannot draw whole shows as text, up to its first 2 MiB, with the reason. Its card shows the reason in place of a picture. A file cannot draw whole in these cases:
+- Numbered names such as `1 Intro` and `2. Goals` come first in numeric order. Other frames follow top to bottom, then left to right. Naming frames preserves Excalidraw and Obsidian compatibility.
+- Slides clip at the frame edge. They include shapes in that frame and overlapping unframed shapes, excluding other frames' shapes.
+- [Picture limits](#drawing-picture-limits) apply per slide. You can present a deck too large for one picture. Oversized slides show the reason instead.
 
-- It is not an Excalidraw drawing.
-- The `drawing` module refuses it, because it starts with a byte order mark or nests lists and objects more than 127 levels deep.
-- It holds a lone surrogate escape, such as `\ud800` without its pair, or a number too large for a 64-bit float, such as `1e309`. The `drawing` module refuses these too.
-- It uses `$serde_json::private::RawValue` as an object key, written plainly or with escapes.
-- It has over 20,000 elements, or element types that Caudra's Excalidraw version does not know.
-- An element is past the viewer's limits, such as a position beyond ±100,000, a text over 64 KiB, or a fractional `index` over 300 characters.
-- A field has the wrong type or is out of range, such as an `opacity` over 100 or an unknown arrowhead.
-- Caudra's Excalidraw version would leave out an element or would not draw it as the file describes it, such as a second label in one shape, a label linked to its shape in one direction only, a shape that lists its label twice among its bound elements and first as an arrow, or a `scale` other than `[1, 1]` on an element other than an image.
-- A text, a frame's name, or an embed's link stacks more than 4 combining marks on one letter, such as several accents on an `a`, which would draw past the edge of the picture. Accented Latin, Vietnamese, Hebrew, Arabic, Thai, Devanagari, and Tibetan text opens. An embed's link counts the marks it draws once Excalidraw reads it, so character references such as `&#769;` count as the marks they write, and control characters between marks do not split them.
-- Caudra's Excalidraw version fails to draw it, even in part.
-- Caudra estimates that it takes too long to draw. The reason names what costs the most, such as fill patterns or text. The number of elements alone does not decide it. A test diagram of 5,000 elements, labelled shapes and bound arrows, is under the limit, whether Excalidraw saved it indented or a program wrote it on one line. The same diagram grown to 6,000 elements is over it. About 4,700 rounded boxes spread far apart are also over it, though they would draw in time. A diagram with 1,000 labels of up to 20 Chinese or Japanese characters is under the limit when the labels reuse common characters. When no two of their characters are the same, a diagram opens with at most 503 such labels. One freehand stroke whose ends meet is over the limit past about 7,000 points, because Excalidraw simplifies such a stroke in time that grows with the square of how many points it has. A filled freehand stroke or rounded line whose ends meet costs more when it crosses itself, as a spiral does. Large hand-drawn shapes with a hachure, cross-hatch, or zigzag fill may show as text even when they would draw in time, because Caudra estimates such fills for the slowest shape. A hachure-filled shape 800 units across, with a point every 2 units along its outline, opens on its own. About 8 such shapes 300 units across open together, and 9 show as text. A line or arrow that spirals out over 1,000 points, turning 120 degrees at each, is over the limit, sharp or rounded. Dense or very wide lines and arrows may show as text even when they would draw in time, because Caudra prices every point of a line or arrow for the slowest way Excalidraw may draw it, whatever its shape: the stroke's width and the roughness each add to the cost of every point. One sharp line of 10,000 points a twentieth of a unit apart, scribbled in a square 2 units wide, opens with a stroke 1 wide at roughness 0. It shows as text with a stroke 4 wide, where it takes about 2 seconds to draw, and at roughness 2. Each rectangle, diamond, and ellipse also costs a little for its stroke's width and roughness. An elbow arrow costs more the more points it has, and far more past a few dozen points, because Excalidraw simplifies the points it samples on the arrow's corners in time that can grow with the square of their count. A diagram of 1,500 boxes joined by elbow arrows of 4 points opens. Rounded rectangles and diamonds tens of thousands of units across, ellipses whose stroke is a pixel wide or more in the picture, ellipses with a solid fill, and sticky notes stacked on one another also cost more, so a drawing full of them may show as text even when it would draw in time. A web embed counts the fill Excalidraw paints in its box, even when its background is transparent. Text with 10,500 different characters that Caudra's fonts lack, such as Chinese or Japanese ones, is over it on its own.
+Use `Export` beside `Present` or in the presentation's top bar for [PDFs, handouts with notes, or PNGs](/docs/presentations/#export). Without a project browser, PDF options open your browser's print dialog. The agent can use `drawing.export` for the same files or `drawing.render` for slide PNGs to inspect.
 
-When an element is at fault, the reason names it. A drawing over 16 MiB does not open. The limit counts the file as saved, indentation included.
+### Drawing picture limits
+
+The toolbar says when a drawing is read-only and why. A stored version is read-only, and so is a file that the `drawing` module refuses to edit, such as one with arrow bindings from another Excalidraw version. The picture draws some parts as empty boxes, plain frames, or shortened names. The toolbar names them, the card names them along the bottom of its picture, and a drawing with any of them is read-only.
+
+| Picture | Cause |
+| --- | --- |
+| Empty embed | Web embeds never load their pages. |
+| Empty image | The file does not hold the image itself, the image is not a whole PNG, JPEG, GIF, or WebP file, or the browser fails to decode or load it. |
+| Empty oversized image | The image is over 16 megapixels, or would bring the drawing's images over 32 megapixels together. A GIF, or an animated PNG or WebP, counts as large as its frames reach. |
+| Plain frame | AI frame |
+| Shortened name | A frame's name is wider than the frame. |
+
+An animated image shows its first frame. A drawing over 16 MiB does not open, and the limit counts the file as saved, indentation included. A file that cannot draw whole shows as text, up to its first 2 MiB, with the reason, and its card shows the reason in place of a picture. When an element is at fault, the reason names it.
+
+| Area | Shows as text when |
+| --- | --- |
+| File | It is not an Excalidraw drawing. The `drawing` module refuses it because it starts with a byte order mark, nests lists and objects more than 127 levels deep, holds a lone surrogate escape such as `\ud800` without its pair, or holds a number too large for a 64-bit float such as `1e309`. It uses `$serde_json::private::RawValue` as an object key, written plainly or with escapes. |
+| Elements | It has over 20,000 elements, or element types that Caudra's Excalidraw version does not know. An element is past the viewer's limits, such as a position beyond ±100,000, a text over 64 KiB, or a fractional `index` over 300 characters. A field has the wrong type or is out of range, such as an `opacity` over 100 or an unknown arrowhead. |
+| Labels and scale | Caudra's Excalidraw version would leave out an element or draw it differently from the file: a second label in one shape, a label linked to its shape in one direction only, a shape that lists its label twice among its bound elements and first as an arrow, or a `scale` other than `[1, 1]` on an element other than an image. Caudra's Excalidraw version fails to draw it, even in part. |
+| Combining marks | A text, a frame's name, or an embed's link stacks more than 4 combining marks on one letter. Accented Latin, Vietnamese, Hebrew, Arabic, Thai, Devanagari, and Tibetan text opens. In an embed's link, character references such as `&#769;` count as the marks they write, and control characters between marks do not split them. |
+| Drawing time | Caudra estimates that it takes too long to draw. The reason names what costs the most, such as fill patterns or text. |
+
+The number of elements alone does not decide drawing time. As a guide, a diagram of 5,000 labelled shapes joined by bound arrows opens, and the same diagram grown to 6,000 elements does not. The cost rises with hachure, cross-hatch, and zigzag fills on large hand-drawn shapes, dense or wide lines and their roughness, freehand strokes whose ends meet or that cross themselves, elbow arrows past a few dozen points, very large rounded rectangles and diamonds, ellipses with a visible stroke or a solid fill, stacked sticky notes, web embeds, and text with many different characters that Caudra's fonts lack.
 
 ## Media in the conversation
 
-Files and conversation media rows use the same viewers. Conversation rows include previewable files that an agent reads or writes. A file-backed row reads the current file in the session's worktree, so it shows the latest version rather than the version from when the agent read or wrote it.
+Conversation rows use the same viewers as `Files` and include previewable files the agent reads or writes. A row for a file shows the file as it is now in the session's worktree, not the version the agent read or wrote. Media no longer referenced by the session says `No longer available`.
 
-HTML results run inline when their rows are near the viewport. Drag the frame's bottom-right corner to resize it. The toolbar reloads the page, shows its source, copies a link, or opens it in **Artifacts** or a new tab. **Enter fullscreen** shows the page on the whole screen, and Escape or **Exit fullscreen** leaves it. Each frame load requests a fresh, single-use ticket. Scrolling far away unloads the frame. On a phone, **Tap to interact** gives the frame touch input, and **Scroll chat** returns it to the conversation. Viewers fill the screen on phones. Media that the session no longer references shows **No longer available**.
+HTML results run inline near the visible part of chat and unload when you scroll far away.
+
+| Control | Action |
+| --- | --- |
+| Bottom-right corner | Drag to resize the frame. |
+| Toolbar | Reload, view source, copy a link, or open in `Artifacts` or a new tab. |
+| `Enter fullscreen` | Fill the screen. Use `Escape` or `Exit fullscreen` to leave. |
+| `Tap to interact`, `Scroll chat` | On phones, direct touch input to the frame or back to chat. Viewers fill the screen. |
 
 ## Artifacts
 
-The **Artifacts** panel collects the pages, images, and other media the conversation showed, and the previewable project files an agent read or wrote. It opens on the artifact that changed last. The **Artifacts** button in its toolbar lists them all, the one changed last first. When `render.html` renders a page under a title it used before, the page becomes a new version of the earlier one. An untitled page stands alone. The versions that `sheet` calls store of one workbook are versions of one artifact, and so are the versions that `drawing` calls store of one drawing. A page, workbook, or drawing with several versions gets a **Version** menu. The panel follows the latest version. **Open in Artifacts** on a chat card opens the version that card shows, and **Show latest** returns to the newest one. A project file has one version: the file as it is now.
+`Artifacts` collects conversation media and previewable project files the agent read or wrote. The panel opens on the last changed artifact. The toolbar's `Artifacts` button lists all items, newest change first.
 
-**Download** saves the artifact. **Save to project** copies a page, an image, an SVG, a PDF, a drawing, or an audio or video file into the session's worktree at a path you pick, up to 16 MiB for a drawing and 8 MiB for anything else, and creates any missing folders. If a file is already there, it asks before replacing it. **Add to** and a session's title adds an image, or the text of a page, an SVG, a table, or a Markdown file, to that [session](/docs/serve/composer/#add-to-a-session). The picker suggests the session whose chat showed the artifact, marked **Made this**. For a workbook, it adds the cells the call's card shows, as tab-separated text. For a drawing, it adds a PNG picture in light colors. The picture is at most 1,568 pixels on its longest side, the size the agent reads images at, and never larger than the drawing itself. While the picture is over 5 MiB, Caudra draws it smaller. When the picture shows something as an empty box or a plain frame, or cuts a frame's name short, the attachment includes a note that tells the model so. The notice and the attachment's tooltip show you the same note.
+| Control | Action |
+| --- | --- |
+| `Version` | Choose among `render.html` pages sharing a title, `sheet` versions of one workbook, or `drawing` versions of one drawing. Untitled pages stand alone. Project files show only their current contents. |
+| `Open in Artifacts` on a chat card | Open the card's version. `Show latest` returns to following the newest version, the default. |
+| `Download` | Save the artifact. |
+| `Save to project` | Choose a worktree path for a page, image, SVG, PDF, drawing, audio, or video. Missing folders are created. If a file is already there, Caudra asks before replacing it. The limit is 16 MiB for drawings and 8 MiB otherwise. |
+| `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) | Add an image, the text of a page, SVG, table, or Markdown file, or workbook card cells as tab-separated text. The picker suggests the session whose chat showed the artifact, marked `Made this`. |
 
-A tool call that shows a new artifact during a turn opens the panel beside the chat. It stays closed on a phone, while another panel is open, and for the rest of a turn in which you closed it. It does not switch the shown artifact while the keyboard focus is in the panel, while a dialog is open, or after you picked a version. Loading or replaying a session opens nothing. To turn this off in a browser, clear **Open new artifacts beside the chat** in **Settings**.
+A drawing attaches as a PNG in light colors, at most 1,568 pixels on its longest side and never larger than the drawing itself. While the picture is over 5 MiB, Caudra draws it smaller. A notice, attachment tooltip, and note to the model identify empty boxes, plain frames, and shortened frame names.
+
+### Open new artifacts automatically
+
+A new artifact from a tool call during a turn opens `Artifacts` beside chat. Clear `Open new artifacts beside the chat` in `Settings` to disable this in the current browser.
+
+- The panel stays closed on phones, while another panel is open, and for the rest of a turn after you close it. Loading or replaying a session opens nothing.
+- The displayed artifact stays put while the panel has keyboard focus, a dialog is open, or you have selected a version.
 
 ## Theme and size messages
 
-Render authors can follow the app's theme by listening for a message from `parent` with this shape:
+A render can follow the app theme by listening for this message from `parent` on frame load and theme changes:
 
 ```javascript
 {
@@ -123,14 +294,30 @@ Render authors can follow the app's theme by listening for a message from `paren
 }
 ```
 
-The app sends this message when the frame loads and when the theme changes. It contains only theme data. Check `event.source === parent`, `event.data.type === "caudra:theme"`, and `event.data.version === 1`. The color values are CSS colors. A render can set `--background`, `--foreground`, and the other named variables on its root element, then use them in its styles. The frame has an opaque origin, so the app posts the message with `"*"` as the target origin.
+Check `event.source === parent`, `event.data.type === "caudra:theme"`, and `event.data.version === 1`. The message contains only theme data, and the color values are CSS colors. A render can set `--background`, `--foreground`, and the other named variables on its root element, then use them in its styles. The frame has an opaque origin, so the app posts the message with `"*"` as the target origin.
 
-To fit its content, a render can call `parent.postMessage({type: "caudra:height", version: 1, height: 420}, "*")` on load and after content changes, for example from a `ResizeObserver` on its content wrapper. Send the content height in CSS pixels, without a minimum height based on the viewport. The app accepts only this exact shape, and only from that frame's window and opaque origin. It clamps finite positive heights to between 200 and 1200 pixels, and limits the displayed frame to 80% of the viewport height. A render that sends nothing stays at 360 pixels. Dragging the resize handle overrides automatic sizing until the frame reloads. The server injects no theme or resize script into a render.
+For automatic height, call `parent.postMessage({type: "caudra:height", version: 1, height: 420}, "*")` on load and after content changes, for example from a `ResizeObserver` on the content wrapper. Send the content height in CSS pixels, without a minimum height based on the viewport. The server injects no theme or resize script into a render.
+
+| Height setting | Result |
+| --- | --- |
+| No message | The frame stays at 360 pixels. |
+| A `caudra:height` message | The app accepts only this exact shape, and only from that frame's window and opaque origin. It clamps a finite positive height to between 200 and 1200 pixels, and limits the displayed frame to 80% of the viewport height. |
+| Drag the resize handle | Overrides automatic sizing until the frame reloads. |
 
 ## The render module
 
-The `render` module of the `code` tool publishes HTML for charts, diagrams, mockups, and wide tables. It requires a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`. The module becomes unavailable when no capable client remains. The TUI card shows the title, byte count, and a link to a local sandboxed preview.
+The `code` tool's `render` module publishes HTML for charts, diagrams, mockups, and wide tables. It requires a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`, and becomes unavailable when no such client remains.
 
-The agent calls `await render.html(html, { title })`. HTML is limited to 2 MiB. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored page, and `url` is `/api/n/self/media/<sha256>`. Pages allow scripts inside a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked. Do not include secrets in a page.
+1. Call `await render.html(html, { title })` with up to 2 MiB of HTML. Keep secrets out of the page. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored page, and `url` is `/api/n/self/media/<sha256>`.
+2. In the TUI, the card shows the title, the byte count, and a link to a local sandboxed preview.
+3. To check how the page looks before replying, call `await render.screenshot({ media })` with the `media.sha256` from `render.html`, or pass `html` for a draft. A screenshot needs a running `caudra serve` and an installed browser for the [built-in browser](/docs/serve/browser/).
 
-To check how a page looks before replying, the agent calls `await render.screenshot({ media })` with the `media.sha256` from `render.html`, or passes `html` for a draft. The server draws the page in a hidden tab of the project's [built-in browser](/docs/serve/browser/), with the same sandbox, content policy, and theme message as the web UI frame. The tab refuses any other navigation. The PNG goes to the scratch directory, and the result contains its `path`, `width`, and `height`. `width` and `height` set the viewport, 800 by 600 pixels by default and at most 2048 each. `full_page: true` captures up to 4096 pixels of the page's height. `theme` is `light` or `dark`. The tab does not appear in the web UI. A screenshot needs a running `caudra serve` and an installed browser.
+Pages run scripts in a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked.
+
+The server draws a screenshot in a hidden tab of the project's built-in browser, with the same sandbox, content policy, and theme message as the web UI frame. The tab refuses any other navigation and never appears in the web UI. The result gives `path`, `width`, and `height` for a PNG in the scratch directory.
+
+| Option | Value |
+| --- | --- |
+| `width`, `height` | Viewport defaults to 800 by 600 pixels, maximum 2048 each |
+| `full_page: true` | Capture up to 4096 pixels of page height |
+| `theme` | `light` or `dark` |

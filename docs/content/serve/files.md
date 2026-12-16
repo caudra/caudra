@@ -3,94 +3,292 @@ title: "Files"
 description: "Browse, edit, search, and annotate a worktree's files in the Caudra Serve web UI."
 ---
 
-The **Files** panel browses the open session's Git worktree, including a repository's main checkout, or its project when that project is outside Git. With no session open, or when the open session runs outside every listed project, it browses the picked project or worktree. When there is nothing to browse, **Files** and **Changes** say why and list every machine's projects and worktrees. For a project outside Git, **Changes** says it is not a Git repository. Picking one there leaves the open session, as the sidebar does. Folders load when expanded, single-folder chains share a row, and Git status letters mark changed files and their parent folders. Files and folders show Material Icon Theme icons, which the Changes panel and file tabs also use. The tree lists files and folders that Git ignores, such as `node_modules`, greyed out, and they open like any other file. Dotfiles that Git does not ignore, such as `.github`, are ordinary rows. The tree never lists `.git`. Caudra does not watch an ignored folder, so a change inside one shows after **Refresh** or after you open the folder again. The row menu opens with the action button that appears when you point at a row, with a right click, or when you touch and hold the row. It can create a file or folder, add a file to a session as a link with [**Add to session**](/docs/serve/composer/#add-to-a-session), rename an entry, copy its relative path, download it, or delete a file or empty folder. **Download** saves a file as it is. **Download as .zip** saves a folder as a `.zip` archive. The archive leaves out ignored files unless the folder itself is ignored, and never has `.git`. It keeps symlinks as links and leaves out other special files. Rename offers **Undo**. Delete asks first and cannot be undone. `Ctrl`+click (`Cmd`+click on macOS) adds a row to the selection or takes it out, `Shift`+click selects the rows between, and `Shift` with the arrow keys extends the selection. `Mod+A` selects every row shown, and `Escape` keeps only the focused row. The menu of a selected row then acts on every selected row. It can add the selected files to a session, copy their paths, or delete them. `Delete`, or `Cmd+Backspace` on macOS, also deletes the selected rows after asking. A folder's menu can also upload files, or a whole folder with its subfolders, into that folder. A right click or a long press on the empty space below the rows opens the tree's own menu, which the **+** button also opens. It creates, uploads to the top of the worktree, downloads the whole worktree as a `.zip`, copies the worktree's full path, refreshes the tree, and collapses every folder. You can also drop files and folders from your desktop onto the tree. A drop on a folder uploads into it, a drop on a file uploads beside it, and a drop on the empty space uploads to the top. Holding a drag over a closed folder opens it. When some of the files already exist, Caudra asks once whether to replace them or skip them. A file can be up to 1 GiB. A card shows each upload's progress: the share done, the files and bytes sent, the speed, the time left, and the files on their way. It can pause, resume, or cancel the upload, and retry the files that failed. **Show in Files** selects what the upload wrote. The card of an upload with no failures closes a few seconds after it finishes, unless the pointer or focus is on it.
+`Files` shows the open session's Git worktree (including the main checkout) or its project outside Git. With no session or one outside listed projects, it shows the selected project or worktree.
+
+If neither is available, `Files` and `Changes` explain why and list projects and worktrees on every machine. Choosing one leaves the open session, as in the sidebar. Outside Git, `Changes` reports that the project is not a Git repository.
+
+## Browse the file tree
+
+Expand a folder to load its contents. Chains of single folders share a row. `Files`, `Changes`, and file tabs use Material Icon Theme icons.
+
+- Git status letters mark changed files and parent folders. Ignored entries such as `node_modules` appear gray but open normally. Reopen an ignored folder or choose `Refresh` to see changes inside it.
+- Other dotfiles and folders such as `.github` appear normally. The tree excludes `.git`.
+- Open a row's menu with the action button that appears when you point at the row, with a right click, or by touching and holding the row. The tree's own menu opens with `+`, or with a right click or long press on the space below the rows.
+
+| Menu | Actions |
+| --- | --- |
+| Row | Create a file or folder, rename with `Undo`, copy a relative path, download, [upload](#upload-files-and-folders) into a folder, or confirm permanent deletion of a file or empty folder. [`Add to session`](/docs/serve/composer/#add-to-a-session) adds a file link. |
+| Selected rows | Add files to a session, copy paths, or delete the selection. |
+| Tree | Create or upload at the root, download the worktree as a `.zip`, copy its full path, refresh, or collapse all folders. |
+
+`Download` saves a file unchanged. `Download as .zip` archives a folder. Archives keep symlinks as links and exclude `.git` and other special files. They omit ignored files unless the folder itself is ignored.
+
+| Shortcut | Selection |
+| --- | --- |
+| `Ctrl`+click (`Cmd`+click on macOS) | Add or remove a row |
+| `Shift`+click | Select the intervening rows |
+| `Shift` and arrow keys | Extend the selection |
+| `Mod+A` | Select all visible rows |
+| `Escape` | Keep only the focused row |
+| `Delete` (`Cmd+Backspace` on macOS) | Confirm permanent deletion |
+
+### Upload files and folders
+
+Use a folder menu or drop desktop files and folders, including subfolders, onto the tree. Each file can be up to 1 GiB.
+
+| Drop target | Destination |
+| --- | --- |
+| Folder | Inside it. Hold the drag over a closed folder to expand it. |
+| File | Beside it |
+| Empty space | Worktree root |
+
+For existing files, choose once whether to replace or skip them. The progress card shows the fraction complete, files and bytes sent, speed, time left, and files in progress.
+
+- Pause, resume, cancel, or retry failed files. `Show in Files` selects uploaded items.
+- After a successful upload, the card closes after a few seconds unless hovered or focused.
+
+### Project and Caudra folders
+
+Switch between `Project` and `Caudra` above the tree. The browser remembers the choice and folder sizes. Drag dividers to resize and select a title to collapse a folder.
+
+`Caudra` includes the TUI workbench folders plus `Downloads`. Open and save files normally except in read-only folders.
+
+| Folder | Contents |
+| --- | --- |
+| `Config` | Caudra configuration. The tab warns that saving writes exactly what you type. Caudra checks and upgrades it on the next read. Because files can contain credentials, [linked nodes](/docs/serve/nodes/) show this folder only with `terminal` in their [link limits](/docs/serve/nodes/#link-limits). |
+| `Plans` | Project plans, newest first, shared with the main checkout |
+| `Memories` | Project memory notes shared with the main checkout |
+| `Scratch` | This worktree's scratch directory |
+| `Downloads` | Read-only files from the project's [built-in browser](/docs/serve/browser/), newest first |
+
+### Pinned folders
+
+As you scroll, parent folders stay above the first visible row, one row per level. Click a pinned folder to scroll to it or its arrow to fold it. At most seven rows pin, covering up to two fifths of the list.
+
+- `Files`, `Changes`, the graph, and commit file lists in the graph tab pin folders. `Changes` also pins the group, such as `Staged Changes`. The graph pins the open commit.
+- Changed files under a chat turn pin folders and keep an open file's row above its diff.
 
 ## Editor
 
-Open a file to edit it in a [center tab](/docs/serve/web-ui/#center-tabs). The editor, diffs, and the merge editor color syntax in over 100 languages, such as TOML, YAML, Astro, Typst, and shell scripts, and pick the language from the file's name or extension. Switching to a file's tab opens the folders above it in **Files** and selects it there, without moving the keyboard focus. A click in the tree, **Quick open**, a search result, or a file link opens the file in the pane's preview tab, whose name shows in italics. The next file you open this way replaces it. Editing or saving the file, double-clicking its tab, moving or splitting the tab, or **Keep open** in the tab's menu keeps the tab open. A double-click in the tree opens a file in a tab that stays open. The tree highlights the file that the active tab shows. A dot on a tab marks unsaved edits, and **Save** appears in the tab bar. **Save** or `Mod+S` writes the draft only if the file still matches the version you opened. An external change reloads a clean tab. A dirty tab keeps its draft and shows a banner. On a save conflict, **Reload** replaces your draft after confirmation, **Compare** shows disk contents against your draft, and **Overwrite** asks before saving against a fresh disk version. A concurrent change can still refuse the overwrite. Closing a dirty tab asks before dropping its edits. A file tab's menu shows the file's full path and also offers **Reveal in Files**, **Copy path**, and **Copy relative path**. The server writes a draft only when you save it. To check open drafts for syntax errors, [code intelligence](/docs/code-intelligence/) keeps them in the server's memory. A tab of another session's worktree stays open when you switch sessions, and its name shows that worktree's name. When the page no longer lists the worktree, its tabs keep their drafts, say why, and offer **Close tab**.
+Open a file in a [center tab](/docs/serve/web-ui/#center-tabs) to edit it. The editor, diffs, and merge editor use the filename or extension for syntax highlighting in over 100 languages, including TOML, YAML, Astro, Typst, and shell scripts.
 
-**Open Editors**, at the top of **Files**, lists every file, diff, and merge tab in tab order, whatever worktree it shows. With more than one pane, each pane's tabs sit under **Group 1**, **Group 2**, and so on. A preview tab's name shows in italics, a dot marks unsaved edits, and the title counts the tabs with unsaved edits. Select a row to show its tab, or right-click it for the tab's menu. The arrow keys, `Home`, and `End` move through the rows. **Save all** saves every file and working tree diff with unsaved edits, and leaves a merge result for **Complete Merge**. **Close saved** closes every tab that has no unsaved edits and is not pinned. The section starts collapsed, except on a phone with file, diff, or merge tabs open. Drag the line under it to resize it, and this browser remembers the size.
+| Action | Tab behavior |
+| --- | --- |
+| Click a tree entry, `Quick open` result, search result, or file link | Replace the pane's preview tab, marked in italics. |
+| Double-click a tree entry | Open a tab that stays open. |
+| Edit, save, double-click the tab, move or split it, or choose `Keep open` | Keep a preview tab open. |
+| Switch file tabs | Expand parents and highlight the active file in `Files` without moving keyboard focus. |
+| Open the tab menu | See the full path, `Reveal in Files`, `Copy path`, and `Copy relative path`. |
+| Switch sessions | Tabs from other worktrees stay open with the worktree name. If a worktree disappears from the list, tabs retain drafts, explain why, and offer `Close tab`. |
 
-**Project** and **Caudra** above the tree switch what **Files** shows, and this browser remembers the choice. **Caudra** shows the folders the TUI's workbench lists, and **Downloads**. **Config** is Caudra's config directory. **Plans** and **Memories** hold the project's plans and memory notes, which a linked worktree shares with its main checkout. **Scratch** is the worktree's scratch directory. **Downloads** holds the files the project's [built-in browser](/docs/serve/browser/) downloaded, and nothing can write to them. **Plans** and **Downloads** list the newest file first. Drag the lines between the folders to resize them, select a title to collapse one, and this browser remembers the sizes. A file in these folders opens and saves like any other. A **Config** tab says that saving writes the file exactly as typed, and Caudra checks and upgrades it only when it next reads it. A [linked node](/docs/serve/nodes/) lists **Config** only while its [link limits](/docs/serve/nodes/#link-limits) serve `terminal`, because config files can hold credentials. **Quick open** and **Search** cover the project only.
+### Save drafts and resolve conflicts
 
-As a file tree scrolls, the folders above its top row stay pinned at the top, one row per level, like sticky scroll in VS Code's explorer. This works in **Files**, **Changes**, the graph, and the file list of a commit in the graph tab. **Changes** pins its group, such as **Staged Changes**, above the folders, and the graph pins an open commit above its files. At most seven rows pin, and they never cover more than two fifths of the list. Click a pinned folder to scroll back to it, or click its arrow to fold it. The changed files under a turn in the chat pin their folders too, and an open file's row stays above its diff.
+A dot on a tab marks unsaved edits, and `Save` appears in the tab bar. `Save` or `Mod+S` writes the draft only if the file still matches the version you opened. The server writes a draft to disk only when you save it, and [code intelligence](/docs/code-intelligence/) checks open drafts for syntax errors before then.
 
-An editor or diff at least 480 pixels wide shows a minimap on its right edge, with each line of the file drawn in its syntax colors. In a diff, the minimap colors added, removed, and moved lines as the diff does. A side-by-side diff draws the old side in the left half of the minimap and the new side in the right half. A box in the minimap marks the lines on screen. Click or tap anywhere in the minimap, including inside the box, to center the line there without moving the cursor. Drag from anywhere in the minimap, or scroll over it, to scroll the editor or diff. **Minimap**, in a file tab's menu or a diff's toolbar, turns the minimap off or back on in every editor and diff, and this browser remembers the choice. Diffs inside chat cards, commit details, and pull request reviews have no minimap.
+- When the file changes on disk, a tab without unsaved edits reloads. A tab with unsaved edits keeps its draft and shows a banner.
+- On a save conflict, `Compare` shows the disk contents against your draft. `Reload` replaces your draft after you confirm, and `Overwrite` asks before saving over the latest disk version. A concurrent change can still refuse the overwrite.
+- Closing an editor tab with unsaved edits asks before dropping them.
+- The browser tab backs up unsaved drafts, so a reload or a switch between desktop and phone layouts restores them. Closing the browser tab clears that backup. If the browser refuses a backup, the panel warns you to save before reloading or changing the window layout.
 
-Long lines run past the right edge until you turn on wrapping. `Alt+Z`, or `Option+Z` on a Mac, wraps long lines in every editor, diff, and merge editor, as in VS Code. **Wrap**, in a file tab's menu or the toolbar of a diff or merge editor, does the same, and this browser remembers the choice. The key works anywhere on the page except in a text field or a terminal. The later rows of a wrapped line start under its indentation, unless the indentation takes up half the editor's width. `Home` and `End` first move to the start or end of the row, and a second press moves to the start or end of the line. A side-by-side diff keeps each pair of lines level, whatever number of rows each side wraps onto.
+### Open Editors
 
-As you scroll, the editor pins the first line of each definition that contains the top of the view, up to five deep, like sticky scroll in VS Code. The pinned lines never cover more than a third of the editor. Definitions are functions, classes, methods, and other declarations in JavaScript, TypeScript, Rust, Python, C, C++, CUDA, Go, Java, and PHP. CSS rules, JSON keys whose values span several lines, and Markdown headings are definitions too. In Typst files, headings pin, and so does any line that opens a bracket it does not close, such as `#figure(`, `caption: list(`, `#block[`, or `#let f(x) = {`. In LaTeX files, `\part` through `\subparagraph` pin like headings, and so do environments that span several lines, from `\begin` to `\end`. A section ends with the environment around it. `\begin{document}` never pins, because it spans the whole document. A `\newcommand` or `\def` whose body spans several lines pins too. Commands in `%` comments, in `\verb`, and in verbatim environments such as `lstlisting` never pin. In HTML, Vue, and Astro files, elements that span several lines pin, and so do the definitions in their scripts, styles, and Astro frontmatter. A self-closing tag never pins. Click or tap a pinned line to scroll to that line and move the cursor to it.
+`Open Editors` at the top of `Files` lists file, diff, and merge tabs across worktrees in tab order. Multiple panes appear as `Group 1`, `Group 2`, and so on. A preview tab's name shows in italics, a dot marks unsaved edits, and the title counts the tabs with unsaved edits.
 
-The editor takes VS Code's default keys for multiple cursors. On a Mac, Mod is Command and Alt is Option. `Mod+D` selects the word at the cursor, then adds the next match of the selection. `Mod+K` `Mod+D` moves the last match you added to the next one, and `Mod+F2` selects every match. `Mod+Shift+L` [adds the selection to a session](/docs/serve/composer/#add-to-a-session) instead of selecting every match as VS Code does. `Alt+Click` adds a cursor, and dragging with `Shift+Alt` held selects a column. `Mod+Alt+ArrowUp` and `Mod+Alt+ArrowDown` add a cursor on the line above or below. On Linux these keys are `Shift+Alt+ArrowUp` and `Shift+Alt+ArrowDown`, or `Ctrl+Shift+ArrowUp` and `Ctrl+Shift+ArrowDown`. `Mod+Shift+Alt` with an arrow key, `Page Up`, or `Page Down` grows a column selection, except on Linux, where VS Code has no such key either. `Shift+Alt+I` puts a cursor at the end of each selected line, `Mod+U` undoes the last cursor change, and `Escape` leaves one cursor. Typing, deleting, and moving apply at every cursor. A paste with as many lines as there are cursors puts one line at each. `Shift+Alt+ArrowUp` and `Shift+Alt+ArrowDown` copy the line up or down, and on Linux `Ctrl+Shift+Alt` with the arrow does.
+- Select a row to show its tab or right-click for the tab menu. Navigate with arrow keys, `Home`, and `End`.
+- `Save all` saves files and working tree diffs. Use `Complete Merge` for merge results. `Close saved` closes unpinned tabs without unsaved edits.
+- The section starts collapsed except on phones with these tabs open. Drag its lower divider to resize. This browser remembers the size.
 
-Putting the cursor in a word, with a click or the keyboard, highlights the word's other whole-word matches on screen, as VS Code does. A selection highlights every match of the selected text. The editor highlights nothing when more than 100 matches are on screen. Diffs and the merge editor highlight matches the same way. In a side-by-side diff, the word you pick on either side highlights on both sides, and the unified view also highlights matches in removed lines.
+### Minimap and line wrapping
 
-`Mod+F` opens a find bar at the top of the editor and of each merge editor pane. `Mod+H`, or `Cmd+Alt+F` on a Mac, opens it with the cursor in **Replace**. The bar has **Match case**, **Regular expression**, and **Whole word**, and **Next**, **Previous**, **Select all**, **Replace**, and **Replace all**. `Enter` and `Shift+Enter` in **Find**, or `F3` and `Shift+F3`, step to the next and previous match, and `Enter` in **Replace** replaces the next match. `Escape` closes the bar. A read-only editor has no **Replace**. `Ctrl+G`, on a Mac too, asks for a line to go to. It takes a line number, `line:column`, `+5` or `-5` to move from the current line, or `50%`. On a touch screen, **Find** in the tab bar opens the find bar.
+`Minimap` and `Wrap` apply across tabs in this browser, which remembers both choices. Use the file tab menu or diff toolbar. Merge editor toolbars also offer `Wrap`.
 
-The editor folds code as VS Code does. A chevron in the gutter folds or unfolds the block that starts on its line. With a mouse, chevrons show while you point at the gutter, and the chevron of a folded block always shows. On a touch screen they always show. A folded block shows `…` at the end of its first line, and selecting `…` unfolds it. `Ctrl+Shift+[` folds the block at the cursor and `Ctrl+Shift+]` unfolds it. On a Mac these are `Cmd+Alt+[` and `Cmd+Alt+]`. `Mod+K` `Mod+0` folds every block and `Mod+K` `Mod+J` unfolds them all. A cursor that moves into folded lines, from a search or **Go to line**, unfolds them. The minimap leaves folded lines out, and sticky scroll does not pin a folded definition. Diffs and the merge editor do not fold code.
+| Control | Behavior |
+| --- | --- |
+| `Minimap` | Editors and diffs at least 480 pixels wide show syntax colors and a box around visible lines at the right. Diff colors mark added, removed, and moved lines. Split diffs show old lines on the left and new lines on the right. Chat cards, commit details, and pull request reviews omit the minimap. |
+| Click or tap anywhere on the minimap, including inside the box | Center that line without moving the cursor. Drag or scroll anywhere on it to scroll the view. |
+| `Wrap`, `Alt+Z` (`Option+Z` on macOS) | Toggle wrapping in editors, diffs, and merge editors. By default long lines extend past the edge. The shortcut works outside text fields and terminals. |
+| `Home`, `End` | Go to the start or end of the wrapped row. Press again for the full line. |
 
-In the editor, the editable side of a diff, and the merge editor's **Result**, typing an opening bracket or quote adds the closing one. With text selected, it wraps the selection instead. The editor reads each file's first 1,000 lines to find whether it indents with tabs or spaces, and how many spaces. `Tab` and `Enter` then indent the same way. A tab shows four columns wide. `Ctrl+Space` lists completions from the file's language and the words in the file. With [code intelligence](/docs/code-intelligence/) ready, the list also offers the project's definitions and opens as you type. The arrow keys choose an entry, `Enter` inserts it, and `Escape` closes the list.
+Wrapped rows align with indentation unless it takes up half the editor width. Split diffs keep paired lines level even when one wraps more.
 
-Characters you cannot see show as a marker, and pointing at it shows the character's code. They include zero-width spaces, the byte order mark, and the characters that change the direction of text, which can make code read differently from how it runs. The zero-width joiners that emoji and some scripts need stay hidden. Spaces and tabs at the end of a line get a faint mark, except in Markdown, where trailing spaces make a line break.
+### Pinned definitions
 
-The editor's gutter marks the lines your draft changes from the file's staged version, as VS Code does: a bar beside added and changed lines, and a triangle where lines were removed. The marks follow your edits as you type. Untracked and conflicted files have no marks. Select a mark, or press `Alt+F3` or `Shift+Alt+F3` for the next or previous change, to open the change below its lines. It shows the staged lines and counts the change, such as **Change 2 of 5**, with **Previous change**, **Next change**, **Revert**, **Stage**, and **Close**. **Revert** puts the staged lines back in your draft as one undo step. **Stage** copies the change into the index and needs the file saved first. `Escape` closes the change. With the cursor in a change, `Mod+K` `Mod+R` reverts it and `Mod+K` `Mod+Alt+S` stages it.
+As you scroll, the editor pins the first lines of enclosing definitions up to five levels deep and one third of the editor height. Click or tap one to scroll and move the cursor there.
 
-`Mod+F` in a diff, or **Find in diff** in its toolbar, opens a find bar that searches both sides. It has **Match case**, **Whole word**, and **Regular expression**, and counts the matches, such as `3 of 17`. Past 100 matches it reads `100+`. `Enter` or `F3` steps to the next match, and `Shift` with either key steps back. A match in folded unchanged lines expands them. The unified view also highlights matches in removed lines. `Escape` closes the bar and returns the cursor to the diff. Diffs without a toolbar, such as those in chat cards, have no find bar.
+| File | What pins |
+| --- | --- |
+| JavaScript, TypeScript, Rust, Python, C, C++, CUDA, Go, Java, PHP | Functions, classes, methods, and other declarations |
+| CSS, JSON, Markdown | CSS rules, JSON keys with multiline values, Markdown headings |
+| Typst | Headings and lines with unclosed brackets such as `#figure(`, `caption: list(`, `#block[`, or `#let f(x) = {` |
+| LaTeX | `\part` through `\subparagraph`, multiline environments from `\begin` to `\end`, and multiline `\newcommand` or `\def` bodies. Sections end with their enclosing environment. Excludes `\begin{document}`, commands in `%` comments, `\verb`, and verbatim environments such as `lstlisting`. |
+| HTML, Vue, Astro | Multiline elements except self-closing tags, plus definitions in scripts, styles, and Astro frontmatter |
 
-The browser tab backs up unsaved drafts in session storage, so a reload or a switch between desktop and phone layouts can restore them. Closing the browser tab clears that backup. If browser storage refuses a backup, the panel warns you to save before reloading or changing the window layout.
+### Multiple cursors
 
-Images, PDFs, CSV/TSV tables, SVG, Markdown, HTML pages, and `.xlsx` workbooks open in the same viewers as conversation media. A workbook opens for editing, as [Media and HTML previews](/docs/serve/previews/) describes. Audio and video play in place with seeking and download. PDFs, audio, and video open at any size. Past 8 MiB, the tab streams the file in ranges of one version, and opens the new version when the file changes. If the server refuses a range because the file has changed, the tab says **The file changed on disk.**, and **Reload** opens the new version. Markdown, HTML, CSV, and TSV files have **Preview**, **Split**, and **Source** in the tab bar. **Split** shows the editor beside the preview and scrolls the two together. Drag the line between them to resize them, or focus it and press the arrow keys. A new Markdown or HTML file opens in **Split**, or in **Source** on a phone. This browser remembers the view you picked last for each kind of file. Phones offer **Preview** and **Source** only. These previews show unsaved edits. In **Preview**, Markdown reads in a column 80 characters wide, and in **Split** it fills its pane. For SVG files, **Source** opens the editor and **Preview** returns to the viewer, which shows the saved file with its styles. Markdown uses the chat renderer with GitHub's HTML allow-list, and never runs scripts. [HTML files](/docs/serve/previews/#html-files) run in a sandbox. Other binary and non-UTF-8 files show their size and type above a hex viewer, and a file with a viewer gets **Hex** in the tab bar. The hex viewer shows each byte's offset, its hex value, and its character, and loads the bytes as you scroll. Select bytes by clicking, dragging, or Shift-clicking, move with the arrow, Page, Home, and End keys, and enter an offset such as `0x1f` or `4096` in **Go to offset**. **Copy hex**, **Copy text**, and **Copy base64** copy up to 1 MiB, and `Mod+C` copies hex. **Data inspector** reads the bytes at the cursor as integers, floats, and a UTF-8 character, in either byte order. **View as text** decodes the file as UTF-8, UTF-16, Windows-1252, or ISO-8859-1, read-only. It picks UTF-16 when the file starts with a byte order mark, and Windows-1252 when the bytes are not UTF-8. Binary files never open in the editor. A drawing opens up to 16 MiB, since it keeps its images inside the file. Other files above 8 MiB do not open.
+Typing, deleting, and moving affect every cursor. Paste one line per cursor to distribute the lines. The editor follows VS Code shortcuts except where noted. On macOS, `Mod` means `Command` and `Alt` means `Option`.
+
+| Shortcut | Action |
+| --- | --- |
+| `Mod+D` | Select the current word, then add the next match. |
+| `Mod+K` `Mod+D` | Move the last added selection to the next match. |
+| `Mod+F2` | Select all matches. |
+| `Mod+Shift+L` | [Add the selection to a session](/docs/serve/composer/#add-to-a-session), unlike VS Code. |
+| `Alt+Click` | Add a cursor. |
+| `Shift+Alt`+drag | Select a column. |
+| `Mod+Alt+ArrowUp`, `Mod+Alt+ArrowDown` | Add a cursor above or below. On Linux use `Shift+Alt+ArrowUp`, `Shift+Alt+ArrowDown`, `Ctrl+Shift+ArrowUp`, or `Ctrl+Shift+ArrowDown`. |
+| `Mod+Shift+Alt` with an arrow key, `Page Up`, or `Page Down` | Extend a column selection outside Linux. |
+| `Shift+Alt+I` | Add a cursor at each selected line's end. |
+| `Mod+U`, `Escape` | Undo the last cursor change or return to one cursor. |
+| `Shift+Alt+ArrowUp`, `Shift+Alt+ArrowDown` | Copy the line up or down. On Linux use `Ctrl+Shift+Alt` with the arrow. |
+
+### Find and replace in a tab
+
+`Mod+F` opens the find bar above the editor, in a merge pane, or across both sides of a diff. On touch screens use `Find` in the tab bar. Diffs need a toolbar with `Find in diff`, so chat card diffs have no find bar.
+
+| Control | Action |
+| --- | --- |
+| `Match case`, `Regular expression`, `Whole word` | Filter matches. Diffs count matches as `3 of 17` or `100+` past 100. Finding a match in folded unchanged lines expands them. |
+| `Next`, `Previous` | Press `Enter` in `Find` or `F3` to advance. `Shift+Enter` or `Shift+F3` goes back. |
+| `Mod+H` (`Cmd+Alt+F` on macOS) | Focus `Replace` in a writable editor. `Enter` replaces the next match. The editor also offers `Select all` and `Replace all`. |
+| `Escape` | Close the bar. In a diff, return the cursor to the diff. |
+| `Ctrl+G` even on macOS | `Go to line` accepts a line number, `line:column`, relative moves such as `+5` or `-5`, or a percentage such as `50%`. |
+
+Even without the bar, placing the cursor in a word highlights whole-word matches. Selecting text highlights every occurrence. Editors, merge panes, and diffs skip this highlighting above 100 visible matches. Split diffs highlight both sides and unified diffs include removed lines.
+
+### Fold code
+
+Use gutter chevrons to fold or unfold blocks in the editor. Chevrons appear on hover and stay visible on folded blocks and touch screens. Diffs and merge editors do not fold code.
+
+| Action | Keys |
+| --- | --- |
+| Fold or unfold at the cursor | `Ctrl+Shift+[` or `Ctrl+Shift+]` (`Cmd+Alt+[` or `Cmd+Alt+]` on macOS) |
+| Fold or unfold all | `Mod+K` `Mod+0` or `Mod+K` `Mod+J` |
+
+Select `…` at the first line's end to unfold. Moving the cursor into folded lines through search or `Go to line` also unfolds them. Folded lines disappear from the minimap and folded definitions unpin.
+
+### Type and complete code
+
+The editor, editable diff side, and merge `Result` close brackets and quotes as you type or wrap selected text.
+
+- `Tab` and `Enter` follow the file's tabs or space count. A tab spans four columns.
+- `Ctrl+Space` lists language completions and words in the file. With [code intelligence](/docs/code-intelligence/) ready, project definitions appear and the list opens as you type. Choose with arrow keys, insert with `Enter`, or dismiss with `Escape`.
+- Hover over an invisible character marker for its code. Markers include zero-width spaces, byte order marks, and direction changes that can disguise code. Zero-width joiners for emoji and some scripts stay hidden.
+- Faint marks indicate trailing spaces and tabs except in Markdown, where trailing spaces create line breaks.
+
+### Stage or revert a change
+
+Gutter marks compare your draft with the staged file as you type. Bars mark additions and edits, triangles mark deletions. Untracked and conflicted files have no marks.
+
+| Control | Action |
+| --- | --- |
+| Click a mark, `Alt+F3` (`Next change`), `Shift+Alt+F3` (`Previous change`) | Show the staged lines below the change with a count such as `Change 2 of 5`. |
+| `Revert` or `Mod+K` `Mod+R` inside the change | Restore staged lines to the draft as one undo step. |
+| `Stage` or `Mod+K` `Mod+Alt+S` inside the change | Stage the change. Save the file first. |
+| `Close` or `Escape` | Close the change. |
+
+## File previews
+
+File tabs use the [conversation media viewers](/docs/serve/previews/) for images, documents, and media. The opening limit is 8 MiB except for drawings (16 MiB) and PDFs, audio, and video (any size).
+
+| File | Views |
+| --- | --- |
+| Markdown, HTML, CSV, TSV | `Preview`, `Split`, and `Source` show unsaved edits. `Split` scrolls editor and preview together. Drag the divider or focus it and use arrow keys to resize. Phones omit `Split`. A new Markdown or HTML file opens in `Split`, or in `Source` on a phone. This browser remembers the view you picked last for each kind of file. |
+| Markdown | `Preview` uses an 80-character column. `Split` fills the pane. Chat formatting and GitHub's HTML allow-list apply. Scripts never run. |
+| [HTML](/docs/serve/previews/#html-files) | Runs in a sandbox. |
+| SVG | Edit in `Source`. `Preview` shows the saved file with its styles. |
+| [`.xlsx`](/docs/serve/previews/#workbooks) | Opens for editing. |
+| Audio and video | Play, seek, or download in place. Like PDFs, files above 8 MiB stream and reopen when changed. If `The file changed on disk.` appears, choose `Reload`. |
+
+### Hex viewer
+
+Binary files never open in the editor. Binary and non-UTF-8 files without another viewer show size and type above the hex viewer. Otherwise choose `Hex` in the tab bar.
+
+| Control | Action |
+| --- | --- |
+| Click, drag, or `Shift`+click | Select bytes. Scroll to see each byte's offset, hex value, and character. |
+| Arrow keys, `Page Up`, `Page Down`, `Home`, `End` | Move through the file. |
+| `Go to offset` | Enter `0x1f` or `4096`, for example. |
+| `Copy hex` (`Mod+C`), `Copy text`, `Copy base64` | Copy up to 1 MiB. |
+| `Data inspector` | Read integers, floats, and a UTF-8 character at the cursor, with either byte order. |
+| `View as text` | Read UTF-8, UTF-16, Windows-1252, or ISO-8859-1 without editing. A byte order mark selects UTF-16. Non-UTF-8 bytes otherwise select Windows-1252. |
 
 ## Find files and text
 
-**Quick open** or `Mod+P` finds files by name. **Search** or `Mod+Shift+F` searches file contents with optional regex, case, whole-word, include-glob, and exclude-glob filters. Results arrive grouped by file. Select a match to open its line. Search reports when it reaches its result limit, and **Cancel search** stops a running search. Without a worktree, both list the projects and worktrees, and the one you pick opens in the same dialog. A link such as `/sessions/<id>?search=TODO&case=1` opens **Files** and runs that search. `regex`, `case`, `word`, and `ignored` turn on with `1`, and `include` and `exclude` take globs.
+`Quick open` and `Search` cover only the project, never the `Caudra` folders. Without a worktree, both list the projects and worktrees, and the one you pick opens in the same dialog.
 
-In Search, **Show replace** opens a replacement field with the same filters. **Preview replacements** shows before and after text grouped by file. Select whole files, then confirm **Replace in N files**. Regex replacements support `$1`, `${name}`, and `$$` for a literal dollar sign. A limited preview warns that every match in a selected file changes, including matches not shown. Files with unsaved edits start unchecked. Selecting one changes only its saved contents and keeps the draft with a conflict banner. Files changed since the preview are skipped, with an option to preview again. Results explain what happened to each file. Replacement has no undo. Use **Open Changes** to review the result.
+| Control | Action |
+| --- | --- |
+| `Quick open` (`Mod+P`) | Find by filename. |
+| `Search` (`Mod+Shift+F`) | Search contents with regex, case, whole-word, and include or exclude glob filters. Results group by file. Select a match to open its line. |
+| `Cancel search` | Stop a running search. Search also reports reaching the result limit. |
+
+A link such as `/sessions/<id>?search=TODO&case=1` opens `Files` and runs the search. Set `regex`, `case`, `word`, or `ignored` to `1` to enable it. `include` and `exclude` take globs.
+
+### Replace across files
+
+Replacement applies to whole files you select, never to single matches, and has no undo.
+
+1. In `Search`, choose `Show replace` to open a replacement field with the same filters. Regex replacements accept `$1`, `${name}`, and `$$` for a literal dollar sign.
+2. Choose `Preview replacements` to see before and after text grouped by file. A limited preview warns that every match in a selected file changes, including matches it does not show.
+3. Select files. Files with unsaved edits start unchecked. Selecting one changes only its saved contents and keeps the draft with a conflict banner.
+4. Confirm `Replace in N files`. The results say what happened to each file. Files changed since the preview are skipped, with an option to preview again. Use `Open Changes` to review the result.
 
 ## Image notes
 
-**Annotate** on an image tab opens the [image editor](/docs/serve/composer/#image-editor) over the image. **Save notes** writes your marks to a notes file beside the image, named after it with `.caudra.json` added, such as `shot.png.caudra.json`. The image itself never changes. The tab draws saved marks over the image, and **Annotate** opens them again for editing. When the notes file changed on disk while you edited it, Caudra keeps your marks in the editor and saves nothing. Cancel, then annotate again to see the new notes.
+Choose `Annotate` on an image tab to open the [image editor](/docs/serve/composer/#image-editor). `Save notes` writes your marks to a notes file beside the image, named after it with `.caudra.json` added, such as `shot.png.caudra.json`. The image itself never changes. The tab draws saved marks over the image. Reopen `Annotate` to edit them.
 
-Each new mark becomes a numbered note. The list below the image shows every note with the area it covers in the image's pixels, a field for its text of up to 2,000 characters, and a delete button. The text saves when you leave the field. Pointing at a note or focusing its field fades the marks of the other notes. When the notes file changed on disk since the tab read it, Caudra saves nothing, reads the notes again, and keeps your text in the field. Leave the field again to save it.
+- Each new mark creates a numbered note below the image with the area it covers in the image's pixels, a text field of up to 2,000 characters, and a delete button. Pointing at a note or focusing its field fades the marks of the other notes. The text saves when you leave the field.
+- If the notes file changed on disk while you edited marks, Caudra keeps your marks in the editor and saves nothing. Cancel, then annotate again to see the new notes. If it changed while you edited text, Caudra saves nothing, reads the notes again, and keeps your text in the field. Leave the field again to save it.
+- If the image changed after the notes were made, the tab says so and still shows the notes, which may no longer line up. Notes written by a newer Caudra open read-only. A notes file Caudra cannot read stays as it is, and saves keep fields Caudra does not know.
+- A notes file holds at most 100 notes, with at most 100 marks among them. Caudra says why when it refuses a note or mark past either limit, or a change that would leave the notes file unreadable.
+- A note icon in `Files` marks annotated files. `Show notes files` in the tree menu reveals hidden notes files. Moving, renaming, or deleting an image there also affects its notes. If the new name already has notes, renaming leaves the old notes in place.
 
-The notes file records the image's hash. When the image changed after the notes were made, the tab says so and still shows the notes, which may no longer line up. Notes written by a newer version of Caudra open read-only, and a notes file Caudra cannot read stays as it is. Caudra keeps fields it does not know when it saves. A notes file holds at most 100 notes, with at most 100 marks among them. Caudra says why when it refuses a note or mark past either limit, or a change that would leave the notes file unreadable.
+Choose `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) to send written notes and, as space permits, the original followed by a marked copy. A toast identifies omissions and reasons. An agent reading the notes file sees written notes below the file text.
 
-In **Files**, a note icon marks a file with notes, and the notes file itself stays hidden. **Show notes files** in the tree's menu lists it. Renaming, moving, or deleting the image there does the same to its notes file. A rename keeps the old notes file where it was when the new name already has one.
-
-**Add to** and a session's title adds the image, a copy with the marks drawn on it, and the notes in words to that [session](/docs/serve/composer/#add-to-a-session). Caudra leaves the image out when the [composer](/docs/serve/composer/#composer) would refuse it, such as a BMP or an image over 5 MiB. The copy is a PNG, or a JPEG when the PNG passes 5 MiB, so it can go without the image. Caudra leaves the copy out when the image changed after the notes were made, or when the browser cannot draw it in 5 MiB or less. Caudra adds the image, and then the copy, only while one message can carry them with the notes. A toast names each image Caudra could not attach and says why. When the agent reads a notes file, it gets the notes in words below the file's text.
+| Attachment | When omitted |
+| --- | --- |
+| Original | The [composer](/docs/serve/composer/#composer) refuses it, for example a BMP or image above 5 MiB. |
+| Marked copy | The image changed after the notes were made, or the browser cannot draw the copy in 5 MiB or less. The copy is a PNG, or a JPEG when the PNG passes 5 MiB, so it can go without the original. |
 
 ## PDF notes
 
-**Annotate** on a PDF tab opens the [image editor](/docs/serve/composer/#image-editor) over the page that the page number shows, turned as the viewer shows it. **Save notes** writes the marks to a notes file beside the PDF, such as `report.pdf.caudra.json`, and keeps the notes on other pages. The PDF itself never changes. The notes file keeps each mark's position in points from the top left of the page's visible area, before any rotation the PDF sets. The model gets positions in the same units. The tab draws the marks on every page at any zoom.
+`Annotate` opens the [image editor](/docs/serve/composer/#image-editor) on the numbered page with its displayed rotation. `Save notes` preserves other pages' notes and writes beside the unchanged PDF, for example to `report.pdf.caudra.json`.
 
-The list below the PDF shows each note's page and the area it covers. **Show** on a note turns to its page when you click it or press Enter. Editing note text, the note icon in **Files**, and read-only notes from a newer Caudra work as for [image notes](#image-notes).
-
-The notes file records the hash of the version of the PDF that the tab shows, including a PDF past 8 MiB that the tab streams. When the PDF changed after the notes were made, the tab says so and still shows the notes. Saving notes on any page then records the new version for the notes on every page, so check the other pages first.
-
-**Add to** and a session's title adds the PDF, a picture of that page with its marks drawn on it, and the notes in words to that [session](/docs/serve/composer/#add-to-a-session). The PDF is left out when the session cannot take PDFs or when it is too large for one message. The picture has no marks when the PDF changed after the notes were made.
+- Marks appear at every zoom on every annotated page. The model receives positions in points from the visible area's top left before PDF rotation.
+- Below the PDF, each note lists page and area. Click `Show` or press `Enter` to visit that page. Text editing, file icons, and read-only notes follow [image notes](#image-notes).
+- When the PDF changed after the notes were made, the tab says so and still shows the notes, also for a PDF past 8 MiB that the tab streams. Saving notes on any page then records the new version for the notes on every page, so check the other pages first.
+- `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) adds written notes, a marked picture of the page, and the PDF if supported and small enough for one message. After a PDF change the picture omits marks.
 
 ## Audio and video notes
 
-An audio or video tab keeps notes on stretches of the file. `I` sets where the next note starts and `O` where it ends, at the time the player shows. `N` adds the note. If you set only one of them, `N` adds a note at that moment. If you set neither, it adds a note at the time the player shows. **Set start**, **Set end**, and **Add note** below the player do the same. The keys work while the keyboard focus is in the tab and outside a text field. Caudra saves the notes to a notes file beside the audio or video, such as `clip.webm.caudra.json`, and never changes the file itself.
+Use the controls below the player to annotate a moment or interval. Keys work with focus in the tab outside text fields. Notes save beside the unchanged file, for example in `clip.webm.caudra.json`.
 
-On a video, **Mark frame** pauses the player and opens the [image editor](/docs/serve/composer/#image-editor) on the frame where the next note starts. The editor shows the frame at the video's own size, without the bars the player draws around it. **Save notes** adds the note with your marks and records their positions in the video's pixels. While the player shows a note's stretch, it draws the note's marks over the picture.
+| Control | Action |
+| --- | --- |
+| `Set start` (`I`), `Set end` (`O`) | Use the current playback time as that endpoint. |
+| `Add note` (`N`) | Annotate the interval, the single endpoint if only one is set, or the current time if neither is set. |
+| `Mark frame` on video | Pause and open the [image editor](/docs/serve/composer/#image-editor) at the next note's start, at native size without player bars. `Save notes` adds the note with marks in video pixels. Marks appear during the interval. |
+| `Play` on a note | Play the interval and pause at its end, or seek to a single moment. |
 
-The list below the player shows each note's stretch, and for a video note with marks, the area they cover. **Play** on a note plays its stretch and pauses at its end. On a note at one moment, it moves the player to that moment. Editing note text, the note icon in **Files**, and read-only notes from a newer Caudra work as for [image notes](#image-notes).
+The list shows each note's interval and, for a video note with marks, the area they cover. Text editing, icons, and read-only notes follow [image notes](#image-notes). When the file changed after the notes were made, the tab says so and still shows the notes, also for a file past 8 MiB that the tab streams. Adding a note then records the new version for every note, so check the other notes first.
 
-The notes file records the hash of the version the tab plays, including a file past 8 MiB that the tab streams. When the file changed after the notes were made, the tab says so and still shows the notes. Adding a note then records the new version for every note, so check the other notes first.
+`Add to` with a [session title](/docs/serve/composer/#add-to-a-session) adds written notes without the media file. The first four marked video notes include their marked starting frames. Caudra skips unreadable frames and omits all pictures if the video changed.
 
-**Add to** and a session's title adds the notes in words to that [session](/docs/serve/composer/#add-to-a-session). For the first four video notes with marks, it also adds a picture of the frame where each note starts, with its marks drawn on it. Caudra leaves the pictures out when the video changed after the notes were made, and skips a frame the browser cannot read. It never attaches the audio or video file.
 ## Graph documents
 
-A `.cgraph` file opens in a graph tab, from **Files** or from the file link on a [`graph` call's card](/docs/code/#graphs). **Open as text** shows the file's lines instead. Every view reads through the same graph engine the agent uses, so the page never loads the whole file. The tab opens graphs in a worktree only, so a graph in the project's private folder has none.
+Open a worktree `.cgraph` from `Files` or a [`graph` call's card](/docs/code/#graphs) for a graph tab. `Open as text` shows lines instead. Graphs in the project's private folder have no graph tab.
 
-The tab opens on search, the schema, and a table of records. Search matches labels, aliases, and identifiers. Enter selects a match and Shift+Enter adds it to the selection. The schema lists types and link types with their counts, and the table filters by type, status, source, and valid time. The panes beside the table are:
+Search labels, aliases, and identifiers. `Enter` selects a match and `Shift+Enter` adds it to the selection. The schema counts types and link types. Filter the records table by type, status, source, and valid time.
 
-- **Focus** lists the links around the selected object, grouped by link type, beside a picture of them. **Expand** adds a node's own links, and **Lay out again** redraws the picture.
-- **Paths** finds the paths between two objects, up to 4 hops, grouped by length.
-- **Changes** compares two versions of the file record by record, field by field. It compares the working tree with the last commit unless you pick others.
-- **Review** lists the proposed records that wait for review, with who proposed them, their quotes, objects of the same name, and a decision model's suggestion. **Accept**, **Reject**, **Dispute**, and **Reopen** write a review by `user` into the working tree's file. The pane shows the first 100 entries.
+| Pane or control | Use |
+| --- | --- |
+| `Focus` | See nearby links grouped by type beside a picture. `Expand` adds a node's links and `Lay out again` redraws. |
+| `Paths` | Find paths between two objects up to 4 hops, grouped by length. |
+| `Changes` | Compare versions by record and field. Defaults to working tree against last commit. |
+| `Review` | Inspect the first 100 pending records with proposers, quotes, same-name objects, and a decision model's suggestion. `Accept`, `Reject`, `Dispute`, and `Reopen` write a review by `user` to the working tree file. |
+| `Evidence` | See the selected record's facts, claims with sources and quotes, and notes. |
+| `View` | Set `Valid at` for when facts held, `Known as of` for what the file recorded by then, `Jump to batch` for one write, or `Include proposed`. On phones open the button naming the view. |
+| `Revision` | Read the file as a commit left it. |
+| `Add to session…` | Preview the text the model receives with file, version, view, and selected records. File text is marked as data. `Add to` adds the selection to a [session](/docs/serve/composer/#add-to-a-session). |
 
-**Evidence** shows the selected record's facts, claims with their sources and quotes, and notes. **View** sets the time the graph is read at: **Valid at** for when facts held, **Known as of** for what the file recorded by then, **Jump to batch** for the moment of one write, and **Include proposed**. On a phone, these controls fold behind one button that names the view. **Revision** reads the file as a commit left it. The address keeps the pane, the selection, the view, and the revision, so a reload shows the same thing.
-
-**Add to session…** opens a dialog that shows the text the model reads, which names the file, its version, the view, and the selected records, and marks the file's text as data. Its **Add to** button adds the selection to a [session](/docs/serve/composer/#add-to-a-session).
+The address keeps the pane, the selection, the view, and the revision, so a reload shows the same thing.

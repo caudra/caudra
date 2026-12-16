@@ -3,122 +3,265 @@ title: "Composer and session controls"
 description: "Write prompts, attach files and images, and control a session and its background work from the web UI."
 ---
 
-Below a chat's conversation, the composer takes prompts, and the controls around it steer the session. [Chat](/docs/serve/chat/) covers the conversation itself.
+Use the composer below the [chat](/docs/serve/chat/) to send prompts or steer a running turn.
 
 ## Composer
 
-Open `/new?prompt=Review%20the%20tests` on the server to start a session with that text in its composer. You can edit the draft before sending it. If you send while offline, the message waits above the composer. Choose **Edit** to return it to the composer or **Cancel** to discard it. When the chat reconnects, it sends waiting messages in order with the [same message IDs](/docs/acp/prompts/#prompts-cancellation-and-steering) so a retry cannot run a prompt twice.
+The composer grows as you type and stays above the phone keyboard. To start a session with an editable draft, open `/new?prompt=Review%20the%20tests` on the server.
 
-The composer grows with the text and stays above the phone keyboard. Enter sends, Shift+Enter adds a line, and Escape closes a suggestion list. In an empty composer, ArrowUp recalls a prompt sent from this browser. ArrowUp and ArrowDown then move through that session's recent prompts. Editing the recalled text returns the arrow keys to normal.
+| Key | Action |
+| --- | --- |
+| `Enter` | Send the prompt or [queue it](#steer-a-running-turn) |
+| `Shift+Enter` | Add a line |
+| `Escape` | Close suggestions |
+| `ArrowUp` in an empty composer | Recall a prompt sent from this browser |
+| `ArrowUp`, `ArrowDown` after recall | Browse this session's recent prompts until you edit the text |
 
-Start with `/` to choose a command advertised by the session, including skills and MCP prompts. The list shows argument hints when the command supplies them. Type `@` to choose a listed session or a file inside the session's directory. A selected file becomes a chip and is sent as a resource link. The server reads the file as context when it accepts the prompt, and attaches a PDF to the prompt instead. Session mentions insert `@session:<id>` as a reference, not the session's transcript. File suggestions require a listed project and the server's quick-open endpoint.
+While offline, sent messages wait above the composer. Choose `Edit` to return one to the composer or `Cancel` to discard it. When the chat reconnects, it sends waiting messages in order, and a [retry](/docs/acp/prompts/#prompts-cancellation-and-steering) cannot run a prompt twice.
 
-The composer highlights a command at the start of the prompt when the session offers it, including skills. It also highlights each `@` mention it can resolve: a listed session, or a file that the file suggestions returned. Other `/` and `@` text stays plain.
+The model picker lists starred models under `Favorites` above the rest of the catalog. Select a star to add or remove a favorite without selecting the model. Changes from the TUI and other clients update the picker.
 
-To quote part of a reply, a prompt, or tool output, select the text and choose **Cite in composer**, or press `Mod+Shift+L`. The chevron beside the button, or **Quote in another session** in a prompt's or reply's `⋮` menu, opens the [picker](#add-to-a-session) to quote it in another session, and the picker leaves out the session the quote comes from. The quote becomes a chip named after its source, such as **Reply** or the file path and line numbers. The model receives each quote after the prompt text, under a header that names its source. A quote holds up to 16 KiB of text, and the quotes in one message hold up to 64 KiB. On a phone, the button appears below the selection. When the composer is out of view, a toast confirms the quote.
+### Commands and mentions
 
-In an open file, a diff, a text draft, or an app's source, the button over a selection adds it to a session instead, as [Add to a session](#add-to-a-session) describes, and `Mod+Shift+L` adds it to the same session.
+The composer highlights available commands at the start of a prompt and recognized `@` mentions. Other `/` and `@` text stays plain.
 
-When the session's MCP servers offer resources, `@` also lists them, grouped by server, and `@server:` narrows the list to one server, as an `@server:uri` mention does in the TUI. **MCP resource** in the **Attach** menu (the paperclip beside the session pickers) opens the same resources in a searchable list. Choosing one reads it at once, without an approval, and adds its text as a chip like a quote, marked **(truncated)** when the server cut it short. An image becomes an image attachment. Other binary content becomes a chip that says it was not attached. While a server is still starting, the list says more resources may appear.
+| Type | Choose | Result |
+| --- | --- | --- |
+| `/` | A session command, skill, or MCP prompt | Suggestions include argument hints when available. |
+| `@` | A listed session | Inserts `@session:<id>` without the transcript. |
+| `@` | A suggested file in the session directory | Adds a file chip. When the server accepts the prompt, it reads the linked file as context or attaches the PDF. File suggestions need a listed project and server support for quick open. |
+| `@` or `@server:` | An MCP resource grouped by server or limited to one server | Reads the resource immediately without approval, like an `@server:uri` mention in the TUI. |
 
-Paste an image, drop it anywhere in the chat, or choose **Images** in the **Attach** menu. While you drag files over the chat, it shows where they land. PNG, JPEG, WebP, and GIF are supported. Thumbnails show above the prompt, with a remove button on each chip. **PDF** in the menu, PDF drops, and PDF pastes require a server that advertises PDF prompt support. Otherwise the **PDF** item is disabled with **Needs a newer server**. A model that cannot read PDFs gets a note naming each attached PDF instead. The server refuses a prompt whose PDFs have more pages than the model reads in one request. PDFs show as document chips. Each message takes up to eight attachments, with a combined limit of 5 MiB. Pasting or picking HEIC and other file types is refused. Dropped files that are not images or PDFs, images and PDFs past the limits, and dropped folders upload instead to `.caudra/uploads` in the session's directory, with the [upload progress card](/docs/serve/files/), and the draft links each file and folder once it is there. Caudra writes a `.gitignore` into that folder, so Git ignores it. A session outside every listed project takes only images and PDFs. A text paste of 32 KiB or more becomes a text attachment. The text still goes to the model as context. Messages have a 512 KiB text limit, including text attachments.
+To search resources, open `Attach` (the paperclip beside the session pickers) and choose `MCP resource`. The list tells you when servers are still starting and more resources can appear.
 
-The pencil on an image chip opens the [image editor](#image-editor), where you mark what the model should look at. Click any other chip to see what it sends. A quote, pasted text, or MCP resource text opens in an editor, with its source and the header the model reads it under. Edit it and choose **Save**, or `Mod+S`. Closing with unsaved edits asks first. A file mention shows its path with **Copy**, and a preview of the file when it is in the session's worktree, because the agent reads the file itself. A PDF opens in the PDF viewer. Each chip, and the editor's summary line, ends with an estimate of the tokens the attachment adds, such as **~1.2k tokens**. A file mention shows none.
+- Text appears as a quote chip, marked `(truncated)` if the server shortened it.
+- Images become attachments. For other binary data, a chip says the content was not attached.
 
-While a turn runs or prompts wait, **Send** becomes **Next**. A turn that a TUI started in a session it shares counts too. Enter sends the prompt after the current run, Ctrl+Enter or Cmd+Enter guides the running turn, and Ctrl+Shift+Enter or Cmd+Shift+Enter replaces it. The arrow beside **Next** offers **Guide** and **Replace**, and a row below the composer names the keys, except on touch screens. Guidance waits in the **Guide** section until the turn takes it in, and then shows in the conversation. The queue lives on the server and survives a tab reload or close. Every tab attached to the session, and the TUI that shares it, sees its changes. Waiting prompts show in a tray above the composer, or in a sheet on a phone, by section, each with who queued it, its mode, and its attachments. Drag a row, use its `⋯` menu, or use the keys in [Queue](/docs/queue/#in-the-web-ui) to move, edit, send, or delete it. **Together** lets compatible waiting prompts share the next turn, then turns itself off. Unsaved edits do not hold a prompt in the queue. When another tab or the TUI changed the queue first, the tray shows the latest state and tries a move once more if it still applies. Otherwise the change does not apply and the tray says why. A prompt open in the TUI editor stays as it is. When a prompt started the turn, **Stop** drops the prompts this tab queued since it opened. Prompts other tabs queued run next. After a failed turn, waiting prompts stay queued. `/compact` sent while a turn runs waits in **Up next** as a row that no prompt moves past.
+### Quote a selection
 
-A prompt sent in Plan while Build work runs, such as a turn, a subagent, or a shell job, asks first, as the TUI does. **Submit in Plan** offers **Keep editing**, **Queue in Plan**, and **Stop work and submit in Plan**. **Keep editing**, Escape, or a click outside the dialog puts the prompt and its attachments back in the composer. **Queue in Plan** puts the prompt in the queue. It waits there until that work, background tasks included, and its reports end, then runs in Plan. **Stop work and submit in Plan** stops the work and sends the prompt at once. If the work does not stop, the prompt does not run. The conversation says why, and the prompt goes back to the composer. The dialog belongs to its session and stays open when you switch tabs. A prompt sent from the queue tray cannot ask, so the tray says to send it from the composer instead. A session linked from another Caudra process never asks.
+Select text in a reply, prompt, or tool output to cite it in a draft. On phones the button appears below the selection.
 
-Selecting Plan while such work runs stops nothing. The session stays in Build until the work ends, and a line below the composer says **Plan selected, Build in force until the work ends**, also after a reload. A Plan prompt that waits for the work says so in the queue tray, and its menu offers **Stop work and run**, which stops the work and runs the prompt next. Switching back to Build hides that action. The waiting prompt still runs in Plan once the work ends, so delete it and send it again to run it in Build.
+| Destination | Action |
+| --- | --- |
+| Current chat | Choose `Cite in composer` or press `Mod+Shift+L`. A toast confirms the quote if the composer is out of view. |
+| Another chat | Use the chevron beside the button or `Quote in another session` in a prompt or reply's `⋮` menu. The [picker](#add-to-a-session) excludes the source session. |
 
-The model picker puts starred models in **Favorites** above the rest of the catalog. Select a star to add or remove a favorite without selecting the model. Changes from the TUI and other clients update the picker.
+In an open file, a diff, a text draft, or an app's source, the button over a selection and `Mod+Shift+L` [add it to a session](#add-to-a-session) instead.
 
-**Edit** on an earlier prompt asks before removing that prompt and everything after it from the conversation. Every attached tab sees the rewind. The returned text and attachments replace the current draft, and the composer receives focus. Files are not reverted. Editing is unavailable while a turn runs or a question waits for an answer. **Retry** reruns the last prompt when the server supports it. Otherwise it is disabled with **Needs a newer server**.
+Each quote chip names its source, such as `Reply` or a path and line numbers. The model receives quotes after the prompt under source headings. A quote holds up to 16 KiB of text, and the quotes in one message hold up to 64 KiB.
 
-Text drafts, quotes, and prompt history are saved per session in this browser's local storage. Other unsent attachments stay in memory and are lost on reload. History keeps up to 40 prompts per session, with prompts longer than 32,768 characters kept only until reload. Local storage keeps up to 30 sessions within a 2 MiB text budget. Drafts and prompt history do not sync to other browsers or the TUI.
+### Attach files and text
+
+Paste images or PDFs, drop files anywhere in chat, or use `Images` or `PDF` in `Attach`. While you drag files over the chat, it shows where they land. Each message takes up to eight attachments, with a combined limit of 5 MiB.
+
+- Images can be PNG, JPEG, WebP, or GIF. Pasting or picking HEIC or any other file type is refused.
+- PDF drops, pastes, and the `PDF` item need a server that supports PDF prompts. Otherwise the item is disabled with `Needs a newer server`. A model that cannot read PDFs gets a note naming each attached PDF instead. The server refuses a prompt whose PDFs have more pages than the model reads in one request.
+- Dropped files that are not images or PDFs, images and PDFs past the limits, and dropped folders upload to `.caudra/uploads` in the session's directory, with the [upload progress card](/docs/serve/files/#upload-files-and-folders). The draft links each file and folder once it is there. A `.gitignore` in that folder keeps uploads out of Git.
+- A session outside every listed project takes only images and PDFs.
+- Pasting 32 KiB of text or more creates a text attachment. The model still reads it as context. The 512 KiB message text limit includes text attachments.
+
+### Inspect attachments
+
+Click a chip above the prompt to see what the model receives, or use its remove button. Chips and the editor summary estimate added tokens, such as `~1.2k tokens`, except for file mentions.
+
+| Chip | What opens |
+| --- | --- |
+| Image thumbnail | The pencil opens the [image editor](#image-editor). |
+| Quote, pasted text, or MCP text | An editor shows the source and heading the model reads. Use `Save` or `Mod+S`. Closing with unsaved edits asks first. |
+| File mention | The path with `Copy` and, for files in the session worktree, a preview. The agent reads the file itself. |
+| PDF document | The [PDF viewer](/docs/serve/previews/) |
+
+### Steer a running turn
+
+`Send` becomes `Next` while prompts wait or a turn runs, including a turn started in a shared TUI. Open the arrow beside `Next` for the other actions. Except on touch screens, shortcuts appear below the composer.
+
+| Action | Key | When the prompt runs |
+| --- | --- | --- |
+| `Next` | `Enter` | After the current run |
+| `Guide` | `Ctrl+Enter` or `Cmd+Enter` | During the turn. Guidance waits under `Guide` until the turn accepts it, then appears in chat. |
+| `Replace` | `Ctrl+Shift+Enter` or `Cmd+Shift+Enter` | In place of the running turn |
+
+The queue survives closing or reloading a tab. All attached tabs and the shared TUI see changes. The tray above the composer (a sheet on phones) groups prompts by section with sender, mode, and attachments.
+
+- Drag a row, open `⋯`, or use the [queue keys](/docs/queue/#in-the-web-ui) to move, edit, send, or delete prompts. Unsaved edits do not delay a prompt. A prompt open in the TUI editor stays unchanged.
+- `Together` lets compatible waiting prompts share the next turn, then turns itself off.
+- `/compact` sent while a turn runs waits in `Up next` as a row that no prompt moves past.
+- If another tab or the TUI changed the queue first, the tray shows the latest state and tries a move once more if it still applies. Otherwise the change does not apply and the tray says why.
+- `Stop` cancels the turn. If a prompt started it, `Stop` also drops prompts this tab queued since opening. Other tabs' prompts run next. A failed turn leaves waiting prompts queued.
+
+### Submit in Plan
+
+Selecting `Plan` while `Build` work runs stops nothing. The session stays in `Build` until the work ends, and the line below the composer says `Plan selected, Build in force until the work ends`, also after a reload.
+
+Sending a `Plan` prompt during a `Build` turn, subagent, or shell job opens `Submit in Plan`, as in the TUI. The dialog stays with the session across tab switches.
+
+| Choice | Result |
+| --- | --- |
+| `Keep editing`, `Escape`, or click outside | Return the prompt and attachments to the composer. |
+| `Queue in Plan` | Wait for all work, including background tasks and reports, then run in `Plan`. |
+| `Stop work and submit in Plan` | Stop the work and send immediately. If work cannot stop, chat explains why and returns the unsent prompt to the composer. |
+
+The queue tray marks a `Plan` prompt that waits for the work. `Stop work and run` in its menu stops the work and runs the prompt next. Switching back to `Build` hides this action, and the waiting prompt still runs in `Plan`. To run it in `Build`, delete it and send it again.
+
+A prompt sent from the queue tray cannot open the dialog, so the tray says to send it from the composer. A session linked from another Caudra process never asks.
+
+### Edit or retry a prompt
+
+`Edit` asks before removing an earlier prompt and everything after it in all attached tabs. The prompt and attachments replace your draft, and focus returns to the composer. Files stay unchanged.
+
+- Editing is unavailable during a turn or while a question awaits an answer.
+- `Retry` reruns the last prompt. If disabled with `Needs a newer server`, update the server.
+
+### Drafts and history
+
+This browser keeps text drafts, quotes, and prompt history per session without syncing them to other browsers or the TUI.
+
+- History holds up to 40 prompts per session. The browser saves up to 30 sessions within 2 MiB of text.
+- Reloading loses other unsent attachments and history entries over 32,768 characters.
 
 ### Image editor
 
-The image editor opens from the pencil on an image chip and from a [browser screenshot](/docs/serve/browser/). **Arrow** and **Rectangle** draw as you drag, and **Pen** draws freehand. Hold Shift to keep a box square or an arrow at a multiple of 15°. **Label** opens a text field where you click, and Enter places the label. **Numbered marker** places 1, 2, 3, and so on with each click. Marks are red, yellow, green, or blue. The **Size** menu makes them **Small**, **Medium**, **Large**, or **Extra large**, which scales lines, arrowheads, markers, and label text together. **Highlight fill** fills boxes with a see-through tint of their color.
+Open the image editor from an image chip's pencil or a [browser screenshot](/docs/serve/browser/). Tooltips show Excalidraw shortcuts. Digit keys work by position on any keyboard layout.
 
-**Select** picks the mark you click, and Shift+click adds a mark to the selection or takes it out. Drag over an empty area to select every mark inside the box. Drag the selection to move it, and hold Shift to keep the move straight. Drag a box's corner or an arrow's end to reshape it. A color, size, or fill then applies to the selection. **Delete mark** or the Delete key removes it, renumbering the markers after it. Double-click a label, or select it and press Enter, to change its text. Emptying the text deletes the label. **Eraser** deletes each mark you drag across. Escape drops the selection. **Undo** and **Redo** step through your changes, and **Clear marks** removes every mark. An image takes up to 100 marks. On a PDF page or a video frame, the marks of the file's other notes count toward them.
+| Tool or action | Shortcut | Use |
+| --- | --- | --- |
+| `Select` | `V` or `1` | Click a mark, `Shift+click` to toggle it, or drag from empty space to enclose marks. `Escape` clears the selection. |
+| `Rectangle` | `R` or `2` | Drag a box. Hold `Shift` for a square. |
+| `Arrow` | `A` or `5` | Drag an arrow. Hold `Shift` for multiples of 15°. |
+| `Pen` | `P` or `7` | Draw freehand. |
+| `Label` | `T` or `8` | Click, type, then press `Enter`. Double-click or press `Enter` on a selected label to edit. Empty text deletes it. |
+| `Numbered marker` | `M` | Click for consecutive numbers starting at 1. |
+| `Eraser` | `E` or `0` | Drag across marks to delete them. |
+| Color | `S`, then `Q`, `W`, `E`, or `R` | Red, yellow, green, or blue, respectively |
+| `Highlight fill` | `G` | Tint boxes with their color. |
+| `Size` | `Mod+Shift+<`, `Mod+Shift+>` | Shrink or enlarge lines, arrowheads, markers, and text together. Choose `Small`, `Medium`, `Large`, or `Extra large`. |
 
-The wheel scrolls the image, and so does a drag with Space held or with the middle button. `Mod` with the wheel zooms at the pointer, as does a pinch on a trackpad. On a touch screen, two fingers pinch to zoom and drag to pan. The buttons in the corner zoom out and in, and the percentage between them fits the whole image in view again. Zoom goes up to eight times the fitted size, or to 100% when that is larger.
-
-**Save** draws the marks into the image, and the chip says **with marks**. The editor keeps the original, so opening it again changes the marks, and removing them all restores the image. The model receives the marked image followed by a list of its marks, with their positions in the image's pixels and the text of each label.
-
-The editor uses Excalidraw's keys. A button's tooltip names its keys, and `?` lists them all. Digits go by their place on the keyboard, so they work in any layout.
+Color, size, and fill apply to selected marks. Drag to move them, holding `Shift` for a straight move. Drag a box corner or arrow end to reshape it.
 
 | Shortcut | Action |
-|---|---|
-| `V` or `1` | Select |
-| `R` or `2` | Rectangle |
-| `A` or `5` | Arrow |
-| `P` or `7` | Pen |
-| `T` or `8` | Label |
-| `M` | Numbered marker |
-| `E` or `0` | Eraser |
-| `S`, then `Q`, `W`, `E`, or `R` | Red, yellow, green, or blue |
-| `G` | Highlight fill |
-| `Mod+Shift+<` or `Mod+Shift+>` | Smaller or larger |
-| `Mod+Z` | Undo |
-| `Mod+Shift+Z`, or `Ctrl+Y` off a Mac | Redo |
-| `Mod+A` | Select every mark |
-| `Mod+D` | Duplicate the selection |
-| Arrow keys | Move the selection 1 screen pixel, or 5 with Shift |
-| `Enter` | Edit the selected label |
-| `Delete` or `Backspace` | Delete the selection |
-| `Mod+Delete` or `Mod+Backspace` | Clear marks |
-| `Mod+=` or `Mod+-` | Zoom in or out |
-| `Mod+0` | Zoom to 100% |
-| `Shift+1` | Fit the image in view |
-| `Shift+2` | Zoom to the selection, or to every mark |
-| `?` | List the shortcuts |
+| --- | --- |
+| `Mod+A`, `Mod+D` | Select all, duplicate selection |
+| Arrow keys | Move 1 screen pixel, or 5 with `Shift` |
+| `Delete` or `Backspace` | `Delete mark`: delete the selection and renumber the markers after it. |
+| `Mod+Delete` or `Mod+Backspace` | `Clear marks` |
+| `Mod+Z` | `Undo` |
+| `Mod+Shift+Z` or, outside macOS, `Ctrl+Y` | `Redo` |
+| `?` | List shortcuts |
+| Wheel, `Space`+drag, middle-button drag, or two-finger touch drag | Scroll or pan |
+| `Mod`+wheel or trackpad pinch | Zoom at the pointer. On touch screens pinch with two fingers. |
+| `Mod+=`, `Mod+-` | Zoom in or out like the corner buttons. The maximum is eight times the fitted size or 100%, whichever is larger. |
+| `Mod+0` | Zoom to 100%. |
+| `Shift+1` or click the percentage | Fit the whole image. |
+| `Shift+2` | Zoom to the selection or all marks. |
+
+An image takes up to 100 marks. On a PDF page or a video frame, the marks of the file's other notes count toward the limit.
+
+`Save` draws the marks into the image and labels the chip `with marks`. The editor keeps the original, so reopening it changes the marks, and removing them all restores the image. The model receives the marked image, then a list of marks with pixel positions and label text.
 
 ## Add to a session
 
-Files, diffs, notes, artifacts, graph selections, browser tabs, app sources, pull requests, and issues can add what they show to a session's message box. Each has a button that names the session it adds to, such as **Add to Fix the login form** or **Add selection to Fix the login form**, and adds there in one click. The chevron beside it, **Choose session…**, opens the **Add to a session** picker. In a menu, **Add to session** opens a submenu instead. It lists up to five sessions, the one a click adds to first, then **Choose session…**, and **New session in** the source's project when it has one. When no session suits the source, the button reads **Add to session** and opens the picker.
+Add files, diffs, notes, artifacts, graph selections, browser tabs, app sources, pull requests, or issues to a session draft.
 
-The picker lists sessions in groups. **Suggested** holds up to five sessions that suit the source: the one you chose for it last, the sessions that ran, checked out, or published an app, the open session, and the sessions that work in its worktree or project. **Needs you**, **Working**, and **Finished** list the others, with the 20 latest finished sessions. Type to filter them by title and folder. The search also asks the server and every linked machine, and lists what they find under **Older** and **Archived**. Each row says why it suits the source, and names its project, its machine, and the attachments waiting in its draft. The arrow keys move, Enter adds, and `Mod+Enter` starts a session.
+| Control | Action |
+| --- | --- |
+| `Add to Fix the login form` or `Add selection to Fix the login form` | Add directly to the named session. |
+| Chevron (`Choose session…`) | Open the `Add to a session` picker. A button without a suitable session reads `Add to session` and opens the picker. |
+| `Add to session` in a menu | List up to five sessions, default first, then `Choose session…` and `New session in` the source project if available. |
 
-**New session** at the bottom of the picker starts a session and adds to it. For a source with no project, such as an app or a pull request, a list beside it picks the project, starting with the one you used last.
+Each picker row explains the match and shows project, machine, and waiting attachments. Type to filter by title and folder. Use arrow keys to move and `Enter` to add.
 
-Caudra remembers the session you pick for each source, such as each file, browser tab, app, or pull request, in this browser. Caudra never swaps that session for another. When it is archived, deleted, or on a machine that is offline, the button opens the picker, which says the session is no longer available. After an add, a toast names the session, and Caudra opens that session's chat and switches to it. A browser tab and an app's **Source** tab stay in front instead, and the toast offers **Open chat**. A file from **Files** or a tab's menu goes in as a link, so only a session on the same machine whose directory holds the file can take it. Another session refuses it, and the toast says why.
+| Group | Sessions |
+| --- | --- |
+| `Suggested` | Up to five, including your last choice for this source, sessions that ran, checked out, or published an app, the open session, and worktree or project matches |
+| `Needs you`, `Working`, `Finished` | Remaining sessions, including the latest 20 finished ones |
+| `Older`, `Archived` | Search results from the server and every linked machine |
+
+`New session` at the bottom or `Mod+Enter` starts a session and adds to it. For sources without a project, such as apps or pull requests, the adjacent project list defaults to your last choice.
+
+- This browser remembers the session you pick for each source, such as each file, browser tab, app, or pull request, and never swaps it for another. When that session is archived, deleted, or on a machine that is offline, the button opens the picker, which says the session is no longer available.
+- A toast names the destination and chat opens there. Browser tabs and app `Source` tabs stay in front and offer `Open chat` in the toast.
+- Files added from `Files` or a tab menu are links. Only sessions on the same machine whose directory contains the file accept them. A toast explains refusals.
 
 ## Session controls
 
-Each session lists the [native controls](/docs/acp/session-controls/#native-session-controls-experimental) it supports, and the page offers only those. Of these controls, a session the server starts lists only Stop and `/compact`. A native session that another Caudra process shares with the server can list more:
+Open `Controls` at the end of the line above the composer to see `Session controls` beside chat or at the bottom of a phone screen.
 
-- **Controls.** **Controls** at the end of the line above the composer opens **Session controls** beside the conversation, or at the bottom of a phone screen. Every session has it, for **Density**, which sets how much finished work stays open in the timeline. It also holds the sections the session lists. **Goal** shows the session's goal: its condition, its status, how many times it was checked, and the reason the last check gave. It also says when autopilot set the goal. The goal's **⋯** menu has **Replace**, which changes the condition, and **Clear goal**, which asks first and removes the goal. A finished goal stays there with its result until you choose **Dismiss** or **New goal** in that menu. With no goal, it sets one. **Autopilot** turns autopilot on or off. Turning it on with a condition typed and no goal set also sets that goal. Both follow changes from the TUI, autopilot, and other tabs as they happen. A session whose owner does not report its goal shows **Set goal**, **Clear goal**, **Engage autopilot**, and **Stop autopilot** instead. While a goal is in progress or autopilot is on, the line above the composer names it, and a click there opens **Session controls**. **Hooks** has **Pause all** and **Resume all** in its **⋯** menu, and each hook's **⋯** menu arms or disarms it. Each hook shows its state, such as **Needs approval**, with the reason. **Model and effort** switches the model or thinking effort, and the next request uses it. While the session waits after a failed request, a notice at the top says so, and its **Retry now** ends the wait. **Undo the last revert** reverses a revert. **Density** comes last. Each section shows what the session answered, or why it refused.
-- **Revert.** **Revert** on a prompt restores the conversation, the files, or both to how they were before that prompt, in every tab.
-- **Other controllers.** A prompt another controller sent shows **From** and its name, such as **From TUI**. A question or approval answered elsewhere closes and says who answered it. When the owner replaces the conversation, as a compaction or revert in the TUI does, the page loads the conversation again and keeps your draft.
-- **Forks.** **Fork from here** opens the new session with the draft the owner hands over in its composer. When the owner warned about the fork, the warning shows above the composer until you dismiss it.
-- **Tasks.** In [Tasks](#background-work) and in a subagent's conversation, **Model and effort** and **Retry now** in the subagent's menu (⋯) switch its model and effort and end its retry wait.
+Every session offers `Density` last to set how much finished work stays open in the timeline. Each section shows the response or refusal reason.
+
+Of the [experimental native controls](/docs/acp/session-controls/#native-session-controls-experimental), server-started sessions list only `Stop` and `/compact`. Sessions shared by another Caudra process can offer more.
+
+| Control | Use |
+| --- | --- |
+| `Goal` | Set a condition or check its status, check count, last reason, and whether autopilot set it. In `⋯`, use `Replace` to change it or confirm `Clear goal`. Results stay until `Dismiss` or `New goal`. |
+| `Autopilot` | Toggle autopilot. Turning it on with a typed condition and no goal also sets the goal. |
+| `Hooks` | Use `⋯` for `Pause all` or `Resume all`. Each hook shows its state, such as `Needs approval`, the reason, and a `⋯` menu to arm or disarm it. |
+| `Model and effort` | Change the model or thinking effort. The next request uses it. |
+| `Retry now` | End the wait shown at the top after a failed request. |
+| `Undo the last revert` | Reverse a revert. |
+
+The line above the composer names an active goal or autopilot. Click it to open the controls. Both update live from the TUI, autopilot, and other tabs. If the owner does not report goals, use `Set goal`, `Clear goal`, `Engage autopilot`, or `Stop autopilot` instead.
+
+In shared conversations:
+
+- `Revert` on a prompt restores chat, files, or both to before that prompt in every tab. When the owner replaces chat through compaction or revert, the page reloads it and keeps your draft.
+- `Fork from here` opens a new session with the owner's draft. Any fork warning stays above the composer until dismissed.
+- `From` identifies prompts from other controllers, such as `From TUI`. Questions and approvals answered elsewhere close and name who answered.
 
 ## Background work
 
-Open **Tasks** in the right panel, or in the bottom bar below 1024 pixels wide, to see the session's subagents and background commands. A child task appears under the task that started it. Rows show status, elapsed time, and the latest activity and model when the server supplies them. A stack of layers marks a task that runs in the background, and an hourglass one the turn waits for. With no session open, the panel lists the sidebar's first eight sessions, and the one you choose opens on **Tasks**.
+Open `Tasks` in the right panel (bottom bar below 1024 pixels wide) to see subagents and background commands. With no open session, choose from the sidebar's first eight sessions to open one on `Tasks`.
 
-Select a subagent to open its [conversation](/docs/serve/chat/) in the chat, as **Open conversation** on its card does, or a command to open its output. On a phone, the page switches to the chat. **Tasks** then shows the task's details and reports, with the arrow back to the list at the top. A finished run of a task that started again opens as that earlier run, which takes no guidance. A subagent that another agent runs shows the messages it saved, else the calls its card saw, else a line that says Caudra cannot show it. **Task actions** (⋯) in a subagent's details holds **Move to background**, **Retry now**, and **Model and effort**. **Move to background** moves a running subagent out of the turn that waits on it, as the TUI's task panel does. A background command has **Stop task** instead. A finished task cannot be stopped. When the server refuses a request, its reason appears beside the controls. The list holds running tasks and the finished tasks the server still keeps, so older tasks of the session can be missing. On a server too old to read a run's latest messages, the conversation says to update Caudra on the server.
+Children appear under their parent task. Rows show status, elapsed time, and, when available, latest activity and model. Stacked layers indicate background work. An hourglass means the turn is waiting.
 
-Subagent rows in the sidebar and **Open in Tasks** on chat cards open the same panel. A link such as `/sessions/<id>?panel=tasks&task=<task-id>` selects a task without replacing the main conversation. Reconnecting reloads the task list and the open conversation. When a TUI holds the session, the panel is read-only. On an older server, the panel names the controls that need a server update.
+| Action | Result |
+| --- | --- |
+| Select a subagent or use `Open conversation` on its card | Open its [conversation](/docs/serve/chat/) in the chat. A subagent that another agent runs shows the messages it saved, else the calls its card saw, else a line that says Caudra cannot show it. |
+| Select a command | Open its output. |
+| Choose a sidebar subagent or `Open in Tasks` on a chat card | Open the task panel. `/sessions/<id>?panel=tasks&task=<task-id>` selects a task without replacing the main conversation. |
+| `Task actions` (`⋯`) in subagent details | `Move to background` moves a running subagent out of the turn that waits on it, as the TUI's task panel does. `Retry now` ends the subagent's retry wait, and `Model and effort` switches its model and effort. Both are also in the `⋯` menu of the subagent's conversation. |
+| `Stop task` | Stop a running background command. Finished tasks cannot stop. |
+
+Selecting a conversation or output switches phones to chat. `Tasks` shows details and reports with a back arrow above. Reconnecting reloads the list and open conversation.
+
+- The list holds running tasks and the finished tasks the server still keeps, so older tasks of the session can be missing. A finished run of a task that started again opens as that earlier run, which takes no guidance.
+- A TUI-held session makes the panel read-only. Refusals appear beside controls. Update Caudra on the server if the panel flags unavailable controls or chat cannot read recent messages.
 
 ## Commissions
 
-Each [commission](/docs/messaging/commissions/) call a `code` snippet makes through `messaging` shows a card for the commission. The card names the assignee and the machine it runs on, such as `@builder on studio`, and shows its state and the latest report or result. The card reads the commission from the hub again each time the hub reports a change, and each time a report or outcome on it reaches the chat, so **Watch** appears once a machine starts on it. The **Tasks** panel adds **Remote commissions** under the session's tasks, listing every commission the session's agent requested.
+Each `messaging` [commission](/docs/messaging/commissions/) call in `code` shows a live card with assignee and machine (such as `@builder on studio`), state, and latest report or result. `Tasks` lists all commissions the agent requested under `Remote commissions` below session tasks.
 
-**Watch** on a card, or on a commission in the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), opens a read-only view of the assignee's work. Its title reads `Remote · @assignee on <machine> · <commission id> · untrusted agent output`. The view shows the assignee's messages and tool calls as they arrive, with a line where each attempt starts and ends. It shows only the commission's part of the assignee's session. **Show whole conversation** shows the rest of that session too. The view has no composer. Closing it leaves the work running.
+| Control | Result |
+| --- | --- |
+| `Watch` on a card or in the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) | Once work starts, watch messages and tool calls live with attempt boundaries. The read-only view has no composer. Closing leaves work running. |
+| `Show whole conversation` | Expand beyond the commission to the assignee's full session. |
+| `Live work` below `Watch` | Watch inline with `Guide` and `Cancel commission`. Collapse to disconnect. |
+| `Guide` | For accepted or ongoing work, send [guidance](/docs/messaging/commissions/#guidance) from the view or inbox. `Interrupt its current step` also stops that step. |
+| `Cancel commission` | Give a reason and cancel the commission. |
 
-**Live work** under **Watch** shows the same messages and tool calls inside the card, with **Guide** and **Cancel commission**. The card connects to the assignee's session when you expand it, and disconnects when you collapse it.
+The title reads `Remote · @assignee on <machine> · <commission id> · untrusted agent output`.
 
-When the view cannot show the work live, it reads `Live view unavailable:` and the reason. The reason can be that no machine has started the commission, that its machine is offline or not linked, that the session is private, or that the Caudra on that machine is too old. A session that stopped shows the conversation it saved. The hub's state and the commission's notes stay shown in every case.
-
-While the commission is accepted or in progress, **Guide** in the view and in the inbox sends the assignee your guidance, as [Guidance](/docs/messaging/commissions/#guidance) describes. **Interrupt its current step** also stops the assignee's current step. **Cancel commission** asks for a reason and cancels the commission. Both go out at the commission's revision as the page last read it. When the commission changed since then, the hub's refusal shows as the hub wrote it, the page reads the commission again, and the next try uses the new revision.
+- When the view cannot show the work live, it reads `Live view unavailable:` and the reason: no machine has started the commission, its machine is offline or not linked, the session is private, or the Caudra on that machine is too old. A session that stopped shows the conversation it saved. The hub's state and the commission's notes stay shown in every case.
+- If the commission changed since the page last read it, guidance or a cancellation shows the hub's refusal as the hub wrote it, and the page reads the commission again. The next try applies to the commission as it is now.
 
 ## Move a session to the server {#take-over-a-session}
 
-On Linux and macOS, the notice for an unshared public session held by a TUI offers **Move to server** and **Move to server now**. **Move to server** asks the TUI to let go of the session once its current turn ends, together with any approval or question that turn waits on. **Move to server now** asks you first, then has the TUI stop the turn at once, with the subagents it started. The TUI shows a notice, saves the session, and closes only that tab. When it was the last tab, a new session takes its place. The TUI answers once the session has stopped there and no process of the TUI holds it. The server then opens the session itself, so no other program can open it in between, and the page opens it for writing, with everything the TUI saved. When no page opens the session within a minute, for example because you closed the browser, the server closes it again, so a TUI can open it. Moving a session the server already has open opens it at once, and one no other program holds opens in the page as **Open here** does. While a worktree removal is still moving the session, the move is refused, so move it again once the removal ends. When the TUI exits while it lets go, the session moves to the server all the same. The server asks only the process that holds the session, over that process's link to it, and only a process that uses the server's state directory. A TUI linked with `[link] auto_local` off or after `/link off` still takes the request over its local-control link, as [Session status](/docs/serve/events/#session-status) describes.
+On Linux and macOS, use the notice for an unshared public TUI session to move it to the server. The TUI must link to the server for its state directory. The [local-control link](/docs/serve/events/#session-status) works even with `[link] auto_local` off or after `/link off`.
 
-The TUI also keeps the session while its workbench has unsaved edits, and while it changes its workspace, including when either starts while it saves the session. **Move to server** waits for these to end, and **Move to server now** is refused with the reason. The TUI has 10 seconds to let go. When it does not, for example because its turn runs longer or the process is stopped, the banner says that the TUI kept the session, and the session stays open in the TUI. A program other than the TUI, such as `caudra acp` or a headless run, cannot be asked, and the banner says to quit it there. On other platforms, such as Windows, the banner offers no move to the server, so quit the session in the TUI and press **Open here**. When two browsers move the same session at once, one opens it and the other says that another take-over is under way.
+| Browser action | Linked TUI command | What happens |
+| --- | --- | --- |
+| `Move to server` | `/move-to-server` | Wait for the turn, including pending approvals or questions, to end. |
+| `Move to server now` | `/move-to-server now` | Stop the turn and its subagents immediately. Only the browser asks for confirmation. |
 
-In a linked TUI, `/move-to-server` moves the current tab's session as **Move to server** does, and `/move-to-server now` as **Move to server now** does, without asking first. Once the server holds the session, the TUI opens it again in a [remote tab](/docs/serve/link-tui/#attach-a-tui-to-a-session). When the move fails, the tab stays and flashes `The session stays here` with the reason. The command needs this TUI linked to the server of its state directory, and a remote tab refuses it.
+The TUI shows a notice, saves the session, and closes only that tab. When it was the last tab, a new session takes its place. The server then opens the session itself, so no other program can open it in between, and the page opens it for writing with everything the TUI saved. When the TUI exits while it lets go, the session still moves to the server.
+
+After `/move-to-server`, the TUI opens the session again in a [remote tab](/docs/serve/link-tui/#attach-a-tui-to-a-session) once the server holds it. A remote tab refuses the command. On failure, the tab stays and flashes `The session stays here` with the reason.
+
+| Situation | What to do |
+| --- | --- |
+| Unsaved workbench edits or workspace changes, even during save | Finish the changes. `Move to server` waits and `Move to server now` refuses with a reason. |
+| The TUI does not let go within 10 seconds, for example because its turn runs longer or the process is stopped | The banner says the TUI kept the session, and the session stays open in the TUI. Move it again later. |
+| Worktree removal is moving the session | Retry after removal. |
+| Windows or another unsupported platform, or a program such as `caudra acp` or a headless run holds the session | Quit the session there and choose `Open here`. |
+| Two browsers try at once | One opens the session. The other reports a takeover in progress. |
+| The server already has the session or no program holds it | The move opens it immediately. |
+| No page opens the moved session within a minute | The server releases it. You can reopen it in a TUI. |

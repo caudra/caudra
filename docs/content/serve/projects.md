@@ -3,37 +3,119 @@ title: "Projects and worktrees"
 description: "How Caudra Serve lists projects and Git worktrees, and how to add, create, and remove them."
 ---
 
-The server lists a project for every directory a saved session works in, every directory a session open in the server works in, and every directory you add. Starting or opening a session in a directory no listed project holds loads the list again, so a new session's files are available before its first prompt. A git repository is one project, named after its main checkout, wherever in it a session works. Its linked worktrees are listed under it, the main checkout first, each with its branch and the sessions that work in it. A bare repository is a project named after its own directory, with linked worktrees only. A submodule is the main checkout of a repository of its own, so its linked worktrees are listed under it. A directory outside git is a project of its own with no worktrees. Added projects stay listed after the server restarts, until you remove them. The server watches the files git keeps for each listed repository's checkouts. A worktree created or removed elsewhere, by `/worktree` or by git, shows up on open pages at once, and so does a branch switch in one. A worktree directory deleted without git leaves the list the next time it loads.
+Caudra Serve lists directories you add and those where saved or open server sessions work. Added projects survive restarts until you remove them. Starting or opening a session outside listed projects refreshes the list so you can use its files before the first prompt.
 
-When a session's shell runs `git worktree add`, Caudra records which session added the worktree, through the same git hook that [credits commits](/docs/serve/files/). The sidebar lists the new worktree under the linked worktree where that session worked when it added it. A worktree added from the main checkout stays directly under the project, and so does one added by hand or by a session deleted since. A subagent's worktree counts as its parent session's. The row of a worktree a session added has a chip with that session's [status](/docs/serve/events/#session-status) icon. Click the chip to open the session. A worktree removed and added again at the same path names no session. Caudra records nothing for `git worktree add --no-checkout` or `--orphan`, which run no checkout hook. With git older than 2.54, Caudra instead compares the repository's worktrees before and after each command that contains `worktree add`. It misses worktrees added in other repositories and worktrees a script adds without those words in the command.
+| Directory | Project and worktrees |
+| --- | --- |
+| Anywhere in a Git repository | One project named after the main checkout. The main checkout comes first, then linked worktrees, each with its branch and sessions. |
+| Bare repository | Project named after the repository directory, with linked worktrees only |
+| Submodule | Main checkout of a separate project with its own linked worktrees |
+| Outside Git | Separate project without worktrees |
 
-The arrow on a row with worktrees under it hides them, and this browser remembers that. While they are hidden, the row's marks count their sessions too. Picking one of the hidden worktrees shows them again.
+Branch switches and worktrees added or removed through Git or `/worktree` appear immediately on open pages. A directory deleted outside Git disappears on the next list refresh.
 
 ## The projects list
 
-The project button in the sidebar, under the search box, opens the list of projects. Each project and worktree row has a button that starts a new session in its directory, and a **⋯** menu with the rest of its commands. A repository's menu has **New worktree…**, which asks for a branch and creates the worktree, then picks it and starts a chat there. The menu also has **Open board** for a git repository's [board](/docs/board/), **Copy path**, and [**Publish to**](/docs/integrations/#publish-a-project) when a project has no remote on a connected host. **Remove…** on a worktree row asks before it removes the worktree. **Remove…** on a project row asks before it removes the project, and lists the sessions it archives and the terminals, browser tabs, and tabs on the page that close. A project or worktree row shows the icon of the most pressing [status](/docs/serve/events/#session-status) among its sessions, with **Done** ahead of **Working**, and how many sessions have that status when more than one does. A robot icon and a number count their running subagents, and a dot means they have shell commands running. A project row counts the sessions of all its checkouts, and a worktree row counts only its own. While sessions outside the picked row need you or work, the project button shows the same marks for them. On the collapsed sidebar's folder button, the icon of their most pressing status sits at the corner. On a screen 768 pixels wide or more, a row's buttons show when the pointer or the keyboard focus reaches the row. Right-click a row, or touch and hold it, for a menu with the same commands. When the server refuses, the row says why until you dismiss it. A refusal that names sessions, changed files, or terminals links each one, and so does the dialog before a project's removal. Click one to close the dialog and show it: a session opens its chat, a file opens its diff, and a terminal, browser page, or tab comes to the front, in the project or worktree it belongs to.
+Open the project button below sidebar search to see projects and worktrees. Each row has a button to start a session there. At widths of 768 pixels or more, hover or focus the row to show its buttons.
 
-The button beside **Projects** in that list opens a folder browser. It starts in your home folder, or in the first allowed root when the machine's roots leave home out. Buttons above the list go to your home folder, to each allowed root, and to the folders that hold listed projects. Click a folder to open it, or click a part of the path above the list to go back up it. You can also type a path and press Enter. A path that starts with `~` starts in your home folder. Tab in the path field completes a folder name, or the part that all matching names share. The arrow keys, Home, and End move between folders, Enter opens one, and **Up** and Backspace in the list open the folder above. Git repositories show a branch icon, and folders that are already projects show **Project**. Folders whose names start with a dot stay out of the list until you turn on **Show hidden**, which this browser remembers. Inside a folder whose name starts with a dot, such as `~/.config`, the list shows them without changing that setting. **Add** adds the folder shown as a project and picks it. Each folder's row has its own **Add** button, which shows when the pointer or the keyboard focus reaches the row. For a folder that is already a project, the button reads **Open** and picks that project. When you have typed another path, **Add** opens that path first and adds it only if the server can list it. If the path does not exist yet, the browser says so and the button reads **Create and add**, which creates the missing folders and adds the last one. **New folder** beside **Up** asks for a name and creates the folder in the one shown. For a folder Caudra created, **Initialize a git repository** is on, so adding the folder makes it a repository. Caudra never creates a repository inside another one. When the server refuses, the browser says why and stays open. The sidebar shows **Add project** while the list has no projects. With a service that lists repositories connected, **Clone from a service** in its footer opens the clone form with **Parent directory** set to the folder shown, and **Browse…** beside that field opens the same browser.
+Open `⋯`, right-click, or touch and hold for row commands.
+
+| Command | Result |
+| --- | --- |
+| `New worktree…` | Ask for a branch, [create a worktree](#create-and-remove-worktrees), select it, and start a chat there. |
+| `Open board` | Open the repository's [board](/docs/board/). |
+| `Copy path` | Copy the directory path. |
+| [`Publish to`](/docs/integrations/#publish-a-project) | Publish a project without a remote on a connected host. |
+| `Remove…` | Confirm [worktree removal](#create-and-remove-worktrees) or [project removal](#remove-a-project). For projects, review which sessions archive and which terminals, browser tabs, and page tabs close. |
+
+A refusal stays on the row until dismissed. Select a link in the refusal or removal dialog to close the dialog and open the relevant chat or file diff, or bring a terminal, browser page, or tab forward in its project or worktree.
+
+### Session status and worktree groups
+
+Project rows count sessions across all checkouts, and worktree rows count their own. Use the arrow to hide nested worktrees and include their sessions in the parent counts. This browser remembers the choice. Selecting a hidden worktree expands the group.
+
+| Mark | Meaning |
+| --- | --- |
+| [Status icon](/docs/serve/events/#session-status) | Most pressing status, with `Done` ahead of `Working`. A count appears for multiple sessions with that status. |
+| Robot and count | Running subagents |
+| Dot | Running shell commands |
+
+The project button shows these marks for sessions outside the selection that need you or are working. In the collapsed sidebar, look at the corner of the folder button for the highest-priority status.
+
+When a session runs `git worktree add` in its shell, the new worktree's row has a chip with that session's status icon. Click the chip to open the session. The same Git hook [credits commits](/docs/serve/changes/#session-marks-and-commit-credit) to sessions.
+
+- A worktree a session adds appears under the linked worktree where that session worked. A subagent counts as its parent session.
+- Worktrees created from the main checkout, by hand, or by a since-deleted session appear directly under the project.
+- Recreating a worktree at the same path loses the original credit. Caudra records no session for `git worktree add --no-checkout` or `--orphan`.
+- With Git older than 2.54, credit misses other repositories and scripts whose command lacks the words `worktree add`.
+
+### Add a project
+
+Open the folder browser beside `Projects`, or choose `Add project` in an empty sidebar.
+
+1. Start at home or, if excluded, the machine's first allowed root. Buttons above the list jump to home, allowed roots, and folders containing projects.
+2. Open a folder or type a path. A branch icon marks repositories and `Project` marks listed folders.
+3. Choose `Add` for the displayed folder or hover or focus a row to add that folder. `Open` selects an existing project. A refusal leaves the browser open with the reason.
+
+| Control | Action |
+| --- | --- |
+| Path field | Start with `~` for home. `Tab` completes a name or common prefix. `Enter` opens the path. `Add` opens a typed path first and adds it only if the server can list it. |
+| Arrow keys, `Home`, `End` | Move between folders. Click or press `Enter` to open one. |
+| `Up` or `Backspace` in the list | Open the parent. Click a path segment to go farther up. |
+| `Show hidden` | Include dot folders. This browser remembers the choice. Inside a dot folder such as `~/.config`, hidden folders appear regardless of the setting. |
+| `Create and add` | When a typed path is missing, create the folders and add the last one. |
+| `New folder` beside `Up` | Name and create a folder here. |
+| `Initialize a git repository` | On by default for folders Caudra creates. Adding initializes Git unless inside another repository. |
+| `Clone from a service` in the footer | With a connected repository service, open the clone form with `Parent directory` set to this folder. `Browse…` there reopens the folder browser. |
 
 ## Create and remove worktrees
 
-A new worktree is made as [`/worktree`](/docs/worktrees/#creating-a-worktree) makes one outside Herdr and Orca: git creates a branch and a directory for it under `worktrees.directory`. Leave the branch empty to have one named for you, starting with `caudra/`. It starts at `HEAD` unless you name another branch, tag, or commit.
+Use `New worktree…` in a repository's `⋯` menu to create a branch and directory under `worktrees.directory`, as [`/worktree`](/docs/worktrees/#creating-a-worktree) does outside Herdr and Orca.
 
-Removing a worktree keeps its branch, and its saved sessions move back to the same directory in the main checkout, or to the main checkout itself when it has no such directory, as a [removal](/docs/worktrees/#removing-a-worktree) by `/worktree` does. The sessions of a bare repository's worktree all move to the repository's own directory, never into a directory inside it. A server started with `--ephemeral` moves its own sessions and leaves your saved sessions where they are. A session counts for the worktree it works in even when it was opened through a symlink, or works in a directory deleted since. The server refuses the removal, and changes nothing, when:
+- Leave the branch blank for a generated `caudra/` name. The starting point defaults to `HEAD` unless you specify a branch, tag, or commit.
+- To [remove a linked worktree](/docs/worktrees/#removing-a-worktree), confirm `Remove…` on its row. Removal keeps the branch but deletes ignored files such as `.env` and `node_modules`, as `/worktree` does. You cannot remove the main checkout.
 
-- the worktree has uncommitted changes. The refusal names the first ten changed files and counts the rest. Commit, stash, or discard them first. Untracked files count even when the repository's git config hides them. Ignored files, such as `.env` or `node_modules`, do not count, and they are deleted with the worktree, as `/worktree` deletes them.
-- a session that works in it is busy in the server: running a turn, waiting for your answer to a question or an approval, or starting. The server then closes none of its sessions there. A session open in another Caudra refuses the removal too. The refusal names the first ten such sessions and counts the rest. Let the turns finish, or close the sessions, first. A server started with `--ephemeral` also refuses while one of your saved sessions there is open.
-- a session there does not close within 30 seconds. The server then says what each such session is doing, and the refusal names it, saved or not: by name alone when it is busy, followed by `still stopping` when it closed but has not stopped yet, or by `still open` when the server cannot say in time. Remove the worktree again once it has stopped.
-- a terminal in the browser started in it, in a directory inside it, or through a symlink that leads into it, and is not closed yet, even when its shell exited. The refusal counts them. Close them first. Only the directory a terminal started in counts: a terminal that changed into the worktree with `cd` later does not hold it, and loses its directory when the worktree goes.
-- the worktree is already being removed.
-- the server is stopping. It creates no worktree then either.
+### Where sessions move
 
-The server's own sessions in the worktree that are idle close before it is removed. A page that shows one says `This chat closed so its worktree, <name>, could be removed.` Its prompt box takes nothing until you press **Reopen**, which opens the session from the directory it moved to. Clicking it in the sidebar does the same. When the removal is refused after they closed, because a file changed meanwhile or a session there is open in another Caudra, **Reopen** opens the session where it was. A session still stopping says so when you press **Reopen**, and opens where it was once it has stopped. One whose stop failed says why instead. A page that was disconnected while its chat closed, or whose chat failed to open, asks the server where the session works now when it connects again and when you click the chat in the sidebar. A new chat the server has not saved yet opens where it was.
+Removal moves the worktree's saved sessions out of it, including sessions opened through a symlink or in a directory deleted since.
 
-While a removal runs, the server opens no session and starts no terminal in the worktree, even through a symlink to it, and a page that asks to gets an error saying why. A session another Caudra opens there meanwhile stays in the removed directory until that Caudra closes it, and moves out the next time the projects are listed after that. When the worktree is gone but its sessions could not be moved, the server says so, and listing the projects again moves them, even one opened through a symlink to the worktree, unless that symlink leads to a directory that exists by then.
+- A session moves to the same directory in the main checkout, or to the main checkout itself when that directory does not exist.
+- A session in a bare repository's worktree moves to the repository's own directory.
+- A server started with `--ephemeral` moves only its own sessions and leaves saved sessions in place.
 
-The main checkout cannot be removed.
+### If worktree removal fails
+
+The server refuses removal under these conditions. While removal runs, attempts to open sessions or start terminals there, even through symlinks, return an error.
+
+| Reason | What to do |
+| --- | --- |
+| Uncommitted changes | Commit, stash, or discard them. Untracked files count even when the repository's Git config hides them. Ignored files do not count. The refusal names the first ten files and counts the rest. |
+| A session there is starting, running a turn, waiting for an answer or approval, or open in another Caudra | Let the turns finish, or close the sessions. The server closes none of the sessions there. The refusal names the first ten and counts the rest. A server started with `--ephemeral` also refuses while one of your saved sessions there is open. |
+| A session there does not close within 30 seconds | Remove the worktree again once the session has stopped. The refusal names each such session, saved or not: by name alone when it is busy, followed by `still stopping` when it closed but has not stopped, or by `still open` when the server cannot tell in time. |
+| Open browser terminals started in or below the worktree, including through symlinks | Close the counted terminals, even when their shells exited. A terminal that entered later with `cd` does not block removal and loses its directory. |
+| Removal already underway | Wait for it to finish. |
+| Server stopping | Retry after the server restarts. It creates no worktree while stopping either. |
+
+### Reopen a closed chat
+
+Before removal the server closes its idle worktree sessions. The page says `This chat closed so its worktree, <name>, could be removed.`
+
+- The prompt box takes nothing until you choose `Reopen` or select the chat in the sidebar, which opens the session from the directory it moved to. When the removal was refused after the chat closed, because a file changed meanwhile or a session there is open in another Caudra, the session opens where it was. A new chat the server has not saved yet also opens where it was.
+- For a session still stopping, `Reopen` says so and opens the session where it was once it has stopped. For a session whose stop failed, it says why.
+- A page that was disconnected while its chat closed, or whose chat failed to open, asks the server where the session works now when it reconnects and when you select the chat in the sidebar.
+- If the worktree is gone but the server reports that sessions could not move, list the projects again to move them. This also moves a session opened through a symlink to the worktree, unless the symlink leads to a directory that exists by then.
+- A session another Caudra opens in the worktree during removal stays in the removed directory until that Caudra closes it. It moves out the next time the projects list loads.
 
 ## Remove a project
 
-Removing a project takes it and its worktrees off the list. Its files and branches stay on disk. The server archives the project's sessions, closes its own idle sessions there and the terminals that started there, and stops the project's [browser](/docs/serve/browser/). Other listed projects inside the removed one, such as the repositories in a home folder you added, keep their sessions and terminals. Every open page closes its tabs for the project: files, diffs, graphs, commits, merges, browser tabs, and the chats of its sessions. A page that shows one of its sessions goes back to the session list. The server refuses, and changes nothing, while a session there is busy, open in another Caudra, or does not close in time, as for a worktree. It also refuses while a terminal there is still starting. The project comes back when you add it again, when a session opens in it, or when one of its sessions is unarchived or saved after the removal.
+Confirm `Remove…` on a project row to unlist the project and its worktrees while keeping files and branches on disk.
+
+The server refuses, and changes nothing, while a session there is busy, open in another Caudra, or slow to close, as for a [worktree](#if-worktree-removal-fails). It also refuses while a terminal there is still starting. Other listed projects inside the removed one, such as repositories in a home folder you added, keep their sessions and terminals.
+
+| Affected item | Result |
+| --- | --- |
+| Sessions | The server closes its idle sessions and archives project sessions. Pages showing them return to the session list. |
+| Terminals and [browser](/docs/serve/browser/) | Terminals started there close and the project browser stops. |
+| Tabs on every page | Project files, diffs, graphs, commits, merges, browser tabs, and chats close. |
+
+Adding the project again, opening a session there, or unarchiving or saving one of its sessions restores the listing.

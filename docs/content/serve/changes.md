@@ -3,85 +3,323 @@ title: "Source control"
 description: "See a worktree's changes, commit, browse history, read diffs, resolve conflicts, and compare branches."
 ---
 
-The **Changes** panel and the tabs it opens show a worktree's Git state. [Files](/docs/serve/files/) covers browsing and editing the files.
+Use `Changes` to review and update a Git worktree. To browse and edit files, open [Files](/docs/serve/files/).
 
 ## Changes
 
-The **Changes** panel lists **Merge Changes**, **Staged Changes**, and **Changes**. Untracked files sit among the changes, marked `U`. Files are grouped by folder, and **View as List** in the **More Actions** menu shows full paths instead. This browser remembers the choice. A renamed file is one row under its new path that reads `new ← old`, marked `R`. Staging, unstaging, or discarding it covers both paths, and its diff reads the old side from the path the file left. Point at a file to open it, discard it, or stage it, or right-click it for the same actions and **Copy Path**. **Open File** opens the file in an editor tab and selects it in **Files**, opening the folders above it. A deleted file has no **Open File**. A group's header stages, unstages, or discards all of its files. Staging reads disk contents, not unsaved editor drafts. Discard asks first, restores tracked files to their staged contents, and deletes untracked files. It cannot be undone. With GitHub connected, the panel also shows the branch's pull request and the repository's pull requests. See [Integrations](/docs/integrations/).
+`Changes` groups files by folder under `Merge Changes`, `Staged Changes`, and `Changes`. Choose `View as List` in `More Actions` for full paths. This browser remembers the view. With [GitHub connected](/docs/integrations/), the panel shows the branch's pull request and the repository's pull requests.
 
-The list is one `Tab` stop. The arrow keys, `Home`, and `End` move through group headers, folders, and files. `Right` unfolds a folder or group. `Left` folds it, or moves from a file to its folder. `Enter` opens a file's diff, and `Alt+Enter` opens the file and selects it in **Files**. `Space` stages or unstages the file, folder, or group. `Delete` or `Backspace` asks before discarding an unstaged change.
+Untracked files sit among the changes, marked `U`. Point at a file to open, discard, or stage it, or right-click it for the same actions and `Copy Path`. Group headers stage, unstage, or discard the whole group. Discard asks first and cannot be undone. The list takes one `Tab` stop.
 
-The commit box commits staged files with `Mod+Enter` or **Commit**. When nothing is staged, the button reads **Commit Tracked** and commits every change to a tracked file, as `git commit -a` does. Untracked files stay out. The menu beside the button has **Commit**, **Commit Tracked**, an **(Amend)** form of each, **Commit & Push**, and **Undo Last Commit**. Undo returns the commit's changes to **Staged Changes** and its message to the commit box, and warns when the upstream already has the commit. Git hooks and signing settings apply. A rejected commit keeps the message and shows the command output. Git operations run one at a time in each worktree, whether the panel or the graph tab starts them, and both show the one running. A finished one offers its output in a notification.
+| Key | Action |
+| --- | --- |
+| Arrow keys, `Home`, `End` | Move among group headers, folders, and files. `Right` expands a group or folder. `Left` folds it or moves from file to folder. |
+| `Enter` | Open the file's [diff](#diffs). |
+| `Alt+Enter` | `Open File` opens an editor tab and expands parent folders to select the file in `Files`. Unavailable for deleted files. |
+| `Space` | Stage or unstage a file, folder, or group. Staging uses saved contents. |
+| `Delete` or `Backspace` | Confirm discarding an unstaged change. This permanently deletes untracked files (`U`) and restores tracked files to staged contents. |
 
-Select the branch name to switch to a local or remote branch, or to create a branch. **Create new branch from…** first asks for the branch, remote branch, or tag to start from. Switching to a remote branch creates a local branch that tracks it. The sync button publishes a branch that has no upstream, and fetches when the branch matches its upstream. Otherwise it shows the commits to pull and push, and pulls then pushes them. A branch that has diverged from its upstream rebases its unpushed commits. **More Actions** has **Pull**, which only fast-forwards, **Pull (Rebase)**, **Push**, **Force Push**, **Fetch**, **Fetch All Remotes** and a fetch of each remote when there is more than one, and stash commands. **Force Push** asks first and runs `git push --force-with-lease`, so git refuses it when the remote branch has commits you have not fetched. Stash commands apply, pop, or drop the latest stash or one picked from the list.
+A rename (`R`) appears once under the new path as `new ← old`. The diff shows the old path's contents on the old side. Staging, unstaging, and discarding cover both paths.
+
+### Commit changes
+
+Press `Mod+Enter` in the commit box or use the button beside it. The adjacent menu offers both commit modes and an `(Amend)` variant of each.
+
+| Control | Result |
+| --- | --- |
+| `Commit` | Commit staged files. |
+| `Commit Tracked` | Default when nothing is staged. Commit all tracked changes like `git commit -a`, excluding untracked files. |
+| `Commit & Push` | Commit and push. |
+| `Undo Last Commit` | Return changes to `Staged Changes` and the message to the commit box. Caudra warns if the upstream already has the commit. |
+
+Git hooks and signing settings apply. A rejected commit retains the message and shows command output. Git operations run one at a time in each worktree, whether the panel or the graph tab starts them, and both show the one running. A finished one offers its output in a notification.
+
+### Switch and sync branches
+
+Select the branch name to switch or create branches. `Create new branch from…` asks for a local branch, remote branch, or tag as the starting point. Checking out a remote branch creates a local tracking branch.
+
+What the sync button does depends on the branch's upstream. When the two differ, the button shows the commits to pull and push.
+
+```mermaid
+flowchart TD
+  Sync{Upstream?} -->|none| Publish[Publish branch]
+  Sync -->|matches| Fetch[Fetch]
+  Sync -->|differs| Diverged{Diverged?}
+  Diverged -->|yes| Rebase[Pull and rebase unpushed commits]
+  Diverged -->|no| Pull[Pull]
+  Rebase --> Push[Push]
+  Pull --> Push
+```
+
+| `More Actions` | Behavior |
+| --- | --- |
+| `Pull`, `Pull (Rebase)` | Fast-forward only or pull with rebase |
+| `Push`, `Force Push` | Push normally or confirm `git push --force-with-lease`. Git refuses a force push if the remote has unfetched commits. |
+| `Fetch`, `Fetch All Remotes` | Fetch updates. With multiple remotes, you can also fetch each separately. |
+| Stash commands | Apply, pop, or drop the latest stash or one from the list. |
 
 ## Commit graph
 
-Below the changes, **Graph** draws the commit history with a line per branch. It starts with the checked-out branch and its upstream, with **Incoming Changes** and **Outgoing Changes** rows where they differ. Its filter shows **Local Branches**, **Local + Upstreams**, **All Branches**, or one branch from the **Branch** submenu instead. Type in the submenu to filter its branches, and press Enter for the first match. Under **All Branches**, **Remotes** hides the branches of a remote. This browser remembers the filter for each worktree. Commits that only remote branches reach have dashed lines and hollow dots. A line takes its color from the name of the branch it starts at, so a branch keeps its color. When a session works in a worktree, a mark after the label of the worktree's branch shows its state in the session list's colors: working, waiting for approval or input, failed, or done. Point at the mark for the session's title, and click it to open the session in a new tab. When several sessions work on a commit's branches, their marks pile up, with a count such as `+2` past the third. Point at the pile or click it to spread it out into one mark per session. A commit tab and the graph tab's details list those sessions under **Active sessions**, and the branch row above the commit box shows what the sessions in this worktree do. A commit that a session's shell command made shows a session icon after its pull requests, and a **Session** row in its details. Click either to open that session. Caudra keeps this record on this machine and never writes it into the commit. Commits made with the **Commit** button show none. A rebase, an amend, or a cherry-pick keeps the session of the commit it copies. With git older than 2.54, Caudra reads the worktree's reflog after each command instead of adding a hook, so it misses commits made in other repositories. Select a commit to list its files by folder. **View as List** in the graph's header shows full paths instead, here and in the graph tab. Select a file to open its change in that commit. Point at the file for **Open File**, which opens the file as it is in the working tree and selects it in **Files**. It is off when the working tree no longer has the file. Right-click the file for **Open File at** and the commit's short hash, which shows the file as that commit left it, read-only. Select **Incoming Changes** to list what changed from the commit where the branches split to the upstream's tip, or **Outgoing Changes** for what changed from there to `HEAD`. A file under either opens its change across that range.
+`Graph` below the changes shows one line per branch, initially the checked-out branch and its upstream. Scroll for older commits. Repository changes refresh the graph.
 
-Point at a commit to see its message, author, date, and changed lines. Its **View Commit** opens the commit in a commit tab. The short hash there and a double-click on the commit do the same. Right-click it to open it in a commit tab, copy its ID, message, or a tag, open it on its code host, check it out, create a branch or a tag at it, or cherry-pick it. A commit shows its first branch or tag beside its message. When it has more, the others pile up behind it with a count such as `+2`. Point at the pile or click it to spread out every badge in full. A branch and its upstream on the same commit share one badge with a cloud mark. Otherwise the badge counts the commits the branch is ahead (↑) or behind (↓) its upstream. The default branch is what `HEAD` names on the remote the checked-out branch tracks, else on the default remote, else `init.defaultBranch`, else `main` or `master`. A branch whose every commit is in the default branch is muted with a check mark, and its tooltip says, for example, `Merged into main`. Otherwise the tooltip counts the commits the default branch lacks, or says the branch has no common history with it. A branch too far apart from the default branch or its upstream to compare quickly shows no mark or count. With a [code host connected](/docs/integrations/), an open pull or merge request shows as a pill such as `#123` beside the commit it ends at, and the pill opens it in a tab. A branch whose tip was the last commit of a merged request reads as merged too, which covers squash and rebase merges. Click a spread-out badge for its own menu, or right-click the pile or a lone badge for a menu of every ref on the commit. Each ref can copy its name, be checked out, or start a new branch. A remote branch can also fetch its remote, or be deleted on the remote after you confirm. Checking out a remote branch creates a local branch that tracks it. When that local branch exists and is behind, **Fast-forward and Switch** moves it up first, and **Switch Only** leaves it as it is. Checking out a tag detaches `HEAD`. **Delete Branch** and **Delete Tag** ask first. The checked-out branch cannot be deleted, and a branch with commits no other branch or upstream has asks again before a forced delete.
+Drag the divider to resize `Changes` and `Graph` or select a title to collapse it. This browser remembers sizes and each worktree's filter.
 
-The graph loads more commits as you scroll and reloads when the repository changes. **Sync** in its header opens a menu with **Fetch**, which says when the repository last fetched, **Pull**, **Push**, and **Refresh**. With more than one remote, the menu also has **Fetch All Remotes** and a fetch of each remote. The button's icon pulses while one of them runs. In a shallow clone, the commits at the edge of the clone end their lines in a dashed stub, and a note after the last commit says `History is shallow: older commits were not cloned`. **Fetch More** fetches 100 more commits of history, and **Fetch All** fetches the rest. Drag the line between **Changes** and **Graph** to resize them, and this browser remembers the sizes. Select a title to collapse one.
+| Control | Action |
+| --- | --- |
+| Filter | Choose `Local Branches`, `Local + Upstreams`, `All Branches`, or one `Branch`. Type in the submenu and press `Enter` for the first match. Under `All Branches`, use `Remotes` to hide a remote's branches. |
+| `Incoming Changes`, `Outgoing Changes` | When branches differ, list changes since they split up to the upstream tip or `HEAD`, respectively. Select a file for its diff over that range. |
+| `Sync` in the header | Choose `Fetch` (shows last fetch), `Pull`, `Push`, or `Refresh`. Multiple remotes add `Fetch All Remotes` and individual fetches. The icon pulses during the operation. |
+| `Fetch More`, `Fetch All` | In a shallow clone, fetch 100 more commits or the rest of the history. Lines end in a dashed stub at the clone's edge, and a note after the last commit says `History is shallow: older commits were not cloned`. |
 
-**Open Graph** in the graph's header or the **More Actions** menu opens the graph in a center tab, and **Show in Graph** in a commit's menu opens it at that commit. The tab lists the commits in columns for the graph, message, author, date, and hash. Drag a column's edge to resize it, or right-click the header to hide or show a column. This browser remembers both. When the tab is narrow, it drops the author, date, and hash columns that do not fit, and the message keeps at least 240 pixels. The toolbar has the same filter as the panel, **Go to Current History Item**, the same **Sync** menu, and **Toggle Details**.
+### Inspect commits and files
 
-The search box, or `Mod+F` in the tab, finds commits by message, author, or hash, and **Match Case** narrows it. The search selects the first match, and the counter shows its place among the matches. `Enter` and `Shift+Enter` step to the next and previous match. When the loaded commits hold no match, the search reads up to 20 more pages of history. `Escape` in the box clears it.
+Hover over a commit in `Graph` for message, author, date, and changed lines. Use `View Commit`, click the short hash, or double-click the commit to open a [commit tab](#commit-tabs).
 
-Select a commit to show its details beside the list. The header names the commit, its author, its age, its short hash, and its refs, and its **Commit actions** menu opens the commit on its code host, copies its ID, or selects a parent. The message, the **Details**, and the changed files scroll below it, and the file counts stay in sight as the files scroll. Links in the message open, and a parent selects that commit. At the edge of a shallow clone, the parents are plain hashes marked `(not in this shallow clone)`. Select a file to open its change in that commit, or double-click it for a tab that stays open. **View Commit**, at the bottom of the details, opens the commit tab. **View as List** shows the files with full paths. Select **Incoming Changes** or **Outgoing Changes** to list their files here, and **Open All Changes** opens the first one, whose diff's **Next changed file** steps through the rest. Drag the line beside the details to resize them, and this browser remembers the size. On a small screen, the details sit below the list.
+- Right-click to open the commit, copy its ID, message, or a tag, visit the code host, check out, create a branch or tag, or cherry-pick.
+- Select a commit to list files by folder. `View as List` in the header shows full paths here and in the graph tab. Select a file to see its change.
+- Hover for `Open File` to select and open the working tree version in `Files`, if present. Right-click for `Open File at` followed by the short hash to read the committed file without editing.
 
-With the list focused, the arrow keys, `Page Up`, `Page Down`, `Home`, and `End` move the selection. A double-click opens the commit as a preview, which the next commit you open replaces, and the list keeps the keyboard. `Enter` opens the selected commit in a commit tab that stays open. [Center tabs](/docs/serve/web-ui/#center-tabs) says which pane they open in. `Mod+C` copies its full hash when no text is selected, and `Mod+Shift+C` copies its message. `Escape` clears the selection. Right-click a commit for the same menu as in the panel.
+### Session marks and commit credit
 
-A commit tab shows one commit: its message, author, date, hash, parents, refs, and line counts, then the diff of every changed file. Its **Commit actions** menu opens the commit on its code host, copies its ID, or opens a parent. **Open Changes** in a commit's menu opens it too. A parent opens in a commit tab of its own, and **Show in Graph** opens the graph tab at the commit. `Right` or **Older Commit** shows the next commit down the graph tab's list in the same tab, and `Left` or **Newer Commit** shows the one above it. On a touch screen, drag the page left for the older commit or right for the newer one. That commit's header and files slide in beside the page as you drag. Let go past about a third of the width, or flick, and it replaces the page. Let go sooner and the page slides back. While a commit tab is in front, **Graph** in the panel highlights its commit, lists the commit's files, and scrolls to it. When you step to another commit, the graph folds away the files it listed for the last one, unless you opened them yourself. Each file's header folds its diff away and has **Open File** and **Open Changes**. A diff loads as you scroll near it. The tab comes back with the layout when the page reloads.
+`Graph` marks active sessions after worktree branch labels using session list colors for working, waiting for approval or input, failed, and done.
 
-**Open on** and the host's name, in a commit's menu and in the **Commit actions** menu of the details and the commit tab, opens the commit's page on its code host. The host comes from the URL of the remote the checked-out branch tracks, else `origin`, else the only remote. A host with `gitlab` in its name gets a `/-/commit/<id>` link, one with `bitbucket` gets `/commits/<id>`, and any other host gets `/commit/<id>`. A remote on this machine has no page to open.
+- Point at a mark for the session's title, and click it to open the session in a new tab. When several sessions work on a commit's branches, their marks pile up, with a count such as `+2` past the third. Point at the pile or click it to spread it out.
+- `Active sessions` in commit tabs and graph details lists these sessions. The branch row above the commit box shows this worktree's session activity.
+- For a commit made by a session's shell command, click the icon after pull requests or the `Session` row in details to open that session. Credit stays on this machine, outside the commit. The `Commit` button gives no credit.
+- Rebasing, amending, and cherry-picking preserve the original credit. Git versions before 2.54 miss commits in other repositories.
+
+### Branch and tag badges
+
+A commit shows its first branch or tag beside the message. Hover or click a stack such as `+2` to reveal all badges. Each branch keeps its color.
+
+| Mark | Meaning |
+| --- | --- |
+| Dashed line and hollow dot | Only remote branches reach this commit. |
+| Cloud | A branch and its upstream share one commit and badge. Otherwise `↑` and `↓` count commits ahead and behind. |
+| Muted check mark | All branch commits are in the default branch. The tooltip reads, for example, `Merged into main`. The last commit of a merged request also counts, including squash and rebase merges. |
+| No check | The tooltip counts commits missing from the default branch or reports no common history. Widely separated branches can lack marks or counts against the default or upstream. |
+| `#123` | With a [connected host](/docs/integrations/), open the pull or merge request ending at that commit in a tab. |
+
+For the default branch, Caudra looks for remote `HEAD` on the checked-out branch's tracked remote, then the default remote. Next it tries `init.defaultBranch`, then `main` or `master`.
+
+Click an expanded badge for its menu. Right-click a lone badge or stack for all refs on the commit.
+
+- Copy a name, check out a ref, or branch from it. Checking out a tag detaches `HEAD`.
+- For a remote branch, fetch its remote or confirm deletion there. If an existing tracking branch is behind, `Fast-forward and Switch` updates it first. `Switch Only` leaves it unchanged.
+- `Delete Branch` and `Delete Tag` ask first. You cannot delete the checked-out branch. A branch with commits on no other branch or upstream requires a second confirmation for forced deletion.
+
+### Graph tab
+
+Choose `Open Graph` in the graph header or `More Actions` for a [center tab](/docs/serve/web-ui/#center-tabs). `Show in Graph` in a commit menu opens it at that commit.
+
+The toolbar offers the panel's filter and `Sync` menu, `Go to Current History Item`, and `Toggle Details`. Drag column edges to resize or right-click the header to show or hide columns. The browser remembers both. Narrow tabs keep the graph and at least 240 pixels for the message, dropping author, date, and hash as needed.
+
+| Key or gesture | Action |
+| --- | --- |
+| `Mod+F` or search box | Search messages, authors, or hashes. `Match Case` narrows results. The first match is selected with a position counter. With no loaded match, search checks up to 20 more pages. |
+| `Enter`, `Shift+Enter` in search | Next or previous match |
+| Arrow keys, `Page Up`, `Page Down`, `Home`, `End` in the list | Move the selection |
+| Double-click a commit | Open a replaceable preview and keep focus in the list. |
+| `Enter` in the list | Open a persistent commit tab. |
+| Right-click a commit | Open the same commit menu as in the panel. |
+| `Mod+C`, `Mod+Shift+C` | Copy the full hash when no text is selected, or copy the message. |
+| `Escape` | Clear search in the box or selection in the list. |
+
+### Graph details
+
+Select a commit in the graph tab to show details beside the list or below it on small screens. Drag the divider to resize. This browser remembers the size.
+
+- The header identifies the commit, author, age, short hash, and refs. `Commit actions` opens the host page, copies the ID, or selects a parent.
+- Scroll through the linked message, `Details`, and changed files with file counts in view. Select a parent to visit it. Missing parents show plain hashes marked `(not in this shallow clone)`.
+- Select a file for its diff or double-click to keep it open. `View as List` shows full paths. `View Commit` at the bottom opens the commit tab.
+- For `Incoming Changes` or `Outgoing Changes`, `Open All Changes` opens the first listed diff. Use `Next changed file` for the rest.
+
+### Commit tabs
+
+A commit tab shows one commit: its message, author, date, hash, parents, refs, and line counts, then the diff of every changed file. `Open Changes` in a commit's menu opens one too. The tab returns with the layout on reload.
+
+| Control | Action |
+| --- | --- |
+| `Commit actions` | Open the host page, copy the ID, or open a parent in its own tab. |
+| `Older Commit` or `Right` | Replace this commit with the next one down the graph list. On touch screens drag left. |
+| `Newer Commit` or `Left` | Move up one commit. On touch screens drag right. |
+| File header | Fold its diff or use `Open File` or `Open Changes`. Diffs appear as you scroll near them. |
+
+During a drag, the next header and files slide into view. Flick or release past about one third of the width to switch. Release earlier to return.
+
+While a commit tab is in front, `Graph` in the panel highlights its commit, lists the commit's files, and scrolls to it. When you step to another commit, the graph folds away the files it listed for the last one, unless you opened them yourself.
+
+### Open a commit on its host
+
+Choose `Open on` followed by the host name in a commit menu or `Commit actions` in graph details or a commit tab. Caudra uses the tracked remote's URL, then `origin`, then the sole remote. Local remotes have no host page.
+
+| Host name contains | Commit path |
+| --- | --- |
+| `gitlab` | `/-/commit/<id>` |
+| `bitbucket` | `/commits/<id>` |
+| Anything else | `/commit/<id>` |
 
 ## Diffs
 
-Select a changed file to open its diff in the pane's preview tab, or double-click it for a tab that stays open. The diff's **Stage** or **Unstage** moves the file to the other group, and **Open file** opens it in an editor tab. **Previous changed file** and **Next changed file** show the diffs of the files before and after it in the same tab. The diff of a Markdown or HTML file has **Text** and **Rendered** in its toolbar, and this browser remembers which one you picked. **Rendered** shows the file before and after the change side by side, and the two sides scroll together. The working-tree side shows your unsaved edits. A side where the file does not exist says **No file on this side.** Below 768 pixels wide, **Before** and **After** switch between the two. Below 1024 pixels wide, each panel fills the screen, and opening a file or a diff shows the center tabs. File rows and workbench action buttons have touch targets of at least 44 pixels.
+Select a changed file for a preview diff or double-click to keep its tab open. Below 1024 pixels wide each panel fills the screen and opening a file or diff shows center tabs. File rows and workbench actions have touch targets of at least 44 pixels.
 
-The server compares the two sides with the syntax-aware engine the TUI uses, so a diff marks only the words that changed. On screens at least 768 pixels wide, **Split** shows both sides next to each other, and this browser remembers the choice for every diff. A diff narrower than 720 pixels is unified. A moved block reads **Moved from L7** on its new lines and **Moved to L1** on its old ones, and selecting either scrolls to the other place. A line whose indentation alone changed is one row with the whitespace marked. Four or more lines that only changed layout fold into a row such as **6 lines reformatted**, and four or more unchanged lines between hunks fold the same way. Select a folded row to expand it. Each hunk has a header with its kind and the definition it sits in. `Alt+F5` and `Shift+Alt+F5`, or the arrows in the diff's bar, step to the next and previous change. When the engine compares a file line by line, because the file is too large or the comparison took too long, the bar says why. A diff that takes more than a moment shows **Computing diff…** until it arrives.
+| Control | Action |
+| --- | --- |
+| `Stage`, `Unstage` | Move the file between groups. |
+| `Open file` | Open an editor tab. |
+| `Previous changed file`, `Next changed file` | Show the adjacent file's diff in this tab. |
+| `Alt+F5`, `Shift+Alt+F5` or toolbar arrows | Go to the next or previous change. |
+| `Split` | Show both sides on screens at least 768 pixels wide. This browser remembers the choice across diffs. Diffs narrower than 720 pixels stay unified. |
+| `Text`, `Rendered` for Markdown and HTML | `Rendered` shows the file before and after side by side, and the two sides scroll together. The working tree side shows your unsaved edits. Below 768 pixels wide, `Before` and `After` switch between the sides. A side where the file does not exist says `No file on this side.` This browser remembers the choice. |
 
-A diff of an image, an `.excalidraw` drawing, or an `.xlsx` workbook opens on **Visual**, which draws the change. **Source** shows the text diff of a file that is text, such as an SVG or a drawing. For a binary file, **Source** shows both sides decoded as **Text** does, when the page can read each side whole, up to 8 MiB. **Source** and **Text** compare sides of up to 100,000 lines, in the background, and give up after 30 seconds. Past either limit, they say why, and **Hex** still shows the bytes. **Hex** shows the bytes of a binary file. This browser remembers your last choice for each kind of file. Changes and commits in source control, branch and revision compares, and pull request reviews show these files the same way.
+Each hunk header names the kind of change and enclosing definition. Diffs mark only the words that changed. A diff that takes more than a moment shows `Computing diff…` until it arrives. When Caudra compares a file line by line, because the file is too large or the comparison took too long, the bar says why.
 
-A binary file's diff shows whether it was added, deleted, or modified, its size before and after, its type, and a short hash of each side. Before **Visual** draws an image, it reads the size the image declares: from the header of a PNG, JPEG, GIF, WebP, BMP, ICO, or AVIF, and from the `width`, `height`, or `viewBox` of an SVG. It draws sides of up to 33,554,432 pixels, as in an image of 8192 × 4096. Past that, it names the side and its size. When it cannot read the size, it says so. Either way it draws neither side, and **Hex** still shows the bytes. **Highlight** outlines the regions of pixels that changed and says how many regions there are and what share of the pixels changed. It compares up to 16,777,216 pixels in each side and in the frame that lines them up, as in an image of 4096 × 4096, and **Difference** draws up to the same limit. Past it, or when the browser cannot compare the pixels, the diff says why and offers the other views. When more than 500 regions changed, **Highlight** outlines the 500 largest and counts them all. A diff of two images of the same size opens on it. When the sizes differ, the diff opens on **2-up**, and **Highlight** and **Difference** offer **Top left**, which lines the images up by their top left corners, or **Scale to fit**, which scales the old image to fit inside the new one. **2-up** shows both sides of an image next to each other. **Swipe** and **Onion skin** lay the new side over the old one, and a slider reveals or fades it in. **Difference** marks the pixels that changed. Audio and video show both sides next to each other. **Hex** shows either side in the hex viewer, and **Jump to first difference** moves to the first byte that changed. **Text** shows both sides decoded in a chosen encoding. A file that `.gitattributes` marks `binary` or `-diff` diffs as binary even when it is text. Caudra never runs `textconv` drivers.
+- Select `Moved from L7` or `Moved to L1` to jump between new and old locations.
+- Indentation-only edits show marked whitespace in one row. Runs of four or more reformatted lines or unchanged lines between hunks fold into rows such as `6 lines reformatted`. Select to expand.
 
-A PDF's diff pairs the pages of the two sides by their text and shows each pair in one row, **Before** on the left and **After** on the right. A page on one side only sits beside a gap that says **Page added** or **Page removed**. An added page has a green outline, and a removed one a dashed red outline. Amber boxes mark the areas of a changed page that look different, on both sides. A summary counts the pages changed, added, and removed, and a list under it names each changed page, the share of the page that changed, and up to 20 of its word changes. Select an entry to scroll to its pages. The page sends both sides to the server, which compares them in a separate process with the limits of the agent's [`pdf` calls](/docs/code/#pdf) and stores nothing. Each side can be up to 64 MiB and 200 pages, and a PDF that needs a password shows why it cannot be compared. **Hex** still shows the bytes.
+### Edit and stage hunks
 
-A drawing's diff matches elements by id. **Changes** draws the new side with removed elements ghosted in red, added ones outlined in green, and changed ones boxed in amber, and a list names each change, such as new text, a colour, or a move, and zooms to it when you select it. Both sides draw at one scale, so **2-up**, **Swipe**, and **Onion skin** line them up. A side past the drawing limits says why, and the list, **Source**, and **Hex** stay.
+The new side of a working tree diff shares the file tab's draft. `Mod+S` saves it. `Updating diff` appears while the view catches up. Staged and commit diffs are read-only.
 
-A workbook's diff shows one sheet at a time. Each sheet's tab counts its changes and says whether the sheet was added, removed, or renamed. The grid marks added, removed, and changed cells. Inserted rows and columns show as green bands, and deleted ones as struck-through red bands. Caudra lines up rows and columns by what they hold, so a row inserted at the top marks that one row and not every row below it. Empty rows and columns count too, so inserting blank rows or moving a value down shows the rows inserted, and a row or column that moved shows its old and new number, such as `1→2`. A run of empty rows or columns shows as one band, such as `2–40`, and a line above the grid counts the rows and columns inserted and deleted. A sheet whose used rows times used columns pass one million compares each cell with the one at the same address, and the diff says so. The grid shows 200 rows and 50 columns at a time, and **Later rows**, **Later columns**, **Earlier rows**, and **Earlier columns** move through the rest. Point at or focus a changed cell to see what was typed in it and what it showed, before and after. **Both** marks every changed cell. **Formulas** marks only cells whose typed content changed, and **Values** only cells whose computed value changed, such as a total that a changed input recomputes. Caudra compares the type and exact value a cell computes, not the digits its number format shows. A new number format alone counts as a formatting change. A result that moves past the digits shown counts as a changed value, and so does text such as `TRUE` in place of the logical value it reads as. When the shown text stays the same, the diff shows every digit, or the type of each side. A line above the grid counts the cells whose formatting alone changed. **Changes only** lists the changed cells in place of the grid, and selecting one shows it in the grid. The server converts each side for the page's engine, as it does for the workbook viewer, and stores nothing. The page's engine rounds numbers to 15 digits, so the server also sends every bit of each number a side computes. A side the viewer cannot open shows why, and **Hex** still shows its bytes. **Visual** compares workbooks of up to 200,000 filled cells each and stops after 60 seconds. Past either limit, it says why, and **Hex** still shows the bytes.
+Each hunk header of a working tree diff has `Stage` and `Revert`, and each hunk header of a staged diff has `Unstage`. The shortcuts act on the hunk that holds the cursor. Save or undo your edits to the file before you use a hunk action. If the file changed since the diff was read, the server refuses the action and the diff reloads.
 
-A drawing's or workbook's diff also offers **Summary**, the change told as text. A heading counts the changes, and then each changed element or cell gets one line, up to 200 lines and 8 KiB. The agent reads the same text from `drawing.diff` and `sheet.diff`. Text that comes from the file appears in quotes, and the heading says to read it as data. **Copy summary** copies the text, and **Add to** and a session's title adds it to that [session](/docs/serve/composer/#add-to-a-session) as a block that names the file. The server compares workbooks in the sheet engine's own process, within the viewer's limits. When too many workbooks are converting, **Summary** asks you to try again.
+| Action | Shortcut | Result |
+| --- | --- | --- |
+| `Stage` | `Mod+K` `Mod+Alt+S` | Stage the working tree hunk. |
+| `Unstage` | `Mod+K` `Mod+Alt+U` | Restore `HEAD` lines in the staged version. |
+| `Revert` | `Mod+K` `Mod+R` | Restore staged lines to the file. A notification offers `Undo`. A revert that would empty the file asks first and cannot be undone. |
 
-A working tree diff edits the file. Its new side is the same draft as the file's tab, `Mod+S` saves it, and the diff follows your edits as you type. While it catches up, the bar shows **Updating diff**. Staged and commit diffs are read-only.
+### Visual and binary diffs
 
-Each hunk header of a working tree diff has **Stage** and **Revert**, and each hunk header of a staged diff has **Unstage**. With the cursor in a hunk, `Mod+K` `Mod+Alt+S` stages it, `Mod+K` `Mod+Alt+U` unstages it, and `Mod+K` `Mod+R` reverts it. Stage copies the hunk into the index. Unstage puts back the lines `HEAD` has there. Revert puts the staged lines back in the file and offers **Undo** in a notification. A revert that would empty the file asks first and cannot be undone. Save or undo your edits to the file before you use a hunk action. If the file changed after the diff was read, the server refuses the action and the diff reloads.
+Images, `.excalidraw` drawings, and `.xlsx` workbooks open on `Visual`, which draws the change. This browser remembers your last view for each kind of file. Changes and commits in source control, branch and revision comparisons, and pull request reviews show these files the same way.
+
+Binary diffs show addition, deletion, or modification, file type, and both sizes and short hashes. Files marked `binary` or `-diff` in `.gitattributes` count as binary even for text. Caudra never runs `textconv` drivers.
+
+| View | Contents |
+| --- | --- |
+| `Visual` | A file-specific comparison. Audio and video appear side by side. |
+| `Source` | Text diff for SVG, drawings, and other text. Binary sides use `Text` decoding when readable in full, up to 8 MiB each. |
+| `Text` | Both sides in the selected encoding. `Text` and `Source` allow 100,000 lines per side and 30 seconds. The diff explains exceeded limits. |
+| `Hex` | Inspect either side's bytes even when another view fails. `Jump to first difference` goes to the first changed byte. |
+
+### Image diffs
+
+Before `Visual` draws an image, it reads the size the image declares: from the header of a PNG, JPEG, GIF, WebP, BMP, ICO, or AVIF, and from the `width`, `height`, or `viewBox` of an SVG.
+
+Each side can have up to 33,554,432 pixels (8192 × 4096). Past that, the diff names the side and its size. When it cannot read the size, it says so. Either way it draws neither side, and `Hex` still shows the bytes.
+
+| View | What it shows |
+| --- | --- |
+| `Highlight` | Default for equal sizes. Outlines the largest 500 changed regions, counts all regions, and reports the share of pixels changed. |
+| `2-up` | Default for different sizes. Shows both images side by side. |
+| `Swipe`, `Onion skin` | Use a slider to reveal or fade the new image over the old one. |
+| `Difference` | Marks changed pixels. |
+
+For different sizes, `Highlight` and `Difference` offer `Top left` corner alignment or `Scale to fit` to fit the old image inside the new one. They compare up to 16,777,216 pixels (4096 × 4096) in each side and in the frame that lines them up. Past that, or when the browser cannot compare the pixels, the diff says why and offers the other views.
+
+### PDF diffs
+
+PDF diffs pair pages by text with `Before` on the left and `After` on the right. The server compares both files under [PDF limits](/docs/code/#pdf) without storing them.
+
+- A page on one side only sits beside a gap that says `Page added` or `Page removed`. An added page has a green outline, and a removed one a dashed red outline. Amber boxes mark the areas of a changed page that look different, on both sides.
+- The summary counts changed, added, and removed pages. The list under it names each changed page, the share of the page that changed, and up to 20 of its word changes. Select an entry to scroll to its pages.
+- Each side can be up to 64 MiB and 200 pages. A PDF that needs a password shows why it cannot be compared. `Hex` still shows the bytes.
+
+### Drawing diffs
+
+`Changes` shows the new drawing with removed elements faded red, additions outlined green, and changes boxed amber. Select a listed text, color, or position change to zoom to it.
+
+Both sides share a scale for `2-up`, `Swipe`, and `Onion skin`. If a side exceeds drawing limits, it explains why. The list, `Source`, and `Hex` remain available.
+
+### Workbook diffs
+
+A workbook's diff shows one sheet at a time. Each sheet's tab counts its changes and says whether the sheet was added, removed, or renamed. The grid marks added, removed, and changed cells. Point at or focus a changed cell to see what was typed in it and what it showed, before and after.
+
+| Control | Result |
+| --- | --- |
+| `Both` | Mark all changed cells. |
+| `Formulas` | Mark changes to typed contents only. |
+| `Values` | Mark changes to computed values, including totals affected by other cells. |
+| `Changes only` | Replace the grid with a list. Select a change to return to its cell. |
+| `Later rows`, `Earlier rows`, `Later columns`, `Earlier columns` | Move through the rest of the sheet. The grid shows 200 rows and 50 columns at a time. |
+
+- Green bands mark inserted rows and columns, and struck-through red bands mark deleted ones. A line above the grid counts them. Inserting a row marks only that row, never every row below it. A row or column that moved shows its old and new number, such as `1→2`.
+- Empty rows and columns count too, so inserting blank rows or moving a value down shows the rows inserted. A run of empty rows or columns shows as one band, such as `2–40`.
+- A sheet whose used rows times used columns pass one million compares each cell with the one at the same address, and the diff says so.
+- `Values` compares the type and exact value a cell computes, not the digits its number format shows. A result that moves past the digits shown counts as a changed value, and so does text such as `TRUE` in place of the logical value it reads as. When the shown text stays the same, the diff shows every digit, or the type of each side.
+- A new number format alone counts as a formatting change. A line above the grid counts the cells whose formatting alone changed.
+- The server stores neither side. `Visual` compares workbooks of up to 200,000 filled cells each and stops after 60 seconds. Past either limit, or when the viewer cannot open a side, the diff says why, and `Hex` still shows the bytes.
+
+### Drawing and workbook summaries
+
+`Summary` counts changes and lists one per element or cell up to 200 lines and 8 KiB. File text appears in quotes with instructions to treat it as data. The agent sees the same text through `drawing.diff` and `sheet.diff`.
+
+Use `Copy summary` or `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) to add a block naming the file. Workbook summaries follow viewer limits. Retry when `Summary` reports too many workbook conversions.
 
 ## Merge conflicts
 
-A file under **Merge Changes** opens in the merge editor, and **Open in Merge Editor** in its menu or its tab's menu does the same. **Incoming** and **Current** sit side by side above the editable **Result**, each named after its branch or commit, and **Show Base** adds the common ancestor. The Result starts with every change that does not conflict already merged. A file you already resolved by hand keeps its contents. Above each conflict, Incoming has **Accept Incoming**, Current has **Accept Current**, and both have **Accept Both**, which puts that side first. **Accept Combination** appears when the two sides changed different lines of a conflict. The Result marks each conflict as unresolved, accepted, or edited by hand, and **Reset to Base** clears a choice. The toolbar counts the conflicts that remain, steps between them with `Alt+F5` and `Shift+Alt+F5`, and has **Reset Result**. **Complete Merge** writes the Result, stages it, and closes the tab, and asks first while conflicts remain. When one side deleted the file, or the file is not text, the tab offers **Keep Current**, **Keep Incoming**, and **Delete File** instead. This browser remembers the sizes of the panes.
+Select a file under `Merge Changes` or use `Open in Merge Editor` in its file or tab menu. `Incoming` and `Current` show branch or commit names side by side above the editable `Result`. This browser remembers pane sizes.
 
-A file tab tints each block of conflict markers, `<<<<<<<` to `>>>>>>>` with an optional `|||||||` base, and puts **Accept Current**, **Accept Incoming**, and **Accept Both** above it. This works in any file, and each choice is one undo step. In a file with a merge conflict, **Compare** opens the merge editor at that conflict. A bar below the editor counts the conflicts and has **Previous** and **Next**.
+1. Review `Result`. Nonconflicting changes start merged and hand-resolved files retain their contents. `Show Base` adds the common ancestor.
+2. Choose a resolution above each conflict or edit by hand. The toolbar counts remaining conflicts. Use `Alt+F5` and `Shift+Alt+F5` to move forward and back.
+3. Choose `Complete Merge` to write and stage the result and close the tab. Confirm first if conflicts remain.
+
+| Choice | Effect |
+| --- | --- |
+| `Accept Incoming`, `Accept Current` | Take that side. |
+| `Accept Both` | Put the side where you choose it first. |
+| `Accept Combination` | Combine edits when the sides changed different lines of one conflict. |
+| `Reset to Base`, `Reset Result` | Clear one choice or reset the result. `Result` distinguishes unresolved, accepted, and hand-edited conflicts. |
+| `Keep Current`, `Keep Incoming`, `Delete File` | Alternatives when one side deleted the file or the file is not text. |
+
+In any file tab, tinted blocks run from `<<<<<<<` to `>>>>>>>` with an optional `|||||||` base. `Accept Current`, `Accept Incoming`, and `Accept Both` each take one undo step. For merge conflicts, `Compare` opens the merge editor there. The lower bar counts conflicts and offers `Previous` and `Next`.
 
 ## Compare
 
-A compare tab shows what changed between two sides. A side is a branch, a remote branch, a tag, a commit, `HEAD`, or the working tree, and it can name a folder inside it. Two whole revisions compare as a GitHub compare page does. The tab lists the commits and the changed files, and checks whether the head merges into the base. Two folders list only the changed files. The tab's title reads `main...feature`, or `main..feature` for a direct compare.
+A compare tab shows changes between revisions, the working tree, or folders. Whole revisions include commits, changed files, and a check for merging the head into the base, as on GitHub. Folder comparisons list only changed files. The tab's title reads `main...feature`, or `main..feature` for a direct compare.
 
-The **base** and **head** buttons in the header each open a picker of the working tree, `HEAD`, branches, remote branches, and tags. Type to filter it, or type a commit hash or any other revision for the server to resolve. **Swap Sides** exchanges the two, and **Refresh** reads them again. When the base is a whole revision and the head is a whole revision or the working tree, **Since merge base** shows what the head changed since the two sides split, as `git diff main...feature` does. **Direct** compares the two sides as they are. When the two sides share no history, **Since merge base** lists no files and offers **Switch to Direct**. The header also counts the commits the head is ahead of and behind the base.
+| Start from | Command |
+| --- | --- |
+| `Changes` under `More Actions` or command palette | `Compare Branches…` or `Compare branches…` compares the checked-out branch with its upstream or, without one, the default branch. |
+| Graph branch or tag menu | `Compare with Current Branch` or `Compare with…` to choose a base |
+| Graph commit menu | `Compare with HEAD` or `Compare with Working Tree` for direct comparisons. Commit tab headers also offer the latter. |
+| `Incoming Changes` or `Outgoing Changes` menu | `Open Comparison` compares the branch with its upstream. |
 
-**Commits** lists the commits that the head has and the base lacks, newest first and up to 250. Each opens in a commit tab. **Files changed** stacks the diff of every changed file, as a commit tab does, and each diff loads as you scroll near it. A file's **Open Changes** opens its diff in a tab of its own, where **Next changed file** steps through the other files of the compare. These diffs are read-only.
+### Pick revisions and review changes
 
-Between two whole revisions, a banner says how merging the head into the base would go: able to merge, a fast-forward, already up to date, no common history, or the number of conflicting files. It lists each conflicting file with what conflicts, such as changes on both sides. **Preview Conflict** opens the file in a read-only merge editor that shows the merge's result and writes nothing. When the head is the working tree, the banner asks you to commit your changes to check mergeability.
+Use `base` and `head` in the compare header to choose the working tree, `HEAD`, a local or remote branch, or a tag. Type to filter or enter a commit hash or revision. Either side can specify a folder.
 
-What the banner offers depends on which side is checked out. With the base checked out, **Merge** merges the head into it, as a fast-forward when it can, else with a merge commit. Its menu has **Create Merge Commit**, **Fast-forward Only**, and **Squash**, which stages the head's changes as one change and commits nothing. With the head checked out, the button reads, for example, **Update feature from main**, and merges the base into the head. Otherwise, when the base is a local branch, **Switch** checks it out. Every merge asks first. When the merge would conflict and you have uncommitted changes, it also warns that an abort may not restore them. A merge that stops on conflicts opens **Changes** and the first conflicting file in the merge editor. While a merge, cherry-pick, revert, or rebase is in progress, a bar above the commit box says so and offers **Abort Merge**, **Abort Cherry Pick**, **Abort Revert**, or **Abort Rebase**. Abort asks first, then returns the branch and files to where they were before the operation started. Conflicts you resolved are lost.
+| Control | Result |
+| --- | --- |
+| `Swap Sides`, `Refresh` | Exchange sides or reread both. The header counts commits ahead and behind. |
+| `Since merge base` (`main...feature`) | Like `git diff main...feature`, show head changes since the split. Requires a whole base revision and a whole head revision or working tree. When the sides share no history, it lists no files and offers `Switch to Direct`. |
+| `Direct` (`main..feature`) | Compare the sides as they are. |
+| `Commits` | List up to 250 commits unique to the head, newest first. Select one to open its tab. |
+| `Files changed` | Scroll through stacked read-only diffs. `Open Changes` opens one separately with `Next changed file` for the rest. |
 
-With a [code host connected](/docs/integrations/), a compare whose head is the checked-out branch and whose base is another branch has **Create pull request**, or the name the service gives it, such as **Create merge request**. It opens the form with the base branch filled in.
+### Merge from a comparison
 
-These commands open a compare tab:
+Between two whole revisions, a banner says how merging the head into the base would go: able to merge, a fast-forward, already up to date, no common history, or the number of conflicting files. When the head is the working tree, the banner asks you to commit your changes to check mergeability.
 
-- **Compare Branches…** in the **More Actions** menu of **Changes**, or **Compare branches…** in the command palette, compares the checked-out branch with its upstream, else with the default branch.
-- In the graph, a branch or tag's menu has **Compare with Current Branch**, and **Compare with…** asks for the base.
-- A commit's menu in the graph has **Compare with HEAD** and **Compare with Working Tree**, which compare directly. A commit tab's header has **Compare with Working Tree** too.
-- **Open Comparison**, in the menu of **Incoming Changes** or **Outgoing Changes**, compares the branch with its upstream.
+| Checked out | Banner button |
+| --- | --- |
+| The base | `Merge` merges the head into it, as a fast-forward when it can, else with a merge commit. Its menu has `Create Merge Commit`, `Fast-forward Only`, and `Squash`, which stages the head's changes as one change and commits nothing. |
+| The head | A button such as `Update feature from main` merges the base into the head. |
+| Neither, with a local base branch | `Switch` checks out the base. |
 
-Any two files or folders compare as in VS Code. **Select for compare**, in the menu of a file or folder in **Files**, picks it, and **Compare with selected** on another of the same kind compares the two, with the selected one as the old side. Two files open in a diff tab, and two folders open in a compare tab that compares them directly. With two rows selected in **Files**, **Compare selected** does the same, and the row selected first is the old side. **Compare with revision…** asks for a revision and compares the file or folder there with the working tree. The menu of the empty space in **Files** picks the whole worktree. File, diff, and merge editor tabs have the same three commands. Changed files in the graph, a commit tab, and a compare tab, commits in the graph, and branches and tags have **Select for Compare** and **Compare with Selected**. The command palette has **Compare active file with selected** and **Compare active file with revision…**. The selection lasts until you pick another or reload the page, and it compares only within one worktree.
+- The banner lists each conflicting file with what conflicts, such as changes on both sides. `Preview Conflict` opens the file in a read-only merge editor that shows the merge's result and writes nothing.
+- Every merge asks first. When the merge would conflict and you have uncommitted changes, it also warns that an abort may not restore them. A merge that stops on conflicts opens `Changes` and the first conflicting file in the merge editor.
+- While a merge, cherry-pick, revert, or rebase is in progress, a bar above the commit box says so and offers `Abort Merge`, `Abort Cherry Pick`, `Abort Revert`, or `Abort Rebase`. Abort asks first, then returns the branch and files to where they were before the operation started. Conflicts you resolved are lost.
+
+With a [connected host](/docs/integrations/), a checked-out head and another branch as base enable `Create pull request` or the service equivalent, such as `Create merge request`. The form starts with the base filled in.
+
+### Compare selected files and folders
+
+Within one worktree, select two files for a diff or two folders for a direct compare tab. The first selection is the old side and lasts until replaced or the page reloads.
+
+| Location | Commands |
+| --- | --- |
+| `Files` | `Select for compare`, then `Compare with selected` on another entry of the same kind. For two selected rows use `Compare selected`. `Compare with revision…` asks for a revision and compares the file or folder there with the working tree. The empty-space menu picks the whole worktree. |
+| File, diff, and merge tabs | `Select for compare`, `Compare with selected`, and `Compare with revision…` |
+| Changed files in graph, commit, or compare tabs, graph commits, branches, and tags | `Select for Compare`, then `Compare with Selected` |
+| Command palette | `Compare active file with selected` or `Compare active file with revision…` |
