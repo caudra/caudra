@@ -460,7 +460,7 @@ test("a dropped socket backs off, reconnects, and loads a session the server has
   expect(retries).toEqual([RETRY_FIRST_MS])
   expect(store.getState().chatConnection).toBe("open")
   expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load"])
-  expect(agent.loads()).toEqual([{ sessionId: SESSION, cwd: WORKTREE, mcpServers: [] }])
+  expect(agent.loads()).toEqual([{ sessionId: SESSION, cwd: WORKTREE, mcpServers: [], _meta: { caudra: { transcript: { tail: true } } } }])
   expect(store.getState().sessions[SESSION]).toMatchObject({ readiness: "ready", cwd: WORKTREE, failure: null })
 })
 

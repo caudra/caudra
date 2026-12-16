@@ -14,6 +14,7 @@ import type { Ask, ChatSession, ChildBackground, RequestId } from "@/chat/types"
 import type { ModelCatalog } from "@/composer/catalog"
 import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
+import type { SessionPage } from "@/sessions/meta"
 import type { SocketTarget } from "@/nodes/routing"
 import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
@@ -132,6 +133,9 @@ export type Result =
   | { type: "DirectoryFailed"; restoration: number; error: Failure }
   /** `modesMeta` is the `_meta` of the answer's `modes`. */
   | { type: "LoadAnswered"; restoration: number; configOptions: SessionConfigOption[]; meta: unknown; modesMeta?: unknown }
+  | { type: "RequestEarlierHistory"; sessionId: string }
+  | { type: "SessionPageRead"; sessionId: string; read: number; page: SessionPage }
+  | { type: "SessionPageFailed"; sessionId: string; read: number }
   | { type: "LoadFailed"; restoration: number; error: Failure }
   | { type: "HolderFound"; restoration: number; holder: { pid: number | null; takeOver: boolean } | null }
   | { type: "BackoffElapsed"; restoration: number }

@@ -4,7 +4,7 @@ import { AccessibilityInfo, ActivityIndicator, Animated, Pressable, Text, View }
 import { useReducedMotion } from "react-native-reanimated"
 
 import { DISMISS } from "@/chat/ask-words"
-import { LOADING_EARLIER } from "@/chat/children/words"
+import { EARLIER_FAILED, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
 import { JUMP_TO_LATEST, LIST_TOP_PX, unseenLabel } from "@/chat/follow"
 import { CALL_UNAVAILABLE, FINDING_CALL, lastRowOf, SHOWING_CALL, type CallSite } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
@@ -131,7 +131,7 @@ function RevealStatus({ seeking, lost, dismiss }: { seeking: boolean; lost: bool
  * calls `onStartReached`, which reads earlier pages, and the rows they add
  * keep the reader's place. It scrolls to `reveal`'s call, opening its row and
  * marking it, and then calls `onRevealed`. */
-export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind, footers = false, onStartReached, loadingEarlier = false, reveal, onRevealed }: {
+export const MessageList = memo(function MessageList({ sessionId, running, source, closeFind, footers = false, onStartReached, loadingEarlier = false, retryEarlier, reveal, onRevealed }: {
   sessionId: string
   running: boolean
   source?: TranscriptSource
@@ -139,6 +139,7 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   footers?: boolean
   onStartReached?: () => void
   loadingEarlier?: boolean
+  retryEarlier?: () => void
   reveal?: CallSite
   onRevealed?: () => void
 }) {
@@ -206,8 +207,13 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
                 onItemSizeChanged={registry.measure}
                 scrollEventThrottle={16}
                 maintainVisibleContentPosition
-                onStartReached={onStartReached}
-                ListHeaderComponent={loadingEarlier ? <ActivityIndicator testID="loading-earlier" accessibilityLabel={LOADING_EARLIER} className="py-2" /> : undefined}
+                onStartReached={loadingEarlier ? undefined : onStartReached}
+                onStartReachedThreshold={1}
+                ListHeaderComponent={loadingEarlier ? <ActivityIndicator testID="loading-earlier" accessibilityLabel={LOADING_EARLIER} className="py-2" /> : retryEarlier ? (
+                  <Pressable accessibilityRole="button" className="min-h-11 items-center justify-center" onPress={retryEarlier}>
+                    <Text className="text-muted-foreground">{EARLIER_FAILED} · {TRY_AGAIN}</Text>
+                  </Pressable>
+                ) : undefined}
                 keyboardShouldPersistTaps="handled"
                 style={LIST_STYLE}
                 contentContainerStyle={CONTENT_STYLE}

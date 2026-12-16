@@ -21,7 +21,7 @@ import { revealKeys, type CallSite } from "@/chat/reveal"
 import { NO_TODOS, todosOf } from "@/chat/todos/model"
 import { TodoPanel } from "#web/chat/todos/panel"
 import { SessionControlsPanel, type ControlsSection } from "#web/controls/button"
-import { ServicesContext, useSessionTranscript, type ChatServices } from "@/chat/transcript"
+import { ServicesContext, useEarlierHistory, useSessionTranscript, type ChatServices } from "@/chat/transcript"
 import { TurnFooter } from "#web/chat/turn/footer"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession, SessionFields, Transcript } from "@/chat/types"
@@ -177,6 +177,7 @@ function Session({ session }: { session: ChatSession }) {
   const editDiff = useApp((state) => state.editDiff)
   const answer = useApp((state) => state.answer)
   const transcript = useSessionTranscript(session.id)
+  const earlier = useEarlierHistory(session)
   const showDecisions = useApp(state => state.sessionControls[session.id]?.showDecisions ?? true)
   const services = useMemo<ChatServices>(
     () => ({
@@ -259,7 +260,7 @@ function Session({ session }: { session: ChatSession }) {
         <div className="relative flex min-h-0 flex-1">
           <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
-              <MessageList transcript={transcript} sessionId={session.id} running={running} turnFooter={turnFooter} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
+              <MessageList transcript={transcript} sessionId={session.id} earlier={earlier} running={running} turnFooter={turnFooter} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
             </ServicesContext>
             <TodoPanel id={todoPanel} items={todos} task={null} />
             <div className="flex flex-col gap-2 px-4 empty:hidden">

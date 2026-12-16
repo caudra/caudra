@@ -603,6 +603,7 @@ export const MessageList = memo(function MessageList({
           ListHeaderComponent={earlier === null ? LIST_TOP : <EarlierTrigger earlier={earlier} />}
           estimatedHeaderSize={earlier === null ? LIST_TOP_PX : EARLIER_HEADER_PX}
           onStartReached={earlier === null || earlier.reading || earlier.failed ? undefined : earlier.read}
+          onStartReachedThreshold={1}
           className="isolate min-h-0 flex-1 overflow-y-auto"
           data-testid="message-list"
           {...TIMELINE_ROLE}

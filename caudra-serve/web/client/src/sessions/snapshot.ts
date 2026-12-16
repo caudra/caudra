@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import type { ChatSession } from "@/chat/types"
+import { sessionTail } from "@/chat/history"
 import { byteLength } from "@/composer/draft"
 import type { ListedSession } from "@/sessions/api"
 
@@ -51,7 +52,7 @@ export function readSnapshot(text: string | null): Snapshot | null {
 
 /** A transcript as the saved copy keeps it: loading, with nothing running or asked. */
 function saved(session: ChatSession): ChatSession {
-  return { ...session, readiness: "loading", turn: null, asks: [], catchingUp: false, failure: null, blockedBy: null }
+  return { ...sessionTail(session), readiness: "loading", turn: null, asks: [], catchingUp: false, failure: null, blockedBy: null }
 }
 
 /** The transcripts worth keeping, newest first: the one shown, then as the

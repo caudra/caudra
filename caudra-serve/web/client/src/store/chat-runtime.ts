@@ -457,6 +457,16 @@ export function createChatRuntime(
           (error) => ({ type: "LoadFailed", restoration: effect.restoration, error })
         )
         return
+      case "ReadSessionPage": {
+        const { sessionId, read, cursor, snapshotId } = effect
+        over(
+          effect.channel,
+          (through) => through.sessionTranscript(sessionId, cursor, snapshotId),
+          (page) => ({ type: "SessionPageRead", sessionId, read, page }),
+          () => ({ type: "SessionPageFailed", sessionId, read })
+        )
+        return
+      }
       case "FetchHolder":
         void sessions(effect.target.node)
           .held()

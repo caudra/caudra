@@ -57,6 +57,12 @@ export function omittedCount(meta: unknown): number | null {
   return omitted === 0 ? null : omitted
 }
 
+/** Whether a replayed compaction update marks where a compaction archived the
+ * transcript before it, which a paged replay shows as a divider. */
+export function transcriptSeam(meta: unknown): boolean {
+  return record(record(meta)?.caudra)?.transcriptSeam === true
+}
+
 /** What a restart cut off in a session: whether its turn was running, the
  * tasks its main chat had started, and whether Caudra restarted those. */
 export interface Interrupted {
