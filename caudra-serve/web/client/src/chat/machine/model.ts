@@ -200,6 +200,9 @@ export interface ChatModel extends ChatView {
   /** The owner's ids of the native questions this page answered. */
   answeredHere: Record<string, true>
   directoryAsks: { running: number; waiting: number[] }
+  /** The sessions the page showed last, latest first, whose linked sockets
+   * stay open so showing one again needs no new load. */
+  warm: readonly string[]
   nextChannel: number
   nextId: number
 }
@@ -239,6 +242,7 @@ export function initialModel(view: ChatView = initialView()): ChatModel {
     outgoing: {},
     answeredHere: {},
     directoryAsks: { running: 0, waiting: [] },
+    warm: [],
     nextChannel: 0,
     nextId: 0,
   }

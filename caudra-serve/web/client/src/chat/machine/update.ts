@@ -9,7 +9,7 @@ import { followHolders, handleLink } from "@/chat/machine/links"
 import { followServer, handleLoad, openSession } from "@/chat/machine/loads"
 import { adoptHeld } from "@/chat/machine/outbox"
 import { drainOutbox, handlePrompt } from "@/chat/machine/prompts"
-import { reconcileSockets } from "@/chat/machine/sockets"
+import { reconcileSockets, warmed } from "@/chat/machine/sockets"
 
 export interface Updated {
   model: ChatModel
@@ -56,6 +56,7 @@ export function update(model: ChatModel, msg: Msg, world: World, now: number | n
   } else if (msg.type !== "ControlsChanged") handleLink(ctx, msg) || handleAsk(ctx, msg) || handleLoad(ctx, msg) || handlePrompt(ctx, msg) || handleInbound(ctx, msg)
   if (ctx.urgent) flush(ctx)
   if (ctx.m.outbox.length > 0) drainOutbox(ctx)
+  if (ctx.m.activeSessionId !== null && model.activeSessionId !== ctx.m.activeSessionId) ctx.m.warm = warmed(ctx.m.warm, ctx.m.activeSessionId)
   if (mayChangeSockets(model, ctx.m, msg)) reconcileSockets(ctx)
   if (model.queued === null && ctx.m.queued !== null) emit(ctx, { type: "ScheduleFlush" })
   return { model: ctx.m, effects: ctx.fx.length === 0 ? NO_EFFECTS : ctx.fx }
