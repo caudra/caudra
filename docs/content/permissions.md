@@ -139,7 +139,7 @@ Caudra accepts only a fresh key press after the prompt appears. A held key canno
 
 Answers and footer keys accept clicks. Press and release on the same answer to choose it.
 
-Hover for half a second to see a [tooltip](/docs/quick-start/). To disable tooltips, set `tooltips = false` under `[ui]`.
+Hover for half a second to see a [tooltip](/docs/quick-start/#tooltips). To disable tooltips, set `tooltips = false` under `[ui]`.
 
 - Answers show their letter keys and what they remember.
 - Command rows show their status and any command too long for the column.
