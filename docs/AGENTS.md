@@ -74,6 +74,7 @@ Draw a Mermaid diagram when the reader would otherwise build the picture in thei
 
 - Keep every heading anchor. When the words of a heading change, keep the old anchor by ending the heading with `{#old-anchor}`.
 - Keep every fact unless the code shows it is wrong. Removing repetition is fine. Name each fact you drop or correct in the commit message.
+- A rewrite may make a page longer only through tables and diagrams. Its prose gets shorter.
 
 ## Terminology
 
