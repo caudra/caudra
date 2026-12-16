@@ -2,8 +2,7 @@ use agent_client_protocol_schema::v1::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
 };
 use caudra_agent::permissions::{
-    COMPUTER_ATTRIBUTE, PermissionAnswer, PermissionLifetime, PermissionRequest,
-    StructuredPermissionEffect,
+    PermissionAnswer, PermissionLifetime, PermissionRequest, StructuredPermissionEffect,
 };
 
 const ALLOW_ONCE_ID: &str = "allow_once";
@@ -54,16 +53,6 @@ fn reject_options() -> [PermissionOption; 2] {
             PermissionOptionKind::RejectAlways,
         ),
     ]
-}
-
-/// Whether `request` acts in a computer, as each of its resources says: then a client is offered
-/// the request's own grants.
-pub fn in_computer(request: &PermissionRequest) -> bool {
-    !request.resources.is_empty()
-        && request
-            .resources
-            .iter()
-            .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
 }
 
 /// The options a call in a computer offers: each of the request's own grants for each lifetime
@@ -269,7 +258,7 @@ mod tests {
             .map(|option| option.option_id.0.to_string())
             .collect();
 
-        assert!(in_computer(&request));
+        assert!(request.in_computer());
         assert_eq!(
             request
                 .options

@@ -22,7 +22,7 @@ Project skills work the same way at each level of the walk from the session's di
 
 The `.claude`, `.opencode` and `.agents` directories are there so skills you already wrote for other agents keep working. Once you make a `.caudra/skills/` next to them, they stop being read. An empty `~/.config/caudra/skills/` counts as existing, so it switches the compatibility directories off. Delete it if you want them back.
 
-A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks`, `caudra-app-dev` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
+A skill at the repository root and a skill in a subdirectory both load. When two skills share a name, the one found last takes precedence. Project skills override personal ones, and the repository root overrides a nested directory. The builtins `caudra-docs`, `typst`, `slide-decks`, `caudra-hooks`, `caudra-app-dev`, `caudra-computers` and `caudra-plugin-dev` have the lowest precedence, so any file of the same name replaces one.
 
 A machine that a hub manages also reads the skills its [hub library](#hub-library) gave it, under the `hub` scope. Their names start with `hub:`, such as `hub:git-release`, so they never replace a skill of yours or get replaced by one. Caudra skips a skill of your own whose name starts with `hub:`.
 
@@ -158,6 +158,10 @@ It is on by default. It is the authoring guide for [apps](/docs/apps/): the app 
 A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
 
 The agent arms a hook with the `hooks` calls in [`code`](/docs/code/#tools-reached-from-code). Caudra asks for permission unless a rule, YOLO or autopilot approves, and the prompt shows the whole registration. The agent tells you what it armed and when it next fires.
+
+### caudra-computers
+
+It is on by default. It teaches the agent to work in [computers](/docs/computers/): commands through `exec` and terminals, files through `read`, `write`, `upload` and `download`, and shared terminals it shows you with `computer.open`. It tells the agent to reuse a computer that fits, to say why before it creates or removes one, and that what you allow holds only in the computer you allowed it in.
 
 ### caudra-plugin-dev
 
@@ -308,6 +312,7 @@ Each builtin has a switch under `plugins.skill`:
 docs = false
 emil = true
 apps = true
+computers = true
 hooks = true
 knowledge_work = false
 mattpocock = true
@@ -317,4 +322,4 @@ slide_decks = true
 typst = false
 ```
 
-`plugin_dev` has no effect while Lua plugins are off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `hooks`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.
+`plugin_dev` has no effect while Lua plugins are off. `docs = false` removes the skill only, and `/docs` keeps working. `typst = false` removes the skill, and the `typst` calls in `code` keep working. `slide_decks = false` removes the `slide-decks` skill, and the `drawing` calls keep working. `computers = false` removes the `caudra-computers` skill, and the `computer` calls keep working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false`, `emil = false` or `knowledge_work = false` removes that pack's skill and commands. While the terminal UI runs, switching `docs`, `hooks`, `computers`, `typst`, `slide_decks`, `pstack`, `mattpocock`, `emil` or `knowledge_work` applies as soon as you save the file.

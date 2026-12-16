@@ -540,6 +540,10 @@ fn configure_native_tools(config: &Config) {
         agent.builtin_skills.slide_decks,
         caudra_agent::code::drawing::skill::slide_decks_skill(),
     );
+    switch_builtin_skill(
+        agent.builtin_skills.computers,
+        caudra_agent::tools::native::computer::skill::computers_skill(),
+    );
     caudra_agent::skill_pack::install_all(&agent.builtin_skills.packs());
     if let Some(skill) = caudra_terminal_host::detect().and_then(|host| host.skill()) {
         install_builtin_skill(host_skill(skill));
@@ -928,6 +932,7 @@ mod tests {
     use caudra_agent::apps::skill::app_dev_skill;
     use caudra_agent::code::drawing::skill::slide_decks_skill;
     use caudra_agent::hooks::skill::hooks_skill;
+    use caudra_agent::tools::native::computer::skill::computers_skill;
     use caudra_agent::tools::native::skill::{self, BuiltinSkill};
     use caudra_agent::tools::{ToolFilter, ToolRegistry};
     use caudra_config::{Config, Feature, FeatureFlags, RawConfig};
@@ -1224,11 +1229,16 @@ mod tests {
         config.agent.builtin_skills.apps = on;
     }
 
+    fn switch_computers(config: &mut Config, on: bool) {
+        config.agent.builtin_skills.computers = on;
+    }
+
     /// A reload that turns the switch off removes the skill an earlier load installed, and one
     /// that turns it back on installs it again.
     #[test_case(switch_slide_decks, slide_decks_skill ; "slide_decks")]
     #[test_case(switch_hooks, hooks_skill ; "hooks")]
     #[test_case(switch_apps, app_dev_skill ; "apps")]
+    #[test_case(switch_computers, computers_skill ; "computers")]
     fn a_skill_switch_installs_and_removes_its_skill(
         switch: fn(&mut Config, bool),
         builtin: fn() -> BuiltinSkill,

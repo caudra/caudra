@@ -1846,6 +1846,11 @@ version = 14
 # Type: boolean.
 # slide_decks = true
 
+# Offer the builtin caudra-computers skill: running commands, files and shared
+# terminals in the computers of `caudra serve`, and which calls ask.
+# Type: boolean.
+# computers = true
+
 # Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:`
 # commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles,
 # and its scripts as `pstack` calls in `code`.

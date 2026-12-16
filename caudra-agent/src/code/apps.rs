@@ -32,7 +32,7 @@ use similar::TextDiff;
 use tracing::warn;
 use workcell_js_runtime::{canonical_json, sha256_hex};
 
-use super::app_tabs::{self, page_url};
+use super::app_tabs::{self, Opening, page_url};
 use super::args::{bind, count, required_text, text};
 use super::gateway::Permission;
 use super::js::GONE;
@@ -1015,7 +1015,8 @@ impl AppsModule {
                     Some(false) => return Err(other(format!("{name} {NO_UI}"))),
                     Some(true) => {}
                 }
-                let opened = session.map_or(0, |session| app_tabs::open(session, &name));
+                let opened =
+                    session.map_or(0, |session| app_tabs::open(session, Opening::App(&name)));
                 let mut value = json!({ "opened": opened });
                 if let Some(url) = url {
                     value[URL_FIELD] = Value::String(url);

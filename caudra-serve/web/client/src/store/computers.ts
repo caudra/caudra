@@ -2,7 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import type { GroupId } from "@/center/model"
 import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type RuntimeStatus } from "@/computers/api"
-import type { NodeId } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
@@ -71,6 +71,18 @@ const refusalOf = (outcome: unknown): ComputerRefusal | null => (isComputerRefus
 function placed(listing: Computer[] | null, computer: Computer): Computer[] {
   const others = listing ?? []
   return others.some((known) => known.name === computer.name) ? others.map((known) => (known.name === computer.name ? computer : known)) : [...others, computer]
+}
+
+/** Shows a terminal a session's agent opened in a computer of the server's own node, once the page listed it: in front
+ * only when that session is the one the page shows. */
+export function agentTerminalOpener(get: () => Pick<AppState, "activeSessionId" | "openCenterTab" | "refreshTerminals">): (terminal: number, sessionId: string) => Promise<void> {
+  return async (terminal, sessionId) => {
+    await get()
+      .refreshTerminals(SELF_NODE)
+      .catch((error: unknown) => console.debug("Caudra did not list the terminals before showing one", error))
+    const state = get()
+    state.openCenterTab({ kind: "terminal", id: terminal, node: SELF_NODE }, { focus: state.activeSessionId === sessionId })
+  }
 }
 
 export function createComputersSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], ComputersState> {

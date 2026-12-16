@@ -1601,7 +1601,7 @@ pub(super) mod tests {
     };
     use super::super::inspector::tests::learned_request;
     use super::super::notes::READ_ONLY_BADGE;
-    use super::super::scope::option_summary;
+    use super::super::scope::{COMPUTER_REACH, SHELL_REACH, option_summary};
     use super::super::{Panel, PermissionPrompt};
     use super::{PLAN_READ_QUESTION, PLAN_WRITE_QUESTION, WARNING_MARK};
     use crate::components::buffer_text;
@@ -2221,9 +2221,31 @@ pub(super) mod tests {
             assert!(text.contains(line), "{line}\n{text}");
         }
         assert!(!text.contains(PROJECT_CHOICE), "{text}");
+        let details: Vec<String> = prompt
+            .details()
+            .into_iter()
+            .flat_map(|section| section.lines)
+            .collect();
+        assert!(
+            details.iter().any(|line| line == COMPUTER_PLACE),
+            "{details:?}"
+        );
+        assert!(
+            details.iter().any(|line| line == COMPUTER_REACH),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|line| line == SHELL_REACH),
+            "{details:?}"
+        );
         let request = computer_request();
         for option in &request.options {
             let summary = option_summary(&request, option);
+            assert!(
+                !summary.lines.iter().any(|line| line == SHELL_REACH),
+                "{:?}",
+                summary.lines
+            );
             let pins_cwd = option
                 .rule
                 .resources

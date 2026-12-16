@@ -466,6 +466,15 @@ fn safe_preview_value(value: &Value, safe_string: fn(&str) -> bool) -> bool {
 }
 
 impl PermissionRequest {
+    /// Whether the call acts in a computer, as each of its resources says.
+    pub fn in_computer(&self) -> bool {
+        !self.resources.is_empty()
+            && self
+                .resources
+                .iter()
+                .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
+    }
+
     /// The targets the phone's in-app approval sheet may approve. The sheet shows the input, the
     /// scopes and each command in a block of its own, so those may hold line breaks and tabs;
     /// everything else stays one line.

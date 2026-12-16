@@ -98,6 +98,7 @@ pub(super) fn field_label(path: &str) -> Option<&'static str> {
         "plugins.skill.knowledge_work" => "Anthropic's knowledge-work skills",
         "plugins.skill.typst" => "Typst skill",
         "plugins.skill.slide_decks" => "Slide decks skill",
+        "plugins.skill.computers" => "Computers skill",
         "provider.default_model" => "Default model",
         "provider.allowed_models" => "Allowed models",
         "provider.excluded_models" => "Excluded models",

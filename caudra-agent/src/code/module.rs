@@ -560,6 +560,7 @@ mod tests {
         "computer.upload",
         "computer.download",
         "computer.terminal",
+        "computer.open",
         "computer.send",
         "computer.resize",
         "computer.close",

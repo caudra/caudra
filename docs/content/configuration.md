@@ -960,6 +960,27 @@ allowed_hosts = ["box.tailnet.ts.net"]
 allowed_origins = ["https://box.tailnet.ts.net"]
 ```
 
+### `[computers]`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `cpus` | u32 | `2` | 1 | Virtual CPUs a new computer gets when its request names none |
+| `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
+| `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
+| `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to start one more until another stops |
+| `idle_stop_minutes` | u32 | `60` | - | Caudra stops a computer after this many minutes in which no command, terminal, desktop viewer or agent call used it. 0 keeps it running |
+| `network` | string | `public` | - | What a new computer may reach when its request says nothing: `public` reaches the internet but not this machine or its private networks, `none` reaches nothing |
+| `images` | table | `[]` | - | Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description`. An image declares a desktop and accessibility support with its `ai.caudra.computer.*` labels |
+| `driver` | string | `auto` | - | Who drives `computer.run` when the call names no `driver`: `decisions` has the decision engine pick each action, `agent` hands the screen back to the calling agent, and `auto` uses the engine while a decision endpoint is active |
+
+These settings shape the [computers](/docs/computers/) that `caudra serve` runs. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot choose what this machine runs.
+
+```toml
+[computers]
+memory_mib = 8192
+network = "none"
+```
+
 ### `[link]`
 
 | Field | Type | Default | Description |
@@ -1072,6 +1093,7 @@ enabled = false
 | `docs` | boolean | `true` | Offer the builtin caudra-docs skill: this build's user documentation, loaded one page or section at a time. |
 | `typst` | boolean | `true` | Offer the builtin typst skill: Typst syntax, fixes for common errors, and templates for reports, letters, invoices, CVs, slides, papers and math. |
 | `slide_decks` | boolean | `true` | Offer the builtin slide-decks skill: slide decks as Excalidraw drawings, with layouts, speaker notes, steps, checks and exports. |
+| `computers` | boolean | `true` | Offer the builtin caudra-computers skill: running commands, files and shared terminals in the computers of `caudra serve`, and which calls ask. |
 | `pstack` | boolean | `false` | Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`. |
 | `mattpocock` | boolean | `false` | Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands. |
 | `emil` | boolean | `false` | Offer Emil Kowalski's bundled design-engineering skills (animation, motion review, UI stress tests, prototypes, mobile polish, Swift): the `emil` skill and the `/emil:` commands. |

@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use caudra_agent::permissions::{
-    COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily,
-    PermissionExecutorKind, PermissionLifetime, PermissionRequest, PermissionResourceAccess,
-    PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
-    PermissionReview, PermissionReviewResource, PermissionRuleOption, PermissionSubject,
-    StructuredPermissionRule,
+    COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint,
+    PermissionCapabilityFamily, PermissionExecutorKind, PermissionLifetime, PermissionRequest,
+    PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
+    PermissionResourceSelector, PermissionReview, PermissionReviewResource, PermissionRuleOption,
+    PermissionSubject, StructuredPermissionRule,
     review::{command_template_phrase, command_template_values, recovered_value, review_for_rule},
 };
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -17,6 +17,8 @@ use crate::components::permission_scope::model::{ScopeActivity, ScopeModel, Scop
 
 pub(super) const SHELL_REACH: &str =
     "Commands may read or change files elsewhere. The starting folder is not a sandbox.";
+pub(super) const COMPUTER_REACH: &str =
+    "Commands run only inside this computer, an isolated VM, and never on this machine.";
 pub(crate) const MISSING_SCOPE: &str = "Some details of this scope can't be shown.";
 const PROTECTED_SCOPE: &str = "Includes protected files such as keys and settings.";
 const EXACT_CALL: &str = "Only this exact call.";
@@ -336,7 +338,17 @@ pub(crate) fn rule_summary(
     if rule.resources.iter().any(|resource| {
         resource.kind == PermissionResourceKind::Command && !exact_selector(&resource.selector)
     }) {
-        summary.lines.push(SHELL_REACH.into());
+        let in_computer = rule
+            .resources
+            .iter()
+            .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE));
+        summary.lines.push(
+            match in_computer {
+                true => COMPUTER_REACH,
+                false => SHELL_REACH,
+            }
+            .into(),
+        );
     }
     summary.complete &= summary.lines.iter().all(|line| complete_text(line));
     if !summary.complete {
@@ -421,13 +433,21 @@ pub(super) fn option_summary(
     option: &PermissionRuleOption,
 ) -> ScopeSummary {
     if let Some(definition) = offered_pattern(option) {
-        return pattern_summary(definition);
+        return pattern_summary(definition, command_reach(request));
     }
     rule_summary(
         &option.rule,
         Some(&review_for_rule(request, &option.rule)),
         request.presentation.project.as_deref(),
     )
+}
+
+/// Where the commands `request` asks to run may reach.
+pub(super) fn command_reach(request: &PermissionRequest) -> &'static str {
+    match request.in_computer() {
+        true => COMPUTER_REACH,
+        false => SHELL_REACH,
+    }
 }
 
 /// The literal command line, or what the call does.

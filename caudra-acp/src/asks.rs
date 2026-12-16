@@ -53,6 +53,9 @@ pub(crate) const CLIENT_PLAN_CHOICE: &str = "caudra/planChoice";
 pub(crate) const CLIENT_NATIVE_QUESTIONS: &str = "caudra/nativeQuestions";
 /// The client `_meta` flag of a page that opens an app's UI when the agent's `apps.open` asks.
 pub(crate) const CLIENT_APPS_OPEN: &str = "caudra/appsOpen";
+/// The client `_meta` flag of a page that shows a computer's terminal when the agent's
+/// `computer.open` asks.
+pub(crate) const CLIENT_COMPUTERS_OPEN: &str = "caudra/computersOpen";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -104,6 +107,9 @@ pub(crate) struct ClientProfile {
     pub(crate) editor_saves: bool,
     /// Whether the client announced `caudra/appsOpen`: it opens an app's UI when asked.
     pub(crate) apps_open: bool,
+    /// Whether the client announced `caudra/computersOpen`: it shows a computer's terminal when
+    /// asked.
+    pub(crate) computers_open: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -124,6 +130,7 @@ impl ClientProfile {
             task_queue: self.task_queue,
             editor_saves: self.editor_saves,
             apps_open: self.apps_open,
+            computers_open: self.computers_open,
         }
     }
 
@@ -168,6 +175,7 @@ impl ClientProfile {
             native_questions: structured && flag(CLIENT_NATIVE_QUESTIONS),
             editor_saves: flag(CLIENT_EDITOR_SAVES),
             apps_open: flag(CLIENT_APPS_OPEN),
+            computers_open: flag(CLIENT_COMPUTERS_OPEN),
         }
     }
 
@@ -728,7 +736,7 @@ pub(crate) fn ask_permission_with_card(
             .collect()
     });
     let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
-    let in_computer = permissions::in_computer(&request);
+    let in_computer = request.in_computer();
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
         exact_project_deny,
@@ -812,7 +820,7 @@ fn permission_request(
             }
         }
     }
-    let options = match permissions::in_computer(request) {
+    let options = match request.in_computer() {
         true => permissions::computer_options(request),
         false => permissions::permission_options(),
     };
@@ -1688,6 +1696,15 @@ mod tests {
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
             .ask_caps()
             .apps_open
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_COMPUTERS_OPEN: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_APPS_OPEN: true}}) => false ; "a_client_that_opens_only_apps")]
+    fn only_a_client_that_announced_it_shows_computer_terminals(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .computers_open
     }
 
     /// A flagged client's session keeps the agent's own question tools, and its MCP servers

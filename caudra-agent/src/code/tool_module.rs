@@ -2884,6 +2884,7 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("upload"),
         action("download"),
         action("terminal"),
+        action("open"),
         action("send"),
         action("screen"),
         action("since"),
@@ -3083,6 +3084,22 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: false,
             read_first: false,
             page: "Opens a login shell in a running computer, which the user can watch on the Computers page. Returns `{ terminal, cols, rows }`; pass `terminal` to `send`, `since`, `screen`, `resize` and `close`.",
+        },
+        MemberDoc {
+            name: "open",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional(
+                    "terminal",
+                    Type::Int,
+                    Fallback::Null,
+                    "A terminal already open in the computer, to show instead of opening one.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Shows the user a terminal of a running computer: `terminal`, or a new login shell. Every web page that shows this session opens it in a tab, in front when the page shows this session's chat. Returns `{ terminal, cols, rows, opened }`, where `opened` counts the pages asked, 0 when no web page shows this session.",
         },
         MemberDoc {
             name: "send",

@@ -1,6 +1,7 @@
 //! The `computer` tool, which a snippet reaches as the `computer` module of `code`: Linux
 //! computers that the `caudra serve` of this state directory runs.
 
+pub mod skill;
 mod transfer;
 pub mod wire;
 
@@ -32,6 +33,7 @@ use self::wire::{
     MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
 };
 use super::typst::{canonical, filesystem_intent};
+use crate::code::app_tabs::{self, Opening};
 use crate::code::gateway::OUTPUT_ID_FIELD;
 use crate::permissions::{
     COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
@@ -57,13 +59,16 @@ const TERMINAL_FIELD: &str = "terminal";
 const EXEC_ACTION: &str = "exec";
 const UPLOAD_ACTION: &str = "upload";
 const DOWNLOAD_ACTION: &str = "download";
+const OPEN_ACTION: &str = "open";
+const TERMINAL_ACTION: &str = "terminal";
+const OPENED_FIELD: &str = "opened";
 const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
 const DEFAULT_SETTING: &str = "default";
 const ACTIONS: &[&str] = &[
     "images", "list", "create", "get", "start", "stop", "remove", "exec", "read", "write",
-    "upload", "download", "terminal", "send", "screen", "since", "resize", "close",
+    "upload", "download", "terminal", "open", "send", "screen", "since", "resize", "close",
 ];
 const NETWORKS: &[&str] = &["public", "none"];
 const KEYS_RESOURCE: &str = "computer_keys";
@@ -170,7 +175,7 @@ static LOCAL_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static TERMINAL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
-    description: "A terminal id from terminal.",
+    description: "A terminal id from terminal. For terminal and open, one already open in the computer.",
 };
 static KEYS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -297,6 +302,10 @@ impl Tool for ComputerTool {
                 fields.remove(ACTION_FIELD);
                 Request::Download(parsed(fields)?)
             }
+            Some(OPEN_ACTION) => {
+                fields.insert(ACTION_FIELD.to_owned(), TERMINAL_ACTION.into());
+                Request::Open(parsed(fields)?)
+            }
             _ => Request::Agent(parsed(fields)?),
         };
         Ok(Box::new(ComputerCall {
@@ -332,6 +341,8 @@ enum Request {
     Upload(Transfer),
     /// A file of the computer the server reads and the agent writes into the project.
     Download(Transfer),
+    /// A [`AgentRequest::Terminal`] whose terminal the session's web pages then show in a tab.
+    Open(AgentRequest),
 }
 
 #[derive(Deserialize)]
@@ -861,7 +872,7 @@ impl ToolInvocation for ComputerCall {
                         false => intent,
                     }
                 }
-                Request::Agent(request) => match request {
+                Request::Agent(request) | Request::Open(request) => match request {
                     AgentRequest::Start { name }
                     | AgentRequest::Stop { name }
                     | AgentRequest::Remove { name, .. } => {
@@ -967,6 +978,7 @@ impl ToolInvocation for ComputerCall {
                     return run(ctx, exec, &analysis, approved).await;
                 }
                 Request::Agent(request) => agent(ctx, request, approved).await,
+                Request::Open(request) => open(ctx, request, approved).await,
                 Request::Upload(transfer) => upload(ctx, transfer, approved).await,
                 Request::Download(transfer) => match download(ctx, &transfer, approved).await {
                     Ok(answer) => {
@@ -1014,6 +1026,31 @@ async fn agent(
         }
     }
     answer
+}
+
+/// Opens or attaches to the terminal as [`agent`] does, then asks every web page that shows the
+/// session to show it in a tab, answering how many it asked as `opened`.
+async fn open(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+) -> Result<Value, String> {
+    let computer = request.computer().unwrap_or_default().to_owned();
+    let mut answer = ask(ctx, request, approved).await?;
+    let terminal = answer[TERMINAL_FIELD]
+        .as_u64()
+        .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?;
+    let opened = ctx.session_id.as_ref().map_or(0, |session| {
+        app_tabs::open(
+            session.id(),
+            Opening::Terminal {
+                computer: &computer,
+                terminal,
+            },
+        )
+    });
+    answer[OPENED_FIELD] = opened.into();
+    Ok(answer)
 }
 
 /// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
@@ -1073,6 +1110,9 @@ fn header(request: &Request) -> String {
         Request::Upload(transfer) => format!("{UPLOAD_ACTION} {} {}", transfer.name, transfer.path),
         Request::Download(transfer) => {
             format!("{DOWNLOAD_ACTION} {} {}", transfer.name, transfer.path)
+        }
+        Request::Open(request) => {
+            format!("{OPEN_ACTION} {}", request.computer().unwrap_or_default())
         }
         Request::Agent(request) => {
             let value = serde_json::to_value(request).unwrap_or_default();
@@ -1363,7 +1403,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
@@ -1385,6 +1425,7 @@ mod tests {
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME, Pending,
         UNAVAILABLE, UPLOAD_ACTION, read_approved, unavailable, write_approved,
     };
+    use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
@@ -1455,6 +1496,10 @@ mod tests {
     const PERMISSION_BITS: u32 = 0o777;
     const REMOVAL_LABEL: &str = "removal";
     const SOCKET: &str = "socket";
+    const OPEN_CALLED_AS: &str = "computer.open";
+    const PAGES: usize = 2;
+    const COLS: u16 = 80;
+    const ROWS: u16 = 24;
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -2331,6 +2376,41 @@ mod tests {
         assert!(own.is_none());
     }
 
+    #[test_case(None ; "a_new_shell")]
+    #[test_case(Some(TERMINAL) ; "an_open_terminal")]
+    fn opening_a_terminal_shows_it_on_the_sessions_pages(terminal: Option<u64>) {
+        let mut ctx = session_ctx();
+        ctx.hosted = Some(HostedCall::new(NAME, OPEN_CALLED_AS.to_owned()));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&shown);
+        let _pages = AppTabHost::new(ctx.session_id.as_ref().unwrap().id(), move |opening| {
+            heard.lock().unwrap().push(format!("{opening:?}"));
+            PAGES
+        });
+        let attached = json!({"terminal": TERMINAL, "cols": COLS, "rows": ROWS});
+        let (fake, _turn) = installed(None, vec![AgentReply::Ok(attached)]);
+        let input = json!({"action": "open", "name": BOX, "terminal": terminal});
+
+        smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
+
+        let opening = Opening::Terminal {
+            computer: BOX,
+            terminal: TERMINAL,
+        };
+        assert_eq!(*shown.lock().unwrap(), [format!("{opening:?}")]);
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::Terminal {
+                name: BOX.to_owned(),
+                terminal,
+            }
+        );
+        assert_eq!(
+            ctx.hosted.as_ref().unwrap().take(),
+            Some(json!({"terminal": TERMINAL, "cols": COLS, "rows": ROWS, "opened": PAGES}))
+        );
+    }
+
     fn screen_of(terminal: u64) -> Value {
         json!({"action": "screen", "terminal": terminal})
     }
@@ -2338,6 +2418,7 @@ mod tests {
     #[test_case(screen_of(TERMINAL) ; "screen")]
     #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}) ; "since")]
     #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}) ; "attach")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}) ; "open")]
     fn reading_another_sessions_terminal_asks_once_a_session(input: Value) {
         let ctx = session_ctx();
         let manager = manager_with(Vec::new(), false);

@@ -102,6 +102,7 @@ The page may load only the server's own scripts, styles, images, and fonts, and 
 | `/hub/devices` | The signed-in [devices](/docs/serve/sign-in/#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/apps` | The server's [apps](/docs/apps/page/), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
+| `/hub/computers` | The server's [computers](/docs/computers/), and `/hub/computers/self/<name>` for each one's details and terminals |
 | `/hub/messaging` | The [Messaging page](/docs/messaging/web/#the-messaging-page): the inbox, participants, topics, work, activity, and map of agent messaging across every machine |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](/docs/serve/sign-in/#browser-notifications), and the button that turns them on or off |

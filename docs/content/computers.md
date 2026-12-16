@@ -1,0 +1,56 @@
+---
+title: "Computers"
+description: "Linux microVMs that Caudra Serve runs, each with its own disk, for you and the agent to work in."
+---
+
+A computer is a Linux microVM with its own disk, started from a container image. [Caudra Serve](/docs/serve/) runs it, you open its terminals in the web UI, and the agent works in it through the `computer` module of [`code`](/docs/code/). Commands run inside the computer, apart from the files and processes of the machine that runs the server.
+
+Computers run on Linux for now, on x86-64 or ARM64 processors, and need KVM, so the user that runs `caudra serve` must be able to open `/dev/kvm`.
+
+## Set up
+
+Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+
+## Create a computer
+
+**New computer** asks for a name and an image. A name is lowercase letters, digits, and hyphens, starting with a letter. The catalog offers two images:
+
+| Image | What it holds | Processors |
+|---|---|---|
+| `dev-ubuntu` | Ubuntu 24.04 with build tools, git, Python, Node.js, and Bun | x86-64, ARM64 |
+| `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 |
+
+Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog.
+
+A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4) and after how many idle minutes Caudra stops one (60).
+
+Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open terminal**, **Stop**, **Start**, and **Remove** act on it. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details.
+
+The web UI opens terminals in a computer. It does not show a computer's desktop yet.
+
+## Terminals
+
+**Open terminal** starts a login shell in the computer and shows it in a [center tab](/docs/serve/web-ui/#center-tabs), like a [terminal](/docs/serve/terminals/) on the server's machine. You and the agent share the terminals of a computer. A shell the agent opens appears as a tab for you, and you can type into it. When the agent calls `computer.open`, every web page that shows its session opens the terminal in a tab, in front when the page shows that session's chat.
+
+## From a shell
+
+`caudra computer` lists, creates, starts, stops, and removes computers without the web UI. `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell. `caudra computer --help` lists every option.
+
+## Agents
+
+The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out. `await help("computer")` returns every call with its signature.
+
+The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to ask you before it creates or removes a computer, and that your permissions hold per computer.
+
+## Permissions
+
+A computer keeps the agent's commands away from your machine, and your permissions decide what runs inside it:
+
+- Creating, starting, stopping, or removing a computer asks every time, unless you run with `--yolo`. So does uploading a file into one.
+- Other calls ask as `shell` commands do. The prompt names the computer, and what you allow holds only in that computer.
+- Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.
+- A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
+- Keys that hold a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, because Caudra cannot read the line they leave.
+- Changing a terminal that another session opened asks every time, and reading one asks once for each session.
+
+See [Permissions](/docs/permissions/) for rules and modes.

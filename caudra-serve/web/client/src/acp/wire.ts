@@ -23,6 +23,10 @@ export const EDITOR_SAVE = "_caudra/editor/save"
 export const APPS_OPEN = "_caudra/apps/open"
 /** The client `_meta` flag of a page that opens apps' UIs when asked. */
 export const CLIENT_APPS_OPEN = "caudra/appsOpen"
+/** Asks the page to show a terminal in a computer, from the agent's `computer.open`. */
+export const COMPUTERS_OPEN = "_caudra/computers/open"
+/** The client `_meta` flag of a page that shows computers' terminals when asked. */
+export const CLIENT_COMPUTERS_OPEN = "caudra/computersOpen"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"

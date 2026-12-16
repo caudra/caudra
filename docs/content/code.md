@@ -90,6 +90,7 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules |
 | `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/). Each published app is also a namespace of its own, such as `standup` |
 | `browser` | `open`, `observe`, `perform`, `read`, `run`, and more: the [built-in browser](/docs/serve/browser/) |
+| `computer` | `create`, `exec`, `terminal`, `send`, `open`, `read`, `write`, and more: Linux [computers](/docs/computers/) that `caudra serve` runs |
 | `integrations` | `list`, `request`, `issue`, `search`: your saved [integration connections](/docs/integrations/#agent-access) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
@@ -354,6 +355,7 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await docs.<action>(...)` | `docs` |
 | `await host.environment()` | `execution_environment` |
 | `await browser.<action>(...)` | `browser` |
+| `await computer.<action>(...)` | `computer` |
 | `await messaging.sessions()` | `list_sessions` |
 | `await messaging.send(target, text, { reply_to })` | `send_message` |
 | `await messaging.publish(text, { topic, broadcast })` | `publish_message` |

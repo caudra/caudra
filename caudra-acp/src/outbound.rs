@@ -79,6 +79,8 @@ pub(crate) const BOUNDARY_METHOD: &str = "_caudra/session/boundary";
 pub(crate) const COMMISSION_SPAN_METHOD: &str = "_caudra/commission/span";
 /// Asks a page to open an app's UI, for the agent's `apps.open`.
 pub(crate) const APPS_OPEN_METHOD: &str = "_caudra/apps/open";
+/// Asks a page to show a computer's terminal in a tab, for the agent's `computer.open`.
+pub(crate) const COMPUTERS_OPEN_METHOD: &str = "_caudra/computers/open";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -210,6 +212,8 @@ pub(crate) struct AskCaps {
     pub(crate) editor_saves: bool,
     /// Whether the connection opens an app's UI when the agent's `apps.open` asks.
     pub(crate) apps_open: bool,
+    /// Whether the connection shows a computer's terminal when the agent's `computer.open` asks.
+    pub(crate) computers_open: bool,
 }
 
 impl AskCaps {
@@ -1369,6 +1373,7 @@ impl Outbound {
             task_queue: false,
             editor_saves: true,
             apps_open: true,
+            computers_open: true,
         });
         (outbound, frames.queue)
     }
@@ -3231,15 +3236,39 @@ impl Outbound {
     /// Sends `_caudra/apps/open` for app `name`, which session `sid` asked for, to the
     /// connections attached that open apps' UIs, and answers how many it reached.
     pub(crate) fn open_app(&self, sid: &SessionId, name: &str) -> usize {
+        self.open_tab(
+            APPS_OPEN_METHOD,
+            json!({ "sessionId": sid, "name": name }),
+            |asks| asks.apps_open,
+        )
+    }
+
+    /// Sends `_caudra/computers/open` for terminal `terminal` of computer `computer`, which
+    /// session `sid` asked for, to the connections attached that show computers' terminals, and
+    /// answers how many it reached.
+    pub(crate) fn open_computer_terminal(
+        &self,
+        sid: &SessionId,
+        computer: &str,
+        terminal: u64,
+    ) -> usize {
+        self.open_tab(
+            COMPUTERS_OPEN_METHOD,
+            json!({ "sessionId": sid, "name": computer, "terminal": terminal }),
+            |asks| asks.computers_open,
+        )
+    }
+
+    fn open_tab(&self, method: &str, params: Value, wants: fn(&AskCaps) -> bool) -> usize {
         let Some(line) = frame(Notification {
-            method: Arc::from(APPS_OPEN_METHOD),
-            params: Some(json!({ "sessionId": sid, "name": name })),
+            method: Arc::from(method),
+            params: Some(params),
         }) else {
             return 0;
         };
         let audience = locked(&self.0);
         let keeps = |_: ConnectionId, member: &Member| {
-            !member.boundary && member.sees(None) && member.asks.apps_open
+            !member.boundary && member.sees(None) && wants(&member.asks)
         };
         let unsent = audience.deliver(&line, false, keeps);
         if audience.closed {
@@ -3571,6 +3600,8 @@ mod tests {
     /// it nests past that.
     const DEEP_INPUT_LEVELS: usize = 127;
     const APP_NAME: &str = "tracker";
+    const COMPUTER_NAME: &str = "box";
+    const TERMINAL_ID: u64 = 7;
     const FORMS: AskCaps = AskCaps {
         form: true,
         url: false,
@@ -3579,6 +3610,7 @@ mod tests {
         task_queue: false,
         editor_saves: false,
         apps_open: false,
+        computers_open: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -3623,27 +3655,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_app_opens_only_on_connections_that_open_apps() {
+    fn open_app(audience: &Outbound) -> usize {
+        audience.open_app(&sid(), APP_NAME)
+    }
+
+    fn open_computer_terminal(audience: &Outbound) -> usize {
+        audience.open_computer_terminal(&sid(), COMPUTER_NAME, TERMINAL_ID)
+    }
+
+    #[test_case(
+        open_app,
+        APPS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "name": APP_NAME }) ;
+        "an_app"
+    )]
+    #[test_case(
+        open_computer_terminal,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "name": COMPUTER_NAME, "terminal": TERMINAL_ID }) ;
+        "a_computer_terminal"
+    )]
+    fn a_tab_opens_only_on_connections_that_open_it(
+        open: fn(&Outbound) -> usize,
+        method: &str,
+        params: Value,
+    ) {
         let (opener, opener_frames) = Outbound::channel();
         let (plain, plain_frames) =
             Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         plain.renders(&AskCaps::default());
         let audience = opener.session();
         audience.join(&plain);
-        assert_eq!(audience.open_app(&sid(), APP_NAME), 1);
+        assert_eq!(open(&audience), 1);
         let opened: Vec<Value> = opener_frames
             .drain()
             .map(|frame| frame.message())
-            .filter(|message| message["method"] == APPS_OPEN_METHOD)
+            .filter(|message| message["method"] == method)
             .map(|mut message| message["params"].take())
             .collect();
-        assert_eq!(opened, [json!({ "sessionId": SESSION, "name": APP_NAME })]);
+        assert_eq!(opened, [params]);
         assert!(
             plain_frames
                 .queue
                 .drain()
-                .all(|frame| frame.message()["method"] != APPS_OPEN_METHOD)
+                .all(|frame| frame.message()["method"] != method)
         );
     }
 
