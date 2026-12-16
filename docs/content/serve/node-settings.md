@@ -3,90 +3,241 @@ title: "Node configuration"
 description: "Edit a machine's settings, models, providers, MCP servers, env and secrets, and skills from the web UI."
 ---
 
-Each machine's tabs in the web UI edit that machine's configuration, in the same files its TUI edits. [Nodes](/docs/serve/nodes/) covers linking and managing a node.
+Each machine's tabs in the web UI edit the same files as its TUI. See [Nodes](/docs/serve/nodes/) to link and manage a machine.
 
 ## Node settings
 
-A machine's **Settings** tab edits the keys of its global `caudra.toml` that [`/settings`](/docs/configuration/) in its TUI edits, in the same file. The sections run down the left side, or sit in a menu on a narrow page, and the page shows one at a time. Each table of the file is a card with its name, its `[table]` path, and a help button that opens its part of the [configuration reference](/docs/configuration/). Each key shows its name, its spelling in the file, its default, and a control for its kind. A badge says where the value in force comes from: **Default**, **Global**, **Environment**, or **Command line**. Point at it for what that means. An icon marks a key that applies to new sessions or after a restart, and the arrow resets it to its default. When a variable or an option overrides the global file, the key says so, and saving still changes the global file. A variable set to something the key does not take is ignored, as the running process ignores it, and the key says so. **Project** picks one of the machine's projects. The form still edits the global file, and each key the project's `.caudra/caudra.toml` sets shows that value under it, which wins in that project. A key a project file cannot set is marked **Global only** while a project is picked.
+`Settings` edits the same keys in the machine's global `caudra.toml` as [`/settings`](/docs/configuration/). Choose one section at a time on the left, or from the menu on narrow screens. If the machine cannot show settings, a notice replaces the form.
 
-**Web search** holds the backends and their keys, which the TUI edits on its Web tab. A secret, such as an API key, never reaches the browser. The page shows the `{env:NAME}` or `{file:PATH}` reference the file holds, or **Set**. **Replace** takes a new value or reference, and **Clear** removes it.
+| On the page | What it shows or changes |
+| --- | --- |
+| Table card | Name, `[table]` path, and help button for that part of the [configuration reference](/docs/configuration/) |
+| Key | Name, spelling in the file, default, and control for its type. The arrow resets the key to its default. |
+| Badge | Source of the current value: `Default`, `Global`, `Environment`, or `Command line`. Point at the badge for details. |
+| Icon | The change needs a new session or a restart. |
+| `Project` | Select a project to see values from its `.caudra/caudra.toml` under each key they override. `Global only` marks keys the project cannot set. |
+| `Web search` | Backends and keys, as on the TUI `Web` tab. Secrets never reach the browser. The form shows `{env:NAME}`, `{file:PATH}`, or `Set`. `Replace` accepts a value or reference. `Clear` removes it. |
 
-Unsaved changes bring up a bar at the bottom of the page with **Discard** and **Save**. **Save** sends every change in one write, and the node writes all of them or none. When the file changed after the page read it, such as from the TUI or another browser, the node refuses the write and the page offers **Reload**. Your changes are dropped, so make them again. Changes made while a save is on its way stay on the page. After a save, the page names the processes that need a new session or a restart to pick up a change. A machine whose Caudra cannot serve its settings shows a notice instead of the form.
+Edits always change the global file, even with a project selected. Each key reports any environment variable or command-line override. If a variable has an invalid value, the running process ignores it and the form says so.
+
+The bottom bar offers `Discard` and `Save` for unsaved changes.
+
+- `Save` applies all changes together or none. The page lists which processes need a new session or restart. Edits made during the save stay on the page.
+- If another browser or the TUI changed the file since the page loaded, the node refuses the save. `Reload` drops your edits, so make them again.
 
 ## Node models
 
-A machine's **Models** tab lists the [decision endpoints](/docs/providers/#decision-endpoints) and [embedding endpoints](/docs/providers/#embedding-endpoints) of its `providers.toml`, the same ones `/login` and `caudra decisions` change. Each endpoint is a card with its preset or protocol, its model, the host it sends to, and where its key comes from: **Key saved**, **Key from environment**, **Key leased from hub**, **Lease ended**, or **No key**. An endpoint the server lends the node is marked **From hub**, as [Hub models](/docs/serve/hub/#hub-models) says. **In use** picks the active endpoint of each kind, or **Off**. A chosen endpoint the node cannot use now reads **Chosen, off**, and a notice above the list says why. Every session on the node switches to the decision endpoint you pick at once, running and terminal sessions included, and keeps what its decision engine already flagged. While a kind is **Off** and the server lends a model of that kind the node can use, a notice above the list offers a button for each one, such as **Use judge**. Nothing on a node calls an embedding endpoint yet, so picking one only records which one is active. A link under **Decision models** opens the node's **Decisions** settings, which hold the thresholds and features.
+`Models` lists the [decision](/docs/providers/#decision-endpoints) and [embedding endpoints](/docs/providers/#embedding-endpoints) in the machine's `providers.toml`, the same endpoints `/login` and `caudra decisions` change. If the machine cannot list models, the tab shows a notice.
 
-**Add** opens a list of presets that you can search, with **Custom endpoint** for any other server. The form asks only for what the preset leaves open: the model, a vector width for an embedding model that takes one, and the key. **Get a key** opens the service's key page. **Count usage under** picks the provider whose usage the endpoint's spend counts under, as `usage_provider` does. **Automatic** names the provider the node picks without one. A custom endpoint and a server on your own machine, such as Ollama, also ask for the base URL. An `http://` address to a host other than numeric loopback asks you to allow plain HTTP first, as `allow_http` does. **Test** sends the endpoint in the form the same request as `caudra decisions test` or `caudra embeddings test`, before you save anything. It shows the latency and the vector width, or why the test failed. Each card has **Test** too, and its menu has **Edit**, **Rename**, **Use this one**, and **Remove**, which asks first. A node that lets the hub read its models but not change them shows no **Add** and no menu items that change them, and one that does not let it test them shows no **Test**.
+Each card shows the preset or protocol, model, host, and key status: `Key saved`, `Key from environment`, `Key leased from hub`, `Lease ended`, or `No key`. `From hub` marks [borrowed endpoints](/docs/serve/hub/#hub-models).
 
-The form saves against the list it opened with. When the node's models changed since then, the node refuses the save and the form offers **Reload**, which fills in the endpoint as it is now, or closes the form when the endpoint is gone.
+`In use` selects an endpoint or `Off` for each kind.
 
-**Rename** gives one of the node's own endpoints a new name. The node moves its table in `providers.toml` and its saved key to the new name, and an endpoint in use stays in use. A name takes lowercase letters, digits, hyphens, and underscores, starts with a letter or digit, and has at most 64 characters. The dialog refuses a name another endpoint of the same kind has, the node's own or the server's. An endpoint the server lends has no **Rename**. On a hub, an endpoint it lends to nodes keeps its place on them under the new name, as [Hub models](/docs/serve/hub/#hub-models) says, and the dialog says how many nodes borrow it. Spend recorded before the rename moves to the new name in usage reports. Speed readings stay under the old name.
+| Selection or state | Effect |
+| --- | --- |
+| Decision endpoint | All sessions switch immediately, including running and terminal sessions. They keep what the decision engine already flagged. The link under `Decision models` opens `Decisions` for thresholds and features. |
+| Embedding endpoint | The node records the selection. Nothing calls the endpoint yet. |
+| `Off` | A notice offers a button such as `Use judge` for each usable hub endpoint of that kind. |
+| `Chosen, off` | The selected endpoint is unavailable. A notice above the list explains why. |
 
-A key goes to the node and never comes back to the browser. **Edit** leaves the key field empty, and an empty field keeps the saved key. A key typed as a `{env:NAME}` or `{file:PATH}` reference goes into the table as `api_key`, which the node reads, and the dialog shows a whole reference as written. A saved key goes only to the address it was saved for, so after you change the address, **Test** and **Save** ask for the key again, or for **This address takes no key**. That choice, offered at any address, deletes the saved key and writes `api_key = ""`. The list shows each endpoint as `providers.toml` writes it, with `{env:}` and `{file:}` references unexpanded. A base URL with a user name, password, query, or fragment never reaches the browser: its card shows no host, and **Edit** asks for the address again. A machine whose Caudra cannot serve its models shows a notice instead of the list.
+### Add or change a model endpoint
+
+`Add` on the node's `Models` tab opens searchable presets and `Custom endpoint` for other servers. The form asks only for values the preset leaves open, including the model, key, and vector width for embeddings that support it.
+
+| Control | Effect |
+| --- | --- |
+| Base URL | Required for custom endpoints and local servers such as Ollama. Outside numeric loopback, `http://` requires permission for plain HTTP (`allow_http`). |
+| `Get a key` | Opens the service's key page. |
+| `Count usage under` | Sets `usage_provider` for spending reports. `Automatic` names the provider the node would choose. |
+| `Test` | Tests the unsaved form or a saved card as `caudra decisions test` or `caudra embeddings test` does. Shows latency, vector width for embeddings, or the failure reason. |
+| Card menu | Offers `Edit`, `Rename`, `Use this one`, and `Remove`. Removal requires confirmation. |
+
+The node lists references as written in `providers.toml`. These rules protect saved keys:
+
+- The browser sends keys to the node and never gets them back. In `Edit`, leaving the empty key field blank keeps the key. A whole `{env:NAME}` or `{file:PATH}` reference appears as written and the node reads it from `api_key`.
+- Changing the address makes `Test` and `Save` require the key again or `This address takes no key`. That choice works at any address, deletes the saved key, and writes `api_key = ""`.
+- A URL containing a user name, password, query, or fragment never reaches the browser. The card omits the host and `Edit` asks for the address again.
+
+If the models changed since the form opened, the node refuses the save. `Reload` loads the current endpoint or closes the form if the endpoint is gone. Read-only access hides `Add` and menu actions that change models. Without permission to test, the tab hides `Test`.
+
+### Rename a model endpoint
+
+`Rename` on a node's `Models` tab changes the name of an endpoint the node owns. Borrowed endpoints have no `Rename`.
+
+- Use up to 64 lowercase letters, digits, hyphens, or underscores. Start with a letter or digit. The name must be unique among local and borrowed endpoints of that kind.
+- The `providers.toml` table and saved key move together. Active endpoints stay active. On a hub, the dialog counts borrowing nodes and [assignments follow the new name](/docs/serve/hub/#hub-models).
+- Usage reports move past spend to the new name. Speed readings keep the old name.
 
 ## Node providers
 
-A machine's **Providers** tab shows each provider with its accounts, and edits the providers of its global [`providers.toml`](/docs/providers/#providers-toml), the file `caudra auth login` and `/providers` write. It lists them in three groups. **Custom** holds the custom providers the file defines. **Built-in** holds every built-in provider, with or without a table in the file. **From hub** holds the custom providers the managing hub [lends](/docs/serve/hub/#custom-providers) the node, each marked **Defined by** and the hub's name. They open read-only, since the node holds them in memory only. Each provider with accounts on the machine comes first, on a card that lists its accounts beside the buttons that edit its definition. The groups list the rest. The definitions show on a machine that lists `providers.read` among its [operations](/docs/serve/api/), and on any other the tab shows the accounts alone. A machine that does not list `providers.write` opens each provider with **View** and offers no **Add provider** or **Delete**.
+`Providers` lists provider accounts and edits the machine's global [`providers.toml`](/docs/providers/#providers-toml), the file `caudra auth login` and `/providers` write. Providers with accounts come first, with accounts beside the definition controls. The rest appear in groups.
 
-**Add provider** asks for a slug, a display name, a protocol, and a base URL, then opens the editor on the new provider for everything else. **Delete** removes a custom provider's tables, and **Also delete saved accounts** signs out of the accounts the machine saved for it too. A built-in has no **Delete**. Remove the keys its table sets instead.
+| Group | Providers |
+| --- | --- |
+| `Custom` | Custom definitions in the file |
+| `Built-in` | Every built-in provider, even without a table |
+| `From hub` | Read-only [custom providers](/docs/serve/hub/#custom-providers) marked `Defined by` and the managing hub's name |
 
-**Rename** gives a custom provider a new slug, as [Renaming a provider](/docs/providers/#renaming-a-provider) describes. The new slug takes lowercase letters and digits in words joined by single hyphens. The dialog refuses a slug another provider uses, and the machine also refuses one it holds saved accounts or history under. Model IDs change from `old-slug/model` to `new-slug/model`, and the old IDs keep working. While the page holds unsaved account changes, the dialog keeps **Rename** off until you save or discard them. A rename refuses a provider the managing hub defines or lends accounts for. On a hub, a rename of a provider it lends to nodes reaches those nodes too, and the dialog says how many there are. After the rename, the dialog lists anything you have to change by hand, such as a key variable named after the old slug or a model filter in `caudra.toml`.
+The machine's [operations](/docs/serve/api/) control access. Without `providers.read`, the tab shows only accounts. Without `providers.write`, definitions open with `View` and the tab omits `Add provider` and `Delete`.
 
-**Edit** opens the editor, which has two tabs:
+| Action | Result |
+| --- | --- |
+| `Add provider` | Asks for a slug, display name, protocol, and base URL, then opens the editor for other options. |
+| `Delete` | Removes a custom provider's tables. `Also delete saved accounts` signs out of its saved accounts too. For a built-in, remove the keys in its table instead. |
+| `Rename` | [Changes a custom provider's slug](/docs/providers/#renaming-a-provider). Model IDs change from `old-slug/model` to `new-slug/model`. Old IDs still work. |
 
-- **Form** shows the keys the provider takes: its own keys, **Purposes**, **Model defaults**, and **Models**, a table with a row for each `models` entry. **Edit** on a row opens that model's keys. A field left empty inherits, and shows the value it would get, such as the model default. **Reasoning options** take **Inherit**, **Takes none**, or a list of **Toggle**, **Effort levels**, and **Token budget** options.
-- **Edit as TOML** shows the provider's tables as the file writes them, comments included. It also takes `plan`, `overrides`, and `enable_free_models`, which the form leaves out.
+Rename rules:
 
-A built-in provider's form shows only the keys a built-in reads: `display_name`, `base_url`, `api_key`, `default_model`, `purposes`, and `context_window` and `max_output_tokens` in `model_defaults` and `models`, as [Provider fields](/docs/providers/#provider-fields) describes. The machine refuses a save that sets a key the built-in ignores, such as `protocol` or a price. A key the table set before stays as written, with a warning that the built-in ignores it, and the machine refuses only a save that changes its value.
+- Save or discard account changes to enable `Rename`. The node refuses to rename providers the managing hub defines or lends accounts for.
+- Use lowercase letters and digits in words joined by single hyphens. The dialog rejects another provider's slug. The machine also rejects slugs with saved accounts or history.
+- On a hub, the dialog counts borrowing nodes. The rename reaches them too.
+- Afterward, the dialog lists manual changes, such as a key variable named after the old slug or a model filter in `caudra.toml`.
 
-A key goes one way, from the browser to the machine. The form leaves the **API key** field empty, and an empty field keeps the saved key. A new key can be plain text or a `{env:NAME}` or `{file:PATH}` reference, which the field shows as typed. **Remove** deletes the key when you save, so the provider reads its default variable again. **Send no key** writes `api_key = ""`. The text shows a written key as `api_key = "<hidden>"`, which keeps it, and only a key that is one whole `{env:}` or `{file:}` reference as written. `"<hidden>"` stands only for the key, so the machine refuses it as the value of any other key.
+### Edit a provider definition
 
-A save that moves the base URL to another origin, meaning another scheme, host, or port, would send the new address the key meant for the old one. The machine refuses it while the written key stays, so enter a new key or remove it. An account saved on the machine for the provider, or a key it reads from a variable, such as `<SLUG>_API_KEY`, goes to the new address only once you allow it in the editor. A provider with `api_key = ""` and no saved account needs no such step. A save that keeps the origin, such as one that changes only the path, needs neither.
+`Edit` on a node's `Providers` tab opens two views of the same provider.
 
-A save from either tab keeps the file's comments and layout and leaves the provider's `accounts` and `switching` as they are. Change those on the provider's card, as [In the web UI](/docs/accounts/#in-the-web-ui) describes, since the text refuses them.
+| Tab | Fields |
+| --- | --- |
+| `Form` | Provider keys, `Purposes`, `Model defaults`, and `Models`. Each `models` row has `Edit`. Empty fields show the value they inherit, such as a model default. `Reasoning options` accepts `Inherit`, `Takes none`, or a list of `Toggle`, `Effort levels`, and `Token budget` options. |
+| `Edit as TOML` | Provider tables as written, including comments. Also accepts `plan`, `overrides`, and `enable_free_models`. |
 
-Unsaved changes enable **Save** and **Revert** at the bottom of the editor, and switching tabs or closing it asks before it drops them. When the providers changed since the editor opened, the machine saves nothing and the editor offers **Reload**. **Reload** keeps your form edits. In **Edit as TOML**, it keeps your draft and warns when the saved text changed. A table that does not load opens on **Edit as TOML** with its error above it, so you can fix it in its text. While one table does not load, the machine refuses changes to every other provider. The editor also warns about keys no provider reads. When the machine's file defines a slug that the managing hub lends too, it warns that the machine uses neither the hub's definition nor its accounts.
+For a built-in, the form shows only [supported fields](/docs/providers/#provider-fields): `display_name`, `base_url`, `api_key`, `default_model`, `purposes`, and the `context_window` and `max_output_tokens` fields in `model_defaults` and `models`. The machine rejects new or changed values for ignored keys such as `protocol` or a price. Existing values stay with a warning.
 
-On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it. That is a definition those nodes refuse, or one that makes what a node is lent too large for one link message. When `providers.toml` was edited by hand into such a definition, the provider lists the problem and the hub withholds it from the nodes until it is fixed. When what a node is lent grows too large for one link message, the hub withholds its largest providers instead, and the node's link stays open.
+Both tabs keep comments, layout, `accounts`, and `switching`. TOML edits cannot set the last two. Use the [provider card](/docs/accounts/#in-the-web-ui) for those.
 
-The server's own custom providers are also on its **Providers** server page, as [Custom providers](/docs/serve/hub/#custom-providers) describes. A custom provider the hub lends reaches the node whole, with its model defaults, purposes, and per-model options, but without its key. A provider that reads a variable or a file anywhere stays on the hub. A node whose Caudra predates this shape of definition refuses the provider, so update the hub and its nodes together.
+| When | What happens |
+| --- | --- |
+| You edit a field | `Save` and `Revert` become available at the bottom. Closing or switching tabs asks before discarding edits. |
+| Providers changed since you opened the editor | The machine saves nothing. `Reload` keeps form edits or the TOML draft and warns if the saved TOML changed. |
+| A table fails to load | It opens in `Edit as TOML` with the error above it. Fix the table before changing any other provider. |
+| No provider reads a key | The editor warns about the key. |
+| A local slug matches a borrowed provider | The editor warns that the node ignores both the hub definition and its accounts. |
+
+The hub also lists its [custom providers](/docs/serve/hub/#custom-providers) on its `Providers` page. It lends model defaults, purposes, and per-model options without the key. Definitions that read a variable or file anywhere stay on the hub. Older nodes that cannot read the full definition refuse it, so update the hub and nodes together.
+
+- The hub refuses edits that borrowers would reject or that would make a node's assignments too large for one link message.
+- If a manual `providers.toml` edit causes that problem, the provider lists it and the hub withholds the provider until fixed. If the combined assignments grow too large, the hub withholds the largest providers and keeps the link open.
+
+### Provider keys and base URLs
+
+Changing a provider's scheme, host, or port changes its origin. The editor requires approval before sending a saved provider account or environment key to the new origin.
+
+```mermaid
+flowchart TD
+  Origin{Origin changed?} -->|No, only the path| Keep[Keep keys]
+  Origin -->|Yes| Written{Nonempty key in file?}
+  Written -->|Yes| Replace[Replace or remove it]
+  Written -->|No| Other{Saved account or environment key in use?}
+  Replace --> Other
+  Other -->|Yes| Allow[Allow use at new origin]
+  Other -->|No| Ready[No approval needed]
+```
+
+The provider editor never returns a saved key to the browser. It refuses to save a new origin while the old written key remains. With `api_key = ""` and no saved account, the provider needs no approval.
+
+| Field or action | Result |
+| --- | --- |
+| `API key` | Blank keeps the saved key. Enter plain text or a whole `{env:NAME}` or `{file:PATH}` reference. Both tabs show whole references as written. |
+| `Remove` | Deletes the key on save. The provider reads its default variable again, such as `<SLUG>_API_KEY`. |
+| `Send no key` | Writes `api_key = ""`. |
+| `api_key = "<hidden>"` | Keeps the written key in `Edit as TOML`. The machine rejects `"<hidden>"` for any other field. |
 
 ## Node MCP servers
 
-A machine's **MCP** tab lists its MCP servers in three groups. **This node's servers** holds the servers of its global `mcp.toml`. **Add server** in its header opens the form for a new one, and the switch on each card turns the server on or off. The menu on each card edits, reconnects, signs in or out, and removes it, as [Manage servers from the web](/docs/mcp/#manage-servers-from-the-web) describes. Each card says where the running sessions stand with the server, such as `Connected in 2 sessions`. A node that runs a Caudra too old to take changes from the page shows its servers without these controls and says to update it. **From the hub** lists the servers the managing hub [lends](/docs/serve/hub/#hub-mcp-servers) the node, marked **From hub** and locked, and says why the node refused any. A lent server whose address the hub reads from a variable or a file shows **Address hidden by the hub** in place of its URL. **Project servers** lists the servers of each project's `.caudra/mcp.toml` with whether the node approved them, read-only.
+`MCP` groups servers by where the node gets them.
 
-**Edit** leaves each saved value empty, and an empty field keeps the saved value. After you change the command or URL, the form asks for each saved value again, or for its removal. An `http://` address to a host other than numeric loopback needs **Allow plain HTTP**. When the node's servers changed after the form opened, the node saves nothing and the form offers **Reload**. When the node removed a server but could not remove its sign-in, **Retry sign-out cleanup** removes the tokens, unless a server by that name is back in `mcp.toml`.
+| Group | Servers and controls |
+| --- | --- |
+| `This node's servers` | Global `mcp.toml`. `Add server` opens the form. Each card has an on/off switch, session status such as `Connected in 2 sessions`, and a [menu to edit, reconnect, sign in or out, or remove](/docs/mcp/#manage-servers-from-the-web). Older nodes without editing support show an update notice instead of controls. |
+| `From the hub` | Locked [borrowed servers](/docs/serve/hub/#hub-mcp-servers) marked `From hub` and reasons for refusals. URLs read from variables or files show `Address hidden by the hub`. |
+| `Project servers` | Each listed project's `.caudra/mcp.toml` and trust decisions. Only the node changes them. |
 
-The routes under `/api/n/<node>/manage/mcp` read and change the servers of the node's global `mcp.toml`, the file that `/mcp` in its TUI and `caudra mcp` change. A server is listed as the file writes it. A value the node sends the server, such as an environment variable, a header, or a client secret, appears only by name, with the `{env:}` or `{file:}` reference that holds it or as set. A URL is redacted as `/mcp` redacts it. A command shows its program's file name, its flags, and its plain paths, with `…` in place of any other argument, which could hold a secret. The servers of each listed project's `.caudra/mcp.toml` are listed too, with whether the node trusts them, and only the node changes them.
+A global stdio server runs as the node's user in every session on its own files, without review, even when the managing hub added it. Link with `--no-manage` to prevent a hub from running commands.
 
-Values go one way. A save takes them and no answer or log repeats them. A value sent blank keeps the saved one only while the command or URL stays the same, so a saved secret never goes to a new destination. Change the command or URL and send every value again. A command sent as `null` keeps the saved one, and an edit that leaves out `enabled` or `timeout` keeps those too. An address from the web is an `http` or `https` URL with a host and without a user name, password, query, or fragment. Plain HTTP to a host other than numeric loopback needs `allow_http`, and so does a saved `{env:}` URL that the edit keeps when it expands to one. The node writes no new `{env:}` or `{file:}` reference for the hub, since a reference reads the node's environment or files, and keeps the ones the file holds. A save keeps the file's comments and layout.
+`Edit` and the [routes under `/api/n/<node>/manage/mcp`](/docs/serve/node-api/#node-management) change the same global file as `/mcp` and `caudra mcp`. Saves preserve comments and layout. Server sessions apply changes immediately. Terminal sessions treat them like any file edit.
 
-After a write, the node's server process tells each session it runs to read `mcp.toml` again, so the change applies at once. A terminal session on the node applies it as it applies any edit of the file. A sign-in works as on a [headless machine](/docs/mcp/#headless-machines): the node answers the URL to open, and the address the browser lands on finishes it. The tokens stay on the node. A server whose URL has a user name, password, or query does not sign in from the web, since the sign-in sends that URL on to the authorization server, so run `caudra mcp auth` on the node. A sign-in stores its tokens only while it is still the server's latest and the server keeps the URL and client it began with.
+| Field | Display and save rules |
+| --- | --- |
+| Environment variables, headers, client secrets | Only names and existing `{env:}` or `{file:}` references or set status appear. Responses and logs omit values. `Edit` leaves saved values blank. Blank keeps a value only until the command or URL changes. Then re-enter or remove each value. |
+| Command | Shows the program file name, flags, and plain paths. `…` hides other arguments. Send `null` to keep the command. |
+| URL | Redacted as in `/mcp`. Web edits require `http` or `https`, a host, and no user name, password, query, or fragment. Outside numeric loopback, HTTP needs `Allow plain HTTP` (`allow_http`), even for a retained `{env:}` URL that resolves there. |
+| References | The hub can keep existing references but cannot add references to the node's files or environment. |
+| `enabled`, `timeout` | Omit either field to keep its value. |
 
-A stdio server runs its command as the node's user. One that the managing hub adds to the global file starts in every session the node runs on its own files without review, as any global server does. To keep a hub from running commands on the machine, link it with `--no-manage`.
+If servers changed since the form opened, the node saves nothing and offers `Reload`.
+
+Sign-in works as on a [headless machine](/docs/mcp/#headless-machines). Open the URL the node returns and finish with the browser's final address.
+
+- Only the latest sign-in saves tokens on the node, and only if the URL and client still match.
+- Sign-in passes the URL to the authorization server. For URLs with a user name, password, or query, web sign-in is unavailable. Run `caudra mcp auth` on the node.
+- If removal left tokens behind, `Retry sign-out cleanup` removes them unless a server with that name is back in `mcp.toml`.
 
 ## Node env and secrets
 
-A machine's **Env & secrets** tab edits what its shell commands receive, as [`/env`](/docs/cli/#forwarding-more-variables) and [`/secrets`](/docs/secrets/#manage-secrets) do in its TUI, in the same files. It has four sections:
+`Env & secrets` edits what shell commands receive in the same files as [`/env`](/docs/cli/#forwarding-more-variables) and [`/secrets`](/docs/secrets/#manage-secrets).
 
-- **Lent by the hub** lists the entries the managing hub [lends](/docs/secrets/#secrets-from-the-hub) the node, read-only, each with its label, its kind, and whether shell commands get it: **Active**, **Overridden** by the node's own value, **Unavailable** while the link is down, or **Refused** with the reason. The server's own tab shows **From the lending list** instead, with one row for each name in its [lending list](/docs/serve/hub/#hub-env-and-secrets). Pick the entry the server's shell commands use, or **None**, as **This hub** in **Manage nodes…** does.
-- **Variables** lists the `[agent.shell_env] set` entries. A literal value stays masked until you press **Reveal**, and a `{env:}` or `{file:}` reference shows as written. **Add variable**, **Edit**, and **Delete** change them.
-- **Secrets** lists the remembered secrets and every session's secrets by name, with their scope and time left. **Replace**, **Renew 24 h**, **Move to all sessions**, and **Delete** act on one, and **Add secret** saves a new one for all sessions.
-- **Forwarded from this machine** holds the `pass` patterns and the variables of the node's own environment, by name only, with a switch to forward each one.
+| Section | Contents and actions |
+| --- | --- |
+| `Lent by the hub` | Read-only [borrowed entries](/docs/secrets/#secrets-from-the-hub) with label, kind, and status. `Active` reaches commands. `Overridden` means the node's own value wins. `Unavailable` means the link is down. `Refused` includes the reason. |
+| `From the lending list` | Replaces `Lent by the hub` on the server. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
+| `Variables` | `[agent.shell_env]` entries under `set`. `Add variable`, `Edit`, and `Delete` change them. References appear as `{env:}` or `{file:}`. Literal values stay masked until `Reveal`. |
+| `Secrets` | Remembered and per-session secrets by name, scope, and time left. Each offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Add secret` saves one for all sessions. |
+| `Forwarded from this machine` | `pass` patterns and node environment variables by name, each with a switch to forward it. |
 
-A value goes one way, from the browser to the node. The node reveals only a literal `set` value, and audits each reveal by name. Writes take the `ETag` of the read in `If-Match`, as other management writes do. The routes are `GET` and `PATCH` `/api/n/<node>/manage/env`, `POST .../env/reveal`, and `POST` and `DELETE` `.../env/secrets`, with `.../secrets/move` and `.../secrets/renew`.
+The node returns only literal `set` values on request and audits each reveal by name. Writes require the read's `ETag` in `If-Match`.
+
+| Route under `/api/n/<node>/manage/env` | Methods |
+| --- | --- |
+| Base route | `GET`, `PATCH` |
+| `/reveal` | `POST` |
+| `/secrets` | `POST`, `DELETE` |
+| `/secrets/move`, `/secrets/renew` | `POST` |
 
 ## Node skills and prompts
 
-A machine's **Skills & prompts** tab, at `/nodes/<id>/library`, lists its [skills](/docs/skills/), [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands). Each kind has three groups: **This node's own**, **From the hub** for the copies the [hub library](/docs/serve/hub-library/) gave it, and **Builtin**. An entry the node's sessions skip or refuse is marked **Not loaded**. One that is or holds a symbolic link is marked **Linked**, and only the node changes it. A hub copy opens read-only, and **View on hub** opens it in the hub library.
+`Skills & prompts` at `/nodes/<id>/library` groups [skills](/docs/skills/), [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) under `This node's own`, `From the hub`, and `Builtin`. A node with only `library.read` among its library [operations](/docs/serve/api/) shows a read-only tab. Changes require `library.write`.
 
-**New** and **Edit** open an editor. A skill is a folder with its `SKILL.md` and any other files, which you can add, rename, delete, upload, download, and mark executable. A profile or a command is one Markdown file. A skill holds at most 256 files and 8 MiB, a profile 64 KiB, and a command 256 KiB. The node refuses a profile that does not load, with the loader's message. **Delete** removes the entry from the node's disk. Every Caudra process on the node picks up a change at once, as [Hot reload](/docs/configuration/#hot-reload) describes.
+| Mark or group | Meaning |
+| --- | --- |
+| `Not loaded` | Sessions skip or refuse the entry. |
+| `Linked` | The entry is or contains a symbolic link. Only the node changes it. |
+| `From the hub` | Read-only copy. `View on hub` opens it in the [hub library](/docs/serve/hub-library/). |
 
-The node saves an entry in the directory its sessions read, such as `~/.config/caudra/skills/` or a compatibility directory like `~/.claude/skills/`. When the node has no skill directory yet, the first skill creates `~/.config/caudra/skills/`. From then on the node reads no `.claude`, `.opencode`, or `.agents` skill directory, as [Where skills live](/docs/skills/#where-skills-live) explains, so the page asks before it saves. The node never writes through a symbolic link. When the directory, or a folder between it and the config or home directory, is a link, a write or delete gets `409` with `kind: "symlink"`.
+`New` and `Edit` open the editor. `Delete` removes the entry from disk. Every Caudra process on the node [applies changes immediately](/docs/configuration/#hot-reload).
 
-**Copy to nodes…** on an entry of the node's own copies it to other nodes this server manages, each as that node's own entry. Choose the nodes, and the review says which already hold an entry of that name, which the copy replaces, and where the copy would create the first skill directory. The results list each node as **Created**, **Replaced**, **Failed**, or **Skipped** with the reason, such as an offline node. **Add to hub library** keeps a copy in the hub library under a name you choose, and the node keeps its own.
+| Kind | Contents | Limit |
+| --- | --- | --- |
+| Skill | Folder with `SKILL.md` and optional files. Add, rename, delete, upload, download, or mark files executable. | 256 files, 8 MiB total |
+| Profile | One Markdown file. The node rejects invalid profiles with the load error. | 64 KiB |
+| Command | One Markdown file | 256 KiB |
 
-On a node that lets the hub change its entries, **Upload…** above the list reads files, a folder, or a `.zip` into entries, saved as the node's own or into the hub library, as [Import and upload](/docs/serve/hub-library/#import-and-upload) describes. **Add all to hub library…** opens the import wizard with this node and all its own entries chosen. The hub's own tab has no such button, since the library already lists its entries.
+The node saves where sessions read, such as `~/.config/caudra/skills/` or `~/.claude/skills/`. If no skill directory exists, the page asks before creating `~/.config/caudra/skills/` for the first skill. The node then stops reading [compatibility directories](/docs/skills/#where-skills-live) under `.claude`, `.opencode`, and `.agents`.
 
-The routes are `GET /api/n/<node>/manage/library`, which lists each kind as `own`, `hub`, and `builtin` with the directory the node saves in, and `GET`, `PUT`, and `DELETE` `.../library/<kind>/<name>`, where `<kind>` is `skills`, `profiles`, or `commands`. A read gives each file's content, and a binary file's in base64. `PUT` takes `{"files": [{"path", "content", "binary", "executable"}], "rename"}`. It creates an entry with `If-None-Match: *` and replaces or renames one at the revision of its read in `If-Match`, and `DELETE` takes `If-Match` too. A write to a hub copy gets `409` with `kind: "hub_entry"`, and a name in use gets `409` with `kind: "exists"`. A profile that does not load gets `422` with `kind: "invalid_profile"`. A `name` in an entry's frontmatter must match the entry's name, or the write gets `422` with `kind: "invalid_entry"`. An entry over its limits gets `413` with `kind: "too_large"`. The node lists `library.read` and `library.write` among its [operations](/docs/serve/api/), and a node that lists only `library.read` shows the tab read-only.
+| Action | Result |
+| --- | --- |
+| `Copy to nodes…` | Copies a local entry to other managed nodes as their own. Review shows replacements by name and first skill directories before copying. Each node reports `Created`, `Replaced`, `Failed`, or `Skipped` with a reason such as an offline node. |
+| `Add to hub library` | Copies an entry under a name you choose. The node keeps its own. |
+| `Upload…` | [Imports files, a folder, or a `.zip`](/docs/serve/hub-library/#import-and-upload) as local or hub entries when the hub can edit the node. |
+| `Add all to hub library…` | Preselects the node and all its own entries in the import wizard. The hub omits this button because its library already lists its entries. |
+
+### Node library API
+
+`GET /api/n/<node>/manage/library` lists each kind by `own`, `hub`, and `builtin`, with its save directory. Individual entries use `.../library/<kind>/<name>` with `skills`, `profiles`, or `commands` as `<kind>`.
+
+| Method | Request or result |
+| --- | --- |
+| `GET` | Returns each file's content, in base64 for binary files. |
+| `PUT` | Takes `{"files": [{"path", "content", "binary", "executable"}], "rename"}`. Create with `If-None-Match: *`. Replace or rename with the revision from the read in `If-Match`. |
+| `DELETE` | Requires the read revision in `If-Match`. |
+
+The response identifies errors by status and `kind`.
+
+| Status | `kind` | Cause |
+| --- | --- | --- |
+| `409` | `"symlink"` | A write or delete would follow a symbolic link at the directory or between it and the config or home directory. |
+| `409` | `"hub_entry"` | Write to a hub copy |
+| `409` | `"exists"` | Name already in use |
+| `422` | `"invalid_profile"` | Profile fails to load |
+| `422` | `"invalid_entry"` | Front matter `name` differs from the entry name |
+| `413` | `"too_large"` | Entry exceeds [its limits](#node-skills-and-prompts) |

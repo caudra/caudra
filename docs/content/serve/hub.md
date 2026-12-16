@@ -3,33 +3,138 @@ title: "Hub resources"
 description: "Provider accounts, models, MCP servers, and secrets that Caudra Serve keeps and lends to its nodes."
 ---
 
-The server can keep provider accounts, models, MCP servers, and env and secrets for the nodes it manages, and lend each one to the nodes you choose. [Hub library](/docs/serve/hub-library/) covers skills, prompts, and commands.
+A hub lends resources to the [nodes it manages](/docs/serve/nodes/#manage-a-node). Choose the nodes for each resource in [Manage nodes…](#managing-nodes-in-bulk). See [Hub library](/docs/serve/hub-library/) for skills, prompts, and commands.
 
 ## Hub provider accounts
 
-The server can keep provider accounts for its nodes, so you sign in once instead of on every machine. Open **Providers** among the server pages and choose **Sign in**. The dialog lists every provider the server can sign in to, with the subscription providers first, then the other built-in providers, your custom providers, and the bundled catalog. Type a name to narrow the list. Each provider offers an API key login, and Anthropic, OpenAI, xAI, GitHub Copilot, and GitHub Enterprise offer a subscription login. GitHub Enterprise first asks for the host, such as `company` or `company.ghe.com`, and refuses github.com. A device code login shows the code and waits for the provider. A paste login takes the code the provider shows, and an API key login takes the key. For a Claude subscription, the dialog first shows Anthropic's notice that its terms limit Pro and Max subscriptions to official clients. The server saves the account as `caudra auth login` would on its own machine. Closing the dialog cancels a login that is still waiting.
+Sign in once on the hub to share a provider account across managed nodes.
 
-**Providers** lists every account the server keeps under its provider, the nodes it lends each one to, and the account's newest quota reading. The server and every node that borrows an account read the same quota, so the page shows only the newest of their readings and names who read it and when. Opening the page, and **Refresh**, ask the provider of each subscription the server keeps for its quota, with or without a linked node. They also ask each managed node that holds the lease of one of those subscriptions to read its own quota, four nodes at a time. A reading less than a minute old is kept, so opening the page again soon asks no provider. The page keeps showing the accounts while it reads them again, until each node it asked reports or 20 seconds pass. The server's own status shows first, marked **This server**. It says when the server has not read the quota yet, when the provider reports none, why a read failed, and when a reading is more than 10 minutes old. It also shows a credit balance the provider reports, such as a ChatGPT subscription's credits. An account the server's own sessions never use is marked **Lend only**, as [Lend only](/docs/accounts/#lend-only) describes. Each account names who uses it, such as **Used on this hub, lent to gpu**. On the server's own **Providers** tab under **Nodes**, **Use on this hub** on an account that `caudra auth login` saved does what **This hub** in **Manage nodes…** does. Bars take the warning color below the server's `prefer_below` and the error color below its `switch_below`.
+1. On the server's `Providers` page, choose `Sign in`.
+2. Select a provider or type a name to filter the list. Subscription providers come first, followed by other built-ins, custom providers, and the bundled catalog.
+3. Choose a login method and complete the prompt. The hub saves the account as `caudra auth login` does. Closing the dialog cancels a pending login.
+4. On a paired node's `Providers` tab, check the accounts under `Hub accounts`. The bottom bar counts changes and offers `Save` and `Discard`. Unmanaged nodes show why they cannot borrow new accounts.
 
-A paired node's **Providers** tab lists the server's accounts under **Hub accounts**. Check the ones the node may borrow. A bar at the bottom of the page counts the unsaved changes, with **Save** and **Discard**. Only a node the server [manages](/docs/serve/nodes/#manage-a-node) borrows accounts. For any other node, the tab says so and offers no new account. Copilot signs each request with the GitHub token itself, so the server lends a GitHub Copilot or GitHub Enterprise account only when its own GitHub sign-in got the token, with the `read:user` scope alone. The node holds that token and its Enterprise host in memory, and only the server signs in again. A token from `gh`, `GH_TOKEN`, `COPILOT_GITHUB_TOKEN`, a paste, or a sign-in from before Caudra recorded where a token came from stays on the server, and the tab and the server's **Providers** page mark it **Not lendable**. Sign in again on the server to lend it. Revoking the token on GitHub signs out the server too, along with every node it lent the account to. When another browser changed the list since the page read it, the server saves nothing and the page offers **Reload**. While a Claude subscription or a Copilot account that the node borrows is lent to another node too, the tab warns under that account that the nodes share one subscription.
+Every provider accepts an API key. Anthropic, OpenAI, xAI, GitHub Copilot, and GitHub Enterprise also offer subscription login.
 
-The node marks borrowed accounts with `(hub)`, such as `work (hub)`. Auto chooses among borrowed and local accounts. A pinned hub account stays pinned across restarts, even if a local account later takes its name. The hub stores assignments in `serve/hub-provider-accounts.json`. The node caches the list in `link/hub-provider-accounts.json`. Both paths are under the respective machine's state directory.
+| Login | Prompt |
+| --- | --- |
+| API key | Enter the key. |
+| Device code | The dialog shows the code and waits for the provider. |
+| Paste | Paste the code the provider shows. |
+| GitHub Enterprise | First enter the host, such as `company` or `company.ghe.com`. The dialog rejects `github.com`. |
+| Claude subscription | The dialog first shows Anthropic's notice. Its terms limit Pro and Max subscriptions to official clients. |
 
-The node keeps borrowed keys and tokens only in memory. It drops them when the link ends and asks again on reconnect. A borrowed API key has a 15-minute lease that the node renews while linked. If the key changes on the hub, the node drops the old one within 15 seconds. Only the hub renews subscription tokens. When the hub is unreachable, the node shows **hub unreachable** and Auto uses local accounts.
+The node marks borrowed accounts with `(hub)`, as in `work (hub)`. Auto chooses among local and borrowed accounts. A pinned hub account stays pinned across restarts even if a local account later takes its name.
 
-The hub lends only accounts assigned to the node. It tells the node to drop them when you remove an assignment, revoke the node, or transfer management. Once the node's pins name a different managing hub, it also drops the old hub's keys and tokens on its own and discards any that arrive later.
+- If another browser changed the list, the hub saves nothing and offers `Reload`.
+- The tab warns under a borrowed Claude subscription or Copilot account when another node shares it.
+- On the server's own `Providers` tab under `Nodes`, `Use on this hub` for an account saved by `caudra auth login` matches `This hub` in `Manage nodes…`. An account the hub's own sessions never use is marked `Lend only`, as [Lend only](/docs/accounts/#lend-only) describes.
 
-Nodes report their quota readings of borrowed accounts to the server, which keeps them in memory. Opening a node's **Providers** tab, or **Refresh** on it, reads the quota of borrowed subscriptions too. Each refresh also has the node send the readings it already holds, so a server that restarted shows them again.
+### Copilot accounts
+
+Copilot signs each request with the GitHub token itself, so the hub lends GitHub Copilot and GitHub Enterprise accounts only from its own GitHub sign-in with just `read:user` scope.
+
+- Tokens from `gh`, `GH_TOKEN`, `COPILOT_GITHUB_TOKEN`, a paste, or a sign-in before Caudra recorded token sources stay on the hub. Both `Providers` views mark them `Not lendable`. Sign in again on the hub to lend the account.
+- The node never saves the borrowed token or Enterprise host to disk. Only the hub signs in again. Revoking the token on GitHub signs out the hub and every borrower.
+
+### Provider account leases
+
+A node receives keys and tokens only for assigned provider accounts and never saves them to disk.
+
+| Event | Effect |
+| --- | --- |
+| Link active | The node renews 15-minute API key leases. Only the hub renews subscription tokens. |
+| Key changes on hub | The node drops the old key within 15 seconds. |
+| Link ends | The node drops keys and tokens and requests them again on reconnect. While the hub is unreachable, the node shows `hub unreachable` and Auto uses local accounts. |
+| Assignment removed, node revoked, or management transferred | The hub tells the node to drop access. Once the node's pins name another managing hub, the node independently drops the old hub's keys and tokens and rejects late arrivals. |
+
+### Subscription quotas
+
+`Providers` groups the hub's accounts by provider and names who uses each one, for example `Used on this hub, lent to gpu`. Borrowers share the same quota, so the page shows the newest reading with its source and time.
+
+```mermaid
+sequenceDiagram
+  participant Page as Providers
+  participant Hub
+  participant Node as Borrowing node
+  participant Provider
+  Page->>Hub: Open or refresh
+  Hub->>Provider: Read quota
+  Hub->>Node: Request quota refresh
+  Node->>Provider: Read quota
+  Node->>Hub: Report reading
+  Hub->>Page: Latest reading
+```
+
+- Opening the page or choosing `Refresh` reads every subscription the hub keeps, with or without linked nodes, and asks each managed node that holds a lease of one to read its own.
+- The page keeps showing the accounts during a refresh, which ends when every node asked reports or after 20 seconds.
+- Opening or refreshing a node's `Providers` tab also reads borrowed subscriptions. Nodes resend the readings they hold on each refresh, so they reappear after a hub restart.
+- `This server` comes first. Its status distinguishes no reading yet, no quota from the provider, failures with reasons, and readings over 10 minutes old. Reported credit balances appear too, such as ChatGPT credits.
+- Bars use the warning color below the hub's `prefer_below` and the error color below `switch_below`.
 
 ### Custom providers
 
-**Add custom provider** on **Provider accounts** adds an endpoint that speaks the OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, or Google Gemini protocol, such as a local server or a company gateway. Give it a name, a protocol, and a base URL with `http` or `https`. The form refuses a base URL with a user name, password, query, or fragment, so a key never travels in the address, and a name, base URL, or model that reads a variable or a file. List its models, or leave the list empty and nodes ask the endpoint. The server writes the provider to its own `providers.toml` under the slug the name gives, as `caudra auth login` does for a custom provider, and refuses a name that a provider already answers to. An API key, when you give one, is saved as an ordinary account of the provider. Without a key, the provider lists one account, `default`, that runs with no key. A key you save for it later is a separate account, which a node borrows only once you check it too.
+`Add custom provider` on the hub's `Providers` page adds a local server or company gateway to `providers.toml` under a slug derived from its name, as `caudra auth login` does.
 
-**Custom providers** on **Provider accounts** lists the server's custom providers, each with the nodes it is lent to. **Edit** opens the provider editor that a machine's [Providers](/docs/serve/node-settings/#node-providers) tab opens, and **Delete** removes the provider. The provider you just added reads **Edit options…** in place of **Edit**, for what the dialog does not ask, such as model defaults, purposes, and per-model options. The server refuses to delete a provider while it lends it to nodes, and names them, so take it off those nodes first. To rename a lent provider, use **Rename** on the server's own **Providers** tab under **Nodes**. The server keeps lending it to the same nodes under the new slug, and each node follows, as [Renaming a provider](/docs/providers/#renaming-a-provider) describes.
+| Field | Rules |
+| --- | --- |
+| Name | No existing provider can answer to the name. |
+| Protocol | OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, or Google Gemini |
+| Base URL | `http` or `https`, without a user name, password, query, or fragment. This keeps keys out of addresses. |
+| Models | List the models or leave the list empty for nodes to ask the endpoint. |
+| API key | A key becomes a regular provider account. Without one, the `default` account runs keyless. A later key creates a separate account that nodes borrow only when checked. |
 
-When a node borrows one of its accounts, the server sends the provider's definition with the list, as `providers.toml` writes it: its name, protocol, base URL, `discover_models`, `default_model`, `purposes`, `model_defaults`, and each `models` entry with all its keys, such as reasoning options, prices, and limits. It never sends `api_key`, `accounts`, `switching`, `plan`, `overrides`, or `enable_free_models`. A custom provider with a `{env:NAME}` or `{file:PATH}` reference anywhere in what the server would send, or a definition that a node would refuse, never leaves the server, and **Providers** marks its accounts **Not lendable** and says why. The node holds the definition in memory only, never in `providers.toml`. Its state directory keeps only the slug and an opaque origin the server gives the provider, so a node that was offline during a rename still follows it. The node drops the definition with the list when you uncheck the accounts or the server's management ends. It signs in to the provider only with what the server lends, never with a key or variable of its own, and sends only to the server's base URL, whatever `<SLUG>_BASE_URL` says on the node. The node refuses a definition under a slug its own providers already use, such as a built-in, a catalog provider, or one in its own `providers.toml`, along with the server's accounts under it, even when its own provider has the same base URL. Once the node's `providers.toml` defines the slug later, the node stops using the server's accounts under it at once, and the server shows the refusal the next time it sends the list. It also refuses one with a base URL it would not accept, more than 32 models, a model id over 128 characters, or past the 8 custom providers one list may carry. It refuses model settings outside what a model may have, such as a token count above 16,777,216, a negative price, more than 8 reasoning options, or an effort option with more than 16 levels. Purposes may name only `fast` and `best`, each with 1 to 32 prefixes, and never the same prefix for both. A node whose Caudra predates this shape of definition refuses every custom provider with `unsupported_version`, so update the server and its nodes together. The node's **Providers** tab on the server shows each custom provider's base URL as **Sends to**, and says why the node refused one.
+The form rejects a name, base URL, or model that reads a variable or a file.
 
-`GET /api/hub-provider-accounts` answers `{"provider_accounts": [{"provider", "provider_account", "kind", "leasable", "nodes", "readings", "hub_reading", "switch_below", "prefer_below"}], "refreshing"}`. `kind` is `subscription`, `api_key`, or `keyless`, `leasable` is `false` for a Copilot account whose token the server's own GitHub sign-in did not get and for a custom provider whose definition stays on the server, `unlendable` says why with `token_origin`, `reference`, or the code a node would refuse the definition with, `base_url` names where a custom provider of the server's sends, and each reading is `{"node", "observed_at_ms", "windows": [{"label", "used_percent", "resets_at_ms"}]}`. A subscription's `hub_reading` is the server's own: `reading` is `true` while a read runs, and `state` is `not_read`, `read` with `observed_at_ms`, `stale`, and `windows`, `unsupported`, or `failed` with a `reason`. `refreshing` is `true` while a refresh reads, asks its nodes, or waits up to 20 seconds for a node it asked to report. `POST /api/hub-provider-accounts/refresh` starts the server's reads of each subscription whose last reading with windows is at least a minute old, asks each managed node that holds the lease of one of them to refresh its own, and answers `202 Accepted` before the providers answer. A node that does not start within 10 seconds is logged with status `504`. A refresh sent while one reads or asks starts no second one. The server keeps its readings in memory. `GET /api/nodes/<id>/hub-provider-accounts` answers with an `ETag` that holds `revision`:
+`Custom providers` lists each provider and its borrowers.
+
+- `Edit` opens the [node provider editor](/docs/serve/node-settings/#node-providers). Newly added providers show `Edit options…` for model defaults, purposes, and per-model options omitted from the dialog.
+- `Delete` removes the provider. While nodes borrow it, the hub refuses deletion and names the nodes to remove it from first.
+- Use `Rename` under `Nodes` on the hub's own `Providers` tab. [Renaming](/docs/providers/#renaming-a-provider) keeps assignments under the new slug. Even nodes offline during the rename follow it.
+
+### Custom provider limits
+
+Borrowing a custom provider account also gives the node the hub's definition without writing it to the node's `providers.toml`.
+
+| Part of the definition | What reaches the node |
+| --- | --- |
+| Provider | Name, protocol, base URL, `discover_models`, `default_model`, `purposes`, and `model_defaults` as written |
+| `models` | Each entry with all keys, including reasoning options, prices, and limits |
+| Hub-only fields | The definition excludes `api_key`, `accounts`, `switching`, `plan`, `overrides`, and `enable_free_models`. |
+
+The hub withholds definitions that nodes would reject or that contain `{env:NAME}` or `{file:PATH}` anywhere in the shared fields. `Providers` marks the accounts `Not lendable` and explains why. The node's `Providers` tab shows the base URL under `Sends to` and any refusal reason.
+
+| Check | Node limit |
+| --- | --- |
+| Providers | 8 custom providers per list, each with a valid base URL |
+| Models | 32 per provider, IDs up to 128 characters |
+| Model settings | Valid model fields only. Token counts up to 16,777,216, nonnegative prices, up to 8 reasoning options, and up to 16 levels per effort option. |
+| Purposes | Only `fast` and `best`, each with 1 to 32 prefixes. A prefix cannot belong to both. |
+| Older nodes | Nodes without support for full definitions refuse all custom providers with `unsupported_version`. Update the hub and nodes together. |
+
+The node uses only the borrowed accounts and the hub's base URL. Local keys, variables, and `<SLUG>_BASE_URL` cannot override them.
+
+- A matching built-in, catalog, or local `providers.toml` slug blocks both the definition and its accounts, even at the same URL. Adding that slug locally stops use immediately. The hub shows the refusal next time it sends the list.
+- Unchecking the accounts or ending management removes the borrowed definition.
+
+### Provider account and quota API
+
+`GET /api/hub-provider-accounts` returns `{"provider_accounts": [{"provider", "provider_account", "kind", "leasable", "nodes", "readings", "hub_reading", "switch_below", "prefer_below"}], "refreshing"}`.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` | `subscription`, `api_key`, or `keyless` |
+| `leasable`, `unlendable` | `false` for ineligible Copilot tokens or withheld custom providers. `unlendable` gives `token_origin`, `reference`, or the node's refusal code. |
+| `base_url` | Destination for a custom provider |
+| `readings` | Each reading is `{"node", "observed_at_ms", "windows": [{"label", "used_percent", "resets_at_ms"}]}`. |
+| `hub_reading` | Hub subscription status. `reading` is `true` during a read. `state` is `not_read`, `read` with `observed_at_ms`, `stale`, and `windows`, `unsupported`, or `failed` with a `reason`. |
+| `refreshing` | `true` during reads, requests to nodes, and the wait for reports of up to 20 seconds |
+
+`POST /api/hub-provider-accounts/refresh` starts a [quota refresh](#subscription-quotas) and returns `202 Accepted` before providers reply. A request during reads or requests to nodes starts no second refresh.
+
+### Node provider account API
+
+`GET /api/nodes/<id>/hub-provider-accounts` returns assignments and an `ETag` containing `revision`.
 
 ```json
 {
@@ -39,70 +144,291 @@ When a node borrows one of its accounts, the server sends the provider's definit
 }
 ```
 
-`managed` says whether the server manages the node. `shared_with` counts the other nodes that may borrow the account, and `usage` holds the node's latest reading when it has one. Each account also carries the server's `switch_below` and `prefer_below` for its provider. An account's `warning` holds the provider's notice while the node borrows that Claude subscription or Copilot account and another node does too. Each custom provider's account carries its `base_url`, and `refused` lists `{"slug", "code"}` for each custom provider the node refused last, where `code` is `slug_taken`, `invalid_base_url`, `invalid_models`, `invalid_model_fields`, `invalid_purposes`, `invalid_default_model`, `too_many_providers`, `unsupported_version`, or another `invalid_` or `unknown_` code. `PUT` takes `{"assigned": [{"provider": "anthropic", "provider_account": "work"}]}`, the whole list, where a keyless custom provider's account adds `"keyless": true`, with `If-Match` set to the `ETag` exactly as the read gave it, in quotes. A write without `If-Match` gets `428`, one after another change or with a weak or differently written `ETag` gets `412`, and an account the server does not keep gets `422`. A list for a node the server does not manage gets `409` with `kind: "not_managing"`, and an empty list is always accepted. An account the server may not lend gets `422` with `kind: "not_leasable"`. A list too long for one link message gets `422` with `kind: "too_many_provider_accounts"` and the limit in `limit_bytes`.
+| Field | Meaning |
+| --- | --- |
+| `managed` | Whether the hub manages the node |
+| `shared_with`, `warning` | Count of other eligible borrowers. `warning` holds the provider notice for a shared Claude subscription or Copilot account. Anthropic limits Pro and Max subscriptions to official clients. |
+| `usage`, `switch_below`, `prefer_below` | Node's latest reading if available and the hub's thresholds for that provider |
+| `base_url` | Destination for each custom provider account |
+| `refused` | Latest custom provider refusals as `{"slug", "code"}`. Codes include `slug_taken`, `invalid_base_url`, `invalid_models`, `invalid_model_fields`, `invalid_purposes`, `invalid_default_model`, `too_many_providers`, `unsupported_version`, and other `invalid_` or `unknown_` codes. |
 
-`POST /api/hub-provider-accounts/providers` takes `{"name", "protocol", "base_url", "models", "keyed"}`, where `protocol` is `openai`, `openai-responses`, `anthropic`, or `google` and `keyed` says a key login follows, and answers `201` with `{"provider": "<slug>"}`. A name a provider already answers to gets `409` with `kind: "taken"`, even when another request adds it at the same moment, other edits that keep changing `providers.toml` get `409` with `kind: "busy"`, a field that holds a `{env:NAME}` or `{file:PATH}` reference gets `422` with `kind: "reference"`, and a definition a node would refuse gets `422` with the node's code in `kind`.
+`PUT` replaces the whole list with `{"assigned": [{"provider": "anthropic", "provider_account": "work"}]}`. Add `"keyless": true` for a keyless custom provider account. Send the exact quoted `ETag` in `If-Match`.
 
-The login dialog uses the server's own node routes under `/api/n/self/manage/logins`, which any [managed node](/docs/serve/nodes/#manage-a-node) serves. `GET .../choices` answers `{"providers": [{"provider", "name", "source", "methods", "key_optional", "needs_host"}]}` in the order the dialog shows them, where `source` is `built_in`, `custom`, or `catalog`. A provider the managing hub defined is never listed, as it signs in only with what the hub lends. `POST` takes `{"provider", "method", "notice_accepted"}`, where `method` is `subscription`, `device`, `browser`, or `api_key` and must be one the provider's choice lists, plus `host` for `copilot-enterprise`, and answers `201` with the login: `{"id", "provider", "state", "challenge"}`. `challenge.kind` is `device_code`, `paste`, or `api_key`. A login with a notice answers `409` with `kind: "notice_required"` and the `notice` until the request sets `notice_accepted`. `POST .../<id>/finish` takes `{"pasted": "..."}` or `{"api_key": "..."}`, `GET .../<id>` reads the state, and `DELETE .../<id>` cancels the login. `state` is `pending`, `in_progress`, `done`, `cancelled`, `expired`, or `failed`, and `provider_account` gives the saved name on success. A login reaches `done` after the save, or `failed` if the save fails. No response includes a token or API key. Only the browser or command line that began a login reads or finishes it. A node holds at most 8 logins at a time and answers `429` beyond that. It drops a login 5 minutes after it ends, and any login 30 minutes after it began.
+| Status | Cause |
+| --- | --- |
+| `428` | Missing `If-Match` |
+| `412` | Stale, weak, or differently written `ETag` |
+| `409` | `kind: "not_managing"` for an unmanaged node. An empty list is always allowed. |
+| `422` | Unknown account, `kind: "not_leasable"` for an ineligible account, or `kind: "too_many_provider_accounts"` for a list larger than one link message. `limit_bytes` gives the limit. |
+
+### Custom provider API
+
+`POST /api/hub-provider-accounts/providers` adds a provider with `{"name", "protocol", "base_url", "models", "keyed"}` and returns `201` with `{"provider": "<slug>"}`. Use `openai`, `openai-responses`, `anthropic`, or `google` for `protocol`. `keyed` indicates that a key login follows.
+
+| Status | `kind` | Cause |
+| --- | --- | --- |
+| `409` | `"taken"` | Name already in use, including a simultaneous addition |
+| `409` | `"busy"` | Other edits keep changing `providers.toml` |
+| `422` | `"reference"` | Field contains `{env:NAME}` or `{file:PATH}` |
+| `422` | Node refusal code | Definition violates [custom provider limits](#custom-provider-limits) |
+
+### Provider login API
+
+The hub's sign-in dialog uses `/api/n/self/manage/logins`. Each [managed node](/docs/serve/nodes/#manage-a-node) offers the same routes. Only the initiating browser or command line can read or finish a login. Responses never include tokens or keys.
+
+| Method and path under the login route | Request or result |
+| --- | --- |
+| `GET /choices` | Returns `{"providers": [{"provider", "name", "source", "methods", "key_optional", "needs_host"}]}` in dialog order. `source` is `built_in`, `custom`, or `catalog`. Hub-defined providers use only borrowed accounts and do not appear. |
+| `POST` to the base route | Takes `{"provider", "method", "notice_accepted"}` plus `host` for `copilot-enterprise`. Choose a listed method: `subscription`, `device`, `browser`, or `api_key`. Returns `201` with `{"id", "provider", "state", "challenge"}`. `challenge.kind` is `device_code`, `paste`, or `api_key`. |
+| `POST /<id>/finish` | Takes `{"pasted": "..."}` or `{"api_key": "..."}`. |
+| `GET /<id>` | Returns `state`: `pending`, `in_progress`, `done`, `cancelled`, `expired`, or `failed`. A successful save gives `done` and the saved name in `provider_account`. A failed save gives `failed`. |
+| `DELETE /<id>` | Cancels the login. |
+
+Login limits:
+
+- When a notice applies, requests return `409` with `kind: "notice_required"` and the `notice` until you set `notice_accepted`.
+- Each node holds up to 8 logins, then returns `429`. Logins disappear 5 minutes after ending or 30 minutes after starting, whichever comes first.
 
 ## Hub models
 
-The server can also lend the [decision endpoints](/docs/providers/#decision-endpoints) and [embedding endpoints](/docs/providers/#embedding-endpoints) of its own `providers.toml`, the ones its own **Models** tab lists. The server's **Providers** page lists them under **Decision and embedding models**, with the nodes each one is lent to. A paired node's **Models** tab lists them under **Hub models**. Check the ones the node may use, then **Save** in the bar at the bottom of the page. Only a node the server [manages](/docs/serve/nodes/#manage-a-node) borrows them. The node never starts using a lent model by itself. Once it lists the model, its **Models** tab offers it while that kind is **Off**. When the save lends a model while the node uses another of that kind, the tab asks whether to switch, with **Use** and **Keep**. The card of the model the server's own sessions use for each kind starts with **Used on this hub**, and **This hub** in its **Manage nodes…** switches the server to that model or turns the kind off, as its **Models** tab does.
+The hub lends [decision](/docs/providers/#decision-endpoints) and [embedding endpoints](/docs/providers/#embedding-endpoints) from its `providers.toml`, listed on its `Models` tab. On `Providers`, `Decision and embedding models` lists each endpoint and its borrowers. `Used on this hub` marks the active model of each kind.
 
-The server sends each endpoint's protocol, base URL, model, and settings as `providers.toml` writes them. An endpoint with a `{env:NAME}` or `{file:PATH}` reference in its base URL or model, or a base URL with a user name, password, query, or fragment, never leaves the server. Both pages mark it **Not lendable** and say why. An endpoint with no key saved on the server is lent with the key its `api_key` or its preset's variable gives the `caudra serve` process each time a node asks. The server reads any `{env:}` or `{file:}` reference in `api_key` itself, and the node never reads it. While an endpoint that expects a key reads none, it stays on the server.
+1. On a [managed node](/docs/serve/nodes/#manage-a-node), open `Models` and check endpoints under `Hub models`.
+2. Choose `Save` in the bottom bar. Lending a model never activates it automatically.
+3. If another model of that kind is active, choose `Use` to switch or `Keep` to stay with it. When the kind is `Off`, the tab offers available models. Select a `From hub` endpoint by its hub name under `In use`.
 
-The node holds each endpoint in memory only, never in its `providers.toml`, and lists it on its **Models** tab marked **From hub**, under the name the server gives it. Pick it under **In use** as you would one of the node's own. It sends only to the server's base URL, with only the key the server leases it, never a key or variable of its own. The key is leased as a borrowed API key is: for 15 minutes, renewed while the link lasts, and dropped when the key on the server changes. An endpoint without a key needs no lease. When the server is too busy to lend a key, the node asks again after 30 seconds, then waits twice as long after each refusal, up to 8 minutes. One the node got without its key stays that way after the server saves a key for it, however often the list is saved again: its row says it was lent without its key, and **Lend the key** sends the key with the next **Save**. The node refuses an endpoint under a name one of its own endpoints of that kind already uses, and one past the 8 it takes from the server, and the server's page says why. When you uncheck an endpoint or the server's management ends, the node drops the endpoint and its key, and a key lease also ends with the link it came over. When the key lease of the endpoint in use ends, the node turns that kind off rather than use another, and its **Models** tab says why. The node remembers that the endpoint in use came from the server, so an endpoint the node's own `providers.toml` adds later under the same name never takes its place: the node uses neither, its **Models** tab says the name is taken, and the server's page shows the refusal. Each session resolves the endpoint through the lease as it starts. A running session switches when the server lends the endpoint in use, changes its key, or withdraws it, so a terminal session that started before the link brought the endpoint uses it once it arrives.
+The hub sends protocol, base URL, model, and settings as written. The node never writes borrowed endpoints to `providers.toml`. Requests use only the hub's address and leased key, never local keys or variables.
 
-When you rename an endpoint on the server's own **Models** tab, the server keeps lending it to the same nodes under the new name. Each node moves its key lease to the new name, and an endpoint in use stays in use. The node also moves the spend it recorded under the old name, unless it has an endpoint of its own under either name. A session that is already running keeps calling it while the same server lends it, under any name, in the same management. The server gives each endpoint it lends an opaque origin, and the node's state directory keeps the name and origin of each one, so a node that was offline during the rename still follows it. The node moves one rename at a time, in the order the server made them, so when two endpoints swap names, the node's choice stays with the endpoint it chose. When the server removes an endpoint and gives its name to another, or lends two endpoints under one name, the node clears its choice of that name, so it never calls another endpoint in its place. When the node's own endpoint already has the new name, the node refuses the server's endpoint and reads the name as taken, as above. When the server could not move what it lends, the rename answers that it stopped partway, and the same rename again finishes it.
+| Condition | Result |
+| --- | --- |
+| Base URL or model contains `{env:NAME}` or `{file:PATH}`, or URL contains a user name, password, query, or fragment | Both pages show `Not lendable` with the reason. The endpoint stays on the hub. |
+| No key saved on hub | Each time a node asks, `caudra serve` reads `api_key` or the preset's variable. Only the hub resolves key references. Without a required key, the endpoint stays on the hub. |
+| Key required | The [15-minute lease](#provider-account-leases) renews while linked. A key change drops the old key. |
+| Lent without a key | No lease needed. Adding a key on the hub and saving assignments again leaves the node keyless. The row notes the missing key. Choose `Lend the key`, then `Save`. |
+| Local name taken for that kind or more than 8 borrowed endpoints | The node refuses the endpoint. The hub explains why. |
+| Assignment or management ends | The node drops the endpoint and key. A lease also ends with its link. If the active lease ends, the node turns that kind off without a fallback. `Models` explains why. |
 
-The server logs each endpoint it lends or withdraws at the `info` level with the browser or command line that asked, the node, the kind, and the name, never the key or the address.
+Sessions check the lease at startup. Running sessions, including terminal sessions started before linking, switch when the active endpoint arrives, its key changes, or the hub withdraws it.
 
-`GET /api/hub-models` answers `{"endpoints": [{"class", "name", "protocol", "model", "base_url", "keyed", "lendable", "unlendable", "reason", "nodes"}]}`, where `class` is `decisions` or `embeddings`, `base_url` is present only while the endpoint may leave the server, and `unlendable` is `reference`, `key_unset` for a key whose variable is not set on the server, `key_unreadable`, `key_too_large` for a key too long to lend in one link message, or the code a node would refuse the definition with. `GET /api/nodes/<id>/hub-models` answers with an `ETag` that holds `revision`, `managed`, the same endpoints with `assigned` in place of `nodes` and `assigned_keyless` for one the node got without its key, and `refused` with `{"class", "name", "code"}` for each endpoint the node refused last, where `code` is `name_taken`, `too_many_providers`, or another `invalid_` or `unsupported_` code. `PUT` takes `{"assigned": [{"class": "decisions", "name": "judge"}]}`, the whole list, where an endpoint lent without a key adds `"keyless": true`, and a client sends back what `assigned_keyless` says until the user chooses the key, with `If-Match` as for [hub provider accounts](#hub-provider-accounts). An endpoint the server does not define gets `422`, one it may not lend gets `422` with its `unlendable` code in `kind`, a list for a node the server does not manage gets `409` with `kind: "not_managing"`, and one that does not fit one link message with the node's provider accounts gets `422` with `kind: "too_many_provider_accounts"`.
+### Rename a hub model
+
+Renaming an endpoint on the hub's `Models` tab keeps assignments, leases, and active selections, even for nodes offline during the rename.
+
+- Running sessions keep using the endpoint as long as the same hub lends it under the same management. Swapping names preserves each selection.
+- Recorded spend follows the rename unless the node owns an endpoint under either name.
+- If a local endpoint takes the borrowed name, including after a rename, the node uses neither. `Models` reports the name conflict and the hub shows the refusal.
+- If the hub reuses a removed endpoint's name or lends two endpoints with one name, the node clears that selection.
+- If the rename stops partway through the assignments, repeat the same rename to finish it.
+
+### Hub models API
+
+`GET /api/hub-models` returns `{"endpoints": [{"class", "name", "protocol", "model", "base_url", "keyed", "lendable", "unlendable", "reason", "nodes"}]}`.
+
+| Field | Meaning |
+| --- | --- |
+| `class` | `decisions` or `embeddings` |
+| `base_url` | Present only for endpoints the hub can lend |
+| `unlendable` | `reference`, `key_unset` for an unset variable, `key_unreadable`, `key_too_large` for a key exceeding one link message, or a node refusal code |
+
+`GET /api/nodes/<id>/hub-models` returns `revision` in the `ETag`, `managed`, and the same endpoints with `assigned` instead of `nodes`. `assigned_keyless` marks assignments without keys. `refused` lists the last refusals as `{"class", "name", "code"}` with `name_taken`, `too_many_providers`, or an `invalid_` or `unsupported_` code.
+
+`PUT` replaces the list with `{"assigned": [{"class": "decisions", "name": "judge"}]}`. Follow the [account `If-Match` rules](#node-provider-account-api). Preserve `assigned_keyless` as `"keyless": true` until the user chooses the key.
+
+| Status | Cause |
+| --- | --- |
+| `409` | `kind: "not_managing"` for an unmanaged node |
+| `422` | Unknown endpoint, an ineligible endpoint with its `unlendable` code in `kind`, or `kind: "too_many_provider_accounts"` when endpoints and accounts exceed one link message |
+
+The hub logs each loan or withdrawal at `info` with the requesting browser or command line, node, endpoint kind, and name. Logs omit keys and addresses.
 
 ## Hub MCP servers
 
-The hub can lend remote MCP servers from its own global `mcp.toml` to the nodes it [manages](/docs/serve/nodes/#manage-a-node). [Servers from a hub](/docs/mcp/#servers-from-a-hub) says which servers it lends and how a node runs them. **MCP servers** among the server pages, at `/hub/mcp`, lists every MCP server of that file and is where you manage them. **Add server** in the page header, or in the empty page, opens the form the [node's MCP tab](/docs/serve/node-settings/#node-mcp-servers) uses. A command server runs only on the hub, so its card says it is not lent, and you manage it like any other.
+`MCP servers` at `/hub/mcp` lists every server in the hub's global `mcp.toml`. The hub lends [remote servers](/docs/mcp/#servers-from-a-hub) to managed nodes. Command servers run only on the hub, as their cards indicate.
 
-Each card shows the MCP server's URL as `mcp.toml` writes it, the names of the headers it sends, where the hub's own sessions stand with it, how a node signs in to it (**No sign-in**, **Headers**, or **OAuth**), and the nodes it is assigned to. The **On this hub** switch on the card turns the server on or off for the hub's own sessions at once. It never changes what nodes get: a node assigned to a server that is off keeps it, and the card then reads **Nodes only**. The card names who uses the server, such as **Used on this hub, lent to gpu**. To use a server only on nodes, turn it off for this hub and assign it to the nodes. The card's menu edits, reconnects, signs in or out, and removes the server. One the hub keeps to itself is marked **Not lendable** and says why. When a header reads a variable that is not set or a file the hub cannot read, the card names the header, and no node gets its value until the hub can read it. One that signs in with OAuth shows where the hub's own sign-in stands: **Signed in**, **Signed out**, or **Sign-in refused** when the authorization server refused to renew it. Until it reads **Signed in**, the hub lends it to no node. **Sign in**, or **Sign in again**, signs the hub in from the page by pasting the redirect address, as [Sign in from the web](/docs/mcp/#sign-in-from-the-web) describes. An MCP server that registers its own client counts as one with no sign-in until the hub signs in to it from the card's menu.
+`Add server` in the header or empty page opens the [node MCP form](/docs/serve/node-settings/#node-mcp-servers). Each card shows the URL as written, header names, hub session status, assignments, and sign-in method: `No sign-in`, `Headers`, or `OAuth`.
 
-**Manage nodes…** on each card sets which nodes get the MCP server, as [Managing nodes in bulk](#managing-nodes-in-bulk) describes. Its first row, **This hub**, is the card's switch. For a command server, it is the only row you can change. Each node gets the MCP server with the sign-in it had when you gave it. A node that got it with no sign-in keeps it that way after the hub signs in to it, and the dialog says to take it off and give it again. A node that refused it, such as one with an MCP server of its own by that name, says why.
+| Control | Effect |
+| --- | --- |
+| `On this hub` | Switches hub sessions immediately without changing assignments. Turn it off and assign nodes for `Nodes only`. Cards name users, for example `Used on this hub, lent to gpu`. |
+| Card menu | Edit, reconnect, sign in or out, or remove the server. |
+| `Manage nodes…` | [Choose borrowers](#managing-nodes-in-bulk). `This hub` matches the card switch and is the only adjustable row for a command server. Node refusals include reasons, such as an existing local server with the same name. |
 
-Lending an MCP server that signs in shares one identity. Every node that gets it sends the same header values or uses the same OAuth sign-in, so the MCP server sees all of them as one user, with that user's access, and cannot tell them apart. While more than one node holds such a server, its card warns of this, and **Review** warns before a save gives it to more than one node. Lend it only to nodes you trust with that account, or give each node an MCP server of its own on its **MCP** tab.
+All borrowers with the same headers or OAuth sign-in appear to the MCP server as one user with the same access. The card warns while multiple nodes share that identity. `Review` warns before a save shares it. Lend only to trusted nodes or configure separate servers on each node's `MCP` tab.
 
-`GET /api/hub-mcp` answers `{"servers": [{"name", "transport", "url", "auth", "allow_private", "lendable", "unlendable", "reason", "headers", "sign_in", "url_reference", "unresolved", "nodes", "shared_identity"}]}`. `transport` is `stdio` or `http`. `url` is the address as `mcp.toml` writes it, with any `{env:}` or `{file:}` reference left as written, never the address the hub reads from it. `url` and `headers`, which holds header names only, are present while the MCP server may leave the hub. `auth` is `none`, `headers`, or `oauth`. `unlendable` is `stdio`, `url_unresolved` for a URL whose reference the hub cannot read now, such as an unset variable, `headers_and_oauth`, `header_values`, or the code a node would refuse the definition with, and `reason` says why in words. `unresolved` names the headers whose reference the hub cannot read now. The server stays lendable, and the hub refuses a node's request for their values with `header_unresolved` until it can read them. `sign_in` is `signed_in`, `signed_out`, or `refused`, for an MCP server that signs in with OAuth. `url_reference` is `true` when `url` reads a reference, and the server then signs in only through `caudra mcp auth` on the hub. `nodes` lists the nodes it is assigned to, which may not hold it yet, such as an offline node. `shared_identity` is `true` while more than one node holds it with the hub's headers or sign-in. A `false` does not mean the nodes sign in apart. An MCP server the hub is signed out of reads `false` until the hub signs in again. No answer holds a header value or a token. Assign MCP servers through `/api/hub-assignments` with `{"kind": "mcp", "name", "keyless"}`, as [Managing nodes in bulk](#managing-nodes-in-bulk) describes. A node asks for an MCP server's credential over its link, and the hub lends it only while it manages the node and the node is assigned that MCP server under the definition it holds.
+### MCP sign-in and lending
+
+A node keeps the MCP sign-in method it received at assignment. If it received no sign-in and the hub signs in later, remove the assignment and add it again as the dialog suggests.
+
+- `Not lendable` includes the reason. For unset variables or unreadable files in headers, the card names the affected headers. No node gets those values until the hub can read them.
+- OAuth cards show `Signed in`, `Signed out`, or `Sign-in refused` when renewal fails at the authorization server. Lending requires `Signed in`.
+- Use `Sign in` or `Sign in again` and [paste the redirect address](/docs/mcp/#sign-in-from-the-web). A server that registers its own client counts as `No sign-in` until the hub signs in through the card menu.
+
+### Hub MCP API
+
+`GET /api/hub-mcp` returns `{"servers": [{"name", "transport", "url", "auth", "allow_private", "lendable", "unlendable", "reason", "headers", "sign_in", "url_reference", "unresolved", "nodes", "shared_identity"}]}`. Responses omit header values and tokens.
+
+| Field | Meaning |
+| --- | --- |
+| `transport`, `auth` | `stdio` or `http`, with `none`, `headers`, or `oauth` for authentication |
+| `url`, `headers` | Only for lendable servers. URL as written, including unexpanded `{env:}` or `{file:}` references, and header names only. |
+| `unlendable`, `reason` | `stdio`, `url_unresolved` for an unreadable URL reference, `headers_and_oauth`, `header_values`, or the node refusal code. `reason` explains it. |
+| `unresolved` | Headers with unreadable references. The server remains lendable. Requests for the values get `header_unresolved` until resolved. |
+| `sign_in` | OAuth status: `signed_in`, `signed_out`, or `refused` |
+| `url_reference` | `true` for a URL reference. Sign in only with `caudra mcp auth` on the hub. |
+| `nodes` | Assigned nodes, including offline nodes that have yet to receive the server |
+| `shared_identity` | `true` when multiple nodes hold the server with hub headers or sign-in. `false` also covers a signed-out hub until it signs in again. It does not imply separate identities. |
+
+Use the [assignment API](#bulk-assignment-api) to assign MCP servers. The hub supplies credentials over the link only to managed nodes with a matching assignment and server definition.
 
 ## Hub env and secrets
 
-The hub can lend variables and secrets to the nodes it [manages](/docs/serve/nodes/#manage-a-node). [Secrets from the hub](/docs/secrets/#secrets-from-the-hub) says how a node uses them. **Env & secrets** among the server pages, at `/hub/env`, starts with the hub's own [Env & secrets tab](/docs/serve/node-settings/#node-env-and-secrets), then lists the **Lendable entries** grouped by variable name.
+`Env & secrets` at `/hub/env` shows the [hub's own settings](/docs/serve/node-settings/#node-env-and-secrets), then `Lendable entries` grouped by variable name. [Managed nodes borrow values](/docs/secrets/#secrets-from-the-hub) over the link for 15 minutes at a time while the assignment matches the current entry. The node page shows refusals for unreadable secret files or references.
 
-Each entry has a label, a variable name, a kind, and a value. A **Variable** holds a literal value, masked until you press **Reveal**, or a `{env:}` or `{file:}` reference, which the hub reads each time it lends the entry. A value that mixes literal text with a reference stays masked, and **Reveal** refuses it. A **Secret** is write-only: the page shows its name, label, and nodes, never its value. Labels are unique per name. The hub's own `set` entries and remembered secrets appear as entries labelled with their name and marked as coming from its config. Edit them in the hub's own sections. **Add entry** takes a label, a name, a kind, and a value, plus **Use on this hub**, which is on when no other entry of that name is in use on the hub. The hub keeps up to 256 entries of its own, besides its config's. Renaming an entry is refused while a node holds it and another entry of the new name. Deleting an entry takes it back from every node that holds it, after a prompt that says how many do.
+`Add entry` takes a label unique for that variable name, the name, kind, and value. `Use on this hub` defaults on if the hub uses no other entry of that name.
 
-**Manage nodes…** on an entry sets which nodes get it, as [Managing nodes in bulk](#managing-nodes-in-bulk) describes. A node holds one entry per name, so a node that holds another entry of that name shows **Uses** with that entry's label, and checking it switches the node to this entry in one change. **Review** lists switches apart from plain additions. If a node took another entry of that name while the dialog was open, it keeps that one, and the dialog shows which. **This hub** is the hub's own choice for the name, one entry at a time: checking it replaces the entry the hub used, which the dialog names. While no entry is checked, the hub's shell commands go without the name, and its config entry reads **Lend only**. Every Caudra process on the hub's machine follows this choice, whether it runs `caudra serve` or only the TUI.
+| Entry | Visibility and editing |
+| --- | --- |
+| `Variable` | `Reveal` shows a masked literal. The hub reads `{env:}` or `{file:}` references on each loan. Mixed text and references stay masked and `Reveal` refuses them. |
+| `Secret` | Write-only. The page shows name, label, and nodes. |
+| Hub config | `set` entries and remembered secrets carry their name as label and a config marker. Edit them in the hub's own sections. They do not count toward the 256 other entries the hub can keep. |
 
-In the web chat, the secret card of a session on a managed node adds **Keep it on the hub**. The value goes to the hub as a new Secret entry, labelled with the node's name unless you change the label, which only that node gets and the hub does not use. If the node already holds a Secret entry of that name, the choice reads **Replace** with its label, and says how many other nodes get the new value. If it holds a Variable or one of the hub's config entries, the value becomes a new Secret entry, and the node switches to it. The old entry stays as it was for its other nodes. When the nodes that hold the entry changed since the card read them, the hub keeps nothing. The node gets the value only through its lease, and the tool waits up to 30 seconds for it.
+Each node holds one entry per name. [Manage nodes…](#managing-nodes-in-bulk) changes assignments.
 
-The node asks for each entry's value over its link. The hub lends it for 15 minutes at a time, and only while it manages the node and the node is assigned that entry as the hub lists it. A secret file or reference the hub cannot read gives the node a refusal, which the node's page shows. `GET /api/hub-env` lists the entries by name, with their nodes and the hub's choice, and never a secret's value. `POST /api/hub-env/entries` adds one, with `lend_to` naming nodes and `use_on_hub`, and `PATCH` and `DELETE /api/hub-env/entries/<id>` change or remove one. `POST /api/hub-env/reveal` answers a literal variable's value only. `PUT /api/hub-env/hub-uses/<name>` sets the hub's choice, with `{"entry": null}` for none. Writes take the `ETag` of the read in `If-Match`. A `PATCH` that sends a `kind` other than the entry's gets `409` with `kind: "kind_mismatch"`. `POST /api/hub-env/keep` takes `{"node", "name", "value", "label", "replace": {"id", "holders"}}`, where `replace` names the entry of that name the node holds and every node that holds it, or is left out when the node holds none. It answers `{"revision", "entry", "digest", "lent"}`. A `replace` that no longer matches gets `409` with `kind: "holders_changed"`, the entry the node holds as `held`, and its nodes as `holders`. A node that refuses the new entry gets `409` with `kind: "not_kept"` and the outcomes in `lent`. Assign entries through `/api/hub-assignments` with `{"kind": "variable"}`, where a node that holds another entry of the name answers `conflict` with the entry it holds, unless the same request takes that entry away. Such a switch takes the old entry away only once the node got the new one. Otherwise the removal answers `refused` with `code: "switch_refused"` and the new entry's code in `reason`.
+- `Uses` names an existing entry. Checking that node switches entries in one change. `Review` lists switches separately. If the node switched while the dialog was open, it keeps its new entry and the dialog names it.
+- `This hub` replaces the hub's choice and names the previous entry. With none checked, shell commands omit the variable and the config entry reads `Lend only`. All Caudra processes on the machine follow the choice, including the TUI.
+- Renaming fails if a holder already has another entry under the new name. Deleting withdraws the entry from all holders after a prompt counts them.
+
+### Keep a chat secret on the hub
+
+`Keep it on the hub` on a managed node's web chat secret card saves a secret on the hub. The node receives it only through a lease, which the tool waits up to 30 seconds for.
+
+| What the node holds under that name | Result |
+| --- | --- |
+| Nothing | A new `Secret` goes only to that node, unused by the hub. The label defaults to the node name. |
+| A hub `Secret` outside its config | `Replace` names the entry and counts other nodes that will receive the value. |
+| A `Variable` or hub config entry | The node switches to a new `Secret`. Other holders keep the old entry unchanged. |
+| Holders changed since the card loaded | The hub saves nothing. |
+
+### Hub env API
+
+`GET /api/hub-env` lists entries by name with their nodes and the hub's choice, never secret values. Send the read's `ETag` in `If-Match` for writes.
+
+| Route under `/api/hub-env` | Effect |
+| --- | --- |
+| `POST /entries` | Adds an entry with `lend_to` for nodes and `use_on_hub`. |
+| `PATCH /entries/<id>` | Changes an entry. Changing `kind` returns `409` with `kind: "kind_mismatch"`. |
+| `DELETE /entries/<id>` | Removes an entry. |
+| `POST /reveal` | Returns only a literal variable value. |
+| `PUT /hub-uses/<name>` | Sets the hub choice. `{"entry": null}` clears it. |
+| `POST /keep` | Takes `{"node", "name", "value", "label", "replace": {"id", "holders"}}`. Include the current entry and all holders in `replace` or omit it when the node holds none. Returns `{"revision", "entry", "digest", "lent"}`. |
+
+`POST /keep` returns `409` with `kind: "holders_changed"`, `held`, and `holders` if `replace` no longer matches. A node refusal returns `409` with `kind: "not_kept"` and outcomes in `lent`.
+
+For [bulk assignments](#bulk-assignment-api), use `{"kind": "variable"}`. Another entry under that name returns `conflict` with the current entry unless the request also removes it. Removal waits until the node receives the replacement. Otherwise removal returns `refused` with `code: "switch_refused"` and the replacement's code in `reason`.
 
 ## Managing nodes in bulk
 
-**Manage nodes…** on each account and model of **Provider accounts**, on each server of **MCP servers**, and on each entry of the [hub library](/docs/serve/hub-library/), sets which nodes may use it, for many nodes in one save. The dialog lists every paired node, whether it is online, and whether it is assigned the account, model, or server now. For an account, a model, or an MCP server of the hub's own, **This hub** comes first, apart from the nodes: checked, the hub's own sessions use it. For an MCP server it is the card's switch. The hub uses one decision model and one embedding model at a time, so checking a model replaces the one in use, and clearing it turns that kind off on the hub. For an account, clearing it makes the account [lend only](/docs/accounts/#lend-only), which needs an account that `caudra auth login` saved. For an account the hub cannot lend, **This hub** is the only row you can change. Type to narrow the list of nodes, which leaves **This hub** in place. **Select all** checks every listed node you can change, and **This hub**, and clears them all once all are checked. Clearing every row stops the server everywhere. A node that has it can always lose it. A node that does not have it stays unchecked when the server does not [manage](/docs/serve/nodes/#manage-a-node) it or when it refused the provider, model, or MCP server, and the row says why. When the server cannot lend it, such as an MCP server that runs a command, the dialog lists only the nodes that still have it, so each can lose it, and says why. **Review** says **Turn on for this hub** or **Turn off for this hub**, for an account **Use on this hub** or **Lend only**, or for a model which one it replaces or that the kind turns off, lists the nodes that gain it and the nodes that lose it, and warns before a Claude subscription, a Copilot account, or an MCP server that signs in goes to more than one node. A node that is offline gets the change when it reconnects, and the review says so. **Save** changes this hub first, then sends every node change at once. The results list what the server did for this hub, **Turned on** or **Turned off**, **Used on this hub** or **Lend only** for an account, or **Used on this hub** or, for example, **Embeddings off on this hub** for a model, and for each node: **Assigned**, **Already had it**, **Removed**, **Did not have it**, or **Refused** with the reason. **Refused only** shows the refused nodes alone while any were refused, and **Retry refused** sends the refused part again, and the results keep what the earlier save did for the rest. When the node change fails after **This hub** saved, the review shows what **This hub** did, and **Save** sends only the node change. When another browser changed the assignments or the hub's `mcp.toml` after the dialog read them, the server does not save the change that conflicts. The dialog reads them again, names **This hub** or the nodes whose state changed, and keeps only the nodes your save would have changed, compared with what they hold now, so a save never undoes someone else's change. A model a node got without its key keeps it that way, and its result says **Assigned without its key** with a link to lend the key on the node's **Models** tab. Saving does not wait for the nodes. The server tells each linked node after the save. For a model, the results then offer, for example, **Use judge on 2 nodes where decision models are off**, counting the online nodes that got it and use no model of that kind. It waits until each of those nodes lists the model, puts it in use there, and says for each node that it is in use, why the node refused, or that the node was offline or did not list the model yet, with a link to the node's **Models** tab.
+`Manage nodes…` assigns one resource to many nodes in one save. Open it on `Providers` for accounts or models, `MCP servers`, `Env & secrets`, or the [hub library](/docs/serve/hub-library/).
 
-`GET /api/hub-assignments` answers with an `ETag` that holds `revision`, and `{"revision", "nodes": [{"node", "label", "managed", "provider_accounts", "endpoints", "mcp", "refused", "refused_endpoints", "refused_mcp"}]}` for every paired node, where `provider_accounts` and `endpoints` hold what the node may use, in the shape `PUT /api/nodes/<id>/hub-provider-accounts` and `.../hub-models` take, `mcp` holds `{"name", "keyless"}` for each of the server's [MCP servers](#hub-mcp-servers) the node may use, and `refused_mcp` holds `{"name", "code"}` for each one the node refused last. `POST` takes `{"changes": [{"resource": {"kind": "provider_account", "provider": "anthropic", "provider_account": "work", "keyless": false}, "add": [{"node": "<id>"}], "remove": [{"node": "<id>"}]}]}`, where a model is `{"kind": "endpoint", "class", "name", "keyless"}` and an MCP server `{"kind": "mcp", "name", "keyless"}`, with `If-Match` as for [hub provider accounts](#hub-provider-accounts). The server applies every change in one save at that revision, or none at another, and answers the list after it with `results`, one `{"resource", "node", "outcome", "keyless"}` per node named. `keyless` says whether the node holds the resource, or held it, without its key, which can differ from the resource the change named. It is absent for `not_assigned` and `refused`. `outcome` is `assigned`, `already_assigned`, `removed`, `not_assigned`, or `refused` with a `code`: `unknown_node`, `not_managing`, `unknown_provider_account`, `unknown_endpoint`, `unknown_mcp_server` for an MCP server the server no longer defines or that signs in otherwise than `keyless` says, `not_leasable` with the `unlendable` code in `reason`, `too_many_provider_accounts`, also past 8 MCP servers on one node, or `node_refused` with the node's own code in `reason`. A node that holds a model with or without its key already has it and keeps it as it was, and removing a model takes off either. A save that changes nothing keeps the revision. A save that only removes reads nothing the server lends, so it works while `providers.toml` does not parse. A `200` says the server saved the change. The server tells each node after the save, so a node may not have it yet. A body with no change, more than 64 changes, more than 4,096 nodes across its changes, one resource twice, a node twice in one change, or a node id, provider, model name, or MCP server name longer than 128 bytes gets `400` with `kind: "invalid_body"` and an `error` that names the limit. A model with and without its key counts as one resource. The server logs each node that gains or loses something at the `info` level with the browser or command line that asked, the node, and the provider account, model, or MCP server by name, never a key or address.
+1. Check nodes to add and clear nodes to remove. The dialog lists paired nodes with online and assignment status. Typing filters nodes but keeps `This hub` first.
+2. Choose `Review` to see additions, removals, and hub changes. Offline nodes receive changes on reconnect. The review warns before sharing a Claude subscription, Copilot account, or authenticated MCP server across nodes. Anthropic limits Pro and Max subscriptions to official clients.
+3. Choose `Save`. The hub applies its own change first, saves node changes together, then notifies linked nodes without waiting for them.
+
+`Select all` checks every adjustable listed node and `This hub`, or clears them when all are checked. Clearing every row stops use everywhere.
+
+| `This hub` choice | Review and result |
+| --- | --- |
+| MCP server | `Turn on for this hub` or `Turn off for this hub`, then `Turned on` or `Turned off`. |
+| Provider account | `Use on this hub` becomes `Used on this hub`. Clearing it sets `Lend only`, available for accounts saved by `caudra auth login`. For an ineligible account only `This hub` can change. |
+| Model | The hub uses one model of each kind, so checking replaces the model in use and clearing turns that kind off. The review names which. Results show `Used on this hub` or, for example, `Embeddings off on this hub`. |
+
+Assignment limits:
+
+- Existing assignments can always be removed. Unmanaged nodes and nodes that refused the provider, model, or MCP server stay unchecked for new assignments. The row explains why.
+- For a resource the hub cannot lend, such as a command server, the dialog explains why and lists only current holders for removal.
+
+### Bulk assignment results
+
+Each node in `Manage nodes…` reports `Assigned`, `Already had it`, `Removed`, `Did not have it`, or `Refused` with a reason.
+
+- When refusals occur, `Refused only` filters the list. `Retry refused` resends just those changes and keeps other results.
+- If node changes fail after `This hub` saves, the review shows the hub result. `Save` retries only node changes.
+- If another browser changed assignments or the hub's `mcp.toml`, the conflicting change fails. The dialog rereads current values, names affected nodes or `This hub`, and retains only intended changes still needed.
+- `Assigned without its key` links to the node's `Models` tab to lend the key. A repeat assignment keeps the model keyless.
+- A button such as `Use judge on 2 nodes where decision models are off` counts online recipients without an active model of that kind. It waits for each node to list the model before activating it. Results link to `Models` and show activation, a refusal reason, an offline node, or a model not yet listed.
+
+### Bulk assignment API
+
+`GET /api/hub-assignments` returns `revision` in the `ETag` and lists every paired node as `{"revision", "nodes": [{"node", "label", "managed", "provider_accounts", "endpoints", "mcp", "refused", "refused_endpoints", "refused_mcp"}]}`.
+
+- `provider_accounts` and `endpoints` use the [account](#node-provider-account-api) and [model](#hub-models-api) assignment formats.
+- `mcp` lists `{"name", "keyless"}` per assignment. `refused_mcp` lists `{"name", "code"}` for the latest refusals.
+
+`POST` takes `{"changes": [{"resource": {"kind": "provider_account", "provider": "anthropic", "provider_account": "work", "keyless": false}, "add": [{"node": "<id>"}], "remove": [{"node": "<id>"}]}]}`. Send `If-Match` as for [provider accounts](#node-provider-account-api). For models use `{"kind": "endpoint", "class", "name", "keyless"}` and for MCP use `{"kind": "mcp", "name", "keyless"}`.
+
+The hub saves changes together at the requested revision or saves none if it changed. `200` confirms the hub save, not delivery. A save without changes keeps the revision. Removal alone works even with an invalid `providers.toml`.
+
+| Request limit | Rule |
+| --- | --- |
+| Changes | 1 to 64, at most 4,096 nodes across changes |
+| Duplicates | Each resource appears once per request and each node once per change. A model with and without a key counts as one resource. |
+| Length | Up to 128 bytes each for node ID, provider, model name, or MCP server name |
+
+Violations return `400` with `kind: "invalid_body"` and an `error` naming the limit. Success returns the updated list with `results`, one `{"resource", "node", "outcome", "keyless"}` per named node.
+
+- `outcome` is `assigned`, `already_assigned`, `removed`, `not_assigned`, or `refused`. The last two omit `keyless`. Otherwise `keyless` describes the actual current or removed assignment, even if the request differs. Adding an assigned model preserves its key status. Removal covers either status.
+- Refusals give a `code`: `unknown_node`, `not_managing`, `unknown_provider_account`, `unknown_endpoint`, `unknown_mcp_server` for missing servers or mismatched `keyless`, `not_leasable` with `unlendable` in `reason`, `too_many_provider_accounts` including over 8 MCP servers per node, or `node_refused` with the node code in `reason`.
+- The hub logs additions and removals at `info` with the requesting browser or command line, node, and account, model, or MCP server name. Logs omit keys and addresses.
 
 ## Applying a setting to many nodes
 
-A node's settings and account strategies live on the node, so the server applies a change to them once, on the nodes that are online now. There are three ways to start one:
+Settings and account strategies belong to each node. A bulk change applies once to online nodes. Nothing queues for later.
 
-- On **Nodes**, check the machines, or **Select all** for every machine the search matches. Then choose **Apply settings…** or **Apply account strategy…** in the bar at the bottom, and the machine to copy from. Check any number of keys, grouped by the sections of the **Settings** tab, or any of a provider's strategy, switch thresholds, and quota windows, for as many providers as you like. A group's box checks or clears every row in it that the search shows. A key that cannot be copied stays in the list, unchecked, with the reason.
-- On a machine's **Settings** tab, the share button beside a key copies what the machine's global `caudra.toml` holds for it. When the file does not set the key, the change removes the key from the other nodes' `caudra.toml`, so their defaults apply. A secret is never copied, and neither is a locked key or a value that names an `{env:…}` or `{file:…}` reference, since a reference can mean something else on each node. A key with a reference says so beside its control.
-- On a machine's **Providers** tab, **Apply to other nodes…** on a provider's card copies how Auto chooses, both thresholds, and the windows they watch. Pins and the order of accounts stay as each node has them, since each node names its own accounts.
+| Starting point | What to copy |
+| --- | --- |
+| `Nodes` | Check machines, choose `Apply settings…` or `Apply account strategy…` in the bottom bar, and select the source machine. Select any number of keys grouped by `Settings` section, or strategies, switch thresholds, and quota windows for any number of providers. A group checkbox toggles visible matches. Unavailable keys stay unchecked with a reason. |
+| `Settings` | The share button beside a key copies its global `caudra.toml` value. An unset source removes the key on recipients so their defaults apply. Secrets, locked keys, and `{env:…}` or `{file:…}` references never copy, because a reference can mean something else on each node. A key with a reference says so beside its control. |
+| `Providers` | `Apply to other nodes…` on a provider card copies how Auto chooses, both thresholds, and their windows. Each node keeps its pins and account order because account names are local. |
 
-**Review** reads each chosen node first. For each node, it shows what the node's file holds now and what it would hold, the value in force when a variable or an option overrides the file, and when the change applies there. It names a default only where the node reports that the default is in force. A node that holds the value already is listed under **Already set**. A node with a value of its own keeps it unless you choose **Replace different values**. The review compares what the files store, never the defaults. A node takes the change while its file stores what the source machine stored before your last save of the key on that page. Without such a save, a node takes it only when its file does not set the key, so a node that sets the default value keeps it as well. For a strategy, a value of its own is how Auto chooses, or thresholds, that differ from the defaults. Some nodes are listed under **Not attempted** with the reason, even with **Replace different values**: an offline node, a node the server does not manage, a node whose Caudra cannot take the change, and a node whose key is locked or holds a reference or a value the page cannot show. Nothing is queued for them, so apply the change again once they are back.
+Long lists show 50 nodes per page. `Select all` on `Nodes` and in the dialog counts search matches and checks them across all pages.
 
-With several keys or providers, the review lists each one under each node, and **Replace different values** applies to each key on each node, so a node can take some keys and keep its own value for others. A node takes all its keys in one write, so when it refuses one key it saves none of them, and the results give the refused key's reason. Its providers go one at a time, each against the revision the last write returned, and the first that does not save stops the rest on that node. A provider that saves only in part stops them too, and the node waits for a new review. The results show each key or provider's outcome under its node, and when its keys apply at different times, when each one applies.
+### Review settings before applying
 
-**Apply** writes to four nodes at a time, each against the revision its read gave, through the node's [management routes](/docs/serve/nodes/#manage-a-node), so the server logs each write as it logs one from the node's own page. A node whose accounts are busy is asked up to three more times with the same revision, with a longer wait each time. The results list each node as **Saved**, **Already set**, **Skipped**, **Refused** with the node's reason, **Changed on the node**, **Not attempted**, **Offline** when it dropped off the link, **Failed**, or **Outcome unknown** when the change went out and no answer came back. The buttons above the list narrow it to one outcome. A write that meets a change made on the node after the review does not save, and the dialog reads the node again. **Review changed nodes** shows the node as it is now, leaving out the keys or providers it saved earlier in the run, and nothing is written until you apply again. **Retry failed** writes again each key or provider that failed or gave no answer, against the revision the node's last saved write returned, or the one the review read when none saved. A node changed since then saves nothing and moves to **Review changed nodes**. Closing the dialog stops the run, between one provider and the next too. Writes already sent still get their answers, and the rest are never sent.
+`Review` reads each selected node and compares stored settings, so even an explicit default can count as a different value.
 
-Long lists show 50 nodes a page. **Select all** on **Nodes** and in the dialog says how many nodes the search matches, and checks them on every page.
+```mermaid
+flowchart TD
+  Key{Stored value matches target?} -->|Yes| Same[Already set]
+  Key -->|No| Edit{Source key saved on this page?}
+  Edit -->|Yes| Previous{Matches source before last save?}
+  Edit -->|No| Unset{Key unset on node?}
+  Previous -->|Yes| Apply[Apply change]
+  Unset -->|Yes| Apply
+  Previous -->|No| Replace{Replace different values?}
+  Unset -->|No| Replace
+  Replace -->|Yes| Apply
+  Replace -->|No| Keep[Keep node value]
+```
 
-The browser runs the change, and the server keeps no record of it. The browser tab keeps the keys or providers and each node's outcome, never a value. **Nodes** shows them after a reload, and **Show nodes** lists every key or provider the run copies and every node with its outcome. A node the page stopped sending to is **Not sent**, and saved only what the page sent before it stopped. A node the page sent it to without hearing back is **Outcome unknown**, so check that node.
+- A node that stores the value already is listed under `Already set`. A node with a value of its own keeps it unless you choose `Replace different values`.
+- A node takes the change while its file stores what the source stored before your last save of the key on that page. Without such a save, a node takes it only when its file does not set the key.
+- For each node, the review lists each key or provider, current and proposed file values, and when changes apply. It shows effective command-line or variable overrides and names a default only when the node reports it in use.
+- `Replace different values` applies separately to each key on each node. For strategies, the review compares selected fields with their defaults or, after a save on the source provider card, their values before that save.
+- `Not attempted` includes a reason even with replacement on: offline, unmanaged, or incompatible node, locked key, reference, or value the page cannot show. Apply again when the node can accept the change.
+
+### Apply settings and retry failures
+
+`Apply` writes to each node against the revision its review read, through the node's [management routes](/docs/serve/nodes/#manage-a-node). The hub logs writes as on the node page.
+
+| Change | What the node saves |
+| --- | --- |
+| Settings | All selected keys together. One refusal saves none and names the offending key and reason. Results show when each key applies if times differ. |
+| Providers | One at a time, using each saved revision for the next. A failed or partial save stops that node's remaining providers. Partial saves require another review. |
+
+Results group key or provider outcomes by node. Use the buttons above the list to filter by `Saved`, `Already set`, `Skipped`, `Refused` with a reason, `Changed on the node`, `Not attempted`, `Offline` for a lost link, `Failed`, or `Outcome unknown` for a sent change without a reply.
+
+- A change on the node after review blocks the write. The dialog rereads the node. `Review changed nodes` shows current values without items already saved in this run. Nothing saves until you apply again.
+- `Retry failed` resends failed or unanswered items against the last successful revision or the reviewed revision if none saved. Changed nodes save nothing and move to `Review changed nodes`.
+- Closing the dialog stops unsent writes, including between providers. Sent writes still receive replies.
+
+The browser tab keeps the run's keys or providers and node outcomes without values. The hub keeps no run history. After a reload, `Nodes` shows the run and `Show nodes` lists all items and outcomes. `Not sent` means only earlier writes reached that node. Check nodes marked `Outcome unknown`.
