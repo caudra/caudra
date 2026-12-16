@@ -11,6 +11,7 @@ use flume::Receiver;
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::session_fork::UnreadEdges;
 use crate::stored_session::StoredSession;
 
 /// The `type` tags of the history items that carry a call id.
@@ -45,6 +46,27 @@ impl Default for SessionCallIds {
     }
 }
 
+/// The call ids of the unread subagent streams a load projected, so no scan
+/// reads those streams again.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectedCallIds {
+    streams: HashSet<String>,
+    ids: HashSet<String>,
+}
+
+impl ProjectedCallIds {
+    pub(crate) fn of(unread: &UnreadEdges) -> Self {
+        Self {
+            streams: unread.keys().cloned().collect(),
+            ids: unread
+                .values()
+                .flat_map(|edges| edges.call_ids())
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 /// The part of a stored history item that names a call.
 #[derive(Deserialize)]
 struct CallRef {
@@ -59,8 +81,13 @@ impl SessionCallIds {
     /// hold, every subagent history's, the calls each subagent ran under, the
     /// subagents whose unsent messages it keeps, and every call that ran
     /// without a change record. The calls of the subagent histories the
-    /// session holds unread are read from the record in `dir` meanwhile.
-    pub(crate) fn stored(session: &StoredSession, dir: &StateDir) -> Arc<Self> {
+    /// session holds unread come from `projected`, or are read from the
+    /// record in `dir` meanwhile when its load projected none.
+    pub(crate) fn stored(
+        session: &StoredSession,
+        dir: &StateDir,
+        projected: &ProjectedCallIds,
+    ) -> Arc<Self> {
         let histories = session.subagent_messages();
         let calls = session
             .messages()
@@ -85,9 +112,14 @@ impl SessionCallIds {
             .chain(subagents)
             .chain(unrecorded)
             .chain(calls)
+            .chain(&projected.ids)
             .cloned()
             .collect();
-        let unread: Vec<String> = session.deferred_streams().cloned().collect();
+        let unread: Vec<String> = session
+            .deferred_streams()
+            .filter(|stream| !projected.streams.contains(*stream))
+            .cloned()
+            .collect();
         if unread.is_empty() {
             return Arc::new(Self {
                 ids: Mutex::new(ids),
@@ -311,7 +343,7 @@ mod tests {
     use caudra_providers::{InvalidToolInput, Message, Role};
     use caudra_storage::id::ItemId;
     use caudra_storage::sessions::{
-        SessionOpenRetry, SessionRows, StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome,
+        ProjectedRows, SessionRows, StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome,
         UnrecordedCall,
     };
     use serde_json::json;
@@ -319,6 +351,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::{History, ToolOutput};
 
     const EARLIER: &str = "call_0";
@@ -330,6 +363,8 @@ mod tests {
     const TASK: &str = "tsk_earlier";
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const CWD: &str = "/work/project";
+    const PROJECTED_RESCANNED: &str =
+        "a history whose calls the load projected must not be read again";
 
     fn start(id: &str) -> ProviderEvent {
         ProviderEvent::ToolUseStart {
@@ -541,47 +576,67 @@ mod tests {
     #[cfg_attr(debug_assertions, test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read"))]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
         let (_temp, dir) = state_dir();
-        let session = SessionCallIds::stored(&recorded(record), &dir);
+        let session = SessionCallIds::stored(&recorded(record), &dir, &ProjectedCallIds::default());
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
         assert_ne!(call_ids(&response), [EARLIER]);
     }
 
     /// A record whose subagent history `TASK` holds the unanswered call
-    /// `EARLIER`, opened without reading that history in.
-    fn opened_with_an_unread_history(dir: &StateDir) -> StoredSession {
+    /// `EARLIER`, opened without reading that history in, and the calls its
+    /// load read of that history when it projected it.
+    fn opened_with_an_unread_history(
+        dir: &StateDir,
+        projected: bool,
+    ) -> (StoredSession, ProjectedCallIds) {
         let mut session = StoredSession::new(MODEL_SPEC, CWD);
         let unanswered = History::new(vec![response(&[EARLIER]).message]).into_items();
         session.set_subagent_history(TASK.into(), unanswered, None);
         session.save(dir).unwrap();
-        let retry = SessionOpenRetry::new(session.id, &|_| {}, &|| false);
-        let (loaded, _) = SessionDatabase::open(dir)
-            .unwrap()
-            .load_selective_for_session(session.id, &retry, |_| SessionRows::default())
+        let (loaded, _, unread) =
+            open_stored_session_selective_with_cursor(session.id, dir, |_, unread| ProjectedRows {
+                rows: SessionRows::default(),
+                projected: if projected && unread.is_empty() {
+                    vec![TASK.into()]
+                } else {
+                    Vec::new()
+                },
+            })
             .unwrap();
         assert!(loaded.is_deferred_stream(TASK));
-        loaded
+        (loaded, ProjectedCallIds::of(&unread))
     }
 
-    #[test_case(EARLIER, false ; "an_id_an_unread_history_went_by")]
-    #[test_case(FRESH, true ; "an_id_no_history_went_by")]
-    fn a_provider_id_is_kept_only_when_no_unread_history_went_by_it(raw: &str, kept: bool) {
+    /// A projected history's calls come with the load, so nothing reads that
+    /// history again.
+    #[test_case(EARLIER, false, false ; "an_id_an_unread_history_went_by")]
+    #[test_case(FRESH, true, false ; "an_id_no_history_went_by")]
+    #[test_case(EARLIER, false, true ; "an_id_a_projected_history_went_by")]
+    #[test_case(FRESH, true, true ; "an_id_no_projected_history_went_by")]
+    fn a_provider_id_is_kept_only_when_no_unread_history_went_by_it(
+        raw: &str,
+        kept: bool,
+        projected: bool,
+    ) {
         let (_temp, dir) = state_dir();
-        let ids = SessionCallIds::stored(&opened_with_an_unread_history(&dir), &dir);
+        let (loaded, projected_ids) = opened_with_an_unread_history(&dir, projected);
+        let ids = SessionCallIds::stored(&loaded, &dir, &projected_ids);
+        let scans = ids.scan.lock().unwrap().is_some();
 
         smol::block_on(ids.scanned());
         let (_, response) = stream(&mut CallIds::new([], &ids), &[raw]);
 
         assert_eq!(call_ids(&response) == [raw], kept);
+        assert_eq!(scans, !projected, "{PROJECTED_RESCANNED}");
     }
 
     #[test]
     fn every_provider_id_is_replaced_when_an_unread_history_is_gone() {
         let (_temp, dir) = state_dir();
-        let loaded = opened_with_an_unread_history(&dir);
+        let (loaded, projected) = opened_with_an_unread_history(&dir, false);
         let mut stored = crate::load_stored_session(loaded.id, &dir).unwrap();
         stored.set_subagent_history(TASK.into(), Vec::new(), None);
         stored.save(&dir).unwrap();
-        let ids = SessionCallIds::stored(&loaded, &dir);
+        let ids = SessionCallIds::stored(&loaded, &dir, &projected);
 
         smol::block_on(ids.scanned());
         let (_, response) = stream(&mut CallIds::new([], &ids), &[FRESH]);

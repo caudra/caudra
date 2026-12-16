@@ -18,6 +18,7 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::{StateDir, StorageError};
+use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -581,9 +582,94 @@ pub(crate) struct ReachableTasks {
     pub(crate) versions: HashMap<String, String>,
 }
 
+/// What the reachability walk reads of a subagent stream's history: the calls
+/// it makes, the ids its compactions retained, and which calls are to a
+/// container tool, beside the calls its results answer.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StreamEdges {
+    calls: Vec<String>,
+    retained: Vec<String>,
+    containers: Vec<String>,
+    results: Vec<String>,
+}
+
+impl StreamEdges {
+    /// The ids whose child subagents the stream activates, as
+    /// [`crate::history_tool_call_ids`] reads them from its items.
+    fn activated(&self) -> impl Iterator<Item = &String> {
+        self.calls.iter().chain(&self.retained)
+    }
+
+    /// The ids of the calls and results the stream holds.
+    pub(crate) fn call_ids(&self) -> impl Iterator<Item = &String> {
+        self.calls.iter().chain(&self.results)
+    }
+}
+
+impl FromIterator<EdgeItem> for StreamEdges {
+    fn from_iter<I: IntoIterator<Item = EdgeItem>>(items: I) -> Self {
+        let mut edges = Self::default();
+        for item in items {
+            match item.kind {
+                EdgeKind::ToolCall => {
+                    let Some(call_id) = item.call_id else {
+                        continue;
+                    };
+                    if item
+                        .name
+                        .as_deref()
+                        .is_some_and(crate::tools::is_container_tool)
+                    {
+                        edges.containers.push(call_id.clone());
+                    }
+                    edges.calls.push(call_id);
+                }
+                EdgeKind::ToolResult => edges.results.extend(item.call_id),
+                EdgeKind::AssistantText => edges.retained.extend(item.retained_subagent_ids),
+                EdgeKind::Other => {}
+            }
+        }
+        edges
+    }
+}
+
+/// The part of a stored history item the reachability walk reads.
+#[derive(Deserialize)]
+pub(crate) struct EdgeItem {
+    #[serde(rename = "type")]
+    kind: EdgeKind,
+    call_id: Option<String>,
+    name: Option<String>,
+    #[serde(default)]
+    retained_subagent_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EdgeKind {
+    ToolCall,
+    ToolResult,
+    AssistantText,
+    #[serde(other)]
+    Other,
+}
+
+/// The edges of the subagent streams a session holds unread, by stream.
+pub(crate) type UnreadEdges = HashMap<String, StreamEdges>;
+
 impl ReachableTasks {
     pub(crate) fn of(history: &[HistoryItem], session: &StoredSession) -> Self {
-        let mut ids = reachable_subagent_ids(history, session);
+        Self::with_unread(history, session, &UnreadEdges::new())
+    }
+
+    /// [`Self::of`] for a session whose unread streams `unread` holds the
+    /// edges of.
+    pub(crate) fn with_unread(
+        history: &[HistoryItem],
+        session: &StoredSession,
+        unread: &UnreadEdges,
+    ) -> Self {
+        let mut ids = reachable_subagent_ids_with_unread(history, session, unread);
         let mut versions = active_task_history_versions_with_outputs(history, |call_id| {
             session.tool_outputs().get(call_id).map(Arc::as_ref)
         });
@@ -606,6 +692,21 @@ impl ReachableTasks {
         &'a self,
         session: &'a StoredSession,
     ) -> impl Iterator<Item = (&'a String, &'a Arc<Vec<HistoryItem>>)> {
+        self.selected_streams(session)
+            .filter_map(|(task_id, stream)| {
+                session
+                    .subagent_messages()
+                    .get(stream)
+                    .map(|items| (task_id, items))
+            })
+    }
+
+    /// Each reachable task with the stream its selected history is stored
+    /// in, read in or not.
+    pub(crate) fn selected_streams<'a>(
+        &'a self,
+        session: &'a StoredSession,
+    ) -> impl Iterator<Item = (&'a String, &'a String)> {
         let version_ids: HashSet<&str> = self
             .versions
             .iter()
@@ -618,20 +719,28 @@ impl ReachableTasks {
             .iter()
             .filter(move |task_id| !version_ids.contains(task_id.as_str()))
             .filter_map(|task_id| {
-                let version_id = self.versions.get(task_id).unwrap_or(task_id);
+                let stream = self.versions.get(task_id).unwrap_or(task_id);
                 session
-                    .subagent_messages()
-                    .get(version_id)
-                    .map(|items| (task_id, items))
+                    .has_subagent_stream(stream)
+                    .then_some((task_id, stream))
             })
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reachable_subagent_ids(
     history: &[HistoryItem],
     session: &StoredSession,
 ) -> HashSet<String> {
-    let mut walk = SubagentWalk::new(session);
+    reachable_subagent_ids_with_unread(history, session, &UnreadEdges::new())
+}
+
+fn reachable_subagent_ids_with_unread(
+    history: &[HistoryItem],
+    session: &StoredSession,
+    unread: &UnreadEdges,
+) -> HashSet<String> {
+    let mut walk = SubagentWalk::new(session, unread);
     let tasks = walk.task_ids(history);
     walk.reach_all(tasks);
     walk.activate_all(crate::history_tool_call_ids(history));
@@ -699,6 +808,7 @@ pub(crate) fn reachable_subagent_ids(
 /// joins `reachable`, so every stream and tool output is read once.
 struct SubagentWalk<'a> {
     session: &'a StoredSession,
+    unread: &'a UnreadEdges,
     /// The calls to a container tool the main conversation's record holds,
     /// compacted ones among them.
     containers: HashSet<&'a str>,
@@ -711,7 +821,7 @@ struct SubagentWalk<'a> {
 }
 
 impl<'a> SubagentWalk<'a> {
-    fn new(session: &'a StoredSession) -> Self {
+    fn new(session: &'a StoredSession, unread: &'a UnreadEdges) -> Self {
         let mut descriptors = HashMap::new();
         let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut children_by_root: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -727,6 +837,7 @@ impl<'a> SubagentWalk<'a> {
         }
         Self {
             session,
+            unread,
             containers: container_calls(session.messages()).collect(),
             descriptors,
             children_by_parent,
@@ -761,7 +872,7 @@ impl<'a> SubagentWalk<'a> {
     }
 
     fn drain(&mut self) {
-        let session = self.session;
+        let (session, unread) = (self.session, self.unread);
         while let Some(task_id) = self.pending.pop() {
             let mut discovered: Vec<String> = self
                 .children_by_parent
@@ -782,6 +893,16 @@ impl<'a> SubagentWalk<'a> {
             if let Some(nested) = session.subagent_messages().get(&task_id) {
                 discovered.extend(self.task_ids(nested));
                 self.activate_all(crate::history_tool_call_ids(nested));
+            } else if let Some(edges) = unread.get(&task_id) {
+                discovered.extend(edges.containers.iter().cloned());
+                discovered.extend(
+                    edges
+                        .retained
+                        .iter()
+                        .filter(|id| self.can_be_task(id))
+                        .cloned(),
+                );
+                self.activate_all(edges.activated().cloned());
             }
             self.reach_all(discovered);
         }
@@ -895,8 +1016,8 @@ mod tests {
     };
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
-        RuntimeRetry, SessionDatabase, StoredMode, StoredPeerControls, StoredPlanTarget,
-        StoredSubagent, StoredSubagentOutcome,
+        ProjectedRows, RuntimeRetry, SessionDatabase, SessionRows, StoredMode, StoredPeerControls,
+        StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
@@ -906,6 +1027,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
+    use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
     use crate::{SubagentTaskSpec, TaskCard, TextOutput, ToolOutput};
 
@@ -1289,6 +1411,44 @@ mod tests {
         let expected: HashSet<String> = expected.iter().map(|id| (*id).to_owned()).collect();
 
         assert_eq!(reachable_subagent_ids(&main, &session), expected);
+        assert_eq!(
+            reachable_unread(&main, session),
+            expected,
+            "{UNREAD_REACHES_ALIKE}"
+        );
+    }
+
+    const UNREAD_REACHES_ALIKE: &str =
+        "a session opened with its subagent streams unread must reach what a full read reaches";
+
+    /// What `main` reaches in `session` once stored and opened with every subagent stream left
+    /// unread.
+    fn reachable_unread(main: &[HistoryItem], mut session: StoredSession) -> HashSet<String> {
+        let temp = TempDir::new().unwrap();
+        let dir = storage(&temp);
+        session.save(&dir).unwrap();
+        let (opened, _, unread) =
+            open_stored_session_selective_with_cursor(session.id, &dir, |opened, unread| {
+                let ids = reachable_subagent_ids_with_unread(main, opened, unread);
+                let calls = crate::history_tool_call_ids(main)
+                    .into_iter()
+                    .chain(ids.clone());
+                ProjectedRows {
+                    rows: SessionRows {
+                        calls: calls.collect(),
+                        streams: Vec::new(),
+                    },
+                    projected: ids.into_iter().collect(),
+                }
+            })
+            .unwrap();
+        assert!(
+            opened
+                .subagent_messages()
+                .values()
+                .all(|items| items.is_empty())
+        );
+        reachable_subagent_ids_with_unread(main, &opened, &unread)
     }
 
     #[test]

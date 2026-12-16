@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -38,9 +38,9 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
-    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionDatabase, SessionError,
-    SessionLease, SessionMeta, SessionRows, StoredMode, StoredOpenRun, StoredSeenVersions,
-    StoredSubagent, StoredSubagentOutcome, normalize_title,
+    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, ProjectedRows, SessionDatabase,
+    SessionError, SessionLease, SessionMeta, SessionRows, StoredMode, StoredOpenRun,
+    StoredSeenVersions, StoredSubagent, StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -56,7 +56,7 @@ use tracing::{error, info, warn};
 use crate::agent::aside::SessionAsides;
 use crate::agent::cache_warming::{CacheWarmer, WarmerContext, WarmerRef};
 use crate::agent::task_runner::{ModeResolver, TaskHostContext};
-use crate::agent::{self, History, SessionCallIds};
+use crate::agent::{self, History, ProjectedCallIds, SessionCallIds};
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
 use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
@@ -119,10 +119,14 @@ use crate::session::{
 };
 use crate::session_fork::{
     BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
-    SessionForkError, all_tool_call_ids, before_prompt, bind_plan, copy_plan, fork_stored_session,
-    fork_stored_session_through, last_prompt, stored_anchor_target, stored_prompt,
+    SessionForkError, UnreadEdges, all_tool_call_ids, before_prompt, bind_plan, copy_plan,
+    fork_stored_session, fork_stored_session_through, last_prompt, stored_anchor_target,
+    stored_prompt,
 };
 use crate::stored_session::open_stored_session_selective_with_cursor;
+use crate::subagent_history::{
+    DeferredTask, SubagentHistoryRecord, TaskHistoryError, TaskHistorySource,
+};
 use crate::task_guidance::TaskGuidance;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::native::{drawing, sheet};
@@ -277,6 +281,8 @@ struct SessionStore {
     created: bool,
     subagent_history: SubagentHistoryStore,
     persisted_subagent_history: SubagentHistorySnapshot,
+    /// The call ids of the subagent streams the load projected and left unread.
+    projected_call_ids: ProjectedCallIds,
     /// Restored from the session and written back on every save.
     goal: GoalHandle,
     /// The workbook and drawing versions the session's `sheet` and `drawing` calls last saw,
@@ -430,9 +436,9 @@ impl SessionStore {
         lease.validate(&dir, session_id)?;
         let started = Instant::now();
         match open_stored_session_selective_with_cursor(session_id, &dir, start_rows) {
-            Ok((session, cursor)) => {
+            Ok((session, cursor, unread)) => {
                 let load_ms = started.elapsed().as_millis() as u64;
-                let store = Self::restored(dir, session, false, lease, load_ms);
+                let store = Self::restored(dir, session, false, lease, load_ms, &unread);
                 store.writer.adopt_cursor(cursor);
                 Ok(store)
             }
@@ -455,16 +461,19 @@ impl SessionStore {
         created: bool,
         lease: Arc<SessionLease>,
     ) -> Self {
-        Self::restored(dir, session, created, lease, 0)
+        Self::restored(dir, session, created, lease, 0, &UnreadEdges::new())
     }
 
-    /// `load_ms` is how long reading `session` from the record took.
+    /// `load_ms` is how long reading `session` from the record took, and `unread` holds the
+    /// reachability edges of the subagent streams it left unread. The tasks the conversation
+    /// reaches stay unread until a continuation reads one in.
     fn restored(
         dir: StateDir,
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
         load_ms: u64,
+        unread: &UnreadEdges,
     ) -> Self {
         let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
@@ -482,43 +491,39 @@ impl SessionStore {
                 Vec::new()
             });
         let reachability_started = Instant::now();
-        let tasks = ReachableTasks::of(&active_history, &session);
+        let tasks = ReachableTasks::with_unread(&active_history, &session, unread);
         let reachability_ms = reachability_started.elapsed().as_millis() as u64;
-        let restore_started = Instant::now();
-        let subagent_messages: HashMap<_, _> = tasks
-            .histories(&session)
-            .filter_map(
-                |(task_id, items)| match History::restored(items.as_ref().clone()) {
-                    Ok(history) => Some((task_id.clone(), Arc::new(history.into_vec()))),
-                    Err(error) => {
-                        warn!(%task_id, %error, "failed to restore subagent history");
-                        None
-                    }
-                },
-            )
+        let deferred: HashMap<_, _> = tasks
+            .selected_streams(&session)
+            .map(|(task_id, _)| {
+                let task = DeferredTask {
+                    spec: task_spec(&session, task_id).cloned(),
+                    version_id: tasks.versions.get(task_id).cloned(),
+                };
+                (task_id.clone(), task)
+            })
+            .collect();
+        let selected_versions = tasks
+            .versions
+            .iter()
+            .filter(|(task_id, _)| !deferred.contains_key(*task_id))
+            .map(|(task_id, version)| (task_id.clone(), version.clone()))
             .collect();
         info!(
             session_id = %session.id,
             reachable_ids = tasks.ids.len(),
-            subagent_streams = subagent_messages.len(),
+            deferred_tasks = deferred.len(),
             resident_outputs = session.tool_outputs().len(),
             resident_streams = session.subagent_messages().len(),
             deferred_outputs = session.deferred_tool_output_count(),
             deferred_streams = session.deferred_stream_count(),
+            projected_streams = unread.len(),
             load_ms,
             reachability_ms,
-            subagent_restore_ms = restore_started.elapsed().as_millis() as u64,
             total_ms = started.elapsed().as_millis() as u64,
             "session store restored"
         );
-        let specs = session
-            .subagent_task_specs()
-            .iter()
-            .filter(|(task_id, spec)| tasks.ids.contains(*task_id) && !spec.is_version())
-            .map(|(task_id, spec)| (task_id.clone(), spec.clone()))
-            .collect();
-        let subagent_history =
-            SubagentHistoryStore::seeded_with_versions(subagent_messages, specs, tasks.versions);
+        let subagent_history = SubagentHistoryStore::deferring(deferred, selected_versions);
         let persisted_subagent_history = subagent_history.snapshot();
         Self {
             writer: SessionWriter::shared(&dir),
@@ -534,6 +539,7 @@ impl SessionStore {
             created,
             subagent_history,
             persisted_subagent_history,
+            projected_call_ids: ProjectedCallIds::of(unread),
             hooks: None,
             autopilot: None,
             queue: None,
@@ -1082,66 +1088,166 @@ impl SessionStore {
         self.session.set_model(model_spec);
         let snapshot = self.subagent_history.snapshot();
         if snapshot.revision() != self.persisted_subagent_history.revision() {
+            let persisted = self.persisted_subagent_history.records();
+            let (respecified, rewritten): (Vec<_>, Vec<_>) = snapshot
+                .records()
+                .iter()
+                .filter(|(task_id, record)| {
+                    !persisted
+                        .get(*task_id)
+                        .is_some_and(|persisted| Arc::ptr_eq(persisted, record))
+                })
+                .partition(|(task_id, record)| {
+                    persisted.get(*task_id).is_some_and(|persisted| {
+                        Arc::ptr_eq(persisted.messages(), record.messages())
+                            && persisted.version_id() == record.version_id()
+                    })
+                });
+            let retargeted: Vec<_> = snapshot
+                .deferred()
+                .iter()
+                .filter_map(|(task_id, task)| {
+                    let spec = task.spec()?;
+                    (task_spec(&self.session, task_id) != Some(spec)).then_some((task_id, spec))
+                })
+                .collect();
+            let versioned = respecified
+                .iter()
+                .chain(&rewritten)
+                .filter(|(task_id, record)| {
+                    record
+                        .version_id()
+                        .is_some_and(|version| version != task_id.as_str())
+                });
             self.hydrate(&SessionRows {
                 calls: Vec::new(),
-                streams: snapshot
-                    .records()
-                    .iter()
-                    .filter(|(task_id, record)| {
-                        record
-                            .version_id()
-                            .is_some_and(|version| version != *task_id)
-                    })
-                    .map(|(task_id, _)| task_id.clone())
+                streams: versioned
+                    .map(|(task_id, _)| *task_id)
+                    .chain(retargeted.iter().map(|(task_id, _)| *task_id))
+                    .cloned()
                     .collect(),
             })?;
-            for (task_id, record) in snapshot.records() {
-                let unchanged = self
-                    .persisted_subagent_history
-                    .records()
-                    .get(task_id)
-                    .is_some_and(|persisted| Arc::ptr_eq(persisted, record));
-                if !unchanged {
-                    let items = History::new(Arc::unwrap_or_clone(Arc::clone(record.messages())))
-                        .into_items();
-                    if let Some(version_id) = record
-                        .version_id()
-                        .filter(|version_id| *version_id != task_id)
-                    {
-                        if let Some(previous) =
-                            self.session.subagent_messages().get(task_id).cloned()
-                        {
-                            self.session.set_subagent_history(
-                                task_id.clone(),
-                                previous.as_ref().clone(),
-                                record.spec().cloned(),
-                            );
-                        } else {
-                            self.session.set_subagent_history(
-                                task_id.clone(),
-                                items.clone(),
-                                record.spec().cloned(),
-                            );
-                        }
-                        self.session.set_subagent_history(
-                            version_id.to_owned(),
-                            items,
-                            Some(caudra_storage::sessions::StoredSubagentTaskSpec::version()),
-                        );
-                    } else {
-                        self.session.set_subagent_history(
-                            task_id.clone(),
-                            items,
-                            record.spec().cloned(),
-                        );
-                    }
+            for (task_id, record) in respecified {
+                let stream = record.version_id().unwrap_or(task_id);
+                let kept = self
+                    .session
+                    .subagent_messages()
+                    .get(stream)
+                    .map(|items| items.as_ref().clone())
+                    .unwrap_or_default();
+                self.keep_task_spec(task_id, record.spec(), &kept);
+            }
+            for (task_id, record) in rewritten {
+                let items =
+                    History::new(Arc::unwrap_or_clone(Arc::clone(record.messages()))).into_items();
+                if let Some(version_id) = record
+                    .version_id()
+                    .filter(|version_id| *version_id != task_id)
+                {
+                    self.keep_task_spec(task_id, record.spec(), &items);
+                    self.session.set_subagent_history(
+                        version_id.to_owned(),
+                        items,
+                        Some(caudra_storage::sessions::StoredSubagentTaskSpec::version()),
+                    );
+                } else {
+                    self.session.set_subagent_history(
+                        task_id.clone(),
+                        items,
+                        record.spec().cloned(),
+                    );
                 }
+            }
+            for (task_id, spec) in retargeted {
+                self.keep_task_spec(task_id, Some(spec), &[]);
             }
         }
         self.sync_permissions(permissions);
         self.session.update_title_if_default();
         self.persisted_subagent_history = snapshot;
         Ok(())
+    }
+
+    /// Stores `spec` as task `task_id`'s on its own stream, which keeps the items it holds, or
+    /// `fallback` when the record stores none.
+    fn keep_task_spec(
+        &mut self,
+        task_id: &str,
+        spec: Option<&SubagentTaskSpec>,
+        fallback: &[HistoryItem],
+    ) {
+        let items = match self.session.subagent_messages().get(task_id) {
+            Some(previous) => previous.as_ref().clone(),
+            None => fallback.to_vec(),
+        };
+        self.session
+            .set_subagent_history(task_id.to_owned(), items, spec.cloned());
+    }
+
+    /// Reads in the stored history of `task_id`, a task the store opened without it, and
+    /// installs it in the store and as already saved. A task that no longer waits to be read in
+    /// needs nothing.
+    fn load_task_history(&mut self, task_id: &str) -> Result<(), TaskHistoryError> {
+        let Some(task) = self.subagent_history.deferred(task_id) else {
+            return Ok(());
+        };
+        let stream = task.stream(task_id).to_owned();
+        self.hydrate(&SessionRows {
+            calls: Vec::new(),
+            streams: vec![stream.clone()],
+        })
+        .map_err(|error| match error {
+            SessionError::StaleUnreadRows { .. } => TaskHistoryError::Stale {
+                task_id: task_id.to_owned(),
+            },
+            error => TaskHistoryError::Storage {
+                task_id: task_id.to_owned(),
+                error: Box::new(error),
+            },
+        })?;
+        let items = self
+            .session
+            .subagent_messages()
+            .get(&stream)
+            .ok_or_else(|| TaskHistoryError::Missing {
+                task_id: task_id.to_owned(),
+                stream: stream.clone(),
+            })?;
+        let history = History::restored(items.as_ref().clone()).map_err(|error| {
+            TaskHistoryError::Invalid {
+                task_id: task_id.to_owned(),
+                error: Box::new(error),
+            }
+        })?;
+        let Some(installed) =
+            self.subagent_history
+                .install(task_id, &stream, Arc::new(history.into_vec()))
+        else {
+            return Ok(());
+        };
+        let stored_spec = task_spec(&self.session, task_id);
+        let saved = if installed.spec() == stored_spec {
+            installed
+        } else {
+            Arc::new(SubagentHistoryRecord {
+                spec: stored_spec.cloned(),
+                ..SubagentHistoryRecord::clone(&installed)
+            })
+        };
+        self.persisted_subagent_history
+            .adopt(task_id.to_owned(), saved);
+        Ok(())
+    }
+
+    /// The task records with the histories of `task_ids` read in, for the recovery of results
+    /// a load found lost. A history that cannot be read leaves its task unrecovered.
+    fn recovery_histories(&mut self, task_ids: &HashSet<String>) -> SubagentHistorySnapshot {
+        for task_id in task_ids {
+            if let Err(error) = self.load_task_history(task_id) {
+                warn!(%task_id, %error, "could not read a task's history to recover its result");
+            }
+        }
+        self.subagent_history.snapshot()
     }
 
     /// [`Self::stage_turn`] for a run `saved` fences: it learns the run is on
@@ -1595,19 +1701,20 @@ fn event_rows(event: &AgentEvent) -> SessionRows {
     }
 }
 
-/// The stored rows a session store reads in to start: the histories of the tasks its active
-/// history reaches, and the outputs of those tasks, of the calls the active history makes, not
-/// those its compactions retained, and of the transcript's calls that may have set the todo list,
-/// and of those that may have seen a file when the file versions its record keeps were not taken
-/// at its head and must be retraced.
-fn start_rows(session: &StoredSession) -> SessionRows {
+/// The stored rows a session store reads in to start: the outputs of the tasks its active
+/// history reaches, of the calls the active history makes, not those its compactions retained,
+/// and of the transcript's calls that may have set the todo list, and of those that may have
+/// seen a file when the file versions its record keeps were not taken at its head and must be
+/// retraced. The tasks' histories stay unread: only the edges that reach further tasks are
+/// projected from them.
+fn start_rows(session: &StoredSession, unread: &UnreadEdges) -> ProjectedRows {
     let head = resolve_history_head(
         session.messages(),
         session.meta.history_head,
         session.meta.pending_revert.is_some(),
     );
     let active = active_history_items(session.messages(), head).unwrap_or_default();
-    let tasks = ReachableTasks::of(&active, session);
+    let tasks = ReachableTasks::with_unread(&active, session, unread);
     let retrace = [&session.meta.sheet_seen, &session.meta.drawing_seen]
         .iter()
         .any(|seen| seen.head != head);
@@ -1618,14 +1725,21 @@ fn start_rows(session: &StoredSession) -> SessionRows {
             || name == BATCH_TOOL_NAME
             || (retrace && FILE_VERSION_TOOLS.contains(&name))
     }));
-    SessionRows {
-        calls: calls.into_iter().collect(),
-        streams: tasks
-            .ids
-            .into_iter()
-            .chain(tasks.versions.into_values())
-            .collect(),
+    ProjectedRows {
+        rows: SessionRows {
+            calls: calls.into_iter().collect(),
+            streams: Vec::new(),
+        },
+        projected: tasks.ids.into_iter().collect(),
     }
+}
+
+/// The spec `session` stores for task `task_id`, none for a stream that only holds a version.
+fn task_spec<'a>(session: &'a StoredSession, task_id: &str) -> Option<&'a SubagentTaskSpec> {
+    session
+        .subagent_task_specs()
+        .get(task_id)
+        .filter(|spec| !spec.is_version())
 }
 
 /// The calls of `session`'s transcript at `head` whose tool names `wanted` takes, none when
@@ -1908,7 +2022,11 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 timeouts: params.timeouts,
                 file_tracker: FileReadTracker::fresh(),
                 path_locks: PathLocks::fresh(),
-                call_ids: SessionCallIds::stored(&store.session, &store.dir),
+                call_ids: SessionCallIds::stored(
+                    &store.session,
+                    &store.dir,
+                    &store.projected_call_ids,
+                ),
                 changes,
                 prompt_slots: Arc::new(params.prompt_slots.clone()),
                 prompt_profiles: Arc::clone(&params.prompt_profiles),
@@ -3350,6 +3468,25 @@ impl TaskConversations {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, ConversationControl>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Reads in the histories of the tasks a running session opened without them, through the
+/// store that holds its record.
+#[derive(Debug)]
+struct StoredTaskHistories(Weak<Mutex<Option<SessionStore>>>);
+
+impl TaskHistorySource for StoredTaskHistories {
+    fn load(&self, task_id: &str) -> Result<(), TaskHistoryError> {
+        let closed = || TaskHistoryError::Closed {
+            task_id: task_id.to_owned(),
+        };
+        let store = self.0.upgrade().ok_or_else(closed)?;
+        let mut store = store.lock_blocking();
+        store
+            .as_mut()
+            .ok_or_else(closed)?
+            .load_task_history(task_id)
     }
 }
 
@@ -5486,7 +5623,7 @@ mod tests {
 
     use crate::types::{TodoPriority, TodoStatus};
     use crate::worktree::git::fixture::{Repository, git};
-    use crate::{GoalResult, GoalVerdict, PromptAdmission};
+    use crate::{GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError};
 
     const PERMISSION_OPTION: &str = "allow_exact";
 
@@ -6567,6 +6704,8 @@ mod tests {
         assert!(stored(&tmp), "{EMPTY_RECORD_KEPT}");
     }
 
+    const TASK_READ_AT_OPEN: &str = "opening a session must leave its tasks' histories unread";
+
     #[test]
     fn record_turn_syncs_and_reloads_subagent_history() {
         let tmp = TempDir::new().unwrap();
@@ -6590,9 +6729,39 @@ mod tests {
         assert_eq!(task_history.as_slice()[0].user_text(), Some("investigate"));
 
         drop(store);
-        let reopened = store_in(&tmp);
-        let lease = reopened.subagent_history.continue_task("task-1").unwrap();
+        let (_running, history) = running(store_in(&tmp));
+        assert!(
+            history.snapshot().records().is_empty(),
+            "{TASK_READ_AT_OPEN}"
+        );
+        assert_eq!(
+            history.continue_task("task-1").unwrap_err(),
+            SubagentHistoryError::Unloaded {
+                task_id: "task-1".into()
+            }
+        );
+        let (first, second) = smol::block_on(future::zip(
+            history.ensure("task-1"),
+            history.ensure("task-1"),
+        ));
+        first.unwrap();
+        second.unwrap();
+        let lease = history.continue_task("task-1").unwrap();
         assert_eq!(lease.history().unwrap()[0].user_text(), Some("investigate"));
+        assert_eq!(
+            history.continue_task("task-1").unwrap_err(),
+            SubagentHistoryError::AlreadyActive {
+                task_id: "task-1".into()
+            }
+        );
+    }
+
+    /// `store` as a running session holds it: its tasks' histories are read in through it.
+    fn running(store: SessionStore) -> (Arc<Mutex<Option<SessionStore>>>, SubagentHistoryStore) {
+        let history = store.subagent_history.clone();
+        let running = Arc::new(Mutex::new(Some(store)));
+        history.bind_source(Arc::new(StoredTaskHistories(Arc::downgrade(&running))));
+        (running, history)
     }
 
     #[test]
@@ -8089,6 +8258,8 @@ mod tests {
     }
 
     mod selective_open {
+        use std::collections::HashSet;
+
         use caudra_providers::{ContentBlock, HistoryItemKind, Message, Role};
         use caudra_storage::StateDir;
         use caudra_storage::id::ItemId;
@@ -8097,12 +8268,14 @@ mod tests {
         };
         use serde_json::json;
         use tempfile::TempDir;
+        use test_case::test_case;
 
         use crate::agent::History;
         use crate::headless::test_support::{
             CWD, MODEL_SPEC, load, permission_manager, session_id, store_in,
         };
-        use crate::headless::{ForkRequest, fork_session};
+        use crate::headless::{ForkRequest, Saving, SessionStore, fork_session};
+        use crate::permissions::PermissionManager;
         use crate::session::anchor::HistoryAnchor;
         use crate::tools::TASK_TOOL_NAME;
         use crate::tools::native::drawing;
@@ -8433,7 +8606,8 @@ mod tests {
 
             assert!(store.session.is_deferred_output(ARCHIVED_SHELL_CALL));
             assert!(store.session.tool_outputs().contains_key(TASK_CALL));
-            assert!(store.session.subagent_messages().contains_key(TASK_CALL));
+            assert!(store.session.is_deferred_stream(TASK_CALL));
+            assert!(store.subagent_history.deferred(TASK_CALL).is_some());
         }
 
         #[test]
@@ -8472,8 +8646,284 @@ mod tests {
             let store = store_in(&tmp);
 
             assert!(store.session.tool_outputs().contains_key(TASK_CALL));
-            assert!(store.session.subagent_messages().contains_key(TASK_CALL));
+            assert!(store.session.is_deferred_stream(TASK_CALL));
+            assert!(store.subagent_history.deferred(TASK_CALL).is_some());
             assert!(store.session.is_deferred_output(ARCHIVED_SHELL_CALL));
+        }
+
+        const NESTED_TASK: &str = "nested-task";
+        const NESTED_ASK: &str = "and the nested part";
+        const OTHER_MODEL: &str = "provider/other-model";
+        const TASKS_UNREAD: &str = "opening a session must leave the histories of its tasks unread";
+        const ITEMS_KEPT: &str = "a task whose history nothing changed must keep its stored items";
+
+        /// A record whose conversation launched task `TASK_CALL`, whose own history alone
+        /// launched `NESTED_TASK`.
+        fn task_record(tmp: &TempDir) {
+            let mut session = StoredSession::new(MODEL_SPEC, CWD);
+            session.id = session_id();
+            let launched = |ask: &str, call_id: &str| -> Vec<Message> {
+                [Message::user(ask.into())]
+                    .into_iter()
+                    .chain(call_and_result(call_id, TASK_TOOL_NAME))
+                    .collect()
+            };
+            for item in History::new(launched(ORIGINAL_ASK, TASK_CALL)).into_items() {
+                session.push_message(item);
+            }
+            session.insert_tool_output(TASK_CALL.into(), output(CALL_OUTPUT));
+            session.set_subagent_history(
+                TASK_CALL.into(),
+                History::new(launched(CONTINUED_ASK, NESTED_TASK)).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            session.set_subagent_history(
+                NESTED_TASK.into(),
+                History::new(vec![Message::user(NESTED_ASK.into())]).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+        }
+
+        fn saving(permissions: &PermissionManager) -> Saving<'_> {
+            Saving {
+                model_spec: MODEL_SPEC.into(),
+                permissions,
+            }
+        }
+
+        /// Takes the store's conversation one prompt further.
+        fn unrelated_turn(store: &mut SessionStore) {
+            let mut history = History::restored(store.session.messages().to_vec()).unwrap();
+            history.push(Message::user(LATER_ASK.into()));
+            store
+                .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+                .unwrap();
+        }
+
+        /// Task `task_id`'s conversation as `session` stores it.
+        fn restored_history(session: &StoredSession, task_id: &str) -> serde_json::Value {
+            json!(
+                History::restored(session.subagent_messages()[task_id].to_vec())
+                    .unwrap()
+                    .into_vec()
+            )
+        }
+
+        #[test]
+        fn opening_defers_every_task_it_reaches_and_reads_in_only_the_one_asked_for() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let mut store = store_in(&tmp);
+            for task_id in [TASK_CALL, NESTED_TASK] {
+                assert!(store.session.is_deferred_stream(task_id), "{TASKS_UNREAD}");
+                assert!(store.subagent_history.deferred(task_id).is_some());
+            }
+
+            store.load_task_history(NESTED_TASK).unwrap();
+
+            let snapshot = store.subagent_history.snapshot();
+            assert_eq!(snapshot.records().keys().collect::<Vec<_>>(), [NESTED_TASK]);
+            assert_eq!(
+                json!(snapshot.records()[NESTED_TASK].messages().as_ref()),
+                restored_history(&load(&tmp), NESTED_TASK)
+            );
+            assert!(
+                store.session.is_deferred_stream(TASK_CALL),
+                "{TASKS_UNREAD}"
+            );
+        }
+
+        #[test]
+        fn recovering_results_reads_in_only_the_tasks_it_recovers() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let mut store = store_in(&tmp);
+
+            let histories = store.recovery_histories(&HashSet::from([NESTED_TASK.to_owned()]));
+
+            assert_eq!(
+                histories.records().keys().collect::<Vec<_>>(),
+                [NESTED_TASK]
+            );
+            assert!(histories.deferred().contains_key(TASK_CALL));
+        }
+
+        /// A turn that retargets one unread task and continues none rewrites neither the
+        /// history it read in nor the one it left unread.
+        #[test]
+        fn a_turn_keeps_the_items_of_task_histories_it_did_not_change() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let stored = load(&tmp);
+            let mut store = store_in(&tmp);
+            store.load_task_history(NESTED_TASK).unwrap();
+            let retargeted = store
+                .subagent_history
+                .retarget(TASK_CALL, Some(OTHER_MODEL.into()), None)
+                .unwrap();
+
+            unrelated_turn(&mut store);
+            store.save().unwrap();
+
+            let saved = load(&tmp);
+            for task_id in [TASK_CALL, NESTED_TASK] {
+                assert_eq!(
+                    saved.subagent_messages()[task_id],
+                    stored.subagent_messages()[task_id],
+                    "{ITEMS_KEPT}"
+                );
+            }
+            assert_eq!(saved.subagent_task_specs()[TASK_CALL], retargeted);
+        }
+
+        #[test]
+        fn an_unrelated_turn_reads_no_task_history_in() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let mut store = store_in(&tmp);
+
+            unrelated_turn(&mut store);
+
+            for task_id in [TASK_CALL, NESTED_TASK] {
+                assert!(store.session.is_deferred_stream(task_id), "{TASKS_UNREAD}");
+            }
+        }
+
+        /// A record whose conversation's task call selected version `VERSION_CALL` of
+        /// `UNREAD_TASK`, which stores its own history beside it.
+        fn versioned_task_record(tmp: &TempDir) {
+            let mut session = StoredSession::new(MODEL_SPEC, CWD);
+            session.id = session_id();
+            let launch = [Message::user(ORIGINAL_ASK.into())]
+                .into_iter()
+                .chain(call_and_result(MAIN_CALL, TASK_TOOL_NAME))
+                .collect();
+            for item in History::new(launch).into_items() {
+                session.push_message(item);
+            }
+            let card: ToolOutput = serde_json::from_value(json!({"Tasks": [{
+                "task_id": UNREAD_TASK, "call_id": VERSION_CALL, "invocation_id": VERSION_CALL,
+                "root_call_id": MAIN_CALL, "label": UNREAD_TASK, "state": "succeeded",
+                "mode": "build", "background": true, "generation": 1, "created_at": 0,
+                "updated_at": 0
+            }]}))
+            .unwrap();
+            session.insert_tool_output(MAIN_CALL.into(), card);
+            session.set_subagent_history(
+                UNREAD_TASK.into(),
+                History::new(vec![Message::user(ORIGINAL_ASK.into())]).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            session.set_subagent_history(
+                VERSION_CALL.into(),
+                History::new(vec![Message::user(CONTINUED_ASK.into())]).into_items(),
+                Some(StoredSubagentTaskSpec::version()),
+            );
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+        }
+
+        /// A read that lands after a retarget the store has not saved yet saves the retarget
+        /// alone: every stored history keeps its items.
+        #[test_case(task_record, NESTED_TASK, None ; "own_history")]
+        #[test_case(versioned_task_record, UNREAD_TASK, Some(VERSION_CALL) ; "selected_version")]
+        fn a_task_read_in_after_an_unsaved_retarget_saves_the_retarget_alone(
+            record: fn(&TempDir),
+            task_id: &str,
+            version_id: Option<&str>,
+        ) {
+            let tmp = TempDir::new().unwrap();
+            record(&tmp);
+            let stored = load(&tmp);
+            let mut store = store_in(&tmp);
+            assert_eq!(
+                store
+                    .subagent_history
+                    .deferred(task_id)
+                    .unwrap()
+                    .version_id(),
+                version_id
+            );
+            let retargeted = store
+                .subagent_history
+                .retarget(task_id, Some(OTHER_MODEL.into()), None)
+                .unwrap();
+
+            store.load_task_history(task_id).unwrap();
+            unrelated_turn(&mut store);
+            store.save().unwrap();
+
+            let saved = load(&tmp);
+            assert_eq!(saved.subagent_task_specs()[task_id], retargeted);
+            assert_eq!(
+                saved.subagent_messages(),
+                stored.subagent_messages(),
+                "{ITEMS_KEPT}"
+            );
+        }
+
+        #[test]
+        fn a_rewind_keeps_the_histories_of_tasks_it_left_unread() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let stored = load(&tmp);
+            let mut store = store_in(&tmp);
+            let retargeted = store
+                .subagent_history
+                .retarget(TASK_CALL, Some(OTHER_MODEL.into()), None)
+                .unwrap();
+            let permissions = permission_manager();
+
+            smol::block_on(store.restore(History::default(), 0, None, saving(&permissions)))
+                .unwrap();
+
+            assert!(
+                store.session.is_deferred_stream(NESTED_TASK),
+                "{TASKS_UNREAD}"
+            );
+            let saved = load(&tmp);
+            for task_id in [TASK_CALL, NESTED_TASK] {
+                assert_eq!(
+                    saved.subagent_messages()[task_id],
+                    stored.subagent_messages()[task_id],
+                    "{ITEMS_KEPT}"
+                );
+            }
+            assert_eq!(saved.subagent_task_specs()[TASK_CALL], retargeted);
+        }
+
+        #[test]
+        fn a_fork_carries_the_task_histories_the_open_left_unread() {
+            let tmp = TempDir::new().unwrap();
+            task_record(&tmp);
+            let stored = load(&tmp);
+            let store = store_in(&tmp);
+
+            let fork = fork_session(
+                &StateDir::from_path(tmp.path().to_path_buf()),
+                store.session.clone(),
+                ForkRequest {
+                    at: None,
+                    into: None,
+                    permission_mode: PermissionMode::Ask,
+                    running: None,
+                    mode: None,
+                    keeps_item_ids: true,
+                },
+            )
+            .unwrap()
+            .session;
+
+            for task_id in [TASK_CALL, NESTED_TASK] {
+                assert_eq!(
+                    restored_history(&fork, task_id),
+                    restored_history(&stored, task_id)
+                );
+            }
         }
     }
 }

@@ -53,7 +53,7 @@ use rusqlite::{
     Transaction, TransactionBehavior, named_params, params, params_from_iter,
 };
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -757,10 +757,11 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    Deferred, ListingKey, Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session,
-    SessionArrangement, SessionError, SessionListing, SessionLocation, SessionMeta,
-    SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary, StoredSubagent,
-    StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
+    Deferred, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
+    SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
+    SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
+    StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
+    StoredToolUsage, next_epoch,
 };
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
@@ -5184,6 +5185,29 @@ impl SessionDatabase {
         })
     }
 
+    /// [`SessionDatabase::load_selective_for_session`] that can also decode
+    /// unread streams as `P`, a projection that may read only part of an item,
+    /// collected per stream into `E`. Each ask of `wanted` sees the streams
+    /// projected so far; the load answers them with the session they stay
+    /// unread in.
+    pub fn load_projecting_for_session<M, U, T, P, E>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+    ) -> Result<Projected<M, U, T, E>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+        P: DeserializeOwned + Send,
+        E: FromIterator<P>,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            projecting_on(transaction, id, eager_load_limit(), &wanted)
+        })
+    }
+
     /// Reads in the outputs of the calls `rows` names, and of the calls
     /// nested in them, and the histories of its streams, where `session`
     /// holds them unread. What the next save writes does not change.
@@ -6728,6 +6752,34 @@ where
     U: DeserializeOwned + Default + Send,
     T: DeserializeOwned + Send,
 {
+    projecting_on::<M, U, T, IgnoredAny, Vec<IgnoredAny>>(connection, id, limit, |session, _| {
+        ProjectedRows {
+            rows: wanted(session),
+            projected: Vec::new(),
+        }
+    })
+    .map(|(session, cursor, _)| (session, cursor))
+}
+
+/// A session a projecting load read, its cursor, and the projections of the streams it left
+/// unread.
+type Projected<M, U, T, E> = (Session<M, U, T>, SessionCursor, HashMap<String, E>);
+
+/// [`selective_on`] that also decodes the unread streams `wanted` projects,
+/// each once, asking again until it names nothing left to read or project.
+fn projecting_on<M, U, T, P, E>(
+    connection: &Connection,
+    id: SessionId,
+    limit: usize,
+    wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+) -> Result<Projected<M, U, T, E>, SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+    P: DeserializeOwned + Send,
+    E: FromIterator<P>,
+{
     let Hydrated {
         mut session,
         write_version,
@@ -6736,9 +6788,26 @@ where
         stored_task_specs,
         ..
     } = hydrate_on(connection, id, Hydration::Deferred { limit })?;
+    let mut projections = HashMap::new();
     loop {
-        let rows = wanted(&session);
-        if !hydrate_rows_on(connection, &mut session, &rows)? {
+        let ProjectedRows { rows, projected } = wanted(&session, &projections);
+        let read = hydrate_rows_on(connection, &mut session, &rows)?;
+        let projected: Vec<String> = projected
+            .into_iter()
+            .filter(|stream| {
+                session.deferred.streams.contains_key(stream) && !projections.contains_key(stream)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let projecting = !projected.is_empty();
+        for (stream, items) in query_stream_histories::<P>(connection, session.id, &projected)? {
+            if session.deferred.streams.get(&stream) != Some(&items.len()) {
+                return Err(SessionError::StaleUnreadRows { id: session.id });
+            }
+            projections.insert(stream, items.into_iter().collect());
+        }
+        if !read && !projecting {
             break;
         }
     }
@@ -6753,7 +6822,7 @@ where
     cursor
         .saved_tool_ids
         .extend(session.unreadable_tool_outputs.iter().cloned());
-    Ok((session, cursor))
+    Ok((session, cursor, projections))
 }
 
 /// The ids in `unread` of `call` and of the calls nested in it.
@@ -22359,7 +22428,7 @@ CREATE TABLE subagents (
     }
 
     mod selective {
-        use std::collections::BTreeSet;
+        use std::collections::{BTreeSet, HashMap};
         use std::sync::atomic::Ordering;
 
         use rusqlite::params;
@@ -22373,7 +22442,8 @@ CREATE TABLE subagents (
         use crate::id::SessionId;
         use crate::sessions::database::{RewriteTargets, SessionCursor, id_from_bytes};
         use crate::sessions::{
-            SessionDatabase, SessionError, SessionOpenRetry, SessionRows, ToolOutcome,
+            ProjectedRows, SessionDatabase, SessionError, SessionOpenRetry, SessionRows,
+            ToolOutcome,
         };
 
         const KEPT_CALL: &str = "kept";
@@ -22691,6 +22761,43 @@ CREATE TABLE subagents (
                 session.subagent_task_specs.get(UNREAD_STREAM),
                 Some(&task_spec(SPEC_MODEL))
             );
+        }
+
+        #[test]
+        fn a_projecting_load_decodes_unread_streams_and_leaves_them_unread() {
+            const PROJECTED_UNREAD: &str = "a projected stream must stay unread";
+            let (_temp, database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let retry = SessionOpenRetry::new(id, &|_| unreachable!(), &|| false);
+
+            let (session, _, projections): (TestSession, _, HashMap<String, Vec<TestMessage>>) =
+                database
+                    .load_projecting_for_session::<_, _, _, TestMessage, _>(
+                        id,
+                        &retry,
+                        |_, projected: &HashMap<String, Vec<TestMessage>>| ProjectedRows {
+                            rows: SessionRows {
+                                calls: projected
+                                    .get(UNREAD_STREAM)
+                                    .map(|_| vec![UNREAD_CALL.to_owned()])
+                                    .unwrap_or_default(),
+                                streams: Vec::new(),
+                            },
+                            projected: vec![UNREAD_STREAM.into(), KEPT_STREAM.into()],
+                        },
+                    )
+                    .unwrap();
+
+            assert_eq!(
+                projections[UNREAD_STREAM],
+                messages(&["unread-1", "unread-2"])
+            );
+            assert_eq!(projections[KEPT_STREAM], messages(&["kept-1"]));
+            assert!(
+                session.is_deferred_stream(UNREAD_STREAM),
+                "{PROJECTED_UNREAD}"
+            );
+            assert!(!session.is_deferred_output(UNREAD_CALL));
         }
 
         #[test_case(Change::Nothing ; "unchanged")]

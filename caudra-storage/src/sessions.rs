@@ -985,6 +985,15 @@ pub struct SessionRows {
     pub streams: Vec<String>,
 }
 
+/// What one ask of a projecting load names: the rows it reads in, and the unread
+/// streams whose items it only decodes as a projection, which the next ask sees.
+/// A projected stream stays unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectedRows {
+    pub rows: SessionRows,
+    pub projected: Vec<String>,
+}
+
 /// Removing a tool output or stream stamps it too: one re-added under the same
 /// id is a replacement, not an append.
 #[derive(Debug, Clone, Default)]

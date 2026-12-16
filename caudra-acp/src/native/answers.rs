@@ -851,6 +851,7 @@ mod tests {
                             version_id: Some(DETAIL.into()),
                         },
                     )]),
+                    deferred: BTreeMap::new(),
                 },
             },
             WireQueryAnswer::RequestPrefix {

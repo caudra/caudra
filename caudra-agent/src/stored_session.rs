@@ -3,12 +3,13 @@ use caudra_storage::StateDir;
 use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
-    Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
-    SessionOpenRetry, SessionRows,
+    ProjectedRows, Session, SessionActivity, SessionCursor, SessionDatabase, SessionError,
+    SessionOpenEvent, SessionOpenRetry,
 };
 
 use crate::ToolOutput;
 use crate::efficiency::{self, TurnMeter, TurnOwner, done_end, subagent_end};
+use crate::session_fork::{EdgeItem, UnreadEdges};
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
@@ -331,16 +332,18 @@ fn read_stored_session_with_cursor(
 }
 
 /// [`open_stored_session_with_cursor`] reading in only the tool outputs and
-/// subagent histories `wanted` names, asked again after each read. The rest
+/// subagent histories `wanted` names, and reading only the reachability edges
+/// of the unread streams it projects, asked again after each read. The rest
 /// stays stored: saves keep it, and [`SessionDatabase::hydrate`] reads it in.
-pub fn open_stored_session_selective_with_cursor(
+pub(crate) fn open_stored_session_selective_with_cursor(
     id: SessionId,
     storage: &StateDir,
-    wanted: impl Fn(&StoredSession) -> SessionRows,
-) -> Result<(StoredSession, SessionCursor), SessionError> {
+    wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
+) -> Result<(StoredSession, SessionCursor, UnreadEdges), SessionError> {
     let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
     let database = SessionDatabase::open_for_session(storage, &retry)?;
-    let loaded = database.load_selective_for_session(id, &retry, wanted)?;
+    let loaded =
+        database.load_projecting_for_session::<_, _, _, EdgeItem, _>(id, &retry, wanted)?;
     database.mark_opened_for_session(id, &retry)?;
     Ok(loaded)
 }

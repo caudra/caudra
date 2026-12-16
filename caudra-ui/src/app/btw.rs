@@ -1896,13 +1896,59 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use caudra_agent::SubagentHistoryStore;
+    use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
+    use caudra_agent::session::query::{QueryAnswer, Revisioned};
+    use caudra_providers::Message;
     use test_case::test_case;
 
     use super::*;
+    use crate::app::tests::test_app;
     use crate::components::test_model;
 
     const CONTEXT_USED: u32 = 143_500;
     const CONTEXT_WINDOW: u32 = 372_000;
+    const TASK: &str = "task-1";
+    const TASK_PROMPT: &str = "Map the session store.";
+    /// Reading a task's history in changes nothing a save writes, so the runtime
+    /// answers at the revision it answered before.
+    const UNCHANGED_REVISION: u64 = 4;
+    const NOT_ASKED: &str = "the tab never asked its runtime";
+
+    #[test]
+    fn a_remote_task_history_read_in_since_the_last_answer_gives_its_mark() {
+        let mut app = test_app();
+        app.subagent_history = None;
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
+        app.session_runtime = Some(Arc::new(control));
+        let read_in = Arc::new(vec![Message::user(TASK_PROMPT.into())]);
+        let answers = [
+            (
+                SubagentHistoryStore::default(),
+                Err(TASK_HISTORY_UNAVAILABLE.to_owned()),
+            ),
+            (
+                SubagentHistoryStore::seeded(HashMap::from([(TASK.into(), Arc::clone(&read_in))])),
+                Ok(ConversationMark::kept(read_in.len())),
+            ),
+        ];
+        for (store, mark) in answers {
+            app.follow_session(SessionQuery::SubagentHistory);
+            let Ok(SessionRequest::Command(SessionCommand::Query { reply, .. })) =
+                requests.try_recv()
+            else {
+                panic!("{NOT_ASKED}");
+            };
+            reply.send(Ok(Revisioned {
+                revision: UNCHANGED_REVISION,
+                value: QueryAnswer::SubagentHistory(store.snapshot()),
+            }));
+            for landing in app.take_pending_answers() {
+                smol::block_on(landing)(&mut app);
+            }
+            assert_eq!(app.btw_mark(Some(TASK)), mark);
+        }
+    }
 
     fn fork(context: Option<(u32, u32)>) -> ForkPoint {
         ForkPoint {
