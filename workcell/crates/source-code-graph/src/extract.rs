@@ -478,7 +478,10 @@ pub fn extract_from_tree<'tree>(
         }
     }
 
-    let definitions = dedup(definitions);
+    let mut definitions = dedup(definitions);
+    if language != Language::Rust {
+        adopt_enclosing_owners(&mut definitions);
+    }
     attribute(&definitions, &mut references);
     facts.definitions = definitions
         .into_iter()
@@ -613,6 +616,32 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
 
     merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_span.start));
     merged
+}
+
+/// Gives a definition without an owner the class or interface whose body directly holds it.
+///
+/// Rust's query captures the `impl` type, which no span can recover. Elsewhere a member sits inside
+/// its type's span, so the innermost enclosing definition names the owner when it is a type. One
+/// nested in a function belongs to the function, not to the type around it, and gets none.
+fn adopt_enclosing_owners(definitions: &mut [(RawDefinition, ByteSpan)]) {
+    let mut open: Vec<usize> = Vec::new();
+    for index in 0..definitions.len() {
+        let span = definitions[index].0.span;
+        open.retain(|&outer| {
+            let outer = definitions[outer].0.span;
+            outer.start <= span.start && span.end <= outer.end && outer != span
+        });
+        if definitions[index].0.owner.is_none()
+            && let Some(&outer) = open.last()
+            && matches!(
+                definitions[outer].0.kind,
+                SymbolKind::Class | SymbolKind::Interface
+            )
+        {
+            definitions[index].0.owner = Some(definitions[outer].0.name.clone());
+        }
+        open.push(index);
+    }
 }
 
 /// Assigns each reference the innermost definition whose span contains it.
@@ -1661,6 +1690,29 @@ fn branchy(value: u32) -> u32 {
     #[test_case("fn a() {}", None ; "a free function")]
     fn a_rust_definition_records_the_type_that_owns_it(source: &str, owner: Option<&str>) {
         let facts = facts(source, Language::Rust);
+        let definition = facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == "a")
+            .expect("a");
+        assert_eq!(definition.owner.as_deref(), owner);
+    }
+
+    #[test_case("class Foo { a() {} }", Language::TypeScript, Some("Foo") ; "a typescript method")]
+    #[test_case("interface Shape { a(): void; }", Language::TypeScript, Some("Shape") ; "a typescript interface member")]
+    #[test_case("function f() { function a() {} }", Language::TypeScript, None ; "a typescript local function")]
+    #[test_case("class Foo:\n    def a(self):\n        pass\n", Language::Python, Some("Foo") ; "a python method")]
+    #[test_case("class Foo:\n    def m(self):\n        def a():\n            pass\n", Language::Python, None ; "a python function inside a method")]
+    #[test_case("def a():\n    pass\n", Language::Python, None ; "a python function")]
+    #[test_case("package p\nfunc (s *Store) a() {}\n", Language::Go, Some("Store") ; "a go pointer receiver")]
+    #[test_case("package p\nfunc (s Store[T]) a() {}\n", Language::Go, Some("Store") ; "a go generic receiver")]
+    #[test_case("package p\nfunc a() {}\n", Language::Go, None ; "a go function")]
+    fn a_member_records_the_type_that_holds_it(
+        source: &str,
+        language: Language,
+        owner: Option<&str>,
+    ) {
+        let facts = facts(source, language);
         let definition = facts
             .definitions
             .iter()

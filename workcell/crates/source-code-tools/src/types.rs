@@ -128,6 +128,9 @@ fn is_zero(value: &usize) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct RankedSymbol {
     pub name: String,
+    /// The class, interface, trait or `impl` type the definition belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub kind: String,
     pub path: String,
     pub line_start: usize,

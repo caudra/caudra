@@ -12,8 +12,8 @@ use std::{
 };
 
 use workcell_source_code_graph::{
-    CallSite, Facts, FactsCache, Graph, LexicalIndex, NodeId, Ranking, SymbolKind, Teleport,
-    ingest_cached, pagerank, proven_reaching, reaching_hops, resolve, retrieve,
+    CallSite, Definition, Facts, FactsCache, Graph, LexicalIndex, NodeId, Ranking, SymbolKind,
+    Teleport, ingest_cached, pagerank, proven_reaching, reaching_hops, resolve, retrieve,
 };
 
 use crate::{
@@ -36,6 +36,9 @@ const BYTES_PER_TOKEN: usize = 4;
 /// Call sites listed on one row. Past this the row says how many more there are, so a symbol called
 /// from one loop body a hundred times does not crowd out every other caller.
 const MAX_SITES_PER_ROW: usize = 16;
+const OWNER_SEPARATOR: &str = "::";
+/// `Owner.name`, the member spelling of languages other than Rust.
+const MEMBER_SEPARATOR: char = '.';
 
 /// A calibrated token estimate for a byte count.
 #[must_use]
@@ -200,6 +203,7 @@ impl SourceCodeGraph {
         let definition = self.facts.definition(node)?;
         Some(RankedSymbol {
             name: definition.name.clone(),
+            owner: definition.owner.clone(),
             kind: kind_name(definition.kind).to_owned(),
             path: self.facts.path_of(node).unwrap_or_default().to_owned(),
             line_start: definition.lines.start,
@@ -231,8 +235,9 @@ impl SourceCodeGraph {
 
     /// Resolves a selector to every definition it names.
     ///
-    /// A selector may be a bare name or `path::name`, where `path` is any suffix of the defining
-    /// file's path. Matching every definition rather than picking one is deliberate: two symbols
+    /// A selector may be a bare name, `Owner::name` or `Owner.name` for a member of a type, or
+    /// `path::name`, where `path` is any suffix of the defining file's path. An owner is tried
+    /// before a path. Matching every definition rather than picking one is deliberate: two symbols
     /// can legitimately share a name, and choosing between them silently would answer a question
     /// about one while the caller was asking about the other.
     pub fn select(
@@ -240,24 +245,56 @@ impl SourceCodeGraph {
         selector: &str,
         limits: &SourceCodeGraphLimits,
     ) -> Result<Vec<NodeId>, SelectorRefusal> {
-        let (path_hint, name) = split_selector(selector);
-        let matched: Vec<NodeId> = self
-            .facts
-            .definitions
-            .iter()
-            .filter(|definition| definition.name == name)
-            .filter(|definition| {
-                path_hint.is_none_or(|hint| {
-                    self.facts
-                        .path_of(definition.node)
-                        .is_some_and(|path| path_matches(path, hint))
-                })
-            })
-            .map(|definition| definition.node)
-            .collect();
-
+        let (hint, name) = split_selector(selector);
+        let named = |name: &str| -> Vec<&Definition> {
+            self.facts
+                .definitions
+                .iter()
+                .filter(|definition| definition.name == name)
+                .collect()
+        };
+        let owned_by = |candidates: &[&Definition], hint: &str| -> Vec<NodeId> {
+            let owner = hint.rsplit(OWNER_SEPARATOR).next().unwrap_or(hint);
+            candidates
+                .iter()
+                .filter(|definition| definition.owner.as_deref() == Some(owner))
+                .map(|definition| definition.node)
+                .collect()
+        };
+        let candidates = named(name);
+        let matched: Vec<NodeId> = match hint {
+            None => candidates
+                .iter()
+                .map(|definition| definition.node)
+                .collect(),
+            Some(hint) => {
+                let owned = owned_by(&candidates, hint);
+                if owned.is_empty() {
+                    candidates
+                        .iter()
+                        .filter(|definition| {
+                            self.facts
+                                .path_of(definition.node)
+                                .is_some_and(|path| path_matches(path, hint))
+                        })
+                        .map(|definition| definition.node)
+                        .collect()
+                } else {
+                    owned
+                }
+            }
+        };
         if !matched.is_empty() {
             return Ok(matched);
+        }
+        if hint.is_none()
+            && let Some((owner, member)) = selector.rsplit_once(MEMBER_SEPARATOR)
+            && !owner.is_empty()
+        {
+            let owned = owned_by(&named(member), owner);
+            if !owned.is_empty() {
+                return Ok(owned);
+            }
         }
         Err(SelectorRefusal::new(
             selector.to_owned(),

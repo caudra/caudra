@@ -35,8 +35,12 @@ const TREE: &[(&str, &str)] = &[
 ];
 
 async fn group() -> (TempDir, SourceCodeGraphToolGroup) {
+    group_of(TREE).await
+}
+
+async fn group_of(files: &[(&str, &str)]) -> (TempDir, SourceCodeGraphToolGroup) {
     let directory = TempDir::new().expect("temp dir");
-    for (path, contents) in TREE {
+    for (path, contents) in files {
         let full = directory.path().join(path);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).expect("mkdir");
@@ -512,6 +516,37 @@ async fn a_qualified_selector_picks_between_same_named_definitions() {
     .expect("resolved");
     assert_eq!(one.matched.len(), 1);
     assert_eq!(one.matched[0].path, "src/beta.rs");
+}
+
+#[test_case::test_case("Store::save", "src/store.ts" ; "an owner path in a typescript file")]
+#[test_case::test_case("Store.save", "src/store.ts" ; "an owner member in a typescript file")]
+#[test_case::test_case("Shelf::save", "src/shelf.rs" ; "an owner path in a rust file")]
+#[tokio::test]
+async fn an_owner_selector_picks_that_types_member(selector: &str, path: &str) {
+    let (_directory, group) = group_of(&[
+        ("src/store.ts", "export class Store { save() {} }\n"),
+        ("src/cache.ts", "export class Cache { save() {} }\n"),
+        (
+            "src/shelf.rs",
+            "pub struct Shelf;\nimpl Shelf { pub fn save(&self) {} }\n",
+        ),
+    ])
+    .await;
+
+    let selected = refs(&group, refs_input(selector, Direction::Callers, None))
+        .await
+        .expect("resolved");
+    assert_eq!(selected.matched.len(), 1, "{selector}");
+    assert_eq!(selected.matched[0].path, path);
+}
+
+#[tokio::test]
+async fn a_member_row_names_its_owner() {
+    let (_directory, group) =
+        group_of(&[("src/store.ts", "export class Store { save() {} }\n")]).await;
+    let output = context(&group, context_input("save", None, None)).await;
+    assert_eq!(output.results[0].owner.as_deref(), Some("Store"));
+    assert!(output.model_text().contains("Store::save method"));
 }
 
 #[tokio::test]

@@ -19,6 +19,9 @@ use crate::types::{
     SourceCodeRefsOutput,
 };
 
+/// Joins an owner to a member's name in a row, in the spelling `source_code_refs` accepts back.
+const OWNER_SEPARATOR: &str = "::";
+
 /// Renders the content block for a tool result.
 pub trait ModelText {
     fn model_text(&self) -> Cow<'_, str>;
@@ -70,11 +73,16 @@ fn footer(summary: &GraphSummary) -> String {
     format!("[{}]", parts.join("; "))
 }
 
-/// `name  kind  path:start-end  callers/calls`, one per line.
+/// `Owner::name  kind  path:start-end  callers/calls`, one per line.
 fn symbol_line(symbol: &RankedSymbol) -> String {
     let test = if symbol.test_scope { " [test]" } else { "" };
+    let owner = symbol
+        .owner
+        .as_deref()
+        .map(|owner| format!("{owner}{OWNER_SEPARATOR}"))
+        .unwrap_or_default();
     format!(
-        "{} {} {}:{}-{} in={} out={}{}",
+        "{owner}{} {} {}:{}-{} in={} out={}{}",
         symbol.name,
         symbol.kind,
         symbol.path,
@@ -262,6 +270,7 @@ mod tests {
     fn symbol(name: &str) -> RankedSymbol {
         RankedSymbol {
             name: name.to_owned(),
+            owner: None,
             kind: "function".to_owned(),
             path: "src/a.rs".to_owned(),
             line_start: 1,
