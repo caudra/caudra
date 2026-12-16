@@ -11296,6 +11296,8 @@ mod tests {
             let handle = session.spawn().await;
             handle.queue.prompt(prompt(PROMPT)).unwrap();
             within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (_unanswered, held_responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(held_responses);
             let store = handle.store.upgrade().unwrap();
 
             let reading = store.lock().await;
