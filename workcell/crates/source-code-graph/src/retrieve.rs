@@ -9,7 +9,7 @@
 //! matches still rank, confidently — which is why [`Confidence`] measures ranking separation and
 //! says so, rather than implying the head is what you meant.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
     model::{Facts, NodeId},
@@ -40,6 +40,26 @@ const LIFT_MAX_NAMES: usize = 2;
 const CALL_SUFFIX: &str = "()";
 const PATH_SEPARATOR: &str = "::";
 const BACKTICK: char = '`';
+/// English function words. They carry no location, yet doc comments recite them, so left in they
+/// hand the prose lane to whatever is most documented.
+const STOPWORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been",
+    "before", "but", "by", "can", "could", "do", "does", "doesn", "don", "for", "from", "has",
+    "have", "how", "i", "if", "in", "into", "is", "isn", "it", "its", "just", "me", "my", "not",
+    "now", "of", "on", "only", "or", "our", "so", "some", "such", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "to", "too", "us", "was", "we",
+    "were", "what", "when", "where", "which", "while", "who", "why", "will", "with", "would",
+    "you", "your",
+];
+/// Shortest stem a suffix rule may leave. Shorter ones match unrelated words.
+const MIN_STEM_LENGTH: usize = 3;
+/// Shortest task the template pass touches. Anything shorter is a phrase, not a pasted issue.
+const MIN_TEMPLATE_TASK_BYTES: usize = 200;
+/// Shortest remainder the template pass may return; below it the original task is kept.
+const MIN_TEMPLATE_KEPT_BYTES: usize = 12;
+const COMMENT_OPEN: &str = "<!--";
+const COMMENT_CLOSE: &str = "-->";
+const TASK_LIST_ITEMS: &[&str] = &["- [ ]", "- [x]", "- [X]", "* [ ]", "* [x]", "* [X]"];
 
 /// Which lane the query-shape router chose, and why.
 ///
@@ -250,27 +270,53 @@ impl Bm25 {
         }
     }
 
+    /// The postings of one query term, its spellings merged: a document holding several of them
+    /// counts once, with their frequencies summed.
+    fn merged(&self, spellings: &[String]) -> Vec<(u32, u32)> {
+        let mut lists = spellings
+            .iter()
+            .filter_map(|spelling| self.postings.get(spelling));
+        let Some(first) = lists.next() else {
+            return Vec::new();
+        };
+        let mut merged = first.clone();
+        for list in lists {
+            merged.extend_from_slice(list);
+            merged.sort_unstable_by_key(|&(document, _)| document);
+            merged.dedup_by(|later, earlier| {
+                let same = later.0 == earlier.0;
+                if same {
+                    earlier.1 += later.1;
+                }
+                same
+            });
+        }
+        merged
+    }
+
     /// Every document's score for `query`, parallel to the definition table. Terms add in query
-    /// order, a repeated term once per repetition.
+    /// order, a repeated term once per repetition. Each term lists its spellings, and they score as
+    /// one term with one document frequency.
     #[expect(
         clippy::cast_precision_loss,
         reason = "corpus and term counts are bounded by the ingest ceiling, far inside f64"
     )]
-    fn scores(&self, query: &[String]) -> Vec<f64> {
+    fn scores(&self, query: &[Vec<String>]) -> Vec<f64> {
         let mut scores = vec![0.0; self.document_count];
         if self.average_length <= 0.0 {
             return scores;
         }
         let total = self.document_count as f64;
-        for term in query {
-            let Some(list) = self.postings.get(term) else {
+        for spellings in query {
+            let list = self.merged(spellings);
+            if list.is_empty() {
                 continue;
-            };
+            }
             let document_frequency = list.len() as f64;
             // Robertson/Sparck-Jones IDF with the +0.5 smoothing, so a term present in most
             // documents contributes near zero rather than a negative score.
             let idf = ((total - document_frequency + 0.5) / (document_frequency + 0.5) + 1.0).ln();
-            for &(document, frequency) in list {
+            for &(document, frequency) in &list {
                 let document = document as usize;
                 let length = self.lengths[document] as f64;
                 let frequency = f64::from(frequency);
@@ -327,8 +373,9 @@ pub fn retrieve(
     task: &str,
     limit: usize,
 ) -> Retrieval {
+    let task = &strip_template(task);
     let shape = route(task);
-    let query: Vec<String> = subtokens(task);
+    let query = query_terms(task);
     let name_scores = index.names.scores(&query);
     let prose_scores = index.prose.scores(&query);
 
@@ -378,6 +425,110 @@ pub fn retrieve(
         margin_percent,
         total_matched,
     }
+}
+
+/// The task without an issue form's scaffolding: closed `<!-- -->` comments and task-list lines.
+///
+/// A pasted issue can spend most of its bytes on the tracker's form, and a repository's own issue
+/// templates are written in that vocabulary, so left in, the form outranks the problem. Short tasks
+/// pass through untouched, and so does a task the pass would leave nearly empty.
+fn strip_template(task: &str) -> Cow<'_, str> {
+    if task.len() < MIN_TEMPLATE_TASK_BYTES {
+        return Cow::Borrowed(task);
+    }
+    let mut uncommented = String::with_capacity(task.len());
+    let mut rest = task;
+    while let Some(open) = rest.find(COMMENT_OPEN) {
+        let Some(close) = rest[open..].find(COMMENT_CLOSE) else {
+            break;
+        };
+        uncommented.push_str(&rest[..open]);
+        rest = &rest[open + close + COMMENT_CLOSE.len()..];
+    }
+    uncommented.push_str(rest);
+    let lines: Vec<&str> = uncommented.lines().collect();
+    let kept: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| {
+            let line = line.trim_start();
+            !TASK_LIST_ITEMS.iter().any(|item| line.starts_with(item))
+        })
+        .collect();
+    let dropped = uncommented.len() < task.len() || kept.len() < lines.len();
+    let stripped = kept.join("\n");
+    if !dropped || stripped.trim().len() < MIN_TEMPLATE_KEPT_BYTES {
+        return Cow::Borrowed(task);
+    }
+    Cow::Owned(stripped)
+}
+
+/// The task's query terms, each with the spellings it matches.
+///
+/// Stopwords drop unless nothing else is left. Each term also matches its light-stem variants, so
+/// "splits" finds `split_chunks` and "caching" finds `cache`.
+fn query_terms(task: &str) -> Vec<Vec<String>> {
+    let tokens = subtokens(task);
+    let content: Vec<&String> = tokens
+        .iter()
+        .filter(|token| !STOPWORDS.contains(&token.as_str()))
+        .collect();
+    let kept = if content.is_empty() {
+        tokens.iter().collect()
+    } else {
+        content
+    };
+    kept.into_iter()
+        .map(|token| {
+            let mut spellings = vec![token.clone()];
+            for variant in stem_variants(token) {
+                if variant.len() >= MIN_STEM_LENGTH && !spellings.contains(&variant) {
+                    spellings.push(variant);
+                }
+            }
+            spellings
+        })
+        .collect()
+}
+
+/// Plural and participle suffixes cut back to the stem a compound name would carry.
+fn stem_variants(term: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    if !term.is_ascii() {
+        return variants;
+    }
+    let bytes = term.as_bytes();
+    let length = bytes.len();
+    let is_consonant = |byte: u8| byte.is_ascii_lowercase() && !b"aeiou".contains(&byte);
+    let doubled_before = |suffix: usize| {
+        bytes[length - suffix - 1] == bytes[length - suffix - 2]
+            && is_consonant(bytes[length - suffix - 1])
+    };
+    let cut = |suffix: usize| term[..length - suffix].to_owned();
+    if term.ends_with('s') && !term.ends_with("ss") && length >= 4 {
+        variants.push(cut(1));
+    }
+    if term.ends_with("ies") && length >= 5 {
+        variants.push(format!("{}y", &term[..length - 3]));
+    }
+    if term.ends_with("es") && length >= 5 {
+        variants.push(cut(2));
+    }
+    if term.ends_with("ed") && length >= 5 {
+        variants.push(cut(1));
+        variants.push(cut(2));
+        if length >= 6 && doubled_before(2) {
+            variants.push(cut(3));
+        }
+    }
+    if term.ends_with("ing") && length >= 6 {
+        variants.push(cut(3));
+        variants.push(format!("{}e", &term[..length - 3]));
+        if length >= 7 && doubled_before(3) {
+            variants.push(cut(4));
+        }
+    }
+    variants
 }
 
 /// Whether the task text names this path, its file stem, or one of its directories.
@@ -955,6 +1106,67 @@ mod tests {
         assert_eq!(
             fused.iter().map(|scored| scored.node).collect::<Vec<_>>(),
             order
+        );
+    }
+
+    #[test_case("splits", "split" ; "a plural")]
+    #[test_case("entries", "entry" ; "an ies plural")]
+    #[test_case("classes", "class" ; "an es plural")]
+    #[test_case("resolved", "resolve" ; "a participle on e")]
+    #[test_case("flagged", "flag" ; "a doubled consonant before ed")]
+    #[test_case("caching", "cache" ; "a gerund on e")]
+    #[test_case("running", "run" ; "a doubled consonant before ing")]
+    fn a_suffixed_term_also_matches_its_stem(term: &str, stem: &str) {
+        assert!(stem_variants(term).iter().any(|variant| variant == stem));
+    }
+
+    #[test_case("class" ; "a double s")]
+    #[test_case("bus" ; "too short")]
+    #[test_case("größes" ; "not ascii")]
+    fn a_term_without_a_suffix_rule_has_no_variants(term: &str) {
+        assert!(stem_variants(term).is_empty());
+    }
+
+    #[test_case("where do we invalidate the cache", &["invalidate", "cache"] ; "stopwords drop")]
+    #[test_case("the", &["the"] ; "a task of only stopwords keeps them")]
+    fn a_query_keeps_its_content_words(task: &str, expected: &[&str]) {
+        let firsts: Vec<String> = query_terms(task)
+            .into_iter()
+            .map(|spellings| spellings[0].clone())
+            .collect();
+        assert_eq!(firsts, expected);
+    }
+
+    #[test]
+    fn an_issue_form_is_stripped_from_a_long_task() {
+        let task = format!(
+            "Crash when parsing nested headers\n<!-- {} -->\n- [x] I searched existing issues\n\
+             The parser panics on a nested header.",
+            "Please describe the problem in detail. ".repeat(6)
+        );
+        assert_eq!(
+            strip_template(&task),
+            "Crash when parsing nested headers\n\n\
+             The parser panics on a nested header."
+        );
+    }
+
+    #[test_case("- [x] fix the parser" ; "a short task")]
+    #[test_case("<!-- unterminated comment that runs on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on" ; "an unterminated comment")]
+    fn a_task_without_a_form_to_strip_passes_through(task: &str) {
+        assert!(matches!(strip_template(task), Cow::Borrowed(kept) if kept == task));
+    }
+
+    #[test]
+    fn a_plural_in_the_task_finds_the_singular_name() {
+        let (facts, ranking) = corpus(&[(
+            "src/chunks.rs",
+            "fn split_chunk() {}\nfn render_page() {}\nfn parse_header() {}",
+        )]);
+        let retrieval = retrieve(&facts, &ranking, "why do the splits fail", 5);
+        assert_eq!(
+            names(&facts, &retrieval).first().map(String::as_str),
+            Some("split_chunk")
         );
     }
 
