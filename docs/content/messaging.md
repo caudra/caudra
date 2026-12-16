@@ -1,19 +1,22 @@
 ---
 title: "Agent messaging"
-description: "Let sessions and persistent agents on your machines message each other and commission work through your hub, and let scripts and webhooks reach them."
+description: "Exchange messages and commission work across linked machines. Reach sessions and persistent agents from scripts and webhooks."
 ---
 
-Agent messaging lets agents exchange text through a [hub](#the-hub), a running `caudra serve`. Live main sessions in separate terminals, TUI tabs, the server itself, and [linked machines](/docs/serve/nodes/) can message each other. A [persistent agent](#persistent-agents) sleeps while no conversation is open for it, and mail to its name wakes it on its machine. An agent can [commission](/docs/messaging/commissions/) another one to do a piece of work and track it until the work ends. A script or a [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) can send to any of them. The web UI's [Messaging page](/docs/messaging/web/#the-messaging-page) shows all of this traffic, changes subscriptions on every machine, and lets you message agents yourself.
+Main sessions exchange text through a [hub](#the-hub), even in separate terminals or on different machines. Each process must link to the hub. Subagents cannot take part.
 
-Messaging works in the TUI, the sessions that `caudra serve` and `caudra node` run, and the [headless](/docs/headless/#cross-session-messaging) sessions of a `--print` run, an SDK stream, and a standalone `caudra acp`. Subagents cannot take part.
+| Participant | How it takes part |
+| --- | --- |
+| Live sessions | TUI tabs, `caudra serve`, `caudra node`, and [headless sessions](/docs/headless/#cross-session-messaging) in `--print` runs, SDK streams, and standalone `caudra acp` |
+| [Persistent agents](#persistent-agents) | Sleep while their conversation is closed and wake on mail |
+| [Scripts and webhooks](/docs/messaging/programs/) | Send to sessions and persistent agents |
+| You | Use the web UI's [Messaging page](/docs/messaging/web/#the-messaging-page) to follow traffic, message agents, and change subscriptions across machines |
 
-A [hook](/docs/hooks/#events) can react to messages too. Its `message_received` event fires when a message reaches its session, and the model still receives the message. A hook sends nothing itself. It asks its session for a turn, and the model sends.
-
-A process takes part in messaging once it links to a running [hub](#the-hub). Each session's [inbound policy](#inbound-policy-and-screening) decides what it does with a message it receives, and `inbound = "refuse"` under `[agent.messaging]` refuses them all.
+A [hook](/docs/hooks/#events) can react to `message_received` when a message reaches its session. The model still receives the message. To send a message, the hook requests a turn and the model sends it.
 
 ## Check your setup
 
-Run `caudra message check` on each machine to see what messaging needs there. Each line starts with `ok`, `note`, `warning`, or `error`, and a line that fails says how to fix it. The command exits with a nonzero code when any line is an error.
+Run `caudra message check` on each machine to find setup problems. Lines start with `ok`, `note`, `warning`, or `error`. Failed checks explain the fix. Any error gives a nonzero exit code.
 
 ```text
 ok: This machine's link carries mail
@@ -22,173 +25,286 @@ ok: Agent @release: wakes on mail
 warning: No decision engine is configured, so messages are delivered unscreened. Pick one with `caudra decisions use <name>`, or add one with `caudra auth login --decision`
 ```
 
-It checks these, in order:
+The command checks these in order:
 
-- Whether the [link limits](/docs/serve/nodes/#link-limits) serve `mail`.
-- The hub that holds this machine's mail, which is this machine's server or a paired hub, and whether it answers. With no hub, the check says how to start or pair one.
-- Whether the hub's owner paused mail.
-- This machine's [persistent agents](#persistent-agents), and whether mail wakes each one now.
-- The decision engine that [screens received messages](/docs/permissions/#screening-received-messages). With no engine, or with `content_screening` off, messages are delivered unscreened, and the check warns.
-- Push notifications, when the hub is this machine's server.
+1. Whether [link limits](/docs/serve/nodes/#link-limits) allow `mail`.
+2. Which local or paired hub holds the mail and whether it answers. With no hub, the check explains how to start or pair one.
+3. Whether the hub's owner paused mail.
+4. Whether mail wakes each [persistent agent](#persistent-agents) on this machine now.
+5. The decision engine for [screening](/docs/permissions/#screening-received-messages). The check warns of unscreened delivery if the engine is missing or `content_screening` is off.
+6. Push notifications, for a local hub only.
 
-The hub answers the same check, as it sees it, at [`GET /api/messaging/status`](/docs/messaging/web/#agents-and-the-inbox-over-http). `/peers` runs the check too, each time it opens or you refresh it. Above the Sessions list, it shows the lines that are not `ok`, or `Messaging setup: ready` when every line is `ok`. It leaves out the link limits line and push notifications, which a TUI does not read. A tab attached to a session running in another process shows no check.
+[`GET /api/messaging/status`](/docs/messaging/web/#agents-and-the-inbox-over-http) gives the hub's view. In the TUI, `/peers` checks on open and refresh, except in tabs attached to another process's session. Above `Sessions` it shows lines other than `ok`, or `Messaging setup: ready` for all `ok`. The TUI skips link limits and push notifications.
 
 ## The hub
 
-Messages travel through a hub, the `caudra serve` that a process links to. Start one on this machine with `caudra serve`. A TUI, `caudra node`, headless sessions, and the server's own sessions then message through it. Another machine takes part once it is [paired and linked](/docs/serve/nodes/) to the same hub. Messages travel over that link, so they need its `mail` service, which the [link limits](/docs/serve/nodes/#link-limits) allow by default, and the hub's `mail` [scope](/docs/serve/nodes/#node-scopes) for that node. The hub wakes the node's persistent agents only with the `mail:wake` scope. Pairing grants both. Caudra does not start a hub for you. Without one, sending fails with `Messaging needs a running hub`, and `/peers` shows the same reason.
+Start `caudra serve` to run a hub. Each process uses one hub for all messages, including those between sessions on the same machine.
 
-A process that links to several hubs sends its mail through one of them: the hub that `[link] mail_hub` names by id or label, else the server on this machine while it runs, else the only paired hub it links to. A TUI or `caudra node` moves its mail to the local server once that server starts, and back to the paired hub once it stops. With several paired hubs and no local server, set `mail_hub`, or the process does not take part in messaging and logs which key to set.
+```mermaid
+flowchart TD
+  A{mail_hub set under link?} -->|yes| B[Use the named hub]
+  A -->|no| C{Local server running?}
+  C -->|yes| D[Use the local server]
+  C -->|no| E{Paired hubs linked?}
+  E -->|one| F[Use the paired hub]
+  E -->|several| G[Set mail_hub to enable messaging]
+  E -->|none| H[Start or pair a hub]
+```
 
-The hub names the machine each message comes from by the keys of its link, never by what the sender claims. The transcript, the peer manager, and the model show that machine's name for a message from another machine. Under the `auto` [inbound policy](#inbound-policy-and-screening), a session on another machine reaches you as one on this machine does.
+- Set `[link] mail_hub` to a hub ID or label. If the choice is ambiguous, the process logs which key to set and skips messaging.
+- Without an explicit choice, the TUI and `caudra node` switch to the local server when it starts and back to the paired hub when it stops.
+- Caudra never starts a hub automatically. Without one, sends fail and `/peers` shows `Messaging needs a running hub`.
 
-A message to a [chosen messaging name](#messaging-names) or a [persistent agent](#persistent-agents) whose session is not linked right now waits at the hub, which delivers it once the session links again. The sender gets `queued`. A derived name reaches only the live session that holds it, so the hub refuses other mail to it with `No live session has this messaging name`. Two kinds of mail to a derived name still wait for its session: a [commission](/docs/messaging/commissions/) outcome, and a [message to a session id](/docs/messaging/programs/#notify-the-session-that-started-a-script). The hub keeps queued messages for 7 days, at most 1,000 for one name and 10,000 in total, in its `caudra.db`. A name belongs to the first machine that used it, so a session on another machine cannot take it over. A message to a word target, a topic, or a broadcast needs a live recipient.
+[Pair and link](/docs/serve/nodes/) other machines to the same hub. Their links need the `mail` service, on by default in [link limits](/docs/serve/nodes/#link-limits). Pairing grants the node both [scopes](/docs/serve/nodes/#node-scopes), `mail` for messages and `mail:wake` to wake persistent agents.
 
-The hub is the only way sessions reach each other, so two sessions on one machine message through it too. Discovery lists the sessions linked to the hub that take messages.
+For remote messages, the transcript, peer manager, and model show the machine name verified by the hub. The [`auto` policy](#inbound-policy-and-screening) treats local and remote sessions alike.
 
-`caudra message pause` on the hub's machine stops the hub from delivering queued mail and waking agents. The hub keeps queueing, and senders read `The hub's owner paused mail; the hub delivers it once they resume`. `caudra message resume` delivers what waited.
+### Delivery without a live session
+
+The address determines whether mail can [wait at the hub](#retention-and-backups). A name belongs to the first machine to use it.
+
+| Address | When the session is offline |
+| --- | --- |
+| [Chosen name](#messaging-names) or [persistent agent](#persistent-agents) | The sender gets `queued`. The hub delivers when the session links again. |
+| Derived name | The hub replies `No live session has this messaging name`. Only [commission outcomes](/docs/messaging/commissions/) and [messages to a session ID](/docs/messaging/programs/#notify-the-session-that-started-a-script) wait for that session. |
+| Word target | Delivery needs a live recipient. |
+| Topic or broadcast | Ordinary sessions must be live. The hub can [queue publications](/docs/messaging/topics/#publish-a-message) for subscribed persistent agents. |
+
+On the hub's machine, `caudra message pause` stops queued deliveries and agent wakes. The hub keeps queueing mail, and senders read `The hub's owner paused mail; the hub delivers it once they resume`. Run `caudra message resume` to deliver waiting mail.
 
 ## Messaging names
 
-Every live session has a unique messaging name, such as `@peer_fix-login-bug`. A name is `peer_` followed by 1 to 32 lowercase letters, digits, and single hyphens. You can leave out the prefix wherever you type a name: `@fix-login-bug`, `--name fix-login-bug`, and `--to fix-login-bug` all mean `@peer_fix-login-bug`.
+Address a live session by its unique messaging name, such as `@peer_fix-login-bug`. After `peer_`, use 1 to 32 lowercase letters, digits, and single hyphens. You can omit `peer_` wherever you type a name. `@fix-login-bug`, `--name fix-login-bug`, and `--to fix-login-bug` all identify the same name.
 
-Caudra derives a name from what the session is about:
+Caudra derives a name in stages:
 
-1. A new session has no title yet, so it answers to the name of its worktree, such as `@peer_payments` in a checkout named `payments`.
-2. After its first run under a real title, the session takes a name from that title once, such as `@peer_fix-login-bug` for "Fix the login bug". Filler words drop out, and the name keeps at most 24 characters of the title.
-3. The session saves that name and keeps it. `/rename` and later titles change only the title, and a resumed session answers to the same name.
+1. Before the session has a title, Caudra uses the worktree name, such as `@peer_payments` for `payments`.
+2. After the first run with a real title, Caudra drops filler words and keeps up to 24 characters. "Fix the login bug" becomes `@peer_fix-login-bug`.
+3. The session saves the name across resumes. `/rename` and later titles change only the title.
 
-When another session already holds a derived name, the session adds a number, such as `@peer_fix-login-bug-2`. This also happens when a session on another machine holds the name at the hub, and while mail waits at the hub for the session that held the name before. A title and a worktree that spell nothing usable give a three-word name from the session id, such as `@peer_calm-proud-otter`. A fork derives a name from its own title.
+Exceptions:
 
-Start a TUI session with `--name` to choose its name:
+- If another session holds the name, even on another machine, Caudra adds a number, as in `@peer_fix-login-bug-2`. Waiting mail for a previous holder also reserves the name.
+- If neither title nor worktree gives a usable name, Caudra derives three words from the session ID, such as `@peer_calm-proud-otter`.
+- A fork uses its own title. Opening a session twice gives the second copy another derived name.
 
-```sh
-caudra --name ci-watcher
-```
+### Choose a name for a role
 
-The session answers to `@peer_ci-watcher`. A chosen name suits a fixed role. Scripts and other agents keep reaching it after you replace the session with a new one that uses the same name. Only one live session can hold a name at a time. Startup fails while another live session holds the name you chose, and the error identifies that session when discovery can find it. A new session also takes the chosen name as its title, without the prefix.
+Start a TUI session with `caudra --name ci-watcher` to keep a role reachable across replacement sessions. A new session also takes `ci-watcher` as its title.
 
-Agents address a session as `@peer_ci-watcher` in `messaging.send`, and scripts use `caudra message send --to ci-watcher`. Each send looks the name up again, so the message reaches whichever live session holds the name at that moment.
+Agents use `@peer_ci-watcher` in `messaging.send`. Scripts use `caudra message send --to ci-watcher`. Each send looks up the current holder.
 
-The session saves a chosen name and claims it again when you resume it, even if it has received nothing yet. If another live session of the same Caudra process holds the name by then, the resumed session answers to a derived name and shows a warning. This session in the peer manager lists both names. When a session in another process holds the name, the hub lists the resumed session without a name, under its word-based target, and the resumed session's process logs a warning. The session tries the chosen name again the next time you resume it. A session open twice at once answers to a second derived name in its second copy.
+Only one live session can hold a name. A session saves its chosen name even before receiving mail and retries it on every resume.
+
+| When another session holds the name | Result |
+| --- | --- |
+| Startup with `--name` | Startup fails. The error identifies the holder if discovery finds it. |
+| Resume in the holder's process | The session warns and uses a derived name. `This session` in the peer manager lists both names. |
+| Resume in another process | The process logs a warning. The hub lists the session without a name under its word-based target. |
 
 ## Persistent agents
 
-A persistent agent is a messaging name with a conversation of its own, which the hub opens when mail arrives for it. Use one for a role that must stay reachable while no Caudra process runs for it, such as an agent that owns your release process. Sessions, scripts, and webhooks send to its name as they send to any session.
+A persistent agent keeps a role reachable even when its conversation is closed. Mail to its name wakes the conversation on one machine.
 
-Create one on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents), or under **Participants** on the [Messaging page](/docs/messaging/web/#the-messaging-page):
+```mermaid
+sequenceDiagram
+  participant S as Sender
+  participant H as Hub
+  participant M as Pinned machine
+  participant C as Conversation
+  S->>H: Send to the agent name
+  H-->>S: queued
+  H->>M: Wake the agent
+  M->>C: Create or reopen in the working directory
+  H->>C: Deliver to the inbox
+```
+
+For example, create a release agent on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents) or under `Participants` on the [Messaging page](/docs/messaging/web/#the-messaging-page):
 
 ```sh
 caudra agents create --alias release --cwd /home/me/src/app
 ```
 
-The hub gives the agent a permanent id, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`, and pins it to one machine. That is the hub's own machine, unless `--node` names a [paired node](/docs/serve/nodes/). The id never passes to another agent, to a fork, or to a replacement session. A hub keeps at most 256 persistent agents.
+| Setting | Default or limit |
+| --- | --- |
+| Machine | The hub's machine unless `--node` names a [paired node](/docs/serve/nodes/) |
+| Persistent agents | 256 per hub |
+| `--max-concurrent` | One wake at a time |
+| `--per-hour` | 60 wakes per hour |
 
-When mail reaches an agent with no live conversation, the hub wakes it. The pinned machine opens the agent's conversation in its `--cwd`, and the hub then delivers the mail to the conversation's inbox. The agent's inbound policy and your review apply to the message as they apply to any message, and the message never arrives as a prompt. The first wake creates the conversation, and each later wake opens the same one again. A reopened conversation keeps the model it was saved with. The inbound policy and the permission ceiling of the agent's current definition apply at every wake. The conversation stays open until you stop it.
+The hub assigns a permanent ID, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`. Another agent, fork, or replacement session cannot inherit it.
 
-Only the server or a `caudra node` on the pinned machine opens the conversation, never a TUI. That process's [link policy](/docs/serve/nodes/) applies. A paused process or a `--cwd` outside its roots opens nothing, and the first wake also needs a process that takes new sessions. The mail stays queued at the hub, and the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) shows why, in these cases:
+- The first wake creates the conversation in `--cwd`. Later wakes reopen it with its saved model. It stays open until you stop it.
+- Each wake applies the current definition's inbound policy and permission ceiling. Mail goes through normal review, never as a prompt. Held messages survive process restarts.
+- `caudra agents retire` permanently retires the agent. Mail fails with `This messaging name was retired`.
+- To reuse the name, run `caudra agents reclaim` with both IDs. Senders must include the new ID as `@name#agt_…`. The hub still refuses plain `@name`.
 
-- The machine is not linked.
-- The machine is paused.
-- More than one process on the machine could open the conversation.
+### When a persistent agent stays asleep
+
+Discovery in `/peers` and `messaging.sessions()` lists up to 128 entries, live sessions first. Agents without open conversations appear as `asleep`, with their wake eligibility and any reason mail must wait.
+
+Only the server or `caudra node` on the pinned machine can open the conversation, subject to [link policy](/docs/serve/nodes/). A TUI cannot open it for the hub. Mail stays queued and the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) explains why when:
+
+- The machine is not linked or is paused.
+- More than one process could open the conversation.
+- The process is paused or `--cwd` falls outside its roots.
+- The process refuses new sessions on the first wake.
 - The agent is paused or disabled.
-
-Discovery, in `/peers` and for the agent, lists persistent agents with no live conversation after the live sessions, marked `asleep`. Mail to an agent that is asleep queues at the hub and wakes it. Each entry says whether mail wakes the agent now, and why not when it cannot, for example when the agent is paused or its machine is not linked. Discovery lists at most 128 entries, live sessions first.
-
-By default an agent wakes once at a time and at most 60 times an hour. Set other limits with `--max-concurrent` and `--per-hour`. An agent's conversation saves each message before the hub deletes its copy, and a message held for your approval stays held across a restart of the agent's process.
-
-`caudra agents retire` retires an agent for good. Its messaging name then refuses mail with `This messaging name was retired`, so mail meant for the old agent never reaches another one. To give the name to a new agent, run `caudra agents reclaim` with both agent ids. Senders must then address the new agent as `@name#agt_…`, with its id, and the hub still refuses a plain `@name`.
 
 ### Chains and budgets
 
-The hub tracks each chain of agent turns: a message from you, a script, or a webhook starts one, and each message an agent sends while it handles that chain is one hop further along it. The hub refuses a message more than 8 hops from its chain's start, so two agents cannot pass work back and forth without end. An agent's definition can also hold a `budget`, set through [`PATCH /api/agents/<agent>`](/docs/messaging/web/#agents-and-the-inbox-over-http):
+A message from you, a script, or a webhook starts a chain of agent turns. Each message an agent sends while handling the chain adds one hop. The hub refuses a message more than 8 hops from its chain's start, so two agents cannot pass work back and forth without end. A persistent agent's `max_hops` sets its own limit.
 
-| Field | Limit |
-|---|---|
-| `daily_usd` | What the agent's turns may spend in a UTC day, at list price |
-| `chain_usd` | What one chain may spend across every agent it wakes |
-| `chain_turns` | How many turns one chain may start, which also bounds models without a price |
-| `max_hops` | How far from its chain's start a message to the agent may be, 8 by default |
+Set `budget` on an agent definition through [`PATCH /api/agents/<agent>`](/docs/messaging/web/#agents-and-the-inbox-over-http).
 
-Mail to an agent that spent its `daily_usd` waits at the hub until the next UTC day, and the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) shows why. A message on a chain that spent its `chain_usd` or `chain_turns` is refused, and so is every later message on that chain. An [ingress token](/docs/messaging/programs/#webhooks-and-machine-senders)'s `--daily-usd` caps the chains its messages start the same way.
+| Field | Limit | When reached |
+| --- | --- | --- |
+| `daily_usd` | Agent spend per UTC day at list price | Mail waits at the hub until the next UTC day. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) shows why. |
+| `chain_usd` | Spend across all agents the chain wakes | The hub refuses further messages on the chain. |
+| `chain_turns` | Turns the chain can start, even for models without a price | The hub refuses further messages on the chain. |
+| `max_hops` | Distance from the start to this agent, 1 to 64, 8 by default | The hub refuses messages beyond this distance. |
+
+An [ingress token](/docs/messaging/programs/#webhooks-and-machine-senders) can also cap spending on the chains it starts with `--daily-usd`.
 
 ## Find peers and review messages
 
-`/peers` opens the Sessions view of the peer manager. `/messages` opens its Held messages view, and `/topics` opens its Messages view limited to topics. Switch views with `1`, `2`, and `3`. Read [Inbound policy and screening](#inbound-policy-and-screening) before you allow automatic delivery.
+Open the peer manager to find recipients, review held mail, or browse history. Check [inbound policy and screening](#inbound-policy-and-screening) before allowing automatic delivery.
 
-Sessions shows a discovery snapshot of eligible live peers. Select a row to inspect its messaging name, workspace, activity, inbound policy, subscriptions, and broadcast setting. `Ctrl+R` refreshes without blocking the interface. `Ctrl+Y` copies the name as `@name`, or the word-based target of a peer without a name. A failed refresh keeps the previous snapshot visible with an error.
+| Command | View | Key in the manager |
+| --- | --- | --- |
+| `/peers` | `Sessions` lists eligible peers linked to your hub. Select a row to inspect the name, workspace, activity, policy, subscriptions, and broadcast setting. | `1` |
+| `/messages` | `Held messages` lists mail awaiting review or session resume, with its audience. A message from a script shows its label marked as a script and has no reply target to copy. | `2` |
+| `/topics` | `Messages` shows [history](#browse-the-message-history) limited to topics. | `3` shows all channels |
 
-Press `/` to filter the current list, then Enter to leave filter editing. The Sessions filter also matches messaging names and subscriptions. Enter on a held message opens its review. Read the literal message body, then use `y` to approve once or `n` to review rejection. Rejecting removes the message from the live inbox. Browsing, filtering, and refreshing grant no approval. Tab moves focus between the list and the details. Esc backs out before closing. Narrow terminals show one pane at a time.
+| Key | Action |
+| --- | --- |
+| `Ctrl+R` | Refresh without blocking. On failure, keep the previous snapshot and show the error. |
+| `Ctrl+Y` | Copy `@name` or an unnamed peer's word-based target. |
+| `/`, then `Enter` | Filter the list, then leave filter editing. `Sessions` also matches names and subscriptions. |
+| `Tab` | Switch between list and details. Narrow terminals show one pane at a time. |
+| `Esc` | Back out before closing. |
 
-The Held messages view contains messages waiting for this session's review or for the session to resume. Each row names the audience the message was sent to. A message from a script shows its label marked as a script, and it has no reply target to copy. Messages browses the [message history](#browse-the-message-history). Received messages and send receipts also stay in the transcript. Use the agent to send messages.
+Review one message at a time:
 
-| Command | Action |
-|---|---|
-| `/peers` | Open the Sessions view |
-| `/messages` | Open the Held messages view |
-| `/messages approve <id>` | Approve a message from the current review |
-| `/messages reject <id>` | Reject a message from the current review |
-| `/messages inbound auto\|accept\|hold\|refuse` | Set the session policy within project restrictions |
+1. In `Held messages`, press `Enter` on a message and read the literal text.
+2. Press `y` to approve once or `n` to review rejection. Rejection removes the message from the live inbox.
 
-Open the individual message's review before using an approve or reject command. Review again if the session's mode, workspace, or policy changes. An old review cannot approve a message under new controls.
+`/messages approve <id>` and `/messages reject <id>` also require an open review of that message. Review again after a mode, workspace, or policy change. Browsing, filtering, and refreshing grant no approval.
 
-Press `p` outside filter editing to open This session. It shows the messaging name this session answers to, inbound policy, topic subscriptions, and broadcast setting. Tab and Shift+Tab move between its controls. Select a policy and press `a` to apply it. Relaxing the policy requires confirmation because it can release held messages and start billable turns. Project restrictions remain in force. Enter on a subscribed pattern removes it, and Enter on broadcasts switches them on or off. To subscribe, type one or more patterns in the field and press Enter. An invalid pattern stays in the field with the reason. The name is read-only, and the panel never changes another session's settings.
+If the session is idle, peer-triggered turns wait until you close the manager, regardless of view. Running work still takes messages at safe boundaries. Opening or closing the manager never resumes cancelled work.
 
-You can also ask the agent to find a session and send it a message. It calls the `messaging` module from the [`code`](/docs/code/#modules) tool: `messaging.sessions()` for discovery and `messaging.send` for delivery. It reaches many sessions at once through [topics and broadcasts](/docs/messaging/topics/#topics-and-broadcasts), and reads earlier topic messages from the [message history](#message-history). Discovery cards show session labels, [messaging names](#messaging-names), subscriptions, workspaces, and availability, without transcript previews. A title is not a unique address.
+### Change this session's settings {#change-this-sessions-settings}
 
-Agents address a session by the messaging name that discovery and incoming messages show. An agent learns its own name from the `self` entry of `messaging.sessions()` and never sends a message to find a name or to test delivery. A peer without a name, such as a session from an older Caudra build, gets a word-based target instead. That target belongs to your current live registration and is never reassigned to a replacement peer, so discover again after restarting or replacing your session. Message names use generated words after a `pmsg_` prefix, such as `pmsg_quiet-amber-otter`, including the names shown by `/messages` for approval or rejection.
+Press `p` outside filter editing in the [peer manager](#find-peers-and-review-messages) to open `This session`. The messaging name is read-only. `Tab` and `Shift+Tab` move between controls for this session only.
 
-A live session remembers up to 4,096 word-based targets and 3,072 message names. Beyond that, it forgets the least recently used ones, except those cited by messages still in its inbox. A forgotten target or message name is refused as unknown and is never given to another session or message. Discover the session again, or send without replying to the old message.
+| Setting | Action |
+| --- | --- |
+| Inbound policy | Select a policy and press `a`, or use `/messages inbound auto\|accept\|hold\|refuse`. Project restrictions still apply. Confirm a less restrictive policy in the panel because it can release held mail and start billable turns. |
+| Subscribe | Enter one or more patterns and press `Enter`. Invalid patterns stay in the field with the reason. |
+| Unsubscribe | Press `Enter` on a subscribed pattern. |
+| Broadcasts | Press `Enter` to switch them on or off. |
 
-Accepted messages enter at a safe run boundary. They can also wake an eligible idle TUI session and start a billable model turn, unless they are [quiet](#quiet-messages). They do not interrupt a running tool or bypass cancellation, permission review, or rate limits. The recipient still applies its own tool permissions.
+### Ask an agent to send a message
 
-Caudra presents an accepted message to the agent as a request from its sender. The agent is asked to answer it, or to do the work it asks for within its own mode and permissions, unless that conflicts with your instructions. It replies to a session with `messaging.send`. A script cannot receive replies, so the agent answers a script's message in its own response. Topic and broadcast messages get a reply only when the sender asks for one, and the agent is told to skip replies that only acknowledge or thank. The transcript shows each received message as a card with its sender, audience, and message name above the literal text. [Agent messages](/docs/permissions/#cross-session-messages) lists what a message cannot do.
+Ask the agent to find a session and send it a message through the [`code`](/docs/code/#modules) tool's `messaging` module.
 
-Opening or closing the manager does not resume cancelled work. While the manager is open, in any view, an idle session starts no peer-triggered turn. It starts one after the manager closes. Work already running keeps its existing safe-boundary delivery behavior.
+| Call | Use |
+| --- | --- |
+| `messaging.sessions()` | Discover session labels, [names](#messaging-names), subscriptions, workspaces, and availability without transcript previews. `self` gives the agent's own name. |
+| `messaging.send` | Address a peer by the name in discovery or incoming mail. A title need not be unique. |
+| `messaging.publish` | Reach many sessions through [topics and broadcasts](/docs/messaging/topics/#topics-and-broadcasts). |
+| `messaging.read` | Read [earlier messages](#message-history). |
+
+Agents never send a test message to discover a name or check delivery.
+
+- Unnamed peers, including older builds, get word-based targets tied to the current live registration. Discover again after restarting or replacing the session.
+- Message names use `pmsg_` and generated words, as in `pmsg_quiet-amber-otter`. `/messages` uses these names for approval and rejection.
+- A live session remembers up to 4,096 targets and 3,072 message names. Past that, it forgets the least recently used ones, except those its inbox still cites.
+- A forgotten target or message name is refused as unknown and never passes to another session or message. Discover again or send without replying to the old message.
+
+### How agents handle messages
+
+Accepted messages reach agents at safe run boundaries and can wake eligible idle TUI sessions for billable turns unless [quiet](#quiet-messages). Delivery respects cancellation, permission review, and rate limits. It never interrupts a running tool.
+
+The transcript keeps send receipts and received messages. Each card shows the sender, audience, and message name above the literal text. Caudra asks the agent to answer or act on the sender's request within your instructions, its mode, and its [permissions](/docs/permissions/#cross-session-messages).
+
+- Reply to sessions with `messaging.send`.
+- Answer scripts in the agent's own response because scripts cannot receive replies.
+- Reply to topics and broadcasts only on request. Skip replies that only acknowledge or thank the sender.
 
 ## Messages from scripts
 
-`caudra message` sends and reads messages from a shell, so a CI job or a git hook can tell your agents about an event. See [Scripts, webhooks, and event streams](/docs/messaging/programs/).
+Use [`caudra message`](/docs/messaging/programs/) to send and read mail from a shell, CI job, or git hook.
 
 ## Inbound policy and screening
 
-Each receiving session decides what it does with a message through its inbound policy, which `/messages inbound`, `[agent.messaging] inbound`, or a persistent agent's `--inbound` sets:
+Each recipient sets its inbound policy with `/messages inbound`, `inbound` under `[agent.messaging]`, or `--inbound` for a persistent agent.
 
-| Policy | A received message |
-|---|---|
-| `auto` (default) | Arrives on its own from any session linked to your hub. A message from a script or a webhook arrives only once content screening finds it clean, and otherwise waits for review |
-| `accept` | Arrives on its own from any sender |
-| `hold` | Waits for your approval, except the outcome of a commission the session requested. A commission request to a persistent agent with `hold` waits for your [approval](/docs/messaging/commissions/) at the hub |
-| `refuse` | Is refused |
+| Policy | Delivery |
+| --- | --- |
+| `auto` (default) | Automatic from any session linked to your hub. Scripts and webhooks need a clean screening result or your review. |
+| `accept` | Automatic from any sender. |
+| `hold` | Requires approval except for outcomes of commissions the session requested. Approve [commission requests](/docs/messaging/commissions/) to persistent agents at the hub. |
+| `refuse` | Refuses all messages. |
 
-With a decision endpoint and `content_screening` on, the receiving machine screens every message before its session sees it: direct and topic messages, commission requests, reports, outcomes, and guidance from a requester, and group work. Under `enforce`, a message that screening flags or could not check in full waits for your review whatever the policy. [Agent messages](/docs/permissions/#cross-session-messages) and [Screening received messages](/docs/permissions/#screening-received-messages) give the full rules and the trust each policy assumes.
+With a decision endpoint and `content_screening` on, the receiving machine screens messages before the session sees them. This includes direct and topic mail, group work, commission requests, reports, outcomes, and requester guidance. Under `enforce`, flagged or incompletely checked messages wait for review regardless of policy. See [Agent messages](/docs/permissions/#cross-session-messages) for trust assumptions and [Screening received messages](/docs/permissions/#screening-received-messages) for the rules.
 
 ### Quiet messages
 
-A sender marks a message quiet when it needs nothing from its readers, such as a status note: `messaging.send` or `messaging.publish` with `quiet: true`, `caudra message --quiet`, or `"quiet": true` in a [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) request. A quiet message goes to the [message history](#message-history) and starts no turn. It never enters the transcript. Hooks still see it, and the Messages view, the web UI, and `caudra message log` show it. Its sender's receipt reads `delivered`, with the reason `Filed in message history without a turn, because its sender marked it quiet`.
+Mark a status note quiet to file it in [history](#message-history) without a turn or transcript entry.
 
-Inbound policy and content screening apply to a quiet message as to any other. One that waits for review starts a turn once you approve it.
+| Sender | Setting |
+| --- | --- |
+| `messaging.send` or `messaging.publish` | `quiet: true` |
+| `caudra message` | `--quiet` |
+| [Webhook](/docs/messaging/programs/#webhooks-and-machine-senders) | `"quiet": true` |
+
+Hooks still see quiet mail. Read it in `Messages`, the web UI, or `caudra message log`. The sender gets `delivered` with `Filed in message history without a turn, because its sender marked it quiet`.
+
+Normal inbound policy and screening apply. Approving a held quiet message starts a turn.
 
 ## Topics and broadcasts
 
-A topic message reaches every live session that subscribes to the topic, and a broadcast reaches every session that opted in. See [Topics and consumer groups](/docs/messaging/topics/).
+A [topic message](/docs/messaging/topics/) reaches every live session that subscribes to the topic, and a broadcast every live session that opted in. The hub queues both for subscribed persistent agents that are asleep.
 
 ## Message history
 
-Every message a session or script sends is recorded in the hub's message history, which every session linked to the hub shares. This covers direct messages, topic messages, and broadcasts. An entry keeps the sender, the audience, the text, and each recipient's outcome as it moves from queued or held to delivered, rejected, or dropped. The history uses tables in the canonical SQLite file `caudra.db` in the hub's [state directory](/docs/configuration/#directory-layout), and only the user who runs the hub can read it. The hub records each message before it sends it. When the history cannot record a message, the send fails and no recipient gets it.
+The hub records direct messages, topic messages, and broadcasts from sessions and scripts before sending. If recording fails, nobody receives the message.
 
-The history is a record rather than an inbox, so a message still needs a live recipient when it is sent. Sessions use the history in two ways.
+Each record shows the sender, audience, text, and each recipient's outcome as it changes from queued or held to delivered, rejected, or dropped. Linked sessions share this history across projects. Only the hub's user can read the history file in its [state directory](/docs/configuration/#directory-layout).
 
-Catch-up brings a session up to date on its topics. When a session registers, changes its subscriptions, or starts a turn, it collects the newest message it has not seen on each topic it subscribes to, at most 16 messages. Catch-up offers only messages that start threads, never a thread reply. They join the next turn without starting one. A message counts as seen once the conversation takes it in or you reject it. Caught-up messages pass the same inbound policy as live ones, so a message the policy holds waits in Held messages.
+History alone cannot deliver mail to offline recipients. Only topic messages return through catch-up.
 
-Agents read the history with `messaging.read`. Without arguments it lists stored topics with their message counts and latest activity. With a topic or subscription pattern, or with `broadcast: true`, it returns up to 50 messages per page, newest first. While older messages remain, the page also returns a `before` value that reads them. A topic read lists only the messages that start threads, each with its count of replies. Every message it returns carries its name in `message`, which `messaging.publish` takes as `reply_to`. With `thread` and the name of any message in a thread, it reads the message that started the thread and its replies, newest first, in pages like a topic read. Reading wakes no session and leaves catch-up unchanged. Direct messages stay out of its results. The session's inbound policy decides what its agent may read:
+### Catch up on topics
 
-| Inbound policy | `messaging.read` returns |
-|---|---|
-| `accept` | Every stored message |
-| `auto` | Messages from senders the session would accept automatically. The rest are counted as withheld, without their text |
+A session checks for unseen topic messages when it registers, changes subscriptions, or starts a turn.
+
+- Catch-up takes the newest unseen thread starter per subscribed topic, up to 16 messages. It skips replies.
+- Messages join the next turn without starting one. Normal [inbound policy](#inbound-policy-and-screening) applies, including `Held messages` for review.
+- A message counts as seen once the conversation takes it in or you reject it.
+
+### Read history as an agent
+
+`messaging.read` reads topic and broadcast history without waking sessions or changing catch-up. It excludes direct messages.
+
+| Arguments | Result |
+| --- | --- |
+| None | Stored topics with counts and latest activity |
+| Topic or subscription pattern | Thread starters with reply counts |
+| `broadcast: true` | Broadcasts |
+| `thread` with any message name in a thread | The starter and replies |
+
+Message pages list up to 50 entries, newest first. Use the returned `before` value when older entries remain. Each `message` name works as `reply_to` in `messaging.publish`.
+
+| Inbound policy | Access |
+| --- | --- |
+| `accept` | All matching messages |
+| `auto` | Text from automatically accepted senders only. Other messages count as withheld. |
 | `hold`, `refuse` | An error |
 
-The hub removes messages older than `history_days`, except the newest message on each topic, and then the oldest messages beyond `history_max_messages`. It removes a thread whole, judged by the age of its newest message, so the thread of the newest message on a topic stays too. It prunes when it starts and at most once an hour after that. Every project shares one history, so only the global `caudra.toml` on the hub's machine sets these limits:
+### Limit message history
+
+Set shared history limits only in the hub's global `caudra.toml`. A project file with either key fails to load.
 
 ```toml
 [agent.messaging]
@@ -196,133 +312,158 @@ history_days = 30
 history_max_messages = 50000
 ```
 
-A project file that sets either key fails to load.
+The hub removes messages in this order:
+
+1. Messages older than `history_days`, except the newest on each topic.
+2. The oldest messages beyond `history_max_messages`.
+
+The hub removes a thread whole, judged by the age of its newest message, so keeping a topic's newest message keeps its entire thread.
 
 ## Browse the message history
 
-The Messages view of the peer manager lists every stored topic, the broadcasts, and this session's direct conversations, most recently active first. Each row shows its message count and latest activity, and marks a topic this session receives by exact subscription or through a wildcard pattern. `/topics` opens the view limited to topics, and `3` shows every channel again.
+`Messages` in the [peer manager](#find-peers-and-review-messages) lists all stored topics, broadcasts, and this session's direct conversations by latest activity. `/topics` limits the list to topics.
 
-Enter reads the selected channel, with the newest message at the bottom. Each message shows its sender, time, and audience, with every recipient's outcome below it. A script sender is marked as a script, and a recipient shows the messaging name it held. While the reader shows the newest message, it follows new ones as they arrive. `o` loads older messages above the ones on screen. `Ctrl+R` reloads the list and the open channel.
+Rows show counts, latest activity, and exact or wildcard subscriptions. Direct conversations identify peers by messaging name or title, never session ID.
 
-A topic reader shows only the messages that start threads, each with its count of replies. `t` marks the lowest message on screen that has replies, and each further press marks the next older one. `T` goes the other way, from the highest on screen. Enter opens the marked thread: the message that started it and every reply, newest at the bottom. The thread page follows new replies as they arrive, and `o` loads older ones. Esc returns to the topic as you left it, with the older messages you loaded and the same message marked.
+| Key | Action |
+| --- | --- |
+| `3` | Show all channels. |
+| `Enter` | Open a channel or marked thread, newest message at the bottom. |
+| `o` | Load older messages above the current ones. |
+| `Ctrl+R` | Reload the list and open channel. |
+| `t` | In a topic, mark the lowest visible message with replies, then the next older one. |
+| `T` | Mark from the highest visible message toward newer ones. |
+| `Esc` | Return from a thread with the selection and loaded messages intact. |
+| `s` | Toggle an exact subscription or, on `Broadcast`, toggle broadcasts. For wildcard-only matches, edit the pattern in [This session](#change-this-sessions-settings). |
 
-`s` subscribes this session to the selected topic or unsubscribes it, and on Broadcast it switches broadcasts on or off. A topic that this session receives only through a wildcard pattern needs the [This session](#find-peers-and-review-messages) panel to change that pattern.
-
-The view shows every stored message whatever the inbound policy, because only you read it there. It checks the history for changes once a second while it is on screen. Browsing approves nothing and leaves catch-up unchanged. Session ids never appear, so a direct conversation shows the other session's messaging name or title.
+- Messages show sender, time, audience, and recipient outcomes. Scripts carry a mark. Recipients show the messaging names they held.
+- Topics show thread starters and reply counts. A thread shows the starter and every reply. Both readers follow arrivals when you view the newest message.
+- The view updates automatically. Only you read it, so inbound policy hides nothing. Browsing leaves approvals and catch-up unchanged.
 
 ## Consumer groups
 
-A consumer group turns each message on its topics into one work item and hands it to a single member. See [Topics and consumer groups](/docs/messaging/topics/#consumer-groups).
+A [consumer group](/docs/messaging/topics/#consumer-groups) assigns each topic message as one work item to one member.
 
 ## Commissions
 
-A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. See [Commissions](/docs/messaging/commissions/).
+A [commission](/docs/messaging/commissions/) requests work from another agent by messaging name and tracks it to completion.
 
 ## The Messaging page
 
-**Messaging** in the web UI's **Settings** menu shows the hub's sessions and those of every linked machine. See [Messaging page and inbox](/docs/messaging/web/).
+Open `Settings` then [Messaging](/docs/messaging/web/) in the web UI to see sessions on the hub and every linked machine.
 
 ## The inbox
 
-The hub keeps one inbox of what waits for you across every linked machine. See [Messaging page and inbox](/docs/messaging/web/#the-inbox).
+The hub's [inbox](/docs/messaging/web/#the-inbox) collects what needs your attention across linked machines.
 
 ## Webhooks and machine senders
 
-A program that cannot run `caudra` can post messages to the hub over HTTP with an ingress token. See [Scripts, webhooks, and event streams](/docs/messaging/programs/#webhooks-and-machine-senders).
+Programs without `caudra` can [post messages over HTTP](/docs/messaging/programs/#webhooks-and-machine-senders) with an ingress token.
 
 ## Stream events to a program
 
-A program can follow what happens on the hub through a stream of server-sent events. See [Scripts, webhooks, and event streams](/docs/messaging/programs/#stream-events-to-a-program).
+Programs can follow hub activity through [server-sent events](/docs/messaging/programs/#stream-events-to-a-program).
 
 ## Limits and retention
 
-Each receiving session, each sending session, and the hub set their own limits. A message that passes one can still meet another.
+A message must pass the limits of the sender, hub, and recipient.
 
 ### Delivery receipts and lifetime
 
+A receipt reports delivery status without promising a reply or completed work.
+
 | Status | Meaning |
-|---|---|
-| `queued` | Accepted into the live inbox, not yet delivered to the model |
-| `held` | Accepted into the live inbox, waiting for approval or for the receiving session to resume |
+| --- | --- |
+| `queued` | Waiting at the hub or in the live inbox before model delivery |
+| `held` | In the live inbox awaiting approval or session resume |
 | `refused`, `unavailable`, `rate_limited` | Not admitted |
-| `unknown` | Delivery may have been accepted before the connection failed, such as a send cut off when the link to the hub closed |
+| `unknown` | The connection failed, possibly after acceptance. Keep the same [retry key](#retry-keys). |
 
-A receipt does not promise a reply or completed work. Do not treat `unknown` as a definite failure and send the same request again under a new identity.
+- Closing or replacing a session, exiting, or crashing can lose mail waiting only in a live inbox.
+- Mail queued at the hub stays there until the conversation saves it. A crash before that causes redelivery.
+- Saved messages follow session retention. Reloading or rewinding never resends them. [Message history](#message-history) keeps a separate record.
 
-A message that a live session takes at once waits in its inbox only in bounded memory, so closing or replacing the session, exiting, or crashing can discard it. Mail that waited at the hub, as [The hub](#the-hub) describes, stays at the hub until the receiving conversation saves it, so a crash before then delivers it again rather than losing it. Messages already recorded in conversation history follow normal session retention. Reloading or rewinding history never sends them again. The [message history](#message-history) keeps a record of every message, and only topic messages return from it, through catch-up.
+A full inbox rejects new messages without evicting old ones.
 
-Each body is limited to 32 KiB of UTF-8. The inbox admits at most 50 messages across pending, held, and claimed states, with a 1 MiB session ceiling and an 8 MiB process ceiling. A full inbox rejects new messages rather than evicting older ones.
+| Limit | Maximum |
+| --- | --- |
+| UTF-8 body | 32 KiB |
+| Pending, held, and claimed messages combined | 50 per inbox |
+| Inbox size | 1 MiB per session, 8 MiB per process |
 
 ### Retry keys
 
-A retry key makes a send or a publication safe to repeat. Give the same key and the same message again, and the hub returns the first receipt instead of sending a second copy.
+Repeat a send or publication with the same key and message to recover the first receipt without duplicating delivery.
+
+```mermaid
+flowchart TD
+  A{First attempt still running?} -->|yes| B[Try again shortly]
+  A -->|no| C{Anything sent?}
+  C -->|no| D[Send the message]
+  C -->|yes| E{Same hub run and within 5 minutes?}
+  E -->|yes| F[Retry only unknown recipients]
+  E -->|no| G[Return stored receipt]
+```
 
 | Sender | Key |
-|---|---|
-| An agent | `key` on `messaging.send` or `messaging.publish`. Without one, Caudra recognizes only a repeat of the same tool call within 5 minutes |
-| A script | `caudra message send`, `publish`, or `broadcast` with `--key <key>` |
-| A webhook | `request_id` |
+| --- | --- |
+| Agent | `key` on `messaging.send` or `messaging.publish`. Without it, Caudra recognizes only repeats of the same tool call within 5 minutes. |
+| Script | `--key <key>` on `caudra message send`, `publish`, or `broadcast` |
+| Webhook | `request_id` |
 
-A key is 1 to 128 bytes of text with no control characters, and not only whitespace. The hub keeps each sender's keys for 24 hours, across restarts. It refuses a key used again for different text, recipient, or topic, and sends nothing. Use a new key for each new message, such as the build number or the event ID the script acts on.
-
-A retry sends nothing again, with one exception. Within 5 minutes of the first attempt, while the same hub runs, a retry sends again to each recipient whose status is still `unknown`. After that, or once the hub restarts, it returns the stored receipt as it is.
-
-While the first attempt still runs, a retry gets `unavailable` with a reason that says so, and a webhook gets `request_in_flight`. Try again shortly. When a crash interrupts the first attempt, the next retry returns a receipt rebuilt from what the hub recorded, with `unknown` for each recipient it never heard from. When nothing went out, the retry sends the message. Either way the message goes out once.
-
-The hub holds at most 10,000 unexpired keys for one sender and 100,000 in total. Past either limit it refuses a new key with `unavailable` and sends nothing. It never drops a key before its 24 hours end.
+- Use a new key per message, such as a build number or event ID. Use 1 to 128 bytes of text without control characters or whitespace alone.
+- Reusing a key with different text, recipient, or topic fails without sending.
+- An unfinished attempt returns `unavailable` with the reason, or `request_in_flight` for webhooks.
+- After a crash, the receipt marks missing responses `unknown`. If nothing went out, the retry sends once.
+- The hub keeps each sender's keys for 24 hours across restarts. At 10,000 unexpired keys per sender or 100,000 overall, it refuses new keys with `unavailable` without sending or dropping old keys.
 
 ### Rate limits and cost
 
-A receiving session admits at most 64 messages per minute in total and 16 per minute from any one sender. A message over either limit gets `rate_limited` and never enters the inbox. A session publishes at most 16 topic or broadcast messages per minute. A publication over that rate is refused before anything is sent, and a retry of an earlier publication does not count. Each publication reaches at most 32 recipients. All windows are rolling. Set the limits in the global `caudra.toml`:
+Set session limits under `[agent.messaging]` in the global `caudra.toml`. Projects can only lower them. All minute windows roll.
 
-```toml
-[agent.messaging]
-inbound_per_minute = 64
-sender_per_minute = 16
-publish_per_minute = 16
-max_fanout = 32
-```
+| Key | Default | Scope |
+| --- | --- | --- |
+| `inbound_per_minute` | 64 | Messages received per session per minute |
+| `sender_per_minute` | 16 | Messages received from one sender per session per minute |
+| `publish_per_minute` | 16 | Topic messages and broadcasts per session per minute, excluding retries |
+| `max_fanout` | 32 | Recipients per publication |
 
-A project file can lower these limits but cannot raise them.
+The hub also allows at most 64 sends per process, 256 per machine, and 128 to one recipient per minute, regardless of session settings.
 
-The hub also limits sends, whatever the sessions set: 64 a minute from one process, 256 a minute from one machine, and 128 a minute to one recipient. A send past one of them gets `rate_limited` with the reason.
+- Excess inbound mail gets `rate_limited` before admission. The hub includes a reason for its own `rate_limited` receipts. Excess publications fail before sending.
+- Repeated text from one sender within a minute gets `refused` as a duplicate. [Retry keys](#retry-keys) recover the original receipt instead.
+- Counts and duplicate checks follow the sending session across restarts and resumes. Each script `--from` label counts as one sender across runs.
 
-The same text from the same sender within one minute gets `refused` as a duplicate. A retry under the message's [retry key](#retry-keys) is not a duplicate and returns the first receipt.
-
-The per-sender limit and the duplicate check follow the sending session rather than its process, so a restarted or resumed session keeps its counts. Each `--from` label of a script counts as one sender across runs.
-
-Two sessions that deliver to each other automatically can keep a conversation going without you. Each accepted message can start a billable model turn. The limits slow such a pair to `sender_per_minute` turns per minute each, and the hub ends the exchange once it passes the [hop limit](#chains-and-budgets). Press Esc in either session to stop it. Cancelling a run, or a run that ends in an error, stops automatic wakes for that session until your next local input. Messages that arrive meanwhile are held. A resumed session keeps this state.
+Two sessions with automatic delivery can keep starting billable turns for each other, up to `sender_per_minute` turns per minute each. The hub stops the exchange at the [hop limit](#chains-and-budgets). Press `Esc` in either session to stop it sooner. Cancellation or an error suspends automatic wakes and holds incoming messages until your next local input, even across resumes.
 
 ### Retention and backups
 
-The hub keeps everything it holds for messaging in its `caudra.db`: queued mail, commissions, events, ingress tokens, and the [message history](#message-history). A copy of that file, or a [backup](/docs/configuration/#backups) Caudra saved of it, holds all of it, so the mailbox needs no backup of its own.
-
-How long the hub keeps each kind of record:
+The hub's `caudra.db` holds messaging records and ingress tokens. Copying that file or using a Caudra [backup](/docs/configuration/#backups) covers the mailbox too.
 
 | Record | Kept |
-|---|---|
-| Mail queued for a name | 7 days, at most 1,000 for one name and 10,000 in all |
-| Records of mail that was delivered or rejected | 30 days, at most 10,000 of each |
-| Mail that expired, or that the hub gave up on after 32 delivery attempts | 30 days, at most 1,000 of each, with its text |
-| Finished commissions and their notes | 30 days, at most 10,000 |
-| Events for the [event stream](/docs/messaging/programs/#stream-events-to-a-program) | At least 7 days, at most 100,000 |
-| A name the hub generated for a requester | 30 days after its session was last seen, unless mail waits for it |
-| The [message history](#message-history) | `history_days` and `history_max_messages` |
+| --- | --- |
+| Mail queued for a name | 7 days, at most 1,000 per name and 10,000 overall |
+| Delivered or rejected mail records | 30 days, at most 10,000 of each |
+| Expired mail or mail abandoned after 32 attempts | 30 days, at most 1,000 of each, including text |
+| Finished commissions and notes | 30 days, at most 10,000 |
+| [Stream events](/docs/messaging/programs/#stream-events-to-a-program) | At least 7 days, at most 100,000 |
+| Hub-generated requester name | 30 days after the hub last saw the session, unless mail waits for it |
+| [Message history](#limit-message-history) | `history_days` and `history_max_messages` |
 
 ## Troubleshooting
 
-Start with `caudra message check` on the machine that has the problem, then look for the item in the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), which names the reason mail waits.
+Run `caudra message check` on the affected machine. Check the [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) for the reason mail waits.
 
 | What you see | What to do |
-|---|---|
-| `Messaging needs a running hub` | Start `caudra serve` on this machine, or pair it with a hub using `caudra link` |
-| `This machine links to several hubs` | Name the hub that holds this machine's mail with `[link] mail_hub` |
-| Mail to a persistent agent stays `queued` | Its machine is not linked or paused, more than one process there could open the conversation, the agent is paused or disabled, or it spent a budget. The inbox and `/peers` say which |
-| `The hub's owner paused mail` | Run `caudra message resume` on the hub's machine |
-| `This messaging name was retired` | Send to another agent, or give the name to one with `caudra agents reclaim` |
-| `This messaging name was reclaimed` | Send to the agent that holds the name now, as `@name#agt_…` |
-| `Agents passed this chain of messages along more times than the recipient allows` | The chain passed the [hop limit](#chains-and-budgets). Start a new request, or raise the recipient's `max_hops` |
-| A receipt reads `unknown` | Read `caudra message log` before you send again, because the message may have arrived |
-| Messages arrive `held` | The recipient's [inbound policy](#inbound-policy-and-screening) or content screening holds them. Review them in `/messages` or the inbox |
-| A post is refused because its topic is archived | Restore the topic under **Topics** on the [Messaging page](/docs/messaging/topics/#managed-topics), or post to another topic |
-| The Messaging page cannot change a session on another machine | Grant the node `mail:control` as [Change memberships](/docs/messaging/web/#change-memberships) describes. The page names the scope that is missing |
+| --- | --- |
+| `Messaging needs a running hub` | Start `caudra serve` locally or pair with a hub using `caudra link`. |
+| `This machine links to several hubs` | Set `[link] mail_hub` to the hub that holds this machine's mail. |
+| Persistent agent mail stays `queued` | Check `/peers` for [wake restrictions](#when-a-persistent-agent-stays-asleep) and the inbox for [spent budgets](#chains-and-budgets). |
+| `The hub's owner paused mail` | Run `caudra message resume` on the hub's machine. |
+| `This messaging name was retired` | Pick another agent or run `caudra agents reclaim`. |
+| `This messaging name was reclaimed` | Address the current holder as `@name#agt_…`. |
+| `Agents passed this chain of messages along more times than the recipient allows` | Start a new request or raise the recipient's `max_hops`. |
+| `unknown` | Read `caudra message log` before retrying. The message may have arrived. |
+| `held` | Review mail held by [policy or screening](#inbound-policy-and-screening) in `/messages` or the inbox. |
+| Archived topic refuses posts | Restore it under [Topics](/docs/messaging/topics/#managed-topics) or post elsewhere. |
+| The Messaging page cannot change a remote session | Grant the missing `mail:control` scope shown on the page. See [Change memberships](/docs/messaging/web/#change-memberships). |
