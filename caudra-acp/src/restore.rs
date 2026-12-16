@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,8 +18,8 @@ use caudra_agent::{
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, TokenUsage, active_history_items, resolve_history_head,
-    settle_session, transcript_history_items,
+    ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, active_history_items,
+    resolve_history_head, settle_session, transcript_history_items,
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -32,12 +33,14 @@ use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::{StateDir, StorageError, paths};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
 use crate::notices::replayed_notices;
+use crate::transcript::{ReplayExtent, Showing, Transcript, TranscriptSpan};
 use crate::translate::Media;
 use crate::turn::META_DURATION_MS;
 use crate::{structured, translate};
@@ -119,10 +122,15 @@ impl Restored {
     /// The bytes the conversation takes as stored, about as many as its
     /// replay takes.
     pub(crate) fn history_bytes(&self) -> Result<usize, AcpError> {
-        let mut counted = ByteCount(0);
-        serde_json::to_writer(&mut counted, &self.history).map_err(|e| internal(&e))?;
-        Ok(counted.0)
+        json_bytes(&self.history)
     }
+}
+
+/// The bytes `value` takes as JSON, counted without writing it out.
+pub(crate) fn json_bytes(value: &impl Serialize) -> Result<usize, AcpError> {
+    let mut counted = ByteCount(0);
+    serde_json::to_writer(&mut counted, value).map_err(|e| internal(&e))?;
+    Ok(counted.0)
 }
 
 struct ByteCount(usize);
@@ -158,15 +166,32 @@ pub(crate) fn load_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
+    opened(storage, session_id).map(|(restored, _)| restored)
+}
+
+/// [`load_history_from`], with the transcript a load whose client pages it
+/// replays the tail of.
+pub(crate) fn load_transcript_from(
+    storage: &StateDir,
+    session_id: SessionId,
+) -> Result<(Restored, Transcript), AcpError> {
+    opened(storage, session_id).map(|(restored, session)| (restored, Transcript::of(&session)))
+}
+
+fn opened(
+    storage: &StateDir,
+    session_id: SessionId,
+) -> Result<(Restored, StoredSession), AcpError> {
     let session = open_stored_session(session_id, storage)
         .map_err(|error| stored_not_found(session_id, &error))?;
     let (decisions, notices) = stored_logs(storage, session_id);
-    restored(
+    let restored = restored(
         &session,
         decisions,
         notices,
         stored_spans(storage, session_id),
-    )
+    )?;
+    Ok((restored, session))
 }
 
 /// The main agent's decisions storage keeps for `session_id`, and the logs
@@ -196,7 +221,7 @@ pub(crate) fn stored_spans(storage: &StateDir, session_id: SessionId) -> Vec<Com
 
 /// The markers, or none when they cannot be read: they are for display
 /// alone, so a restore goes on without them.
-fn readable_spans(stored: StoredSpans, session_id: SessionId) -> Vec<CommissionSpan> {
+pub(crate) fn readable_spans(stored: StoredSpans, session_id: SessionId) -> Vec<CommissionSpan> {
     stored.unwrap_or_else(|error| {
         warn!(%error, %session_id, "commission markers unreadable; restoring without them");
         Vec::new()
@@ -211,36 +236,48 @@ pub(crate) fn read_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    let (session, decisions, notices, spans) =
-        read_stored(storage, session_id).map_err(|error| match error {
-            SessionError::Storage(StorageError::NotFound(_)) => {
-                stored_not_found(session_id, &error)
-            }
-            error => internal(&error),
-        })?;
+    let read = read_stored(storage, session_id, shown_calls)
+        .map_err(|error| unread(session_id, &error))?;
     restored(
-        &session,
-        agent_decisions(decisions, session_id, None),
-        notices,
-        readable_spans(spans, session_id),
+        &read.session,
+        agent_decisions(read.decisions, session_id, None),
+        read.notices,
+        readable_spans(read.spans, session_id),
     )
 }
 
-/// A stored session read on a read-only connection, and the decisions and
-/// notice logs kept beside it, which a restore goes on without when they
-/// cannot be read.
-fn read_stored(
+/// Only a session or store that is not there is not found; a store that cannot
+/// be read is an internal error.
+pub(crate) fn unread(session_id: SessionId, error: &SessionError) -> AcpError {
+    match error {
+        SessionError::Storage(StorageError::NotFound(_)) => stored_not_found(session_id, error),
+        error => internal(error),
+    }
+}
+
+/// A stored session read on a read-only connection, with the outputs of the
+/// calls `shown` names, and the decisions, notice logs and commission markers
+/// kept beside it, which a restore goes on without when they cannot be read.
+pub(crate) struct StoredRead {
+    pub(crate) session: StoredSession,
+    pub(crate) decisions: StoredDecisions,
+    pub(crate) notices: NoticeLogs,
+    pub(crate) spans: StoredSpans,
+}
+
+pub(crate) fn read_stored(
     storage: &StateDir,
     session_id: SessionId,
-) -> Result<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans), SessionError> {
+    shown: impl FnOnce(&StoredSession) -> Vec<String>,
+) -> Result<StoredRead, SessionError> {
     let database = SessionDatabase::open_read_only(storage)?;
-    let session = database.load_shown(session_id, shown_calls)?;
-    Ok((
+    let session = database.load_shown(session_id, shown)?;
+    Ok(StoredRead {
         session,
-        database.load_engine_decisions(session_id),
-        NoticeLogs::read(&database, session_id),
-        database.load_commission_spans(session_id),
-    ))
+        decisions: database.load_engine_decisions(session_id),
+        notices: NoticeLogs::read(&database, session_id),
+        spans: database.load_commission_spans(session_id),
+    })
 }
 
 /// The calls whose outputs a restore shows: each call of the active history,
@@ -251,27 +288,33 @@ fn shown_calls(session: &StoredSession) -> Vec<String> {
         session.meta.history_head,
         session.meta.pending_revert.is_some(),
     );
-    let calls = |items: &[HistoryItem], todo_only: bool| -> Vec<String> {
-        items
-            .iter()
-            .filter_map(|item| match &item.kind {
-                HistoryItemKind::ToolCall {
-                    call_id,
-                    name,
-                    input,
-                    ..
-                } if !todo_only || sets_todos(name, input) => Some(call_id.clone()),
-                _ => None,
-            })
-            .collect()
-    };
-    let mut shown = active_history_items(session.messages(), head)
-        .map(|history| calls(&history, false))
+    let active = active_history_items(session.messages(), head)
+        .map(|history| calls_in(&history, false))
         .unwrap_or_default();
-    shown.extend(calls(session.messages(), true));
+    with_todo_calls(active, session)
+}
+
+/// `shown` and each stored call that may have set the todo list, once each.
+fn with_todo_calls(mut shown: Vec<String>, session: &StoredSession) -> Vec<String> {
+    shown.extend(calls_in(session.messages(), true));
     shown.sort_unstable();
     shown.dedup();
     shown
+}
+
+fn calls_in(items: &[HistoryItem], todo_only: bool) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::ToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } if !todo_only || sets_todos(name, input) => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn sets_todos(name: &str, input: &Value) -> bool {
@@ -380,6 +423,30 @@ pub(crate) fn replay(
     kept: &Kept<'_>,
     media: Media,
 ) -> Vec<SessionUpdate> {
+    replay_span(
+        registry,
+        history,
+        cwd,
+        storage,
+        kept,
+        media,
+        0..history.len(),
+    )
+    .0
+}
+
+/// What [`replay`] shows of the messages `shown`, with what storage keeps beside
+/// them, and how many of its updates are shown once each message up to the end of
+/// `shown` is.
+pub(crate) fn replay_span(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    storage: &StateDir,
+    kept: &Kept<'_>,
+    media: Media,
+    shown: Range<usize>,
+) -> (Vec<SessionUpdate>, Vec<usize>) {
     let (mut updates, ends) = translate::replay_history_ends(
         registry,
         history,
@@ -387,6 +454,7 @@ pub(crate) fn replay(
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
         media,
+        shown.clone(),
     );
     carry_decisions(
         &mut updates,
@@ -394,9 +462,9 @@ pub(crate) fn replay(
         history,
         kept.decisions,
         Some(kept.archived),
-        0,
+        shown.start,
     );
-    carry_notices(&mut updates, &ends, history, kept);
+    carry_notices(&mut updates, &ends, history, kept, shown.start);
     carry_commissions(&mut updates, &ends, history, kept.spans);
     structured::replay(
         &mut updates,
@@ -406,8 +474,43 @@ pub(crate) fn replay(
         registry,
         &structured::policy(cwd),
     );
-    carry_turn_totals(&mut updates, kept.turn_totals);
-    updates
+    let messages = history.as_slice();
+    let closes = messages.get(shown.end).is_none_or(shows_prompt);
+    carry_turn_totals(
+        &mut updates,
+        kept.turn_totals,
+        open_turn(history, shown.start),
+        closes,
+    );
+    (updates, ends)
+}
+
+/// The prompt whose turn the messages from `from` on continue: the last message
+/// before them that shows what the user said.
+fn open_turn(history: &History, from: usize) -> Option<String> {
+    let before = history
+        .as_slice()
+        .get(..from)
+        .filter(|before| !before.is_empty())?;
+    let spans = translate::message_spans(history)?;
+    before
+        .iter()
+        .zip(&spans)
+        .rev()
+        .find(|(message, _)| shows_prompt(message))
+        .map(|(_, (id, _))| id.to_string())
+}
+
+/// Whether a replay shows `message` as the user's, which starts a turn.
+fn shows_prompt(message: &Message) -> bool {
+    message.role == Role::User
+        && !message.is_observation()
+        && (message.user_text().is_some()
+            || !message.documents.is_empty()
+            || message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })))
 }
 
 /// Puts each stored decision on the update it follows: a call's on the
@@ -416,7 +519,8 @@ pub(crate) fn replay(
 /// was made at, or on the first update when none is. One whose call or turn
 /// the replay does not show, or whose feature this build cannot name, is left
 /// out. `ends` counts the updates shown once each message is, from message
-/// `from` on, and `archived` the transcript items `history` no longer holds.
+/// `from` on up to the last message it counts, and `archived` the transcript
+/// items before `history`.
 /// Where that is unknown, as once a compaction archived what a subagent's
 /// transcript no longer holds, no turn's decision can be placed, so none is.
 /// A turn's decision made by the end of the messages before `from` is shown
@@ -438,7 +542,10 @@ pub(crate) fn carry_decisions(
             calls.entry(call.tool_call_id.to_string()).or_insert(at);
         }
     }
-    let item_ends = item_ends(history);
+    let item_ends = item_ends(history).map(|mut item_ends| {
+        item_ends.truncate(ends.len());
+        item_ends
+    });
     for row in decisions {
         let Some(event) = structured::stored_decision(row) else {
             continue;
@@ -550,17 +657,30 @@ fn shown_after(item_ends: &[usize], ends: &[usize], items: usize) -> usize {
 /// Puts each notice the replay tells on the last update shown of the messages
 /// before it, or on the first update when none is: what the harness wrote
 /// into the conversation after its item, and a logged row at the item its log
-/// counted. A replay with no update to carry one tells none.
+/// counted. A replay with no update to carry one tells none. `ends` counts the
+/// updates shown once each message is, from message `from` on up to the last
+/// message it counts, and the notices among those messages alone are told.
 fn carry_notices(
     updates: &mut [SessionUpdate],
     ends: &[usize],
     history: &History,
     kept: &Kept<'_>,
+    from: usize,
 ) {
-    let Some(item_ends) = item_ends(history) else {
+    let Some(mut item_ends) = item_ends(history) else {
         return;
     };
-    for notice in replayed_notices(history.active_items(), kept.notices, kept.archived) {
+    item_ends.truncate(ends.len());
+    let earlier = from
+        .checked_sub(1)
+        .and_then(|last| item_ends.get(last).copied());
+    let through = item_ends.last().copied().unwrap_or(0);
+    for notice in replayed_notices(history.active_items(), kept.notices, kept.archived)
+        .into_iter()
+        .filter(|notice| {
+            notice.position <= through && earlier.is_none_or(|earlier| notice.position > earlier)
+        })
+    {
         let (before, after) = updates.split_at_mut(shown_after(&item_ends, ends, notice.position));
         before
             .iter_mut()
@@ -572,10 +692,14 @@ fn carry_notices(
 
 /// Puts on the last update of each replayed user turn the totals storage
 /// kept of it. A turn stored before totals were kept, or one that made no
-/// request, states none.
+/// request, states none. The updates before the first prompt they show belong
+/// to the turn of prompt `open`, and the last turn they show ends with them
+/// only where they `close` it.
 pub(crate) fn carry_turn_totals(
     updates: &mut [SessionUpdate],
     kept: &HashMap<MessageId, TurnTotals>,
+    open: Option<String>,
+    close: bool,
 ) {
     if kept.is_empty() {
         return;
@@ -584,7 +708,7 @@ pub(crate) fn carry_turn_totals(
         .iter()
         .map(|(prompt, totals)| (prompt.to_string(), totals))
         .collect();
-    let mut turns: Vec<(usize, String)> = Vec::new();
+    let mut turns: Vec<(usize, String)> = open.map(|prompt| (0, prompt)).into_iter().collect();
     for (at, update) in updates.iter().enumerate() {
         if let SessionUpdate::UserMessageChunk(chunk) = update
             && let Some(id) = &chunk.message_id
@@ -601,7 +725,13 @@ pub(crate) fn carry_turn_totals(
         .map(|(at, _)| *at)
         .chain([updates.len()])
         .collect();
-    for ((start, prompt), end) in turns.iter().zip(ends) {
+    let closed = turns.len().saturating_sub(usize::from(!close));
+    for ((start, prompt), end) in turns
+        .iter()
+        .zip(ends)
+        .take(closed)
+        .filter(|((start, _), end)| start < end)
+    {
         let Some(totals) = kept.get(prompt) else {
             continue;
         };
@@ -648,7 +778,7 @@ pub(crate) fn replay_stored(
     request_cwd: &Path,
     tab: bool,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    read_replay(storage, session, tab)?
+    read_replay(storage, session, tab, ReplayExtent::Active)?
         .replay(registry, storage, request_cwd, Media::Inline)
         .map(|translated| translated.updates)
 }
@@ -657,7 +787,10 @@ pub(crate) fn replay_stored(
 /// translated, so a read that must not race a save is no longer than the read.
 pub(crate) struct StoredReplay {
     session: SessionId,
-    read: Option<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans)>,
+    read: Option<StoredRead>,
+    /// The transcript whose tail the replay shows, which a full replay has none of.
+    transcript: Option<Transcript>,
+    extent: ReplayExtent,
 }
 
 /// A replay's translation, with what it was made of.
@@ -667,20 +800,39 @@ pub(crate) struct TranslatedReplay {
     pub(crate) stored_items: usize,
     pub(crate) replayed_messages: usize,
     pub(crate) tool_outputs: usize,
+    /// Which units of the transcript a tail showed.
+    pub(crate) transcript: Option<TranscriptSpan>,
 }
 
-/// Reads what the replay of a session this process runs shows. A tab's session
-/// stores nothing while it is empty, so it reads as nothing.
+/// Reads what the replay of a session this process runs shows, the outputs of
+/// the calls it shows alone. A tab's session stores nothing while it is empty,
+/// so it reads as nothing.
 pub(crate) fn read_replay(
     storage: &StateDir,
     session: SessionId,
     tab: bool,
+    extent: ReplayExtent,
 ) -> Result<StoredReplay, AcpError> {
-    let read = match read_stored(storage, session) {
+    let mut transcript = None;
+    let stored = read_stored(storage, session, |stored| match extent {
+        ReplayExtent::Active => shown_calls(stored),
+        ReplayExtent::Tail => {
+            let read = Transcript::of(stored);
+            let calls = read.calls(read.tail_candidate()..read.total());
+            transcript = Some(read);
+            with_todo_calls(calls, stored)
+        }
+    });
+    let read = match stored {
         Err(SessionError::Storage(StorageError::NotFound(_))) if tab => None,
         stored => Some(stored.map_err(|error| internal(&error))?),
     };
-    Ok(StoredReplay { session, read })
+    Ok(StoredReplay {
+        session,
+        read,
+        transcript,
+        extent,
+    })
 }
 
 impl StoredReplay {
@@ -691,35 +843,51 @@ impl StoredReplay {
         request_cwd: &Path,
         media: Media,
     ) -> Result<TranslatedReplay, AcpError> {
-        let Some((stored, decisions, notices, spans)) = self.read else {
+        let Some(read) = self.read else {
             return Ok(TranslatedReplay {
                 updates: Vec::new(),
                 stored_items: 0,
                 replayed_messages: 0,
                 tool_outputs: 0,
+                transcript: (self.extent == ReplayExtent::Tail)
+                    .then(|| Transcript::default().whole()),
             });
         };
         let mut restored = restored(
-            &stored,
-            agent_decisions(decisions, self.session, None),
-            notices,
-            readable_spans(spans, self.session),
+            &read.session,
+            agent_decisions(read.decisions, self.session, None),
+            read.notices,
+            readable_spans(read.spans, self.session),
         )?;
-        let history =
-            History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
-        let updates = replay(
-            registry,
-            &history,
-            restored.cwd.as_deref().unwrap_or(request_cwd),
-            storage,
-            &restored.kept(),
-            media,
-        );
+        let active = mem::take(&mut restored.history);
+        let cwd = restored.cwd.as_deref().unwrap_or(request_cwd);
+        let (updates, replayed_messages, transcript) = match self.transcript {
+            Some(transcript) => {
+                let tail = transcript.tail(&Showing {
+                    registry,
+                    cwd,
+                    storage,
+                    kept: restored.kept(),
+                    media,
+                })?;
+                (
+                    tail.updates,
+                    tail.span.end - tail.span.start,
+                    Some(tail.span),
+                )
+            }
+            None => {
+                let history = History::restored(active).map_err(|e| internal(&e))?;
+                let updates = replay(registry, &history, cwd, storage, &restored.kept(), media);
+                (updates, history.len(), None)
+            }
+        };
         Ok(TranslatedReplay {
             updates,
-            stored_items: stored.messages().len(),
-            replayed_messages: history.len(),
+            stored_items: read.session.messages().len(),
+            replayed_messages,
             tool_outputs: restored.outputs.len(),
+            transcript,
         })
     }
 }

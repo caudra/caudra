@@ -19,6 +19,7 @@ use crate::outbound::{Caller, ConnectionId, Observer, span_notice};
 use crate::restore::observe_stored;
 use crate::server::{Queued, Server, SessionSlot};
 use crate::structured;
+use crate::transcript::ReplayExtent;
 
 pub(crate) const SESSION_OBSERVE: &str = "_caudra/session/observe";
 pub(crate) const OBSERVE_FEATURE: &str = "session/observe";
@@ -97,7 +98,7 @@ impl Server {
             Ok(Target::Queued) => {}
             Ok(Target::Active(state)) => {
                 let cwd = state.cwd.clone();
-                self.replay_active(caller, sid, cwd, Some(observer));
+                self.replay_active(caller, sid, cwd, Some(observer), ReplayExtent::Active);
             }
             Ok(Target::Stored(session)) => self.observe_stored(caller, session, observer),
             Err(error) => self.respond(caller, Err(error)),
