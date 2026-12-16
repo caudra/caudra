@@ -152,6 +152,7 @@ class ReleaseTests(unittest.TestCase):
             "graphs/artifact/Cargo.lock": b"version = 4\n",
             "graphs/guest/Cargo.lock": b"version = 4\n",
             "graphs/syntax-guest/Cargo.lock": b"version = 4\n",
+            "graphs/web-ui/bun.lock": b"{}\n",
             "rust-runtime/COPYRIGHT-library.html": b"runtime legal report\n",
         }
         graphs = [
@@ -159,14 +160,15 @@ class ReleaseTests(unittest.TestCase):
                 "name": name,
                 "package": package,
                 "version": version,
-                "default_features": True,
-                "lockfile": f"graphs/{name}/Cargo.lock",
+                "default_features": default_features,
+                "lockfile": f"graphs/{name}/{lockfile}",
                 "packages": ["fixture"],
             }
-            for name, package, version in (
-                ("artifact", "caudra", TAG[1:]),
-                ("guest", "workcell-js-guest", "0.1.0"),
-                ("syntax-guest", "workcell-syntax-guest", "0.1.0"),
+            for name, package, version, default_features, lockfile in (
+                ("artifact", "caudra", TAG[1:], True, "Cargo.lock"),
+                ("guest", "workcell-js-guest", "0.1.0", True, "Cargo.lock"),
+                ("syntax-guest", "workcell-syntax-guest", "0.1.0", True, "Cargo.lock"),
+                ("web-ui", "caudra-serve-web", "0.0.0", False, "bun.lock"),
             )
         ]
         evidence["manifest.json"] = json.dumps(
@@ -453,7 +455,15 @@ class ReleaseTests(unittest.TestCase):
 
     def test_expanded_manifest_requires_legal_evidence_and_resolvable_references(self):
         target = RELEASE.TARGETS[0]
-        for mutation in ("empty", "graphs", "packages", "notice", "runtime", "source"):
+        for mutation in (
+            "empty",
+            "graphs",
+            "web-ui",
+            "packages",
+            "notice",
+            "runtime",
+            "source",
+        ):
             files = self.attribution_files(target, "expanded")
             manifest = json.loads(files["manifest.json"])
             if mutation == "empty":
@@ -461,6 +471,10 @@ class ReleaseTests(unittest.TestCase):
                 manifest["files"] = []
             elif mutation in ("graphs", "packages"):
                 manifest[mutation] = []
+            elif mutation == "web-ui":
+                manifest["graphs"] = [
+                    graph for graph in manifest["graphs"] if graph["name"] != "web-ui"
+                ]
             elif mutation == "notice":
                 manifest["packages"][0]["notices"] = ["missing"]
             elif mutation == "runtime":
