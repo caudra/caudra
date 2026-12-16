@@ -56,6 +56,9 @@ pub(crate) const CLIENT_APPS_OPEN: &str = "caudra/appsOpen";
 /// The client `_meta` flag of a page that shows a computer's terminal when the agent's
 /// `computer.open` asks.
 pub(crate) const CLIENT_COMPUTERS_OPEN: &str = "caudra/computersOpen";
+/// The client `_meta` flag of a page that shows a computer's desktop when the agent's
+/// `computer.open` asks for it.
+pub(crate) const CLIENT_COMPUTER_DESKTOPS_OPEN: &str = "caudra/computerDesktopsOpen";
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
@@ -110,6 +113,9 @@ pub(crate) struct ClientProfile {
     /// Whether the client announced `caudra/computersOpen`: it shows a computer's terminal when
     /// asked.
     pub(crate) computers_open: bool,
+    /// Whether the client announced `caudra/computerDesktopsOpen`: it shows a computer's desktop
+    /// when asked.
+    pub(crate) computer_desktops_open: bool,
 }
 
 /// The session updates ACP lets an agent send only to a client that said it
@@ -131,6 +137,7 @@ impl ClientProfile {
             editor_saves: self.editor_saves,
             apps_open: self.apps_open,
             computers_open: self.computers_open,
+            computer_desktops_open: self.computer_desktops_open,
         }
     }
 
@@ -176,6 +183,7 @@ impl ClientProfile {
             editor_saves: flag(CLIENT_EDITOR_SAVES),
             apps_open: flag(CLIENT_APPS_OPEN),
             computers_open: flag(CLIENT_COMPUTERS_OPEN),
+            computer_desktops_open: flag(CLIENT_COMPUTER_DESKTOPS_OPEN),
         }
     }
 
@@ -1705,6 +1713,15 @@ mod tests {
         ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
             .ask_caps()
             .computers_open
+    }
+
+    #[test_case(json!({"_meta": {CLIENT_COMPUTER_DESKTOPS_OPEN: true}}) => true ; "a_client_that_announced_it")]
+    #[test_case(json!({"_meta": {CLIENT_COMPUTERS_OPEN: true}}) => false ; "a_client_that_shows_only_terminals")]
+    fn only_a_client_that_announced_it_shows_computer_desktops(capabilities: Value) -> bool {
+        let request = json!({"protocolVersion": 1, "clientCapabilities": capabilities});
+        ClientProfile::from_initialize(&serde_json::from_value(request).unwrap())
+            .ask_caps()
+            .computer_desktops_open
     }
 
     /// A flagged client's session keeps the agent's own question tools, and its MCP servers

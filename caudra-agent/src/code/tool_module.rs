@@ -2890,6 +2890,15 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("since"),
         action("resize"),
         action("close"),
+        action("screenshot"),
+        action("click"),
+        action("double_click"),
+        action("move"),
+        action("drag"),
+        action("scroll"),
+        action("type"),
+        action("key"),
+        action("clipboard"),
     ],
 };
 
@@ -2901,6 +2910,19 @@ const LOCAL_FILE: Param = Param::required(
     "A file on this machine, relative to the project unless absolute.",
 );
 const TERMINAL_ID: Param = Param::required("terminal", Type::Int, "A terminal id from `terminal`.");
+const SCREENSHOT_ID: Param = Param::required(
+    "screenshot_id",
+    Type::Str,
+    "The `screenshot_id` of the screenshot whose pixels `x` and `y` count in.",
+);
+const SCREEN_X: Param = Param::required("x", Type::Int, "Pixels from the screenshot's left edge.");
+const SCREEN_Y: Param = Param::required("y", Type::Int, "Pixels from the screenshot's top edge.");
+const MOUSE_BUTTON: Param = Param::optional(
+    "button",
+    Type::OneOf(&["left", "middle", "right"]),
+    Fallback::Null,
+    "The mouse button: `left` by default.",
+);
 
 pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
     cues: &["computer", "sandbox", "virtual machine", "linux box"],
@@ -3095,11 +3117,17 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "A terminal already open in the computer, to show instead of opening one.",
                 ),
+                Param::optional(
+                    "view",
+                    Type::OneOf(&["terminal", "desktop"]),
+                    Fallback::Null,
+                    "What to show: `terminal` by default, or `desktop` for the computer's desktop.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Shows the user a terminal of a running computer: `terminal`, or a new login shell. Every web page that shows this session opens it in a tab, in front when the page shows this session's chat. Returns `{ terminal, cols, rows, opened }`, where `opened` counts the pages asked. At 0 no page shows this session, as in the terminal UI, an ACP client, the phone app or a linked machine, so check `opened` before you tell the user they can see the terminal, and close a shell you opened only to show it.",
+            page: "Shows the user a terminal of a running computer: `terminal`, or a new login shell. Every web page that shows this session opens it in a tab, in front when the page shows this session's chat. Returns `{ terminal, cols, rows, opened }`, where `opened` counts the pages asked. At 0 no page shows this session, as in the terminal UI, an ACP client, the phone app or a linked machine, so check `opened` before you tell the user they can see the terminal, and close a shell you opened only to show it. With `{ view: \"desktop\" }` it shows the computer's desktop instead and returns `{ computer, width, height, opened }`.",
         },
         MemberDoc {
             name: "send",
@@ -3159,6 +3187,141 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: false,
             read_first: false,
             page: "Closes the terminal and ends its shell. Returns `{ closed }`.",
+        },
+        MemberDoc {
+            name: "screenshot",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional(
+                    "max_dimension",
+                    Type::Int,
+                    Fallback::Null,
+                    "The longest edge in pixels, from 64 to 8192: 1280 by default.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: true,
+            read_first: false,
+            page: "Takes a PNG of the desktop of a running computer whose image has one, such as `desktop-ubuntu`, scaled to fit `max_dimension`. Returns `{ path, width, height, screenshot_id }`: `path` is the file on this machine, which `view_image` shows you, and `width` and `height` its pixels. Pass `screenshot_id` to the pointer calls, whose `x` and `y` count in this screenshot's pixels. An id expires after 10 minutes, and once the screen changed size, so take a new screenshot when a call refuses it. An image without a desktop is refused.",
+        },
+        MemberDoc {
+            name: "click",
+            params: &[
+                COMPUTER_NAME,
+                SCREENSHOT_ID,
+                SCREEN_X,
+                SCREEN_Y,
+                MOUSE_BUTTON,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Moves the pointer to `x`, `y` and clicks. Returns `{ sent }`, the input events sent. Like every pointer, keyboard and clipboard-setting call, it asks the user once for this computer unless they allowed it already.",
+        },
+        MemberDoc {
+            name: "double_click",
+            params: &[
+                COMPUTER_NAME,
+                SCREENSHOT_ID,
+                SCREEN_X,
+                SCREEN_Y,
+                MOUSE_BUTTON,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Moves the pointer to `x`, `y` and clicks twice. Returns `{ sent }`.",
+        },
+        MemberDoc {
+            name: "move",
+            params: &[COMPUTER_NAME, SCREENSHOT_ID, SCREEN_X, SCREEN_Y],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Moves the pointer to `x`, `y` without clicking. Returns `{ sent }`.",
+        },
+        MemberDoc {
+            name: "drag",
+            params: &[
+                COMPUTER_NAME,
+                SCREENSHOT_ID,
+                SCREEN_X,
+                SCREEN_Y,
+                Param::required("to_x", Type::Int, "Where it ends, from the left edge."),
+                Param::required("to_y", Type::Int, "Where it ends, from the top edge."),
+                MOUSE_BUTTON,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Presses the button at `x`, `y`, moves to `to_x`, `to_y` in steps, and releases it there. Returns `{ sent }`.",
+        },
+        MemberDoc {
+            name: "scroll",
+            params: &[
+                COMPUTER_NAME,
+                SCREENSHOT_ID,
+                SCREEN_X,
+                SCREEN_Y,
+                Param::optional(
+                    "dx",
+                    Type::Int,
+                    Fallback::Null,
+                    "Wheel notches to the right, negative for left.",
+                ),
+                Param::optional(
+                    "dy",
+                    Type::Int,
+                    Fallback::Null,
+                    "Wheel notches down, negative for up.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Turns the wheel over `x`, `y`, at most 50 notches on each axis. Returns `{ sent }`.",
+        },
+        MemberDoc {
+            name: "type",
+            params: &[
+                COMPUTER_NAME,
+                Param::required(TEXT_FIELD, Type::Str, "The text, up to 4096 characters."),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Types `text` into the focused window, with a newline as Enter and a tab as Tab. Returns `{ sent }`. Use `key` for shortcuts.",
+        },
+        MemberDoc {
+            name: "key",
+            params: &[
+                COMPUTER_NAME,
+                Param::required(
+                    "keys",
+                    Type::Str,
+                    "Combos separated by spaces, such as `ctrl+l`, `enter` or `ctrl+shift+t alt+f4`.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Presses each combo in turn, holding its modifiers (`ctrl`, `shift`, `alt` or `super`) around its key: one character, or a name such as `enter`, `tab`, `escape`, `backspace`, `left`, `pageup` or `f5`. Up to 16 combos. Returns `{ sent }`.",
+        },
+        MemberDoc {
+            name: "clipboard",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional(
+                    TEXT_FIELD,
+                    Type::Str,
+                    Fallback::Null,
+                    "Text to put on the clipboard, up to 64 KiB. Leave it out to read the clipboard.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Reads the desktop's clipboard, returning `{ text, truncated }` with up to 64 KiB of text, or sets it to `text`, returning `{ bytes }`. Paste what you set with `key(name, \"ctrl+v\")`, or `ctrl+shift+v` in a terminal.",
         },
     ],
 };

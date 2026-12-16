@@ -32,6 +32,8 @@ pub const BACKEND_KIND: &str = "microsandbox";
 /// Never created: naming it keeps `~/.microsandbox/config.json` and `MSB_CONFIG_PATH` out.
 const CONFIG_FILE: &str = "config.json";
 const MIB_PER_GIB: u32 = 1024;
+/// Files Caudra hands a guest hold secrets, readable by root alone.
+const GUEST_FILE_MODE: u32 = 0o600;
 const EMPTY_TERMINAL: &str = "a terminal needs at least one row and one column";
 /// The most log entries one read holds in memory, whatever its byte budget.
 const MAX_LOG_ENTRIES: usize = 4096;
@@ -116,6 +118,13 @@ impl ComputerBackend for MicrosandboxBackend {
         }
         for (key, value) in &spec.env {
             builder = builder.env(key, value);
+        }
+        if !spec.files.is_empty() {
+            builder = builder.patch(|patches| {
+                spec.files.iter().fold(patches, |patches, file| {
+                    patches.copy_file(&file.host, &file.guest, Some(GUEST_FILE_MODE), true)
+                })
+            });
         }
         let sandbox = builder.create_detached().await.map_err(backend_error)?;
         info_of(&sandbox).await
@@ -325,11 +334,23 @@ impl ComputerBackend for MicrosandboxBackend {
     }
 
     async fn inspect_image(&self, reference: &str) -> Result<ImageInfo, BackendError> {
-        let detail = Image::inspect_local(&self.context, &stored_reference(reference))
-            .await
+        let detail =
+            match Image::inspect_local(&self.context, &stored_reference(reference)).await {
+                Err(MicrosandboxError::ImageNotFound(_)) => {
+                    Image::inspect_local(&self.context, reference).await
+                }
+                inspected => inspected,
+            }
             .map_err(backend_error)?;
-        let labels = detail
-            .config
+        let config = detail.config;
+        let command = config
+            .iter()
+            .flat_map(|config| [&config.entrypoint, &config.cmd])
+            .flatten()
+            .flatten()
+            .cloned()
+            .collect();
+        let labels = config
             .and_then(|config| config.labels)
             .and_then(|labels| match labels {
                 serde_json::Value::Object(labels) => Some(labels),
@@ -345,6 +366,7 @@ impl ComputerBackend for MicrosandboxBackend {
         Ok(ImageInfo {
             digest: detail.handle.manifest_digest().map(str::to_owned),
             labels,
+            command,
         })
     }
 
@@ -477,7 +499,7 @@ fn state(status: SandboxStatus) -> ComputerState {
 }
 
 /// The SDK records a pulled image under its normalized reference, `docker.io/library/ubuntu:24.04`
-/// for `ubuntu:24.04`.
+/// for `ubuntu:24.04`, and a loaded archive under the reference the archive names.
 fn stored_reference(reference: &str) -> String {
     reference
         .parse::<Reference>()

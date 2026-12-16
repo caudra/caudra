@@ -161,7 +161,7 @@ The agent arms a hook with the `hooks` calls in [`code`](/docs/code/#tools-reach
 
 ### caudra-computers
 
-It is on by default. It teaches the agent to work in [computers](/docs/computers/): commands through `exec` and terminals, files through `read`, `write`, `upload` and `download`, and shared terminals it shows you with `computer.open`. It tells the agent to reuse a computer that fits, to say why before it creates or removes one, and that what you allow holds only in the computer you allowed it in.
+It is on by default. It teaches the agent to work in [computers](/docs/computers/): commands through `exec` and terminals, files through `read`, `write`, `upload` and `download`, shared terminals it shows you with `computer.open`, and the desktop of an image that has one. It tells the agent to reuse a computer that fits, to say why before it creates or removes one, and that what you allow holds only in the computer you allowed it in.
 
 ### caudra-plugin-dev
 

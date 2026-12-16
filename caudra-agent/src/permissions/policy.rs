@@ -199,10 +199,11 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
 /// no mark and asks; the unscoped allow on the `code` tool itself is never
 /// weighed for a call a snippet makes.
 ///
-/// Listing computers and their images and inspecting one only read what the
-/// Computers page shows, and a terminal this session opened is the agent's
-/// own, so the computer tool's identity reaches its metadata resource and a
-/// terminal resource marked as the session's own. Reading a file in a
+/// Listing computers and their images, inspecting one, and looking at its
+/// desktop only read what the Computers page shows, and a terminal this session
+/// opened is the agent's own, so the computer tool's identity reaches its
+/// metadata resource, reads of its desktop resource, and a terminal resource
+/// marked as the session's own. Reading a file in a
 /// computer, or a terminal another session opened, carries neither and asks.
 pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
     let allow = |subject: PermissionSubject, resource: PermissionResourceConstraint| PolicyRule {
@@ -261,6 +262,18 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
             PermissionResourceConstraint {
                 kind: PermissionResourceKind::Custom {
                     name: native::computer::METADATA_RESOURCE.into(),
+                },
+                selector: PermissionResourceSelector::Any,
+                access: Some(PermissionResourceAccess::Read),
+                protected: Some(false),
+                attributes: BTreeMap::new(),
+            },
+        ),
+        allow(
+            computer_subject(),
+            PermissionResourceConstraint {
+                kind: PermissionResourceKind::Custom {
+                    name: native::computer::DESKTOP_RESOURCE.into(),
                 },
                 selector: PermissionResourceSelector::Any,
                 access: Some(PermissionResourceAccess::Read),

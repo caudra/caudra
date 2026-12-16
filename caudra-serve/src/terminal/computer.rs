@@ -275,6 +275,7 @@ mod tests {
                 network: ComputerNetwork::None,
                 ports: Vec::new(),
                 env: Vec::new(),
+                files: Vec::new(),
             };
             backend.create(&spec).await.unwrap();
             let job = backend.start_pty(NAME, &shell_spec(CWD)).await.unwrap();

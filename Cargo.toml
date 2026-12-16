@@ -351,6 +351,7 @@ jiff = { version = "1.1", default-features = false, features = ["std", "tz-syste
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+vnc-rs = "0.6.1"
 flume = { version = "0.12", default-features = false, features = ["async", "select"] }
 pin-project-lite = "0.2"
 rustix = { version = "1", default-features = false, features = ["process"] }

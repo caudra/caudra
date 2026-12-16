@@ -1,0 +1,160 @@
+//! What the agent's pointer calls send the desktop, as RFB pointer events.
+
+/// One RFB input event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// The pointer at (`x`, `y`) with `buttons` held, one bit each.
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Key {
+        keysym: u32,
+        down: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Button {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+impl Button {
+    const fn mask(self) -> u8 {
+        match self {
+            Self::Left => 1,
+            Self::Middle => 1 << 1,
+            Self::Right => 1 << 2,
+        }
+    }
+}
+
+const WHEEL_UP: u8 = 1 << 3;
+const WHEEL_DOWN: u8 = 1 << 4;
+const WHEEL_LEFT: u8 = 1 << 5;
+const WHEEL_RIGHT: u8 = 1 << 6;
+/// The most wheel notches one scroll turns on each axis.
+pub const MAX_SCROLL_NOTCHES: u32 = 50;
+/// The pointer moves through this many points between a drag's ends, so the guest sees a drag.
+const DRAG_STEPS: i32 = 8;
+
+pub type Point = (u16, u16);
+
+fn at((x, y): Point, buttons: u8) -> Input {
+    Input::Pointer { x, y, buttons }
+}
+
+/// `count` presses of `button` at `point`.
+pub fn click(point: Point, button: Button, count: u8) -> Vec<Input> {
+    let mut inputs = vec![at(point, 0)];
+    for _ in 0..count {
+        inputs.push(at(point, button.mask()));
+        inputs.push(at(point, 0));
+    }
+    inputs
+}
+
+pub fn moved(point: Point) -> Vec<Input> {
+    vec![at(point, 0)]
+}
+
+/// `button` pressed at `from`, carried to `to` and let go there.
+pub fn drag(from: Point, to: Point, button: Button) -> Vec<Input> {
+    let held = button.mask();
+    let step = |start: u16, end: u16, index: i32| {
+        let travelled = (i32::from(end) - i32::from(start)) * index / DRAG_STEPS;
+        u16::try_from(i32::from(start) + travelled).unwrap_or(end)
+    };
+    let mut inputs = vec![at(from, 0), at(from, held)];
+    inputs.extend(
+        (1..=DRAG_STEPS)
+            .map(|index| at((step(from.0, to.0, index), step(from.1, to.1, index)), held)),
+    );
+    inputs.push(at(to, 0));
+    inputs
+}
+
+/// The wheel turned `dx` notches right and `dy` down at `point`, negative for left and up, each
+/// at most [`MAX_SCROLL_NOTCHES`].
+pub fn scroll(point: Point, dx: i32, dy: i32) -> Vec<Input> {
+    let notches = |delta: i32, negative: u8, positive: u8| {
+        let mask = match delta < 0 {
+            true => negative,
+            false => positive,
+        };
+        (0..delta.unsigned_abs().min(MAX_SCROLL_NOTCHES)).flat_map(move |_| [mask, 0])
+    };
+    let mut inputs = vec![at(point, 0)];
+    inputs.extend(
+        notches(dy, WHEEL_UP, WHEEL_DOWN)
+            .chain(notches(dx, WHEEL_LEFT, WHEEL_RIGHT))
+            .map(|buttons| at(point, buttons)),
+    );
+    inputs
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::{Button, Input, MAX_SCROLL_NOTCHES, Point, click, drag, scroll};
+
+    const POINT: Point = (10, 20);
+    const ELSEWHERE: Point = (90, 4);
+
+    fn pointer((x, y): Point, buttons: u8) -> Input {
+        Input::Pointer { x, y, buttons }
+    }
+
+    fn held(inputs: &[Input]) -> Vec<u8> {
+        inputs
+            .iter()
+            .map(|input| match input {
+                Input::Pointer { buttons, .. } => *buttons,
+                Input::Key { .. } => panic!("a pointer call sent a key: {input:?}"),
+            })
+            .collect()
+    }
+
+    #[test_case(Button::Left, 1, &[0, 1, 0] ; "a_left_click")]
+    #[test_case(Button::Right, 1, &[0, 4, 0] ; "a_right_click")]
+    #[test_case(Button::Left, 2, &[0, 1, 0, 1, 0] ; "a_double_click")]
+    fn a_click_presses_and_lets_go_in_place(button: Button, count: u8, expected: &[u8]) {
+        let inputs = click(POINT, button, count);
+
+        assert!(
+            inputs
+                .iter()
+                .all(|input| matches!(input, Input::Pointer { x: 10, y: 20, .. }))
+        );
+        assert_eq!(held(&inputs), expected);
+    }
+
+    #[test]
+    fn a_drag_holds_the_button_from_one_end_to_the_other() {
+        let inputs = drag(POINT, ELSEWHERE, Button::Left);
+
+        assert_eq!(inputs[1], pointer(POINT, 1));
+        assert_eq!(inputs[inputs.len() - 2], pointer(ELSEWHERE, 1));
+        assert_eq!(inputs.last(), Some(&pointer(ELSEWHERE, 0)));
+    }
+
+    #[test_case(0, 2, &[0, 16, 0, 16, 0] ; "down")]
+    #[test_case(0, -1, &[0, 8, 0] ; "up")]
+    #[test_case(-1, 0, &[0, 32, 0] ; "left")]
+    #[test_case(1, 0, &[0, 64, 0] ; "right")]
+    fn a_scroll_turns_the_wheel_a_notch_at_a_time(dx: i32, dy: i32, expected: &[u8]) {
+        assert_eq!(held(&scroll(POINT, dx, dy)), expected);
+    }
+
+    #[test]
+    fn a_scroll_turns_at_most_the_bound() {
+        let inputs = scroll(POINT, 0, i32::MIN);
+
+        assert_eq!(inputs.len(), 1 + 2 * MAX_SCROLL_NOTCHES as usize);
+    }
+}

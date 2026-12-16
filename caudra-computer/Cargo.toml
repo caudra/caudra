@@ -24,6 +24,8 @@ bytes = { workspace = true }
 caudra-config = { workspace = true }
 caudra-storage = { workspace = true }
 clap = { workspace = true }
+getrandom = { workspace = true }
+image = { workspace = true }
 libc = { workspace = true }
 microsandbox = { workspace = true }
 microsandbox-filesystem = { workspace = true }
@@ -35,11 +37,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "macros"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+vnc-rs = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+flate2 = { workspace = true }
 rusqlite = { workspace = true }
 test-case = { workspace = true }
 

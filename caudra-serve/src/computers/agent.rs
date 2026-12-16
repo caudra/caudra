@@ -35,8 +35,8 @@ use workcell_output_filter::{
 use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecoder};
 
 use super::{
-    ComputerRefusal, ComputerService, ComputerView, created, plain, service, started, stopped,
-    terminal_in,
+    ComputerRefusal, ComputerService, ComputerView, created, desktop, plain, service, started,
+    stopped, terminal_in,
 };
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
@@ -271,6 +271,16 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 opener: inside.opener,
             })
         }
+        request @ (AgentRequest::Screenshot { .. }
+        | AgentRequest::Click { .. }
+        | AgentRequest::DoubleClick { .. }
+        | AgentRequest::Move { .. }
+        | AgentRequest::Drag { .. }
+        | AgentRequest::Scroll { .. }
+        | AgentRequest::Type { .. }
+        | AgentRequest::Key { .. }
+        | AgentRequest::Clipboard { .. }
+        | AgentRequest::Desktop { .. }) => desktop::answer(service, request, expected).await?,
     })
 }
 
@@ -511,7 +521,7 @@ async fn exec(
 
 /// Starts the command in a task of its own, which kills it when the call that asked was dropped
 /// before it heard of the command, so no command runs that nobody holds.
-async fn started_run(
+pub(super) async fn started_run(
     computers: Arc<Computers>,
     name: String,
     spec: ExecSpec,
@@ -533,21 +543,21 @@ async fn started_run(
 
 /// A command the server killed unless it ended, so a call that is dropped or runs out of time
 /// stops it. The kill runs in a task of its own, so dropping the call mid-kill keeps it going.
-struct Running(Option<Box<dyn ExecRun>>);
+pub(super) struct Running(pub(super) Option<Box<dyn ExecRun>>);
 
 impl Running {
-    async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
+    pub(super) async fn next(&mut self) -> Result<Option<ExecEvent>, BackendError> {
         match &mut self.0 {
             Some(run) => run.next().await,
             None => Ok(None),
         }
     }
 
-    fn ended(&mut self) {
+    pub(super) fn ended(&mut self) {
         self.0 = None;
     }
 
-    async fn kill(&mut self) {
+    pub(super) async fn kill(&mut self) {
         if let Some(run) = self.0.take()
             && let Err(error) = tokio::spawn(terminate(run)).await
         {
@@ -700,16 +710,24 @@ fn since(printed: Printed) -> SinceReply {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use axum::body::Bytes;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
-        AGENT_PATH, AgentCall, AgentReply, AgentRequest, DescribeReply, ExecReply, MAX_FILE_BYTES,
-        MAX_KEYS_BYTES, PROTOCOL_VERSION, ReadReply, SinceReply,
+        AGENT_PATH, AgentCall, AgentReply, AgentRequest, ClipboardReply, DescribeReply, ExecReply,
+        MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, PROTOCOL_VERSION, PointerButton,
+        ReadReply, ScreenshotReply, SinceReply,
     };
-    use caudra_computer::backend::{BackendError, Command};
+    use caudra_computer::backend::{BackendError, Command, ImageInfo};
+    use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
+    use caudra_computer::desktop::DesktopError;
+    use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
+    use caudra_computer::desktop::input::{self, Button, Input};
+    use caudra_computer::desktop::keys::{self, KeyError};
+    use caudra_computer::desktop::shots::ShotError;
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
     use http::{Method, StatusCode};
@@ -718,6 +736,7 @@ mod tests {
     use tokio::time::{self, Instant};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
+    use super::super::desktop::{GET_CLIPBOARD, SET_CLIPBOARD};
     use super::{Capture, ComputerRefusal, NEWLINE, since};
     use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
@@ -747,6 +766,16 @@ mod tests {
     /// Long enough for the fake terminal's echo, so one that never answers fails the test.
     const WAIT: Duration = Duration::from_secs(30);
     const POLL: Duration = Duration::from_millis(10);
+    const IMAGE_USER: &str = "ubuntu";
+    const VNC_PORT: &str = "5901";
+    const HALF_WIDTH: u32 = FAKE_WIDTH as u32 / 2;
+    const HALF_HEIGHT: u32 = FAKE_HEIGHT as u32 / 2;
+    const UNKNOWN_SHOT: &str = "shot-999";
+    const CLIPBOARD_TEXT: &str = "hi-42";
+    const XCLIP_FAILED: i32 = 1;
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    /// Where a PNG's header chunk holds the width, the height following it.
+    const PNG_WIDTH_AT: usize = 16;
 
     struct Rig {
         server: TestServer,
@@ -860,6 +889,68 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// Creates computer [`NAME`] from an image with a desktop, answering its fake desktop.
+        fn desktop(&self) -> Arc<FakeDesktop> {
+            let labels = BTreeMap::from([
+                (USER_LABEL.to_owned(), IMAGE_USER.to_owned()),
+                (VNC_LABEL.to_owned(), VNC_PORT.to_owned()),
+            ]);
+            self.backend().add_image(
+                IMAGE,
+                ImageInfo {
+                    labels,
+                    ..ImageInfo::default()
+                },
+            );
+            let id = self.created(NAME)["id"].as_str().unwrap().parse().unwrap();
+            let desktops = self.server.server.computers().fake_desktops().unwrap();
+            desktops.desktop(id)
+        }
+
+        /// A screenshot of [`NAME`] at half the screen's size.
+        fn half_screenshot(&self) -> ScreenshotReply {
+            let shot = self.call(AgentRequest::Screenshot {
+                name: NAME.to_owned(),
+                max_dimension: Some(HALF_WIDTH),
+            });
+            serde_json::from_value(shot.unwrap()).unwrap()
+        }
+
+        fn clipboard(&self, text: Option<&str>) -> Result<Value, String> {
+            self.call(AgentRequest::Clipboard {
+                name: NAME.to_owned(),
+                text: text.map(str::to_owned),
+            })
+        }
+    }
+
+    fn canned(stdout: &[u8], code: i32) -> CannedExec {
+        CannedExec {
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            code,
+            hangs: false,
+            chunk: None,
+        }
+    }
+
+    fn click(screenshot_id: &str, x: u32, y: u32) -> AgentRequest {
+        AgentRequest::Click {
+            name: NAME.to_owned(),
+            x,
+            y,
+            screenshot_id: screenshot_id.to_owned(),
+            button: PointerButton::Left,
+        }
+    }
+
+    /// Where a pixel of a half-size screenshot lands on the screen: the middle of the two
+    /// screen pixels it covers, rounded down.
+    fn doubled(x: u32, y: u32) -> (u16, u16) {
+        ((2 * x + 1) as u16, (2 * y + 1) as u16)
+    }
+
     fn create(name: &str) -> AgentRequest {
         AgentRequest::Create {
             name: name.to_owned(),
@@ -879,6 +970,196 @@ mod tests {
             env: BTreeMap::new(),
             timeout_sec,
         }
+    }
+
+    #[test]
+    fn a_screenshot_is_a_png_of_the_size_it_names() {
+        let rig = Rig::start();
+        rig.desktop();
+
+        let shot = rig.half_screenshot();
+
+        let png = STANDARD.decode(&shot.png).unwrap();
+        let dimension = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert!(png.starts_with(PNG_SIGNATURE));
+        assert_eq!((shot.width, shot.height), (HALF_WIDTH, HALF_HEIGHT));
+        assert_eq!(
+            (dimension(PNG_WIDTH_AT), dimension(PNG_WIDTH_AT + 4)),
+            (HALF_WIDTH, HALF_HEIGHT)
+        );
+    }
+
+    #[test_case(|id: &str| click(id, 10, 20), input::click(doubled(10, 20), Button::Left, 1) ; "click")]
+    #[test_case(|id: &str| AgentRequest::DoubleClick { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), button: PointerButton::Right },
+        input::click(doubled(10, 20), Button::Right, 2) ; "double_click")]
+    #[test_case(|id: &str| AgentRequest::Move { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned() },
+        input::moved(doubled(10, 20)) ; "move")]
+    #[test_case(|id: &str| AgentRequest::Drag { name: NAME.to_owned(), x: 10, y: 20, to_x: 30, to_y: 40, screenshot_id: id.to_owned(), button: PointerButton::Left },
+        input::drag(doubled(10, 20), doubled(30, 40), Button::Left) ; "drag")]
+    #[test_case(|id: &str| AgentRequest::Scroll { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), dx: 0, dy: -2 },
+        input::scroll(doubled(10, 20), 0, -2) ; "scroll")]
+    #[test_case(|id: &str| click(id, HALF_WIDTH - 1, HALF_HEIGHT - 1),
+        input::click((FAKE_WIDTH - 1, FAKE_HEIGHT - 1), Button::Left, 1) ; "the_last_pixel")]
+    fn a_pointer_call_lands_where_the_screenshot_shows(
+        request: fn(&str) -> AgentRequest,
+        expected: Vec<Input>,
+    ) {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+
+        let sent = rig.call(request(&shot.screenshot_id)).unwrap();
+
+        assert_eq!(sent, json!({"sent": expected.len()}));
+        assert_eq!(desktop.inputs(), expected);
+    }
+
+    #[test_case(true, |id: &str| ShotError::Stale(id.to_owned()) ; "after_the_screen_changed_size")]
+    #[test_case(false, |_: &str| ShotError::Unknown(UNKNOWN_SHOT.to_owned()) ; "never_taken")]
+    fn a_pointer_call_on_a_screenshot_that_no_longer_holds_is_refused(
+        resized: bool,
+        expected: fn(&str) -> ShotError,
+    ) {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+        let id = match resized {
+            true => {
+                desktop.resize(FAKE_HEIGHT, FAKE_WIDTH);
+                shot.screenshot_id
+            }
+            false => UNKNOWN_SHOT.to_owned(),
+        };
+
+        let refused = rig.call(click(&id, 0, 0));
+
+        assert_eq!(refused, Err(expected(&id).to_string()));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_pointer_call_outside_the_screenshot_is_refused() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+
+        let refused = rig.call(click(&shot.screenshot_id, HALF_WIDTH, 0));
+
+        let outside = ShotError::Outside {
+            id: shot.screenshot_id,
+            x: HALF_WIDTH,
+            y: 0,
+            width: HALF_WIDTH,
+            height: HALF_HEIGHT,
+        };
+        assert_eq!(refused, Err(outside.to_string()));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned() }, keys::typed(TYPED).unwrap() ; "typed_text")]
+    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+shift+a ctrl+shift+c".to_owned() },
+        keys::combos("ctrl+shift+a ctrl+shift+c").unwrap() ; "key_combos")]
+    fn keyboard_calls_reach_the_desktop(request: AgentRequest, expected: Vec<Input>) {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+
+        rig.call(request).unwrap();
+
+        assert_eq!(desktop.inputs(), expected);
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused() {
+        let rig = Rig::start();
+        rig.desktop();
+
+        let refused = rig.call(AgentRequest::Key {
+            name: NAME.to_owned(),
+            keys: TYPED.to_owned(),
+        });
+
+        let unknown = KeyError::Unknown(TYPED.split_whitespace().next().unwrap().to_owned());
+        assert_eq!(refused, Err(DesktopError::Key(unknown).to_string()));
+    }
+
+    #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None } ; "screenshot")]
+    #[test_case(click(UNKNOWN_SHOT, 0, 0) ; "click")]
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned() } ; "type")]
+    #[test_case(AgentRequest::Clipboard { name: NAME.to_owned(), text: None } ; "clipboard")]
+    #[test_case(AgentRequest::Desktop { name: NAME.to_owned() } ; "open")]
+    fn a_computer_whose_image_has_no_desktop_is_refused(request: AgentRequest) {
+        let rig = Rig::start();
+        rig.created(NAME);
+
+        let refused = rig.call(request);
+
+        assert_eq!(
+            refused,
+            Err(RegistryError::NoDesktop(NAME.to_owned()).to_string())
+        );
+    }
+
+    #[test]
+    fn opening_the_desktop_answers_its_size() {
+        let rig = Rig::start();
+        rig.desktop();
+
+        let opened = rig.call(AgentRequest::Desktop {
+            name: NAME.to_owned(),
+        });
+
+        let id = rig
+            .call(AgentRequest::Get {
+                name: NAME.to_owned(),
+            })
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(
+            opened,
+            Ok(json!({"computer": id, "width": FAKE_WIDTH, "height": FAKE_HEIGHT}))
+        );
+    }
+
+    #[test_case(0, Ok(json!({"bytes": CLIPBOARD_TEXT.len()})) ; "set")]
+    #[test_case(XCLIP_FAILED, Err(ComputerRefusal::Clipboard(format!("xclip exited with {XCLIP_FAILED}")).to_string()) ; "failed")]
+    fn the_clipboard_is_set_with_xclip(code: i32, expected: Result<Value, String>) {
+        let rig = Rig::start();
+        rig.desktop();
+        rig.backend()
+            .on_exec(Command::Shell(SET_CLIPBOARD.to_owned()), canned(b"", code));
+
+        assert_eq!(rig.clipboard(Some(CLIPBOARD_TEXT)), expected);
+    }
+
+    #[test]
+    fn clipboard_text_past_the_limit_is_refused_before_it_runs() {
+        let rig = Rig::start();
+        rig.desktop();
+        let text = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let execs = rig.backend().execs();
+
+        let refused = rig.clipboard(Some(&text));
+
+        assert_eq!(
+            refused,
+            Err(ComputerRefusal::ClipboardTooLarge(text.len()).to_string())
+        );
+        assert_eq!(rig.backend().execs(), execs);
+    }
+
+    #[test_case(CLIPBOARD_TEXT.as_bytes().to_vec(), CLIPBOARD_TEXT.to_owned(), false ; "short_text")]
+    #[test_case(vec![b'x'; MAX_CLIPBOARD_BYTES + 10], "x".repeat(MAX_CLIPBOARD_BYTES), true ; "text_past_the_limit")]
+    #[test_case([vec![b'x'; MAX_CLIPBOARD_BYTES - 1], "é".as_bytes().to_vec()].concat(), "x".repeat(MAX_CLIPBOARD_BYTES - 1), true ;
+        "a_character_cut_at_the_limit")]
+    fn the_clipboard_is_read_with_xclip(stdout: Vec<u8>, text: String, truncated: bool) {
+        let rig = Rig::start();
+        rig.desktop();
+        rig.backend()
+            .on_exec(Command::Shell(GET_CLIPBOARD.to_owned()), canned(&stdout, 0));
+
+        let read = rig.clipboard(None).unwrap();
+
+        assert_eq!(read, json!(ClipboardReply { text, truncated }));
     }
 
     #[test]

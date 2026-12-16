@@ -1,5 +1,5 @@
 //! The front ends that open a tab when the agent asks, each for the session it shows: an app's UI
-//! for `apps.open`, a computer's terminal for `computer.open`. Also the address of the running
+//! for `apps.open`, a computer's terminal or desktop for `computer.open`. Also the address of the running
 //! `caudra serve` page that shows an app.
 
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -20,6 +20,8 @@ pub enum Opening<'a> {
     App(&'a str),
     /// Terminal `terminal`, which runs in computer `computer` of the server's own node.
     Terminal { computer: &'a str, terminal: u64 },
+    /// The desktop of computer `computer` of the server's own node.
+    Desktop { computer: &'a str },
 }
 
 /// Asks the front end to open a tab, and answers how many clients it asked.
@@ -121,6 +123,7 @@ mod tests {
 
     #[test_case(Opening::App(APP) ; "an_app")]
     #[test_case(Opening::Terminal { computer: COMPUTER, terminal: TERMINAL } ; "a_terminal")]
+    #[test_case(Opening::Desktop { computer: COMPUTER } ; "a_desktop")]
     fn opens_in_the_front_ends_of_the_calling_session_only(opening: Opening<'static>) {
         let (shown, other) = (SessionId::generate(), SessionId::generate());
         let asked = Arc::new(Mutex::new(Vec::new()));

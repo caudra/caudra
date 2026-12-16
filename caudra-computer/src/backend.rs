@@ -2,7 +2,7 @@
 //! output, terminals that outlive their viewers, files, and images.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -92,6 +92,15 @@ pub struct CreateSpec {
     pub network: ComputerNetwork,
     pub ports: Vec<PublishedPort>,
     pub env: Vec<(String, String)>,
+    /// Host files copied into the guest's root filesystem before it first boots.
+    pub files: Vec<GuestFile>,
+}
+
+/// A host file a computer gets at `guest`, owner-only, its contents never in the VM's config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFile {
+    pub host: PathBuf,
+    pub guest: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +300,8 @@ impl FileRead {
 pub struct ImageInfo {
     pub digest: Option<String>,
     pub labels: BTreeMap<String, String>,
+    /// The image's entrypoint followed by its CMD.
+    pub command: Vec<String>,
 }
 
 #[async_trait]

@@ -151,10 +151,12 @@ pub enum ComputerAction {
     Upload,
     /// Bringing a file of the computer onto this machine.
     Download,
+    /// Pointer, keyboard and clipboard input on the computer's desktop.
+    Gui,
 }
 
 impl ComputerAction {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Exec,
         Self::Send,
         Self::Write,
@@ -164,6 +166,7 @@ impl ComputerAction {
         Self::ReadFile,
         Self::Upload,
         Self::Download,
+        Self::Gui,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -177,6 +180,7 @@ impl ComputerAction {
             Self::ReadFile => "read_file",
             Self::Upload => "upload",
             Self::Download => "download",
+            Self::Gui => "gui",
         }
     }
 
@@ -199,6 +203,7 @@ impl ComputerAction {
             Self::ReadFile => "reading any file in this computer",
             Self::Upload => "sending files of this machine into this computer",
             Self::Download => "bringing files of this computer onto this machine",
+            Self::Gui => "pointer, keyboard and clipboard input on this computer's desktop",
         }
     }
 }

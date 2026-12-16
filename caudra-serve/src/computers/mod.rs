@@ -5,6 +5,7 @@
 //! dropped request does not cancel.
 
 mod agent;
+mod desktop;
 #[cfg(test)]
 mod parity;
 mod service;
@@ -19,10 +20,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use base64::DecodeError;
 use caudra_agent::tools::native::computer::wire::{
-    MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS,
+    MAX_CLIPBOARD_BYTES, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MIN_EXEC_TIMEOUT_SECS,
 };
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
+use caudra_computer::desktop::DesktopError;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::registry::{Computer, CreateRequest, RegistryError, USER_CREATOR};
 use caudra_computer::runtime::home::HomeError;
@@ -85,6 +87,8 @@ const REASON_OUTSIDE_ROOTS: &str = "outside_roots";
 const REASON_TOO_MANY_TERMINALS: &str = "too_many_terminals";
 const REASON_STOPPING: &str = "stopping";
 const REASON_FAILED: &str = "failed";
+const REASON_NO_DESKTOP: &str = "no_desktop";
+const REASON_DESKTOP_UNREACHABLE: &str = "desktop_unreachable";
 
 #[derive(Debug, Error)]
 pub(crate) enum ComputerRefusal {
@@ -128,6 +132,12 @@ pub(crate) enum ComputerRefusal {
         "timeout_sec must be from {MIN_EXEC_TIMEOUT_SECS} to {MAX_EXEC_TIMEOUT_SECS} seconds, not {0}"
     )]
     Timeout(u64),
+    #[error(transparent)]
+    Desktop(#[from] DesktopError),
+    #[error("the clipboard text is {0} bytes, more than the {MAX_CLIPBOARD_BYTES} it may be")]
+    ClipboardTooLarge(usize),
+    #[error("the clipboard call failed: {0}")]
+    Clipboard(String),
 }
 
 impl From<JsonRejection> for ComputerRefusal {
@@ -166,9 +176,17 @@ impl ComputerRefusal {
             }
             Self::Terminal(refusal) => (refusal.status(), terminal_reason(refusal)),
             Self::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, REASON_INVALID),
-            Self::NotText(_) | Self::NotBase64(_) | Self::Timeout(_) => {
+            Self::NotText(_)
+            | Self::NotBase64(_)
+            | Self::Timeout(_)
+            | Self::ClipboardTooLarge(_)
+            | Self::Desktop(DesktopError::Shot(_) | DesktopError::Key(_)) => {
                 (StatusCode::BAD_REQUEST, REASON_INVALID)
             }
+            Self::Desktop(DesktopError::Unreachable(_)) => {
+                (StatusCode::SERVICE_UNAVAILABLE, REASON_DESKTOP_UNREACHABLE)
+            }
+            Self::Desktop(_) | Self::Clipboard(_) => (StatusCode::BAD_GATEWAY, REASON_FAILED),
             Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
             Self::Open(_)
             | Self::Home(_)
@@ -206,6 +224,9 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         }
         RegistryError::Missing(_) => (StatusCode::CONFLICT, REASON_MISSING),
         RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
+        RegistryError::NoDesktop(_) | RegistryError::DesktopUnpublished(_) => {
+            (StatusCode::CONFLICT, REASON_NO_DESKTOP)
+        }
         RegistryError::TooManyRunning { .. } => (StatusCode::CONFLICT, REASON_TOO_MANY_RUNNING),
         RegistryError::Backend(BackendError::ImageNotFound(_)) => {
             (StatusCode::NOT_FOUND, REASON_IMAGE_NOT_FOUND)
@@ -217,6 +238,8 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         | RegistryError::Backend(BackendError::SpawnFailed(_) | BackendError::Runtime(_))
         | RegistryError::Catalog(_)
         | RegistryError::Settings { .. }
+        | RegistryError::Secret(_)
+        | RegistryError::DesktopPort(_)
         | RegistryError::Task(_) => (StatusCode::INTERNAL_SERVER_ERROR, REASON_FAILED),
     }
 }

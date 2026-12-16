@@ -1,6 +1,6 @@
 ---
 name: caudra-computers
-description: Work in the Linux computers that `caudra serve` runs, through the `computer` module of the `code` tool. Covers commands, files, terminals the user shares, and which calls ask the user. Load before creating, changing or working in a computer.
+description: Work in the Linux computers that `caudra serve` runs, through the `computer` module of the `code` tool. Covers commands, files, terminals the user shares, desktops, and which calls ask the user. Load before creating, changing or working in a computer.
 ---
 
 # Working in computers
@@ -12,12 +12,22 @@ A computer is a Linux microVM with its own disk. `caudra serve` runs it, and the
 - `computer.exec(name, command)` runs one command to its end and returns `{ exit_code, output }`. The output is filtered as `shell` filters its own, and a long one comes with an `output_id` that `tool_output` reads.
 - `computer.terminal(name)` opens a login shell for work that keeps running, such as a server, a REPL or a program that asks questions. Type into it with `computer.send(terminal, keys)` and read it with `computer.since(terminal, cursor)`, or with `computer.screen(terminal)` for a full-screen program.
 - `shell` runs on this machine, never in a computer. Run work meant for a computer through `exec` or a terminal.
-- Computers have no desktop calls yet. Use `exec` and terminals.
+- Use `exec` and terminals for shell work, even on a computer with a desktop. They are faster and their output is text.
 
 ## Move files
 
 - `computer.read(name, path)` and `computer.write(name, path, text)` read and write text files in the computer.
 - `computer.upload(name, local, path)` copies a project file in, and `computer.download(name, path, local)` copies a file out into the project, up to 16 MiB each.
+
+## Use the desktop
+
+Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other images they fail with "image has no desktop".
+
+- `computer.screenshot(name)` saves a PNG on this machine and returns `{ path, width, height, screenshot_id }`. Look at it with `view_image(path)`.
+- `click`, `double_click`, `move`, `drag` and `scroll` take `x` and `y` in that screenshot's pixels, with its `screenshot_id`. An id stops working after 10 minutes or once the screen changes size. Take a new screenshot then, and after any input whose result you need to see.
+- `computer.type(name, text)` types into the focused window, and `computer.key(name, "ctrl+l")` presses shortcuts.
+- `computer.clipboard(name)` reads the clipboard, and `computer.clipboard(name, text)` sets it.
+- `computer.open(name, { view: "desktop" })` shows the desktop to the user, with the same `opened` count as a terminal.
 
 ## Ask before you create or remove
 
@@ -28,9 +38,10 @@ A computer is a Linux microVM with its own disk. `caudra serve` runs it, and the
 ## Which calls ask
 
 - `create`, `start`, `stop`, `remove` and `upload` ask every time, unless Caudra runs with `--yolo`.
-- `images`, `list` and `get` ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
+- `images`, `list`, `get`, `screenshot`, reading the clipboard and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
 - `read` asks before it reads a file. The user can allow it once, for the session, or always, and that holds only in that computer.
 - Commands, opening a shell and keys you type into a terminal ask as `shell` does, and `write` and `download` ask as a file write does. What the user allows holds only in the computer they allowed it in.
+- Pointer and keyboard calls and setting the clipboard ask. The user can allow them once, for the session, or always. That holds only in that computer and covers no commands.
 - Nothing the user allowed for `shell` on this machine applies inside a computer, and a grant in one computer never reaches another.
 - A command the user denied for `shell` is denied in every computer too.
 - When the user refuses a call, do not run the same work another way, such as typing it into a terminal.

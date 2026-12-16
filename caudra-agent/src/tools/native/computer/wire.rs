@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -28,6 +28,8 @@ pub const MAX_KEYS_BYTES: usize = 64 * 1024;
 pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 120;
 pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
+/// The most text one `clipboard` call sets or answers.
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCall {
@@ -137,6 +139,84 @@ pub enum AgentRequest {
     Describe {
         terminal: u64,
     },
+    /// A PNG of computer `name`'s desktop whose longer edge is at most `max_dimension`.
+    Screenshot {
+        name: String,
+        #[serde(default)]
+        max_dimension: Option<u32>,
+    },
+    /// The pointer calls take (`x`, `y`) in the pixels of screenshot `screenshot_id`.
+    Click {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+    },
+    DoubleClick {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+    },
+    Move {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+    },
+    Drag {
+        name: String,
+        x: u32,
+        y: u32,
+        to_x: u32,
+        to_y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        button: PointerButton,
+    },
+    /// Turns the wheel `dx` notches right and `dy` down, negative for left and up.
+    Scroll {
+        name: String,
+        x: u32,
+        y: u32,
+        screenshot_id: String,
+        #[serde(default)]
+        dx: i32,
+        #[serde(default)]
+        dy: i32,
+    },
+    Type {
+        name: String,
+        text: String,
+    },
+    /// Presses key combos like `ctrl+l`, separated by spaces.
+    Key {
+        name: String,
+        keys: String,
+    },
+    /// Sets the desktop's clipboard to `text`, or answers it when `text` is unset.
+    Clipboard {
+        name: String,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Checks that computer `name` has a desktop to show, and answers its size.
+    Desktop {
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
 }
 
 impl AgentRequest {
@@ -154,7 +234,17 @@ impl AgentRequest {
             | Self::Write { name, .. }
             | Self::Upload { name, .. }
             | Self::Download { name, .. }
-            | Self::Terminal { name, .. } => Some(name),
+            | Self::Terminal { name, .. }
+            | Self::Screenshot { name, .. }
+            | Self::Click { name, .. }
+            | Self::DoubleClick { name, .. }
+            | Self::Move { name, .. }
+            | Self::Drag { name, .. }
+            | Self::Scroll { name, .. }
+            | Self::Type { name, .. }
+            | Self::Key { name, .. }
+            | Self::Clipboard { name, .. }
+            | Self::Desktop { name } => Some(name),
             Self::Images
             | Self::List
             | Self::Send { .. }
@@ -187,7 +277,17 @@ impl AgentRequest {
             | Self::Read { .. }
             | Self::Write { .. }
             | Self::Upload { .. }
-            | Self::Download { .. } => None,
+            | Self::Download { .. }
+            | Self::Screenshot { .. }
+            | Self::Click { .. }
+            | Self::DoubleClick { .. }
+            | Self::Move { .. }
+            | Self::Drag { .. }
+            | Self::Scroll { .. }
+            | Self::Type { .. }
+            | Self::Key { .. }
+            | Self::Clipboard { .. }
+            | Self::Desktop { .. } => None,
         }
     }
 }
@@ -255,4 +355,20 @@ pub struct SinceReply {
     /// output or more came than one answer holds.
     pub from: u64,
     pub exited: bool,
+}
+
+/// What `screenshot` answers: the PNG in base64, its size, and the ID the pointer calls name it by.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenshotReply {
+    pub png: String,
+    pub width: u32,
+    pub height: u32,
+    pub screenshot_id: String,
+}
+
+/// What reading the clipboard answers: its text, cut at [`MAX_CLIPBOARD_BYTES`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipboardReply {
+    pub text: String,
+    pub truncated: bool,
 }

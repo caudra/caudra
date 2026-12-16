@@ -8,6 +8,7 @@ pub mod wire;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs;
 use std::future::{Future, ready};
 use std::mem;
 use std::ops::RangeInclusive;
@@ -30,7 +31,7 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
     AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
-    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
+    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton, ScreenshotReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -41,6 +42,7 @@ use crate::permissions::{
     NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource,
     PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
 };
+use crate::scratch;
 use crate::shell_environment::LocalShell;
 use crate::tool_output::shell_output_label;
 use crate::tools::registry::{
@@ -62,20 +64,55 @@ const UPLOAD_ACTION: &str = "upload";
 const DOWNLOAD_ACTION: &str = "download";
 const OPEN_ACTION: &str = "open";
 const TERMINAL_ACTION: &str = "terminal";
+const DESKTOP_ACTION: &str = "desktop";
+const VIEW_FIELD: &str = "view";
 const OPENED_FIELD: &str = "opened";
+const PATH_FIELD: &str = "path";
+/// Where screenshots of a computer's desktop are written, under the scratch directory.
+const SCREENSHOTS_DIR: &str = "computer-screenshots";
+const PNG_EXTENSION: &str = "png";
 const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
 const DEFAULT_SETTING: &str = "default";
 const ACTIONS: &[&str] = &[
-    "images", "list", "create", "get", "start", "stop", "remove", "exec", "read", "write",
-    "upload", "download", "terminal", "open", "send", "screen", "since", "resize", "close",
+    "images",
+    "list",
+    "create",
+    "get",
+    "start",
+    "stop",
+    "remove",
+    "exec",
+    "read",
+    "write",
+    "upload",
+    "download",
+    "terminal",
+    "open",
+    "send",
+    "screen",
+    "since",
+    "resize",
+    "close",
+    "screenshot",
+    "click",
+    "double_click",
+    "move",
+    "drag",
+    "scroll",
+    "type",
+    "key",
+    "clipboard",
 ];
+const VIEWS: &[&str] = &[TERMINAL_ACTION, DESKTOP_ACTION];
+const BUTTONS: &[&str] = &["left", "middle", "right"];
 const NETWORKS: &[&str] = &["public", "none"];
 const KEYS_RESOURCE: &str = "computer_keys";
 const FILE_RESOURCE: &str = "computer_file";
 pub(crate) const TERMINAL_RESOURCE: &str = "computer_terminal";
 pub(crate) const METADATA_RESOURCE: &str = "computer_metadata";
+pub(crate) const DESKTOP_RESOURCE: &str = "computer_desktop";
 const ENV_SEPARATOR: &str = ",";
 /// How many hex digits of the digest of an exec's variables its grant pins.
 const ENV_DIGEST_DIGITS: usize = 32;
@@ -169,7 +206,7 @@ static LENGTH_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static TEXT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For write, the file's text.",
+    description: "For write, the file's text. For type, the text to type. For clipboard, the text to set, or unset to read it.",
 };
 static LOCAL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -179,9 +216,49 @@ static TERMINAL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "A terminal id from terminal. For terminal and open, one already open in the computer.",
 };
+static VIEW_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: VIEWS,
+    description: "For open, what the session's pages show: a terminal by default, or the desktop.",
+};
 static KEYS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For send, the keys to type, with \\r for Enter.",
+    description: "For send, the keys to type, with \\r for Enter. For key, combos like ctrl+l, separated by spaces.",
+};
+static MAX_DIMENSION_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For screenshot, the longest edge in pixels: 1280 by default.",
+};
+static SCREENSHOT_ID_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For the pointer actions, the screenshot_id of the screenshot whose pixels x and y count in.",
+};
+static X_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For the pointer actions, the pixel from the screenshot's left edge.",
+};
+static Y_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For the pointer actions, the pixel from the screenshot's top edge.",
+};
+static TO_X_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For drag, where it ends, from the screenshot's left edge.",
+};
+static TO_Y_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For drag, where it ends, from the screenshot's top edge.",
+};
+static BUTTON_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: BUTTONS,
+    description: "For click, double_click and drag, the mouse button: left by default.",
+};
+static DX_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For scroll, wheel notches to the right, negative for left.",
+};
+static DY_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For scroll, wheel notches down, negative for up.",
 };
 static CURSOR_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
@@ -218,6 +295,16 @@ static PROPERTIES: &[Property] = &[
     ("cursor", &CURSOR_PARAM, false, &[]),
     ("cols", &COLS_PARAM, false, &[]),
     ("rows", &ROWS_PARAM, false, &[]),
+    (VIEW_FIELD, &VIEW_PARAM, false, &[]),
+    ("max_dimension", &MAX_DIMENSION_PARAM, false, &[]),
+    ("screenshot_id", &SCREENSHOT_ID_PARAM, false, &[]),
+    ("x", &X_PARAM, false, &[]),
+    ("y", &Y_PARAM, false, &[]),
+    ("to_x", &TO_X_PARAM, false, &[]),
+    ("to_y", &TO_Y_PARAM, false, &[]),
+    ("button", &BUTTON_PARAM, false, &[]),
+    ("dx", &DX_PARAM, false, &[]),
+    ("dy", &DY_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -312,7 +399,12 @@ impl Tool for ComputerTool {
                 Request::Download(parsed(fields)?)
             }
             Some(OPEN_ACTION) => {
-                fields.insert(ACTION_FIELD.to_owned(), TERMINAL_ACTION.into());
+                let view = fields.remove(VIEW_FIELD);
+                let opened = match view.as_ref().and_then(Value::as_str) {
+                    Some(DESKTOP_ACTION) => DESKTOP_ACTION,
+                    _ => TERMINAL_ACTION,
+                };
+                fields.insert(ACTION_FIELD.to_owned(), opened.into());
                 Request::Open(parsed(fields)?)
             }
             _ => Request::Agent(parsed(fields)?),
@@ -350,7 +442,8 @@ enum Request {
     Upload(Transfer),
     /// A file of the computer the server reads and the agent writes into the project.
     Download(Transfer),
-    /// A [`AgentRequest::Terminal`] whose terminal the session's web pages then show in a tab.
+    /// A [`AgentRequest::Terminal`] or [`AgentRequest::Desktop`] the session's web pages then
+    /// show in a tab.
     Open(AgentRequest),
 }
 
@@ -520,6 +613,19 @@ impl Placed {
             risk,
         )
         .with_place(self.place())
+    }
+
+    /// The intent of a call on this computer's desktop: a look, which a builtin rule lets run
+    /// unasked, or input, which asks with `value` saying what it does.
+    fn desktop(&self, value: String, access: PermissionResourceAccess) -> PermissionIntent {
+        let reads = access == PermissionResourceAccess::Read;
+        let mut intent = self.intent(DESKTOP_RESOURCE, value, access, ComputerAction::Gui);
+        if reads {
+            for resource in &mut intent.resources {
+                resource.requires_prompt = false;
+            }
+        }
+        intent
     }
 
     /// The intent of running `line`, a command line `analysis` read, with `attributes` besides
@@ -849,7 +955,9 @@ impl ToolInvocation for ComputerCall {
                 | AgentRequest::Get { .. }
                 | AgentRequest::Read { .. }
                 | AgentRequest::Screen { .. }
-                | AgentRequest::Since { .. },
+                | AgentRequest::Since { .. }
+                | AgentRequest::Screenshot { .. }
+                | AgentRequest::Clipboard { text: None, .. },
             ) => ToolEffect::ReadOnly,
             _ => registered,
         }
@@ -1006,6 +1114,25 @@ impl ToolInvocation for ComputerCall {
                     AgentRequest::Images | AgentRequest::List => {
                         metadata(action(request), BTreeMap::new())
                     }
+                    AgentRequest::Screenshot { name, .. }
+                    | AgentRequest::Desktop { name }
+                    | AgentRequest::Clipboard {
+                        name, text: None, ..
+                    } => self
+                        .placed(ctx, name)
+                        .await?
+                        .desktop(gesture(request), PermissionResourceAccess::Read),
+                    AgentRequest::Click { name, .. }
+                    | AgentRequest::DoubleClick { name, .. }
+                    | AgentRequest::Move { name, .. }
+                    | AgentRequest::Drag { name, .. }
+                    | AgentRequest::Scroll { name, .. }
+                    | AgentRequest::Type { name, .. }
+                    | AgentRequest::Key { name, .. }
+                    | AgentRequest::Clipboard { name, .. } => self
+                        .placed(ctx, name)
+                        .await?
+                        .desktop(gesture(request), PermissionResourceAccess::Write),
                     AgentRequest::Create { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
@@ -1040,6 +1167,9 @@ impl ToolInvocation for ComputerCall {
             let answer = match request {
                 Request::Exec { exec, analysis } => {
                     return run(ctx, exec, &analysis, approved).await;
+                }
+                Request::Agent(request @ AgentRequest::Screenshot { .. }) => {
+                    screenshot(ctx, request, approved).await
                 }
                 Request::Agent(request) => agent(ctx, request, approved).await,
                 Request::Open(request) => open(ctx, request, approved).await,
@@ -1092,29 +1222,132 @@ async fn agent(
     answer
 }
 
-/// Opens or attaches to the terminal as [`agent`] does, then asks every web page that shows the
-/// session to show it in a tab, answering how many it asked as `opened`.
+/// Opens or attaches to the terminal as [`agent`] does, or checks the computer has a desktop,
+/// then asks every web page that shows the session to show it in a tab, answering how many it
+/// asked as `opened`.
 async fn open(
     ctx: &ToolContext,
     request: AgentRequest,
     approved: Option<&String>,
 ) -> Result<Value, String> {
     let computer = request.computer().unwrap_or_default().to_owned();
+    let desktop = matches!(request, AgentRequest::Desktop { .. });
     let mut answer = ask(ctx, request, approved).await?;
-    let terminal = answer[TERMINAL_FIELD]
-        .as_u64()
-        .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?;
-    let opened = ctx.session_id.as_ref().map_or(0, |session| {
-        app_tabs::open(
-            session.id(),
-            Opening::Terminal {
-                computer: &computer,
-                terminal,
-            },
-        )
-    });
+    let opening = match desktop {
+        true => Opening::Desktop {
+            computer: &computer,
+        },
+        false => Opening::Terminal {
+            computer: &computer,
+            terminal: answer[TERMINAL_FIELD]
+                .as_u64()
+                .ok_or_else(|| UNREADABLE_ANSWER.to_owned())?,
+        },
+    };
+    let opened = ctx
+        .session_id
+        .as_ref()
+        .map_or(0, |session| app_tabs::open(session.id(), opening));
     answer[OPENED_FIELD] = opened.into();
     Ok(answer)
+}
+
+/// Takes a screenshot of a computer's desktop and writes its PNG under the scratch directory,
+/// answering with the file's path in place of the image.
+async fn screenshot(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+) -> Result<Value, String> {
+    let computer = request.computer().unwrap_or_default().to_owned();
+    let answer = ask(ctx, request, approved).await?;
+    smol::unblock(move || saved_screenshot(answer, &computer)).await
+}
+
+fn saved_screenshot(answer: Value, computer: &str) -> Result<Value, String> {
+    let ScreenshotReply {
+        png,
+        width,
+        height,
+        screenshot_id,
+    } = serde_json::from_value(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())?;
+    let png = STANDARD
+        .decode(png)
+        .map_err(|_| UNREADABLE_ANSWER.to_owned())?;
+    let directory = scratch::local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(SCREENSHOTS_DIR);
+    let path = directory
+        .join(format!("{computer}-{screenshot_id}"))
+        .with_extension(PNG_EXTENSION);
+    fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    fs::write(&path, &png).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(json!({
+        PATH_FIELD: path,
+        "width": width,
+        "height": height,
+        "screenshot_id": screenshot_id,
+    }))
+}
+
+/// What a desktop call does, as its prompt shows it.
+fn gesture(request: &AgentRequest) -> String {
+    let button = |button: &PointerButton| match button {
+        PointerButton::Left => "",
+        PointerButton::Middle => " with the middle button",
+        PointerButton::Right => " with the right button",
+    };
+    let action = action(request);
+    match request {
+        AgentRequest::Click {
+            x,
+            y,
+            screenshot_id,
+            button: pressed,
+            ..
+        }
+        | AgentRequest::DoubleClick {
+            x,
+            y,
+            screenshot_id,
+            button: pressed,
+            ..
+        } => format!("{action} {x},{y} in {screenshot_id}{}", button(pressed)),
+        AgentRequest::Move {
+            x,
+            y,
+            screenshot_id,
+            ..
+        } => {
+            format!("{action} to {x},{y} in {screenshot_id}")
+        }
+        AgentRequest::Drag {
+            x,
+            y,
+            to_x,
+            to_y,
+            screenshot_id,
+            button: pressed,
+            ..
+        } => format!(
+            "{action} {x},{y} to {to_x},{to_y} in {screenshot_id}{}",
+            button(pressed)
+        ),
+        AgentRequest::Scroll {
+            x,
+            y,
+            screenshot_id,
+            dx,
+            dy,
+            ..
+        } => format!("{action} {dx},{dy} at {x},{y} in {screenshot_id}"),
+        AgentRequest::Type { text, .. } => format!("{action} {text}"),
+        AgentRequest::Key { keys, .. } => format!("{action} {keys}"),
+        AgentRequest::Clipboard {
+            text: Some(text), ..
+        } => format!("set the clipboard to {text}"),
+        _ => format!("{action} {}", request.computer().unwrap_or_default()),
+    }
 }
 
 /// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
@@ -1470,6 +1703,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use caudra_config::{Effect, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -1486,7 +1721,7 @@ mod tests {
 
     use super::testing::installed;
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
-    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES};
+    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, ScreenshotReply};
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME, Pending,
         UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved, unavailable,
@@ -1575,6 +1810,11 @@ mod tests {
     const STATE_DIR: &str = "state";
     const PERMISSIONS_TOML: &str = "permissions.toml";
     const PLAN_FILE: &str = "/tmp/plan.md";
+    const SHOT: &str = "shot-1";
+    const SHOT_WIDTH: u32 = 1280;
+    const SHOT_HEIGHT: u32 = 800;
+    const PNG_BYTES: &[u8] = b"\x89PNG not really";
+    const SCREENSHOT_CALLED_AS: &str = "computer.screenshot";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -1795,10 +2035,21 @@ mod tests {
     #[test_case(json!({"action": "read", "name": BOX, "path": "/etc/hostname", "offset": 10, "length": 20}) ; "read")]
     #[test_case(json!({"action": "since", "terminal": 3}) ; "since")]
     #[test_case(json!({"action": "screen", "terminal": 3}) ; "screen")]
+    #[test_case(json!({"action": "screenshot", "name": BOX}) ; "screenshot")]
+    #[test_case(json!({"action": "clipboard", "name": BOX}) ; "clipboard_read")]
     fn reads_are_read_only(input: Value) {
         let call = ComputerTool.parse(&input).unwrap();
 
         assert_eq!(call.call_effect(ToolEffect::Mutating), ToolEffect::ReadOnly);
+    }
+
+    #[test_case(click_of(SHOT) ; "click")]
+    #[test_case(json!({"action": "type", "name": BOX, "text": "hi"}) ; "type")]
+    #[test_case(json!({"action": "clipboard", "name": BOX, "text": "hi"}) ; "clipboard_write")]
+    fn desktop_input_is_not_read_only(input: Value) {
+        let call = ComputerTool.parse(&input).unwrap();
+
+        assert_eq!(call.call_effect(ToolEffect::Mutating), ToolEffect::Mutating);
     }
 
     #[test]
@@ -1953,6 +2204,12 @@ mod tests {
     #[test_case(json!({"action": "get", "name": BOX, "command": "ls"}) ; "a_field_of_another_action")]
     #[test_case(json!({"action": "exec", "name": BOX, "command": "ls", "cwd": "~"}) ; "exec_in_the_home_named_relatively")]
     #[test_case(json!({"action": "exec", "name": BOX, "command": "ls", "cwd": "src"}) ; "exec_in_a_relative_directory")]
+    #[test_case(json!({"action": "click", "name": BOX, "x": 1, "y": 1}) ; "click_without_a_screenshot")]
+    #[test_case(json!({"action": "drag", "name": BOX, "screenshot_id": SHOT, "x": 1, "y": 1}) ; "drag_without_an_end")]
+    #[test_case(json!({"action": "click", "name": BOX, "screenshot_id": SHOT, "x": -1, "y": 1}) ; "click_left_of_the_screen")]
+    #[test_case(json!({"action": "click", "name": BOX, "screenshot_id": SHOT, "x": 1, "y": 1, "button": "fourth"}) ; "click_with_an_unknown_button")]
+    #[test_case(json!({"action": "open", "name": BOX, "view": "desktop", "terminal": TERMINAL}) ; "desktop_with_a_terminal")]
+    #[test_case(json!({"action": "open", "name": BOX, "view": "browser"}) ; "an_unknown_view")]
     fn malformed_calls_are_refused(input: Value) {
         assert!(ComputerTool.parse(&input).is_err());
     }
@@ -2497,6 +2754,9 @@ mod tests {
     #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
     #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
     #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
+    #[test_case(json!({"action": "screenshot", "name": BOX}), the_computer ; "screenshot")]
+    #[test_case(json!({"action": "clipboard", "name": BOX}), the_computer ; "clipboard_read")]
+    #[test_case(desktop_of(BOX), the_computer ; "open_the_desktop")]
     fn looking_and_using_an_own_terminal_ask_nothing(
         input: Value,
         reply: fn(&str, &str) -> AgentReply,
@@ -2555,6 +2815,11 @@ mod tests {
     #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
     #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
     #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
+    #[test_case(json!({"action": "screenshot", "name": BOX}), the_computer ; "screenshot")]
+    #[test_case(json!({"action": "clipboard", "name": BOX}), the_computer ; "clipboard_read")]
+    #[test_case(click_of(SHOT), the_computer ; "click")]
+    #[test_case(json!({"action": "key", "name": BOX, "keys": "ctrl+l"}), the_computer ; "key")]
+    #[test_case(json!({"action": "clipboard", "name": BOX, "text": "hi"}), the_computer ; "clipboard_write")]
     fn a_denial_of_the_computer_tool_refuses_what_asks_nothing(
         input: Value,
         reply: fn(&str, &str) -> AgentReply,
@@ -2979,6 +3244,141 @@ mod tests {
             ctx.hosted.as_ref().unwrap().take(),
             Some(json!({"terminal": TERMINAL, "cols": COLS, "rows": ROWS, "opened": PAGES}))
         );
+    }
+
+    fn click_of(screenshot_id: &str) -> Value {
+        json!({"action": "click", "name": BOX, "screenshot_id": screenshot_id, "x": 640, "y": 400})
+    }
+
+    fn desktop_of(name: &str) -> Value {
+        json!({"action": "open", "name": name, "view": "desktop"})
+    }
+
+    #[test_case(click_of(SHOT), "click 640,400 in shot-1" ; "click")]
+    #[test_case(json!({"action": "double_click", "name": BOX, "screenshot_id": SHOT, "x": 3, "y": 4, "button": "right"}),
+        "double_click 3,4 in shot-1 with the right button" ; "double_click")]
+    #[test_case(json!({"action": "move", "name": BOX, "screenshot_id": SHOT, "x": 3, "y": 4}), "move to 3,4 in shot-1" ; "move")]
+    #[test_case(json!({"action": "drag", "name": BOX, "screenshot_id": SHOT, "x": 1, "y": 2, "to_x": 3, "to_y": 4}),
+        "drag 1,2 to 3,4 in shot-1" ; "drag")]
+    #[test_case(json!({"action": "scroll", "name": BOX, "screenshot_id": SHOT, "x": 1, "y": 2, "dy": 3}), "scroll 0,3 at 1,2 in shot-1" ; "scroll")]
+    #[test_case(json!({"action": "type", "name": BOX, "text": "echo hi"}), "type echo hi" ; "type")]
+    #[test_case(json!({"action": "key", "name": BOX, "keys": "ctrl+l"}), "key ctrl+l" ; "key")]
+    #[test_case(json!({"action": "clipboard", "name": BOX, "text": "hi"}), "set the clipboard to hi" ; "clipboard_write")]
+    fn desktop_input_asks_and_a_grant_reaches_only_its_computer(input: Value, gesture: &str) {
+        let manager = manager_with(Vec::new(), false);
+        let acting = asked_in(COMPUTER_ID, input);
+
+        let offered = offered(&acting);
+        let (prompt, ran) = enforced(
+            &manager,
+            &acting,
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(prompt.is_some());
+        assert!(ran);
+        assert_eq!(acting.intent.resources[0].value, gesture);
+        assert_eq!(
+            acting.intent.resources[0].attributes[COMPUTER_ACTION_ATTRIBUTE],
+            ComputerAction::Gui.as_str()
+        );
+        assert_eq!(
+            offered,
+            [
+                (EXACT_OPTION.to_owned(), vec![PermissionLifetime::Once]),
+                (
+                    COMPUTER_OPTION.to_owned(),
+                    vec![
+                        PermissionLifetime::Conversation,
+                        PermissionLifetime::Project,
+                        PermissionLifetime::Global,
+                    ]
+                ),
+            ]
+        );
+        assert!(runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, click_of(SHOT))
+        ));
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(REUSED_ID, click_of(SHOT))
+        ));
+    }
+
+    #[test]
+    fn a_grant_of_every_command_does_not_reach_the_desktop() {
+        let manager = manager_with(Vec::new(), false);
+        let (_, ran) = enforced(
+            &manager,
+            &exec_in(COMPUTER_ID, LISTING),
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(ran);
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, click_of(SHOT))
+        ));
+    }
+
+    #[test]
+    fn opening_the_desktop_shows_it_on_the_sessions_pages() {
+        let mut ctx = session_ctx();
+        ctx.hosted = Some(HostedCall::new(NAME, OPEN_CALLED_AS.to_owned()));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&shown);
+        let _pages = AppTabHost::new(ctx.session_id.as_ref().unwrap().id(), move |opening| {
+            heard.lock().unwrap().push(format!("{opening:?}"));
+            PAGES
+        });
+        let geometry = json!({"computer": COMPUTER_ID, "width": SHOT_WIDTH, "height": SHOT_HEIGHT});
+        let (fake, _turn) = installed(None, vec![AgentReply::Ok(geometry)]);
+
+        smol::block_on(ComputerTool.parse(&desktop_of(BOX)).unwrap().execute(&ctx));
+
+        let opening = Opening::Desktop { computer: BOX };
+        assert_eq!(*shown.lock().unwrap(), [format!("{opening:?}")]);
+        assert_eq!(
+            fake.calls.lock().unwrap()[0].request,
+            AgentRequest::Desktop {
+                name: BOX.to_owned()
+            }
+        );
+        assert_eq!(
+            ctx.hosted.as_ref().unwrap().take(),
+            Some(json!({
+                "computer": COMPUTER_ID,
+                "width": SHOT_WIDTH,
+                "height": SHOT_HEIGHT,
+                "opened": PAGES
+            }))
+        );
+    }
+
+    #[test]
+    fn a_screenshot_is_written_to_a_png_file_the_answer_names() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.hosted = Some(HostedCall::new(NAME, SCREENSHOT_CALLED_AS.to_owned()));
+        let reply = ScreenshotReply {
+            png: STANDARD.encode(PNG_BYTES),
+            width: SHOT_WIDTH,
+            height: SHOT_HEIGHT,
+            screenshot_id: SHOT.to_owned(),
+        };
+        let (_fake, _turn) = installed(None, vec![AgentReply::Ok(json!(reply))]);
+        let input = json!({"action": "screenshot", "name": BOX});
+
+        smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
+
+        let answer = ctx.hosted.as_ref().unwrap().take().unwrap();
+        let path = PathBuf::from(answer["path"].as_str().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), PNG_BYTES);
+        assert_eq!(
+            answer,
+            json!({"path": path, "width": SHOT_WIDTH, "height": SHOT_HEIGHT, "screenshot_id": SHOT})
+        );
+        fs::remove_file(path).unwrap();
     }
 
     fn screen_of(terminal: u64) -> Value {

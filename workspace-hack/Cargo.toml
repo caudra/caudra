@@ -316,7 +316,7 @@ secret-service = { version = "5", default-features = false, features = ["rt-asyn
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -364,7 +364,7 @@ scopeguard = { version = "1" }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -414,7 +414,7 @@ secret-service = { version = "5", default-features = false, features = ["rt-asyn
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -462,7 +462,7 @@ scopeguard = { version = "1" }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -512,7 +512,7 @@ secret-service = { version = "5", default-features = false, features = ["rt-asyn
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -559,7 +559,7 @@ scopeguard = { version = "1" }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10" }
 strum-754bda37e0fb3874 = { package = "strum", version = "0.27", features = ["derive"] }
-tokio = { version = "1", default-features = false, features = ["io-std"] }
+tokio = { version = "1", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26", features = ["aws-lc-rs", "early-data"] }
 toml_edit = { version = "0.25" }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }

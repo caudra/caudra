@@ -81,6 +81,8 @@ pub(crate) const COMMISSION_SPAN_METHOD: &str = "_caudra/commission/span";
 pub(crate) const APPS_OPEN_METHOD: &str = "_caudra/apps/open";
 /// Asks a page to show a computer's terminal in a tab, for the agent's `computer.open`.
 pub(crate) const COMPUTERS_OPEN_METHOD: &str = "_caudra/computers/open";
+/// The `view` of a `_caudra/computers/open` that shows a computer's desktop.
+const DESKTOP_VIEW: &str = "desktop";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -214,6 +216,8 @@ pub(crate) struct AskCaps {
     pub(crate) apps_open: bool,
     /// Whether the connection shows a computer's terminal when the agent's `computer.open` asks.
     pub(crate) computers_open: bool,
+    /// Whether the connection shows a computer's desktop when the agent's `computer.open` asks.
+    pub(crate) computer_desktops_open: bool,
 }
 
 impl AskCaps {
@@ -1374,6 +1378,7 @@ impl Outbound {
             editor_saves: true,
             apps_open: true,
             computers_open: true,
+            computer_desktops_open: true,
         });
         (outbound, frames.queue)
     }
@@ -3259,6 +3264,17 @@ impl Outbound {
         )
     }
 
+    /// Sends `_caudra/computers/open` for the desktop of computer `computer`, which session `sid`
+    /// asked for, to the connections attached that show computers' desktops, and answers how
+    /// many it reached.
+    pub(crate) fn open_computer_desktop(&self, sid: &SessionId, computer: &str) -> usize {
+        self.open_tab(
+            COMPUTERS_OPEN_METHOD,
+            json!({ "sessionId": sid, "computer": computer, "view": DESKTOP_VIEW }),
+            |asks| asks.computer_desktops_open,
+        )
+    }
+
     fn open_tab(&self, method: &str, params: Value, wants: fn(&AskCaps) -> bool) -> usize {
         let Some(line) = frame(Notification {
             method: Arc::from(method),
@@ -3611,6 +3627,7 @@ mod tests {
         editor_saves: false,
         apps_open: false,
         computers_open: false,
+        computer_desktops_open: false,
     };
 
     /// A queue change meant for structured clients reaches no plain one, each revision
@@ -3663,6 +3680,10 @@ mod tests {
         audience.open_computer_terminal(&sid(), COMPUTER_NAME, TERMINAL_ID)
     }
 
+    fn open_computer_desktop(audience: &Outbound) -> usize {
+        audience.open_computer_desktop(&sid(), COMPUTER_NAME)
+    }
+
     #[test_case(
         open_app,
         APPS_OPEN_METHOD,
@@ -3674,6 +3695,12 @@ mod tests {
         COMPUTERS_OPEN_METHOD,
         json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "terminal": TERMINAL_ID }) ;
         "a_computer_terminal"
+    )]
+    #[test_case(
+        open_computer_desktop,
+        COMPUTERS_OPEN_METHOD,
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "view": DESKTOP_VIEW }) ;
+        "a_computer_desktop"
     )]
     fn a_tab_opens_only_on_connections_that_open_it(
         open: fn(&Outbound) -> usize,

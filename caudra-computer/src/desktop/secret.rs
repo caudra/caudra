@@ -1,0 +1,124 @@
+//! The password a desktop's VNC server asks for: random per computer, kept in an owner-only file
+//! under Caudra's data directory, and handed to the guest as a file so it never shows in the
+//! database, a command line, or a log.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use caudra_storage::id::ComputerId;
+use thiserror::Error;
+
+const DESKTOPS_DIR: &str = "computer-desktops";
+/// VNC authentication reads only the first eight bytes of a password.
+const PASSWORD_LENGTH: usize = 8;
+const PASSWORD_MODE: u32 = 0o600;
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+/// The largest multiple of the alphabet's length a byte holds, so every character is as likely.
+const UNBIASED_BELOW: u8 = (u8::MAX as usize / ALPHABET.len() * ALPHABET.len()) as u8;
+
+#[derive(Debug, Error)]
+pub enum SecretError {
+    #[error("Caudra's data directory is unavailable: {0}")]
+    DataDir(#[source] io::Error),
+    #[error("cannot create the desktop passwords directory {}: {source}", path.display())]
+    Directory {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("the system has no randomness for a desktop password: {0}")]
+    Random(getrandom::Error),
+    #[error("cannot write the desktop password {}: {source}", path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: caudra_storage::StorageError,
+    },
+}
+
+/// Where the password of `computer`'s desktop lives.
+pub fn password_path(computer: ComputerId) -> Result<PathBuf, SecretError> {
+    let directory = caudra_storage::paths::data_dir()
+        .map_err(SecretError::DataDir)?
+        .join(DESKTOPS_DIR);
+    let directory = caudra_storage::paths::ensure_private_dir(&directory).map_err(|source| {
+        SecretError::Directory {
+            path: directory,
+            source,
+        }
+    })?;
+    Ok(directory.join(computer.to_string()))
+}
+
+/// Writes a new random password for `computer`'s desktop and returns its file.
+pub fn create(computer: ComputerId) -> Result<PathBuf, SecretError> {
+    let path = password_path(computer)?;
+    caudra_storage::atomic_write_permissions(&path, &generate()?, PASSWORD_MODE).map_err(
+        |source| SecretError::Write {
+            path: path.clone(),
+            source,
+        },
+    )?;
+    Ok(path)
+}
+
+pub fn read(path: &Path) -> io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+/// Forgets `computer`'s password, which is gone already when its desktop never had one.
+pub fn remove(computer: ComputerId) -> Result<(), SecretError> {
+    let path = password_path(computer)?;
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SecretError::Write {
+            path,
+            source: error.into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn generate() -> Result<Vec<u8>, SecretError> {
+    let mut password = Vec::with_capacity(PASSWORD_LENGTH);
+    let mut random = [0u8; PASSWORD_LENGTH * 2];
+    while password.len() < PASSWORD_LENGTH {
+        getrandom::fill(&mut random).map_err(SecretError::Random)?;
+        password.extend(
+            random
+                .iter()
+                .filter(|&&byte| byte < UNBIASED_BELOW)
+                .map(|&byte| ALPHABET[usize::from(byte) % ALPHABET.len()])
+                .take(PASSWORD_LENGTH - password.len()),
+        );
+    }
+    Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use caudra_storage::id::ComputerId;
+
+    use super::{ALPHABET, PASSWORD_LENGTH, PASSWORD_MODE, create, read, remove};
+
+    const MODE_BITS: u32 = 0o777;
+
+    #[test]
+    fn a_password_is_random_owner_only_and_removable() {
+        let computer = ComputerId::generate();
+
+        let path = create(computer).unwrap();
+        let password = read(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & MODE_BITS;
+        let other = read(&create(ComputerId::generate()).unwrap()).unwrap();
+        remove(computer).unwrap();
+
+        assert_eq!(password.len(), PASSWORD_LENGTH);
+        assert!(password.bytes().all(|byte| ALPHABET.contains(&byte)));
+        assert_ne!(password, other);
+        assert_eq!(mode, PASSWORD_MODE);
+        assert!(!path.exists());
+        remove(computer).unwrap();
+    }
+}

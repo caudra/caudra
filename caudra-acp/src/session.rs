@@ -1037,6 +1037,9 @@ impl EventPump {
                 Opening::Terminal { computer, terminal } => {
                     apps_outbound.open_computer_terminal(&apps_sid, computer, terminal)
                 }
+                Opening::Desktop { computer } => {
+                    apps_outbound.open_computer_desktop(&apps_sid, computer)
+                }
             })
         });
         let mut ends = child.task_ends();

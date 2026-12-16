@@ -4,6 +4,8 @@
 pub mod backend;
 #[cfg(target_os = "linux")]
 pub mod catalog;
+#[cfg(target_os = "linux")]
+pub mod desktop;
 #[cfg(all(target_os = "linux", debug_assertions))]
 pub mod fake;
 #[cfg(target_os = "linux")]

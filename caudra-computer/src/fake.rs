@@ -70,13 +70,17 @@ struct FakeState {
     computers: BTreeMap<String, FakeComputer>,
     commands: HashMap<Command, CannedExec>,
     images: HashMap<String, ImageInfo>,
+    /// Images a create pulls, which no inspect finds before that.
+    remote_images: HashMap<String, ImageInfo>,
+    /// Every create asked for, in order, the failed ones too.
+    creates: Vec<CreateSpec>,
     fail_next_create: bool,
     next_job: u64,
 }
 
 struct FakeComputer {
     state: ComputerState,
-    image: String,
+    spec: CreateSpec,
     files: BTreeMap<String, FakeFile>,
     jobs: BTreeMap<String, Arc<FakeJob>>,
 }
@@ -100,6 +104,13 @@ impl FakeBackend {
 
     pub fn add_image(&self, reference: &str, image: ImageInfo) {
         self.state().images.insert(reference.to_owned(), image);
+    }
+
+    /// An image that only a create pulls, as a registry's image is before its first use.
+    pub fn add_remote_image(&self, reference: &str, image: ImageInfo) {
+        self.state()
+            .remote_images
+            .insert(reference.to_owned(), image);
     }
 
     pub fn fail_next_create(&self) {
@@ -135,7 +146,12 @@ impl FakeBackend {
         self.state()
             .computers
             .get(name)
-            .map(|computer| computer.image.clone())
+            .map(|computer| computer.spec.image.clone())
+    }
+
+    /// Every create asked for, in order, the failed ones too.
+    pub fn creates(&self) -> Vec<CreateSpec> {
+        self.state().creates.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, FakeState> {
@@ -175,18 +191,28 @@ impl ComputerBackend for FakeBackend {
 
     async fn create(&self, spec: &CreateSpec) -> Result<ComputerInfo, BackendError> {
         let mut state = self.state();
+        state.creates.push(spec.clone());
         if std::mem::take(&mut state.fail_next_create) {
             return Err(BackendError::Runtime(FAILED_CREATE.to_owned()));
         }
         if state.computers.contains_key(&spec.name) {
             return Err(BackendError::AlreadyExists(spec.name.clone()));
         }
+        let mut files = BTreeMap::new();
+        for file in &spec.files {
+            let contents = std::fs::read(&file.host)
+                .map_err(|error| BackendError::Runtime(error.to_string()))?;
+            files.insert(file.guest.clone(), FakeFile::Regular(contents.into()));
+        }
+        if let Some(image) = state.remote_images.remove(&spec.image) {
+            state.images.insert(spec.image.clone(), image);
+        }
         state.computers.insert(
             spec.name.clone(),
             FakeComputer {
                 state: ComputerState::Running,
-                image: spec.image.clone(),
-                files: BTreeMap::new(),
+                spec: spec.clone(),
+                files,
                 jobs: BTreeMap::new(),
             },
         );

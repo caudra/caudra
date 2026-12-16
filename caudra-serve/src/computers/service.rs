@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use caudra_computer::backend::ComputerBackend;
+use caudra_computer::backend::{ComputerBackend, ComputerState};
+use caudra_computer::desktop::Desktops;
+#[cfg(debug_assertions)]
+use caudra_computer::desktop::fake::FakeDesktops;
 #[cfg(debug_assertions)]
 use caudra_computer::fake::FakeBackend;
 use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
@@ -123,6 +126,7 @@ impl Download {
 #[cfg(debug_assertions)]
 struct FakeKernel {
     backend: Arc<FakeBackend>,
+    desktops: Arc<FakeDesktops>,
     installed: AtomicBool,
     #[cfg(test)]
     fails: bool,
@@ -147,6 +151,7 @@ pub(crate) struct ComputerService {
     listings: AtomicU64,
     seen: Mutex<Seen>,
     install: Mutex<Install>,
+    desktops: Desktops,
 }
 
 impl ComputerService {
@@ -164,16 +169,24 @@ impl ComputerService {
             (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
                 Arc::new(FakeKernel {
                     backend: Arc::default(),
+                    desktops: Arc::default(),
                     installed: AtomicBool::new(cfg!(test)),
                     #[cfg(test)]
                     fails: false,
                 })
             });
+        #[cfg(debug_assertions)]
+        let desktops = fake.as_ref().map_or_else(Desktops::rfb, |fake| {
+            Desktops::new(fake.desktops.connector())
+        });
+        #[cfg(not(debug_assertions))]
+        let desktops = Desktops::rfb();
         Self {
             state_dir,
             config,
             changes,
             stop,
+            desktops,
             #[cfg(debug_assertions)]
             fake,
             opened: AsyncMutex::default(),
@@ -191,6 +204,17 @@ impl ComputerService {
     #[cfg(test)]
     pub(crate) fn fake_backend(&self) -> Option<&Arc<FakeBackend>> {
         self.fake.as_ref().map(|fake| &fake.backend)
+    }
+
+    /// The in-memory desktops, for a test to read the input sent to them.
+    #[cfg(test)]
+    pub(crate) fn fake_desktops(&self) -> Option<&Arc<FakeDesktops>> {
+        self.fake.as_ref().map(|fake| &fake.desktops)
+    }
+
+    /// The VNC sessions with the running computers' desktops.
+    pub(crate) fn desktops(&self) -> &Desktops {
+        &self.desktops
     }
 
     /// The registry, opened on first use. A kernel that is missing is refused each time until
@@ -276,6 +300,11 @@ impl ComputerService {
             return;
         }
         seen.generation = listing;
+        self.desktops.retain(|computer| {
+            listed.iter().any(|listed| {
+                listed.record.id == computer && listed.state.is_some_and(ComputerState::is_up)
+            })
+        });
         if seen.computers != listed {
             seen.computers = listed.to_vec();
             self.changes.computers();
@@ -459,6 +488,7 @@ mod tests {
             );
             service.fake = Some(Arc::new(FakeKernel {
                 backend: Arc::default(),
+                desktops: Arc::default(),
                 installed: AtomicBool::new(false),
                 fails,
             }));
