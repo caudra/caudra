@@ -122,7 +122,7 @@ export const refusedRequestSchema = z.object({ sessionId: z.string(), requestId:
 const deliveryNoticeSchema = z.object({ sessionId: z.string(), kind: z.enum(["retrying", "recovered", STOP_FAILED_KIND]), message: z.string() })
 const editorSaveSchema = z.object({ paths: z.array(z.string()), named: z.string().optional(), file: z.string().optional() })
 const appsOpenSchema = z.object({ sessionId: z.string(), name: z.string().regex(APP_NAME) })
-const computersOpenSchema = z.object({ sessionId: z.string(), name: z.string(), terminal: z.number().int().nonnegative() })
+const computersOpenSchema = z.object({ sessionId: z.string(), computer: z.string(), terminal: z.number().int().nonnegative() })
 const runSeenSchema = z.looseObject({ sessionId: z.string(), runId: z.number().int().nonnegative().nullish() })
 const CLIENT_VERSION = "0"
 
@@ -177,9 +177,9 @@ export interface AcpEvents {
   /** Opens app `app`'s UI, which session `sessionId`'s agent asked for. The page announces that
    * it opens apps only when it has this. */
   openApp?: (app: string, sessionId: string) => void
-  /** Shows terminal `terminal`, which session `sessionId`'s agent opened in a computer of the server's own node. The
-   * page announces that it shows them only when it has this. */
-  openComputerTerminal?: (terminal: number, sessionId: string) => void
+  /** Shows terminal `terminal`, which session `sessionId`'s agent opened in computer `computer` of the server's own
+   * node. The page announces that it shows them only when it has this. */
+  openComputerTerminal?: (terminal: number, computer: string, sessionId: string) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse | NativeAnswer
@@ -393,7 +393,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     })
     .onNotification(COMPUTERS_OPEN, identity, ({ params }) => {
       const parsed = computersOpenSchema.safeParse(params)
-      if (parsed.success) events.openComputerTerminal?.(parsed.data.terminal, parsed.data.sessionId)
+      if (parsed.success) events.openComputerTerminal?.(parsed.data.terminal, parsed.data.computer, parsed.data.sessionId)
     })
     .onNotification(QUESTION_RESOLVED, identity, ({ params }) => {
       const parsed = questionResolvedSchema.safeParse(params)

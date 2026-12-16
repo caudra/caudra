@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use caudra_agent::permissions::{
-    COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint,
-    PermissionCapabilityFamily, PermissionExecutorKind, PermissionLifetime, PermissionRequest,
-    PermissionResourceAccess, PermissionResourceConstraint, PermissionResourceKind,
-    PermissionResourceSelector, PermissionReview, PermissionReviewResource, PermissionRuleOption,
-    PermissionSubject, StructuredPermissionRule,
+    COMPUTER_CWD_ATTRIBUTE, PatternParts, PermissionArgumentConstraint, PermissionCapabilityFamily,
+    PermissionExecutorKind, PermissionLifetime, PermissionRequest, PermissionResourceAccess,
+    PermissionResourceConstraint, PermissionResourceKind, PermissionResourceSelector,
+    PermissionReview, PermissionReviewResource, PermissionRuleOption, PermissionSubject,
+    StructuredPermissionRule, all_in_computer,
     review::{command_template_phrase, command_template_values, recovered_value, review_for_rule},
 };
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -338,12 +338,8 @@ pub(crate) fn rule_summary(
     if rule.resources.iter().any(|resource| {
         resource.kind == PermissionResourceKind::Command && !exact_selector(&resource.selector)
     }) {
-        let in_computer = rule
-            .resources
-            .iter()
-            .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE));
         summary.lines.push(
-            match in_computer {
+            match all_in_computer(rule.resources.iter().map(|resource| &resource.attributes)) {
                 true => COMPUTER_REACH,
                 false => SHELL_REACH,
             }

@@ -22,7 +22,7 @@ Open the **Computers** page at `/hub/computers` from the list of [server pages](
 
 Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog.
 
-A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4) and after how many idle minutes Caudra stops one (60).
+A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4).
 
 Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open terminal**, **Stop**, **Start**, and **Remove** act on it. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details.
 
@@ -30,7 +30,7 @@ The web UI opens terminals in a computer. It does not show a computer's desktop 
 
 ## Terminals
 
-**Open terminal** starts a login shell in the computer and shows it in a [center tab](/docs/serve/web-ui/#center-tabs), like a [terminal](/docs/serve/terminals/) on the server's machine. You and the agent share the terminals of a computer. A shell the agent opens appears as a tab for you, and you can type into it. When the agent calls `computer.open`, every web page that shows its session opens the terminal in a tab, in front when the page shows that session's chat.
+**Open terminal** starts a login shell in the computer and shows it in a [center tab](/docs/serve/web-ui/#center-tabs), like a [terminal](/docs/serve/terminals/) on the server's machine. You and the agent share the terminals of a computer. A shell the agent opens is listed on the computer's page, where you can open it and type into it. `computer.open` shows it to you as a tab on every web page that shows the agent's session, in front when the page shows that session's chat. Nothing opens when no web page shows the session, as in the terminal UI, an ACP client, or the phone app, and the shell stays on the computer's page.
 
 ## From a shell
 
@@ -40,14 +40,16 @@ The web UI opens terminals in a computer. It does not show a computer's desktop 
 
 The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out. `await help("computer")` returns every call with its signature.
 
-The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to ask you before it creates or removes a computer, and that your permissions hold per computer.
+The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to tell you why before it creates or removes a computer, and that your permissions hold per computer.
 
 ## Permissions
 
 A computer keeps the agent's commands away from your machine, and your permissions decide what runs inside it:
 
 - Creating, starting, stopping, or removing a computer asks every time, unless you run with `--yolo`. So does uploading a file into one.
-- Other calls ask as `shell` commands do. The prompt names the computer, and what you allow holds only in that computer.
+- Listing computers and images and looking at one ask nothing. Neither does a terminal the session opened when the agent attaches to it, reads it, resizes it, or closes it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
+- Reading a file in a computer asks. You can allow it once, for the session, or always, and that holds only in that computer.
+- Running a command, opening a shell, and typing into a terminal ask as `shell` commands do, and writing or downloading a file asks as a file write does. The prompt names the computer, and what you allow holds only in that computer.
 - Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.
 - A command you denied for `shell` is denied in every computer, whether `exec` runs it or the agent types it into a terminal. A denied command pattern denies every command in a computer, since Caudra cannot check a pattern there.
 - Keys that hold a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, because Caudra cannot read the line they leave.

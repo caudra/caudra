@@ -459,6 +459,8 @@ export const TASK_ID_SLOT = "{{taskId}}"
 export const COMPUTER_SLOT = "{{computer}}"
 export const COMPUTER_PROMPT = "Create a computer, greet from its terminal, then show me the terminal."
 export const COMPUTER_GREETING = "hello-from-the-agent"
+/** What the agent types into its terminal. A line of `echo` runs unasked, as it does in `shell`, so this asks. */
+export const COMPUTER_TYPED = `printf ${COMPUTER_GREETING}`
 export const COMPUTER_REPLY = "The computer's terminal is open beside the chat."
 export const ASK_REGION = {
   question: "Which region should the deploy use?",
@@ -771,7 +773,7 @@ export const SCENARIOS: Scenario[] = [{
     { text: TASK_QUEUE_AGENT_REPLY },
   ] },
   { prompt: COMPUTER_PROMPT, turns: [
-    { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "dev-ubuntu")\nconst { terminal } = await computer.terminal("${COMPUTER_SLOT}")\nawait computer.send(terminal, "echo ${COMPUTER_GREETING}\\r")\nreturn await computer.open("${COMPUTER_SLOT}", { terminal })` } } },
+    { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "dev-ubuntu")\nconst { terminal } = await computer.terminal("${COMPUTER_SLOT}")\nawait computer.send(terminal, "${COMPUTER_TYPED}\\r")\nreturn await computer.open("${COMPUTER_SLOT}", { terminal })` } } },
     { text: COMPUTER_REPLY },
   ] },
   { prompt: ASK_ANSWER_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: ASK_ANSWER_REPLY }] },

@@ -145,6 +145,8 @@ pub enum ComputerAction {
     Steer,
     /// Reading a terminal another session opened.
     Read,
+    /// Reading a file in the computer.
+    ReadFile,
     /// Sending a file of this machine into the computer.
     Upload,
     /// Bringing a file of the computer onto this machine.
@@ -152,13 +154,14 @@ pub enum ComputerAction {
 }
 
 impl ComputerAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Exec,
         Self::Send,
         Self::Write,
         Self::Open,
         Self::Steer,
         Self::Read,
+        Self::ReadFile,
         Self::Upload,
         Self::Download,
     ];
@@ -171,6 +174,7 @@ impl ComputerAction {
             Self::Open => "terminal",
             Self::Steer => "steer",
             Self::Read => "read",
+            Self::ReadFile => "read_file",
             Self::Upload => "upload",
             Self::Download => "download",
         }
@@ -192,6 +196,7 @@ impl ComputerAction {
             Self::Open => "opening terminals in this computer",
             Self::Steer => "resizing and closing this computer's terminals",
             Self::Read => "reading any terminal in this computer",
+            Self::ReadFile => "reading any file in this computer",
             Self::Upload => "sending files of this machine into this computer",
             Self::Download => "bringing files of this computer onto this machine",
         }

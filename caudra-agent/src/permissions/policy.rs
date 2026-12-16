@@ -72,6 +72,13 @@ pub const CURRENT_PROJECT_ATTRIBUTE: &str = "current_project";
 
 pub const CURRENT_PROJECT_VALUE: &str = "true";
 
+/// Set by the computer tool on a terminal call once the server confirmed that this session opened
+/// the terminal, in the computer the call names. Nothing else may set it: the builtin rule below
+/// reads it as the whole justification for using the terminal without asking.
+pub const COMPUTER_OWN_TERMINAL_ATTRIBUTE: &str = "computer_own_terminal";
+
+pub const COMPUTER_OWN_TERMINAL_VALUE: &str = "true";
+
 pub(super) const SHELL_EXECUTION_CONTRACT: &str = "shell.execution.v1";
 
 pub(super) const WORKCELL_TOOL_OWNER: &str = "workcell";
@@ -191,6 +198,12 @@ pub(super) fn builtin_rules(read_roots: &ReadRoots) -> Vec<PermissionRule> {
 /// as the current project's. Another project's, or every project's, carries
 /// no mark and asks; the unscoped allow on the `code` tool itself is never
 /// weighed for a call a snippet makes.
+///
+/// Listing computers and their images and inspecting one only read what the
+/// Computers page shows, and a terminal this session opened is the agent's
+/// own, so the computer tool's identity reaches its metadata resource and a
+/// terminal resource marked as the session's own. Reading a file in a
+/// computer, or a terminal another session opened, carries neither and asks.
 pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
     let allow = |subject: PermissionSubject, resource: PermissionResourceConstraint| PolicyRule {
         origin: RuleOrigin::Builtin,
@@ -243,7 +256,53 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
                 )]),
             },
         ),
+        allow(
+            computer_subject(),
+            PermissionResourceConstraint {
+                kind: PermissionResourceKind::Custom {
+                    name: native::computer::METADATA_RESOURCE.into(),
+                },
+                selector: PermissionResourceSelector::Any,
+                access: Some(PermissionResourceAccess::Read),
+                protected: Some(false),
+                attributes: BTreeMap::new(),
+            },
+        ),
     ]
+    .into_iter()
+    .chain(
+        [
+            PermissionResourceAccess::Read,
+            PermissionResourceAccess::Write,
+        ]
+        .map(|access| {
+            allow(
+                computer_subject(),
+                PermissionResourceConstraint {
+                    kind: PermissionResourceKind::Custom {
+                        name: native::computer::TERMINAL_RESOURCE.into(),
+                    },
+                    selector: PermissionResourceSelector::Any,
+                    access: Some(access),
+                    protected: Some(false),
+                    attributes: BTreeMap::from([(
+                        COMPUTER_OWN_TERMINAL_ATTRIBUTE.into(),
+                        PermissionResourceSelector::Exact {
+                            value: COMPUTER_OWN_TERMINAL_VALUE.into(),
+                        },
+                    )]),
+                },
+            )
+        }),
+    )
+    .collect()
+}
+
+fn computer_subject() -> PermissionSubject {
+    PermissionSubject::Native {
+        owner: native::OWNER.into(),
+        contract: native::computer::permission_contract().into(),
+    }
 }
 
 /// Permission rules declared by Lua plugins via

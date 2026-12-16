@@ -12,8 +12,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Number, Value, json};
 use thiserror::Error;
 
-use super::CONFINED_READ_ATTRIBUTE;
 use super::command_pattern::{PatternFault, grade_command_pattern};
+use super::{COMPUTER_OWN_TERMINAL_ATTRIBUTE, CONFINED_READ_ATTRIBUTE};
 use crate::mcp::kind::McpCallFacts;
 use crate::tools::{PermissionIntent, PermissionScopes};
 
@@ -465,14 +465,19 @@ fn safe_preview_value(value: &Value, safe_string: fn(&str) -> bool) -> bool {
     }
 }
 
+/// Whether there are resources and each of them, as its attributes say, is in a computer.
+pub fn all_in_computer<'a, V: 'a>(
+    attributes: impl IntoIterator<Item = &'a BTreeMap<String, V>>,
+) -> bool {
+    let mut attributes = attributes.into_iter().peekable();
+    attributes.peek().is_some()
+        && attributes.all(|resource| resource.contains_key(COMPUTER_ATTRIBUTE))
+}
+
 impl PermissionRequest {
     /// Whether the call acts in a computer, as each of its resources says.
     pub fn in_computer(&self) -> bool {
-        !self.resources.is_empty()
-            && self
-                .resources
-                .iter()
-                .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
+        all_in_computer(self.resources.iter().map(|resource| &resource.attributes))
     }
 
     /// The targets the phone's in-app approval sheet may approve. The sheet shows the input, the

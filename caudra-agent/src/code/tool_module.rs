@@ -3099,7 +3099,7 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Shows the user a terminal of a running computer: `terminal`, or a new login shell. Every web page that shows this session opens it in a tab, in front when the page shows this session's chat. Returns `{ terminal, cols, rows, opened }`, where `opened` counts the pages asked, 0 when no web page shows this session.",
+            page: "Shows the user a terminal of a running computer: `terminal`, or a new login shell. Every web page that shows this session opens it in a tab, in front when the page shows this session's chat. Returns `{ terminal, cols, rows, opened }`, where `opened` counts the pages asked. At 0 no page shows this session, as in the terminal UI, an ACP client, the phone app or a linked machine, so check `opened` before you tell the user they can see the terminal, and close a shell you opened only to show it.",
         },
         MemberDoc {
             name: "send",

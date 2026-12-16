@@ -118,6 +118,10 @@ export interface TerminalsState {
    * browser. */
   terminalFontSize: number
   setTerminalFontSize: (size: number) => void
+  /** Keeps the keyboard where it is when `node`'s terminal `id` next comes to the front, as for one an agent opened. */
+  holdTerminalKeyboard: (id: number, node: NodeId) => void
+  /** Whether `node`'s terminal `id` keeps the keyboard where it is as it comes to the front, which it does once. */
+  takeTerminalKeyboardHold: (id: number, node: NodeId) => boolean
 }
 
 /** Where a new terminal beside another opens: inside the same computer, in its user's home, or on the same machine
@@ -240,6 +244,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
     const metrics = actionLogEnabled(deps.storage, deps.dev ?? false) ? new Map<string, TerminalMetrics>() : null
     /** The links not disposed yet. */
     const links = new Set<TerminalLink>()
+    /** By [`terminalKey`], the terminals that keep the keyboard where it is the next time they come to the front. */
+    const keyboardHeld = new Set<string>()
     if (metrics !== null) exposeTerminalMetrics(globalThis, metrics, () => performance.now())
     function measured(id: number, node: NodeId): TerminalMetrics | undefined {
       if (metrics === null) return undefined
@@ -377,6 +383,8 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
         links.add(link)
         return link
       },
+      holdTerminalKeyboard: (id, node) => void keyboardHeld.add(terminalKey(id, node)),
+      takeTerminalKeyboardHold: (id, node) => keyboardHeld.delete(terminalKey(id, node)),
       moveTerminalSockets: () => {
         for (const link of links) void link.supersede()
       },

@@ -34,8 +34,8 @@ pub use structured::{
     ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION, SESSION_HISTORY_RESOURCE,
     ScriptLanguage, SelectedInputError, SelectedPermissionArgument, ShellOpacity,
     StructuredPermissionDecision, StructuredPermissionEffect, StructuredPermissionRule,
-    UnknownShellOpacity, argument_constraint_matches, canonical_json, canonical_json_sha256,
-    escape_json_pointer_segment, evaluate_structured_permission_rules,
+    UnknownShellOpacity, all_in_computer, argument_constraint_matches, canonical_json,
+    canonical_json_sha256, escape_json_pointer_segment, evaluate_structured_permission_rules,
     filesystem_permission_resource, json_pointer, mcp_permission_intent,
     permission_rule_covers_request, permission_rule_covers_resource,
     permission_rule_intersects_request, permission_rules_cover_request,
@@ -50,9 +50,9 @@ pub(crate) use manager::PassiveDecisionRevision;
 pub use manager::{PermissionManager, PermissionProjectFilter, RevokedRuleScope};
 mod policy;
 pub use policy::{
-    ActivePolicyRule, CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE,
-    CURRENT_PROJECT_VALUE, PERMISSION_DENIED_PREFIX, PermissionPolicyError, PluginRuleStore,
-    VerifiedLocalSourceLocator,
+    ActivePolicyRule, COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE,
+    CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE, CURRENT_PROJECT_VALUE,
+    PERMISSION_DENIED_PREFIX, PermissionPolicyError, PluginRuleStore, VerifiedLocalSourceLocator,
 };
 use policy::{
     ConfiguredPolicy, SharedPermissionState, builtin_rules, configured_policy, shared_policy,

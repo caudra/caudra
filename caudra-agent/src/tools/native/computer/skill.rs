@@ -15,8 +15,6 @@ pub fn computers_skill() -> BuiltinSkill {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
-
     use super::{FALLBACK_NAME, computers_skill};
     use crate::code::tool_module::COMPUTER_DOC;
     use crate::tools::native::skill::SkillServe;
@@ -24,6 +22,8 @@ mod tests {
     const HEADING: &str = "# Working in computers";
     const DESCRIBED_MSG: &str = "the skill needs a description for the model to pick it by";
     const HEADER_LEAKED_MSG: &str = "the frontmatter must not be part of the body";
+    const CALL_PREFIX: &str = "computer.";
+    const NO_CALLS_MSG: &str = "the skill names no `computer.<call>(`";
     const UNDOCUMENTED_MSG: &str = "the skill names a call the computer module does not have";
 
     #[test]
@@ -38,23 +38,23 @@ mod tests {
         assert!(body.starts_with(HEADING), "{HEADER_LEAKED_MSG}");
     }
 
-    #[test_case("exec" ; "exec")]
-    #[test_case("terminal" ; "terminal")]
-    #[test_case("send" ; "send")]
-    #[test_case("since" ; "since")]
-    #[test_case("screen" ; "screen")]
-    #[test_case("read" ; "read")]
-    #[test_case("write" ; "write")]
-    #[test_case("upload" ; "upload")]
-    #[test_case("download" ; "download")]
-    #[test_case("list" ; "list")]
-    #[test_case("open" ; "open")]
-    fn the_skill_names_only_calls_the_module_has(member: &str) {
+    #[test]
+    fn the_skill_names_only_calls_the_module_has() {
         let (body, _) = (computers_skill().resolve)(&SkillServe::unrestricted());
-        assert!(body.contains(&format!("computer.{member}(")), "{member}");
-        assert!(
-            COMPUTER_DOC.member(member).is_some(),
-            "{UNDOCUMENTED_MSG}: {member}"
-        );
+        let members: Vec<&str> = body
+            .split(CALL_PREFIX)
+            .skip(1)
+            .filter_map(|rest| {
+                let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))?;
+                rest[end..].starts_with('(').then(|| &rest[..end])
+            })
+            .collect();
+        assert!(!members.is_empty(), "{NO_CALLS_MSG}");
+        for member in members {
+            assert!(
+                COMPUTER_DOC.member(member).is_some(),
+                "{UNDOCUMENTED_MSG}: {member}"
+            );
+        }
     }
 }

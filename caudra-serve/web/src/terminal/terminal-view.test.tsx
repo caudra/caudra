@@ -53,12 +53,16 @@ afterEach(() => {
   else Reflect.deleteProperty(navigator, "clipboard")
 })
 
-/** A terminal view on a touch screen or not, showing `SELECTED`, whose typing lands in `input`. */
-async function mountTerminal(touch: boolean) {
+/** A terminal view on a touch screen or not, showing `SELECTED`, whose typing lands in `input`. One `held` comes to
+ * the front as an agent brings it there. */
+async function mountTerminal(touch: boolean, held = false) {
   const listen = { addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {} }
   spyOn(window, "matchMedia").mockImplementation((query) => ({ matches: touch && query === COARSE_POINTER, media: query, ...listen }) as unknown as MediaQueryList)
   const link = { input, rtt: null, silence: null, show: () => {}, setMode: () => {}, dispose: () => {} } as unknown as TerminalLink
-  await mountInApp(<TerminalView id={TERMINAL_ID} node={SELF_NODE} shown />, (store) => store.setState({ linkTerminal: () => link }))
+  await mountInApp(<TerminalView id={TERMINAL_ID} node={SELF_NODE} shown />, (store) => {
+    store.setState({ linkTerminal: () => link })
+    if (held) store.getState().holdTerminalKeyboard(TERMINAL_ID, SELF_NODE)
+  })
   const { session, touchSelects } = opened.at(-1)!
   Object.assign(renderService(session.xterm).dimensions!.css.cell, { width: CELL_WIDTH, height: CELL_HEIGHT })
   await act(() => new Promise<void>((done) => session.write(new TextEncoder().encode(SELECTED), done)))
@@ -202,5 +206,20 @@ describe("with a mouse", () => {
     pasteInto(field, PASTED)
     expect(input.mock.calls).toEqual([[PASTED]])
     expect(pasteField()).toBeNull()
+  })
+})
+
+describe("the keyboard", () => {
+  test.each([
+    ["a terminal that shows takes the keyboard from the field the person typed in", false],
+    ["a terminal an agent brought to the front leaves the keyboard in the field the person typed in", true],
+  ])("%s", async (_, held) => {
+    const typedIn = document.createElement("textarea")
+    document.body.append(typedIn)
+    typedIn.focus()
+    await mountTerminal(false, held)
+    await act(() => new Promise<void>((shown) => requestAnimationFrame(() => shown())))
+    expect([document.activeElement === typedIn, document.querySelector(SCREEN)!.contains(document.activeElement)]).toEqual([held, !held])
+    typedIn.remove()
   })
 })

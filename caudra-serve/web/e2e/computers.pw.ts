@@ -1,11 +1,11 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { CREATED_BY_AGENT } from "../client/src/computers/text"
 import { startSession } from "./actions"
-import { COMPUTER_GREETING, COMPUTER_PROMPT, COMPUTER_SLOT, SLOTS_PATH } from "./model"
+import { COMPUTER_GREETING, COMPUTER_PROMPT, COMPUTER_SLOT, COMPUTER_TYPED, SLOTS_PATH } from "./model"
 import { expectTabCount } from "./tabs"
 
 const COMPUTERS_PAGE = "/hub/computers"
@@ -13,6 +13,11 @@ const PREDICT_KEY = "caudra-terminal-predict"
 const NEVER_PREDICT = "never"
 const TYPED = "hello from the computer"
 const DEVICE_TOKEN = "caudra-device-token"
+const CREATE_ASK = "computer.create("
+const TERMINAL_ASK = "computer.terminal("
+const SESSION_SETTINGS = "Session settings"
+const PERMISSIONS_PICKER = "picker-permissions"
+const ASK_MODE = "Ask"
 /** Where Cargo puts a release build, whose server never runs the in-memory computers this spec needs. */
 const RELEASE_BUILD = /[\\/]release[\\/]/
 
@@ -66,18 +71,19 @@ test("an agent creates a computer, types in its terminal, and shows the terminal
   const card = page.getByTestId("permission-card")
   await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [PREDICT_KEY, NEVER_PREDICT])
   await signIn(page, runtime)
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
   try {
     await page.goto(COMPUTERS_PAGE)
     await installKernel(page)
     await page.goto("/")
     await startSession(page, runtime.project)
+    await askBeforeCalls(page)
     await request.post(`${runtime.modelOrigin}${SLOTS_PATH}`, { data: { [COMPUTER_SLOT]: name } })
     await page.getByTestId("prompt").fill(COMPUTER_PROMPT)
     await page.getByTestId("send").click()
-    while (!(await shown.isVisible())) {
-      await expect(card.or(shown).first()).toBeVisible()
-      if (await card.isVisible()) await card.locator('[data-kind="allow_once"]').click()
-    }
+    for (const asked of [CREATE_ASK, TERMINAL_ASK, COMPUTER_TYPED]) await allowOnce(card.filter({ hasText: asked }))
+    await expect(shown).toBeVisible()
+    await expect(card).toHaveCount(0)
     await expect(page.locator(".xterm-rows").filter({ visible: true })).toContainText(COMPUTER_GREETING)
     await page.getByTestId("terminal-screen").filter({ visible: true }).click()
     await page.keyboard.type("exit")
@@ -94,6 +100,27 @@ test("an agent creates a computer, types in its terminal, and shows the terminal
     await removeComputer(page, name)
   }
 })
+
+/** Sets the session to ask before calls that need approval, since the e2e server runs with `--yolo`. A phone keeps
+ * the pickers in the session settings dialog. */
+async function askBeforeCalls(page: Page) {
+  const settings = page.getByRole("button", { name: SESSION_SETTINGS, exact: true }).filter({ visible: true })
+  const phone = await settings.isVisible()
+  if (phone) await settings.click()
+  const picker = page.getByTestId(PERMISSIONS_PICKER).filter({ visible: true })
+  await picker.click()
+  await page.getByRole("option", { name: ASK_MODE, exact: true }).click()
+  await expect(picker).toHaveText(ASK_MODE)
+  if (phone) await page.keyboard.press("Escape")
+}
+
+/** Allows the one ask `card` shows, which must be the only one on the page. */
+async function allowOnce(card: Locator) {
+  await expect(card).toBeVisible()
+  await expect(card.page().getByTestId("permission-card")).toHaveCount(1)
+  await card.locator('[data-kind="allow_once"]').click()
+  await expect(card).toBeHidden()
+}
 
 async function installKernel(page: Page) {
   const runtimeCard = page.getByTestId("computers-runtime")

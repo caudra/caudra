@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import type { GroupId } from "@/center/model"
+import { activeTab, chatTabId, type GroupId } from "@/center/model"
 import { computerRefusal, computersApi, type Computer, type ComputerImage, type ComputerRefusal, type ComputersApi, type CreateComputer, type RuntimeStatus } from "@/computers/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
@@ -73,15 +73,25 @@ function placed(listing: Computer[] | null, computer: Computer): Computer[] {
   return others.some((known) => known.name === computer.name) ? others.map((known) => (known.name === computer.name ? computer : known)) : [...others, computer]
 }
 
-/** Shows a terminal a session's agent opened in a computer of the server's own node, once the page listed it: in front
- * only when that session is the one the page shows. */
-export function agentTerminalOpener(get: () => Pick<AppState, "activeSessionId" | "openCenterTab" | "refreshTerminals">): (terminal: number, sessionId: string) => Promise<void> {
-  return async (terminal, sessionId) => {
-    await get()
-      .refreshTerminals(SELF_NODE)
-      .catch((error: unknown) => console.debug("Caudra did not list the terminals before showing one", error))
+type TerminalOpenerState = Pick<AppState, "center" | "terminals" | "openCenterTab" | "refreshTerminals" | "holdTerminalKeyboard">
+
+/** Shows terminal `terminal` that a session's agent opened in computer `computer` of the server's own node, once the
+ * page listed it there: in front only while that session's chat is the tab the person looks at, and never taking the
+ * keyboard. A listing that fails, or names no such terminal in that computer, shows nothing. */
+export function agentTerminalOpener(get: () => TerminalOpenerState): (terminal: number, computer: string, sessionId: string) => Promise<void> {
+  return async (terminal, computer, sessionId) => {
+    try {
+      await get().refreshTerminals(SELF_NODE)
+    } catch (error) {
+      console.debug("Caudra did not list the terminals, so it shows no terminal the agent opened", error)
+      return
+    }
     const state = get()
-    state.openCenterTab({ kind: "terminal", id: terminal, node: SELF_NODE }, { focus: state.activeSessionId === sessionId })
+    const listed = state.terminals.some((known) => known.id === terminal && (known.node ?? SELF_NODE) === SELF_NODE && known.computer === computer)
+    if (!listed) return
+    const front = activeTab(state.center) === chatTabId(sessionId)
+    if (front) state.holdTerminalKeyboard(terminal, SELF_NODE)
+    state.openCenterTab({ kind: "terminal", id: terminal, node: SELF_NODE }, { focus: front })
   }
 }
 

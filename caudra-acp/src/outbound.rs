@@ -3254,7 +3254,7 @@ impl Outbound {
     ) -> usize {
         self.open_tab(
             COMPUTERS_OPEN_METHOD,
-            json!({ "sessionId": sid, "name": computer, "terminal": terminal }),
+            json!({ "sessionId": sid, "computer": computer, "terminal": terminal }),
             |asks| asks.computers_open,
         )
     }
@@ -3672,7 +3672,7 @@ mod tests {
     #[test_case(
         open_computer_terminal,
         COMPUTERS_OPEN_METHOD,
-        json!({ "sessionId": SESSION, "name": COMPUTER_NAME, "terminal": TERMINAL_ID }) ;
+        json!({ "sessionId": SESSION, "computer": COMPUTER_NAME, "terminal": TERMINAL_ID }) ;
         "a_computer_terminal"
     )]
     fn a_tab_opens_only_on_connections_that_open_it(

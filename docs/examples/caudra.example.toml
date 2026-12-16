@@ -1689,8 +1689,8 @@ version = 14
 # Type: u32, at least 1.
 # max_running = 4
 
-# Caudra stops a computer after this many minutes in which no command,
-# terminal, desktop viewer or agent call used it. 0 keeps it running.
+# Reserved for stopping a computer after this many idle minutes. Caudra does
+# not stop idle computers yet.
 # Type: u32.
 # idle_stop_minutes = 60
 
@@ -1702,15 +1702,11 @@ version = 14
 
 # Images the catalog offers beside Caudra's own, each a `[[computers.images]]`
 # table with `id`, `ref` (an OCI image reference), and optional `title` and
-# `description`. An image declares a desktop and accessibility support with its
-# `ai.caudra.computer.*` labels.
+# `description`.
 # Type: table.
 # images = []
 
-# Who drives `computer.run` when the call names no `driver`: `decisions` has
-# the decision engine pick each action, `agent` hands the screen back to the
-# calling agent, and `auto` uses the engine while a decision endpoint is
-# active.
+# Reserved for driving a computer's desktop. It has no effect yet.
 # Type: string.
 # driver = "auto"
 

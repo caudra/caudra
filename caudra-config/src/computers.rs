@@ -1,6 +1,6 @@
 //! Computers: microVMs `caudra serve` starts from OCI images. `[computers]` sets what a new
-//! computer gets when its request names nothing else, how many may run at once, when an idle one
-//! stops, the images the catalog offers beside Caudra's own, and who drives `computer.run`.
+//! computer gets when its request names nothing else, how many may run at once, and the images the
+//! catalog offers beside Caudra's own.
 
 use caudra_config_macro::ConfigSection;
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ pub struct ComputersConfig {
     pub max_running: u32,
     #[config(
         default = DEFAULT_IDLE_STOP_MINUTES,
-        desc = "Caudra stops a computer after this many minutes in which no command, terminal, desktop viewer or agent call used it. 0 keeps it running"
+        desc = "Reserved for stopping a computer after this many idle minutes. Caudra does not stop idle computers yet"
     )]
     pub idle_stop_minutes: u32,
     #[config(
@@ -86,14 +86,14 @@ pub struct ComputersConfig {
         default = Vec::new(),
         ty = "table",
         default_doc = "[]",
-        desc = "Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description`. An image declares a desktop and accessibility support with its `ai.caudra.computer.*` labels"
+        desc = "Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description`"
     )]
     pub images: Vec<ComputerImageEntry>,
     #[config(
         default = BrowserDriver::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "Who drives `computer.run` when the call names no `driver`: `decisions` has the decision engine pick each action, `agent` hands the screen back to the calling agent, and `auto` uses the engine while a decision endpoint is active",
+        desc = "Reserved for driving a computer's desktop. It has no effect yet",
         choices = ["auto", "decisions", "agent"]
     )]
     pub driver: BrowserDriver,

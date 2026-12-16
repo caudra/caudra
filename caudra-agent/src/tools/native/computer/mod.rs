@@ -13,7 +13,7 @@ use std::mem;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -37,7 +37,8 @@ use crate::code::app_tabs::{self, Opening};
 use crate::code::gateway::OUTPUT_ID_FIELD;
 use crate::permissions::{
     COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
-    ComputerAction, NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource,
+    COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
+    NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource,
     PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
 };
 use crate::shell_environment::LocalShell;
@@ -73,7 +74,8 @@ const ACTIONS: &[&str] = &[
 const NETWORKS: &[&str] = &["public", "none"];
 const KEYS_RESOURCE: &str = "computer_keys";
 const FILE_RESOURCE: &str = "computer_file";
-const TERMINAL_RESOURCE: &str = "computer_terminal";
+pub(crate) const TERMINAL_RESOURCE: &str = "computer_terminal";
+pub(crate) const METADATA_RESOURCE: &str = "computer_metadata";
 const ENV_SEPARATOR: &str = ",";
 /// How many hex digits of the digest of an exec's variables its grant pins.
 const ENV_DIGEST_DIGITS: usize = 32;
@@ -233,6 +235,9 @@ pub trait ComputerReach: Send + Sync {
     fn unavailable(&self) -> Option<String>;
 }
 
+static PERMISSION_CONTRACT: LazyLock<String> =
+    LazyLock::new(|| super::permission_contract(&ComputerTool, ToolEffect::Mutating));
+
 static REACH: RwLock<Option<Arc<dyn ComputerReach>>> = RwLock::new(None);
 
 /// Makes `reach` the way this process's sessions reach computers, in place of any before it.
@@ -242,6 +247,10 @@ pub fn install(reach: Arc<dyn ComputerReach>) {
 
 fn reach() -> Option<Arc<dyn ComputerReach>> {
     REACH.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+pub fn permission_contract() -> &'static str {
+    &PERMISSION_CONTRACT
 }
 
 /// Why the `computer` module cannot answer, `None` when it can.
@@ -757,8 +766,9 @@ impl Described {
         }
     }
 
-    /// The intent of a call that does `action` to `terminal`, which asks before every change
-    /// when another session opened it.
+    /// The intent of a call that does `action` to `terminal`: marked as this session's own when
+    /// it opened the terminal, which a builtin rule lets run unasked, and asked before every
+    /// change when another session opened it.
     fn intent(
         &self,
         terminal: u64,
@@ -766,15 +776,46 @@ impl Described {
         action: ComputerAction,
     ) -> PermissionIntent {
         let changes = access != PermissionResourceAccess::Read;
-        let intent = self
+        let mut intent = self
             .computer
             .intent(TERMINAL_RESOURCE, terminal.to_string(), access, action)
             .with_place(self.place(terminal));
-        match !self.owned && changes {
-            true => forced(intent),
-            false => intent,
+        if !self.owned {
+            return match changes {
+                true => forced(intent),
+                false => intent,
+            };
         }
+        intent.risk = PermissionRisk::Low;
+        for resource in &mut intent.resources {
+            resource.requires_prompt = false;
+            resource.attributes.insert(
+                COMPUTER_OWN_TERMINAL_ATTRIBUTE.to_owned(),
+                COMPUTER_OWN_TERMINAL_VALUE.to_owned(),
+            );
+        }
+        intent
     }
+}
+
+/// The intent of a call that only reads what the Computers page shows, which a builtin rule lets
+/// run unasked.
+fn metadata(value: String, attributes: BTreeMap<String, String>) -> PermissionIntent {
+    let resource = PermissionResource {
+        kind: PermissionResourceKind::Custom {
+            name: METADATA_RESOURCE.into(),
+        },
+        value,
+        access: Some(PermissionResourceAccess::Read),
+        protected: false,
+        requires_prompt: false,
+        attributes,
+    };
+    PermissionIntent::new(
+        PermissionScopes::single(resource.value.clone()),
+        vec![resource],
+        PermissionRisk::Low,
+    )
 }
 
 /// `intent` asked every time: each resource protected, so no grant is offered that would cover
@@ -824,8 +865,10 @@ impl ToolInvocation for ComputerCall {
     /// What the user is asked before a call that acts in a computer, naming the computer by its
     /// ID: a command by each command it runs, keys by the lines they submit with the keys typed
     /// before them, and the file an upload sends, at the risk of a write since it leaves the
-    /// machine, or a download brings. A terminal another session opened is asked about before
-    /// each change, and before the first read in this session. Lifecycle calls ask through
+    /// machine, or a download brings. A read of a file is asked about in its computer. Listing,
+    /// inspecting, and this session's own terminals carry what a builtin allow reaches, so they run
+    /// unasked unless a denial holds. A terminal another session opened is asked about before each
+    /// change, and before the first read in this session. Lifecycle calls ask through
     /// [`ToolInvocation::permission_scopes`], approved in the computer they name.
     fn preflight<'a>(
         &'a self,
@@ -920,33 +963,54 @@ impl ToolInvocation for ComputerCall {
                         }
                     }
                     AgentRequest::Resize { terminal, .. } | AgentRequest::Close { terminal } => {
-                        let described = self.described(ctx, *terminal).await?;
-                        if described.owned {
-                            return Ok(None);
-                        }
-                        described.intent(
+                        self.described(ctx, *terminal).await?.intent(
                             *terminal,
                             PermissionResourceAccess::Write,
                             ComputerAction::Steer,
                         )
                     }
                     AgentRequest::Terminal {
+                        name,
                         terminal: Some(terminal),
-                        ..
-                    }
-                    | AgentRequest::Screen { terminal }
-                    | AgentRequest::Since { terminal, .. } => {
-                        let described = self.described(ctx, *terminal).await?;
-                        if described.owned {
-                            return Ok(None);
-                        }
+                    } => {
+                        let mut described = self.described(ctx, *terminal).await?;
+                        described.owned &=
+                            [&described.computer.name, &described.computer.id].contains(&name);
                         described.intent(
                             *terminal,
                             PermissionResourceAccess::Read,
                             ComputerAction::Read,
                         )
                     }
-                    _ => return Ok(None),
+                    AgentRequest::Screen { terminal } | AgentRequest::Since { terminal, .. } => {
+                        self.described(ctx, *terminal).await?.intent(
+                            *terminal,
+                            PermissionResourceAccess::Read,
+                            ComputerAction::Read,
+                        )
+                    }
+                    AgentRequest::Read { name, path, .. } => self.placed(ctx, name).await?.intent(
+                        FILE_RESOURCE,
+                        path.clone(),
+                        PermissionResourceAccess::Read,
+                        ComputerAction::ReadFile,
+                    ),
+                    AgentRequest::Get { name } => {
+                        let placed = self.placed(ctx, name).await?;
+                        metadata(
+                            name.clone(),
+                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.id.clone())]),
+                        )
+                        .with_place(placed.place())
+                    }
+                    AgentRequest::Images | AgentRequest::List => {
+                        metadata(action(request), BTreeMap::new())
+                    }
+                    AgentRequest::Create { .. }
+                    | AgentRequest::Exec { .. }
+                    | AgentRequest::Upload { .. }
+                    | AgentRequest::Download { .. }
+                    | AgentRequest::Describe { .. } => return Ok(None),
                 },
             };
             Ok(Some(intent))
@@ -1423,18 +1487,20 @@ mod tests {
     use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES};
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME, Pending,
-        UNAVAILABLE, UPLOAD_ACTION, read_approved, unavailable, write_approved,
+        UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved, unavailable,
+        write_approved,
     };
     use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
         COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
-        ComputerAction, NORMALIZED_COMMAND_ATTRIBUTE, PermissionAnswer, PermissionAuthorityProfile,
-        PermissionExecutorKind, PermissionLifetime, PermissionManager, PermissionRequest,
-        PermissionResource, PermissionResourceAccess, PermissionResourceKind,
+        COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
+        NORMALIZED_COMMAND_ATTRIBUTE, PermissionAnswer, PermissionArgumentConstraint,
+        PermissionAuthorityProfile, PermissionExecutorKind, PermissionLifetime, PermissionManager,
+        PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
         PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-        StructuredPermissionEffect, UnaskedStanding,
+        StructuredPermissionEffect, StructuredPermissionRule, UnaskedStanding,
     };
     use crate::tool_output::shell_output_label;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
@@ -1500,6 +1566,8 @@ mod tests {
     const PAGES: usize = 2;
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
+    const OTHER_BOX: &str = "other-box";
+    const GUEST_HOSTS: &str = "/etc/hosts";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -1952,11 +2020,10 @@ mod tests {
     }
 
     fn computer_identity() -> (PermissionSubject, PermissionExecutorKind) {
-        let contract = super::super::permission_contract(&ComputerTool, ToolEffect::Mutating);
         (
             PermissionSubject::Native {
                 owner: super::super::OWNER.into(),
-                contract,
+                contract: permission_contract().into(),
             },
             PermissionExecutorKind::Native,
         )
@@ -2362,18 +2429,211 @@ mod tests {
         assert_eq!(offered(&theirs), once_only());
     }
 
-    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": 80, "rows": 24}) ; "resize")]
-    #[test_case(json!({"action": "close", "terminal": TERMINAL}) ; "close")]
-    fn resizing_or_closing_an_own_terminal_asks_nothing(input: Value) {
-        let ctx = session_ctx();
+    fn the_computer(id: &str, _session: &str) -> AgentReply {
+        computer(id)
+    }
 
-        let own = intent_of(
-            &ctx,
-            input,
-            vec![terminal_in(COMPUTER_ID, &session_of(&ctx))],
+    fn own_terminal(id: &str, session: &str) -> AgentReply {
+        terminal_in(id, session)
+    }
+
+    /// What `input` asks in a session, the server answering with what `reply` makes of computer
+    /// `id` and the session.
+    fn asked_by_session(id: &str, input: Value, reply: fn(&str, &str) -> AgentReply) -> Asked {
+        let ctx = session_ctx();
+        let reply = reply(id, &session_of(&ctx));
+        intent_of(&ctx, input, vec![reply]).unwrap()
+    }
+
+    /// A stored denial of every call like `asked` in its computer, whatever it names there.
+    fn computer_denial(asked: &Asked) -> StructuredPermissionRule {
+        let (subject, executor) = computer_identity();
+        let request = PermissionRequest::from_intent_with_identity(
+            REQUEST_ID.into(),
+            ToolKey::native(NAME),
+            &asked.intent,
+            asked.input.clone(),
+            Path::new(SHELL_WORKDIR),
+            subject,
+            executor,
+        );
+        let mut denial = request
+            .options
+            .into_iter()
+            .find(|option| option.id == EXACT_OPTION)
+            .unwrap()
+            .rule;
+        denial.lifetime = PermissionLifetime::Conversation;
+        denial.effect = StructuredPermissionEffect::Deny;
+        denial.arguments = PermissionArgumentConstraint::Unconstrained;
+        for resource in &mut denial.resources {
+            resource.selector = PermissionResourceSelector::Any;
+            resource.access = None;
+            resource.protected = None;
+            resource
+                .attributes
+                .retain(|name, _| name == COMPUTER_ATTRIBUTE);
+        }
+        denial
+    }
+
+    #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal ; "attach")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal ; "open")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "screen")]
+    #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
+    fn looking_and_using_an_own_terminal_ask_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let manager = manager_with(Vec::new(), false);
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &asked_by_session(COMPUTER_ID, input, reply),
+            PermissionAnswer::Deny,
         );
 
-        assert!(own.is_none());
+        assert!(prompt.is_none());
+        assert!(ran);
+    }
+
+    #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal ; "attach")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal ; "open")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "screen")]
+    #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
+    fn a_denial_of_the_computer_tool_refuses_what_asks_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let denial = PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: None,
+            effect: Effect::Deny,
+        };
+        let manager = manager_with(vec![denial], false);
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &asked_by_session(COMPUTER_ID, input, reply),
+            PermissionAnswer::Deny,
+        );
+
+        assert!(prompt.is_none());
+        assert!(!ran);
+    }
+
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal ; "attach")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal ; "open")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "screen")]
+    #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
+    fn a_stored_denial_of_the_computer_refuses_what_asks_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let manager = manager_with(Vec::new(), false);
+        let asked = asked_by_session(COMPUTER_ID, input.clone(), reply);
+        manager.load_structured_conversation_rules(vec![
+            PermissionRuleRecord::conversation(computer_denial(&asked)).unwrap(),
+        ]);
+
+        let (prompt, ran) = enforced(&manager, &asked, PermissionAnswer::Deny);
+
+        assert!(prompt.is_none());
+        assert!(!ran);
+        assert!(runs_unasked(
+            &manager,
+            &asked_by_session(REUSED_ID, input, reply)
+        ));
+    }
+
+    #[test_case(true, OTHER_BOX ; "an_own_terminal_named_in_another_computer")]
+    #[test_case(false, BOX ; "another_sessions_terminal")]
+    fn a_terminal_this_session_did_not_open_here_is_not_its_own(own: bool, name: &str) {
+        let ctx = session_ctx();
+        let opener = match own {
+            true => session_of(&ctx),
+            false => OTHER_SESSION.to_owned(),
+        };
+        let input = json!({"action": "terminal", "name": name, "terminal": TERMINAL});
+
+        let asked = intent_of(&ctx, input, vec![terminal_in(COMPUTER_ID, &opener)]).unwrap();
+
+        assert!(asked.resources.iter().all(|resource| {
+            !resource
+                .attributes
+                .contains_key(COMPUTER_OWN_TERMINAL_ATTRIBUTE)
+        }));
+        assert!(!runs_unasked(&manager_with(Vec::new(), false), &asked));
+    }
+
+    #[test]
+    fn the_own_terminal_mark_cannot_be_passed_in() {
+        let forged = json!({
+            "action": "screen",
+            "terminal": TERMINAL,
+            COMPUTER_OWN_TERMINAL_ATTRIBUTE: COMPUTER_OWN_TERMINAL_VALUE,
+        });
+
+        assert!(ComputerTool.parse(&forged).is_err());
+    }
+
+    fn file_read_in(id: &str, path: &str) -> Asked {
+        asked_in(id, json!({"action": "read", "name": BOX, "path": path}))
+    }
+
+    #[test]
+    fn reading_a_file_asks_and_a_grant_reaches_only_its_computer() {
+        let manager = manager_with(Vec::new(), false);
+        let read = file_read_in(COMPUTER_ID, GUEST_NOTES);
+
+        let offered = offered(&read);
+        let (prompt, ran) = enforced(
+            &manager,
+            &read,
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(prompt.is_some());
+        assert!(ran);
+        assert_eq!(
+            read.resources[0].attributes[COMPUTER_ACTION_ATTRIBUTE],
+            ComputerAction::ReadFile.as_str()
+        );
+        assert_eq!(
+            offered,
+            [
+                (EXACT_OPTION.to_owned(), vec![PermissionLifetime::Once]),
+                (
+                    COMPUTER_OPTION.to_owned(),
+                    vec![
+                        PermissionLifetime::Conversation,
+                        PermissionLifetime::Project,
+                        PermissionLifetime::Global,
+                    ]
+                ),
+            ]
+        );
+        assert!(runs_unasked(
+            &manager,
+            &file_read_in(COMPUTER_ID, GUEST_HOSTS)
+        ));
+        assert!(!runs_unasked(
+            &manager,
+            &file_read_in(REUSED_ID, GUEST_HOSTS)
+        ));
     }
 
     #[test_case(None ; "a_new_shell")]
@@ -2425,11 +2685,6 @@ mod tests {
         let theirs = |input: Value| {
             intent_of(&ctx, input, vec![terminal_in(COMPUTER_ID, OTHER_SESSION)]).unwrap()
         };
-        let own = intent_of(
-            &ctx,
-            input.clone(),
-            vec![terminal_in(COMPUTER_ID, &session_of(&ctx))],
-        );
         let read = theirs(input);
 
         let offered = offered(&read);
@@ -2439,7 +2694,6 @@ mod tests {
             allow(EXACT_OPTION, PermissionLifetime::Conversation),
         );
 
-        assert!(own.is_none());
         assert!(ran);
         assert_eq!(
             offered,

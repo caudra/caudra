@@ -968,10 +968,10 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 | `memory_mib` | u32 | `4096` | 256 | Memory in MiB a new computer gets when its request names none |
 | `disk_gib` | u32 | `16` | 1 | Size in GiB of a new computer's writable disk when its request names none. Where the file system cannot share blocks between files, each computer's disk is a full copy |
 | `max_running` | u32 | `4` | 1 | Computers that may run at once on this machine. Caudra refuses to start one more until another stops |
-| `idle_stop_minutes` | u32 | `60` | - | Caudra stops a computer after this many minutes in which no command, terminal, desktop viewer or agent call used it. 0 keeps it running |
+| `idle_stop_minutes` | u32 | `60` | - | Reserved for stopping a computer after this many idle minutes. Caudra does not stop idle computers yet |
 | `network` | string | `public` | - | What a new computer may reach when its request says nothing: `public` reaches the internet but not this machine or its private networks, `none` reaches nothing |
-| `images` | table | `[]` | - | Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description`. An image declares a desktop and accessibility support with its `ai.caudra.computer.*` labels |
-| `driver` | string | `auto` | - | Who drives `computer.run` when the call names no `driver`: `decisions` has the decision engine pick each action, `agent` hands the screen back to the calling agent, and `auto` uses the engine while a decision endpoint is active |
+| `images` | table | `[]` | - | Images the catalog offers beside Caudra's own, each a `[[computers.images]]` table with `id`, `ref` (an OCI image reference), and optional `title` and `description` |
+| `driver` | string | `auto` | - | Reserved for driving a computer's desktop. It has no effect yet |
 
 These settings shape the [computers](/docs/computers/) that `caudra serve` runs. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot choose what this machine runs.
 
