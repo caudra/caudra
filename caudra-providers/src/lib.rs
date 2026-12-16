@@ -26,6 +26,7 @@ pub mod auth_events {
 pub mod retry;
 pub mod timing;
 pub mod tokens;
+pub mod transcript_pages;
 pub(crate) mod types;
 
 pub use caudra_storage::sessions::add_cost;

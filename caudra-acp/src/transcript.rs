@@ -13,12 +13,13 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{History, StoredSession};
+use caudra_providers::transcript_pages::{Stretch, TranscriptUnits, page_start};
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, UserOrigin, active_history_items, resolve_history_head,
+    HistoryItem, HistoryItemKind, active_history_items, resolve_history_head,
     transcript_history_items,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{MessageId, SessionId as CaudraSessionId};
+use caudra_storage::id::SessionId as CaudraSessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
@@ -42,11 +43,6 @@ pub(crate) const SESSION_TRANSCRIPT_FEATURE: &str = "session/transcript";
 /// tail holds.
 pub(crate) const META_TRANSCRIPT: &str = "transcript";
 const TAIL_FIELD: &str = "tail";
-/// How many units one page of a transcript holds. Pages start at multiples of
-/// it, so a full page stays the same as the transcript grows.
-pub(crate) const TRANSCRIPT_PAGE_MESSAGES: usize = 50;
-/// How far back from the end a tail reaches for the prompt of its last turn.
-const TAIL_MAX_UNITS: usize = 4 * TRANSCRIPT_PAGE_MESSAGES;
 /// About how many bytes of updates a tail holds before it starts later.
 const TAIL_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Marks, in `_meta.caudra`, the update a replay shows where a compaction
@@ -57,11 +53,6 @@ const SNAPSHOT_SEPARATOR: char = ':';
 pub(crate) const CURSOR_OUTSIDE: &str =
     "cursor must be past the start of the session's transcript and not past its end";
 const NOT_READ: &str = "the session's transcript was not read";
-
-/// Where the page holding unit `unit` starts.
-pub(crate) fn page_start(unit: usize) -> usize {
-    unit / TRANSCRIPT_PAGE_MESSAGES * TRANSCRIPT_PAGE_MESSAGES
-}
 
 /// How much of a session's transcript a load replays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,24 +124,12 @@ pub(crate) struct Tail {
     pub(crate) span: TranscriptSpan,
 }
 
-/// A session's transcript as a reader scrolls it, every stretch a compaction
-/// archived and then the active history, in units: a message, with the
-/// message of tool results that answers it. Units are counted from the first,
-/// so a compaction renumbers none.
+/// A session's transcript as a reader scrolls it, in the units
+/// [`TranscriptUnits`] counts.
 #[derive(Default)]
 pub(crate) struct Transcript {
     items: Vec<HistoryItem>,
-    stretches: Vec<Stretch>,
-    total: usize,
-}
-
-/// One chain of the transcript: a stretch a compaction archived, or the active
-/// history.
-struct Stretch {
-    items: Range<usize>,
-    /// Where each of its units starts, counted from its first item.
-    units: Vec<usize>,
-    first_unit: usize,
+    units: TranscriptUnits,
 }
 
 impl Transcript {
@@ -172,48 +151,24 @@ impl Transcript {
     }
 
     fn new(items: Vec<HistoryItem>) -> Self {
-        let mut stretches: Vec<Stretch> = Vec::new();
-        let mut total = 0;
-        for (at, item) in items.iter().enumerate() {
-            let previous = at.checked_sub(1).map(|before| &items[before]);
-            let seam = previous.is_none_or(|previous| item.parent_id != Some(previous.id));
-            if seam {
-                stretches.push(Stretch {
-                    items: at..at,
-                    units: Vec::new(),
-                    first_unit: total,
-                });
-            }
-            let Some(stretch) = stretches.last_mut() else {
-                continue;
-            };
-            let message =
-                seam || previous.is_some_and(|previous| previous.group_id != item.group_id);
-            if message && (seam || !answers_calls(item.group_id, &items[at..])) {
-                stretch.units.push(at - stretch.items.start);
-                total += 1;
-            }
-            stretch.items.end = at + 1;
-        }
         Self {
+            units: TranscriptUnits::new(&items),
             items,
-            stretches,
-            total,
         }
     }
 
     pub(crate) fn total(&self) -> usize {
-        self.total
+        self.units.total()
     }
 
     /// Where a tail starts before its bytes are counted.
     pub(crate) fn tail_candidate(&self) -> usize {
-        tail_from(self.total, self.turn_start())
+        self.units.tail_start()
     }
 
     /// The calls units `units` make, whose outputs their replay shows.
     pub(crate) fn calls(&self, units: Range<usize>) -> Vec<String> {
-        self.items[self.unit_item(units.start)..self.unit_item(units.end)]
+        self.items[self.units.unit_item(units.start)..self.units.unit_item(units.end)]
             .iter()
             .filter_map(|item| match &item.kind {
                 HistoryItemKind::ToolCall { call_id, .. } => Some(call_id.clone()),
@@ -224,7 +179,7 @@ impl Transcript {
 
     /// The span holding every unit.
     pub(crate) fn whole(&self) -> TranscriptSpan {
-        self.span(0..self.total, self.snapshot_id(0))
+        self.span(0..self.total(), self.snapshot_id(0))
     }
 
     /// The units a load replays to a client that pages: from
@@ -232,7 +187,8 @@ impl Transcript {
     /// updates fit [`TAIL_MAX_BYTES`].
     pub(crate) fn tail(&self, showing: &Showing<'_>) -> Result<Tail, AcpError> {
         let candidate = self.tail_candidate();
-        let (mut updates, ends) = self.replay(candidate..self.total, showing);
+        let total = self.total();
+        let (mut updates, ends) = self.replay(candidate..total, showing);
         let mut bytes = Vec::with_capacity(ends.len());
         let mut shown = 0;
         for end in &ends {
@@ -243,14 +199,14 @@ impl Transcript {
             bytes.push(unit);
             shown = *end;
         }
-        let start = self.total - fitting(&bytes);
+        let start = total - fitting(&bytes);
         let cut = (start - candidate)
             .checked_sub(1)
             .map_or(0, |last| ends[last]);
         updates.drain(..cut);
         Ok(Tail {
             updates,
-            span: self.span(start..self.total, self.snapshot_id(start)),
+            span: self.span(start..total, self.snapshot_id(start)),
         })
     }
 
@@ -260,7 +216,7 @@ impl Transcript {
         if !self.holds(&request.snapshot_id) {
             return Ok(None);
         }
-        if request.cursor == 0 || request.cursor > self.total {
+        if request.cursor == 0 || request.cursor > self.total() {
             return Err(invalid_params(CURSOR_OUTSIDE));
         }
         Ok(Some(page_start(request.cursor - 1)..request.cursor))
@@ -268,7 +224,7 @@ impl Transcript {
 
     fn span(&self, units: Range<usize>, snapshot_id: String) -> TranscriptSpan {
         TranscriptSpan {
-            total: self.total,
+            total: self.total(),
             start: units.start,
             end: units.end,
             prev_cursor: (units.start > 0).then_some(units.start),
@@ -283,8 +239,8 @@ impl Transcript {
     /// after them. A revert, rewind or fork that rewrote them leaves another.
     fn snapshot_id(&self, start: usize) -> String {
         match start.checked_sub(1) {
-            Some(last) if start <= self.total => {
-                let item = &self.items[self.unit_item(last)];
+            Some(last) if start <= self.total() => {
+                let item = &self.items[self.units.unit_item(last)];
                 format!("{start}{SNAPSHOT_SEPARATOR}{}", item.id)
             }
             _ => start.to_string(),
@@ -301,27 +257,6 @@ impl Transcript {
             .is_ok_and(|start| self.snapshot_id(start) == snapshot)
     }
 
-    /// The unit of the prompt that started the transcript's last turn.
-    fn turn_start(&self) -> Option<usize> {
-        self.stretches.iter().rev().find_map(|stretch| {
-            stretch
-                .units
-                .iter()
-                .rposition(|start| starts_turn(&self.items[stretch.items.start + start]))
-                .map(|unit| stretch.first_unit + unit)
-        })
-    }
-
-    /// The item unit `unit` starts at, the transcript's end for its total.
-    fn unit_item(&self, unit: usize) -> usize {
-        let at = self
-            .stretches
-            .partition_point(|stretch| stretch.first_unit + stretch.units.len() <= unit);
-        self.stretches.get(at).map_or(self.items.len(), |stretch| {
-            stretch.items.start + stretch.units[unit - stretch.first_unit]
-        })
-    }
-
     /// What shows units `units`, with a divider where they cross into a
     /// stretch a compaction started, and how many of its updates are shown
     /// once each unit is.
@@ -332,7 +267,7 @@ impl Transcript {
     ) -> (Vec<SessionUpdate>, Vec<usize>) {
         let mut updates = Vec::new();
         let mut ends = Vec::with_capacity(units.len());
-        for (at, stretch) in self.stretches.iter().enumerate() {
+        for (at, stretch) in self.units.stretches().iter().enumerate() {
             let last = stretch.first_unit + stretch.units.len();
             let shown = units.start.max(stretch.first_unit)..units.end.min(last);
             if shown.is_empty() {
@@ -393,35 +328,6 @@ impl Transcript {
             .collect();
         (updates, unit_ends)
     }
-}
-
-/// Whether the message of group `group`, which `items` start with, holds a
-/// tool result, so it belongs with the calls before it.
-fn answers_calls(group: MessageId, items: &[HistoryItem]) -> bool {
-    items
-        .iter()
-        .take_while(|item| item.group_id == group)
-        .any(|item| matches!(item.kind, HistoryItemKind::ToolResult { .. }))
-}
-
-fn starts_turn(item: &HistoryItem) -> bool {
-    matches!(
-        item.kind,
-        HistoryItemKind::User {
-            origin: UserOrigin::Turn,
-            steering: None,
-            ..
-        }
-    )
-}
-
-/// Where a tail of `total` units starts: at the page before the last, or
-/// earlier at `turn`, the prompt that started the last turn, but never more
-/// than [`TAIL_MAX_UNITS`] before the end.
-fn tail_from(total: usize, turn: Option<usize>) -> usize {
-    let pages = page_start(total.saturating_sub(1)).saturating_sub(TRANSCRIPT_PAGE_MESSAGES);
-    turn.map_or(pages, |turn| turn.min(pages))
-        .max(total.saturating_sub(TAIL_MAX_UNITS))
 }
 
 /// How many of the units at the end, whose updates take `bytes` each, fit
@@ -553,7 +459,7 @@ fn read_page(
         return Ok(Page {
             updates: Vec::new(),
             span: TranscriptSpan {
-                total: transcript.total,
+                total: transcript.total(),
                 start: request.cursor,
                 end: request.cursor,
                 prev_cursor: None,
@@ -598,6 +504,7 @@ mod tests {
     use agent_client_protocol_schema::v1::{ErrorCode, LoadSessionResponse};
     use caudra_agent::notice::NoticeLogs;
     use caudra_agent::{AgentEvent, Envelope};
+    use caudra_providers::transcript_pages::TRANSCRIPT_PAGE_MESSAGES;
     use caudra_providers::{ContentBlock, Message, Role};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -695,19 +602,6 @@ mod tests {
             },
             media: Media::Inline,
         })
-    }
-
-    #[test_case(10, Some(8) => 0 ; "a_short_session")]
-    #[test_case(2 * PAGE, Some(2 * PAGE - 2) => 0 ; "an_exact_page_multiple")]
-    #[test_case(2 * PAGE + 3, Some(2 * PAGE + 2) => PAGE ; "a_partial_last_page")]
-    #[test_case(2 * PAGE + 3, None => PAGE ; "no_prompt")]
-    #[test_case(6 * PAGE, Some(3 * PAGE + 7) => 3 * PAGE + 7 ; "a_long_running_turn")]
-    #[test_case(10 * PAGE, Some(PAGE) => 10 * PAGE - TAIL_MAX_UNITS ; "a_turn_past_four_pages")]
-    fn a_tail_starts_a_page_before_the_last_or_at_its_turn(
-        total: usize,
-        turn: Option<usize>,
-    ) -> usize {
-        tail_from(total, turn)
     }
 
     #[test_case(&[] => 0 ; "nothing")]

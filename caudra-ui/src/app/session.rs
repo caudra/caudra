@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::agent::shared_queue::PendingPrompt;
 use crate::app::tasks::TaskOutcome;
 use crate::chat::{
-    CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, attach_card_decisions, decision_inserts,
-    history_to_display, interleaved_history_to_display,
+    CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, TranscriptPages, attach_card_decisions,
+    decision_inserts, history_to_display, interleaved_history_to_display, latest_todos,
 };
 use crate::components::rewind_picker::RewindEntry;
 use crate::components::session_picker::{OtherCheckout, SessionPickerAction, SessionRow};
@@ -80,8 +80,6 @@ use super::{App, Mode, PendingInput, PlanState, RestoreMode, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
-/// Below this many restored subagents a resume never pays for a thread.
-const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const MAIN_CHAT: usize = 0;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = FORK_WHILE_CANCELLING;
@@ -840,13 +838,21 @@ impl App {
         }
     }
 
+    /// Opens a chat on the finished task `sa`, whose transcript is
+    /// `messages`. Its rows are built when it is first drawn.
     pub(super) fn push_restored_subagent(
         &mut self,
         sa: StoredSubagent,
-        display: Vec<DisplayMessage>,
-        items: Vec<caudra_lua::RestoreItem>,
+        messages: Arc<Vec<HistoryItem>>,
+        decisions: &[StoredEngineDecision],
         (outcome, text): (TaskOutcome, &'static str),
     ) {
+        let rows = decisions
+            .iter()
+            .filter(|row| row.agent.as_deref() == Some(sa.tool_use_id.as_str()));
+        let restored = decision_inserts(&messages, rows);
+        let todos = latest_todos(&messages, self.state.session.tool_outputs());
+        let pages = TranscriptPages::new(messages, Conversation::Task, Vec::new(), restored);
         self.chat_index
             .insert(sa.tool_use_id.clone(), self.chats.len());
         let mut chat = Chat::subagent(
@@ -867,9 +873,8 @@ impl App {
         chat.model_id = sa.model;
         chat.thinking = sa.thinking;
         chat.fast = sa.fast;
-        chat.load_messages(display);
+        chat.page_transcript(pages, todos);
         chat.mark_finished(outcome, text);
-        self.fire_restore_items(items);
         self.chats.push(chat);
     }
 
@@ -991,11 +996,14 @@ impl App {
         // them. The subagent and tool-output reachability below reads the same
         // path on purpose, so a card drawn above the border keeps its output.
         let phase_started = Instant::now();
-        let active_history = self.read_transcript();
+        let active_history = Arc::new(self.read_transcript());
         let transcript_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let decisions = self.stored_engine_decisions();
-        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
+        let pages = self.main_pages(Arc::clone(&active_history), &decisions);
+        let transcript_units = pages.total_units();
+        self.open_main_transcript(pages);
+        let tail_rows = self.main_chat().message_count();
         let main_display_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
         let mut reachable_subagents = reachable_subagent_ids(
@@ -1074,7 +1082,6 @@ impl App {
         }
         let reachability_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
-        self.main_chat().load_messages(display_msgs);
         self.sync_todo_panel();
         let cost = self.state.cost;
         let subscription_cost = self.state.subscription_cost;
@@ -1135,8 +1142,6 @@ impl App {
                 )
             })
             .collect();
-
-        self.fire_restore_items(restore_items);
         let installation_elapsed = phase_started.elapsed();
         let phase_started = Instant::now();
 
@@ -1162,17 +1167,9 @@ impl App {
                 Some((subagent.clone(), Arc::clone(messages)))
             })
             .collect();
-        let rendered = render_subagent_displays(
-            &restorable,
-            &decisions,
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.show_reminders,
-            Path::new(&self.state.session.cwd),
-        );
-        for ((sa, _), (display, items)) in restorable.into_iter().zip(rendered) {
+        for (sa, messages) in restorable {
             let finished = restored_subagent_outcome(sa.outcome);
-            self.push_restored_subagent(sa, display, items, finished);
+            self.push_restored_subagent(sa, messages, &decisions, finished);
         }
         let subagent_display_elapsed = phase_started.elapsed();
 
@@ -1190,6 +1187,8 @@ impl App {
         tracing::info!(
             session_id = %self.state.session.id,
             history_items = active_history.len(),
+            transcript_units,
+            tail_rows,
             restored_subagents = self.chats.len().saturating_sub(1),
             transcript_us = transcript_elapsed.as_micros() as u64,
             main_display_us = main_display_elapsed.as_micros() as u64,
@@ -1208,11 +1207,11 @@ impl App {
     pub(crate) fn reload_after_cut(&mut self, snapshot: &SessionSnapshot) -> Vec<Action> {
         self.follow_run_starts();
         self.update_record();
-        let active_history = self.read_transcript();
+        let active_history = Arc::new(self.read_transcript());
         let decisions = self.stored_engine_decisions();
-        let (display_msgs, restore_items) = self.main_display(&active_history, &decisions);
-        self.main_chat().reload_messages(display_msgs);
-        self.fire_restore_items(restore_items);
+        let pages = self.main_pages(active_history, &decisions);
+        self.main_chat().stream_reset();
+        self.open_main_transcript(pages);
         self.reload_open_tasks(&decisions);
         self.sync_todo_panel();
         self.runtime_wakes.clone_from(&snapshot.state.wakes);
@@ -1269,34 +1268,33 @@ impl App {
         })
     }
 
-    /// The main chat's rows for `active_history`, with its log and decision rows in place.
-    fn main_display(
+    /// The main chat's `transcript` in pages, with its log and decision rows
+    /// placed among it.
+    fn main_pages(
         &self,
-        active_history: &[HistoryItem],
+        transcript: Arc<Vec<HistoryItem>>,
         decisions: &[StoredEngineDecision],
-    ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
-        let mut inserts: Vec<_> =
-            stored_notices(&self.storage, self.state.session.id, active_history)
-                .into_iter()
-                .map(|stored| (stored.position, DisplayMessage::notice(stored.notice)))
-                .collect();
+    ) -> TranscriptPages {
+        let inserts = stored_notices(&self.storage, self.state.session.id, &transcript)
+            .into_iter()
+            .map(|stored| (stored.position, DisplayMessage::notice(stored.notice)))
+            .collect();
         let restored = decision_inserts(
-            active_history,
+            &transcript,
             decisions.iter().filter(|row| row.agent.is_none()),
         );
-        inserts.extend(restored.rows);
-        let (mut display_msgs, restore_items) = interleaved_history_to_display(
-            active_history,
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.show_reminders,
-            Conversation::Main,
-            inserts,
-            restored.turns,
-            Path::new(&self.state.session.cwd),
-        );
-        attach_card_decisions(&mut display_msgs, restored.cards);
-        (display_msgs, restore_items)
+        let mut pages = TranscriptPages::new(transcript, Conversation::Main, inserts, restored);
+        pages.track_commissions(self.state.session.tool_outputs());
+        pages
+    }
+
+    /// Replaces the main chat's rows with the tail of `pages`.
+    fn open_main_transcript(&mut self, pages: TranscriptPages) {
+        let todos = latest_todos(pages.items(), self.state.session.tool_outputs());
+        let main = self.main_chat();
+        main.load_messages(Vec::new());
+        main.page_transcript(pages, todos);
+        self.page_in(MAIN_CHAT);
     }
 
     pub(super) fn fire_restore_items(&self, items: Vec<caudra_lua::RestoreItem>) {
@@ -2418,62 +2416,11 @@ fn subagent_display(
         restored.turns,
         root,
     );
-    attach_card_decisions(&mut display, restored.cards);
+    attach_card_decisions(
+        &mut display,
+        restored.cards.into_iter().map(|(_, decision)| decision),
+    );
     (display, restore)
-}
-
-/// Renders each restored subagent's transcript on its own core. The work is
-/// per-chat, independent, and reads nothing but shared state, and a long-lived
-/// session carries enough subagents that doing it serially is the largest
-/// remaining cost of a resume. Each gets the decision rows made for it.
-pub(super) fn render_subagent_displays(
-    restorable: &[(StoredSubagent, Arc<Vec<HistoryItem>>)],
-    decisions: &[StoredEngineDecision],
-    tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
-    tool_output_lines: &caudra_config::ToolOutputLines,
-    show_reminders: bool,
-    root: &Path,
-) -> Vec<(Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>)> {
-    let render = |(subagent, messages): &(StoredSubagent, Arc<Vec<HistoryItem>>)| {
-        subagent_display(
-            &subagent.tool_use_id,
-            messages,
-            decisions,
-            tool_outputs,
-            tool_output_lines,
-            show_reminders,
-            root,
-        )
-    };
-    let workers = restore_workers(restorable.len());
-    if workers == 1 {
-        return restorable.iter().map(render).collect();
-    }
-    let chunk = restorable.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = restorable
-            .chunks(chunk)
-            .map(|chunk| scope.spawn(move || chunk.iter().map(render).collect::<Vec<_>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })
-            .collect::<Vec<_>>()
-    })
-}
-
-fn restore_workers(chats: usize) -> usize {
-    if chats < PARALLEL_RESTORE_MIN_CHATS {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(chats.div_ceil(PARALLEL_RESTORE_MIN_CHATS))
 }
 
 fn tool_call_ids(items: &[HistoryItem]) -> HashSet<String> {

@@ -122,7 +122,7 @@ impl App {
     /// row, or one the transcript does not hold, leaves the panel up, saying
     /// so.
     fn jump_to_goal_evaluation(&mut self, seq: u64) {
-        let Some(row) = self.chats[MAIN_CHAT].goal_evaluation_row(seq) else {
+        let Some(row) = self.page_in_row(MAIN_CHAT, |chat| chat.goal_evaluation_row(seq)) else {
             self.flash(ROW_NOT_LOADED.into());
             return;
         };

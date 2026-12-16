@@ -64,6 +64,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter;
 use std::mem::{self, Discriminant};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2112,6 +2113,135 @@ impl MessagesPanel {
         self.streaming_reasoning_open = None;
     }
 
+    /// Puts `msgs`, which come before every message held, at the top. What
+    /// names a message by its index moves along with it, so the row the
+    /// reader was on stays where it was on screen.
+    pub(crate) fn prepend_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
+        let count = msgs.len();
+        if count == 0 {
+            return;
+        }
+        for msg in &mut msgs {
+            msg.body_open = None;
+        }
+        self.messages.splice(0..0, msgs);
+        self.adopt_batch_children(count);
+        let shift = |index: usize| index + count;
+        self.auto_open = self.auto_open.map(shift);
+        self.landing = self.landing.map(shift);
+        self.decisions_open = mem::take(&mut self.decisions_open)
+            .into_iter()
+            .map(shift)
+            .collect();
+        self.diagram_pans = mem::take(&mut self.diagram_pans)
+            .into_iter()
+            .map(|(key, pan)| {
+                let key = DiagramKey {
+                    msg_index: shift(key.msg_index),
+                    ..key
+                };
+                (key, pan)
+            })
+            .collect();
+        if let Some(anchor) = &mut self.held_anchor {
+            anchor.msg_index = anchor.msg_index.map(shift);
+        }
+        self.forget_thinking_windows(|block| matches!(block, ThinkingWindow::Settled(_)));
+        self.clear_hover();
+        if self.last_stamp.is_none() {
+            self.last_stamp = self
+                .messages
+                .iter()
+                .rev()
+                .find_map(|msg| msg.producer.clone());
+        }
+        if self.producer.is_none() {
+            self.producer.clone_from(&self.last_stamp);
+        }
+        if self.cache.msg_count() == 0 {
+            return;
+        }
+        let width = self.viewport_width;
+        let anchor = (!self.auto_scroll)
+            .then(|| self.cache.anchor_at(self.scroll_top, width))
+            .flatten()
+            .map(|(index, rel)| {
+                (
+                    index,
+                    rel,
+                    self.cache.get(index).map_or(0, Segment::margin_top),
+                )
+            });
+        let held_height = self.cache.total_height(width);
+        let held = mem::replace(&mut self.cache, SegmentCache::new());
+        self.build_segments(0..count, true);
+        let front_segments = self.cache.len();
+        let front = mem::replace(&mut self.cache, held);
+        self.cache.prepend(front, count);
+        self.cache.update_margins(width);
+        self.last_total_lines += self.cache.total_height(width).saturating_sub(held_height);
+        self.highlight_segment = self.highlight_segment.map(|index| index + front_segments);
+        self.pending_scroll_segment = self
+            .pending_scroll_segment
+            .map(|index| index + front_segments);
+        if let Some((index, rel, margin)) = anchor {
+            let index = index + front_segments;
+            let gained = self
+                .cache
+                .get(index)
+                .map_or(0, Segment::margin_top)
+                .saturating_sub(margin);
+            self.scroll_top = self.cache.anchor_offset((index, rel + gained), width);
+            self.hold_reading_position();
+        }
+    }
+
+    /// A batch child whose model arrived while its batch card was still
+    /// unbuilt was filed as a card of its own. Moves it onto the roster of
+    /// the batch the first `count` messages just brought in.
+    fn adopt_batch_children(&mut self, count: usize) {
+        let prepended: HashSet<&str> = self.messages[..count]
+            .iter()
+            .filter_map(|msg| match &msg.role {
+                DisplayRole::Tool(tool) => Some(tool.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let orphans: Vec<String> = self
+            .subagent_models
+            .cards
+            .keys()
+            .filter(|tool_id| {
+                batch_child_id(tool_id).is_some_and(|(batch_id, _)| prepended.contains(batch_id))
+            })
+            .cloned()
+            .collect();
+        for tool_id in orphans {
+            let has_card = self
+                .messages
+                .iter()
+                .any(|msg| matches!(&msg.role, DisplayRole::Tool(tool) if tool.id == tool_id));
+            let Some((batch_id, index)) = batch_child_id(&tool_id).filter(|_| !has_card) else {
+                continue;
+            };
+            let Some(model) = self.subagent_models.cards.remove(&tool_id) else {
+                continue;
+            };
+            let children = self
+                .subagent_models
+                .children
+                .entry(batch_id.to_owned())
+                .or_default();
+            Arc::make_mut(children).entry(index).or_insert(model);
+        }
+    }
+
+    /// Whether the first row of the transcript was on screen when it was last
+    /// drawn.
+    pub(crate) fn shows_top(&self) -> bool {
+        self.last_total_lines > 0 && self.scroll_top == 0
+    }
+
     pub fn bind_sources(&mut self, source_messages: &[DisplayMessage]) {
         for (row, source) in matched_sources(&self.messages, source_messages) {
             self.messages[row].source = source;
@@ -2698,9 +2828,13 @@ impl MessagesPanel {
 
     /// The commissions this chat's agent requested, in the order it asked, each as its latest
     /// commission call saw it. A call names the agent's messaging name only on what it requested.
-    pub(crate) fn requested_commissions(&self) -> Vec<WatchRequest> {
+    /// Reads the rows of `unbuilt`, which come before every row held, first.
+    pub(crate) fn requested_commissions<'a>(
+        &'a self,
+        unbuilt: impl Iterator<Item = &'a DisplayMessage>,
+    ) -> Vec<WatchRequest> {
         let mut requested: Vec<WatchRequest> = Vec::new();
-        for message in &self.messages {
+        for message in unbuilt.chain(self.messages.iter()) {
             let Some(ToolOutput::Peers(PeerOutput::Commission {
                 commission, alias, ..
             })) = message.tool_output.as_deref()
@@ -6237,17 +6371,23 @@ impl MessagesPanel {
         if !self.cache.needs_rebuild(self.messages.len()) {
             return;
         }
-        // A full rebuild draws every card at once, so it colours only the
-        // commands already coloured, and no card is coloured before the
-        // syntax set loads. `reflowed_height` colours the rest as they near
-        // the screen.
         let full = self.cache.msg_count() == 0;
+        self.build_segments(self.cache.msg_count()..self.messages.len(), full);
+        self.cache.update_margins(self.viewport_width);
+        self.cache.mark_built(self.messages.len());
+    }
+
+    /// Pushes the segments of messages `range` onto the cache. A `full` build
+    /// draws every card at once, so it colours only the commands already
+    /// coloured, and no card is coloured before the syntax set loads.
+    /// `reflowed_height` colours the rest as they near the screen.
+    fn build_segments(&mut self, range: Range<usize>, full: bool) {
         let ready = highlight::is_ready();
         let tool_indices: HashMap<_, _> = if full {
-            self.messages
+            self.messages[range.clone()]
                 .iter()
-                .enumerate()
-                .filter_map(|(index, msg)| msg.role.tool_id().map(|id| (id.to_owned(), index)))
+                .zip(range.clone())
+                .filter_map(|(msg, index)| msg.role.tool_id().map(|id| (id.to_owned(), index)))
                 .collect()
         } else {
             HashMap::new()
@@ -6262,7 +6402,7 @@ impl MessagesPanel {
         } else {
             HashMap::new()
         };
-        for i in self.cache.msg_count()..self.messages.len() {
+        for i in range {
             let msg = &self.messages[i];
 
             if let DisplayRole::Tool(t) = &msg.role {
@@ -6338,8 +6478,6 @@ impl MessagesPanel {
                 self.cache.push(segment);
             }
         }
-        self.cache.update_margins(self.viewport_width);
-        self.cache.mark_built(self.messages.len());
     }
 
     /// The only follow state it writes is for a document with no scrollback:

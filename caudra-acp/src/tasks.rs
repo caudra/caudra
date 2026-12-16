@@ -13,6 +13,7 @@ use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{History, TaskCard};
+use caudra_providers::transcript_pages::{TRANSCRIPT_PAGE_MESSAGES, page_start};
 use caudra_providers::{ContentBlock, Message};
 use caudra_storage::id::{GenerationId, MessageId, SessionId as CaudraSessionId};
 use caudra_storage::media::MediaStore;
@@ -27,7 +28,6 @@ use crate::errors::{internal, invalid_params, invalid_target, params, parse_para
 use crate::notices::{self, PageNotice};
 use crate::outbound::Caller;
 use crate::server::Server;
-use crate::transcript::{TRANSCRIPT_PAGE_MESSAGES, page_start};
 use crate::{restore, structured, translate};
 
 /// Sends a running agent task a message, or with `interrupt` replaces its
