@@ -74,6 +74,7 @@ jobs:
               - "scripts/test-ci-runners.py"
               - "scripts/test-install.py"
               - "scripts/test-release.py"
+              - "scripts/serve-smoke.py"
               - "docs/content/**"
               - "docs/navigation.json"
               - "docs/examples/**"
@@ -516,6 +517,7 @@ jobs:
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
       - run: cargo test --locked -p workcell-js-runtime
       - run: make build ARGS=--locked
+      - run: python3 scripts/serve-smoke.py target/debug/caudra
 
   windows:
     name: Lint + Build (Windows)

@@ -1250,6 +1250,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "metadata_descriptors_refuse_unsupported_platforms",
             "directory_ancestry_respects_sticky_permissions",
             "make check ARGS=--locked",
+            "python3 scripts/serve-smoke.py target/debug/caudra",
         ):
             self.assertIn(command, rust["macos"])
         for job in ("lint", "windows"):

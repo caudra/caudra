@@ -19,7 +19,14 @@ from pathlib import Path
 
 NAMESPACE = "serve-smoke"
 ENV_PREFIX = "CAUDRA_"
-XDG_HOMES = ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME")
+# Short names keep the server's socket inside the 103 bytes macOS binds, once
+# Caudra resolves the temp directory to /private/var/folders/...
+XDG_HOMES = {
+    "XDG_CONFIG_HOME": "config",
+    "XDG_STATE_HOME": "state",
+    "XDG_DATA_HOME": "data",
+    "XDG_CACHE_HOME": "cache",
+}
 CONFIG_FILE = "caudra.toml"
 GLOBAL_CONFIG = re.compile(r"^\s+global\s+\S+\s+(?P<path>.+)$")
 CONFIG_VERSION = re.compile(r"^\s+format\s+version\s+(?P<version>\d+)$")
@@ -38,8 +45,8 @@ def isolated_env(home: Path) -> dict[str, str]:
         if not name.startswith(ENV_PREFIX)
     }
     env["CAUDRA_NAMESPACE"] = NAMESPACE
-    for variable in XDG_HOMES:
-        env[variable] = str(home / variable.lower())
+    for variable, name in XDG_HOMES.items():
+        env[variable] = str(home / name)
     return env
 
 
