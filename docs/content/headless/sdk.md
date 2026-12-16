@@ -3,37 +3,35 @@ title: "SDK stream mode"
 description: "Drive Caudra over the Claude Code SDK wire protocol, with background tasks, goals, hooks, and autopilot."
 ---
 
-For tools like Conductor, Windsurf, or custom orchestrators that speak the Claude Code SDK wire protocol, use `--input-format stream-json`:
+SDK stream mode lets a tool that speaks the Claude Code SDK wire protocol, such as Conductor, Windsurf, or a custom orchestrator, drive a Caudra session. Start it with `--input-format stream-json`:
 
 ```bash
 caudra --print --input-format stream-json
 ```
 
-This enters a bidirectional NDJSON loop over stdio instead of the one-shot print path:
+Caudra then reads NDJSON from stdin and writes NDJSON to stdout, one JSON object per line, until stdin closes.
 
-```
-your orchestrator                     caudra --print --input-format stream-json
-        │                                             │
-        │  {"type":"user",...}            (stdin)     │
-        ├─────────────────────────────────────────────►
-        │                                             │
-        ◄─────────────────────────────────────────────┤
-        │  system / assistant / stream_event / result │
-        │  one JSON object per line       (stdout)    │
-```
+| Stream | Message types |
+| --- | --- |
+| stdin | `user`, `control_request`, `control_response`, `control_cancel_request` |
+| stdout | `system`, `assistant`, `user` (tool results), `stream_event`, `result`, `control_request`, `control_response`, `control_cancel_request` |
 
-Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent. Outbound messages match the Claude Code SDK shape. The SDK path uses the same driver as the TUI and ACP server, so sessions, tools, and tool-call permissions use the same policy. Approve project MCP startup trust through `/mcp` in the TUI before a headless run.
+- Inbound messages drive the agent. Outbound messages match the Claude Code SDK shape.
+- Sessions, tools, and tool-call permissions follow the same policy as the TUI and the ACP server.
+- Approve project MCP startup trust through `/mcp` in the TUI before a headless run.
+- The [CLI flag matrix](/docs/cli/#flags-by-run-path) lists the SDK-only flags, such as `--system-prompt`, `--max-turns`, `--session-id`, `--fork-session`, `--permission-mode`, and `--include-partial-messages`.
+- A headless run reads the active [decision endpoint](/docs/providers/#decision-endpoints) when it starts and keeps it until it exits. A switch made in the TUI or with `caudra decisions use` applies to the next run.
+- Auto mode works without a decision endpoint, and then prompts for every line that needs screening. See [SDK permission modes](/docs/cli/#permission-modes-sdk).
 
-SDK-only flags (`--system-prompt`, `--max-turns`, `--session-id`, `--fork-session`, `--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
-
-A headless run reads the active [decision endpoint](/docs/providers/#decision-endpoints) when it starts, and keeps it until it exits. A switch made in the TUI or with `caudra decisions use` meanwhile applies to the next run. Auto mode works without an endpoint, and then prompts for every line that needs screening. See [SDK permission modes](/docs/cli/#permission-modes-sdk).
-
-Two caveats:
-
-- One-shot `--print` always starts a **new** session in **build** mode, unlike the TUI, which opens in plan mode unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Plan mode and session resume need the SDK path (or the TUI). The run saves its session, with its transcript and [retained tool outputs](/docs/sessions/#managed-tool-outputs), when it ends, so it appears in session lists and `caudra --session <ID>` resumes it. Its `session_id` is in the JSON output. With `--ephemeral`, the session is saved in the temporary store and removed when the run exits.
-- SDK `--permission-mode plan` writes the same state-dir plan files as the TUI and ACP (`projects/<project-id>/plans/<slug>.md`). A session keeps one plan across mode switches. Remote plans remain client-owned documents addressed by opaque reference. A `--fork-session` fork starts without a plan.
+| Session | Mode and persistence |
+| --- | --- |
+| One-shot `--print` | Always starts a new session in `build` mode. On exit, the session appears in session lists with its transcript and [retained tool outputs](/docs/sessions/#managed-tool-outputs). Resume with `caudra --session <ID>` using the JSON `session_id`. With `--ephemeral`, Caudra removes the temporary session on exit. |
+| TUI | Opens in plan mode unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Use the TUI or SDK for plan mode or session resume. |
+| SDK `--permission-mode plan` | Like the TUI and ACP, saves plans under `projects/<project-id>/plans/<slug>.md` in the state directory. The plan survives mode switches. Remote plans belong to the client and use opaque references. A `--fork-session` fork starts without a plan. |
 
 ## Quick example
+
+This client sends one SDK prompt and limits the run to three turns:
 
 ```bash
 echo '{"type":"user","message":{"content":"explain this repo"}}' \
@@ -42,9 +40,18 @@ echo '{"type":"user","message":{"content":"explain this repo"}}' \
 
 ## Background tasks
 
-Persistent stream-JSON sessions support [background tasks and shell jobs](/docs/sessions/background-tasks/). The `init` message advertises `background_jobs`, `background_tasks`, `background_shell`, `job_kinds`, and `task_controls`. `shell_execution.foreground_limit_secs` gives how long a shell command waits before it moves to the background, and is `null` when commands always wait.
+Persistent stream-JSON sessions support [background tasks and shell jobs](/docs/sessions/background-tasks/). The `init` message advertises what the session supports:
 
-One-shot `--print`, including `--output-format stream-json` without stream input, always waits: tasks have no `background` argument, and every shell command waits for termination. See [execution policies](/docs/sessions/background-tasks/#execution-policies) for the foreground limit.
+| `init` field | Value |
+| --- | --- |
+| `background_jobs`, `background_tasks`, `background_shell` | `true` if the session supports background work, otherwise `false` |
+| `job_kinds` | `["agent","shell"]`, or empty without background work |
+| `task_controls` | The [task control](#task-controls) subtypes, or empty without background work |
+| `shell_execution.foreground_limit_secs` | How long a shell command waits before it moves to the background, or `null` when commands always wait. See [execution policies](/docs/sessions/background-tasks/#execution-policies). |
+
+One-shot `--print`, including `--output-format stream-json` without stream input, always waits. Its tasks have no `background` argument, and every shell command waits until it ends.
+
+### Task controls
 
 Task controls use a `control_request` envelope:
 
@@ -61,25 +68,63 @@ Task controls use a `control_request` envelope:
 
 A successful `control_response` carries the task list or status in `response.response`. Failures use `response.error`.
 
-Status `kind` distinguishes `agent` from `shell`. Shell entries carry command metadata and have no child transcript. They support inspection and cancellation, but cannot be promoted or resumed with `task`. Child-owned command results return to that exact child invocation rather than starting a main-agent continuation.
+- Status `kind` is `agent` or `shell`. Shell entries carry command metadata and have no child transcript. You can inspect and cancel them, but `task` cannot promote or resume them.
+- A command that a child started returns its result to that child, and starts no main-agent continuation.
+- New task IDs start with `tsk_` and come from the description. Shell jobs use command labels such as `tsk_shell-cargo-test`, or `tsk_shell`. Collisions add suffixes such as `-2`. Pass the returned ID unchanged. Older IDs remain valid. See [task and output IDs](/docs/sessions/background-tasks/#task-and-output-ids).
 
-New task IDs start with `tsk_` and come from the description. Shell jobs use safe command labels such as `tsk_shell-cargo-test`, falling back to `tsk_shell`. Collisions add numeric suffixes such as `-2`. Pass the returned ID unchanged. Older IDs remain valid. See [task and output IDs](/docs/sessions/background-tasks/#task-and-output-ids).
+### Task results
 
-Task status `result` is now a native JSON outcome object, replacing the JSON-encoded string. Read `result.output` directly, preserving its object, array, scalar, or string type. Do not JSON-decode `result` a second time. This corrects the SDK wire shape without rewriting saved outcomes.
+Task status `result` is a JSON outcome object. Read `result.output` directly, keeping its object, array, scalar, or string type. Do not JSON-decode `result` a second time. Earlier versions sent `result` as a JSON-encoded string.
 
-If an outcome exceeds the status limit, `result` is omitted, `result_truncated` is `true`, and `result_preview` contains bounded text. The preview may be incomplete JSON and is not a complete result. The full outcome is retained in the session's output store. When `output_ref` is present, pass its `id` as `output_id` to `tool_output` to read or search that outcome. New output handles identify the producer, such as `out_output-file-grep`, with numeric suffixes for collisions. Older handles remain valid. Model-facing status and terminal notices include retrieval guidance when their result is incomplete. Complete short results do not prompt another fetch.
+- For outcomes over 32 KiB of JSON, `task_status` omits `result`, sets `result_truncated` to `true`, and returns `result_preview` as text. The preview may be incomplete JSON. The session retains the full outcome.
+- When `output_ref` is present, pass its `id` as `output_id` to `tool_output` to read or search the full outcome. Output handles name their producer, such as `out_output-file-grep`, with numeric suffixes for collisions. Older handles remain valid.
+- Model-facing status and completion notices explain how to fetch incomplete results with an output reference. Complete results need no further fetch.
+- `reports_truncated` marks report text shortened or omitted to fit the 16 KiB limit.
+- Task lists omit result and report details to limit their size. Request `task_status` for details and the output reference.
 
-`reports_truncated` marks shortened or omitted report text. Task lists omit result and report details to limit their size. Request `task_status` for details and the retained output reference.
+### Runs and automatic continuations
 
-A parent `result` ends that run. The session's background work continues. Keep stdin open to receive automatic continuation after reports and outcomes arrive. Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, and [`hook_events`](#hook-runs) also appear under `run` in the matching `result`. The result's `background_active` counts active managed tasks. Permission requests can still arrive from children after the parent result.
+A parent `result` ends that run, and the session's background work continues. Keep stdin open to receive the automatic runs that start after reports and outcomes arrive.
 
-A `user` message that is waiting always starts before an automatic run. Caudra starts an automatic run only while no prompt waits, so a report or message that arrives together with a prompt joins the prompt's run.
+- Each parent run emits a `system` message with subtype `turn_start`. Its `run_id`, `automatic`, `task_event_ids`, and [`hook_events`](#hook-runs) also appear under `run` in the matching `result`.
+- The result's `background_active` counts active managed tasks.
+- Permission requests can still arrive from children after the parent result.
+- A waiting `user` message always starts before an automatic run. A report or message that arrives together with a prompt joins the prompt's run.
 
-The `interrupt` control stops the parent and all session tasks, shell jobs, and restarted `code` runs, and it suppresses late automatic continuations. A new user prompt re-enables them. It also [pauses the session's hooks](#pause-and-resume) until the next prompt or `hook_resume`, even on an idle session. `hook_pause` pauses them and lets the run go on. Closing stdin cancels and drains owned work. It does not leave a daemon running. The suppression is saved with the session, so after `--resume <ID>` automatic continuations stay off until the next prompt.
+### Interrupt and close
 
-A session reopened with `--resume <ID>` on a turn that a Caudra stop cut off follows `[agent] resume_interrupted`, as the TUI does. Under `auto`, Caudra starts one automatic run that resumes the turn as soon as the session is idle. A prompt that is already waiting runs first and resumes the turn in its own run. A headless session has no one to ask, so `ask` works like `off`, and the next prompt starts a run that is told what was cut off. See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
+The `interrupt` control stops the parent and all session tasks, shell jobs, and restarted `code` runs, and turns off late automatic continuations.
 
-A `set_permission_mode` request does not cancel the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session with no background work running, the switch happens before the response. A switch into plan mode stops nothing at once. Until the session's tasks, shell jobs, and their reports finish, automatic runs stay in the earlier mode. The response can come before the new permission mode applies. A plan-mode prompt waits for that work. The `interrupt` control stops the work, and the waiting prompt then runs. If the work does not stop, each prompt that would have started ends with its own error `result`, even when several would have run as one turn. The switch keeps waiting. Send a prompt again or send an `interrupt` to retry the stop. A session left in plan mode resumes in it with `--resume <ID>`, unless you pass `--yolo` or a `--permission-mode` other than `auto`. The runs that no prompt starts then run in plan mode too: automatic runs, the resumed cut-off turn, goal check-ins, and the runs that deliver task reports. Under `resume_interrupted = "auto"`, the tasks and `code` runs that a Caudra stop cut off restart in the mode in force. Until a switch takes effect, that is the mode the session ran in when it closed. A session that closed before its switch into plan mode took effect keeps the switch pending. Its restarted work runs in build mode, and the switch takes effect once that work finishes and its reports are delivered. A switch out of plan mode leaves work running.
+- A new user prompt turns automatic continuations back on. The setting is saved with the session, so after `--resume <ID>` they stay off until the next prompt.
+- `interrupt` also [pauses the session's hooks](#pause-and-resume) until the next prompt or `hook_resume`, even on an idle session. `hook_pause` pauses them and lets the run go on.
+- Closing stdin cancels and drains owned work. It does not leave a daemon running.
+
+### Resume a cut-off turn
+
+A session reopened with `--resume <ID>` on a turn that a Caudra stop cut off follows `[agent] resume_interrupted`, as the TUI does. See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
+
+| `resume_interrupted` | Headless behavior |
+| --- | --- |
+| `auto` | Caudra starts one automatic run that resumes the turn as soon as the session is idle. A prompt that is already waiting runs first and resumes the turn in its own run. |
+| `ask` | Works like `off`, because a headless session has no one to ask. |
+| `off` | The next prompt starts a run that is told what was cut off. |
+
+### Change the permission mode
+
+A `set_permission_mode` request never cancels the running turn. The turn finishes in the mode it started in, and the next run starts in the new mode. On an idle session with no background work running, the switch happens before the response.
+
+A switch into plan mode stops nothing at once:
+
+- Until the session's tasks, shell jobs, and their reports finish, automatic runs stay in the earlier mode. The response can come before the new mode applies.
+- A plan-mode prompt waits for that work. The `interrupt` control stops the work, and the waiting prompt then runs.
+- If the work does not stop, each prompt that would have started ends with its own error `result`, even when several would have run as one turn. The switch keeps waiting. Send the prompt again or send an `interrupt` to retry the stop.
+- A switch out of plan mode leaves work running.
+
+On resume, the mode carries over:
+
+- A session left in plan mode resumes in it with `--resume <ID>`, unless you pass `--yolo` or a `--permission-mode` other than `auto`. Runs that no prompt starts then run in plan mode too: automatic runs, the resumed cut-off turn, goal check-ins, and the runs that deliver task reports.
+- Under `resume_interrupted = "auto"`, the tasks and `code` runs that a Caudra stop cut off restart in the mode in force. Until a switch takes effect, that is the mode the session ran in when it closed.
+- A session that closed before its switch into plan mode took effect keeps the switch pending. Its restarted work runs in build mode, and the switch takes effect once that work finishes and its reports are delivered.
 
 ## Goals
 
@@ -88,6 +133,8 @@ A stream-json session can pursue a [completion goal](/docs/commands/#completion-
 ```json
 {"type":"system","subtype":"init","goal_controls":["goal_set","goal_clear","goal_status","goal_log"],...}
 ```
+
+Caudra checks the goal at the end of a run unless it [defers the check](#check-ins-and-resume). See [goal events](#goal-events) for verdicts, limits, and errors.
 
 ### Goal controls
 
@@ -105,13 +152,14 @@ Goal controls use the same `control_request` envelope as task controls, with arg
 | `goal_status` | None | Read the active goal, or the last finished one when none is active | `status`: `active`, `finished`, or `none` |
 | `goal_log` | `goal` (optional), `before` (optional), `limit` (optional, default `100`, at most `500`) | Read the session's [log](#goal-log), with goals or without | The log |
 
-A successful `control_response` carries the reply in `response.response`. Failures use `response.error`. A status reply always carries the session's `continuation_limit`. Unless `status` is `none`, it also carries the goal under the field names of the [`finished` event](#goal-events). `goal` numbers the session's goals from 1, and `set_at_ms` is when the goal was set. For an active goal, `verdict` and `reason` come from the latest evaluation and are `null` before the first.
+A successful `control_response` carries the reply in `response.response`. Failures use `response.error`.
 
-The queued prompt is the condition with the kickoff instructions `/goal` adds. It runs like a prompt the client sent, with its own `turn_start` and `result`. With `kickoff: false`, nothing starts, and the goal is evaluated when the next run ends.
-
-`continuation_limit` caps the automatic continuations one run may make. It defaults to 16, and a value above 100 is clamped to 100. The limit belongs to the session, so later goals keep it.
-
-`goal_set` refuses a missing or blank `condition`, or one over 4,000 characters, and `error` gives the reason, such as `goal condition is empty`. A refused request changes nothing.
+- A status reply always carries the session's `continuation_limit`. Unless `status` is `none`, it also carries the goal under the field names of the [`finished` event](#goal-events).
+- `goal` numbers the session's goals from 1, and `set_at_ms` is when the goal was set.
+- For an active goal, `verdict` and `reason` come from the latest evaluation and are `null` before the first.
+- The queued prompt is the condition with the kickoff instructions `/goal` adds. It runs like a prompt the client sent, with its own `turn_start` and `result`. With `kickoff: false`, nothing starts, and the goal is evaluated when the next run ends.
+- `continuation_limit` caps the automatic continuations one run may make. It defaults to 16, and Caudra clamps a value above 100 to 100. The limit belongs to the session, so later goals keep it.
+- `goal_set` refuses a missing or blank `condition`, or one over 4,000 characters. `error` gives the reason, such as `goal condition is empty`, and a refused request changes nothing.
 
 ### Goal events
 
@@ -138,9 +186,12 @@ Every goal event arrives as a `system` message with subtype `goal`, before the `
 | `turn_limit` | `evaluations` | The run reached its turn limit. The goal stays active |
 | `cleared_after_error` | `condition`, `message` | An unrecoverable error ended the run and cleared the goal |
 
-`applied` is `false` when the outcome no longer counts, for example because the goal was replaced while the evaluator ran. An evaluation's `usage` and `cost` total every attempt the check made. `billing` says who pays `cost`, `api` or `subscription`, and `account` names the provider account that served the check. When a retry went to another account, both describe the last attempt. `account` is absent when routing named no account. The `usage`, `cost`, and `subscription_cost` of `finished` total the goal's whole spend, evaluator calls included. As in the `result`, `cost` is money owed and `subscription_cost` the list price a subscription covered.
+The event fields follow these rules:
 
-`seq` numbers every check in the session, across goals, and `goal` numbers the session's goals from 1. When the bound evaluator fails and the check falls back to the chat model, the [log](#goal-log) records the failed attempt with `applied: false`. That attempt sends an event only when it spent tokens, so the `seq` of events can skip numbers the log holds.
+- `applied` is `false` when the outcome no longer counts, such as when the goal was replaced while the evaluator ran.
+- An evaluation's `usage` and `cost` total every attempt the check made. `billing` says who pays `cost`, `api` or `subscription`, and `account` names the provider account that served the check. When a retry went to another account, both describe the last attempt. `account` is absent when routing named no account.
+- The `usage`, `cost`, and `subscription_cost` of `finished` total the goal's whole spend, evaluator calls included. As in the `result`, `cost` is money owed and `subscription_cost` the list price a subscription covered.
+- `seq` numbers every check in the session, across goals. The `seq` of events can skip numbers that the [log](#goal-log) holds, because a failed attempt before a fallback to the chat model sends an event only when it spent tokens. The log records that attempt with `applied: false`.
 
 `outcome` says what became of the check. Its `status` is one of these:
 
@@ -157,17 +208,27 @@ Evaluator spend also counts in the run's `result`. Unlike one-shot `--print`, an
 
 ### Check-ins and resume
 
-A `deferred` goal waits for session tasks and shell jobs to settle, so keep stdin open. Results that arrive start an automatic run through the usual [continuation lifecycle](#background-tasks), and the goal is evaluated when that run ends. If the work settles with nothing to deliver, Caudra starts an automatic check-in run instead. Its hidden prompt asks the model to review the work and continue, and the goal is evaluated when it ends.
+A check-in is an automatic run whose hidden prompt asks the model to review its work and continue. The goal is evaluated when the check-in ends. Keep stdin open to receive check-ins.
 
-A prompt that arrives first takes the check-in's place. An `interrupt`, a `set_permission_mode` request, or a run that stops before a normal end of turn cancels the check-in. That covers an error, a cancellation, and the turn or output-token limit. In each case the goal stays active and is evaluated when the next run ends.
+| Goal state | When the check-in comes |
+| --- | --- |
+| `deferred` | After session tasks and shell jobs settle with nothing to deliver. Results that arrive start an automatic run through the usual [continuation lifecycle](#background-tasks) instead, and the goal is evaluated when that run ends. |
+| `waiting` | Once `delay_ms` has passed. Its hidden prompt asks the model to check whether the outside change happened. |
 
-A `waiting` goal gets the same check-in once `delay_ms` has passed, with stdin still open. Its hidden prompt asks the model to check whether the outside change happened. A prompt or an `interrupt` that arrives first ends the wait. A one-shot `-p` run reports the wait as its result and does not check again. The session saves the wait, so resuming it later continues that wait.
+- A prompt that arrives first takes the check-in's place. A prompt or an `interrupt` that arrives first ends a wait.
+- An `interrupt`, a `set_permission_mode` request, or a run that stops before a normal end of turn cancels a `deferred` check-in. That covers an error, a cancellation, and the turn or output-token limit. The goal stays active and is evaluated when the next run ends.
+- A one-shot `-p` run reports a wait as its result and does not check again.
 
-The goal belongs to the session, which saves it after every run and when stdin closes. `--resume <ID>` restores the active goal with its evaluation count, spend, elapsed time, and latest verdict and reason, along with the last finished goal and the continuation limit. `goal_status` reports what came back. A resumed goal waits for the next prompt and is evaluated at the end of that run. A goal that was `waiting` keeps its wait and its count of waits: the check-in comes when the wait is over, or as soon as the session is resumed if it already is. The [goal log](#goal-log) lives in the session's database, so it survives `--resume` too.
+The session saves the goal after each run and when stdin closes. `--resume <ID>` restores it:
+
+- The active goal comes back with its evaluation count, spend, elapsed time, and latest verdict and reason, along with the last finished goal and the continuation limit. `goal_status` reports what came back.
+- A resumed goal waits for the next prompt and is evaluated at the end of that run.
+- A goal that was `waiting` keeps its wait and its count of waits. The check-in comes when the wait is over, or as soon as the session is resumed if the wait is already over.
+- The [goal log](#goal-log) survives `--resume` too.
 
 ### Goal log
 
-`goal_log` reads the session's goals and their checks from its database. A session that never had a goal replies with empty lists:
+`goal_log` reads the session's goals and their checks. A session that never had a goal replies with empty lists:
 
 ```json
 {"goals":[{"goal":2,"condition":"tests pass and cargo clippy is clean",
@@ -182,25 +243,34 @@ The goal belongs to the session, which saves it after every run and when stdin c
  "next_before":7}
 ```
 
-Both lists run newest first. `goals` holds the session's goals, and `evaluations` its newest `limit` checks older than `before`. With `goal`, both hold that goal's alone. `set_history_len` and `ended_history_len` give the transcript length when the goal was set and when it ended. `cost_usd` and `subscription_cost_usd` total the goal's spend, evaluator calls included. An evaluation's `cost` is what its call came to at list price, whoever pays it, and its `usage` holds the tokens with that price under `cost` when billed to the API key or under `subscription_cost` when a subscription covered it.
+| Field | Value |
+| --- | --- |
+| `goals` | The session's goals, newest first. With the `goal` argument, only that goal. |
+| `evaluations` | The newest `limit` checks older than `before`, newest first. With the `goal` argument, only that goal's checks. |
+| `set_history_len`, `ended_history_len` | The transcript length when the goal was set and when it ended |
+| `cost_usd`, `subscription_cost_usd` | The goal's total spend, evaluator calls included |
+| `end` | `null` while the goal is active. Otherwise its `end` field says how the goal ended. |
+| `next_before` | While more checks remain, the `seq` to pass as `before` for the next page. Otherwise `null`. |
 
-`end` is `null` while the goal is active. Otherwise its `end` field says how the goal ended:
+An evaluation has these fields beyond the event's:
+
+- `cost` is what the call came to at list price, whoever pays it. `usage` holds the tokens with that price under `cost` when billed to the API key, or under `subscription_cost` when a subscription covered it.
+- `verdict` is the evaluator's raw answer, `met`, `not_met`, or `impossible`, and is `null` when it gave none. `reason` is empty when there is none.
+- `outcome` has the fields of the [event's `outcome`](#goal-events).
 
 | `end` | Meaning |
 |-------|---------|
 | `met` | The evaluator judged the goal met |
 | `impossible` | The evaluator judged the goal impossible |
-| `cleared` | The goal was cleared, for example by `goal_clear` |
+| `cleared` | The goal was cleared, such as by `goal_clear` |
 | `replaced` | A new goal took its place |
 | `error` | An unrecoverable error cleared it. `message` says what failed |
-
-An evaluation's `verdict` is the evaluator's raw answer, `met`, `not_met`, or `impossible`, and is `null` when it gave none. `reason` is empty when there is none. `outcome` has the fields of the [event's `outcome`](#goal-events). While more checks remain, `next_before` is the `seq` to pass as `before` for the next page, and otherwise it is `null`.
 
 A session keeps its last 200 goals and 2,000 evaluations. The log is deleted with the session, and a fork starts without one.
 
 ## Hooks
 
-A stream-json session runs a [hook](/docs/hooks/) runtime beside the agent. Its hooks act on session events, such as the session going idle or a schedule coming due, and the messages they queue start runs of their own. The client lists, arms, and watches them through controls, and the model reaches the same runtime through the [`hooks` module](/docs/code/#modules) of `code`.
+[Hooks](/docs/hooks/) act on session events such as the session going idle or a schedule coming due. Their messages can start runs. The client manages hooks through controls and the model uses the [`hooks` module](/docs/code/#modules) of `code`.
 
 The `init` message says whether the runtime is attached and which controls it answers:
 
@@ -215,9 +285,13 @@ When the runtime failed to start, `hooks` is `false`, `hook_controls` is empty, 
 
 Hooks are saved with the session. `--resume <ID>` arms them again, and those with an `armed` event fire it with reason `resume`.
 
-An arming from the client follows the session's [permissions](/docs/hooks/#permissions): YOLO, Auto, or an allow rule for `hook:<name>` settles it, and so does an approval the same registration already holds. Where `/hooks` would show a permission prompt, the client gets none, so anything else answers `refused` with a reason that says what is missing. Plan mode and deny rules refuse it too.
+An arming from the client follows the session's [permissions](/docs/hooks/#permissions):
 
-An SDK session reports only the `working` and `idle` statuses and takes no [peer messages](/docs/headless/#cross-session-messaging), so a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event is invalid here. `hook_arm` answers with the `invalid` error and a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`.
+- YOLO, Auto, or an allow rule for `hook:<name>` settles it, and so does an approval that the same registration already holds.
+- The client gets no permission prompt. Where `/hooks` would show one, the arming answers `refused` with a reason that says what is missing.
+- Plan mode and deny rules refuse it too.
+
+SDK hooks see only `working` and `idle` statuses. Even when the session receives [agent messages](/docs/headless/#cross-session-messaging), `hook_arm` rejects `needs_input`, `message_received`, `work_finished`, and `commission_finished` triggers. It returns `invalid` with a reason such as `meta.triggers[0]: needs_input is unavailable in SDK sessions`.
 
 ### Hook controls
 
@@ -237,11 +311,12 @@ Hook controls use the same `control_request` envelope as task and goal controls,
 | `hook_pause` | None | [Pause](#pause-and-resume) every hook of the session. The run and its tasks continue | `controls`: the pause and the limit counters |
 | `hook_resume` | None | Lift the pause without a prompt | `controls` |
 
-An entry carries the hook's `availability`, whose `kind` is `armed`, `available`, `expired`, `needs_approval` with a `reason`, or `invalid` with a `reason`. Its `armed` field holds the origin of the arming, `sdk` or `manual`, and is `null` while the hook is not armed. A `null` optional argument counts as absent.
+- An entry carries the hook's `availability`, whose `kind` is `armed`, `available`, `expired`, `needs_approval` with a `reason`, or `invalid` with a `reason`.
+- An entry's `armed` field holds the origin of the arming, `sdk` or `manual`, and is `null` while the hook is not armed.
+- A `null` optional argument counts as absent.
+- A `spec` is the registration as the runtime stores it: `action` as `{"kind":"prompt","text":...}` or `{"kind":"source","text":...}`, an optional `delivery`, and `meta` with the hook's `name`, `description`, `triggers`, `args`, `limits`, `expires`, and `timezone`.
 
-A `spec` is the registration in the form the runtime stores: `action` as `{"kind":"prompt","text":...}` or `{"kind":"source","text":...}`, an optional `delivery`, and `meta` with the hook's `name`, `description`, `triggers`, `args`, `limits`, `expires`, and `timezone`.
-
-The answer appears in a `control_response` under `response.response.hook`, as a `kind` / `detail` pair:
+The answer appears in a `control_response` under `response.response.hook`, as a `kind` and `detail` pair:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"a1",
@@ -269,11 +344,11 @@ A refused request is an `error` response. `error` carries the message and `respo
 | `storage` | The message | The hook store failed |
 | `internal` | The message | The runtime failed |
 
-A control that lacks a required argument, or carries one of another type, is refused before it reaches the runtime. `error` names the control and the argument, as in `hook_arm requires a string name`, and no `hook_error` comes with it.
+A control that lacks a required argument, or carries one of another type, is refused without a `hook_error`. `error` names the control and the argument, as in `hook_arm requires a string name`.
 
 ### Firings and notices
 
-Firings and notices share the ordered stdout stream with agent messages, and those sent before the session ends are written before Caudra exits. Every firing that has ended arrives once, as a `system` message with subtype `hook_fired` and the firing's fields beside it:
+Firings and notices share the ordered stdout stream with agent messages. Those sent before the session ends are written before Caudra exits. Every firing that has ended arrives once, as a `system` message with subtype `hook_fired` and the firing's fields beside it:
 
 ```json
 {"type":"system","subtype":"hook_fired","fire_id":"3vQBu5nX2kYmR8tL7eHcWd",
@@ -304,15 +379,21 @@ A `system` message with subtype `hook_notice` carries text for the client to sho
  "fire_id":"3vQBu5nX2kYmR8tL7eHcWd","text":"deploy finished"}
 ```
 
-`text` is what a handler passed to `notify()`, or why the session refused a goal or an arming. A goal that a handler's `set_goal()` requested while another goal is active gets `a goal is active or already queued; pass replace: true to replace it`, and the run starts with the active goal unchanged. `fire_id` names the firing the notice came from. It is absent when an arming on resume failed or a hook stopped because it [needs approval](/docs/hooks/#permissions).
+- `text` is what a handler passed to `notify()`, or why the session refused a goal or an arming.
+- A goal that a handler's `set_goal()` requested while another goal is active gets `a goal is active or already queued; pass replace: true to replace it`. The run starts with the active goal unchanged.
+- `fire_id` names the firing the notice came from. It is absent when an arming on resume failed or a hook stopped because it [needs approval](/docs/hooks/#permissions).
 
-Caudra keeps up to 1,024 hook updates waiting for stdout and drops the oldest past that, so read missed firings back with `hook_history`.
+Caudra keeps up to 1,024 hook updates waiting for stdout and drops the oldest past that. Read missed firings back with `hook_history`.
 
 ### Hook runs
 
-Messages that hooks queue start automatic runs, each with its own `turn_start` and `result`. Such a run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them. Pending task results join that run.
+Messages that hooks queue start automatic runs, each with its own `turn_start` and `result`.
 
-A queued `user` message runs before any hook message. A message with `delivery: "guide"` joins a run already going, but while a prompt is queued it waits and then joins that prompt's run.
+- A hook run can start before the first prompt. It then uses the session's current permission mode, thinking level, and fast mode, and later automatic runs keep those settings until a prompt replaces them.
+- Pending task results join a hook run.
+- A queued `user` message runs before any hook message.
+- A message with `delivery: "guide"` joins a run already going. While a prompt is queued, it waits and then joins that prompt's run.
+- Hook runs are billed like any other run. The [`[hooks]`](/docs/configuration/#hooks) limits and each hook's own limits apply as in the TUI.
 
 `turn_start`, and `run` in the `result`, list the hook messages a run took as `hook_events`, beside `task_event_ids`:
 
@@ -321,17 +402,28 @@ A queued `user` message runs before any hook message. A message with `delivery: 
  "hook_events":[{"automation":"deploy-watch","fire_id":"3vQBu5nX2kYmR8tL7eHcWd","seq":0}],...}
 ```
 
-Each entry names the hook under `automation`, the firing, and the message's `seq` among that firing's actions. The key keeps the name `automation` from before hooks replaced automations, because saved transcripts hold it. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
-
-Hook runs are billed like any other run. The [`[hooks]`](/docs/configuration/#hooks) limits and each hook's own limits apply as in the TUI.
+Each entry names the hook under `automation`, the firing, and the message's `seq` among that firing's actions. `turn_start` lists the messages the run started with. The `result` adds the `guide` messages that joined it, in order and without duplicates.
 
 ### Pause and resume
 
-The `interrupt` control pauses every hook of the session, even when the session is idle. `hook_pause` sets the same pause and lets the run and its tasks continue. Running firings end as `cancelled`. Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`. Messages already queued wait for delivery. If the hooks are paused already, the pause keeps its first reason and source.
+A pause stops the session's hooks from firing until human input or `hook_resume` lifts it.
 
-The next `user` message lifts the pause, and so does a `goal_set` kickoff, since both are human input. Human input also resets the turn count that `max_unattended_turns` caps and ends the delivery backoff that follows a failed hook run. `hook_resume` lifts the pause without a prompt and leaves that turn count and the delivery backoff as they are. Once the pause lifts, armed hooks with an `armed` event fire it with reason `unpaused`. Without a pause, `hook_resume` changes nothing.
+| Control or input | Effect on the pause |
+| --- | --- |
+| `interrupt` | Pauses every hook of the session, even when the session is idle |
+| `hook_pause` | Sets the same pause and lets the run and its tasks continue |
+| The next `user` message, or a `goal_set` kickoff | Lifts the pause. Because both are human input, they also reset the turn count that `max_unattended_turns` caps and end the delivery backoff that follows a failed hook run. |
+| `hook_resume` | Lifts the pause without a prompt, and leaves the turn count and the delivery backoff as they are. Without a pause, it changes nothing. |
 
-Both controls answer with `controls`. Its `controls.pause` holds the pause with its `reason`, its `source`, and the time `at` it was set, and is absent once the pause lifts:
+While the hooks are paused:
+
+- Running firings end as `cancelled`.
+- Events that were waiting, and those that arrive during the pause, end as `paused` firings with the pause's reason, such as `paused by the SDK client`.
+- Messages already queued wait for delivery.
+- A second pause keeps the first one's reason and source.
+- Once the pause lifts, armed hooks with an `armed` event fire it with reason `unpaused`.
+
+`hook_pause` and `hook_resume` return a `controls` reply:
 
 ```json
 {"type":"control_response","response":{"subtype":"success","request_id":"p1",
@@ -341,13 +433,21 @@ Both controls answer with `controls`. Its `controls.pause` holds the pause with 
    "turns_per_hour":6,"max_unattended_turns":3,"blockers":[]}}}}}
 ```
 
-`unattended.count` is the turn count that `max_unattended_turns` caps. `unattended.hook_goal` holds the condition of the last goal a hook set, until that goal ends. When it ends met, the count goes back to 0. `delivery_backoff.errors` counts the hook runs that ended in error since the last successful run or human input. `delivery_backoff.until` is when the next delivery may start. `turn_window.turns` holds the start times of the hook turns in the rolling hour that `turns_per_hour` caps, and `blockers` lists what keeps the session from settling.
+| Field under `response.response.hook.detail` | Value |
+| --- | --- |
+| `controls.pause` | The pause with its `reason`, its `source`, and the time `at` it was set. Absent once the pause lifts. |
+| `controls.unattended.count` | The turn count that `max_unattended_turns` caps |
+| `controls.unattended.hook_goal` | The condition of the last goal a hook set, until that goal ends. Meeting the goal resets the count to 0. |
+| `controls.delivery_backoff.errors` | The hook runs that ended in error since the last successful run or human input |
+| `controls.delivery_backoff.until` | When the next delivery may start |
+| `controls.turn_window.turns` | The start times of the hook turns in the rolling hour that `turns_per_hour` caps |
+| `blockers` | What keeps the session from settling |
 
-Closing stdin never pauses hooks. Once it closes, no hook run starts. Hooks stop before the rest of the session's work, and firings still running end as `interrupted`. The session is then saved with any pause and its limit counters, and `--resume <ID>` restores both, so a session closed while paused stays paused until the next human input or `hook_resume`.
+Closing stdin never pauses hooks, but once it closes, no hook run starts. Hooks stop before the rest of the session's work, and firings still running end as `interrupted`. The session is saved with any pause and its limit counters, and `--resume <ID>` restores both. A session closed while paused stays paused until the next human input or `hook_resume`.
 
 ## Autopilot
 
-With [autopilot](/docs/autopilot/), a stream-json session can hand its permission prompts, plans, and stalls to a delegate model while it works toward a goal. `--autopilot` engages the session Caudra starts with, and the client can engage it later through controls. The `init` message lists the controls and the current state:
+With [autopilot](/docs/autopilot/), a stream-json session hands its permission prompts, plans, and stalls to a delegate model while it works toward a goal. `--autopilot` engages the session Caudra starts with, and the client can engage it later through controls. The `init` message lists the controls and the current state:
 
 ```json
 {"type":"system","subtype":"init",
@@ -355,9 +455,11 @@ With [autopilot](/docs/autopilot/), a stream-json session can hand its permissio
  "autopilot":{"status":"none","limits":{"max_continuations":100,"max_cost":null,"max_minutes":null}},...}
 ```
 
-Both fields are absent while the switch is off.
+Both fields are absent when autopilot is unavailable. An available session that has never engaged reports `status: "none"`.
 
 ### Autopilot controls
+
+Send a `control_request` with an `autopilot` control subtype to manage the session's engagement.
 
 | Subtype | Arguments | Effect |
 |---------|-----------|--------|
@@ -375,9 +477,11 @@ The first three reply with the engagement in `response.response`:
  "limits":{"max_continuations":100,"max_cost":null,"max_minutes":null}}
 ```
 
-`status` is `engaged`, `ended`, or `none`. A session that never engaged replies with `status` and `limits` alone. `engagement` numbers the session's engagements from 1, and `retries` counts the provider errors the engagement retried. After an end, `last_end` holds the [end](#autopilot-events). `limits` are the [`[autopilot]`](/docs/configuration/#autopilot) values, which a stream-json session reads once at startup. A limit that is not set is `null`, and so is `max_continuations` when it is `0`.
-
-`goal_set` and `goal_clear` leave autopilot engaged, and the goal they set or clear is no longer autopilot's.
+- `status` is `engaged`, `ended`, or `none`. A session that never engaged replies with `status` and `limits` alone.
+- `engagement` numbers the session's engagements from 1, and `retries` counts the provider errors the engagement retried.
+- After an end, `last_end` holds the [end](#autopilot-events).
+- `limits` are the [`[autopilot]`](/docs/configuration/#autopilot) values, which a stream-json session reads once at startup. A limit that is not set is `null`, and so is `max_continuations` when it is `0`.
+- `goal_set` and `goal_clear` leave autopilot engaged, and the goal they set or clear is no longer autopilot's.
 
 ### Autopilot events
 
@@ -404,9 +508,12 @@ Every autopilot event arrives as a `system` message with subtype `autopilot`. `k
 | `ended` | `end`, `engagement`, `continuations`, `cost_usd`, `subscription_cost_usd`, `elapsed_ms`, `retries` | Autopilot ended, with what the engagement spent |
 | `caveat` | `engagement`, `caveat`, `message` | After `engaged`, once for each thing the engagement runs without. See [caveats](#caveats) |
 
-A decision's `kind` is `permission`, `question`, `reply`, `plan`, `review`, or `second_opinion`. `agent` names the subagent the decision was for, and is `null` for the main agent. `item` is what the delegate was asked, cut at 2 KiB.
+A decision has these fields:
 
-`payload` is what the action carried beside its reason, and is `null` for `allow`, `escalate`, `done`, `implement`, and `agree`:
+- `kind` is `permission`, `question`, `reply`, `plan`, `review`, or `second_opinion`.
+- `agent` names the subagent the decision was for, and is `null` for the main agent.
+- `item` is what the delegate was asked, cut at 2 KiB.
+- `payload` is what the action carried beside its reason, and is `null` for `allow`, `escalate`, `done`, `implement`, and `agree`.
 
 | `payload.kind` | `payload.value` | Actions |
 |----------------|-----------------|---------|
@@ -437,11 +544,13 @@ An end has a `reason`:
 | `budget` | `kind`: `continuations`, `cost`, or `time` |
 | `error` | `message` |
 
-When the delegate allows or denies a permission request, Caudra withdraws it from the client with a `control_cancel_request`, as for any request that something else answered. An escalated request stays with the client. When the delegate approves a plan, the session leaves plan mode and starts the implementation run by itself, with its own `turn_start` and `result`.
+What the client sees as autopilot acts:
 
-The `interrupt` control ends autopilot as stopped by `interrupt`, in addition to its other effects. The session saves the engagement and its decision log with the rest of its state. `--resume <ID>` restores both, engaged, with the budget it has used. When a goal is active, one check-in run starts and counts as a continuation.
-
-Delegate spend counts in the engagement's `cost_usd` and in the run's `result`. Like the rest of a stream-json session's model jobs, it stays out of the lifetime ledger in `/usage`.
+- When the delegate allows or denies a permission request, Caudra withdraws the request from the client with a `control_cancel_request`, as for any request that something else answered. An escalated request stays with the client.
+- When the delegate approves a plan, the session leaves plan mode and starts the implementation run by itself, with its own `turn_start` and `result`.
+- The `interrupt` control ends autopilot as stopped by `interrupt`, besides its other effects.
+- The session saves the engagement and its decision log. `--resume <ID>` restores both, engaged, with the budget it has used. When a goal is active, one check-in run starts and counts as a continuation.
+- Delegate spend counts in the engagement's `cost_usd` and in the run's `result`. Like the rest of a stream-json session's model jobs, it stays out of the lifetime ledger in `/usage`.
 
 ### Caveats
 
@@ -459,11 +568,11 @@ A `caveat` event follows `engaged` when autopilot runs without something it reli
  "message":"Content screening is off, so autopilot may approve calls ..."}
 ```
 
-A `-p` run prints each caveat to stderr as `autopilot: <message>`, with or without `--verbose`.
+A one-shot `-p` run prints `autopilot: <message>` to stderr without `--verbose` or `stream-json`. See [headless output formats](/docs/headless/#autopilot-in-headless-runs).
 
 ### Autopilot log
 
-`autopilot_log` reads the session's [log](/docs/autopilot/#the-log) from its database, whether autopilot is engaged or not:
+`autopilot_log` reads the session's [log](/docs/autopilot/#the-log), whether autopilot is engaged or not:
 
 ```json
 {"engagements":[{"engagement":3,"engaged_at_ms":1790000000000,"engaged_history_len":12,
@@ -474,11 +583,18 @@ A `-p` run prints each caveat to stderr as `autopilot: <message>`, with or witho
  "next_before":41}
 ```
 
-Both lists run newest first. `engagements` holds the session's engagements, and `decisions` its newest `limit` decisions older than `before`. With `engagement`, both hold that engagement's alone. A decision has the fields of a `decided` event. On a decision that stood down, `action` is `null` and `reason` is empty. On one recorded before preview 9, `engagement`, `item`, `payload`, and `outcome` are `null`. While more decisions remain, `next_before` is the `seq` to pass as `before` for the next page, and otherwise it is `null`.
+| Field | Value |
+| --- | --- |
+| `engagements` | The session's engagements, newest first. With the `engagement` argument, only that engagement. |
+| `decisions` | The newest `limit` decisions older than `before`, newest first, with the fields of a `decided` event. With the `engagement` argument, only that engagement's decisions. |
+| `next_before` | While more decisions remain, the `seq` to pass as `before` for the next page. Otherwise `null`. |
+
+- On a decision that stood down, `action` is `null` and `reason` is empty.
+- On a decision recorded before preview 9, `engagement`, `item`, `payload`, and `outcome` are `null`.
 
 ## Decision rows
 
-When a [decision feature](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) changes what happens, would have changed it in `shadow` mode, or falls back because the engine failed, a stream-json session sends a `system` message with subtype `decision`. It carries the same row the transcript shows:
+A stream-json session sends a `system` message with subtype `decision` when a [decision feature](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) changes what happens, would have changed it in `shadow` mode, or falls back because the engine failed. It carries the same row the transcript shows:
 
 ```json
 {"type":"system","subtype":"decision",
@@ -489,4 +605,11 @@ When a [decision feature](/docs/permissions/auto-mode/#decision-rows-in-the-tran
  "parent_tool_use_id":"toolu_00"}
 ```
 
-`feature` is the name the decision log uses, and `outcome` is `acted`, `shadow`, or `fell_back`. `anchor` is `{"tool": ID}` for a row about a tool call, or `{"history": N}` for a row about a turn, placed before the session's Nth transcript item. `parent_tool_use_id` names the task call of the subagent the row came from, and is absent for the main agent. The model never sees these rows, and the session saves them with the rest of its state.
+| Field | Value |
+| --- | --- |
+| `feature` | The name the decision log uses |
+| `outcome` | `acted`, `shadow`, or `fell_back` |
+| `anchor` | `{"tool": ID}` for a row about a tool call, or `{"history": N}` for a row about a turn, placed before the session's Nth transcript item |
+| `parent_tool_use_id` | The task call of the subagent the row came from. Absent for the main agent. |
+
+The model never sees these rows, and the session saves them with the rest of its state.
