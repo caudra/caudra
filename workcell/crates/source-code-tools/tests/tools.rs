@@ -431,6 +431,59 @@ async fn a_walk_reports_hop_distance_and_the_tests_that_reach_it() {
     );
 }
 
+#[test_case::test_case(1 ; "one row shown")]
+#[test_case::test_case(2 ; "two rows shown")]
+#[test_case::test_case(200 ; "every row shown")]
+#[tokio::test]
+async fn tests_reaching_counts_the_whole_walk_not_the_page(limit: usize) {
+    let (_directory, group) = group().await;
+    let output = refs(
+        &group,
+        SourceCodeRefsInput {
+            limit: Some(limit),
+            ..refs_input(NORMALIZE, Direction::Callers, Some(3))
+        },
+    )
+    .await
+    .expect("resolved");
+    assert_eq!(output.tests_reaching, Some(1));
+    assert_eq!(output.total, 4);
+}
+
+#[tokio::test]
+async fn a_test_reached_only_through_a_guess_is_counted_apart() {
+    let directory = TempDir::new().expect("temp dir");
+    for (path, contents) in [
+        (
+            "src/w.rs",
+            "pub struct Widget;\nimpl Widget { pub fn render(&self) {} }\n",
+        ),
+        ("src/g.rs", "pub fn guess(x: Thing) { x.render(); }\n"),
+        (
+            "tests/g_test.rs",
+            "#[test]\nfn covers_guess() { guess(); }\n",
+        ),
+    ] {
+        let full = directory.path().join(path);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(full, contents).expect("write");
+    }
+    let group = SourceCodeGraphToolGroup::new(directory.path(), None)
+        .await
+        .expect("group");
+    let output = refs(&group, refs_input("render", Direction::Callers, Some(2)))
+        .await
+        .expect("resolved");
+    assert_eq!(output.tests_reaching, Some(0));
+    assert_eq!(output.tests_possibly_reaching, 1);
+    let test = output
+        .references
+        .iter()
+        .find(|row| row.symbol.name == "covers_guess")
+        .expect("the test sits two hops out");
+    assert!(test.name_only, "its only path crosses the guessed call");
+}
+
 #[tokio::test]
 async fn a_qualified_selector_picks_between_same_named_definitions() {
     let directory = TempDir::new().expect("temp dir");

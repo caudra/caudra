@@ -43,6 +43,11 @@ their distinct roles and semantic guards are not implemented by Workcell's extra
 query did not change between v0.6.7 and v0.6.8; its upstream-only class-factory and import captures
 remain unported. The refresh changes no grammar-origin pins in `TreeSitterQueries.txt`.
 
+The selective v0.7.2 refresh (`5d9781e6216a467fec4fa7bc3c46e315169cd0be`, which includes the unreleased
+#730 change) adopts Rust's turbofish call patterns on scoped paths and methods, keeping
+Workcell's `@qualifier` and `@receiver` captures, and TypeScript's generator-function values in
+`const` declarations. It changes no grammar-origin pins.
+
 The remaining 19 (cmake, containerfile, css, dart, elixir, gleam, hcl, html, kotlin, make,
 markdown, nix, proto, scala, sql, starlark, tlaplus, xml, zig) are authored here against the
 vendored grammars and carry no upstream provenance.

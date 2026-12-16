@@ -109,6 +109,8 @@ const SYMBOL_LEGEND: &str = "name kind path:lines in=referencing out=referenced 
      miss dynamic dispatch, callbacks and macros; 0 means none found)";
 const SITES_LEGEND: &str = "at=call-site lines, path:line in another file";
 const NAME_ONLY_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen";
+const NAME_ONLY_WALK_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen; \
+     past hop 1, every path from the row crosses such a link";
 
 impl ModelText for SourceCodeContextOutput {
     fn model_text(&self) -> Cow<'_, str> {
@@ -156,18 +158,25 @@ impl ModelText for SourceCodeRefsOutput {
                 .enumerate()
                 .map(|(hop, count)| format!("hop {}: {count}", hop + 1))
                 .collect();
-            lines.push(format!(
+            let mut summary = format!(
                 "{} symbols reach {} within {} hops ({}); {} of them are tests",
                 self.total,
                 self.symbol,
                 self.depth,
                 hops.join(", "),
                 self.tests_reaching.unwrap_or_default()
-            ));
-            if self.tests_reaching == Some(0) && !self.references.is_empty() {
+            );
+            if self.tests_possibly_reaching > 0 {
+                summary.push_str(&format!(
+                    ", and {} more tests reach it only through a ~name link",
+                    self.tests_possibly_reaching
+                ));
+            }
+            lines.push(summary);
+            if self.tests_reaching == Some(0) && self.total > 0 {
                 lines.push(
-                    "no test reaches this symbol within the walked depth, so the change has no \
-                     existing coverage this map can see"
+                    "no test reaches this symbol through proven calls within the walked depth, so \
+                     the change has no existing coverage this map can confirm"
                         .to_owned(),
                 );
             }
@@ -189,7 +198,16 @@ impl ModelText for SourceCodeRefsOutput {
             lines.push(SITES_LEGEND.to_owned());
         }
         if self.references.iter().any(|row| row.name_only) {
-            lines.push(NAME_ONLY_LEGEND.to_owned());
+            let legend = if self
+                .references
+                .iter()
+                .any(|row| row.name_only && row.hops > 1)
+            {
+                NAME_ONLY_WALK_LEGEND
+            } else {
+                NAME_ONLY_LEGEND
+            };
+            lines.push(legend.to_owned());
         }
         if self.references.is_empty() {
             lines.push(format!(
@@ -298,6 +316,7 @@ mod tests {
                 Vec::new()
             },
             tests_reaching: (depth > 1).then_some(0),
+            tests_possibly_reaching: 0,
             references,
             declined: 0,
             truncated: false,
@@ -392,6 +411,18 @@ mod tests {
         );
         assert!(text.contains("no existing coverage"));
         assert!(text.contains("hop 1 beta function"));
+    }
+
+    #[test]
+    fn tests_reached_only_through_a_guess_are_counted_apart() {
+        let mut guessed = row("beta", &[], 0, true);
+        guessed.hops = 2;
+        let mut output = refs(vec![guessed], 3);
+        output.tests_possibly_reaching = 2;
+        let text = output.model_text().into_owned();
+        assert!(text.contains("0 of them are tests, and 2 more tests reach it only through"));
+        assert!(text.contains("hop 2 beta function"));
+        assert!(text.contains(NAME_ONLY_WALK_LEGEND), "{text}");
     }
 
     #[test]

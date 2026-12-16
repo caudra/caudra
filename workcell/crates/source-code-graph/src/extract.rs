@@ -1632,6 +1632,10 @@ fn branchy(value: u32) -> u32 {
     #[test_case("fn c() { Self::helper(); }", "helper", CallForm::Qualified, Some("Self") ; "the self type")]
     #[test_case("fn c(v: u8) { std::mem::take(v); }", "take", CallForm::Qualified, Some("std") ; "a std path")]
     #[test_case("fn c() { <W as Shape>::area(); }", "area", CallForm::Qualified, None ; "a qualified self type")]
+    #[test_case("fn c() { generic::<u32>(1); }", "generic", CallForm::Bare, None ; "a turbofish on a bare function")]
+    #[test_case("fn c() { W::assoc::<u8>(2); }", "assoc", CallForm::Qualified, Some("W") ; "a turbofish on an associated function")]
+    #[test_case("fn c(x: u8) { crate::m::f::<T>(x); }", "f", CallForm::Qualified, Some("m") ; "a turbofish on a module path")]
+    #[test_case("fn c(w: W) { w.meth::<u32>(4); }", "meth", CallForm::Member, None ; "a turbofish on a method")]
     fn a_rust_call_records_its_form_and_its_normalized_qualifier(
         source: &str,
         name: &str,
@@ -1639,13 +1643,14 @@ fn branchy(value: u32) -> u32 {
         qualifier: Option<&str>,
     ) {
         let facts = facts(source, Language::Rust);
-        let call = facts
+        let calls: Vec<_> = facts
             .references
             .iter()
-            .find(|reference| reference.name == name)
-            .expect("call");
-        assert_eq!(call.call_form, form);
-        assert_eq!(call.qualifier.as_deref(), qualifier);
+            .filter(|reference| reference.name == name)
+            .collect();
+        assert_eq!(calls.len(), 1, "one reference per call: {calls:?}");
+        assert_eq!(calls[0].call_form, form);
+        assert_eq!(calls[0].qualifier.as_deref(), qualifier);
     }
 
     #[test_case("impl<T> Foo<T> { fn a(&self) {} }", Some("Foo") ; "a generic impl")]
@@ -1836,6 +1841,31 @@ fn branchy(value: u32) -> u32 {
             .expect("definition")
             .documentation
             .clone()
+    }
+
+    #[test_case(Language::TypeScript, "function outer() { const gen = function* () { yield 1; }; }\n", SymbolKind::Function ; "typescript_generator")]
+    #[test_case(Language::TypeScript, "function outer() { const gen = async function* () { yield 1; }; }\n", SymbolKind::Function ; "typescript_async_generator")]
+    #[test_case(Language::JavaScript, "function outer() { const gen = function* () { yield 1; }; }\n", SymbolKind::Function ; "javascript_generator")]
+    #[test_case(Language::TypeScript, "function outer() { const gen = (function* () { yield 1; }) as Gen; }\n", SymbolKind::Function ; "typescript_cast_generator")]
+    #[test_case(Language::TypeScript, "export const gen = function* () { yield 1; };\n", SymbolKind::Constant ; "typescript_module_generator_like_a_module_arrow")]
+    fn a_generator_function_value_is_indexed_like_an_arrow(
+        language: Language,
+        source: &str,
+        expected: SymbolKind,
+    ) {
+        let kinds = |source: &str| -> Vec<SymbolKind> {
+            facts(source, language)
+                .definitions
+                .iter()
+                .filter(|definition| definition.name == "gen")
+                .map(|definition| definition.kind)
+                .collect()
+        };
+        let arrow = source
+            .replace("async function* () { yield 1; }", "async () => 1")
+            .replace("function* () { yield 1; }", "() => 1");
+        assert_eq!(kinds(source), [expected]);
+        assert_eq!(kinds(source), kinds(&arrow));
     }
 
     #[test_case(Language::Rust, "/// Adds two numbers.\n///\n/// Returns the sum.\n#[inline]\n#[must_use]\npub fn add(a: u32, b: u32) -> u32 { a + b }\n", "add", Some("Adds two numbers.\n\nReturns the sum.") ; "rust_line_doc_over_attributes")]

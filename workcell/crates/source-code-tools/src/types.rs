@@ -195,7 +195,8 @@ pub struct ReferenceRow {
     #[serde(skip_serializing_if = "is_zero")]
     pub sites_total: usize,
     /// Linked by name alone: the receiver's type was never seen, so the call may mean another
-    /// symbol with the same name. Such a link never moves a ranking.
+    /// symbol with the same name. Such a link never moves a ranking. Past hop one, every path from
+    /// this row to the selected symbol crosses such a link.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub name_only: bool,
 }
@@ -239,10 +240,14 @@ pub struct SourceCodeRefsOutput {
     /// Rows found at each hop, from hop one. Present when more than one hop was walked.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_depth: Vec<usize>,
-    /// Rows sitting in test scope: the existing coverage of a change. Present when more than one
-    /// hop was walked.
+    /// Rows in test scope joined to the selected symbol by proven edges: the existing coverage of
+    /// a change. Counted over every row reached, shown or not. Present when more than one hop was
+    /// walked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_reaching: Option<usize>,
+    /// Rows in test scope that reach the selected symbol only through a name-only link.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tests_possibly_reaching: usize,
     /// Calls spelling the selected name that were not linked to it, because their receiver or
     /// qualifier points at a type outside the tree.
     #[serde(skip_serializing_if = "is_zero")]

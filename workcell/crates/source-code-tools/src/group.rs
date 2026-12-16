@@ -364,17 +364,11 @@ impl SourceCodeGraphToolGroup {
             Err(refusal) => return Ok(Err(refusal)),
         };
 
-        let (mut references, by_depth) =
-            graph.references(&seeds, prepared.direction, prepared.depth);
+        let reach = graph.references(&seeds, prepared.direction, prepared.depth);
+        let mut references = reach.rows;
         let total = references.len();
         references.truncate(prepared.limit);
         let walked = prepared.depth > 1;
-        let tests_reaching = walked.then(|| {
-            references
-                .iter()
-                .filter(|row| row.symbol.test_scope)
-                .count()
-        });
         let declined = match prepared.direction {
             Direction::Callers => graph.declined(selected_name(&graph, &seeds)),
             Direction::Callees => 0,
@@ -389,8 +383,9 @@ impl SourceCodeGraphToolGroup {
             shown: references.len(),
             truncated: total > references.len(),
             references,
-            by_depth,
-            tests_reaching,
+            by_depth: reach.by_depth,
+            tests_reaching: walked.then_some(reach.tests_proven),
+            tests_possibly_reaching: if walked { reach.tests_possible } else { 0 },
             declined,
             total,
             counts_floor: true,

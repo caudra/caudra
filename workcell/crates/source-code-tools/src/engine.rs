@@ -11,7 +11,7 @@ use std::{
 
 use workcell_source_code_graph::{
     CallSite, Facts, FactsCache, Graph, NodeId, Ranking, SymbolKind, Teleport, ingest_cached,
-    pagerank, reaching_hops, resolve, retrieve,
+    pagerank, proven_reaching, reaching_hops, resolve, retrieve,
 };
 
 use crate::{
@@ -69,6 +69,17 @@ fn edit_distance(left: &str, right: &str, ceiling: usize) -> usize {
         std::mem::swap(&mut previous, &mut current);
     }
     previous[right.len()]
+}
+
+/// Every row a references walk reached, with counts taken over all of them.
+#[derive(Debug)]
+pub struct Reach {
+    pub rows: Vec<ReferenceRow>,
+    pub by_depth: Vec<usize>,
+    /// Test-scope rows joined to the seed by a path of proven edges.
+    pub tests_proven: usize,
+    /// Test-scope rows every path from which crosses a name-only link.
+    pub tests_possible: usize,
 }
 
 /// A built graph over one crawl.
@@ -281,15 +292,16 @@ impl SourceCodeGraph {
     /// caller wants. Callees keep the order the body calls them in: ranking a body's calls by global
     /// importance floats the utilities every body calls to the top and buries what this one does.
     #[must_use]
-    pub fn references(
-        &self,
-        seeds: &[NodeId],
-        direction: Direction,
-        depth: usize,
-    ) -> (Vec<ReferenceRow>, Vec<usize>) {
+    pub fn references(&self, seeds: &[NodeId], direction: Direction, depth: usize) -> Reach {
         let seed_set: BTreeSet<NodeId> = seeds.iter().copied().collect();
+        let walked = direction == Direction::Callers && depth > 1;
+        let proven = if walked {
+            proven_reaching(&self.graph, seeds, depth)
+        } else {
+            Vec::new()
+        };
         let reached: Vec<(NodeId, usize)> = match direction {
-            Direction::Callers if depth > 1 => {
+            Direction::Callers if walked => {
                 reaching_hops(&self.graph, seeds, depth, self.graph.node_count())
             }
             Direction::Callers => seeds
@@ -310,6 +322,7 @@ impl SourceCodeGraph {
         nodes.dedup_by_key(|(node, _)| *node);
 
         let mut by_depth = vec![0_usize; depth];
+        let (mut tests_proven, mut tests_possible) = (0, 0);
         let mut rows: Vec<(ReferenceRow, Option<(u32, usize)>)> = nodes
             .into_iter()
             .filter_map(|(node, hops)| {
@@ -320,8 +333,20 @@ impl SourceCodeGraph {
                 let (sites, name_only) = if hops == 1 {
                     self.sites_between(seeds, node, direction)
                 } else {
-                    (Vec::new(), false)
+                    (Vec::new(), proven.binary_search(&node).is_err())
                 };
+                if symbol.test_scope {
+                    let proven_reacher = if walked {
+                        proven.binary_search(&node).is_ok()
+                    } else {
+                        !name_only
+                    };
+                    if proven_reacher {
+                        tests_proven += 1;
+                    } else {
+                        tests_possible += 1;
+                    }
+                }
                 let first = sites.first().map(|site| (site.file, site.byte));
                 let sites_total = sites.len();
                 let sites = sites
@@ -357,7 +382,12 @@ impl SourceCodeGraph {
         if depth == 1 {
             by_depth.clear();
         }
-        (rows.into_iter().map(|(row, _)| row).collect(), by_depth)
+        Reach {
+            rows: rows.into_iter().map(|(row, _)| row).collect(),
+            by_depth,
+            tests_proven,
+            tests_possible,
+        }
     }
 
     /// The call sites joining `node` to any seed, in source order, and whether every edge between
