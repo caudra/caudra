@@ -10,6 +10,7 @@ mod desktop;
 mod parity;
 mod service;
 mod unavailable;
+mod viewer;
 
 use std::sync::Arc;
 
@@ -52,6 +53,7 @@ pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
 pub(crate) use unavailable::COMPUTERS_PATH;
 use unavailable::{ErrorReply, REASON_UNAVAILABLE, UNAVAILABLE_MESSAGE};
+pub(crate) use viewer::DESKTOP_TICKET_PATH;
 
 pub(crate) const COMPUTER_PATH: &str = "/computers/{name}";
 const START_PATH: &str = "/computers/{name}/start";
@@ -94,6 +96,7 @@ const REASON_STOPPING: &str = "stopping";
 const REASON_FAILED: &str = "failed";
 const REASON_NO_DESKTOP: &str = "no_desktop";
 const REASON_DESKTOP_UNREACHABLE: &str = "desktop_unreachable";
+const REASON_USER_CONTROLS: &str = "user_controls";
 
 #[derive(Debug, Error)]
 pub(crate) enum ComputerRefusal {
@@ -199,6 +202,9 @@ impl ComputerRefusal {
             ) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::Desktop(DesktopError::Unreachable(_) | DesktopError::Stalled(_)) => {
                 (StatusCode::SERVICE_UNAVAILABLE, REASON_DESKTOP_UNREACHABLE)
+            }
+            Self::Desktop(DesktopError::TookControl | DesktopError::UserHolds) => {
+                (StatusCode::CONFLICT, REASON_USER_CONTROLS)
             }
             Self::Desktop(DesktopError::Expired(_)) => {
                 (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
@@ -415,6 +421,8 @@ pub(crate) fn routes() -> Router<Arc<NodeState>> {
         .route(STOP_PATH, post(stop))
         .route(LOGS_PATH, get(logs))
         .route(TERMINALS_PATH, post(open_terminal))
+        .route(viewer::DESKTOP_TICKET_PATH, post(viewer::ticket))
+        .route(viewer::DESKTOP_CONNECT_PATH, get(viewer::connect))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 

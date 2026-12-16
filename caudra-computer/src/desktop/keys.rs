@@ -52,6 +52,30 @@ const NAMED_KEYS: &[(&str, u32)] = &[
     ("plus", 0x002b),
 ];
 
+/// The keys a viewer presses, named as DOM's `KeyboardEvent.key` names them.
+const DOM_KEYS: &[(&str, u32)] = &[
+    ("Enter", RETURN),
+    ("Tab", TAB),
+    ("Escape", 0xff1b),
+    ("Backspace", 0xff08),
+    ("Delete", 0xffff),
+    ("Insert", 0xff63),
+    ("Home", 0xff50),
+    ("End", 0xff57),
+    ("PageUp", 0xff55),
+    ("PageDown", 0xff56),
+    ("ArrowLeft", 0xff51),
+    ("ArrowUp", 0xff52),
+    ("ArrowRight", 0xff53),
+    ("ArrowDown", 0xff54),
+    ("ContextMenu", 0xff67),
+    ("Control", 0xffe3),
+    ("Shift", 0xffe1),
+    ("Alt", 0xffe9),
+    ("Meta", 0xffeb),
+    ("CapsLock", 0xffe5),
+];
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum KeyError {
     #[error("the text is longer than {MAX_TYPED_CHARS} characters")]
@@ -100,6 +124,15 @@ pub fn combos(keys: &str) -> Result<Vec<Input>, KeyError> {
             .collect::<Result<Vec<_>, _>>()?
             .concat()),
     }
+}
+
+/// The keysym of `key`, a key a viewer pressed as DOM's `KeyboardEvent.key` names it.
+pub fn dom_key(key: &str) -> Option<u32> {
+    let mut characters = key.chars();
+    if let (Some(single), None) = (characters.next(), characters.next()) {
+        return character(single).ok();
+    }
+    lookup(DOM_KEYS, key).or_else(|| function_key(key))
 }
 
 fn combo(text: &str) -> Result<Vec<Input>, KeyError> {
@@ -182,7 +215,7 @@ fn tap(keysym: u32) -> [Input; 2] {
 mod tests {
     use test_case::test_case;
 
-    use super::{KeyError, MAX_COMBOS, MAX_TYPED_CHARS, combos, typed};
+    use super::{KeyError, MAX_COMBOS, MAX_TYPED_CHARS, combos, dom_key, typed};
     use crate::desktop::input::Input;
 
     const CTRL: u32 = 0xffe3;
@@ -271,5 +304,14 @@ mod tests {
         let keys = vec!["a"; MAX_COMBOS + 1].join(" ");
 
         assert_eq!(combos(&keys), Err(KeyError::TooManyCombos));
+    }
+
+    #[test_case("a", Some(0x61) ; "a_letter")]
+    #[test_case("A", Some(0x41) ; "a_shifted_letter")]
+    #[test_case("ArrowLeft", Some(0xff51) ; "an_arrow")]
+    #[test_case("F5", Some(0xffc2) ; "a_function_key")]
+    #[test_case("Dead", None ; "a_key_x_has_no_keysym_for")]
+    fn viewer_keys_map_to_keysyms(key: &str, expected: Option<u32>) {
+        assert_eq!(dom_key(key), expected);
     }
 }

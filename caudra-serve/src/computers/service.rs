@@ -2,6 +2,8 @@
 //! guest kernel's consent download, and the clock the event stream tells as computers change.
 
 #[cfg(debug_assertions)]
+use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
 use std::env;
 use std::future::Future;
 #[cfg(debug_assertions)]
@@ -10,7 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+#[cfg(debug_assertions)]
+use caudra_computer::backend::ImageInfo;
 use caudra_computer::backend::{ComputerBackend, ComputerState};
+#[cfg(debug_assertions)]
+use caudra_computer::catalog::{Catalog, USER_LABEL, VNC_LABEL};
 use caudra_computer::desktop::Desktops;
 #[cfg(debug_assertions)]
 use caudra_computer::desktop::fake::FakeDesktops;
@@ -44,6 +50,11 @@ const FAKE_ON: &str = "1";
 /// How long the in-memory kernel takes to download.
 #[cfg(debug_assertions)]
 const FAKE_DOWNLOAD: Duration = Duration::from_secs(1);
+/// The VNC port and user the in-memory catalog's desktop images declare, as `desktop-ubuntu` does.
+#[cfg(debug_assertions)]
+const FAKE_VNC_PORT: &str = "5901";
+#[cfg(debug_assertions)]
+const FAKE_USER: &str = "ubuntu";
 /// How often the computers are listed again while an event stream is open, to tell what
 /// changed elsewhere: a computer that crashed, or one `caudra computer` started or removed.
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
@@ -132,6 +143,30 @@ struct FakeKernel {
     fails: bool,
 }
 
+/// The in-memory backend, on which the catalog's desktop images declare their desktop as their
+/// labels would, so a computer made from one answers on an in-memory desktop.
+#[cfg(debug_assertions)]
+fn fake_backend(config: &ComputersConfig) -> FakeBackend {
+    let backend = FakeBackend::default();
+    let labels = BTreeMap::from([
+        (VNC_LABEL.to_owned(), FAKE_VNC_PORT.to_owned()),
+        (USER_LABEL.to_owned(), FAKE_USER.to_owned()),
+    ]);
+    match Catalog::new(&config.images) {
+        Ok(catalog) => {
+            for image in catalog.images().iter().filter(|image| image.desktop) {
+                let info = ImageInfo {
+                    labels: labels.clone(),
+                    ..ImageInfo::default()
+                };
+                backend.add_image(&image.pull_reference(), info);
+            }
+        }
+        Err(error) => tracing::warn!(%error, "the in-memory computers offer no desktop image"),
+    }
+    backend
+}
+
 /// The computers as last listed, and the number of the listing that found them.
 #[derive(Default)]
 struct Seen {
@@ -168,7 +203,7 @@ impl ComputerService {
         let fake =
             (cfg!(test) || env::var(FAKE_VAR).is_ok_and(|value| value == FAKE_ON)).then(|| {
                 Arc::new(FakeKernel {
-                    backend: Arc::default(),
+                    backend: Arc::new(fake_backend(&config)),
                     desktops: Arc::default(),
                     installed: AtomicBool::new(cfg!(test)),
                     #[cfg(test)]

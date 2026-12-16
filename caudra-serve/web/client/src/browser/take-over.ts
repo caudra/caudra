@@ -16,20 +16,20 @@ const FUNCTION_KEY = /^F\d{1,2}$/
 /** What the owner chip beside the address says, and what pressing it asks the server for. */
 export type OwnerControl = { chip: string; title: string; claim: "takeControl" | "handBack" }
 
-/** The owner chip of `tab`: pressing it takes a tab the agent or no one controls, and hands one
- * the user controls back. */
-export function ownerControl(tab: Pick<Tab, "owner" | "hold">): OwnerControl {
+/** The owner chip of `tab`, or of a desktop when `held` names it: pressing it takes one the agent
+ * or no one controls, and hands one the user controls back. */
+export function ownerControl(tab: Pick<Tab, "owner" | "hold">, held = "tab"): OwnerControl {
   switch (tab.owner) {
     case "agent":
-      return { chip: "Agent", title: "The agent is using this tab. Click to take over.", claim: "takeControl" }
+      return { chip: "Agent", title: `The agent is using this ${held}. Click to take over.`, claim: "takeControl" }
     case "unclaimed":
-      return { chip: "Free", title: "No one controls this tab. Click to take it, so the agent leaves it alone.", claim: "takeControl" }
+      return { chip: "Free", title: `No one controls this ${held}. Click to take it, so the agent leaves it alone.`, claim: "takeControl" }
     case "user":
       return {
         chip: "You",
         title: tab.hold
-          ? `You control this tab. Click to hand it back to ${tab.hold.title ?? THE_AGENT}.`
-          : "You control this tab. Click to let the agent use it.",
+          ? `You control this ${held}. Click to hand it back to ${tab.hold.title ?? THE_AGENT}.`
+          : `You control this ${held}. Click to let the agent use it.`,
         claim: "handBack",
       }
   }

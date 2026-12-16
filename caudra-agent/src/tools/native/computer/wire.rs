@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -41,6 +41,10 @@ pub struct AgentCall {
     /// for when another computer has since taken its name.
     #[serde(default)]
     pub computer: Option<String>,
+    /// The desktop's control generation when the call was checked, before any approval, which
+    /// refuses its input once the user took the desktop since.
+    #[serde(default)]
+    pub control: Option<u64>,
     pub request: AgentRequest,
 }
 
@@ -208,6 +212,32 @@ pub enum AgentRequest {
     Desktop {
         name: String,
     },
+    /// Hands computer `name`'s desktop to the user, and answers the hold to wait on.
+    Handoff {
+        name: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Waits a while for the user to hand back `hold`.
+    AwaitHandBack {
+        name: String,
+        hold: u64,
+    },
+    /// Stops waiting for `hold`, leaving the user in control.
+    ForgetWait {
+        name: String,
+        hold: u64,
+    },
+}
+
+/// Where a hold the agent waits on stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HoldState {
+    Waiting { hold: u64 },
+    HandedBack { note: Option<String> },
+    Stopped,
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +274,10 @@ impl AgentRequest {
             | Self::Type { name, .. }
             | Self::Key { name, .. }
             | Self::Clipboard { name, .. }
-            | Self::Desktop { name } => Some(name),
+            | Self::Desktop { name }
+            | Self::Handoff { name, .. }
+            | Self::AwaitHandBack { name, .. }
+            | Self::ForgetWait { name, .. } => Some(name),
             Self::Images
             | Self::List
             | Self::Send { .. }
@@ -287,7 +320,10 @@ impl AgentRequest {
             | Self::Type { .. }
             | Self::Key { .. }
             | Self::Clipboard { .. }
-            | Self::Desktop { .. } => None,
+            | Self::Desktop { .. }
+            | Self::Handoff { .. }
+            | Self::AwaitHandBack { .. }
+            | Self::ForgetWait { .. } => None,
         }
     }
 }

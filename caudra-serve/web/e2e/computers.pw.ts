@@ -3,10 +3,13 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { CREATED_BY_AGENT } from "../client/src/computers/text"
+import { CREATED_BY_AGENT, DESKTOP_LABEL } from "../client/src/computers/text"
 import { startSession } from "./actions"
-import { COMPUTER_GREETING, COMPUTER_PROMPT, COMPUTER_SLOT, COMPUTER_TYPED, SLOTS_PATH } from "./model"
-import { expectTabCount } from "./tabs"
+import {
+  COMPUTER_GREETING, COMPUTER_PROMPT, COMPUTER_SLOT, COMPUTER_TYPED, DESKTOP_CLICK, DESKTOP_CLICK_PROMPT, DESKTOP_CLICK_REPLY, DESKTOP_PROMPT,
+  DESKTOP_REPLY, SLOTS_PATH,
+} from "./model"
+import { chooseTab, expectTabCount } from "./tabs"
 
 const COMPUTERS_PAGE = "/hub/computers"
 const PREDICT_KEY = "caudra-terminal-predict"
@@ -18,6 +21,9 @@ const TERMINAL_ASK = "computer.terminal("
 const SESSION_SETTINGS = "Session settings"
 const PERMISSIONS_PICKER = "picker-permissions"
 const ASK_MODE = "Ask"
+const DESKTOP_TAB = "Desktop"
+const TAKE_OVER = "Take over"
+const AGENT_CLICKED = `Agent: click at ${DESKTOP_CLICK.x}, ${DESKTOP_CLICK.y}`
 /** Where Cargo puts a release build, whose server never runs the in-memory computers this spec needs. */
 const RELEASE_BUILD = /[\\/]release[\\/]/
 
@@ -100,6 +106,70 @@ test("an agent creates a computer, types in its terminal, and shows the terminal
     await removeComputer(page, name)
   }
 })
+
+test("a person watches the agent's desktop, takes it over so the agent's click is refused, then hands it back", async ({ page, context, request }, testInfo) => {
+  const runtime = await runtimeOf()
+  test.skip(RELEASE_BUILD.test(runtime.binary), "a release build runs no in-memory computers")
+  const name = `e2e-desktop-${testInfo.project.name}`
+  const slots = `${runtime.modelOrigin}${SLOTS_PATH}`
+  await signIn(page, runtime)
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+  const watcher = await context.newPage()
+  try {
+    await page.goto(COMPUTERS_PAGE)
+    await installKernel(page)
+    await page.goto("/")
+    await startSession(page, runtime.project)
+    await request.post(slots, { data: { [COMPUTER_SLOT]: name } })
+    await send(page, DESKTOP_PROMPT)
+    await expectTabCount(page, (scope) => scope.locator('[data-testid="computer-tab"]'), 1)
+    await expectFrames(page)
+    await chooseTab(page, (scope) => scope.locator('[data-testid="chat-tab"]'))
+    await expect(page.getByText(DESKTOP_REPLY, { exact: true }).filter({ visible: true })).toBeVisible()
+
+    await watcher.goto(`${COMPUTERS_PAGE}/self/${name}`)
+    await watcher.getByRole("tab", { name: DESKTOP_TAB, exact: true }).click()
+    await expectFrames(watcher)
+    const owner = watcher.getByTestId("desktop-owner")
+
+    await agentClicks(page, 1, "succeeded")
+    await expect(watcher.getByText(AGENT_CLICKED, { exact: true })).toBeVisible()
+    await expect(owner).toHaveAttribute("data-owner", "agent")
+
+    await desktopOf(watcher).click()
+    await watcher.getByTestId("browser-take-over").getByRole("button", { name: TAKE_OVER }).click()
+    await expect(owner).toHaveAttribute("data-owner", "user")
+    await agentClicks(page, 2, "failed")
+
+    await owner.click()
+    await expect(owner).toHaveAttribute("data-owner", "unclaimed")
+    await agentClicks(page, 3, "succeeded")
+    await expect(owner).toHaveAttribute("data-owner", "agent")
+  } finally {
+    await request.post(slots, { data: { [COMPUTER_SLOT]: null } })
+    await watcher.close()
+    await removeComputer(page, name)
+  }
+})
+
+const desktopOf = (page: Page) => page.locator(`canvas[aria-label="${DESKTOP_LABEL}"]`).filter({ visible: true })
+
+/** Expects the desktop on `page` to have drawn a frame. */
+async function expectFrames(page: Page) {
+  await expect(desktopOf(page)).toHaveAttribute("data-frame", /^\d+$/)
+}
+
+async function send(page: Page, prompt: string) {
+  await page.getByTestId("prompt").filter({ visible: true }).fill(prompt)
+  await page.getByTestId("send").filter({ visible: true }).click()
+}
+
+/** Asks the agent for its `count`th click, and expects its call to end `status`. */
+async function agentClicks(page: Page, count: number, status: "succeeded" | "failed") {
+  await send(page, DESKTOP_CLICK_PROMPT)
+  await expect(page.getByText(DESKTOP_CLICK_REPLY, { exact: true }).filter({ visible: true })).toHaveCount(count)
+  await expect(page.getByTestId("tool-card").filter({ visible: true }).last()).toHaveAttribute("data-status", status)
+}
 
 /** Sets the session to ask before calls that need approval, since the e2e server runs with `--yolo`. A phone keeps
  * the pickers in the session settings dialog. */

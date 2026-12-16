@@ -33,7 +33,7 @@ function fixture() {
     }
   }
   const connection = connectViewer(
-    async (events) => {
+    async (events: ViewerEvents) => {
       callbacks.push(events)
       return socket
     },

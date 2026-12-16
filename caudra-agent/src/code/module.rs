@@ -572,6 +572,7 @@ mod tests {
         "computer.type",
         "computer.key",
         "computer.clipboard",
+        "computer.handoff",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

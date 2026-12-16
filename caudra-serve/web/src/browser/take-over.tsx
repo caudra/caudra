@@ -4,19 +4,22 @@ import type { ClientMessage } from "@/browser/schema"
 import { Control } from "./control"
 
 export const ASK_TAKE_OVER = "The agent is driving this tab, so the page ignored that. Take over to use it yourself."
+export const ASK_TAKE_OVER_DESKTOP = "The agent is driving this desktop, so it ignored that. Take over to use it yourself."
 export const TAKE_OVER = "Take over"
 export const KEEP_WATCHING = "Keep watching"
 
-/** What the user sees when they reach for a page the agent drives: the page ignored them, and
- * one press takes the tab over. */
+/** What the user sees when they reach for a page or desktop the agent drives: it ignored them,
+ * as `ask` says, and one press takes it over. */
 export function TakeOverBar({
   send,
   unavailable,
-  dismiss
+  dismiss,
+  ask = ASK_TAKE_OVER
 }: {
   send: (message: ClientMessage) => void
   unavailable: string | null
   dismiss: () => void
+  ask?: string
 }) {
   return (
     <div className="browser-run" data-testid="browser-take-over">
@@ -42,7 +45,7 @@ export function TakeOverBar({
           </>
         }
       >
-        {ASK_TAKE_OVER}
+        {ask}
       </Notice>
     </div>
   )

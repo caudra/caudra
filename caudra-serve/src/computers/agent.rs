@@ -54,6 +54,9 @@ const MAX_CONTINUATION_BYTES: usize = 3;
 const NEWLINE: u8 = b'\n';
 const TERMINAL_LOST: &str = "the terminal's start ended without an answer";
 const EXEC_LOST: &str = "the command's start ended without an answer";
+/// The field of a `get` answer holding the desktop's control generation, which the agent's
+/// input calls carry back.
+const CONTROL_FIELD: &str = "control";
 /// How long killing a command may take before the server gives up on it.
 const KILL_BUDGET: Duration = Duration::from_secs(10);
 
@@ -161,7 +164,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             if expected.is_some_and(|expected| computer.record.id != expected) {
                 return Err(RegistryError::Replaced(name).into());
             }
-            json!(ComputerView::from(&computer))
+            let mut view = json!(ComputerView::from(&computer));
+            view[CONTROL_FIELD] = service
+                .desktops()
+                .controls()
+                .generation(computer.record.id)
+                .into();
+            view
         }
         AgentRequest::Start { name } => match started(service, name.clone(), expected).await? {
             Some(computer) => json!(ComputerView::from(&computer)),
@@ -276,7 +285,14 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Type { .. }
         | AgentRequest::Key { .. }
         | AgentRequest::Clipboard { .. }
-        | AgentRequest::Desktop { .. }) => desktop::answer(service, request, expected).await?,
+        | AgentRequest::Desktop { .. }) => {
+            desktop::answer(service, request, expected, call.control).await?
+        }
+        request @ (AgentRequest::Handoff { .. }
+        | AgentRequest::AwaitHandBack { .. }
+        | AgentRequest::ForgetWait { .. }) => {
+            desktop::hold(service, request, expected, session).await?
+        }
     })
 }
 
@@ -714,11 +730,12 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
         AGENT_PATH, AgentCall, AgentReply, AgentRequest, ClipboardReply, DescribeReply, ExecReply,
-        MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, PROTOCOL_VERSION, PointerButton,
-        ReadReply, ScreenshotReply, SinceReply,
+        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, PROTOCOL_VERSION,
+        PointerButton, ReadReply, ScreenshotReply, SinceReply,
     };
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
     use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
+    use caudra_computer::desktop::control::{AgentCursor, Controls, Owner};
     use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use caudra_computer::desktop::input::{self, Button, Input};
     use caudra_computer::desktop::keys::{self, KeyError};
@@ -726,6 +743,7 @@ mod tests {
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
+    use caudra_storage::id::ComputerId;
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -809,10 +827,22 @@ mod tests {
             computer: Option<&str>,
             request: AgentRequest,
         ) -> Result<Value, String> {
+            self.checked_at(session, computer, None, request)
+        }
+
+        /// `request` as [`Self::approved_in`] sends it, checked at control generation `control`.
+        fn checked_at(
+            &self,
+            session: Option<&str>,
+            computer: Option<&str>,
+            control: Option<u64>,
+            request: AgentRequest,
+        ) -> Result<Value, String> {
             let call = AgentCall {
                 version: PROTOCOL_VERSION,
                 session: session.map(str::to_owned),
                 computer: computer.map(str::to_owned),
+                control,
                 request,
             };
             let reply = self.post(&json!(call));
@@ -913,6 +943,21 @@ mod tests {
                 max_dimension: Some(HALF_WIDTH),
             });
             serde_json::from_value(shot.unwrap()).unwrap()
+        }
+
+        /// Computer [`NAME`]'s ID and the control generation its `get` answers.
+        fn checked(&self) -> (ComputerId, u64) {
+            let got = self
+                .call(AgentRequest::Get {
+                    name: NAME.to_owned(),
+                })
+                .unwrap();
+            let id = got["id"].as_str().unwrap().parse().unwrap();
+            (id, got["control"].as_u64().unwrap())
+        }
+
+        fn controls(&self) -> &Controls {
+            self.server.server.computers().desktops().controls()
         }
 
         fn clipboard(&self, text: Option<&str>) -> Result<Value, String> {
@@ -1049,6 +1094,105 @@ mod tests {
             Err(ShotError::Stale(shot.screenshot_id).to_string())
         );
         assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_takeover_refuses_the_agents_input_until_a_new_screenshot_after_the_hand_back() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+        let (id, ticket) = rig.checked();
+
+        rig.controls().take_over(id);
+        let held = rig.call(click(&shot.screenshot_id, 0, 0));
+        rig.controls().hand_back(id, None);
+        let stale_shot = rig.call(click(&shot.screenshot_id, 0, 0));
+        let fresh = rig.half_screenshot();
+        let stale_ticket = rig.checked_at(
+            Some(SESSION),
+            None,
+            Some(ticket),
+            click(&fresh.screenshot_id, 0, 0),
+        );
+        let sent = rig.call(click(&fresh.screenshot_id, 0, 0));
+
+        assert_eq!(held, Err(DesktopError::TookControl.to_string()));
+        assert_eq!(stale_shot, held);
+        assert_eq!(stale_ticket, held);
+        assert!(sent.is_ok());
+        assert_eq!(
+            desktop.inputs(),
+            input::click(doubled(0, 0), Button::Left, 1)
+        );
+    }
+
+    #[test]
+    fn the_agent_cannot_send_while_the_user_holds_the_desktop() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        rig.half_screenshot();
+        let (id, _) = rig.checked();
+
+        rig.controls().take_over(id);
+        let refused = rig.call(AgentRequest::Type {
+            name: NAME.to_owned(),
+            text: NAME.to_owned(),
+        });
+
+        assert_eq!(refused, Err(DesktopError::UserHolds.to_string()));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn the_agents_click_shows_where_it_landed() {
+        let rig = Rig::start();
+        rig.desktop();
+        let shot = rig.half_screenshot();
+        let (id, _) = rig.checked();
+
+        rig.call(click(&shot.screenshot_id, 10, 20)).unwrap();
+
+        let (x, y) = doubled(10, 20);
+        let control = rig.controls().watch(id);
+        assert_eq!(
+            control.borrow().cursor,
+            Some(AgentCursor {
+                x,
+                y,
+                action: "click"
+            })
+        );
+        assert_eq!(control.borrow().owner, Owner::Agent);
+    }
+
+    #[test]
+    fn a_handoff_holds_the_desktop_until_the_user_hands_it_back() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, _) = rig.checked();
+        let handoff = AgentRequest::Handoff {
+            name: NAME.to_owned(),
+            reason: Some(NAME.to_owned()),
+        };
+
+        let waiting: HoldState = serde_json::from_value(rig.call(handoff).unwrap()).unwrap();
+        let HoldState::Waiting { hold } = waiting else {
+            panic!("a handoff answered {waiting:?}");
+        };
+        let owner = rig.controls().watch(id).borrow().owner;
+        rig.controls().hand_back(id, Some(NAME.to_owned()));
+        let back = rig.call(AgentRequest::AwaitHandBack {
+            name: NAME.to_owned(),
+            hold,
+        });
+
+        assert_eq!(owner, Owner::User);
+        assert_eq!(
+            back,
+            Ok(json!(HoldState::HandedBack {
+                note: Some(NAME.to_owned())
+            }))
+        );
     }
 
     #[test]
@@ -1302,6 +1446,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             session: Some(SESSION.to_owned()),
             computer: None,
+            control: None,
             request: exec(HANGING, None),
         };
         let request = rig

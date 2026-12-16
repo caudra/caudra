@@ -30,6 +30,12 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 - `computer.clipboard(name)` reads the clipboard, and `computer.clipboard(name, text)` sets it.
 - `computer.open(name, { view: "desktop" })` shows the desktop to the user, with the same `opened` count as a terminal.
 
+## Share the desktop
+
+- The user can take over the desktop in the web UI at any time. Your next pointer or keyboard call then fails with "the user controls the desktop", and calls you made before they took it fail with "the user took control". Wait for them rather than retrying.
+- `computer.handoff(name, reason)` hands the desktop to the user, for a sign-in, a captcha or a choice only they can make, and waits until they hand it back. It returns the user's `note`. When it returns `{ state: "waiting" }`, call it again to keep waiting.
+- After the user hands the desktop back, take a new screenshot. The old ones no longer work.
+
 ## Ask before you create or remove
 
 - Tell the user in the chat why you need a change before you call `create`, `start`, `stop` or `remove`.

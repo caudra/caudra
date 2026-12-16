@@ -1,0 +1,169 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+import { MonitorIcon } from "lucide-react"
+
+import type { ClientMessage } from "@/browser/schema"
+import { ownerControl, reachingForPage } from "@/browser/take-over"
+import type { DesktopControl, DesktopCursor, DesktopMessage } from "@/computers/desktop"
+import { DESKTOP_LABEL } from "@/computers/text"
+import { signedIn } from "@/lib/api"
+import type { NodeId } from "@/lib/node"
+import { connectViewer, type ConnectionState } from "#web/browser/connection"
+import { Control } from "#web/browser/control"
+import { HoldBar } from "#web/browser/hold"
+import Screencast from "#web/browser/screencast"
+import { ASK_TAKE_OVER_DESKTOP, TakeOverBar } from "#web/browser/take-over"
+import { Notice } from "#web/components/surfaces/notice"
+import { StatusPill } from "#web/components/surfaces/status-pill"
+import { usePageVisible } from "#web/hooks/use-page-visible"
+import { connectDesktop, type DesktopFrame } from "./desktop-client"
+import "#web/browser/browser.css"
+
+const DESKTOP = "desktop"
+const NOUN = "Desktop"
+const CONNECTION: Record<Exclude<ConnectionState, "live">, string> = {
+  connecting: "Connecting…",
+  reconnecting: "Reconnecting…",
+  failed: "Disconnected",
+}
+const OFFLINE: Record<Exclude<ConnectionState, "live">, string> = {
+  connecting: "The desktop is still connecting.",
+  reconnecting: "The desktop is reconnecting.",
+  failed: "The desktop connection failed.",
+}
+
+type Listener = (frame: DesktopFrame) => void
+
+/** The desktop of computer `name` on `node` while the page is visible: who controls it, where the
+ * agent's pointer last landed, and its frames for the one screen that subscribes. */
+function useDesktop(node: NodeId, name: string) {
+  const visible = usePageVisible()
+  const [connection, setConnection] = useState<ConnectionState>("connecting")
+  const [error, setError] = useState<string | null>(null)
+  const [control, setControl] = useState<DesktopControl | null>(null)
+  const [cursor, setCursor] = useState<DesktopCursor | null>(null)
+  const viewer = useRef<{ send: (message: ClientMessage) => void } | null>(null)
+  const listener = useRef<Listener | null>(null)
+  /** Frames that came before the screen subscribed. Each draws over the ones before, so none is dropped. */
+  const waiting = useRef<DesktopFrame[]>([])
+
+  const send = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
+  const subscribe = useCallback((next: Listener) => {
+    listener.current = next
+    for (const frame of waiting.current.splice(0)) next(frame)
+    return () => {
+      if (listener.current === next) listener.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!visible) return
+    const socket = connectViewer<DesktopMessage, DesktopFrame>(
+      (events) => connectDesktop(signedIn(fetch, localStorage), node, name, events),
+      {
+        state: (state, reason) => {
+          if (state !== "live") waiting.current = []
+          setConnection(state)
+          setError(reason ?? null)
+        },
+        frame: (frame) => {
+          if (listener.current) listener.current(frame)
+          else waiting.current.push(frame)
+        },
+        message: (message) => {
+          switch (message.type) {
+            case "control":
+              setControl({ owner: message.owner, hold: message.hold })
+              break
+            case "agentCursor":
+              setCursor({ x: message.x, y: message.y, action: message.action })
+              break
+            case "error":
+              setError(message.message)
+              break
+          }
+        },
+      },
+      undefined,
+      NOUN,
+    )
+    viewer.current = socket
+    return () => {
+      socket.close()
+      viewer.current = null
+    }
+  }, [node, name, visible])
+
+  return { connection, error, control, cursor, send, subscribe }
+}
+
+/** Computer `name`'s desktop, which the user watches, takes over from the agent, and hands back. */
+export function DesktopView({ node, name }: { node: NodeId; name: string }) {
+  const { connection, error, control, cursor, send, subscribe } = useDesktop(node, name)
+  const [reaching] = useState(reachingForPage)
+  const [asked, setAsked] = useState(false)
+  const driven = control?.owner === "agent"
+  useEffect(() => {
+    setAsked(false)
+  }, [driven])
+  const sendToScreen = useCallback(
+    (message: ClientMessage) => {
+      if (driven && reaching(message)) setAsked(true)
+      send(message)
+    },
+    [driven, reaching, send],
+  )
+  const live = connection === "live"
+  const unavailable = live ? null : OFFLINE[connection]
+  const owner = control && ownerControl(control, DESKTOP)
+  return (
+    <section className="browser-panel" aria-label={`${name} desktop`} data-testid="desktop-view">
+      <div className="browser-toolbar">
+        <div className="browser-tools">
+          <span role="status" className="browser-connection">
+            {!live && CONNECTION[connection]}
+          </span>
+          {owner && control && (
+            <Control
+              className="browser-button browser-owner"
+              unavailable={unavailable}
+              aria-label={owner.title}
+              title={owner.title}
+              data-owner={control.owner}
+              data-testid="desktop-owner"
+              onClick={() => send({ type: owner.claim })}
+            >
+              <StatusPill size="sm" tone={driven ? "busy" : "muted"} label={owner.chip} />
+            </Control>
+          )}
+        </div>
+      </div>
+      {error && (
+        <Notice tone="danger" role="alert">
+          {error}
+        </Notice>
+      )}
+      {driven && asked && <TakeOverBar send={send} unavailable={unavailable} dismiss={() => setAsked(false)} ask={ASK_TAKE_OVER_DESKTOP} />}
+      {control?.hold && <HoldBar hold={control.hold} send={send} unavailable={unavailable} held={DESKTOP} />}
+      <div className="browser-viewport flex min-h-0 flex-1 flex-col [&_.browser-canvas]:w-auto [&_.browser-canvas]:max-w-full">
+        {live ? (
+          <Screencast
+            subscribe={subscribe}
+            send={sendToScreen}
+            ack={send}
+            enabled
+            cursor={cursor}
+            selection=""
+            label={DESKTOP_LABEL}
+            touchAsMouse
+            typedAsText
+          />
+        ) : (
+          <div className="browser-empty">
+            <MonitorIcon />
+            <p>{CONNECTION[connection]}</p>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}

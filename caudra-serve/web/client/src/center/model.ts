@@ -63,6 +63,8 @@ export type CenterTab =
   /** An app's UI, at the revision the server runs. */
   | { kind: "app"; app: string }
   | { kind: "terminal"; id: number; node: NodeId }
+  /** The desktop of computer `name` on `node`. */
+  | { kind: "computer"; node: NodeId; name: string }
   | { kind: "browser"; node: NodeId; project: string; page: string; target?: string }
   | { kind: "browser-new"; node: NodeId; project: string; nonce: string; target?: string; incognito?: true }
   /** `language` names the language the user picked for the editor over the one its name suggests. */
@@ -263,6 +265,8 @@ export function tabId(tab: CenterTab): TabId {
       return `app:${tab.app}`
     case "terminal":
       return `terminal:${tab.node}/${tab.id}`
+    case "computer":
+      return `computer:${tab.node}/${encodeURIComponent(tab.name)}`
     case "browser":
       return `browser:${browserProjectKey(tab.node, tab.project)}/${encodeURIComponent(tab.page)}`
     case "browser-new":
@@ -754,6 +758,7 @@ const tabSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("pull-requests"), host: z.string().min(1).optional(), repo: z.string().min(1).optional() }).refine(tab => !tab.repo || !!tab.host),
   z.strictObject({ kind: z.literal("app"), app: z.string().regex(APP_NAME) }),
   z.strictObject({ kind: z.literal("terminal"), id: z.number().int().nonnegative(), node: nodeIdSchema }),
+  z.strictObject({ kind: z.literal("computer"), node: nodeIdSchema, name: z.string().min(1) }),
   z.strictObject({ kind: z.literal("browser"), node: nodeIdSchema, project: z.string().min(1), page: z.string().min(1), target: z.string().min(1).optional() }),
   z.strictObject({ kind: z.literal("browser-new"), node: nodeIdSchema, project: z.string().min(1), nonce: z.string().min(1), target: z.string().min(1).optional(), incognito: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("file"), ...worktreeFields, language: z.string().min(1).optional() }),

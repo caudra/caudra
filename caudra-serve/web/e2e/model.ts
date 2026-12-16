@@ -462,6 +462,12 @@ export const COMPUTER_GREETING = "hello-from-the-agent"
 /** What the agent types into its terminal. A line of `echo` runs unasked, as it does in `shell`, so this asks. */
 export const COMPUTER_TYPED = `printf ${COMPUTER_GREETING}`
 export const COMPUTER_REPLY = "The computer's terminal is open beside the chat."
+export const DESKTOP_PROMPT = "Create a desktop computer and show me its desktop."
+export const DESKTOP_REPLY = "The computer's desktop is open beside the chat."
+export const DESKTOP_CLICK_PROMPT = "Click the computer's desktop."
+export const DESKTOP_CLICK_REPLY = "The click is done."
+/** Where the agent clicks, in the pixels of a screenshot as large as the in-memory desktop. */
+export const DESKTOP_CLICK = { x: 120, y: 80 }
 export const ASK_REGION = {
   question: "Which region should the deploy use?",
   header: "Region",
@@ -775,6 +781,14 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: COMPUTER_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "dev-ubuntu")\nconst { terminal } = await computer.terminal("${COMPUTER_SLOT}")\nawait computer.send(terminal, "${COMPUTER_TYPED}\\r")\nreturn await computer.open("${COMPUTER_SLOT}", { terminal })` } } },
     { text: COMPUTER_REPLY },
+  ] },
+  { prompt: DESKTOP_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `await computer.create("${COMPUTER_SLOT}", "desktop-ubuntu")\nreturn await computer.open("${COMPUTER_SLOT}", { view: "desktop" })` } } },
+    { text: DESKTOP_REPLY },
+  ] },
+  { prompt: DESKTOP_CLICK_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: `const { screenshot_id } = await computer.screenshot("${COMPUTER_SLOT}")\nreturn await computer.click("${COMPUTER_SLOT}", screenshot_id, ${DESKTOP_CLICK.x}, ${DESKTOP_CLICK.y})` } } },
+    { text: DESKTOP_CLICK_REPLY },
   ] },
   { prompt: ASK_ANSWER_PROMPT, turns: [{ tool: { name: "question", arguments: { questions: [ASK_REGION] } } }, { text: ASK_ANSWER_REPLY }] },
   { prompt: ASK_LATER_PROMPT, turns: [

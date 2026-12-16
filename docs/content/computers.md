@@ -44,6 +44,8 @@ On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the
 
 A desktop takes a few seconds to come up after the computer starts. The **Desktop** row of a computer's details says whether it is starting, ready, or failed, and why. Stopping and starting the computer boots a failed desktop again, and so does `caudra computer start` while it runs. That start also checks a ready desktop and boots it again when it no longer answers.
 
+To watch the desktop, open the **Desktop** tab of a computer's details, or choose **Open computer…** in the new-tab menu. The screen updates as the agent works, and a note says where its last click landed. To take the desktop over, click or type on it while nobody uses it, or press **Take over** while the agent does. The agent's clicks and keystrokes then fail, even ones you approved earlier, until you hand the desktop back with the **You** chip above the screen. The agent takes a new screenshot before it acts again. It can also hand the desktop to you with `handoff`, for a sign-in or a choice only you should make. It waits until you press **Hand back** and reads the note you leave.
+
 The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to tell you why before it creates or removes a computer, and that your permissions hold per computer.
 
 ## Permissions

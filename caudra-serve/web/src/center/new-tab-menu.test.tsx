@@ -290,6 +290,18 @@ test("a server that runs computers reads them while the menu is open, and opens 
   expect(openComputerTerminal.mock.calls[0]?.slice(0, 2)).toEqual([SELF_NODE, RUNNING_COMPUTER])
 })
 
+test("a running computer's desktop opens in a tab, and only a computer with a desktop offers one", async () => {
+  const desktop = { ...computer(RUNNING_COMPUTER, "running"), capabilities: { desktop: true, a11y: false, user: "ubuntu" } }
+  const { store } = await menuAt("/", [NO_TERMINALS_NODE], {}, [desktop, computer(STOPPED_COMPUTER, "running")])
+  await act(async () => undefined)
+
+  const places = await openSubmenu("computer-desktop")
+  expect(places.map((place) => place.firstElementChild?.textContent)).toEqual([RUNNING_COMPUTER])
+  await act(async () => places[0]!.click())
+
+  expect(Object.values(store.getState().center.tabs)).toContainEqual({ kind: "computer", node: SELF_NODE, name: RUNNING_COMPUTER })
+})
+
 function computer(name: string, state: Computer["state"]): Computer {
   return {
     name, id: `cmp_${name}`, image: "dev-ubuntu", image_id: "dev-ubuntu", image_digest: null, state, cpus: 2, memory_mib: 4096, disk_gib: 16, network: "public",

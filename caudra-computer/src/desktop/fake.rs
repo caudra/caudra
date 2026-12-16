@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use caudra_storage::id::ComputerId;
+use tokio::sync::Notify;
 
+use super::control::Claim;
 use super::input::Input;
 use super::screen::{Frame, Geometry};
 use super::{Connector, Desktop, DesktopError, DesktopTarget, lock};
@@ -20,6 +22,24 @@ pub struct FakeDesktop {
     geometry: Mutex<Geometry>,
     inputs: Mutex<Vec<Input>>,
     closed: AtomicBool,
+    pause: Mutex<Option<(usize, Arc<Pause>)>>,
+}
+
+/// Where a fake stops mid-batch until the test lets it go on.
+#[derive(Default)]
+pub struct Pause {
+    reached: Notify,
+    resume: Notify,
+}
+
+impl Pause {
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub fn resume(&self) {
+        self.resume.notify_one();
+    }
 }
 
 impl Default for FakeDesktop {
@@ -33,6 +53,7 @@ impl Default for FakeDesktop {
             }),
             inputs: Mutex::default(),
             closed: AtomicBool::default(),
+            pause: Mutex::default(),
         }
     }
 }
@@ -61,6 +82,13 @@ impl FakeDesktop {
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
+
+    /// Stops the batch that records the `inputs`th input until the pause is resumed.
+    pub fn pause_after(&self, inputs: usize) -> Arc<Pause> {
+        let pause = Arc::new(Pause::default());
+        *lock(&self.pause) = Some((inputs, Arc::clone(&pause)));
+        pause
+    }
 }
 
 #[async_trait]
@@ -84,11 +112,36 @@ impl Desktop for FakeDesktop {
         Some(lock(&self.geometry).clone())
     }
 
-    async fn send(&self, inputs: Vec<Input>, aimed: Option<Geometry>) -> Result<(), DesktopError> {
+    async fn picture(&self) -> Option<Frame> {
+        self.frame().await.ok()
+    }
+
+    async fn send(
+        &self,
+        inputs: Vec<Input>,
+        aimed: Option<Geometry>,
+        claim: Option<Claim>,
+    ) -> Result<(), DesktopError> {
         if aimed.is_some_and(|aimed| aimed != *lock(&self.geometry)) {
             return Err(DesktopError::ScreenChanged);
         }
-        lock(&self.inputs).extend(inputs);
+        for input in inputs {
+            if claim.as_ref().is_some_and(Claim::lost) {
+                return Err(DesktopError::TookControl);
+            }
+            let recorded = {
+                let mut recorded = lock(&self.inputs);
+                recorded.push(input);
+                recorded.len()
+            };
+            let pause = lock(&self.pause)
+                .take_if(|(after, _)| *after == recorded)
+                .map(|(_, pause)| pause);
+            if let Some(pause) = pause {
+                pause.reached.notify_one();
+                pause.resume.notified().await;
+            }
+        }
         Ok(())
     }
 

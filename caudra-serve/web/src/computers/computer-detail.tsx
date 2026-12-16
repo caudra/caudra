@@ -1,6 +1,6 @@
-import { useState } from "react"
+import { lazy, Suspense, useState } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
@@ -17,7 +17,7 @@ import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { formatTime } from "@/devices/text"
 import { PageHeader } from "#web/fleet/layout"
-import { COMPUTERS_PATH, useShowTerminalTab } from "./address"
+import { COMPUTERS_PATH, useShowCenterTab } from "./address"
 import { ComputerActions, ComputerStatePill, FailedRead } from "./parts"
 
 export const ALL_COMPUTERS = "All computers"
@@ -33,6 +33,13 @@ export const NO_OUTPUT = "No output yet."
 export const LOADING_LOGS = "Loading logs…"
 export const LOGS_TRUNCATED = "Only the end of the output is shown."
 export const LOADING_COMPUTER = "Loading the computer…"
+export const DESKTOP = "Desktop"
+export const DESKTOP_NOT_RUNNING = "Start the computer to see its desktop."
+export const DESKTOP_STARTING = "The desktop is starting."
+export const OPEN_IN_TAB = "Open in a tab"
+const LOADING_DESKTOP = "Loading the desktop…"
+
+const DesktopView = lazy(() => import("./desktop-view").then((module) => ({ default: module.DesktopView })))
 
 export function closeTerminalLabel(id: number): string {
   return `Close terminal ${id}`
@@ -46,7 +53,7 @@ function TerminalRow({ node, terminal }: { node: NodeId; terminal: TerminalInfo 
   const status = useApp((state) => state.terminalStatus[terminalKey(terminal.id, node)]) ?? NO_STATUS
   const open = useApp((state) => state.openCenterTab)
   const closeTerminal = useApp((state) => state.closeTerminal)
-  const showTab = useShowTerminalTab()
+  const showTab = useShowCenterTab()
   const [failure, setFailure] = useState<string | null>(null)
   const show = () => {
     open({ kind: "terminal", id: terminal.id, node }, { focus: true })
@@ -77,6 +84,31 @@ function TerminalsSection({ node, computer }: { node: NodeId; computer: Computer
   const terminals = useComputerTerminals(node, computer.name)
   if (terminals.length === 0) return <EmptyState compact icon={SquareTerminalIcon}>{isRunning(computer) ? NO_TERMINALS : NOT_RUNNING}</EmptyState>
   return <ul className="flex flex-col gap-2" data-testid="computer-terminals">{terminals.map((terminal) => <TerminalRow key={terminal.id} node={node} terminal={terminal} />)}</ul>
+}
+
+function DesktopSection({ node, computer }: { node: NodeId; computer: Computer }) {
+  const open = useApp((state) => state.openCenterTab)
+  const showTab = useShowCenterTab()
+  if (!isRunning(computer)) return <EmptyState compact icon={MonitorIcon}>{DESKTOP_NOT_RUNNING}</EmptyState>
+  if (computer.desktop?.state === "starting") return <EmptyState compact icon={MonitorIcon}>{DESKTOP_STARTING}</EmptyState>
+  if (computer.desktop?.state === "failed") return <Notice tone="danger" role="alert">{desktopText(computer)}</Notice>
+  const openTab = () => {
+    open({ kind: "computer", node, name: computer.name }, { focus: true })
+    showTab()
+  }
+  return (
+    <div className="flex flex-col gap-2">
+      <Button size="sm" variant="outline" className="self-end pointer-coarse:min-h-11" onClick={openTab} data-testid="computer-desktop-open">
+        <PanelTopIcon aria-hidden />
+        {OPEN_IN_TAB}
+      </Button>
+      <div className="flex h-[70vh] min-h-64 flex-col overflow-hidden rounded-lg border">
+        <Suspense fallback={<p role="status" className="p-3 text-sm text-muted-foreground">{LOADING_DESKTOP}</p>}>
+          <DesktopView node={node} name={computer.name} />
+        </Suspense>
+      </div>
+    </div>
+  )
 }
 
 function LogsSection({ node, name }: { node: NodeId; name: string }) {
@@ -122,7 +154,8 @@ function DetailsSection({ computer, images }: { computer: Computer; images: Comp
   )
 }
 
-/** Computer `name` on `node`: its state and actions, its terminals, the end of its logs, and what it was created with. */
+/** Computer `name` on `node`: its state and actions, its terminals, its desktop when it has one, the end of its logs, and
+ * what it was created with. */
 export function ComputerDetailPage({ node, name }: { node: NodeId; name: string }) {
   const { listing, error, images } = useNodeComputers(node)
   const refresh = useApp((state) => state.refreshComputers)
@@ -145,10 +178,12 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
           <Tabs defaultValue="terminals">
             <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
               <TabsTrigger value="terminals">{TERMINALS}</TabsTrigger>
+              {computer.capabilities.desktop && <TabsTrigger value="desktop">{DESKTOP}</TabsTrigger>}
               <TabsTrigger value="logs">{LOGS}</TabsTrigger>
               <TabsTrigger value="details">{DETAILS}</TabsTrigger>
             </TabsList>
             <TabsContent value="terminals" className="pt-2"><TerminalsSection node={node} computer={computer} /></TabsContent>
+            {computer.capabilities.desktop && <TabsContent value="desktop" className="pt-2"><DesktopSection node={node} computer={computer} /></TabsContent>}
             <TabsContent value="logs" className="pt-2"><LogsSection node={node} name={computer.name} /></TabsContent>
             <TabsContent value="details" className="pt-2"><DetailsSection computer={computer} images={images} /></TabsContent>
           </Tabs>

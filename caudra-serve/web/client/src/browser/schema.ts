@@ -30,6 +30,17 @@ export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up",
 /** What an approval does: an op on the page, or `reveal`, which shows the agent one request's
  * secrets: `ApprovalOp` in `caudra-browser/src/wire.rs`. */
 export const approvalOpSchema = z.union([opSchema, z.literal("reveal")])
+/** The user took a tab or a desktop from a session that waits for the hand-back: `TabHold` in
+ * `caudra-browser/src/wire.rs`. `title` is the session's, when the server knows it, and `since` is
+ * in Unix epoch milliseconds. */
+export const holdSchema = z.strictObject({
+  session: z.string(), title: z.string().nullable(), reason: z.string().nullable(), since: natural,
+})
+/** How a viewer's frames keep up: `ServerMessage::Stats` in `caudra-browser/src/wire.rs`. */
+export const statsMessageSchema = z.strictObject({
+  type: z.literal("stats"), produced: natural, sent: natural, acked: natural, bytes: natural,
+  rttMs: z.number(), level: natural, quality: natural, scale: z.number(),
+})
 
 export const tabSchema = z.strictObject({
   id: z.string(),
@@ -50,11 +61,7 @@ export const tabSchema = z.strictObject({
   }).nullable(),
   /** Requests the profile's filter lists stopped since the tab's page loaded. */
   blocked: natural,
-  /** The user took the tab from a session that waits for the hand-back: `TabHold` in `caudra-browser/src/wire.rs`.
-   * `title` is the session's, when the server knows it, and `since` is in Unix epoch milliseconds. */
-  hold: z.strictObject({
-    session: z.string(), title: z.string().nullable(), reason: z.string().nullable(), since: natural,
-  }).nullable(),
+  hold: holdSchema.nullable(),
   /** An op the agent asked the user to approve, which runs only once they do: `TabApproval` in
    * `caudra-browser/src/wire.rs`. `rect` is where the element was, `[x, y, width, height]` in CSS
    * pixels of the viewport, `value` is `null` for a sensitive field, and `clipped` says it stops
@@ -214,10 +221,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
     top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
   }),
   z.strictObject({ type: z.literal("needSwitch"), id: z.string().nullable() }),
-  z.strictObject({
-    type: z.literal("stats"), produced: natural, sent: natural, acked: natural, bytes: natural,
-    rttMs: z.number(), level: natural, quality: natural, scale: z.number(),
-  }),
+  statsMessageSchema,
   z.strictObject({ type: z.literal("grab"), payload: z.unknown().nullable(), error: z.string().nullable() }),
   z.strictObject({
     type: z.literal("screenshot"), tab: z.string(), area: shotAreaSchema, shot: shotSchema.nullable(),

@@ -25,7 +25,7 @@ caudra-config = { workspace = true }
 caudra-storage = { workspace = true }
 clap = { workspace = true }
 getrandom = { workspace = true }
-image = { workspace = true }
+image = { workspace = true, features = ["jpeg"] }
 libc = { workspace = true }
 microsandbox = { workspace = true }
 microsandbox-filesystem = { workspace = true }

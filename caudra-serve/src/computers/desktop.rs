@@ -8,10 +8,11 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AgentRequest, ClipboardReply, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
+    AgentRequest, ClipboardReply, HoldState, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::input::{self, Button};
+use caudra_computer::desktop::control::{AgentCursor, HoldEnd};
+use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::{DesktopTarget, keys};
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
@@ -32,13 +33,22 @@ const DISPLAY_VAR: &str = "DISPLAY";
 const XAUTHORITY_VAR: &str = "XAUTHORITY";
 const XAUTHORITY_FILE: &str = ".Xauthority";
 const DOUBLE: u8 = 2;
+/// How long one `await_hand_back` call waits before answering that the hold still waits.
+const HAND_BACK_SLICE: Duration = Duration::from_secs(30);
+const CLICK: &str = "click";
+const DOUBLE_CLICK: &str = "doubleClick";
+const MOVE: &str = "move";
+const DRAG: &str = "drag";
+const SCROLL: &str = "scroll";
 pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
 
-/// Answers one of the desktop calls.
+/// Answers one of the desktop calls, whose input the user taking the desktop since `control`
+/// refuses.
 pub(super) async fn answer(
     service: &ComputerService,
     request: AgentRequest,
     expected: Option<ComputerId>,
+    control: Option<u64>,
 ) -> Result<Value, ComputerRefusal> {
     let name = match request.computer() {
         Some(name) => name.to_owned(),
@@ -53,7 +63,14 @@ pub(super) async fn answer(
         aimed = Some(aim.geometry().clone());
         Ok::<_, ComputerRefusal>(aim)
     };
-    let inputs = match request {
+    let pointed = |point: Point, action: &'static str| {
+        Some(AgentCursor {
+            x: point.0,
+            y: point.1,
+            action,
+        })
+    };
+    let (inputs, cursor) = match request {
         AgentRequest::Screenshot { max_dimension, .. } => {
             let shot = desktops.screenshot(&target, max_dimension).await?;
             return Ok(json!(ScreenshotReply {
@@ -87,20 +104,35 @@ pub(super) async fn answer(
             screenshot_id,
             button,
             ..
-        } => input::click(aim(&screenshot_id)?.point(x, y)?, button_of(button), 1),
+        } => {
+            let point = aim(&screenshot_id)?.point(x, y)?;
+            (
+                input::click(point, button_of(button), 1),
+                pointed(point, CLICK),
+            )
+        }
         AgentRequest::DoubleClick {
             x,
             y,
             screenshot_id,
             button,
             ..
-        } => input::click(aim(&screenshot_id)?.point(x, y)?, button_of(button), DOUBLE),
+        } => {
+            let point = aim(&screenshot_id)?.point(x, y)?;
+            (
+                input::click(point, button_of(button), DOUBLE),
+                pointed(point, DOUBLE_CLICK),
+            )
+        }
         AgentRequest::Move {
             x,
             y,
             screenshot_id,
             ..
-        } => input::moved(aim(&screenshot_id)?.point(x, y)?),
+        } => {
+            let point = aim(&screenshot_id)?.point(x, y)?;
+            (input::moved(point), pointed(point, MOVE))
+        }
         AgentRequest::Drag {
             x,
             y,
@@ -111,7 +143,11 @@ pub(super) async fn answer(
             ..
         } => {
             let aim = aim(&screenshot_id)?;
-            input::drag(aim.point(x, y)?, aim.point(to_x, to_y)?, button_of(button))
+            let to = aim.point(to_x, to_y)?;
+            (
+                input::drag(aim.point(x, y)?, to, button_of(button)),
+                pointed(to, DRAG),
+            )
         }
         AgentRequest::Scroll {
             x,
@@ -120,14 +156,65 @@ pub(super) async fn answer(
             dx,
             dy,
             ..
-        } => input::scroll(aim(&screenshot_id)?.point(x, y)?, dx, dy),
-        AgentRequest::Type { text, .. } => keys::typed(&text).map_err(desktop_error)?,
-        AgentRequest::Key { keys: pressed, .. } => keys::combos(&pressed).map_err(desktop_error)?,
+        } => {
+            let point = aim(&screenshot_id)?.point(x, y)?;
+            (input::scroll(point, dx, dy), pointed(point, SCROLL))
+        }
+        AgentRequest::Type { text, .. } => (keys::typed(&text).map_err(desktop_error)?, None),
+        AgentRequest::Key { keys: pressed, .. } => {
+            (keys::combos(&pressed).map_err(desktop_error)?, None)
+        }
         other => return Err(not_a_desktop_call(&other)),
     };
     let sent = inputs.len();
-    desktops.send(&target, inputs, aimed).await?;
+    desktops.send(&target, inputs, aimed, control).await?;
+    if let Some(cursor) = cursor {
+        desktops.controls().point(target.computer, cursor);
+    }
     Ok(json!({ "sent": sent }))
+}
+
+/// Answers the calls that hand the desktop to the user and wait for it back. `session` is the
+/// one that waits.
+pub(super) async fn hold(
+    service: &ComputerService,
+    request: AgentRequest,
+    expected: Option<ComputerId>,
+    session: Option<String>,
+) -> Result<Value, ComputerRefusal> {
+    let name = match request.computer() {
+        Some(name) => name.to_owned(),
+        None => return Err(not_a_desktop_call(&request)),
+    };
+    let computer = service
+        .computers()
+        .await?
+        .desktop(&name, expected.as_ref())
+        .await?
+        .computer;
+    let controls = service.desktops().controls();
+    let state = match request {
+        AgentRequest::Handoff { reason, .. } => HoldState::Waiting {
+            hold: controls.handoff(computer, &session.unwrap_or_default(), reason),
+        },
+        AgentRequest::AwaitHandBack { hold, .. } => {
+            match controls
+                .await_hand_back(computer, hold, HAND_BACK_SLICE)
+                .await
+            {
+                None => HoldState::Waiting { hold },
+                Some(HoldEnd::HandedBack(note)) => HoldState::HandedBack { note },
+                Some(HoldEnd::Stopped) => HoldState::Stopped,
+                Some(HoldEnd::Closed) => HoldState::Closed,
+            }
+        }
+        AgentRequest::ForgetWait { hold, .. } => {
+            controls.forget_wait(computer, hold);
+            HoldState::Stopped
+        }
+        other => return Err(not_a_desktop_call(&other)),
+    };
+    Ok(json!(state))
 }
 
 fn button_of(button: PointerButton) -> Button {

@@ -95,6 +95,15 @@ export function agentTerminalOpener(get: () => TerminalOpenerState): (terminal: 
   }
 }
 
+/** Shows the desktop of computer `computer` of the server's own node, which a session's agent asked for: in front only
+ * while that session's chat is the tab the person looks at. */
+export function agentDesktopOpener(get: () => Pick<AppState, "center" | "openCenterTab">): (computer: string, sessionId: string) => void {
+  return (computer, sessionId) => {
+    const state = get()
+    state.openCenterTab({ kind: "computer", node: SELF_NODE, name: computer }, { focus: activeTab(state.center) === chatTabId(sessionId) })
+  }
+}
+
 export function createComputersSlice(fetch: Fetch, storage: TokenStorage): StateCreator<AppState, [], [], ComputersState> {
   return (set, get) => {
     const api = (node: NodeId) => computersApi(fetch, storage, node)

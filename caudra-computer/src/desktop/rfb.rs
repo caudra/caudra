@@ -6,6 +6,7 @@
 //! over reconnects. Each connection is a new epoch, unique in the process: nothing drawn in an
 //! earlier one is shown, and no input aimed at it is sent.
 
+use std::future::pending;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -28,6 +29,7 @@ use vnc::{
 use zeroize::Zeroizing;
 
 use super::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND, PixelBudget};
+use super::control::Claim;
 use super::input::Input;
 use super::listener::{self, Holder};
 use super::screen::{Frame, Geometry, Rect, Screen};
@@ -93,6 +95,8 @@ struct Inputs {
     inputs: Vec<Input>,
     /// The screen the inputs' coordinates point into, which must still be the one shown.
     aimed: Option<Geometry>,
+    /// The agent's claim, which the user taking over loses mid-batch.
+    claim: Option<Claim>,
     deadline: Instant,
     reply: oneshot::Sender<Result<(), DesktopError>>,
 }
@@ -314,7 +318,19 @@ impl Desktop for RfbDesktop {
         self.shared.status.borrow().shown().cloned()
     }
 
-    async fn send(&self, inputs: Vec<Input>, aimed: Option<Geometry>) -> Result<(), DesktopError> {
+    async fn picture(&self) -> Option<Frame> {
+        let _ = self.commands.try_send(Command::Refresh);
+        let (reply, answer) = oneshot::channel();
+        self.commands.try_send(Command::Snapshot(reply)).ok()?;
+        timeout(SNAPSHOT_WAIT, answer).await.ok()?.ok().flatten()
+    }
+
+    async fn send(
+        &self,
+        inputs: Vec<Input>,
+        aimed: Option<Geometry>,
+        claim: Option<Claim>,
+    ) -> Result<(), DesktopError> {
         if matches!(
             self.shared.status.borrow().link,
             Link::Failed(_) | Link::Closed
@@ -326,6 +342,7 @@ impl Desktop for RfbDesktop {
         let command = Command::Inputs(Inputs {
             inputs,
             aimed,
+            claim,
             deadline,
             reply,
         });
@@ -654,8 +671,9 @@ impl Session<'_> {
             .ok_or_else(|| DesktopError::Malformed(DREW_BEFORE_SIZE.to_owned()))
     }
 
-    /// Carries out `command`. Inputs whose caller left, whose deadline passed, or whose screen is
-    /// no longer the one shown are dropped unsent. Some when the session ended for it.
+    /// Carries out `command`. Inputs whose caller left, whose deadline passed, whose claim the
+    /// user took, or whose screen is no longer the one shown are dropped unsent. Some when the
+    /// session ended for it.
     async fn obey(&mut self, command: Command) -> Result<Option<Ended>, DesktopError> {
         let job = match command {
             Command::Refresh => {
@@ -672,6 +690,10 @@ impl Session<'_> {
         if job.reply.is_closed() || Instant::now() >= job.deadline {
             return Ok(None);
         }
+        if job.claim.as_ref().is_some_and(Claim::lost) {
+            let _ = job.reply.send(Err(DesktopError::TookControl));
+            return Ok(None);
+        }
         let shown = self.shared.status.borrow().shown().cloned();
         if job.aimed.is_some() && job.aimed != shown {
             let _ = job.reply.send(Err(DesktopError::ScreenChanged));
@@ -680,18 +702,24 @@ impl Session<'_> {
         self.send_inputs(job).await
     }
 
-    /// Queues each input, checking between them that its caller is still there and its deadline
-    /// has not passed, then waits until vnc-rs's connection loop wrote them all into the socket.
-    /// That confirms the host's kernel took the bytes, not that the guest read them. A batch cut
-    /// short resets the connection, which drops what was already queued.
+    /// Queues each input, checking between them that its caller is still there, its deadline has
+    /// not passed and the user did not take over, then waits until vnc-rs's connection loop wrote
+    /// them all into the socket. That confirms the host's kernel took the bytes, not that the
+    /// guest read them. A batch cut short resets the connection, which drops what was already
+    /// queued.
     async fn send_inputs(&mut self, job: Inputs) -> Result<Option<Ended>, DesktopError> {
         let Inputs {
             inputs,
+            mut claim,
             deadline,
             reply,
             ..
         } = job;
         for (index, input) in inputs.into_iter().enumerate() {
+            if index > 0 && claim.as_ref().is_some_and(Claim::lost) {
+                let _ = reply.send(Err(DesktopError::TookControl));
+                return Ok(Some(Ended::Reset));
+            }
             if index > 0 && (reply.is_closed() || Instant::now() >= deadline) {
                 let _ = reply.send(Err(DesktopError::Expired(INPUT_DEADLINE)));
                 return Ok(Some(Ended::Reset));
@@ -703,7 +731,20 @@ impl Session<'_> {
             }
         }
         let write_by = Instant::now() + WRITE_DEADLINE;
-        match timeout_at(write_by.min(deadline), self.delivered()).await {
+        let taken = async {
+            match claim.as_mut() {
+                Some(claim) => claim.taken().await,
+                None => pending().await,
+            }
+        };
+        let delivered = tokio::select! {
+            delivered = timeout_at(write_by.min(deadline), self.delivered()) => delivered,
+            () = taken => {
+                let _ = reply.send(Err(DesktopError::TookControl));
+                return Ok(Some(Ended::Reset));
+            }
+        };
+        match delivered {
             Ok(Ok(())) => {
                 let _ = reply.send(Ok(()));
                 Ok(None)
@@ -884,6 +925,7 @@ mod tests {
         Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
     };
     use crate::desktop::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND};
+    use crate::desktop::control::{Claim, Controls};
     use crate::desktop::input::Input;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, MAX_PIXELS};
     use crate::desktop::{Desktop, DesktopError, DesktopTarget};
@@ -1117,12 +1159,14 @@ mod tests {
         running: &Running,
         inputs: Vec<Input>,
         aimed: Option<Geometry>,
+        claim: Option<Claim>,
         deadline: Instant,
     ) -> oneshot::Receiver<Result<(), DesktopError>> {
         let (reply, answer) = oneshot::channel();
         let command = Command::Inputs(Inputs {
             inputs,
             aimed,
+            claim,
             deadline,
             reply,
         });
@@ -1214,7 +1258,7 @@ mod tests {
             },
         ];
         let aimed = Some(shown(&running.shared));
-        let answer = send(&running, inputs, aimed, Instant::now() + WAIT).await;
+        let answer = send(&running, inputs, aimed, None, Instant::now() + WAIT).await;
         timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
         let received = received_until(&mut guest, &pointer).await;
 
@@ -1233,6 +1277,7 @@ mod tests {
             &running,
             vec![key(KEYSYM_A)],
             Some(resized),
+            None,
             Instant::now() + WAIT,
         )
         .await;
@@ -1247,12 +1292,53 @@ mod tests {
     async fn inputs_past_their_deadline_are_dropped_unsent() {
         let (mut guest, running) = drawn().await;
 
-        let expired = send(&running, vec![key(KEYSYM_A)], None, Instant::now()).await;
-        let answer = send(&running, vec![key(KEYSYM_B)], None, Instant::now() + WAIT).await;
+        let expired = send(&running, vec![key(KEYSYM_A)], None, None, Instant::now()).await;
+        let answer = send(
+            &running,
+            vec![key(KEYSYM_B)],
+            None,
+            None,
+            Instant::now() + WAIT,
+        )
+        .await;
         timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
         let received = received_until(&mut guest, &key_event(KEYSYM_B)).await;
 
         assert!(timeout(WAIT, expired).await.unwrap().is_err());
+        assert!(!contains(&received, &key_event(KEYSYM_A)));
+    }
+
+    #[tokio::test]
+    async fn a_queued_batch_whose_claim_the_user_took_is_dropped_unsent() {
+        let (mut guest, running) = drawn().await;
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        controls.take_over(computer);
+
+        let taken = send(
+            &running,
+            vec![key(KEYSYM_A)],
+            None,
+            Some(claim),
+            Instant::now() + WAIT,
+        )
+        .await;
+        let answer = send(
+            &running,
+            vec![key(KEYSYM_B)],
+            None,
+            None,
+            Instant::now() + WAIT,
+        )
+        .await;
+        timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
+        let received = received_until(&mut guest, &key_event(KEYSYM_B)).await;
+
+        assert!(matches!(
+            timeout(WAIT, taken).await.unwrap().unwrap(),
+            Err(DesktopError::TookControl)
+        ));
         assert!(!contains(&received, &key_event(KEYSYM_A)));
     }
 
@@ -1476,7 +1562,7 @@ mod tests {
             readiness: None,
         });
 
-        let sent = timeout(INPUT_DEADLINE / 2, desktop.send(Vec::new(), None)).await;
+        let sent = timeout(INPUT_DEADLINE / 2, desktop.send(Vec::new(), None, None)).await;
 
         assert!(matches!(sent, Ok(Err(DesktopError::Unreachable(_)))));
     }

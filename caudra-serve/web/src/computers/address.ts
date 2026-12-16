@@ -24,9 +24,9 @@ export function useNewComputer(): () => void {
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
 }
 
-/** Leaves a server page for the workspace to show a terminal tab, in the center panel on a phone, whose workspace may
- * have been showing another. */
-export function useShowTerminalTab(): () => void {
+/** Leaves a server page for the workspace to show a terminal or desktop tab, in the center panel on a phone, whose
+ * workspace may have been showing another. */
+export function useShowCenterTab(): () => void {
   const router = useRouter({ warn: false }) as AppRouter | undefined
   const leave = useLeaveFleet()
   const showPanel = useShowPanel()
@@ -38,11 +38,11 @@ export function useShowTerminalTab(): () => void {
   }
 }
 
-/** Opens a terminal in computer `name` in a focused tab, shown as [`useShowTerminalTab`] shows it, and answers why
+/** Opens a terminal in computer `name` in a focused tab, shown as [`useShowCenterTab`] shows it, and answers why
  * it did not open. */
 export function useOpenComputerTerminal(): (node: NodeId, name: string, group?: GroupId) => Promise<string | null> {
   const open = useApp((state) => state.openComputerTerminal)
-  const show = useShowTerminalTab()
+  const show = useShowCenterTab()
   return async (node, name, group) => {
     const opened = await open(node, name, group)
     if (isComputerRefusal(opened)) return opened.error

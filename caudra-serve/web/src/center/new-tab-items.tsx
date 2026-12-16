@@ -1,5 +1,5 @@
 import { useContext, type ReactNode } from "react"
-import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, MonitorPlayIcon, SquareTerminalIcon } from "lucide-react"
+import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, MonitorPlayIcon, ScreenShareIcon, SquareTerminalIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
@@ -31,6 +31,8 @@ export const COMPUTERS_SECTION = "Computers"
 export const NEW_COMPUTER_ITEM = "New computer…"
 export const COMPUTER_TERMINAL = "Open computer terminal…"
 export const NO_RUNNING_COMPUTERS = "No computer is running."
+export const COMPUTER_DESKTOP = "Open computer…"
+export const NO_RUNNING_DESKTOPS = "No computer with a desktop is running."
 const TERMINAL = "Terminal"
 const BROWSER_TAB = "Browser tab"
 
@@ -47,7 +49,7 @@ export interface OpenPlace {
 /** What a New menu offers: a tab it opens at once, or `places` to pick from
  * first, each greyed out with the reason its machine refuses when `refuses`. */
 export interface NewTabItem {
-  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | "new-computer" | "computer-terminal" | (typeof NEW_FILE_IDS)[NewFileKind]
+  id: "new-chat" | "new-file" | "new-terminal" | "new-browser-tab" | "new-computer" | "computer-desktop" | "computer-terminal" | (typeof NEW_FILE_IDS)[NewFileKind]
   label: string
   /** The shorter name Home's buttons show. */
   short: string
@@ -225,12 +227,14 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
   ]
 }
 
-/** New computer, and a terminal in one of the server's running computers, once the server listed its computers,
+/** New computer, and the desktop of or a terminal in one of the server's running computers, once the server listed its computers,
  * which it does only where it runs them. They are read while the menu `shown`. */
 function useComputerItems(group: GroupId, opened: () => void, shown: boolean): NewTabItem[] | null {
   useWatchComputers(SELF_NODE, shown)
   const listed = useApp((state) => nodeComputers(state, SELF_NODE).listing !== null)
   const running = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter(isRunning).map((computer) => computer.name)))
+  const desktops = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter((computer) => isRunning(computer) && computer.capabilities.desktop).map((computer) => computer.name)))
+  const openTab = useApp((state) => state.openCenterTab)
   const online = useApp((state) => state.connection === "online")
   const newComputer = useNewComputer()
   const openTerminal = useOpenComputerTerminal()
@@ -247,6 +251,24 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
         opened()
         newComputer()
       },
+    },
+    {
+      id: "computer-desktop",
+      label: COMPUTER_DESKTOP,
+      short: COMPUTER_DESKTOP,
+      icon: <ScreenShareIcon />,
+      disabled: !online,
+      note: null,
+      empty: NO_RUNNING_DESKTOPS,
+      places: desktops.map((name) => ({
+        key: name,
+        label: name,
+        node: SELF_NODE,
+        open: () => {
+          opened()
+          openTab({ kind: "computer", node: SELF_NODE, name }, { group, focus: true })
+        },
+      })),
     },
     {
       id: "computer-terminal",

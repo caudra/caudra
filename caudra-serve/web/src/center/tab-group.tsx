@@ -199,7 +199,7 @@ export function useTabFace(tab: CenterTab): TabFace {
   const terminal = useApp((state) =>
     tab.kind === "terminal" ? state.terminals.find((listed) => listed.id === tab.id && nodeOf(listed) === tab.node) : undefined
   )
-  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" ? machineLabel(state, tab.node) : null))
+  const machine = useApp((state) => (tab.kind === "terminal" || tab.kind === "chat" || tab.kind === "computer" ? machineLabel(state, tab.node) : null))
   const chatTitle = useApp((state) =>
     tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
   )
@@ -285,6 +285,14 @@ export function useTabFace(tab: CenterTab): TabFace {
           </>
         ),
         data: { "data-testid": "terminal-tab", "data-exited": terminal?.exited ?? false, "data-node": tab.node, "data-computer": terminal?.computer },
+      }
+    case "computer":
+      return {
+        icon: <MonitorIcon aria-hidden />,
+        label: tab.name,
+        extra: machine !== null && <span className="max-w-24 truncate text-xs text-muted-foreground">{machine}</span>,
+        data: { "data-testid": "computer-tab", "data-node": tab.node },
+        place: [machine],
       }
     case "browser":
       return {

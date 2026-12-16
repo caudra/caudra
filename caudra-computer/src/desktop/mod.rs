@@ -2,6 +2,7 @@
 //! takes the screenshots agents point into and sends their pointer and keyboard input.
 
 pub mod budget;
+pub mod control;
 #[cfg(debug_assertions)]
 pub mod fake;
 pub mod input;
@@ -11,6 +12,7 @@ pub mod rfb;
 pub mod screen;
 pub mod secret;
 pub mod shots;
+pub mod stream;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,6 +25,7 @@ use caudra_storage::id::ComputerId;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
+use self::control::{Claim, Controls, Refusal};
 use self::input::Input;
 use self::keys::KeyError;
 use self::rfb::RfbDesktop;
@@ -62,10 +65,27 @@ pub enum DesktopError {
         "another user's process listens on the desktop's port {0}, so Caudra does not connect to it"
     )]
     Squatted(u16),
+    #[error(
+        "the user took control of the desktop since this call was checked or its screenshot taken, so no input was sent. Take a new screenshot once they hand it back."
+    )]
+    TookControl,
+    #[error(
+        "the user controls the desktop, so no input was sent. Ask for it with handoff, which waits until they hand it back."
+    )]
+    UserHolds,
     #[error(transparent)]
     Shot(#[from] ShotError),
     #[error(transparent)]
     Key(#[from] KeyError),
+}
+
+impl From<Refusal> for DesktopError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::TookControl => Self::TookControl,
+            Refusal::UserHolds => Self::UserHolds,
+        }
+    }
 }
 
 /// Where a running computer's desktop listens and the file holding its password.
@@ -97,9 +117,16 @@ pub trait Desktop: Send + Sync {
     async fn frame(&self) -> Result<Frame, DesktopError>;
     /// The screen shown now, when the guest drew on it since the session connected.
     fn geometry(&self) -> Option<Geometry>;
+    /// The screen drawn so far, without waiting for it to settle. None while not connected.
+    async fn picture(&self) -> Option<Frame>;
     /// Sends `inputs`, refused when the screen shown is no longer `aimed`, the one their
-    /// coordinates point into.
-    async fn send(&self, inputs: Vec<Input>, aimed: Option<Geometry>) -> Result<(), DesktopError>;
+    /// coordinates point into, and cut short the moment the agent's `claim` is lost.
+    async fn send(
+        &self,
+        inputs: Vec<Input>,
+        aimed: Option<Geometry>,
+        claim: Option<Claim>,
+    ) -> Result<(), DesktopError>;
     /// Ends the session at once, whoever still holds it.
     fn close(&self);
 }
@@ -123,6 +150,7 @@ pub struct Desktops {
     sessions: Mutex<HashMap<ComputerId, Session>>,
     shots: Mutex<Shots>,
     encodes: Arc<Semaphore>,
+    controls: Controls,
 }
 
 impl Desktops {
@@ -132,7 +160,12 @@ impl Desktops {
             sessions: Mutex::default(),
             shots: Mutex::default(),
             encodes: Arc::new(Semaphore::new(CONCURRENT_ENCODES)),
+            controls: Controls::default(),
         }
+    }
+
+    pub fn controls(&self) -> &Controls {
+        &self.controls
     }
 
     /// Desktops reached over VNC on the host's loopback.
@@ -183,12 +216,13 @@ impl Desktops {
         }
     }
 
-    /// Closes `computer`'s session and forgets its screenshots.
+    /// Closes `computer`'s session, forgets its screenshots and frees its control.
     pub fn close(&self, computer: ComputerId) {
         let mut sessions = lock(&self.sessions);
         let closed = sessions.remove(&computer);
         lock(&self.shots).forget(computer);
         drop(sessions);
+        self.controls.close(computer);
         if let Some((_, closed)) = closed {
             closed.close();
         }
@@ -202,6 +236,7 @@ impl Desktops {
     ) -> Result<Screenshot, DesktopError> {
         let max = shots::max_dimension(max_dimension)?;
         let session = self.session(target);
+        let control = self.controls.generation(target.computer);
         let encoding = Arc::clone(&self.encodes)
             .acquire_owned()
             .await
@@ -224,8 +259,8 @@ impl Desktops {
         let id = lock(&self.shots).record(
             target.computer,
             geometry,
-            encoded.width,
-            encoded.height,
+            (encoded.width, encoded.height),
+            control,
             Instant::now(),
         );
         drop(sessions);
@@ -237,24 +272,46 @@ impl Desktops {
         })
     }
 
-    /// Screenshot `id` to point into, while the screen shown is still the one it shows.
+    /// Screenshot `id` to point into, while the screen shown is still the one it shows and the
+    /// user has not taken the desktop since.
     pub fn aim(&self, target: &DesktopTarget, id: &str) -> Result<Aim, DesktopError> {
         let shown = self.open(target).and_then(|session| session.geometry());
-        Ok(lock(&self.shots).aim(target.computer, id, shown.as_ref(), Instant::now())?)
+        let aim = lock(&self.shots).aim(target.computer, id, shown.as_ref(), Instant::now())?;
+        if aim.control() != self.controls.generation(target.computer) {
+            return Err(DesktopError::TookControl);
+        }
+        Ok(aim)
     }
 
-    /// Sends `inputs`, refused when the screen shown is no longer `aimed`, and when no session is
-    /// open to send them through.
+    /// Sends the agent's `inputs`, refused when the screen shown is no longer `aimed`, when the
+    /// user holds the desktop or took it since `ticket`, and when no session is open to send them
+    /// through.
     pub async fn send(
         &self,
         target: &DesktopTarget,
         inputs: Vec<Input>,
         aimed: Option<Geometry>,
+        ticket: Option<u64>,
     ) -> Result<(), DesktopError> {
-        self.open(target)
-            .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?
-            .send(inputs, aimed)
-            .await
+        let desktop = self
+            .open(target)
+            .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
+        let claim = self.controls.claim(target.computer, ticket)?;
+        desktop.send(inputs, aimed, Some(claim)).await
+    }
+
+    /// Sends the user's `inputs` from the viewer, which [`Controls::user_input`] let through.
+    pub async fn send_user(
+        &self,
+        target: &DesktopTarget,
+        inputs: Vec<Input>,
+    ) -> Result<(), DesktopError> {
+        self.session(target).send(inputs, None, None).await
+    }
+
+    /// The screen as drawn now, opening the session when none is.
+    pub async fn picture(&self, target: &DesktopTarget) -> Option<Frame> {
+        self.session(target).picture().await
     }
 
     /// The screen's size, waiting for the desktop to show it.
@@ -276,9 +333,11 @@ mod tests {
 
     use caudra_config::computers::screenshot_id;
     use caudra_storage::id::ComputerId;
+    use test_case::test_case;
 
     use super::fake::FakeDesktop;
-    use super::input::Input;
+    use super::input::{self, Button, Input};
+    use super::keys;
     use super::shots::ShotError;
     use super::{Desktop, DesktopError, DesktopTarget, Desktops, NO_SESSION, lock};
 
@@ -286,6 +345,10 @@ mod tests {
     const GUEST_PORT: u16 = 5901;
     const PASSWORD_FILE: &str = "/nonexistent/password";
     const KEYSYM: u32 = 0x61;
+    const FROM: (u16, u16) = (10, 10);
+    const TO: (u16, u16) = (200, 120);
+    const TYPED: &str = "hello world";
+    const FIRST_INPUTS: usize = 2;
 
     /// Desktops whose every session is a new fake, kept in the order they opened.
     fn desktops() -> (Desktops, Arc<Mutex<Vec<Arc<FakeDesktop>>>>) {
@@ -351,6 +414,7 @@ mod tests {
                     down: true,
                 }],
                 None,
+                None,
             )
             .await;
 
@@ -360,5 +424,95 @@ mod tests {
             DesktopError::Unreachable(NO_SESSION.to_owned()).to_string()
         );
         assert!(lock(&opened).is_empty());
+    }
+
+    /// Desktops with a session open on one fake.
+    fn opened() -> (Desktops, DesktopTarget, Arc<FakeDesktop>) {
+        let (desktops, opened) = desktops();
+        let target = target();
+        desktops.session(&target);
+        let fake = Arc::clone(&lock(&opened)[0]);
+        (desktops, target, fake)
+    }
+
+    #[tokio::test]
+    async fn a_takeover_during_an_approval_wait_refuses_the_approved_input() {
+        let (desktops, target, fake) = opened();
+        let ticket = desktops.controls().generation(target.computer);
+
+        desktops.controls().take_over(target.computer);
+        desktops.controls().hand_back(target.computer, None);
+        let sent = desktops
+            .send(
+                &target,
+                input::click(FROM, Button::Left, 1),
+                None,
+                Some(ticket),
+            )
+            .await;
+
+        assert!(matches!(sent, Err(DesktopError::TookControl)));
+        assert!(fake.inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_takeover_refuses_the_screenshots_taken_before_it() {
+        let (desktops, target, _fake) = opened();
+        let shot = desktops.screenshot(&target, None).await.unwrap();
+
+        desktops.controls().take_over(target.computer);
+        desktops.controls().hand_back(target.computer, None);
+
+        assert!(matches!(
+            desktops.aim(&target, &shot.id),
+            Err(DesktopError::TookControl)
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_agent_sends_nothing_while_the_user_holds_the_desktop() {
+        let (desktops, target, fake) = opened();
+        desktops.controls().take_over(target.computer);
+
+        let sent = desktops.send(&target, input::moved(FROM), None, None).await;
+
+        assert!(matches!(sent, Err(DesktopError::UserHolds)));
+        assert!(fake.inputs().is_empty());
+    }
+
+    #[test_case(input::drag(FROM, TO, Button::Left) ; "a_drag")]
+    #[test_case(keys::typed(TYPED).unwrap() ; "typing")]
+    #[tokio::test]
+    async fn a_takeover_mid_batch_stops_the_agents_input(inputs: Vec<Input>) {
+        let (desktops, target, fake) = opened();
+        let pause = fake.pause_after(FIRST_INPUTS);
+        let total = inputs.len();
+
+        let sending = desktops.send(&target, inputs, None, None);
+        let taking = async {
+            pause.reached().await;
+            desktops.controls().take_over(target.computer);
+            pause.resume();
+        };
+        let (sent, ()) = tokio::join!(sending, taking);
+
+        assert!(matches!(sent, Err(DesktopError::TookControl)));
+        assert!(total > FIRST_INPUTS);
+        assert_eq!(fake.inputs().len(), FIRST_INPUTS);
+    }
+
+    #[tokio::test]
+    async fn a_batch_queued_before_a_takeover_sends_nothing() {
+        let (desktops, target, fake) = opened();
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        let session = desktops.open(&target).unwrap();
+
+        desktops.controls().take_over(target.computer);
+        let sent = session
+            .send(input::click(FROM, Button::Left, 1), None, Some(claim))
+            .await;
+
+        assert!(matches!(sent, Err(DesktopError::TookControl)));
+        assert!(fake.inputs().is_empty());
     }
 }

@@ -11,16 +11,18 @@ export const NOTE = "Tell the agent what you did, optional"
 export const HAND_BACK = "Hand back"
 export const STOP_WAITING = "Stop the agent here"
 
-/** What the user does with a tab they took from a session that waits for it: hand it back with
- * a note, or keep it and tell the agent to stop using it. */
+/** What the user does with a tab, or the desktop `held` names, they took from a session that
+ * waits for it: hand it back with a note, or keep it and tell the agent to stop using it. */
 export function HoldBar({
   hold,
   send,
-  unavailable
+  unavailable,
+  held
 }: {
   hold: TabHold
   send: (message: ClientMessage) => void
   unavailable: string | null
+  held?: string
 }) {
   const [note, setNote] = useState("")
   const giveBack = (event: FormEvent) => {
@@ -32,7 +34,7 @@ export function HoldBar({
   return (
     <div className="browser-run" data-testid="browser-hold">
       <Notice tone="info" role="status">
-        {holdText(hold)}
+        {holdText(hold, held)}
       </Notice>
       <div className="browser-run-bar">
         <form className="browser-run-steer" onSubmit={giveBack}>

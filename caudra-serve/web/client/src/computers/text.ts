@@ -2,6 +2,8 @@ import type { Computer, ComputerImage, ComputerState } from "@/computers/api"
 import type { PillTone } from "@/lib/state-tone"
 
 const MIB_PER_GIB = 1024
+/** What a desktop's screen is called to assistive technology. */
+export const DESKTOP_LABEL = "Desktop"
 /** What `created_by` holds for a computer a person created: `USER_CREATOR` in `caudra-computer/src/registry.rs`. */
 const USER_CREATOR = "user"
 

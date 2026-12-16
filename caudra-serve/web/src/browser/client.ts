@@ -11,8 +11,6 @@ import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE, openSocket } from "@/trans
 
 export const VIEWER_PROTOCOL = "caudra.browser"
 const HEADER_LENGTH_BYTES = 4
-const BAD_MESSAGE = "The server sent an invalid browser message"
-const NEWER_SERVER = "The server speaks a newer browser protocol; reload the page"
 /** Chromium's own trace viewer among the DevTools files, and the query that names the trace it loads. */
 const TRACE_VIEWER = "devtools-ui/trace_app.html?traceURL="
 const CAPTURES_SEGMENT = "captures/"
@@ -20,16 +18,29 @@ const CAPTURES_SEGMENT = "captures/"
 export type Frame = { header: FrameHeader; jpeg: Uint8Array }
 export type Region = { header: RegionHeader; jpeg: Uint8Array }
 
-export type ViewerEvents = {
-  message: (message: ServerMessage) => void
-  frame: (frame: Frame) => void
-  region?: (region: Region) => void
+/** What a viewer socket hands on: messages `M`, frames `F` and, from a DOM viewer, regions `R`. */
+export type ViewerListeners<M, F, R = never> = {
+  message: (message: M) => void
+  frame: (frame: F) => void
+  region?: (region: R) => void
   closed: (code: number, reason: string) => void
 }
+
+export type ViewerEvents = ViewerListeners<ServerMessage, Frame, Region>
 
 export type Viewer = {
   send: (message: ClientMessage) => void
   close: () => void
+}
+
+/** How a viewer socket reads what it hears: `binary` hands on a binary message and says whether
+ * it could read it, `text` parses a text one, and `newer` spots a hello of a protocol this page
+ * does not speak. `noun` names the viewer in what the page says about a broken socket. */
+export type ViewerReader<M> = {
+  noun: string
+  binary: (bytes: Uint8Array) => boolean
+  text: (text: string) => M | null
+  newer: (message: M) => boolean
 }
 
 /** A binary viewer frame: a big-endian header length, the JSON header, then the JPEG. */
@@ -41,7 +52,7 @@ export function decodeRegion(bytes: Uint8Array): Region | null {
   return decodeImage(bytes, regionHeaderSchema)
 }
 
-function decodeImage<T>(bytes: Uint8Array, schema: { parse: (value: unknown) => T }): { header: T; jpeg: Uint8Array } | null {
+export function decodeImage<T>(bytes: Uint8Array, schema: { parse: (value: unknown) => T }): { header: T; jpeg: Uint8Array } | null {
   if (bytes.length < HEADER_LENGTH_BYTES) return null
   const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
   const end = HEADER_LENGTH_BYTES + length
@@ -64,6 +75,41 @@ export function parseMessage(text: string): ServerMessage | null {
 
 function socketScheme(location: Pick<Location, "protocol">) {
   return location.protocol === "https:" ? "wss" : "ws"
+}
+
+/** Opens the viewer socket at `viewer`, speaking `protocol`, with a ticket the server hands out
+ * there, and hands `message` what `read` reads. A message it cannot read, or a newer server's
+ * hello, closes the socket. */
+export async function openViewer<M extends { type: string }>(
+  send: Send,
+  viewer: string,
+  protocol: string,
+  read: ViewerReader<M>,
+  events: { message: (message: M) => void; closed: (code: number, reason: string) => void },
+  location: Pick<Location, "protocol" | "host">,
+  query = "",
+): Promise<Viewer> {
+  const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
+  const socket = openSocket(`${socketScheme(location)}://${location.host}${viewer}/connect${query}`, [protocol, TICKET_PROTOCOL_PREFIX + ticket])
+  socket.binaryType = "arraybuffer"
+  const invalid = () => socket.close(INVALID_MESSAGE_CLOSE, `The server sent an invalid ${read.noun} message`)
+  socket.addEventListener("message", event => {
+    if (event.data instanceof ArrayBuffer) {
+      if (!read.binary(new Uint8Array(event.data))) invalid()
+      return
+    }
+    const message = read.text(String(event.data))
+    if (!message) return invalid()
+    if (read.newer(message)) return socket.close(NEWER_PROTOCOL_CLOSE, `The server speaks a newer ${read.noun} protocol; reload the page`)
+    events.message(message)
+  })
+  socket.addEventListener("close", event => events.closed(event.code, event.reason))
+  return {
+    send: message => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+    },
+    close: () => socket.close(),
+  }
 }
 
 /** The built-in browser of one project, as the signed-in browser sees it. */
@@ -136,40 +182,24 @@ export function browserClient(
       return domFrameTicketReplySchema.parse(await (await post(`${prefix}dom/frame-ticket`, { capability })).json()).url
     },
     /** Connects a viewer to the browser that holds `tab`, else to the project's own. */
-    async connect(kind: ViewerKind, events: ViewerEvents, tab?: string): Promise<Viewer> {
-      const viewer = `${prefix}viewer/${kind}`
-      const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
-      const query = tab ? `?tab=${encodeURIComponent(tab)}` : ""
-      const url = `${socketScheme(location)}://${location.host}${viewer}/connect${query}`
-      const socket = openSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
-      socket.binaryType = "arraybuffer"
-      socket.addEventListener("message", event => {
-        if (event.data instanceof ArrayBuffer) {
+    connect(kind: ViewerKind, events: ViewerEvents, tab?: string): Promise<Viewer> {
+      const read: ViewerReader<ServerMessage> = {
+        noun: "browser",
+        binary: bytes => {
           if (kind === "dom") {
-            const region = decodeRegion(new Uint8Array(event.data))
+            const region = decodeRegion(bytes)
             if (region) events.region?.(region)
-            else socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
-            return
+            return !!region
           }
-          const frame = decodeFrame(new Uint8Array(event.data))
+          const frame = decodeFrame(bytes)
           if (frame) events.frame(frame)
-          else socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
-          return
-        }
-        const message = parseMessage(String(event.data))
-        if (!message) return socket.close(INVALID_MESSAGE_CLOSE, BAD_MESSAGE)
-        if (message.type === "hello" && (message.protocol !== STREAM_PROTOCOL_VERSION || message.frameFormat !== FRAME_FORMAT_VERSION)) {
-          return socket.close(NEWER_PROTOCOL_CLOSE, NEWER_SERVER)
-        }
-        events.message(message)
-      })
-      socket.addEventListener("close", event => events.closed(event.code, event.reason))
-      return {
-        send: message => {
-          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+          return !!frame
         },
-        close: () => socket.close(),
+        text: parseMessage,
+        newer: message => message.type === "hello" && (message.protocol !== STREAM_PROTOCOL_VERSION || message.frameFormat !== FRAME_FORMAT_VERSION),
       }
+      const query = tab ? `?tab=${encodeURIComponent(tab)}` : ""
+      return openViewer(send, `${prefix}viewer/${kind}`, VIEWER_PROTOCOL, read, events, location, query)
     },
   }
 }

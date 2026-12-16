@@ -265,6 +265,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             session: None,
             computer: None,
+            control: None,
             request: AgentRequest::List,
         }))
     }

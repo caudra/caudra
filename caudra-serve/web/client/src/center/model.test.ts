@@ -87,6 +87,14 @@ test("app tabs round trip, and a name apps cannot have drops the layout", () => 
   expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [id]: { ...tab, app: "Issue Board" } } }))).toEqual(DEFAULT_LAYOUT)
 })
 
+test("computer desktop tabs round trip, one tab per computer, and a nameless one drops the layout", () => {
+  const tab: CenterTab = { kind: "computer", node: SELF_NODE, name: "dev box" }
+  const layout = openTab(openTab(DEFAULT_LAYOUT, tab, { focus: true }), tab)
+  expect(Object.keys(layout.tabs)).toEqual([HOME_TAB, tabId(tab)])
+  expect(parseLayout(JSON.stringify(layout))).toEqual(layout)
+  expect(parseLayout(JSON.stringify({ ...layout, tabs: { ...layout.tabs, [tabId(tab)]: { ...tab, name: "" } } }))).toEqual(DEFAULT_LAYOUT)
+})
+
 test("search tabs round trip all-project and repository scopes without migrating existing layouts", () => {
   for (const tab of [{ kind: "pull-requests" }, { kind: "pull-requests", host: "forge.example.test:8443", repo: "team/project" }] as const) {
     const layout = openTab(DEFAULT_LAYOUT, tab, { focus: true })

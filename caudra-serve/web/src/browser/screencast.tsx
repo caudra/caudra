@@ -4,7 +4,6 @@ import { KeyboardIcon } from "lucide-react"
 import { useTouchTargets } from "#web/hooks/use-mobile"
 import { copiedLabel, sayCopied } from "#web/lib/clipboard"
 import { AreaSelect, type AreaControl } from "./area-select"
-import type { Frame } from "./client"
 import {
   clickCounter,
   keyMessage,
@@ -26,7 +25,13 @@ const TOUCH_EVENTS = {
   touchend: "touchEnd",
   touchcancel: "touchCancel"
 } as const
-type Cursor = Extract<ServerMessage, { type: "agentCursor" }>
+type Cursor = Pick<Extract<ServerMessage, { type: "agentCursor" }>, "x" | "y" | "action">
+/** A frame to draw: a whole `width` by `height` picture, or with `rect`, `[x, y, width, height]`
+ * of a screen that size, drawn over the frames before it. */
+export type ScreenFrame = {
+  header: { seq: number; width: number; height: number; rect?: readonly [number, number, number, number] }
+  jpeg: Uint8Array
+}
 /** Grab mode as a view sees it: `pick` reports a pick as it starts, and whether the user holds
  * Shift to keep picking. */
 export type GrabControl = {
@@ -35,7 +40,7 @@ export type GrabControl = {
   cancel: () => void
 }
 export type BrowserViewProps = {
-  subscribe: (listener: (frame: Frame) => void) => () => void
+  subscribe: (listener: (frame: ScreenFrame) => void) => () => void
   send: (message: ClientMessage) => void
   ack: (message: ClientMessage) => void
   enabled: boolean
@@ -51,17 +56,26 @@ export type BrowserViewProps = {
   target?: string | null
   /** Set while the user drags out a screenshot's area. */
   area?: AreaControl | null
+  /** What the canvas is called to assistive technology. */
+  label?: string
+  /** Sends a tap as a mouse click, for a screen that takes no touch. */
+  touchAsMouse?: boolean
+  /** Sends what the on-screen keyboard types only as text, for a screen where a key press types
+   * too. */
+  typedAsText?: boolean
 }
 
-/** Draws a decoded frame of a `header.width` by `header.height` page, then frees its bitmap.
- * Setting a canvas size reallocates its backing store even to the same value, so only a new
- * size does. */
-function paint(element: HTMLCanvasElement, bitmap: ImageBitmap, header: Frame["header"]) {
+/** Draws a decoded frame of a `header.width` by `header.height` page or screen, then frees its
+ * bitmap. Setting a canvas size reallocates its backing store even to the same value, so only a
+ * new size does. */
+function paint(element: HTMLCanvasElement, bitmap: ImageBitmap, header: ScreenFrame["header"]) {
   try {
-    if (element.width !== bitmap.width) element.width = bitmap.width
-    if (element.height !== bitmap.height) element.height = bitmap.height
+    const [x, y, width, height] = header.rect ?? [0, 0, bitmap.width, bitmap.height]
+    const size = header.rect ? header : bitmap
+    if (element.width !== size.width) element.width = size.width
+    if (element.height !== size.height) element.height = size.height
     element.style.aspectRatio = `${header.width} / ${header.height}`
-    element.getContext("2d")?.drawImage(bitmap, 0, 0)
+    element.getContext("2d")?.drawImage(bitmap, x, y, width, height)
     element.dataset.frame = String(header.seq)
   } finally {
     bitmap.close()
@@ -77,7 +91,10 @@ export default function Screencast({
   pageCursor,
   selection,
   grab,
-  area
+  area,
+  label = "Browser page",
+  touchAsMouse = false,
+  typedAsText = false
 }: BrowserViewProps) {
   const grabbing = grab?.on ?? false
   const touch = useTouchTargets()
@@ -97,12 +114,15 @@ export default function Screencast({
     const element = canvas.current!
     let disposed = false
     let newest = -1
+    /** The rectangles drawn so far, which the next waits for: each draws over the ones before. */
+    let drawn = Promise.resolve()
     const unsubscribe = subscribe((frame) => {
       const { header, jpeg } = frame
       newest = header.seq
-      void createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
+      const decoded = createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
+      const shown = (header.rect ? drawn.then(() => decoded) : decoded)
         .then((bitmap) => {
-          if (disposed || header.seq !== newest) return bitmap.close()
+          if (disposed || (!header.rect && header.seq !== newest)) return bitmap.close()
           viewport.current = { width: header.width, height: header.height }
           paint(element, bitmap, header)
           setFrameError(false)
@@ -113,6 +133,7 @@ export default function Screencast({
         .finally(() => {
           if (!disposed) ack({ type: "ack", seq: header.seq })
         })
+      if (header.rect) drawn = shown
     })
     return () => {
       disposed = true
@@ -175,7 +196,7 @@ export default function Screencast({
     const touch = (event: TouchEvent) => {
       if (!enabled) return
       event.preventDefault()
-      if (grabbing) return pick(event)
+      if (grabbing || touchAsMouse) return pick(event)
       if (event.type === "touchstart") element.focus({ preventScroll: true })
       send({
         type: "touch",
@@ -197,7 +218,7 @@ export default function Screencast({
       for (const type of Object.keys(TOUCH_EVENTS))
         element.removeEventListener(type, touch as EventListener)
     }
-  }, [send, enabled, grabbing])
+  }, [send, enabled, grabbing, touchAsMouse])
 
   const releaseKeys = () => {
     for (const key of heldKeys.current.values()) send(key)
@@ -242,7 +263,7 @@ export default function Screencast({
       !event.ctrlKey &&
       !event.metaKey
     ) {
-      forwardKey(event, down, false)
+      if (!typedAsText) forwardKey(event, down, false)
       return
     }
     event.preventDefault()
@@ -299,7 +320,7 @@ export default function Screencast({
         <canvas
           ref={canvas}
           tabIndex={enabled ? 0 : -1}
-          aria-label="Browser page"
+          aria-label={label}
           data-testid="browser-canvas"
           className={`browser-canvas${enabled ? "" : " browser-readonly"}${grabbing ? " browser-grabbing" : ""}`}
           style={enabled && !grabbing && pageCursor ? { cursor: pageCursor } : undefined}
@@ -356,7 +377,7 @@ export default function Screencast({
         )}
         {frameError && (
           <p role="alert" className="browser-empty">
-            Could not decode the browser frame.
+            Could not decode a frame.
           </p>
         )}
         <textarea

@@ -61,3 +61,7 @@ test.each([
 ])("a held tab's chip names %s", (_name, hold, waiter) => {
   expect(ownerControl({ owner: "user", hold }).title).toBe(`You control this tab. Click to hand it back to ${waiter}.`)
 })
+
+test("a held desktop's chip names the desktop", () => {
+  expect(ownerControl({ owner: "user", hold: HELD }, "desktop").title).toBe(`You control this desktop. Click to hand it back to ${TITLE}.`)
+})

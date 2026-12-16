@@ -2899,6 +2899,7 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("type"),
         action("key"),
         action("clipboard"),
+        action("handoff"),
     ],
 };
 
@@ -3322,6 +3323,22 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: false,
             read_first: false,
             page: "Reads the desktop's clipboard, returning `{ text, truncated }` with up to 64 KiB of text, or sets it to `text`, returning `{ bytes }`. Paste what you set with `key(name, \"ctrl+v\")`, or `ctrl+shift+v` in a terminal.",
+        },
+        MemberDoc {
+            name: "handoff",
+            params: &[
+                COMPUTER_NAME,
+                Param::optional(
+                    "reason",
+                    Type::Str,
+                    Fallback::Null,
+                    "What the user should do, such as signing in, shown above their view of the desktop.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Hands the desktop to the user and waits until they hand it back. Returns `{ state: \"handed_back\", note }` with the user's note, `{ state: \"stopped\" }` when they keep the desktop and tell you to go on without it, `{ state: \"closed\" }` when the computer stopped, or `{ state: \"waiting\", hold }` when the snippet's deadline came first. Call `handoff` again to keep waiting. Take a new screenshot after the hand-back: the old ones no longer work.",
         },
     ],
 };

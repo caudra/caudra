@@ -20,6 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -30,6 +31,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use smol::Timer;
+use smol::future;
 use workcell_shell::{
     OutputCapture, OutputFilter, ShellCommandAnalysis, ShellExecution, ShellOutput as RanOutput,
     analyze_command,
@@ -39,7 +42,8 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
     AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
-    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton, ScreenshotReply,
+    HoldState, MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton,
+    ScreenshotReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -97,6 +101,9 @@ const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
 const DEFAULT_SETTING: &str = "default";
+const WAIT_CANCELLED: &str = "the wait for the user to hand the desktop back was cancelled";
+/// How long a cancelled handoff tries to tell the server it stopped waiting.
+const FORGET_DEADLINE: Duration = Duration::from_secs(5);
 const ACTIONS: &[&str] = &[
     "images",
     "list",
@@ -126,6 +133,7 @@ const ACTIONS: &[&str] = &[
     "type",
     "key",
     "clipboard",
+    "handoff",
 ];
 const VIEWS: &[&str] = &[TERMINAL_ACTION, DESKTOP_ACTION];
 const BUTTONS: &[&str] = &["left", "middle", "right"];
@@ -282,6 +290,10 @@ static DY_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "For scroll, wheel notches down, negative for up.",
 };
+static REASON_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For handoff, what the user should do before handing the desktop back.",
+};
 static CURSOR_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "For since, the cursor the last since answered.",
@@ -327,6 +339,7 @@ static PROPERTIES: &[Property] = &[
     ("button", &BUTTON_PARAM, false, &[]),
     ("dx", &DX_PARAM, false, &[]),
     ("dy", &DY_PARAM, false, &[]),
+    ("reason", &REASON_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -434,6 +447,7 @@ impl Tool for ComputerTool {
         Ok(Box::new(ComputerCall {
             request,
             approved: OnceLock::new(),
+            control: OnceLock::new(),
         }))
     }
 }
@@ -573,6 +587,9 @@ struct ComputerCall {
     /// The ID of the computer the user was asked about, which the server checks the call
     /// still acts in.
     approved: OnceLock<String>,
+    /// The desktop's control generation when the call was checked, which the server refuses its
+    /// input for once the user took the desktop since.
+    control: OnceLock<u64>,
 }
 
 /// The computer a call acts in, as the server describes it.
@@ -584,6 +601,8 @@ struct Placed {
     #[serde(default)]
     image_id: Option<String>,
     network: String,
+    #[serde(default)]
+    control: Option<u64>,
 }
 
 impl Placed {
@@ -1123,7 +1142,7 @@ impl ToolInvocation for ComputerCall {
                     AgentRequest::Images | AgentRequest::List => {
                         metadata(action(request), BTreeMap::new())
                     }
-                    AgentRequest::Desktop { name } => {
+                    AgentRequest::Desktop { name } | AgentRequest::Handoff { name, .. } => {
                         let placed = self.placed(ctx, name).await?;
                         metadata(
                             name.clone(),
@@ -1157,7 +1176,9 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
                     | AgentRequest::Download { .. }
-                    | AgentRequest::Describe { .. } => return Ok(None),
+                    | AgentRequest::Describe { .. }
+                    | AgentRequest::AwaitHandBack { .. }
+                    | AgentRequest::ForgetWait { .. } => return Ok(None),
                 },
             };
             Ok(Some(intent))
@@ -1181,7 +1202,11 @@ impl ToolInvocation for ComputerCall {
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
             let mut written = None;
-            let ComputerCall { request, approved } = *self;
+            let ComputerCall {
+                request,
+                approved,
+                control,
+            } = *self;
             let approved = approved.into_inner();
             let approved = approved.as_ref();
             let answer = match request {
@@ -1191,7 +1216,12 @@ impl ToolInvocation for ComputerCall {
                 Request::Agent(request @ AgentRequest::Screenshot { .. }) => {
                     screenshot(ctx, request, approved).await
                 }
-                Request::Agent(request) => agent(ctx, request, approved).await,
+                Request::Agent(request @ AgentRequest::Handoff { .. }) => {
+                    handoff(ctx, request, approved).await
+                }
+                Request::Agent(request) => {
+                    agent(ctx, request, approved, control.into_inner()).await
+                }
                 Request::Open(request) => open(ctx, request, approved).await,
                 Request::Upload(transfer) => upload(ctx, transfer, approved).await,
                 Request::Download(transfer) => match download(ctx, &transfer, approved).await {
@@ -1226,13 +1256,14 @@ async fn agent(
     ctx: &ToolContext,
     request: AgentRequest,
     approved: Option<&String>,
+    control: Option<u64>,
 ) -> Result<Value, String> {
     let typed = match &request {
         AgentRequest::Send { terminal, keys } => Some((*terminal, Some(keys.clone()))),
         AgentRequest::Close { terminal } => Some((*terminal, None)),
         _ => None,
     };
-    let answer = ask(ctx, request, approved).await;
+    let answer = checked(ctx, request, approved, control).await;
     if let (Ok(_), Some((terminal, keys)), Some(computer)) = (&answer, typed, approved) {
         match keys {
             Some(keys) => Pending::remember(computer, terminal, &keys),
@@ -1270,6 +1301,56 @@ async fn open(
         .map_or(0, |session| app_tabs::open(session.id(), opening));
     answer[OPENED_FIELD] = opened.into();
     Ok(answer)
+}
+
+/// Hands the desktop to the user and waits in the call until they hand it back or stop the wait,
+/// or the computer stops. Past the call's deadline it answers that the hold still waits, which
+/// handoff waits on again. Cancelled, it tells the server the session stopped waiting.
+async fn handoff(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+) -> Result<Value, String> {
+    let name = request.computer().unwrap_or_default().to_owned();
+    let mut state: HoldState = read_state(ask(ctx, request, approved).await)?;
+    while let HoldState::Waiting { hold } = state {
+        let Ok(left) = ctx.deadline.remaining() else {
+            break;
+        };
+        let waiting = AgentRequest::AwaitHandBack {
+            name: name.clone(),
+            hold,
+        };
+        let waited = future::or(async { Some(ask(ctx, waiting, approved).await) }, async {
+            Timer::after(left.unwrap_or(Duration::MAX)).await;
+            None
+        });
+        match ctx.cancel.race(waited).await {
+            Ok(Some(answer)) => state = read_state(answer)?,
+            Ok(None) => break,
+            Err(_) => {
+                let forget = AgentRequest::ForgetWait {
+                    name: name.clone(),
+                    hold,
+                };
+                future::or(
+                    async {
+                        let _ = ask(ctx, forget, approved).await;
+                    },
+                    async {
+                        Timer::after(FORGET_DEADLINE).await;
+                    },
+                )
+                .await;
+                return Err(WAIT_CANCELLED.to_owned());
+            }
+        }
+    }
+    Ok(json!(state))
+}
+
+fn read_state(answer: Result<Value, String>) -> Result<HoldState, String> {
+    serde_json::from_value(answer?).map_err(|_| UNREADABLE_ANSWER.to_owned())
 }
 
 /// Takes a screenshot of a computer's desktop and writes its PNG under the scratch directory,
@@ -1489,6 +1570,9 @@ impl ComputerCall {
         .await;
         let placed: Placed = read_answer(answer)?;
         let _ = self.approved.set(placed.id.clone());
+        if let Some(control) = placed.control {
+            let _ = self.control.set(control);
+        }
         Ok(placed)
     }
 
@@ -1519,12 +1603,24 @@ async fn ask(
     request: AgentRequest,
     approved: Option<&String>,
 ) -> Result<Value, String> {
+    checked(ctx, request, approved, None).await
+}
+
+/// Sends `request` as [`ask`] does, its input refused once the user took the desktop since
+/// `control`, the generation the call was checked at.
+async fn checked(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+    control: Option<u64>,
+) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
     reach
         .call(AgentCall {
             version: PROTOCOL_VERSION,
             session: ctx.session_id.as_ref().map(ToString::to_string),
             computer: approved.cloned(),
+            control,
             request,
         })
         .await

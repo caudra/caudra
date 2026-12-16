@@ -8,7 +8,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
-import { closeTerminalLabel, ComputerDetailPage, DETAILS, NOT_RUNNING, noComputer } from "./computer-detail"
+import { closeTerminalLabel, ComputerDetailPage, DESKTOP, DESKTOP_NOT_RUNNING, DESKTOP_STARTING, DETAILS, NOT_RUNNING, noComputer } from "./computer-detail"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -108,6 +108,28 @@ test.each<[string, Computer["desktop"], string]>([
   const details = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) => tab.textContent === DETAILS)!
   await act(async () => details.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
   expect(testId("computer-details")!.textContent).toContain(row)
+})
+
+const DESKTOP_CAPABLE = { desktop: true, a11y: false, user: "ubuntu" }
+
+test.each<[string, Computer, string | null]>([
+  ["a computer without a desktop has none", computer(NAME, "running"), null],
+  ["a stopped computer says to start it", { ...computer(NAME, "stopped"), capabilities: DESKTOP_CAPABLE }, DESKTOP_NOT_RUNNING],
+  ["a desktop that starts says so", { ...computer(NAME, "running"), capabilities: DESKTOP_CAPABLE, desktop: { state: "starting" } }, DESKTOP_STARTING],
+])("the Desktop tab: %s", async (_, shown, text) => {
+  await mount(NAME, [shown])
+  const tab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((candidate) => candidate.textContent === DESKTOP)
+  expect(tab === undefined).toBe(text === null)
+  if (!tab) return
+  await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
+  expect(document.querySelector('[role="tabpanel"][data-state="active"]')!.textContent).toBe(text!)
+})
+
+test("a ready desktop shows in its tab, with a way to open it in a tab of its own", async () => {
+  await mount(NAME, [{ ...computer(NAME, "running"), capabilities: DESKTOP_CAPABLE, desktop: { state: "ready" } }])
+  const tab = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((candidate) => candidate.textContent === DESKTOP)!
+  await act(async () => tab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
+  expect(testId("computer-desktop-open")).not.toBeNull()
 })
 
 test("a computer the server does not list says so", async () => {

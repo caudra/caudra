@@ -69,6 +69,8 @@ struct Shot {
     geometry: Geometry,
     width: u32,
     height: u32,
+    /// The desktop's control generation when it was taken.
+    control: u64,
     taken: Instant,
 }
 
@@ -79,6 +81,10 @@ impl Aim {
     /// The screen the aimed-at screenshot shows, which input sent through it must still match.
     pub fn geometry(&self) -> &Geometry {
         &self.0.geometry
+    }
+
+    pub fn control(&self) -> u64 {
+        self.0.control
     }
 
     /// The desktop pixel under (`x`, `y`) of the screenshot.
@@ -125,13 +131,14 @@ impl Default for Shots {
 }
 
 impl Shots {
-    /// Remembers a screenshot of `geometry` scaled to `width` by `height`, and names it.
+    /// Remembers a screenshot of `geometry` scaled to `width` by `height`, taken at control
+    /// generation `control`, and names it.
     pub fn record(
         &mut self,
         computer: ComputerId,
         geometry: Geometry,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
+        control: u64,
         now: Instant,
     ) -> String {
         self.taken
@@ -150,6 +157,7 @@ impl Shots {
             geometry,
             width,
             height,
+            control,
             taken: now,
         });
         id
@@ -308,7 +316,7 @@ mod tests {
 
     fn taken(computer: ComputerId, now: Instant) -> (Shots, String) {
         let mut shots = Shots::default();
-        let id = shots.record(computer, desktop(), SHOT_WIDTH, SHOT_HEIGHT, now);
+        let id = shots.record(computer, desktop(), (SHOT_WIDTH, SHOT_HEIGHT), 0, now);
         (shots, id)
     }
 

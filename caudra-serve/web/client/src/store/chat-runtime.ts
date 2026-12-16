@@ -25,7 +25,7 @@ import type { SocketTarget } from "@/nodes/routing"
 import { sessionsApi, type SessionsApi } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { appOpener } from "@/store/apps"
-import { agentTerminalOpener } from "@/store/computers"
+import { agentDesktopOpener, agentTerminalOpener } from "@/store/computers"
 import { createSendGate, type SendGate } from "@/store/send-gate"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -272,6 +272,7 @@ export function createChatRuntime(
   const ticket = () => socketTicket(deps)
   const openApp = appOpener(get)
   const openComputerTerminal = agentTerminalOpener(get)
+  const openComputerDesktop = agentDesktopOpener(get)
 
   /** What a channel to `key` hears, as messages tagged with its number. */
   function eventsFor(key: string, channel: number, opening: { features: string[]; models: ModelCatalog | null; open: boolean }, node: NodeId): AcpEvents {
@@ -279,7 +280,7 @@ export function createChatRuntime(
     return {
       saveEditors: (paths, link) => saveEditors(node, paths, link),
       // A linked node's agent runs that node's apps and computers, not the ones this page shows.
-      ...(deps.appTabs && node === SELF_NODE && { openApp, openComputerTerminal }),
+      ...(deps.appTabs && node === SELF_NODE && { openApp, openComputerTerminal, openComputerDesktop }),
       features: (features) => void (opening.features = features),
       models: (models) => (opening.open ? dispatch({ type: "ModelsChanged", ...over, models }) : void (opening.models = models)),
       rewound: (sessionId, messageId) => dispatch({ type: "Rewound", ...over, sessionId, messageId }),

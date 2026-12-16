@@ -44,6 +44,23 @@ const DRAG_STEPS: i32 = 8;
 
 pub type Point = (u16, u16);
 
+/// DOM's `MouseEvent.buttons` bits, which number the secondary and the auxiliary button the other
+/// way round from X.
+const DOM_PRIMARY: u8 = 1;
+const DOM_SECONDARY: u8 = 1 << 1;
+const DOM_AUXILIARY: u8 = 1 << 2;
+
+/// The X buttons held for a viewer's DOM `buttons`.
+pub fn dom_buttons(buttons: u8) -> u8 {
+    let held = |bit: u8, button: Button| match buttons & bit {
+        0 => 0,
+        _ => button.mask(),
+    };
+    held(DOM_PRIMARY, Button::Left)
+        | held(DOM_SECONDARY, Button::Right)
+        | held(DOM_AUXILIARY, Button::Middle)
+}
+
 fn at((x, y): Point, buttons: u8) -> Input {
     Input::Pointer { x, y, buttons }
 }
@@ -101,7 +118,7 @@ pub fn scroll(point: Point, dx: i32, dy: i32) -> Vec<Input> {
 mod tests {
     use test_case::test_case;
 
-    use super::{Button, Input, MAX_SCROLL_NOTCHES, Point, click, drag, scroll};
+    use super::{Button, Input, MAX_SCROLL_NOTCHES, Point, click, dom_buttons, drag, scroll};
 
     const POINT: Point = (10, 20);
     const ELSEWHERE: Point = (90, 4);
@@ -156,5 +173,13 @@ mod tests {
         let inputs = scroll(POINT, 0, i32::MIN);
 
         assert_eq!(inputs.len(), 1 + 2 * MAX_SCROLL_NOTCHES as usize);
+    }
+
+    #[test_case(1, 1 ; "primary_is_left")]
+    #[test_case(2, 4 ; "secondary_is_right")]
+    #[test_case(4, 2 ; "auxiliary_is_middle")]
+    #[test_case(3, 5 ; "left_and_right_together")]
+    fn viewer_buttons_map_to_x_buttons(dom: u8, expected: u8) {
+        assert_eq!(dom_buttons(dom), expected);
     }
 }

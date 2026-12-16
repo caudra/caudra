@@ -222,12 +222,15 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
             &target,
             input::click(point, Button::Left, 1),
             Some(aim.geometry().clone()),
+            Some(aim.control()),
         )
         .await?;
     let session = &desktops.session(&target);
     let before = &session.frame().await?;
     let typing = Instant::now();
-    desktops.send(&target, keys::typed(TYPED)?, None).await?;
+    desktops
+        .send(&target, keys::typed(TYPED)?, None, None)
+        .await?;
     let window = &window;
     let changed = until(|| async move {
         let after = session.frame().await?;
@@ -236,7 +239,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     .await?;
     ensure!(changed, "the terminal looks the same after typing");
     desktops
-        .send(&target, keys::combos(SELECT_ALL_AND_COPY)?, None)
+        .send(&target, keys::combos(SELECT_ALL_AND_COPY)?, None, None)
         .await?;
     let copied = until(|| async move {
         let read = desktop_clipboard(Arc::clone(computers), name)
