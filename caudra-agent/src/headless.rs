@@ -119,7 +119,7 @@ use crate::session::{
 };
 use crate::session_fork::{
     BeforePrompt, ForkStart, ForkTarget, ForkedPlan, PLAN_COPY_FAILED, ReachableTasks,
-    SessionForkError, before_prompt, bind_plan, copy_plan, fork_stored_session,
+    SessionForkError, all_tool_call_ids, before_prompt, bind_plan, copy_plan, fork_stored_session,
     fork_stored_session_through, last_prompt, stored_anchor_target, stored_prompt,
 };
 use crate::stored_session::open_stored_session_selective_with_cursor;
@@ -1596,9 +1596,10 @@ fn event_rows(event: &AgentEvent) -> SessionRows {
 }
 
 /// The stored rows a session store reads in to start: the histories of the tasks its active
-/// history reaches, and the outputs of those tasks, of the active history's calls and of the
-/// transcript's calls that may have set the todo list, and of those that may have seen a file
-/// when the file versions its record keeps were not taken at its head and must be retraced.
+/// history reaches, and the outputs of those tasks, of the calls the active history makes, not
+/// those its compactions retained, and of the transcript's calls that may have set the todo list,
+/// and of those that may have seen a file when the file versions its record keeps were not taken
+/// at its head and must be retraced.
 fn start_rows(session: &StoredSession) -> SessionRows {
     let head = resolve_history_head(
         session.messages(),
@@ -1610,7 +1611,7 @@ fn start_rows(session: &StoredSession) -> SessionRows {
     let retrace = [&session.meta.sheet_seen, &session.meta.drawing_seen]
         .iter()
         .any(|seen| seen.head != head);
-    let mut calls = crate::history_tool_call_ids(&active);
+    let mut calls = all_tool_call_ids(&active);
     calls.extend(tasks.ids.iter().cloned());
     calls.extend(transcript_calls(session, head, |name| {
         name == TODOWRITE_TOOL_NAME
@@ -8103,6 +8104,7 @@ mod tests {
         };
         use crate::headless::{ForkRequest, fork_session};
         use crate::session::anchor::HistoryAnchor;
+        use crate::tools::TASK_TOOL_NAME;
         use crate::tools::native::drawing;
         use crate::{
             AgentEvent, Envelope, StoredSession, SubagentTaskSpec, TextOutput, ToolOutput,
@@ -8126,6 +8128,7 @@ mod tests {
             "a fork must carry the stored output of a call the open left unread";
         const ARCHIVED_SHELL_CALL: &str = "archived-shell-call";
         const ARCHIVED_DRAWING_CALL: &str = "archived-drawing-call";
+        const TASK_CALL: &str = "task-call";
         const COMPACTION_SUMMARY: &str = "what the compaction kept";
 
         fn output(text: &str) -> ToolOutput {
@@ -8383,6 +8386,94 @@ mod tests {
                     .tool_outputs()
                     .contains_key(ARCHIVED_DRAWING_CALL)
             );
+        }
+
+        #[test]
+        fn opening_leaves_the_calls_the_conversation_compacted_unread() {
+            let tmp = TempDir::new().unwrap();
+            let mut store = store_in(&tmp);
+            let mut history = History::new(
+                [Message::user(ORIGINAL_ASK.into())]
+                    .into_iter()
+                    .chain(call_and_result(ARCHIVED_SHELL_CALL, SHELL_TOOL))
+                    .chain(call_and_result(TASK_CALL, TASK_TOOL_NAME))
+                    .collect(),
+            );
+            store
+                .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+                .unwrap();
+            let replaced = history.item_head();
+            let summary = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: COMPACTION_SUMMARY.into(),
+                }],
+                retained_subagent_ids: vec![ARCHIVED_SHELL_CALL.into(), TASK_CALL.into()],
+                is_compaction_summary: true,
+                ..Default::default()
+            };
+            history.replace_superseding(vec![summary], replaced);
+            store
+                .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+                .unwrap();
+            for call_id in [ARCHIVED_SHELL_CALL, TASK_CALL] {
+                store
+                    .session
+                    .insert_tool_output(call_id.into(), output(CALL_OUTPUT));
+            }
+            store.session.set_subagent_history(
+                TASK_CALL.into(),
+                History::new(vec![Message::user(ORIGINAL_ASK.into())]).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            store.save().unwrap();
+            drop(store);
+
+            let store = store_in(&tmp);
+
+            assert!(store.session.is_deferred_output(ARCHIVED_SHELL_CALL));
+            assert!(store.session.tool_outputs().contains_key(TASK_CALL));
+            assert!(store.session.subagent_messages().contains_key(TASK_CALL));
+        }
+
+        #[test]
+        fn opening_leaves_the_calls_a_task_compacted_unread() {
+            let tmp = TempDir::new().unwrap();
+            let mut session = StoredSession::new(MODEL_SPEC, CWD);
+            session.id = session_id();
+            let messages = [Message::user(ORIGINAL_ASK.into())]
+                .into_iter()
+                .chain(call_and_result(TASK_CALL, TASK_TOOL_NAME))
+                .collect();
+            for item in History::new(messages).into_items() {
+                session.push_message(item);
+            }
+            let compacted = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: COMPACTION_SUMMARY.into(),
+                }],
+                retained_subagent_ids: vec![ARCHIVED_SHELL_CALL.into()],
+                is_compaction_summary: true,
+                ..Default::default()
+            };
+            session.set_subagent_history(
+                TASK_CALL.into(),
+                History::new(vec![compacted]).into_items(),
+                Some(StoredSubagentTaskSpec::default()),
+            );
+            for call_id in [TASK_CALL, ARCHIVED_SHELL_CALL] {
+                session.insert_tool_output(call_id.into(), output(CALL_OUTPUT));
+            }
+            session
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+
+            let store = store_in(&tmp);
+
+            assert!(store.session.tool_outputs().contains_key(TASK_CALL));
+            assert!(store.session.subagent_messages().contains_key(TASK_CALL));
+            assert!(store.session.is_deferred_output(ARCHIVED_SHELL_CALL));
         }
     }
 }

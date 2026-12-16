@@ -632,10 +632,21 @@ pub(crate) fn reachable_subagent_ids(
     session: &StoredSession,
 ) -> HashSet<String> {
     let mut walk = SubagentWalk::new(session);
-    walk.reach_all(history_task_ids(history));
+    let tasks = walk.task_ids(history);
+    walk.reach_all(tasks);
     walk.activate_all(crate::history_tool_call_ids(history));
     walk.drain();
-    let legacy_fallback = walk.reachable.is_empty()
+    // A conversation whose compactions retained calls is not legacy, though none was a task.
+    let retains_calls = history.iter().any(|item| {
+        matches!(
+            &item.kind,
+            HistoryItemKind::AssistantText {
+                retained_subagent_ids,
+                ..
+            } if !retained_subagent_ids.is_empty()
+        )
+    });
+    let legacy_fallback = (walk.reachable.is_empty() && !retains_calls)
         || history.iter().any(|item| {
             matches!(
                 &item.kind,
@@ -688,6 +699,9 @@ pub(crate) fn reachable_subagent_ids(
 /// joins `reachable`, so every stream and tool output is read once.
 struct SubagentWalk<'a> {
     session: &'a StoredSession,
+    /// The calls to a container tool the main conversation's record holds,
+    /// compacted ones among them.
+    containers: HashSet<&'a str>,
     descriptors: HashMap<&'a str, &'a StoredSubagent>,
     children_by_parent: HashMap<&'a str, Vec<&'a str>>,
     children_by_root: HashMap<&'a str, Vec<&'a str>>,
@@ -713,6 +727,7 @@ impl<'a> SubagentWalk<'a> {
         }
         Self {
             session,
+            containers: container_calls(session.messages()).collect(),
             descriptors,
             children_by_parent,
             children_by_root,
@@ -765,34 +780,61 @@ impl<'a> SubagentWalk<'a> {
                 discovered.extend(ids);
             }
             if let Some(nested) = session.subagent_messages().get(&task_id) {
-                discovered.extend(history_task_ids(nested));
+                discovered.extend(self.task_ids(nested));
                 self.activate_all(crate::history_tool_call_ids(nested));
             }
             self.reach_all(discovered);
         }
     }
-}
 
-fn history_task_ids(items: &[HistoryItem]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for item in items {
-        match &item.kind {
-            HistoryItemKind::ToolCall { call_id, name, .. }
-                if crate::tools::is_container_tool(name) =>
-            {
-                ids.insert(call_id.clone());
-            }
-            HistoryItemKind::AssistantText {
+    /// The container calls `items` make, and the calls their compactions
+    /// retained that have a subagent stream or record, or that the main
+    /// conversation's record shows calling a container. A compaction retains
+    /// every call it summarized, and any other is only an active call, whose
+    /// output is not searched for task metadata: tasks are found as the
+    /// built-in tools record them, in `task` and `batch` outputs, subagent
+    /// records and streams. Once compacted, a tool that writes task metadata
+    /// into a state of its own, or a container whose call a subagent's
+    /// compaction dropped, names no task through its output.
+    fn task_ids(&self, items: &[HistoryItem]) -> HashSet<String> {
+        let mut ids: HashSet<String> = container_calls(items).map(str::to_owned).collect();
+        for item in items {
+            if let HistoryItemKind::AssistantText {
                 retained_subagent_ids,
                 ..
-            } => ids.extend(retained_subagent_ids.iter().cloned()),
-            _ => {}
+            } = &item.kind
+            {
+                ids.extend(
+                    retained_subagent_ids
+                        .iter()
+                        .filter(|id| self.can_be_task(id))
+                        .cloned(),
+                );
+            }
         }
+        ids
     }
-    ids
+
+    fn can_be_task(&self, id: &str) -> bool {
+        self.containers.contains(id)
+            || self.descriptors.contains_key(id)
+            || self.session.has_subagent_stream(id)
+    }
 }
 
-fn all_tool_call_ids(items: &[HistoryItem]) -> HashSet<String> {
+fn container_calls(items: &[HistoryItem]) -> impl Iterator<Item = &str> {
+    items.iter().filter_map(|item| match &item.kind {
+        HistoryItemKind::ToolCall { call_id, name, .. }
+            if crate::tools::is_container_tool(name) =>
+        {
+            Some(call_id.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// The calls `items` make, without the ones their compactions retained.
+pub(crate) fn all_tool_call_ids(items: &[HistoryItem]) -> HashSet<String> {
     items
         .iter()
         .filter_map(|item| match &item.kind {
@@ -864,7 +906,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
-    use crate::tools::TASK_TOOL_NAME;
+    use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
     use crate::{SubagentTaskSpec, TaskCard, TextOutput, ToolOutput};
 
     const MODEL_SPEC: &str = "provider/model";
@@ -1179,12 +1221,69 @@ mod tests {
         (main, session, &["legacy", "legacy-nested"])
     }
 
+    fn metadata_output(task_id: &str) -> ToolOutput {
+        ToolOutput::Plain(TextOutput {
+            text: String::new(),
+            instructions: None,
+            state: Some(serde_json::json!([{
+                "tool": TASK_TOOL_NAME,
+                "output": format!("{TASK_METADATA_OPEN}\n{TASK_ID_PREFIX}{task_id}\n{TASK_METADATA_CLOSE}"),
+            }])),
+            lua_provenance: None,
+        })
+    }
+
+    fn retained_calls_of_other_tools() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.insert_tool_output("shell-call".into(), metadata_output("stray-task"));
+        stream(&mut session, "stray-task", &[], true);
+        stream(&mut session, "task-a", &[], true);
+        let main =
+            History::new(vec![summary(vec!["shell-call".into(), "task-a".into()])]).into_items();
+        (main, session, &["task-a"])
+    }
+
+    fn a_task_under_a_retained_container() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.replace_messages(tool_call("batch-call", BATCH_TOOL_NAME));
+        session.insert_tool_output("batch-call".into(), metadata_output("meta-task"));
+        stream(&mut session, "meta-task", &[], true);
+        let main = History::new(vec![summary(vec!["batch-call".into()])]).into_items();
+        (main, session, &["batch-call", "meta-task"])
+    }
+
+    fn a_descriptor_under_a_root_a_task_retained() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.set_subagent_history(
+            "task-a".into(),
+            History::new(vec![summary(vec!["custom-root".into()])]).into_items(),
+            Some(StoredSubagentTaskSpec::default()),
+        );
+        session.set_subagents(vec![
+            subagent("child", Some("custom-root"), None),
+            subagent("rooted", None, Some("custom-root")),
+        ]);
+        let main = History::new(vec![call("task-a", TASK_TOOL_NAME)]).into_items();
+        (main, session, &["task-a", "child", "rooted"])
+    }
+
+    fn retained_calls_keep_legacy_streams_unreached() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        stream(&mut session, "legacy", &[], false);
+        let main = History::new(vec![summary(vec!["shell-call".into()])]).into_items();
+        (main, session, &[])
+    }
+
     #[test_case(retained_streams_and_their_nested_tasks; "retained_streams_and_their_nested_tasks")]
     #[test_case(descriptors_under_an_active_call; "descriptors_under_an_active_call")]
     #[test_case(roots_count_only_as_active_calls; "roots_count_only_as_active_calls")]
     #[test_case(tasks_named_in_task_output_metadata; "tasks_named_in_task_output_metadata")]
     #[test_case(generic_specs_in_the_second_pass; "generic_specs_in_the_second_pass")]
     #[test_case(legacy_streams_without_specs; "legacy_streams_without_specs")]
+    #[test_case(retained_calls_of_other_tools; "retained_calls_of_other_tools")]
+    #[test_case(a_task_under_a_retained_container; "a_task_under_a_retained_container")]
+    #[test_case(a_descriptor_under_a_root_a_task_retained; "a_descriptor_under_a_root_a_task_retained")]
+    #[test_case(retained_calls_keep_legacy_streams_unreached; "retained_calls_keep_legacy_streams_unreached")]
     fn reachability_reaches(case: fn() -> ReachabilityCase) {
         let (main, session, expected) = case();
         let expected: HashSet<String> = expected.iter().map(|id| (*id).to_owned()).collect();
@@ -1213,9 +1312,30 @@ mod tests {
             .collect();
         let main = History::new(vec![summary(retained)]).into_items();
 
+        assert_eq!(reachable_subagent_ids(&main, &session).len(), CHAIN + 1);
+    }
+
+    #[test]
+    fn a_task_under_a_retained_container_keeps_its_selected_version() {
+        const VERSION: &str = "meta-version";
+        const VERSION_CALL: &str = "version-call";
+        let (main, mut session, _) = a_task_under_a_retained_container();
+        session.set_subagents(vec![subagent("meta-task", Some(VERSION), None)]);
+        stream(&mut session, VERSION, &[(VERSION_CALL, "shell")], false);
+
+        let tasks = ReachableTasks::of(&main, &session);
+
         assert_eq!(
-            reachable_subagent_ids(&main, &session).len(),
-            RETAINED + CHAIN + 1
+            tasks.versions.get("meta-task").map(String::as_str),
+            Some(VERSION)
+        );
+        let histories: HashMap<&String, &Arc<Vec<HistoryItem>>> =
+            tasks.histories(&session).collect();
+        assert_eq!(
+            histories
+                .get(&"meta-task".to_owned())
+                .map(|items| all_tool_call_ids(items)),
+            Some(HashSet::from([VERSION_CALL.to_owned()]))
         );
     }
 
