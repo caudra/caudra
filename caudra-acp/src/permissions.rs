@@ -2,7 +2,8 @@ use agent_client_protocol_schema::v1::{
     PermissionOption, PermissionOptionId, PermissionOptionKind, RequestPermissionOutcome,
 };
 use caudra_agent::permissions::{
-    PermissionAnswer, PermissionLifetime, PermissionRequest, StructuredPermissionEffect,
+    COMPUTER_ATTRIBUTE, PermissionAnswer, PermissionLifetime, PermissionRequest,
+    StructuredPermissionEffect,
 };
 
 const ALLOW_ONCE_ID: &str = "allow_once";
@@ -55,14 +56,27 @@ fn reject_options() -> [PermissionOption; 2] {
     ]
 }
 
+/// Whether `request` acts in a computer, as each of its resources says: then a client is offered
+/// the request's own grants.
+pub fn in_computer(request: &PermissionRequest) -> bool {
+    !request.resources.is_empty()
+        && request
+            .resources
+            .iter()
+            .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
+}
+
 /// The options a call in a computer offers: each of the request's own grants for each lifetime
 /// it allows, so a client can remember a command pattern or every such call in that computer
-/// and not only the exact call.
+/// and not only the exact call. A grant that asks the user to type a confirmation is left out,
+/// since a client has no way to ask for one.
 pub fn computer_options(request: &PermissionRequest) -> Vec<PermissionOption> {
     let mut options: Vec<PermissionOption> = request
         .options
         .iter()
-        .filter(|option| option.rule.effect == StructuredPermissionEffect::Allow)
+        .filter(|option| {
+            option.rule.effect == StructuredPermissionEffect::Allow && option.confirmation.is_none()
+        })
         .flat_map(|option| {
             COMPUTER_LIFETIMES
                 .iter()
@@ -130,9 +144,12 @@ pub fn rejects(option_id: &str) -> bool {
     matches!(option_id, REJECT_ONCE_ID | REJECT_ALWAYS_ID)
 }
 
+/// What `outcome` answers. An `allow:<lifetime>:<option>` pick answers only a request `in_computer`,
+/// the one kind offered such picks.
 pub fn outcome_to_answer(
     outcome: &RequestPermissionOutcome,
     exact_project_deny: bool,
+    in_computer: bool,
 ) -> PermissionAnswer {
     match outcome {
         RequestPermissionOutcome::Cancelled => PermissionAnswer::Deny,
@@ -142,7 +159,8 @@ pub fn outcome_to_answer(
             REJECT_ONCE_ID => PermissionAnswer::Deny,
             REJECT_ALWAYS_ID if exact_project_deny => PermissionAnswer::DenyAlwaysLocal,
             REJECT_ALWAYS_ID => PermissionAnswer::Deny,
-            picked => picked_option(picked).unwrap_or(PermissionAnswer::Deny),
+            picked if in_computer => picked_option(picked).unwrap_or(PermissionAnswer::Deny),
+            _ => PermissionAnswer::Deny,
         },
         _ => PermissionAnswer::Deny,
     }
@@ -191,12 +209,17 @@ mod tests {
     const OWNER: &str = "caudra";
 
     fn computer_request() -> PermissionRequest {
+        computer_request_asked(false)
+    }
+
+    /// A command in a computer, `every_time` when nothing may cover it but this call's answer.
+    fn computer_request_asked(every_time: bool) -> PermissionRequest {
         let resource = PermissionResource {
             kind: PermissionResourceKind::Command,
             value: COMMAND.into(),
             access: Some(PermissionResourceAccess::Execute),
-            protected: false,
-            requires_prompt: false,
+            protected: every_time,
+            requires_prompt: every_time,
             attributes: BTreeMap::from([
                 (COMPUTER_ATTRIBUTE.into(), COMPUTER_ID.into()),
                 (
@@ -231,24 +254,38 @@ mod tests {
         serde_json::from_value(json!({"outcome": "selected", "optionId": option_id})).unwrap()
     }
 
-    #[test]
-    fn a_computer_call_offers_each_grant_for_each_lifetime_it_allows() {
-        let ids: Vec<String> = computer_options(&computer_request())
+    /// Every command in the computer asks the user to type a confirmation, which a client cannot
+    /// ask for, so it is never offered.
+    #[test_case(false, &["allow:once:allow_exact", "allow:conversation:allow_command_patterns", REJECT_ONCE_ID, REJECT_ALWAYS_ID] ; "a_command")]
+    #[test_case(true, &["allow:once:allow_exact", REJECT_ONCE_ID, REJECT_ALWAYS_ID] ; "a_command_asked_every_time")]
+    fn a_computer_call_offers_each_grant_for_each_lifetime_it_allows(
+        every_time: bool,
+        expected: &[&str],
+    ) {
+        let request = computer_request_asked(every_time);
+
+        let ids: Vec<String> = computer_options(&request)
             .into_iter()
             .map(|option| option.option_id.0.to_string())
             .collect();
 
+        assert!(in_computer(&request));
         assert_eq!(
-            ids,
-            [
-                "allow:once:allow_exact".to_owned(),
-                "allow:conversation:allow_command_patterns".to_owned(),
-                format!("allow:conversation:{COMPUTER_OPTION}"),
-                format!("allow:project:{COMPUTER_OPTION}"),
-                REJECT_ONCE_ID.to_owned(),
-                REJECT_ALWAYS_ID.to_owned(),
-            ]
+            request
+                .options
+                .iter()
+                .any(|option| option.id == COMPUTER_OPTION),
+            !every_time
         );
+        assert_eq!(ids, expected);
+    }
+
+    #[test_case(true, true ; "in_a_computer")]
+    #[test_case(false, false ; "on_this_machine")]
+    fn a_pick_of_a_grant_answers_only_a_call_in_a_computer(in_computer: bool, allowed: bool) {
+        let answer = outcome_to_answer(&selected("allow:once:allow_exact"), false, in_computer);
+
+        assert_eq!(answer != PermissionAnswer::Deny, allowed, "{answer:?}");
     }
 
     #[test]
@@ -257,7 +294,7 @@ mod tests {
 
         for option in computer_options(&request) {
             let id = option.option_id.0.to_string();
-            let answer = outcome_to_answer(&selected(&id), false);
+            let answer = outcome_to_answer(&selected(&id), false, true);
             if rejects(&id) {
                 assert_eq!(answer, PermissionAnswer::Deny);
                 continue;
@@ -283,7 +320,7 @@ mod tests {
     #[test_case("pick:once:allow_exact" ; "another_prefix")]
     fn a_malformed_option_rejects(option_id: &str) {
         assert_eq!(
-            outcome_to_answer(&selected(option_id), false),
+            outcome_to_answer(&selected(option_id), false, true),
             PermissionAnswer::Deny
         );
     }

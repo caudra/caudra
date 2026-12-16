@@ -1879,8 +1879,6 @@ pub(super) mod tests {
         request
     }
 
-    /// A `plan` call the way the native tool asks about it: a local plan by
-    /// its path, a remote one by its document reference.
     /// `SINGLE_COMMAND` run in a computer, as the computer tool asks about it.
     pub(crate) fn computer_request() -> PermissionRequest {
         let resource = PermissionResource {
@@ -1922,6 +1920,8 @@ pub(super) mod tests {
         request
     }
 
+    /// A `plan` call the way the native tool asks about it: a local plan by
+    /// its path, a remote one by its document reference.
     fn plan_request(access: PlanAccess) -> PermissionRequest {
         let operation = access.operation();
         let intent = PermissionIntent::new(

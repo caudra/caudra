@@ -1471,7 +1471,8 @@ fn runs_computer_commands(request: &PermissionRequest) -> bool {
 
 /// The shell's stored denials among `rules` as they speak to commands in a computer: the same
 /// commands, in any directory and with any arguments, since neither the shell's directories nor
-/// its input mean anything there.
+/// its input mean anything there. A command pattern reads only what the shell observed of a
+/// command, which a computer's command lacks, so a denial by one denies every command there.
 fn shell_denials(rules: &[PolicyRule], request: &PermissionRequest) -> Vec<PolicyRule> {
     rules
         .iter()
@@ -1484,10 +1485,18 @@ fn shell_denials(rules: &[PolicyRule], request: &PermissionRequest) -> Vec<Polic
             rule.subject = request.subject.clone();
             rule.executor = request.executor.clone();
             rule.arguments = PermissionArgumentConstraint::Unconstrained;
+            rule.family = None;
             for constraint in &mut rule.resources {
                 constraint
                     .attributes
                     .retain(|name, _| name == NORMALIZED_COMMAND_ATTRIBUTE);
+                constraint.protected = None;
+                if matches!(
+                    constraint.selector,
+                    PermissionResourceSelector::CommandTemplate { .. }
+                ) {
+                    constraint.selector = PermissionResourceSelector::Any;
+                }
             }
             PolicyRule {
                 origin: policy.origin,

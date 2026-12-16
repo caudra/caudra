@@ -64,7 +64,7 @@ const KILL_WAIT: Duration = Duration::from_secs(30);
 const WHOLE_FILE: FileRead = FileRead {
     offset: 0,
     length: KEPT.len(),
-    max_size: KEPT.len() as u64,
+    max_size: Some(KEPT.len() as u64),
 };
 
 #[test]
@@ -97,7 +97,7 @@ async fn run(home: &Path, state: &StateDir) {
     let name = format!("{NAME_PREFIX}-{}", std::process::id());
     let exercised = exercise(home, state, &name).await;
     let removed = match open(home, state).await {
-        Ok(opened) => timed("removed", opened.computers.remove(&name, true))
+        Ok(opened) => timed("removed", opened.computers.remove(&name, true, None))
             .await
             .map_err(Into::into),
         Err(error) => Err(error),
@@ -116,6 +116,7 @@ async fn killed(computers: &Computers, name: &str) -> Result<()> {
                 process: ProcessSpec::default(),
                 timeout: None,
             },
+            None,
         )
         .await?;
     run.kill().await?;
@@ -152,9 +153,9 @@ async fn exercise(home: &Path, state: &StateDir, name: &str) -> Result<()> {
         .backend()
         .write_file(name, KEPT_FILE, KEPT)
         .await?;
-    timed("stopped", computers.stop(name)).await?;
+    timed("stopped", computers.stop(name, None)).await?;
     ensure!(computers.get(name).await?.state == Some(ComputerState::Stopped));
-    timed("started", computers.start(name)).await?;
+    timed("started", computers.start(name, None)).await?;
     let kept = computers
         .backend()
         .read_file(name, KEPT_FILE, WHOLE_FILE)
@@ -190,7 +191,7 @@ async fn terminal(computers: &Computers, name: &str) -> Result<()> {
         process: ProcessSpec::default(),
         size: PTY_SIZE,
     };
-    let job = computers.start_pty(name, spec).await?;
+    let job = computers.start_pty(name, spec, None).await?;
     job.attachment.write(FIRST_INPUT).await?;
     read_until(job.attachment.as_ref(), FIRST_OUTPUT).await?;
     job.attachment.detach().await?;
@@ -241,7 +242,7 @@ async fn run_script(computers: &Computers, name: &str, script: &str) -> Result<E
         process: ProcessSpec::default(),
         timeout: None,
     };
-    let mut run = computers.exec(name, spec).await?;
+    let mut run = computers.exec(name, spec, None).await?;
     Ok(collect(run.as_mut()).await?)
 }
 

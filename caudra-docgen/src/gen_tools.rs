@@ -43,6 +43,7 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "shell",
             "code",
             "execution_environment",
+            "computer",
             "question",
             "request_secret",
         ],

@@ -10,7 +10,8 @@ use caudra_config::computers::ComputerNetwork;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
 use microsandbox::sandbox::{
-    ExecOptionsBuilder, FsEntryKind, MAX_SANDBOX_LIST_LIMIT, SandboxStatus,
+    ExecOptionsBuilder, FsEntryKind, FsMetadata, FsOpenOptions, MAX_SANDBOX_LIST_LIMIT,
+    SandboxStatus,
 };
 use microsandbox::{
     Context, ExecEvent as SdkExecEvent, ExecHandle, Image, JobAttachment, JobError, LocalContext,
@@ -250,8 +251,8 @@ impl ComputerBackend for MicrosandboxBackend {
             .collect())
     }
 
-    /// Streams the file from its start, skipping to `offset`, and stops at `length` bytes, so a
-    /// file that grew after it was measured is still read only that far.
+    /// Reads `length` bytes at `offset` through one open handle, checking the path and then the
+    /// opened object are a regular file, so a page costs its own length whatever the file's size.
     async fn read_file(
         &self,
         name: &str,
@@ -260,26 +261,30 @@ impl ComputerBackend for MicrosandboxBackend {
     ) -> Result<FileSlice, BackendError> {
         let sandbox = self.running(name).await?;
         let fs = sandbox.fs();
-        let metadata = fs.stat(path).await.map_err(backend_error)?;
-        if metadata.kind != FsEntryKind::File {
-            return Err(BackendError::NotAFile(path.to_owned()));
+        regular_file(path, &fs.stat(path).await.map_err(backend_error)?)?;
+        let options = FsOpenOptions {
+            read: true,
+            ..FsOpenOptions::default()
+        };
+        let handle = fs.open_file(path, options).await.map_err(backend_error)?;
+        let read_handle = async {
+            let metadata = fs.stat_handle(&handle).await.map_err(backend_error)?;
+            regular_file(path, &metadata)?;
+            read.check(path, metadata.size)?;
+            let bytes = fs
+                .read_handle(&handle, read.offset, Some(read.length as u64))
+                .await
+                .map_err(backend_error)?;
+            Ok(FileSlice {
+                bytes: bytes.slice(..bytes.len().min(read.length)),
+                size: metadata.size,
+            })
         }
-        read.check(path, metadata.size)?;
-        let mut stream = fs.read_stream(path).await.map_err(backend_error)?;
-        let mut skip = read.offset;
-        let mut bytes = Vec::new();
-        while bytes.len() < read.length
-            && let Some(chunk) = stream.recv().await.map_err(backend_error)?
-        {
-            let skipped = usize::try_from(skip).unwrap_or(usize::MAX).min(chunk.len());
-            skip -= skipped as u64;
-            let kept = &chunk[skipped..];
-            bytes.extend_from_slice(&kept[..kept.len().min(read.length - bytes.len())]);
-        }
-        Ok(FileSlice {
-            bytes: Bytes::from(bytes),
-            size: metadata.size,
-        })
+        .await;
+        let closed = fs.close_handle(handle).await.map_err(backend_error);
+        let slice = read_handle?;
+        closed?;
+        Ok(slice)
     }
 
     async fn write_file(
@@ -477,6 +482,13 @@ fn stored_reference(reference: &str) -> String {
     reference
         .parse::<Reference>()
         .map_or_else(|_| reference.to_owned(), |parsed| parsed.to_string())
+}
+
+fn regular_file(path: &str, metadata: &FsMetadata) -> Result<(), BackendError> {
+    match metadata.kind {
+        FsEntryKind::File => Ok(()),
+        _ => Err(BackendError::NotAFile(path.to_owned())),
+    }
 }
 
 fn backend_error(error: MicrosandboxError) -> BackendError {

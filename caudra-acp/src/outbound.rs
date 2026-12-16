@@ -158,6 +158,8 @@ pub(crate) enum AskKind {
     Permission {
         request_id: String,
         exact_project_deny: bool,
+        /// Whether it acts in a computer, so a client's pick of one of its own grants answers it.
+        in_computer: bool,
         /// The card it was asked on, which a change to it is shown on too.
         tool_call_id: String,
     },
@@ -4175,6 +4177,7 @@ mod tests {
                 AskKind::Permission {
                     request_id: PROMPT_ID.to_owned(),
                     exact_project_deny: false,
+                    in_computer: false,
                     tool_call_id: CALL.to_owned(),
                 },
                 Rendering::Permission,

@@ -90,6 +90,9 @@ tempfile = { workspace = true }
 shell-words = { workspace = true }
 workspace-hack.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
+
 [dev-dependencies]
 criterion = { workspace = true }
 test-case = { workspace = true }

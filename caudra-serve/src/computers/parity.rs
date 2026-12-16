@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio_util::sync::CancellationToken;
-use workcell_shell::{ShellInput, ShellToolGroup};
+use workcell_shell::{OUTPUT_LIMIT_BYTES, ShellInput, ShellToolGroup};
 
 use crate::test_server::TestServer;
 
@@ -42,6 +42,17 @@ const PROGRESS_STEPS: usize = 20_000;
 /// its directory, and its time.
 const RUN_FIELDS: &[&str] = &["final_sequence", "relative_workdir", "duration_ms"];
 const TOOK: &str = "; took ";
+/// Small enough to split characters, escapes and redraws across chunks, and odd so the splits
+/// fall in different places on every line.
+const SMALL_CHUNK: usize = 5;
+const WIDE_STEPS: usize = 2_000;
+/// A line of the output that runs past the limit, newline included.
+const LIMIT_LINE_BYTES: usize = 64;
+/// How far past the limit that output runs: more than a pipe holds, so the command is still
+/// writing when it is stopped.
+const PAST_THE_LIMIT_BYTES: usize = 1024 * 1024;
+/// The fields that say how a stopped command ended.
+const ENDING_FIELDS: &[&str] = &["exit_code", "timed_out", "output_limit_exceeded"];
 
 /// Output a command prints, and how it exits.
 struct Canned {
@@ -85,6 +96,33 @@ fn redrawn_build() -> Canned {
     Canned {
         stdout,
         stderr: clean_build().stderr,
+        exit_code: 0,
+    }
+}
+
+/// Redraws of characters up to four bytes long, with a colour escape on every line.
+fn wide_redrawn_build() -> Canned {
+    let mut stdout = String::new();
+    for step in 0..WIDE_STEPS {
+        for frame in ["é", "€", "😀"] {
+            let _ = write!(stdout, "{frame} étape {step}\r");
+        }
+        let _ = writeln!(stdout, "\x1b[32m✓\x1b[0m construit {step} — café");
+    }
+    Canned {
+        stdout,
+        stderr: "avertissement : variable « x » inutilisée\n".repeat(WIDE_STEPS),
+        exit_code: 0,
+    }
+}
+
+/// Lines that run past the output limit the shell tool stops a command at.
+fn past_the_limit() -> Canned {
+    let line = format!("{}\n", "x".repeat(LIMIT_LINE_BYTES - 1));
+    let lines = (OUTPUT_LIMIT_BYTES as usize + PAST_THE_LIMIT_BYTES) / LIMIT_LINE_BYTES;
+    Canned {
+        stdout: line.repeat(lines),
+        stderr: String::new(),
         exit_code: 0,
     }
 }
@@ -159,6 +197,7 @@ fn in_a_computer(
     command: &str,
     canned: &Canned,
     filter: bool,
+    chunk: Option<usize>,
 ) -> ToolExecResult {
     server.server.computers().fake_backend().unwrap().on_exec(
         Command::Shell(command.to_owned()),
@@ -167,6 +206,7 @@ fn in_a_computer(
             stderr: canned.stderr.as_bytes().to_vec(),
             code: canned.exit_code,
             hangs: false,
+            chunk,
         },
     );
     let ctx = ctx(filter);
@@ -199,26 +239,48 @@ fn card(result: &ToolExecResult) -> Value {
     card
 }
 
-#[test_case(CARGO_BUILD, clean_build(), true ; "cargo_build")]
-#[test_case(PIPED_BUILD, clean_build(), true ; "a_pipeline_with_no_rule")]
-#[test_case(CARGO_BUILD, clean_build(), false ; "the_filter_off")]
-#[test_case(CARGO_BUILD, redrawn_build(), true ; "past_a_stream_window_with_redraws")]
-#[test_case(CARGO_BUILD, failed_build(), true ; "a_non_zero_exit")]
+#[test_case(CARGO_BUILD, clean_build(), true, None ; "cargo_build")]
+#[test_case(PIPED_BUILD, clean_build(), true, None ; "a_pipeline_with_no_rule")]
+#[test_case(CARGO_BUILD, clean_build(), false, None ; "the_filter_off")]
+#[test_case(CARGO_BUILD, redrawn_build(), true, None ; "past_a_stream_window_with_redraws")]
+#[test_case(CARGO_BUILD, failed_build(), true, None ; "a_non_zero_exit")]
+#[test_case(CARGO_BUILD, wide_redrawn_build(), true, Some(SMALL_CHUNK) ; "small_interleaved_chunks")]
+#[test_case(CARGO_BUILD, wide_redrawn_build(), false, Some(SMALL_CHUNK) ; "small_interleaved_chunks_unfiltered")]
 fn a_command_in_a_computer_answers_as_the_shell_tool_does(
     command: &str,
     canned: Canned,
     filter: bool,
+    chunk: Option<usize>,
 ) {
     let server = TestServer::start();
 
     let shell = on_this_machine(&server, command, &canned, filter);
-    let computer = in_a_computer(&server, command, &canned, filter);
+    let computer = in_a_computer(&server, command, &canned, filter, chunk);
 
     assert_eq!(
         computer.model_output.as_deref().map(without_time),
         shell.model_output.as_deref().map(without_time)
     );
     assert_eq!(card(&computer), card(&shell));
+    assert_eq!(computer.is_error, shell.is_error);
+    assert_eq!(computer.failure, shell.failure);
+}
+
+/// How much a stopped command printed before it was stopped depends on pipe timing, so only how
+/// it ended is compared.
+#[test]
+fn a_command_past_the_output_limit_ends_as_the_shell_tool_ends_it() {
+    let server = TestServer::start();
+    let canned = past_the_limit();
+
+    let shell = on_this_machine(&server, CARGO_BUILD, &canned, true);
+    let computer = in_a_computer(&server, CARGO_BUILD, &canned, true, None);
+
+    let (shell_card, computer_card) = (card(&shell), card(&computer));
+    assert_eq!(shell_card["output_limit_exceeded"], true);
+    for field in ENDING_FIELDS {
+        assert_eq!(computer_card[*field], shell_card[*field], "{field}");
+    }
     assert_eq!(computer.is_error, shell.is_error);
     assert_eq!(computer.failure, shell.failure);
 }

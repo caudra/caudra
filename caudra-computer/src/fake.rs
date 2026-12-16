@@ -43,6 +43,9 @@ pub struct CannedExec {
     pub code: i32,
     /// After its output, the command runs until it is killed.
     pub hangs: bool,
+    /// Replays each stream in chunks of at most this many bytes, stdout and stderr taking turns,
+    /// as a pipe hands them over; each stream whole when unset.
+    pub chunk: Option<usize>,
 }
 
 /// A file in a fake computer.
@@ -258,12 +261,17 @@ impl ComputerBackend for FakeBackend {
                 code: UNKNOWN_COMMAND_EXIT,
                 ..CannedExec::default()
             });
+        let chunk = output.chunk.unwrap_or(usize::MAX).max(1);
+        let mut stdout = output.stdout.chunks(chunk);
+        let mut stderr = output.stderr.chunks(chunk);
         let mut events = VecDeque::new();
-        if !output.stdout.is_empty() {
-            events.push_back(ExecEvent::Stdout(output.stdout.into()));
-        }
-        if !output.stderr.is_empty() {
-            events.push_back(ExecEvent::Stderr(output.stderr.into()));
+        loop {
+            let (out, err) = (stdout.next(), stderr.next());
+            if out.is_none() && err.is_none() {
+                break;
+            }
+            events.extend(out.map(|bytes| ExecEvent::Stdout(Bytes::copy_from_slice(bytes))));
+            events.extend(err.map(|bytes| ExecEvent::Stderr(Bytes::copy_from_slice(bytes))));
         }
         if !output.hangs {
             events.push_back(ExecEvent::Exited(output.code));
@@ -397,7 +405,7 @@ impl ComputerBackend for FakeBackend {
         let whole = FileRead {
             offset: 0,
             length: usize::MAX,
-            max_size: u64::MAX,
+            max_size: None,
         };
         let contents = self.read_file(name, guest, whole).await?.bytes;
         std::fs::write(host, contents).map_err(|error| BackendError::Runtime(error.to_string()))

@@ -145,16 +145,22 @@ pub enum ComputerAction {
     Steer,
     /// Reading a terminal another session opened.
     Read,
+    /// Sending a file of this machine into the computer.
+    Upload,
+    /// Bringing a file of the computer onto this machine.
+    Download,
 }
 
 impl ComputerAction {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Exec,
         Self::Send,
         Self::Write,
         Self::Open,
         Self::Steer,
         Self::Read,
+        Self::Upload,
+        Self::Download,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -165,6 +171,8 @@ impl ComputerAction {
             Self::Open => "terminal",
             Self::Steer => "steer",
             Self::Read => "read",
+            Self::Upload => "upload",
+            Self::Download => "download",
         }
     }
 
@@ -184,6 +192,8 @@ impl ComputerAction {
             Self::Open => "opening terminals in this computer",
             Self::Steer => "resizing and closing this computer's terminals",
             Self::Read => "reading any terminal in this computer",
+            Self::Upload => "sending files of this machine into this computer",
+            Self::Download => "bringing files of this computer onto this machine",
         }
     }
 }
@@ -562,8 +572,24 @@ pub(super) fn rule_options(
             .iter()
             .all(|resource| resource.attributes.contains_key(COMPUTER_ATTRIBUTE))
     {
-        add_computer_options(&mut options, resources, &reusable);
-        return options;
+        if resources.iter().any(|resource| resource.protected) {
+            if let Some(exact) = options
+                .iter_mut()
+                .find(|option| option.id == EXACT_CALL_OPTION)
+            {
+                exact.allowed_lifetimes = vec![PermissionLifetime::Once];
+            }
+            return options;
+        }
+        if !resources.iter().any(|resource| {
+            matches!(
+                resource.kind,
+                PermissionResourceKind::File | PermissionResourceKind::Directory
+            )
+        }) {
+            add_computer_options(&mut options, resources, &reusable);
+            return options;
+        }
     }
 
     if matches!(authority, PermissionAuthorityProfile::Url)
@@ -996,28 +1022,30 @@ fn command_pattern_constraints(
 
 /// What a call in a computer can be remembered as: the call itself this once, its command
 /// patterns for this session, or every call of its kind in this computer for this session or for
-/// good. Each grant names the computer by its ID and the action, so it reaches no other computer,
-/// no other kind of call, and none of this machine's commands. A read of another session's
-/// terminal is remembered for the session, so it asks once.
+/// good, which for commands and keys asks the user to confirm. Each grant names the computer by
+/// its ID and the action, so it reaches no other computer, no other kind of call, and none of this
+/// machine's commands. A read of another session's terminal is remembered for the session, for
+/// that terminal only, so it asks once.
 fn add_computer_options(
     options: &mut Vec<PermissionRuleOption>,
     resources: &[PermissionResource],
     reusable: &[PermissionLifetime],
 ) {
+    let Some(action) = resources.first().and_then(ComputerAction::of) else {
+        return;
+    };
     let Some(exact) = options
         .iter_mut()
         .find(|option| option.id == EXACT_CALL_OPTION)
     else {
         return;
     };
-    let reads = resources
-        .iter()
-        .all(|resource| resource.access == Some(PermissionResourceAccess::Read));
-    exact.allowed_lifetimes = vec![if reads {
-        PermissionLifetime::Conversation
-    } else {
-        PermissionLifetime::Once
-    }];
+    if action == ComputerAction::Read {
+        exact.rule.arguments = PermissionArgumentConstraint::Unconstrained;
+        exact.allowed_lifetimes = vec![PermissionLifetime::Conversation];
+        return;
+    }
+    exact.allowed_lifetimes = vec![PermissionLifetime::Once];
     let template = PermissionRuleOption {
         broad: true,
         is_default: false,
@@ -1027,7 +1055,8 @@ fn add_computer_options(
                  label: String,
                  description: String,
                  resources: Vec<PermissionResourceConstraint>,
-                 allowed_lifetimes: Vec<PermissionLifetime>| PermissionRuleOption {
+                 allowed_lifetimes: Vec<PermissionLifetime>,
+                 confirmation: Option<String>| PermissionRuleOption {
         id: id.into(),
         label,
         description,
@@ -1037,11 +1066,13 @@ fn add_computer_options(
             ..template.rule.clone()
         },
         allowed_lifetimes,
+        confirmation,
         ..template.clone()
     };
+    let commands = matches!(action, ComputerAction::Exec | ComputerAction::Send);
     if resources
         .iter()
-        .all(|resource| resource.kind == PermissionResourceKind::Command && !resource.protected)
+        .all(|resource| resource.kind == PermissionResourceKind::Command)
     {
         let (constraints, patterns, exact_fallbacks) = command_pattern_constraints(resources);
         if !patterns.is_empty() {
@@ -1060,41 +1091,49 @@ fn add_computer_options(
                 format!("Allow commands matching these patterns in this computer: {summaries}."),
                 constraints,
                 vec![PermissionLifetime::Conversation],
+                None,
             ));
         }
     }
-    if let Some(action) = resources.first().and_then(ComputerAction::of) {
-        let mut constraints: Vec<PermissionResourceConstraint> = Vec::new();
-        for resource in resources {
-            let mut constraint = resource_constraint(resource);
-            constraint.selector = PermissionResourceSelector::Any;
-            constraint.protected = None;
-            constraint
-                .attributes
-                .retain(|name, _| name == COMPUTER_ATTRIBUTE || name == COMPUTER_ACTION_ATTRIBUTE);
-            if !constraints.contains(&constraint) {
-                constraints.push(constraint);
-            }
+    let mut constraints: Vec<PermissionResourceConstraint> = Vec::new();
+    for resource in resources {
+        let constraint = PermissionResourceConstraint {
+            selector: PermissionResourceSelector::Any,
+            protected: Some(false),
+            attributes: computer_attributes(resource),
+            ..resource_constraint(resource)
+        };
+        if !constraints.contains(&constraint) {
+            constraints.push(constraint);
         }
-        options.push(grant(
-            COMPUTER_OPTION,
-            action.scope().to_owned(),
-            format!("Allow {}. It reaches no other computer.", action.scope()),
-            constraints,
-            reusable.to_vec(),
-        ));
     }
-    let ladder = match reads {
-        true => Some(EXACT_CALL_OPTION),
-        false => [COMMAND_PATTERNS_OPTION, COMPUTER_OPTION]
-            .into_iter()
-            .find(|id| options.iter().any(|option| option.id == *id)),
+    options.push(grant(
+        COMPUTER_OPTION,
+        action.scope().to_owned(),
+        format!("Allow {}. It reaches no other computer.", action.scope()),
+        constraints,
+        reusable.to_vec(),
+        commands.then(|| BROAD_SHELL_PHRASE.to_owned()),
+    ));
+    let ladder = match commands {
+        true => COMMAND_PATTERNS_OPTION,
+        false => COMPUTER_OPTION,
     };
-    if let Some(ladder) = ladder {
+    if options.iter().any(|option| option.id == ladder) {
         for option in options.iter_mut() {
             option.is_default = option.id == ladder;
         }
     }
+}
+
+/// The constraints that pin a grant to `resource`'s computer and action, none when it is not in
+/// one.
+fn computer_attributes(
+    resource: &PermissionResource,
+) -> BTreeMap<String, PermissionResourceSelector> {
+    let mut attributes = resource_constraint(resource).attributes;
+    attributes.retain(|name, _| name == COMPUTER_ATTRIBUTE || name == COMPUTER_ACTION_ATTRIBUTE);
+    attributes
 }
 
 /// How a workdir reads in a sentence, or a stand-in when the resource carries
@@ -1395,7 +1434,7 @@ pub(super) fn add_filesystem_options(
             },
             access: resource.access.clone(),
             protected: Some(false),
-            attributes: BTreeMap::new(),
+            attributes: computer_attributes(resource),
         });
     }
     roots.sort();
@@ -1436,20 +1475,18 @@ pub(super) fn add_filesystem_options(
         };
         let mut widened: Vec<PermissionResourceConstraint> = Vec::new();
         for resource in resources {
-            if widened.iter().any(|constraint| {
-                constraint.kind == resource.kind && constraint.access == resource.access
-            }) {
-                continue;
-            }
-            widened.push(PermissionResourceConstraint {
+            let constraint = PermissionResourceConstraint {
                 kind: resource.kind.clone(),
                 selector: PermissionResourceSelector::FilesystemSubtreeDigest {
                     digest: digest.clone(),
                 },
                 access: resource.access.clone(),
                 protected: Some(false),
-                attributes: BTreeMap::new(),
-            });
+                attributes: computer_attributes(resource),
+            };
+            if !widened.contains(&constraint) {
+                widened.push(constraint);
+            }
         }
         options.push(ladder.rung(
             format!("{SUBTREE_OPTION_ID}_{}", step + 1),

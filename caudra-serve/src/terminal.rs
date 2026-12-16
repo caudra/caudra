@@ -41,7 +41,7 @@ use axum::{Extension, Json};
 use caudra_computer::backend::{PtyJob, PtySpec as ComputerPtySpec};
 use caudra_config::LinkService;
 use caudra_files::fs::watch::Reach;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 #[cfg(unix)]
 use caudra_terminal_holder::session::{SystemTable, signal_session};
@@ -979,7 +979,17 @@ pub(crate) struct Terminal {
     /// that resolves them.
     asks: Mutex<Option<mpsc::Receiver<OpenFile>>>,
     closed: AtomicBool,
-    computer: Option<String>,
+    computer: Option<Inside>,
+}
+
+/// The computer a terminal runs inside: the name it had when the terminal opened, and its ID,
+/// which no other computer that later takes the name shares.
+#[derive(Clone)]
+pub(crate) struct Inside {
+    pub name: String,
+    pub id: ComputerId,
+    /// The session whose agent opened the terminal, `None` for one a person opened.
+    pub opener: Option<String>,
 }
 
 /// Where a terminal's pseudo terminal lives.
@@ -1173,7 +1183,7 @@ impl Terminal {
             cwd: self.cwd.clone(),
             command: self.command.clone(),
             exited: self.shared.exited(),
-            computer: self.computer.clone(),
+            computer: self.computer.as_ref().map(|inside| inside.name.clone()),
         }
     }
 
@@ -2470,7 +2480,7 @@ impl Terminals {
     #[cfg(target_os = "linux")]
     pub(crate) async fn start_in_computer<E, Started>(
         &self,
-        computer: &str,
+        computer: Inside,
         cwd: String,
         start: impl FnOnce(ComputerPtySpec) -> Started,
     ) -> Result<TerminalInfo, E>
@@ -2485,7 +2495,7 @@ impl Terminals {
         let job = start(computer::shell_spec(&cwd)).await?;
         let started = computer::start(
             reservation.id,
-            computer.to_owned(),
+            computer,
             cwd.into(),
             job,
             self.changes.clone(),

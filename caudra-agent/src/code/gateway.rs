@@ -75,7 +75,7 @@ const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const CAUTION_FIELD: &str = "caution";
 /// The field of a hosted value that names its tool's saved full output, filled in once dispatch
 /// saved it.
-const OUTPUT_ID_FIELD: &str = "output_id";
+pub(crate) const OUTPUT_ID_FIELD: &str = "output_id";
 pub(super) const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only. To vouch for this server or tool, mark it `read_only` in your global permissions.toml and approve it in /permissions";
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const UNKNOWN_NAME: &str = "Cannot find name '";

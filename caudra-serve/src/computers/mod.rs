@@ -38,7 +38,7 @@ use workcell_output_filter::{render_terminal, strip_escape_sequences};
 
 use crate::auth::Principal;
 use crate::node::NodeState;
-use crate::terminal::{TerminalInfo, TerminalRefusal};
+use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 
 pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
 pub(crate) use service::ComputerService;
@@ -124,8 +124,6 @@ pub(crate) enum ComputerRefusal {
     NotBase64(#[from] DecodeError),
     #[error("terminal {terminal} runs in computer {computer}")]
     OtherComputer { terminal: u64, computer: String },
-    #[error("computer {0} was removed and another took its name since the call was approved")]
-    Replaced(String),
     #[error(
         "timeout_sec must be from {MIN_EXEC_TIMEOUT_SECS} to {MAX_EXEC_TIMEOUT_SECS} seconds, not {0}"
     )]
@@ -171,9 +169,7 @@ impl ComputerRefusal {
             Self::NotText(_) | Self::NotBase64(_) | Self::Timeout(_) => {
                 (StatusCode::BAD_REQUEST, REASON_INVALID)
             }
-            Self::OtherComputer { .. } | Self::Replaced(_) => {
-                (StatusCode::CONFLICT, REASON_INVALID)
-            }
+            Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
             Self::Open(_)
             | Self::Home(_)
             | Self::Kernel(_)
@@ -209,6 +205,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             (StatusCode::CONFLICT, REASON_NOT_RUNNING)
         }
         RegistryError::Missing(_) => (StatusCode::CONFLICT, REASON_MISSING),
+        RegistryError::Replaced(_) => (StatusCode::CONFLICT, REASON_INVALID),
         RegistryError::TooManyRunning { .. } => (StatusCode::CONFLICT, REASON_TOO_MANY_RUNNING),
         RegistryError::Backend(BackendError::ImageNotFound(_)) => {
             (StatusCode::NOT_FOUND, REASON_IMAGE_NOT_FOUND)
@@ -413,17 +410,19 @@ async fn start(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = started(service(&state)?, name).await?;
+    let computer = started(service(&state)?, name, None).await?;
     Ok(Json(ComputerView::from(&computer)).into_response())
 }
 
+/// Starts computer `name`, refused when `expected` names another computer.
 async fn started(
     service: &Arc<ComputerService>,
     name: String,
+    expected: Option<ComputerId>,
 ) -> Result<Computer, ComputerRefusal> {
     service
-        .mutate(|computers| async move {
-            computers.start(&name).await?;
+        .mutate(move |computers| async move {
+            computers.start(&name, expected.as_ref()).await?;
             Ok(computers.get(&name).await?)
         })
         .await
@@ -433,17 +432,18 @@ async fn stop(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = stopped(service(&state)?, name).await?;
+    let computer = stopped(service(&state)?, name, None).await?;
     Ok(Json(ComputerView::from(&computer)).into_response())
 }
 
 async fn stopped(
     service: &Arc<ComputerService>,
     name: String,
+    expected: Option<ComputerId>,
 ) -> Result<Computer, ComputerRefusal> {
     service
-        .mutate(|computers| async move {
-            computers.stop(&name).await?;
+        .mutate(move |computers| async move {
+            computers.stop(&name, expected.as_ref()).await?;
             Ok(computers.get(&name).await?)
         })
         .await
@@ -457,7 +457,9 @@ async fn remove(
 ) -> Result<StatusCode, ComputerRefusal> {
     let Query(query) = query?;
     service(&state)?
-        .mutate(move |computers| async move { Ok(computers.remove(&name, query.stop).await?) })
+        .mutate(
+            move |computers| async move { Ok(computers.remove(&name, query.stop, None).await?) },
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -545,10 +547,20 @@ async fn open_terminal(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<(StatusCode, Json<TerminalInfo>), ComputerRefusal> {
-    Ok((StatusCode::CREATED, Json(terminal_in(state, name).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(terminal_in(state, name, None, None).await?),
+    ))
 }
 
-async fn terminal_in(state: Arc<NodeState>, name: String) -> Result<TerminalInfo, ComputerRefusal> {
+/// Opens a terminal in computer `name` for `opener`, refused when `expected` names another
+/// computer. The terminal keeps the ID of the computer it opened in.
+async fn terminal_in(
+    state: Arc<NodeState>,
+    name: String,
+    expected: Option<ComputerId>,
+    opener: Option<String>,
+) -> Result<TerminalInfo, ComputerRefusal> {
     tokio::spawn(async move {
         let computers = service(&state)?.computers().await?;
         let computer = computers.get(&name).await?;
@@ -556,10 +568,17 @@ async fn terminal_in(state: Arc<NodeState>, name: String) -> Result<TerminalInfo
             .settings
             .home()
             .unwrap_or_else(|| GUEST_ROOT.to_owned());
+        let id = computer.record.id;
+        let inside = Inside {
+            name: name.clone(),
+            id,
+            opener,
+        };
         state
             .terminals
-            .start_in_computer(&name, cwd, |spec| async {
-                Ok::<_, ComputerRefusal>(computers.start_pty(&name, spec).await?)
+            .start_in_computer(inside, cwd, |spec| async move {
+                let expected = expected.unwrap_or(id);
+                Ok::<_, ComputerRefusal>(computers.start_pty(&name, spec, Some(&expected)).await?)
             })
             .await
     })

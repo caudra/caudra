@@ -12,7 +12,7 @@ use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 use crate::backend::{
     BackendError, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, FileRead,
@@ -63,6 +63,8 @@ pub enum RegistryError {
     Missing(String),
     #[error("a computer storage task stopped: {0}")]
     Task(String),
+    #[error("computer `{0}` was removed and another took its name")]
+    Replaced(String),
 }
 
 /// What a new computer asks for. Unset fields take the `[computers]` defaults.
@@ -123,6 +125,10 @@ pub struct Computers {
     /// Held through each create, start, stop and remove, so `max_running` holds and none of
     /// them finds another half done.
     lifecycle: AsyncMutex<()>,
+    /// Held to write through each remove, and to read from the check of which computer a name
+    /// names until the call on it started, so no call lands in another computer that took the
+    /// name in between.
+    removal: AsyncRwLock<()>,
 }
 
 impl Computers {
@@ -139,6 +145,7 @@ impl Computers {
             catalog: Catalog::new(&config.images)?,
             config,
             lifecycle: AsyncMutex::default(),
+            removal: AsyncRwLock::default(),
         };
         let missing: Vec<String> = computers
             .list()
@@ -212,9 +219,14 @@ impl Computers {
         self.get(&spec.name).await
     }
 
-    pub async fn start(&self, name: &str) -> Result<(), RegistryError> {
+    /// Starts the computer `name`, refused when `expected` names another computer.
+    pub async fn start(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+    ) -> Result<(), RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.record(name).await?;
+        self.expected(name, expected).await?;
         let state = self.backend.info(name).await.map_err(gone(name))?.state;
         if !state.is_up() {
             self.ensure_capacity().await?;
@@ -223,16 +235,26 @@ impl Computers {
         self.touch(name).await
     }
 
-    pub async fn stop(&self, name: &str) -> Result<(), RegistryError> {
+    pub async fn stop(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+    ) -> Result<(), RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.record(name).await?;
+        self.expected(name, expected).await?;
         self.backend.stop(name).await.map_err(gone(name))
     }
 
     /// Removes the computer and its disk. A running one is refused unless `stop_first`.
-    pub async fn remove(&self, name: &str, stop_first: bool) -> Result<(), RegistryError> {
+    pub async fn remove(
+        &self,
+        name: &str,
+        stop_first: bool,
+        expected: Option<&ComputerId>,
+    ) -> Result<(), RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.record(name).await?;
+        let _removal = self.removal.write().await;
+        self.expected(name, expected).await?;
         match self.backend.info(name).await {
             Ok(info) if info.state.is_up() && !stop_first => {
                 return Err(RegistryError::Running(name.to_owned()));
@@ -297,8 +319,10 @@ impl Computers {
         &self,
         name: &str,
         mut spec: ExecSpec,
+        expected: Option<&ComputerId>,
     ) -> Result<Box<dyn ExecRun>, RegistryError> {
-        self.prepare(name, &mut spec.process).await?;
+        let _removal = self.removal.read().await;
+        self.prepare(name, &mut spec.process, expected).await?;
         self.backend.exec(name, &spec).await.map_err(gone(name))
     }
 
@@ -307,8 +331,10 @@ impl Computers {
         name: &str,
         path: &str,
         read: FileRead,
+        expected: Option<&ComputerId>,
     ) -> Result<FileSlice, RegistryError> {
-        self.record(name).await?;
+        let _removal = self.removal.read().await;
+        self.expected(name, expected).await?;
         self.backend
             .read_file(name, path, read)
             .await
@@ -320,8 +346,10 @@ impl Computers {
         name: &str,
         path: &str,
         contents: &[u8],
+        expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
-        self.record(name).await?;
+        let _removal = self.removal.read().await;
+        self.expected(name, expected).await?;
         self.backend
             .write_file(name, path, contents)
             .await
@@ -329,16 +357,27 @@ impl Computers {
     }
 
     /// Starts a terminal job, with the same user defaults as [`Computers::exec`].
-    pub async fn start_pty(&self, name: &str, mut spec: PtySpec) -> Result<PtyJob, RegistryError> {
-        self.prepare(name, &mut spec.process).await?;
+    pub async fn start_pty(
+        &self,
+        name: &str,
+        mut spec: PtySpec,
+        expected: Option<&ComputerId>,
+    ) -> Result<PtyJob, RegistryError> {
+        let _removal = self.removal.read().await;
+        self.prepare(name, &mut spec.process, expected).await?;
         self.backend
             .start_pty(name, &spec)
             .await
             .map_err(gone(name))
     }
 
-    async fn prepare(&self, name: &str, process: &mut ProcessSpec) -> Result<(), RegistryError> {
-        let record = self.record(name).await?;
+    async fn prepare(
+        &self,
+        name: &str,
+        process: &mut ProcessSpec,
+        expected: Option<&ComputerId>,
+    ) -> Result<(), RegistryError> {
+        let record = self.expected(name, expected).await?;
         let settings = decode(&record)?;
         if process.user.is_none()
             && let Some(home) = settings.home()
@@ -390,6 +429,20 @@ impl Computers {
             return Err(RegistryError::TooManyRunning { max });
         }
         Ok(())
+    }
+
+    /// The record of computer `name`, refused when `expected` names another computer: the one
+    /// a caller resolved the name to was removed and another took the name.
+    async fn expected(
+        &self,
+        name: &str,
+        expected: Option<&ComputerId>,
+    ) -> Result<ComputerRecord, RegistryError> {
+        let record = self.record(name).await?;
+        match expected.is_none_or(|expected| *expected == record.id) {
+            true => Ok(record),
+            false => Err(RegistryError::Replaced(name.to_owned())),
+        }
     }
 
     async fn record(&self, name: &str) -> Result<ComputerRecord, RegistryError> {
@@ -624,6 +677,29 @@ mod tests {
         }
     }
 
+    fn replaced(result: Result<(), RegistryError>) -> bool {
+        matches!(result, Err(RegistryError::Replaced(name)) if name == NAME)
+    }
+
+    #[test]
+    fn a_call_on_a_computer_since_replaced_is_refused() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            let first = computers.create(request(NAME, IMAGE)).await.unwrap();
+            let first = Some(&first.record.id);
+            computers.remove(NAME, true, first).await.unwrap();
+            let second = computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            assert!(replaced(computers.stop(NAME, first).await));
+            assert!(replaced(computers.start(NAME, first).await));
+            let ran = computers.exec(NAME, exec_spec(shell(SHELL)), first).await;
+            assert!(replaced(ran.map(drop)));
+            assert!(replaced(computers.remove(NAME, true, first).await));
+            computers.stop(NAME, Some(&second.record.id)).await.unwrap();
+        });
+    }
+
     #[test]
     fn a_computer_runs_stops_starts_and_is_removed() {
         let fixture = Fixture::new();
@@ -632,21 +708,21 @@ mod tests {
             let created = computers.create(request(NAME, IMAGE)).await.unwrap();
             assert_eq!(created.state, Some(ComputerState::Running));
             assert_eq!(created.record.created_by, USER_CREATOR);
-            computers.stop(NAME).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
             assert_eq!(
                 computers.get(NAME).await.unwrap().state,
                 Some(ComputerState::Stopped)
             );
-            computers.start(NAME).await.unwrap();
+            computers.start(NAME, None).await.unwrap();
             assert_eq!(
                 computers.get(NAME).await.unwrap().state,
                 Some(ComputerState::Running)
             );
             assert!(matches!(
-                computers.remove(NAME, false).await,
+                computers.remove(NAME, false, None).await,
                 Err(RegistryError::Running(name)) if name == NAME
             ));
-            computers.remove(NAME, true).await.unwrap();
+            computers.remove(NAME, true, None).await.unwrap();
             assert_unknown(computers.get(NAME).await, NAME);
             assert!(fixture.backend.list().await.unwrap().is_empty());
         });
@@ -727,13 +803,13 @@ mod tests {
                 Err(RegistryError::TooManyRunning { max: 1 })
             ));
             assert_unknown(computers.get(OTHER).await, OTHER);
-            computers.stop(NAME).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
             computers.create(request(OTHER, IMAGE)).await.unwrap();
             assert!(matches!(
-                computers.start(NAME).await,
+                computers.start(NAME, None).await,
                 Err(RegistryError::TooManyRunning { max: 1 })
             ));
-            computers.start(OTHER).await.unwrap();
+            computers.start(OTHER, None).await.unwrap();
         });
     }
 
@@ -803,9 +879,9 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec(), None).await.unwrap();
 
-            computers.stop(NAME).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
 
             assert_eq!(
                 job.attachment.recv().await.unwrap(),
@@ -821,7 +897,7 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec(), None).await.unwrap();
 
             job.attachment.write(END_SHELL).await.unwrap();
 
@@ -880,10 +956,10 @@ mod tests {
                 ]
             );
             assert!(matches!(
-                computers.start(NAME).await,
+                computers.start(NAME, None).await,
                 Err(RegistryError::Missing(name)) if name == NAME
             ));
-            computers.remove(NAME, false).await.unwrap();
+            computers.remove(NAME, false, None).await.unwrap();
             assert_unknown(computers.get(NAME).await, NAME);
         });
     }
@@ -904,7 +980,10 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            let mut run = computers.exec(NAME, exec_spec(command)).await.unwrap();
+            let mut run = computers
+                .exec(NAME, exec_spec(command), None)
+                .await
+                .unwrap();
             let output = collect(run.as_mut()).await.unwrap();
             assert_eq!(output.stdout, STDOUT);
             assert_eq!(output.code, code);
@@ -918,7 +997,7 @@ mod tests {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
             let mut run = computers
-                .exec(NAME, exec_spec(shell("nope")))
+                .exec(NAME, exec_spec(shell("nope")), None)
                 .await
                 .unwrap();
             let output = collect(run.as_mut()).await.unwrap();
@@ -933,9 +1012,9 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            computers.stop(NAME).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
             assert!(matches!(
-                computers.exec(NAME, exec_spec(shell("true"))).await,
+                computers.exec(NAME, exec_spec(shell("true")), None).await,
                 Err(RegistryError::Backend(BackendError::NotRunning(name))) if name == NAME
             ));
         });
@@ -947,7 +1026,7 @@ mod tests {
         block_on(async {
             let computers = fixture.open().await;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            let job = computers.start_pty(NAME, pty_spec()).await.unwrap();
+            let job = computers.start_pty(NAME, pty_spec(), None).await.unwrap();
             job.attachment.write(FIRST_INPUT).await.unwrap();
             assert_eq!(
                 job.attachment.recv().await.unwrap(),

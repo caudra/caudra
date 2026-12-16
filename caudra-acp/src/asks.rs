@@ -574,10 +574,11 @@ pub(crate) fn settle(
         AskKind::Permission {
             request_id,
             exact_project_deny,
+            in_computer,
             ..
         } => {
             let permissions = session.owner.permissions();
-            let answer = permission_answer(raw, exact_project_deny);
+            let answer = permission_answer(raw, exact_project_deny, in_computer);
             if !permissions.answer_as(&request_id, answer, by.clone())
                 && permissions.pending_request(&request_id).is_some()
             {
@@ -626,12 +627,18 @@ fn as_shown(raw: &Value, replaced: bool) -> Cow<'_, Value> {
 
 /// A response we cannot read still has to answer the agent, or the tool waits
 /// on a permission that will never come.
-pub(crate) fn permission_answer(raw: &Value, exact_project_deny: bool) -> PermissionAnswer {
+pub(crate) fn permission_answer(
+    raw: &Value,
+    exact_project_deny: bool,
+    in_computer: bool,
+) -> PermissionAnswer {
     match raw
         .get("result")
         .map(|result| serde_json::from_value::<RequestPermissionResponse>(result.clone()))
     {
-        Some(Ok(resp)) => permissions::outcome_to_answer(&resp.outcome, exact_project_deny),
+        Some(Ok(resp)) => {
+            permissions::outcome_to_answer(&resp.outcome, exact_project_deny, in_computer)
+        }
         _ => PermissionAnswer::Deny,
     }
 }
@@ -721,9 +728,11 @@ pub(crate) fn ask_permission_with_card(
             .collect()
     });
     let exact_project_deny = permissions::exact_project_deny_is_representable(&request);
+    let in_computer = permissions::in_computer(&request);
     let kind = AskKind::Permission {
         request_id: request.id.clone(),
         exact_project_deny,
+        in_computer,
         tool_call_id,
     };
     let asked = asker.outbound.ask_viewed(
@@ -738,6 +747,7 @@ pub(crate) fn ask_permission_with_card(
         let cancelled = permissions::outcome_to_answer(
             &RequestPermissionOutcome::Cancelled,
             exact_project_deny,
+            in_computer,
         );
         asker.permissions.answer(&request.id, cancelled);
     }
@@ -779,7 +789,7 @@ fn permission_request(
         fields.remove(MOBILE_TARGETS);
         fields.remove(MOBILE_TOOL);
     }
-    let options = match &request.presentation.place {
+    match &request.presentation.place {
         Some(place) => {
             if let Some(fields) = tool_call
                 .meta
@@ -790,7 +800,6 @@ fn permission_request(
             {
                 fields.insert(PERMISSION_PLACE.into(), json!(place));
             }
-            permissions::computer_options(request)
         }
         None => {
             if let Some(fields) = tool_call
@@ -801,8 +810,11 @@ fn permission_request(
             {
                 fields.remove(PERMISSION_PLACE);
             }
-            permissions::permission_options()
         }
+    }
+    let options = match permissions::in_computer(request) {
+        true => permissions::computer_options(request),
+        false => permissions::permission_options(),
     };
     AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
         sid.clone(),
@@ -1229,11 +1241,7 @@ mod tests {
             place,
             "{meta}"
         );
-        let offered = match place {
-            Some(_) => permissions::computer_options(&request),
-            None => permissions::permission_options(),
-        };
-        assert_eq!(asked.options, offered);
+        assert_eq!(asked.options, permissions::permission_options());
     }
 
     #[test]
@@ -1434,7 +1442,7 @@ mod tests {
         exact_project_deny: bool,
         expected: PermissionAnswer,
     ) {
-        assert_eq!(permission_answer(&raw, exact_project_deny), expected);
+        assert_eq!(permission_answer(&raw, exact_project_deny, false), expected);
     }
 
     fn url_elicitor(outbound: Outbound, pending: PendingState, url: bool) -> McpElicitor {

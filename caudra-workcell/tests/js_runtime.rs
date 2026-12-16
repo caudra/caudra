@@ -53,6 +53,13 @@ const COMPUTER_STDOUT: &str = "hi\n";
 const COMPUTER_SNIPPET: &str = r#"const run = await computer.exec("box", "echo hi");
 return run.exit_code === 0 && run.output.includes("\nhi\n");"#;
 const COMPUTER_RAN: &str = "true";
+const TIMEOUT_THROWN: &str = "true";
+const TIMED_OUT_SNIPPET: &str = r#"try {
+  await computer.exec("box", "sleep 900");
+  return "ran";
+} catch (error) {
+  return error.code === "timeout";
+}"#;
 const COMPUTER_ID: &str = "0f3c9a52";
 const COMPUTER_IMAGE: &str = "ubuntu";
 const COMPUTER_NETWORK: &str = "public";
@@ -132,27 +139,18 @@ pub fn production_host_draws_through_the_code_tool() {
     assert!(root.path().join(DRAWING_FILE).exists());
 }
 
-/// A `caudra serve` with one computer, whose every command prints [`COMPUTER_STDOUT`] and
-/// exits 0.
-struct PrintingComputers;
+/// A `caudra serve` with one computer, whose every command ends as its reply says.
+struct Computers(ExecReply);
 
-impl ComputerReach for PrintingComputers {
+impl ComputerReach for Computers {
     fn call(&self, call: AgentCall) -> Answer {
-        if let AgentRequest::Get { name } = call.request {
-            let computer = json!({"id": COMPUTER_ID, "name": name, "image": COMPUTER_IMAGE, "network": COMPUTER_NETWORK});
-            return Box::pin(async move { AgentReply::Ok(computer) });
-        }
-        let reply = ExecReply {
-            stdout: RenderedStream {
-                text: COMPUTER_STDOUT.to_owned(),
-                truncated: false,
-                redraws: 0,
-            },
-            stdout_utf8_bytes: COMPUTER_STDOUT.len() as u64,
-            exit_code: Some(0),
-            ..ExecReply::default()
+        let reply = match call.request {
+            AgentRequest::Get { name } => {
+                json!({"id": COMPUTER_ID, "name": name, "image": COMPUTER_IMAGE, "network": COMPUTER_NETWORK})
+            }
+            _ => json!(self.0),
         };
-        Box::pin(async move { AgentReply::Ok(json!(reply)) })
+        Box::pin(async move { AgentReply::Ok(reply) })
     }
 
     fn unavailable(&self) -> Option<String> {
@@ -164,10 +162,39 @@ impl ComputerReach for PrintingComputers {
 /// through the `code` tool and the hosted `computer` tool on the embedded runtime.
 #[cfg_attr(test, test)]
 pub fn production_host_runs_a_command_in_a_computer_through_the_code_tool() {
-    computer::install(Arc::new(PrintingComputers));
+    computer::install(Arc::new(Computers(printed())));
     let root = TempDir::new().expect("tempdir");
     let output = run_with_native_tools(root.path(), COMPUTER_SNIPPET);
     assert_eq!(output.result.as_deref(), Some(COMPUTER_RAN), "{output:?}");
+}
+
+/// A command that prints [`COMPUTER_STDOUT`] and exits 0.
+fn printed() -> ExecReply {
+    ExecReply {
+        stdout: RenderedStream {
+            text: COMPUTER_STDOUT.to_owned(),
+            truncated: false,
+            redraws: 0,
+        },
+        stdout_utf8_bytes: COMPUTER_STDOUT.len() as u64,
+        exit_code: Some(0),
+        ..ExecReply::default()
+    }
+}
+
+/// A `computer.exec` whose command ran out of time throws with the code `timeout`, as `shell`
+/// does in a snippet.
+#[cfg_attr(test, test)]
+pub fn production_host_throws_when_a_command_in_a_computer_times_out() {
+    let timed_out = ExecReply {
+        timed_out: true,
+        exit_code: None,
+        ..printed()
+    };
+    computer::install(Arc::new(Computers(timed_out)));
+    let root = TempDir::new().expect("tempdir");
+    let output = run_with_native_tools(root.path(), TIMED_OUT_SNIPPET);
+    assert_eq!(output.result.as_deref(), Some(TIMEOUT_THROWN), "{output:?}");
 }
 
 struct Echo;

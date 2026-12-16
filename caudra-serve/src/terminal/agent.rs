@@ -9,7 +9,8 @@ use tokio_tungstenite::tungstenite::Bytes;
 
 use super::screen::Screen;
 use super::{
-    Input, MAX_INPUT_BYTES, Terminal, TerminalId, TerminalRefusal, TerminalSize, Terminals, lock,
+    Input, Inside, MAX_INPUT_BYTES, Terminal, TerminalId, TerminalRefusal, TerminalSize, Terminals,
+    lock,
 };
 
 /// The input source an agent's keys come from, kept apart from every page's.
@@ -35,7 +36,7 @@ pub(crate) struct Shown {
 
 /// The computer a terminal runs inside, and its size.
 pub(crate) struct Placed {
-    pub computer: String,
+    pub computer: Inside,
     pub cols: u16,
     pub rows: u16,
 }

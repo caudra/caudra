@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::open::Opens;
 use super::{
-    Backend, COLORTERM_VALUE, COLORTERM_VARIABLE, Input, OUTPUT_THREAD, QUEUED_INPUT, START_SIZE,
-    Shared, TERM_VALUE, TERM_VARIABLE, Terminal, TerminalId, TerminalRefusal,
+    Backend, COLORTERM_VALUE, COLORTERM_VARIABLE, Input, Inside, OUTPUT_THREAD, QUEUED_INPUT,
+    START_SIZE, Shared, TERM_VALUE, TERM_VARIABLE, Terminal, TerminalId, TerminalRefusal,
 };
 use crate::node::NodeChanges;
 
@@ -72,7 +72,7 @@ pub(super) fn shell_spec(cwd: &str) -> PtySpec {
 /// thread of its own, and its input written and its end supervised on the server's runtime.
 pub(super) fn start(
     id: TerminalId,
-    computer: String,
+    computer: Inside,
     cwd: PathBuf,
     job: PtyJob,
     node: NodeChanges,
@@ -101,7 +101,7 @@ pub(super) fn start(
         });
         return Err(TerminalRefusal::start(error));
     }
-    tracing::info!(terminal = id.0, %computer, job = %job.id, "computer terminal started");
+    tracing::info!(terminal = id.0, computer = %computer.name, job = %job.id, "computer terminal started");
     let (size, sizes) = watch::channel(computer_size(START_SIZE));
     let closed = CancellationToken::new();
     let backend = Arc::new(Backend::Computer(InComputer {
@@ -247,6 +247,7 @@ mod tests {
     use caudra_computer::backend::{ComputerBackend, CreateSpec};
     use caudra_computer::fake::FakeBackend;
     use caudra_config::computers::ComputerNetwork;
+    use caudra_storage::id::ComputerId;
     use tokio::runtime::Builder;
 
     use super::*;
@@ -280,7 +281,12 @@ mod tests {
             let watcher = backend.attach_pty(NAME, &job.id, 0).await.unwrap();
             let node = NodeChanges::default();
             let mut terminals = node.subscribe();
-            let terminal = start(TerminalId(1), NAME.to_owned(), CWD.into(), job, node).unwrap();
+            let inside = Inside {
+                name: NAME.to_owned(),
+                id: ComputerId::generate(),
+                opener: None,
+            };
+            let terminal = start(TerminalId(1), inside, CWD.into(), job, node).unwrap();
             let Backend::Computer(computer) = &*terminal.backend else {
                 unreachable!("a computer terminal runs in a computer");
             };

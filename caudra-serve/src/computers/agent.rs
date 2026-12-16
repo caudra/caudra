@@ -22,6 +22,7 @@ use caudra_computer::backend::{
 };
 use caudra_computer::catalog::Catalog;
 use caudra_computer::registry::{AGENT_CREATOR, Computers, CreateRequest, RegistryError};
+use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -52,6 +53,9 @@ const AGENT_CALL_HEADROOM: usize = 64 * 1024;
 const MAX_CONTINUATION_BYTES: usize = 3;
 const NEWLINE: u8 = b'\n';
 const TERMINAL_LOST: &str = "the terminal's start ended without an answer";
+const EXEC_LOST: &str = "the command's start ended without an answer";
+/// How long killing a command may take before the server gives up on it.
+const KILL_BUDGET: Duration = Duration::from_secs(10);
 
 /// The routes only the command line's secret opens. A session's agent sends the secret it read
 /// from the server's record, as `caudra computer` does, so the server answers its calls as it
@@ -112,9 +116,19 @@ pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply
 
 async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, ComputerRefusal> {
     let service = service(state)?;
-    if let Some(approved) = &call.computer {
-        unreplaced(state, service, &call.request, approved).await?;
+    let expected = call
+        .computer
+        .as_deref()
+        .map(str::parse::<ComputerId>)
+        .transpose()
+        .map_err(|error| ComputerRefusal::Request {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: error.to_string(),
+        })?;
+    if let (Some(expected), Some(terminal)) = (expected, call.request.terminal()) {
+        unreplaced(state, terminal, expected)?;
     }
+    let expecting = expected.as_ref();
     let session = call.session;
     Ok(match call.request {
         AgentRequest::Images => json!(Catalog::new(&service.config().images)?.images()),
@@ -147,14 +161,18 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 &service.computers().await?.get(&name).await?
             ))
         }
-        AgentRequest::Start { name } => json!(ComputerView::from(&started(service, name).await?)),
-        AgentRequest::Stop { name } => json!(ComputerView::from(&stopped(service, name).await?)),
+        AgentRequest::Start { name } => {
+            json!(ComputerView::from(&started(service, name, expected).await?))
+        }
+        AgentRequest::Stop { name } => {
+            json!(ComputerView::from(&stopped(service, name, expected).await?))
+        }
         AgentRequest::Remove { name, stop } => {
             let removing = name.clone();
             service
-                .mutate(
-                    move |computers| async move { Ok(computers.remove(&removing, stop).await?) },
-                )
+                .mutate(move |computers| async move {
+                    Ok(computers.remove(&removing, stop, expected.as_ref()).await?)
+                })
                 .await?;
             json!({ "removed": name })
         }
@@ -167,45 +185,44 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         } => {
             let timeout = exec_timeout(timeout_sec)?;
             let computers = service.computers().await?;
-            json!(exec(&computers, &name, command, cwd, env, timeout).await?)
+            let spec = exec_spec(command, cwd, env, timeout);
+            json!(exec(computers, name, spec, expected).await?)
         }
         AgentRequest::Read {
             name,
             path,
             offset,
             length,
-        } => json!(read_page(service, &name, &path, offset, length).await?),
+        } => json!(read_page(service, &name, &path, offset, length, expecting).await?),
         AgentRequest::Write { name, path, text } => {
-            write(service, &name, &path, text.as_bytes()).await?;
+            write(service, &name, &path, text.as_bytes(), expecting).await?;
             json!({ "path": path, "bytes": text.len() })
         }
         AgentRequest::Upload { name, path, data } => {
             let bytes = STANDARD.decode(data)?;
-            write(service, &name, &path, &bytes).await?;
+            write(service, &name, &path, &bytes, expecting).await?;
             json!({ "path": path, "bytes": bytes.len() })
         }
         AgentRequest::Download { name, path } => {
-            let bytes = read_whole(service, &name, &path).await?;
+            let bytes = read_whole(service, &name, &path, expecting).await?;
             json!({ "data": STANDARD.encode(&bytes), "bytes": bytes.len() })
         }
         AgentRequest::Terminal { name, terminal } => {
             let id = match terminal {
                 Some(id) => TerminalId::from(id),
                 None => {
-                    let id = delivered_terminal(state, name.clone()).await?.id;
-                    if let Some(session) = session {
-                        service.opened(id, session);
-                    }
-                    id
+                    delivered_terminal(state, name.clone(), expected, session)
+                        .await?
+                        .id
                 }
             };
             let placed = state.terminals.placed(id)?;
             if let Some(asked) = terminal
-                && placed.computer != name
+                && placed.computer.name != name
             {
                 return Err(ComputerRefusal::OtherComputer {
                     terminal: asked,
-                    computer: placed.computer,
+                    computer: placed.computer.name,
                 });
             }
             json!({ "terminal": id, "cols": placed.cols, "rows": placed.rows })
@@ -243,38 +260,34 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         AgentRequest::Close { terminal } => {
             let id = TerminalId::from(terminal);
             Arc::clone(&state.terminals).close_in_computer(id).await?;
-            service.closed(id);
             json!({ "closed": terminal })
         }
         AgentRequest::Describe { terminal } => {
             let id = TerminalId::from(terminal);
-            let placed = state.terminals.placed(id)?;
-            let computer = service.computers().await?.get(&placed.computer).await?;
+            let inside = state.terminals.placed(id)?.computer;
+            let computer = service.computers().await?.get(&inside.name).await?;
+            if computer.record.id != inside.id {
+                return Err(RegistryError::Replaced(inside.name).into());
+            }
             json!(DescribeReply {
                 computer: json!(ComputerView::from(&computer)),
-                opener: service.opener(id),
+                opener: inside.opener,
             })
         }
     })
 }
 
-/// Refuses a call the user approved in the computer `approved` names when the computer it acts
-/// in is no longer that one: removed, and another created with its name.
-async fn unreplaced(
+/// Refuses a call on `terminal` that the user approved in the computer `approved` when the
+/// terminal runs in another: the one it opened in, which the terminal keeps the ID of.
+fn unreplaced(
     state: &Arc<NodeState>,
-    service: &ComputerService,
-    request: &AgentRequest,
-    approved: &str,
+    terminal: u64,
+    approved: ComputerId,
 ) -> Result<(), ComputerRefusal> {
-    let name = match (request.computer(), request.terminal()) {
-        (Some(name), _) => name.to_owned(),
-        (None, Some(terminal)) => state.terminals.placed(TerminalId::from(terminal))?.computer,
-        (None, None) => return Ok(()),
-    };
-    let computer = service.computers().await?.get(&name).await?;
-    match computer.record.id.to_string() == approved {
+    let inside = state.terminals.placed(TerminalId::from(terminal))?.computer;
+    match inside.id == approved {
         true => Ok(()),
-        false => Err(ComputerRefusal::Replaced(name)),
+        false => Err(RegistryError::Replaced(inside.name).into()),
     }
 }
 
@@ -283,11 +296,13 @@ async fn unreplaced(
 async fn delivered_terminal(
     state: &Arc<NodeState>,
     name: String,
+    expected: Option<ComputerId>,
+    opener: Option<String>,
 ) -> Result<TerminalInfo, ComputerRefusal> {
     let (deliver, delivered) = oneshot::channel();
     let opening = Arc::clone(state);
     tokio::spawn(async move {
-        let opened = terminal_in(Arc::clone(&opening), name).await;
+        let opened = terminal_in(Arc::clone(&opening), name, expected, opener).await;
         if let Err(Ok(undelivered)) = deliver.send(opened) {
             let terminals = Arc::clone(&opening.terminals);
             let id = undelivered.id;
@@ -310,6 +325,7 @@ async fn read_page(
     path: &str,
     offset: Option<u64>,
     length: Option<usize>,
+    expected: Option<&ComputerId>,
 ) -> Result<ReadReply, ComputerRefusal> {
     let offset = offset.unwrap_or_default();
     let length = length
@@ -318,12 +334,12 @@ async fn read_page(
     let read = FileRead {
         offset,
         length: length + 2 * MAX_CONTINUATION_BYTES,
-        max_size: u64::MAX,
+        max_size: None,
     };
     let slice = service
         .computers()
         .await?
-        .read_file(name, path, read)
+        .read_file(name, path, read, expected)
         .await?;
     let skipped = match offset {
         0 => 0,
@@ -359,16 +375,17 @@ async fn read_whole(
     service: &ComputerService,
     name: &str,
     path: &str,
+    expected: Option<&ComputerId>,
 ) -> Result<Bytes, ComputerRefusal> {
     let read = FileRead {
         offset: 0,
         length: MAX_FILE_BYTES + 1,
-        max_size: MAX_FILE_BYTES as u64,
+        max_size: Some(MAX_FILE_BYTES as u64),
     };
     let bytes = service
         .computers()
         .await?
-        .read_file(name, path, read)
+        .read_file(name, path, read, expected)
         .await?
         .bytes;
     bounded(path, bytes.len())?;
@@ -380,12 +397,13 @@ async fn write(
     name: &str,
     path: &str,
     contents: &[u8],
+    expected: Option<&ComputerId>,
 ) -> Result<(), ComputerRefusal> {
     bounded(path, contents.len())?;
     Ok(service
         .computers()
         .await?
-        .write_file(name, path, contents)
+        .write_file(name, path, contents, expected)
         .await?)
 }
 
@@ -408,15 +426,13 @@ fn exec_timeout(timeout_sec: Option<u64>) -> Result<Duration, ComputerRefusal> {
 
 /// Runs `command` with `sh -c` to its end, its timeout, or as much output as the shell tool lets
 /// a command write, rendering each stream as the shell tool renders its own.
-async fn exec(
-    computers: &Computers,
-    name: &str,
+fn exec_spec(
     command: String,
     cwd: Option<String>,
     env: BTreeMap<String, String>,
     timeout: Duration,
-) -> Result<ExecReply, ComputerRefusal> {
-    let spec = ExecSpec {
+) -> ExecSpec {
+    ExecSpec {
         command: Command::Shell(command),
         process: ProcessSpec {
             cwd,
@@ -424,9 +440,18 @@ async fn exec(
             user: None,
         },
         timeout: Some(timeout),
-    };
+    }
+}
+
+async fn exec(
+    computers: Arc<Computers>,
+    name: String,
+    spec: ExecSpec,
+    expected: Option<ComputerId>,
+) -> Result<ExecReply, ComputerRefusal> {
+    let timeout = spec.timeout.unwrap_or_default();
     let started = Instant::now();
-    let mut run = Running(Some(computers.exec(name, spec).await?));
+    let mut run = Running(Some(started_run(computers, name, spec, expected).await?));
     let deadline = started + timeout + EXEC_GRACE;
     let mut capture = Capture::default();
     let mut exit_code = None;
@@ -448,11 +473,11 @@ async fn exec(
             Ok(Err(error)) => return Err(RegistryError::Backend(error).into()),
         }
     };
-    match timed_out || output_limit_exceeded {
+    let killed = timed_out || output_limit_exceeded;
+    match killed {
         true => run.kill().await,
         false => run.ended(),
     }
-    let killed = timed_out || output_limit_exceeded;
     Ok(capture.reply(Ended {
         exit_code: exit_code.filter(|_| !killed),
         timed_out,
@@ -461,8 +486,30 @@ async fn exec(
     }))
 }
 
+/// Starts the command in a task of its own, which kills it when the call that asked was dropped
+/// before it heard of the command, so no command runs that nobody holds.
+async fn started_run(
+    computers: Arc<Computers>,
+    name: String,
+    spec: ExecSpec,
+    expected: Option<ComputerId>,
+) -> Result<Box<dyn ExecRun>, ComputerRefusal> {
+    let (deliver, delivered) = oneshot::channel();
+    tokio::spawn(async move {
+        let run = computers.exec(&name, spec, expected.as_ref()).await;
+        if let Err(Ok(undelivered)) = deliver.send(run) {
+            terminate(undelivered).await;
+        }
+    });
+    let run = delivered.await.map_err(|_| ComputerRefusal::Request {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: EXEC_LOST.to_owned(),
+    })?;
+    Ok(run?)
+}
+
 /// A command the server killed unless it ended, so a call that is dropped or runs out of time
-/// stops it.
+/// stops it. The kill runs in a task of its own, so dropping the call mid-kill keeps it going.
 struct Running(Option<Box<dyn ExecRun>>);
 
 impl Running {
@@ -478,25 +525,33 @@ impl Running {
     }
 
     async fn kill(&mut self) {
-        if let Some(mut run) = self.0.take() {
-            kill(run.as_mut()).await;
+        if let Some(run) = self.0.take()
+            && let Err(error) = tokio::spawn(terminate(run)).await
+        {
+            tracing::warn!(%error, "a computer command's kill did not finish");
         }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(mut run) = self.0.take()
+        if let Some(run) = self.0.take()
             && let Ok(runtime) = Handle::try_current()
         {
-            runtime.spawn(async move { kill(run.as_mut()).await });
+            runtime.spawn(terminate(run));
         }
     }
 }
 
-async fn kill(run: &mut dyn ExecRun) {
-    if let Err(error) = run.kill().await {
-        tracing::warn!(%error, "a computer command was not killed");
+/// Kills `run`, giving up after [`KILL_BUDGET`] so a backend that never answers holds no task.
+async fn terminate(mut run: Box<dyn ExecRun>) {
+    match time::timeout(KILL_BUDGET, run.kill()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "a computer command was not killed"),
+        Err(_) => tracing::warn!(
+            budget_secs = KILL_BUDGET.as_secs(),
+            "a computer command's kill ran out of time"
+        ),
     }
 }
 
@@ -633,15 +688,15 @@ mod tests {
     };
     use caudra_computer::backend::{BackendError, Command};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
-    use caudra_computer::registry::AGENT_CREATOR;
+    use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
     use tokio::time::{self, Instant};
-    use workcell_shell::{OutputCapture, ShellStream};
+    use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
-    use super::{ComputerRefusal, since};
-    use crate::terminal::{Printed, TerminalId, TerminalRefusal};
+    use super::{Capture, ComputerRefusal, NEWLINE, since};
+    use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
 
     const CURSOR: u64 = 100;
@@ -836,6 +891,7 @@ mod tests {
                 stderr: STDERR.as_bytes().to_vec(),
                 code: EXIT_CODE,
                 hangs: false,
+                chunk: None,
             },
         );
 
@@ -1112,17 +1168,9 @@ mod tests {
 
         let described: DescribeReply =
             serde_json::from_value(rig.call(AgentRequest::Describe { terminal }).unwrap()).unwrap();
-        rig.call(AgentRequest::Close { terminal }).unwrap();
 
         assert_eq!(described.computer["id"], created["id"]);
         assert_eq!(described.opener.as_deref(), Some(SESSION));
-        assert!(
-            rig.server
-                .server
-                .computers()
-                .opener(TerminalId::from(terminal))
-                .is_none()
-        );
     }
 
     #[test]
@@ -1167,7 +1215,7 @@ mod tests {
 
         assert_eq!(
             refused,
-            Err(ComputerRefusal::Replaced(NAME.to_owned()).to_string())
+            Err(RegistryError::Replaced(NAME.to_owned()).to_string())
         );
         assert!(allowed.is_ok(), "{allowed:?}");
     }
@@ -1257,6 +1305,19 @@ mod tests {
             "{}",
             reply.body
         );
+    }
+
+    #[test_case(0, true ; "at_the_limit")]
+    #[test_case(1, false ; "past_the_limit")]
+    fn output_stops_past_the_limit_the_shell_tool_stops_at(past: u64, writes_on: bool) {
+        let mut capture = Capture {
+            raw_bytes: OUTPUT_LIMIT_BYTES - 1,
+            ..Capture::default()
+        };
+
+        let pushed = capture.push(ShellStream::Stdout, &vec![NEWLINE; 1 + past as usize]);
+
+        assert_eq!(pushed, writes_on);
     }
 
     fn printed(bytes: &[u8], exited: bool, cut: bool) -> SinceReply {

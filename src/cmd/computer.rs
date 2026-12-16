@@ -168,15 +168,15 @@ mod linux {
                 println!("Created {}.", created.record.name);
             }
             ComputerAction::Start { name } => {
-                runtime.block_on(computers.start(&name))?;
+                runtime.block_on(computers.start(&name, None))?;
                 println!("Started {name}.");
             }
             ComputerAction::Stop { name } => {
-                runtime.block_on(computers.stop(&name))?;
+                runtime.block_on(computers.stop(&name, None))?;
                 println!("Stopped {name}.");
             }
             ComputerAction::Rm { name, force } => {
-                runtime.block_on(computers.remove(&name, force))?;
+                runtime.block_on(computers.remove(&name, force, None))?;
                 println!("Removed {name}.");
             }
             ComputerAction::Exec { name, command } => {
@@ -301,7 +301,7 @@ mod linux {
             process: ProcessSpec::default(),
             timeout: None,
         };
-        let mut run = computers.exec(name, spec).await?;
+        let mut run = computers.exec(name, spec, None).await?;
         let mut code = 0;
         while let Some(event) = run.next().await? {
             match event {
@@ -326,7 +326,7 @@ mod linux {
             },
             size: terminal_size()?,
         };
-        let job = computers.start_pty(name, spec).await?;
+        let job = computers.start_pty(name, spec, None).await?;
         let attachment: Arc<dyn PtyAttachment> = Arc::from(job.attachment);
         let _raw = RawMode::enter()?;
         let (input, mut typed) = mpsc::channel(INPUT_QUEUE);

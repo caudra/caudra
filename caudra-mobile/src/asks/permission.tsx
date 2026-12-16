@@ -11,6 +11,7 @@ const WHOLE_FILE = "Whole file"
 const OTHER_INPUT = "Other input"
 const SCOPES = "Scopes"
 const THIS_CALL_ONLY = "This decision applies to this call only."
+const AS_LONG_AS_NAMED = "An allow below lasts as long as it says."
 const REVIEW_ON_COMPUTER = "Review on the computer to allow this call."
 const SCROLL_TO_ALLOW = "Scroll to the end to allow"
 const REMEMBER = "Remember a decision"
@@ -113,7 +114,7 @@ function PermissionReview({ ask, answer, asker }: PermissionProps) {
   const lasting = ask.options.filter((option) => option.kind === "allow_always" || option.kind === "reject_always")
   return (
     <SheetContent onEndReached={faithful && !seen ? () => setSeen(true) : undefined} footer={<>
-      <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{faithful ? THIS_CALL_ONLY : REVIEW_ON_COMPUTER}</Text>
+      <Text testID="permission-lifetime" className="text-sm text-muted-foreground">{!faithful ? REVIEW_ON_COMPUTER : once ? THIS_CALL_ONLY : AS_LONG_AS_NAMED}</Text>
       <ErrorText text={ask.policyDenied} />
       {faithful && !seen && (once || lasting.some(option => option.kind === "allow_always")) && <Text className="text-sm text-muted-foreground">{SCROLL_TO_ALLOW}</Text>}
       <Buttons>

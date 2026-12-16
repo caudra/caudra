@@ -244,6 +244,7 @@ mod tests {
     use caudra_storage::StateDir;
     use futures_lite::future;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio_util::sync::CancellationToken;
 
     use super::{
@@ -268,28 +269,23 @@ mod tests {
         }))
     }
 
-    #[test]
-    fn a_terminal_without_a_server_is_told_to_start_one() {
-        let (_dir, state_dir) = state_dir();
-
-        let reach = computer_reach(state_dir);
-
-        assert_eq!(reach.unavailable().as_deref(), Some(NOT_SERVING));
-        assert_eq!(listed(&*reach), AgentReply::Error(NOT_SERVING.to_owned()));
-    }
-
-    #[test]
-    fn sessions_of_a_node_reach_no_computers_until_it_stops() {
+    /// A session reaches no computers without a server, nor on a node until it stops, and is
+    /// told why.
+    #[test_case(false, NOT_SERVING ; "without_a_server")]
+    #[test_case(true, ON_NODE ; "on_a_node")]
+    fn a_session_that_reaches_no_computers_is_told_why(on_node: bool, expected: &str) {
         let (_dir, state_dir) = state_dir();
         let stop = CancellationToken::new();
+        if on_node {
+            serve_no_sessions(stop.clone());
+        }
 
-        serve_no_sessions(stop.clone());
-        let on_node = computer_reach(state_dir.clone());
+        let reach = computer_reach(state_dir.clone());
         stop.cancel();
         let after = computer_reach(state_dir);
 
-        assert_eq!(on_node.unavailable().as_deref(), Some(ON_NODE));
-        assert_eq!(listed(&*on_node), AgentReply::Error(ON_NODE.to_owned()));
+        assert_eq!(reach.unavailable().as_deref(), Some(expected));
+        assert_eq!(listed(&*reach), AgentReply::Error(expected.to_owned()));
         assert_eq!(after.unavailable().as_deref(), Some(NOT_SERVING));
     }
 

@@ -257,12 +257,13 @@ pub struct JobSummary {
 }
 
 /// Which bytes of a guest file a read takes: at most `length` from `offset`, of a regular file
-/// no larger than `max_size`.
+/// no larger than `max_size` when one is set. A ranged read touches only the bytes it takes, so a
+/// page of a file of any size costs its own length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileRead {
     pub offset: u64,
     pub length: usize,
-    pub max_size: u64,
+    pub max_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,13 +276,13 @@ pub struct FileSlice {
 impl FileRead {
     /// Refuses a file of `size` bytes past [`FileRead::max_size`].
     pub fn check(&self, path: &str, size: u64) -> Result<(), BackendError> {
-        match size > self.max_size {
-            true => Err(BackendError::TooLarge {
+        match self.max_size {
+            Some(max) if size > max => Err(BackendError::TooLarge {
                 path: path.to_owned(),
                 size,
-                max: self.max_size,
+                max,
             }),
-            false => Ok(()),
+            _ => Ok(()),
         }
     }
 }
