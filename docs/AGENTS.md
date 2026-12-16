@@ -41,6 +41,14 @@ Write so that a reader finds the fact they came for and can act on it. Load `pst
 - Lead with what the reader does or sees. Edge cases follow the common case, in a list introduced as limits or edge cases.
 - Write commands, keys, config keys, and UI labels exactly as Caudra shows them, in code formatting.
 
+## Usage, not internals
+
+Write for someone who uses Caudra.
+
+- Keep what a user sees, sets, or acts on: what happens from their side, defaults, limits, config keys, commands, keys, and error messages with what to do about them.
+- Leave out how Caudra works inside: threads, transactions, timing internals, storage formats, compression, schema versions, algorithms, and reasons that only matter to Caudra developers.
+- Keep a limit or edge case only when it changes what the user does.
+
 ## The agent as a reader
 
 The `caudra-docs` skill loads one section at a time, by address (`caudra-docs/<page>#<section>`) or through search. Write each section for a reader who arrives at it without the rest of the page.
@@ -73,7 +81,7 @@ Draw a Mermaid diagram when the reader would otherwise build the picture in thei
 ## Rewriting a page
 
 - Keep every heading anchor. When the words of a heading change, keep the old anchor by ending the heading with `{#old-anchor}`.
-- Keep every fact unless the code shows it is wrong. Removing repetition is fine. Name each fact you drop or correct in the commit message.
+- Keep every fact unless the code shows it is wrong, or it describes [internals](#usage-not-internals). Removing repetition is fine. Name each fact you drop or correct in the commit message, and list each internal you drop.
 - A rewrite may make a page longer only through tables and diagrams. Its prose gets shorter.
 
 ## Terminology
