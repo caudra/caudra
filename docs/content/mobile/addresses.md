@@ -5,32 +5,121 @@ description: "The local, Tailscale, and connect addresses Caudra Mobile learns f
 
 After it signs in, the app asks the server for every address that reaches it: its addresses on local networks, its Tailscale addresses, and its connect address while connect is on. The server never lists loopback addresses. The app asks again each time it reaches the server.
 
-When it starts, or after it lost the server, the app first tries the address that worked last. Then it tries the local and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address, waiting up to 10 seconds. A phone paired at home therefore reaches the server through the relay when you leave. After you [rotate the connect address](/docs/connect/#rotate-the-address), the app learns the new one the next time it reaches the server at a local or Tailscale address. A phone that reaches the server only through connect must pair again, and the warning on the home screen offers **Pair again** when the connect address fails its secure connection.
+## Address order
 
-While the app uses the connect address and is open, it checks the local and Tailscale addresses again in the background: 5 seconds after it picks the relay, then after 30 seconds, waiting twice as long after each check that fails, at most 10 minutes. It stops while the app is in the background, and starts over after a network change or when you open the app again. When an address passes the pairing-key check below, the app moves there, and its chat and terminal sockets open again as they do after a network change. Linked nodes pick addresses the same way, as [Address fallback](/docs/connect/#address-fallback) describes.
+At startup or after losing the server, the app prefers the last working address, even if it went through the relay. `Reconnect` gives nearby addresses priority instead.
 
-The line under the server name on the home screen, the line under a chat's title, and the server's card under **Paired servers** in **Settings** show how the phone reaches the server: **LAN**, **Tailscale**, **Direct**, **Relay**, or **This machine**, with `· QUIC` when its sockets run over HTTP/3. Tap it, or choose **Connection** in the server menu, to see the address, the protocol, and whether the app is checking for a closer address, already uses the closest one, or reaches the server only through the relay. **Reconnect** there tries the addresses again, closest first, and opens the chat and status sockets again.
+```mermaid
+flowchart TD
+  Pick{Which address to use?} -->|startup or connection lost| Last{Last address still works?}
+  Pick -->|Reconnect| Near{Local or Tailscale available?}
+  Last -->|no| Near
+  Last -->|yes| Keep[Use last address]
+  Near -->|yes| Direct[Use nearby address]
+  Near -->|no| Connect{Connect available?}
+  Connect -->|yes| Relay[Use relay]
+  Connect -->|no| Warn[Show connection problem]
+```
 
-Under **Addresses**, the server's card in **Settings** lists every address the app knows for the server, the connect address and the addresses a merge added among them. Each row shows the kind, **Direct**, **Tailscale**, or **caudra connect**, and the host. **In use** marks the address the app reaches the server at, and **Last used** marks it while the server is out of reach. Tap a row to copy the address.
+The app checks addresses together and uses the first that passes the [pairing-key check](#pairing-key-check) in order of preference. Among the remaining addresses, local comes before Tailscale, then Connect. A phone paired at home can therefore reach the server through the relay when you leave.
 
-On Android, the app opens the sockets that carry chats and terminals over HTTP/3 when they go to a connect address on the hosted relays. When the app cannot send a socket's opening over QUIC within 3 seconds, such as on a network that blocks UDP, the socket opens as a WebSocket instead. Later sockets to that address do the same until the phone changes networks. Once the opening went out, a failure, or no answer within 10 seconds, closes the socket without a WebSocket attempt. When the phone changes networks, the app closes its chat sockets and opens them again, as it does when it wakes.
+- While the app is open on the relay, it keeps looking for a local or Tailscale address. When one passes the check, the app switches and reopens chat and terminal connections.
+- Checks stop in the background and restart when you open the app or change networks.
+- Linked nodes also support [address fallback](/docs/connect/#address-fallback).
 
-When the server has [direct connections](/docs/connect/#direct-connections) on and the Android app reaches it at a local or Tailscale address, the app opens chat and terminal sockets over QUIC at that address, under the connect address's name and certificate. The home screen then shows **LAN · QUIC** or **Tailscale · QUIC**. When QUIC does not answer within 3 seconds, the sockets open as WebSockets at the same address and never go through the relay. Later sockets do the same until the phone changes networks.
+After you [rotate the connect address](/docs/connect/#rotate-the-address), the app learns the new one the next time it reaches the server at a local or Tailscale address. A phone that reaches the server only through connect must pair again. The warning on the home screen offers `Pair again` when the connect address fails its secure connection.
 
-When the server has direct connections on and the Android app's sockets reach it over QUIC through the relay, the app asks the server to punch a hole and punches from the same socket. Once a punch gets through, later chat and terminal sockets open at the server's public address, still under the connect address's name and certificate, and the home screen shows **Direct**. Other requests keep using the relay. A punch never starts while the app reaches the server over a local or Tailscale address. A round that gets no hole is tried again after 15 seconds, waiting twice as long after each failure, at most 10 minutes. After a network change, the app opens sockets through the relay again and punches anew. The iOS app always uses the relay.
+## Connection status
 
-A private address such as `192.168.1.20` can belong to another computer on another network. So the server must prove it is the one the phone paired with before the app sends its device token there. The sign-in answer gives the app a pairing key, which is separate from the token. Each time the app picks an address, again after it returns from the background, and again after any change the phone reports about its network, it sends a random challenge that only its server can answer with that key. The server answers only for an address the connection itself shows. That is the IP address and port the challenge arrived on, the connect address when the challenge came through the relay, or loopback and `localhost` when the challenge arrived on loopback. A host that forwards the challenge to your server from another address therefore fails the check. Origins, host names, and IP addresses that `[serve] allowed_origins` or `allowed_hosts` lists pass as configured, so list only addresses that reach this server.
+The phone shows how it reaches the server on the line under the server name on the home screen, the line under a chat's title, and the server's card under `Paired servers` in `Settings`.
 
-Behind a port forward, such as a router or Docker publishing the server's port, the challenge arrives on another address than the one the phone uses. The app then reports that the server cannot tell the address is its own. Add the address the phone uses to `[serve] allowed_origins`. A router that forwards a public port to the server's private address has another effect. Anyone who reaches the public port gets answers for that private address, so a host at the same private address on another network can relay the phone's challenge to your server and pass the check.
+| Label | The phone reaches the server |
+| --- | --- |
+| `LAN` | At an address on a local network |
+| `Tailscale` | At a Tailscale address |
+| `Direct` | At a public address, including after a [hole punch](#quic-sockets-on-android) |
+| `Relay` | Through the connect relay |
+| `This machine` | At a loopback address |
+| `· QUIC` after a label | Over HTTP/3, for its sockets |
 
-The app skips an address that fails the check, redirects, or does not know the challenge, and reports that another server answered there. It loads chat images itself, only from an address that passed, and shows a cached chat's images as unavailable until one does. A network change makes every address reached over plain HTTP pass the check again before the next request. An HTTPS address keeps its check, because the phone verifies its certificate on every request. Only a 401 from an address that passed since the app last returned from the background or saw the network change signs the phone out. If the app cannot read the pairing key it kept, it sends the token nowhere and asks you to pair again.
+Tap the line, or choose `Connection` in the server menu, to see the address, the protocol, and one of these:
 
-A phone paired before this check has no pairing key yet. It fetches one once, from the address it signed in at or from the connect address. Until it has one, it sends its token only to those two addresses, and only they can sign it out. It never uses a local address it found on its own, and it asks you to pair again when no other address answers. A phone that an earlier version of the app signed in has no saved sign-in address, so without Connect it must pair again. A server older than this check gives no pairing key, so the app reaches it only at the address it signed in at or its connect address. Update `caudra serve` to use its other addresses.
+- `Checking for a closer route…`
+- `Using the closest route`
+- `Only reachable through the relay`
 
-When the server makes a new `pairing.key`, it warns at startup that phones paired with it must pair again. When it cannot open `pairing.key`, for example because a parent of its state directory is writable by your group, it says why at startup. Browsers still sign in, but a phone can neither pair with it nor check it, and the app says that the server cannot open its pairing key. Fix what the warning names, then restart the server.
+`Reconnect` there tries the addresses again, closest first, and opens the chat and status sockets again.
 
-If you cancel a pairing after the server already signed the phone in, the app signs that device out only at an address that already passed the check. Otherwise the device stays in [Devices](/docs/serve/sign-in/#devices) until you sign it out there or it expires.
+Under `Addresses`, the server's card in `Settings` lists every address the app knows for the server, including the connect address and the addresses a merge added. Each row shows the kind, `Direct`, `Tailscale`, or `caudra connect`, and the host. `In use` marks the address the app reaches the server at, and `Last used` marks it while the server is out of reach. Tap a row to copy the address.
 
-The check keeps the token away from the wrong server. It cannot hide plain HTTP from someone who intercepts traffic to your server, so use [Caudra Connect](/docs/connect/) or Tailscale on networks you do not trust.
+## QUIC sockets on Android
 
-If the secure connection fails after you turn on Connect, allow a few minutes for the certificate. If the server refuses the origin, try a fresh pairing link or check `[serve] allowed_origins`. The app also reports timeouts and sign-outs. For a sign-out, tap **Pair again**. When you connect to an older server, the app warns if the version is too old and explains which controls need an upgrade.
+On Android, chats and terminals can use HTTP/3 (QUIC) through the hosted relays or, with [direct connections](/docs/connect/#direct-connections) on, at a nearby address.
+
+| Route | Home screen | Where chat and terminal sockets open |
+| --- | --- | --- |
+| Hosted relay | `Relay · QUIC` | At the connect address |
+| Local or Tailscale with direct connections on | `LAN · QUIC` or `Tailscale · QUIC` | At the same address, without the relay |
+| Successful hole punch | `Direct · QUIC` | At the server's public address for new sockets. Other requests still use the relay |
+
+Direct QUIC connections use the connect address's name and certificate. Android tries hole punching only through a QUIC relay with direct connections on. After a network change, the app starts on the relay again and tries a new punch. On iOS, connections through Connect stay on the relay.
+
+If the app cannot send the opening request over QUIC, for example because the network blocks UDP, it switches to WebSockets at the same address. Later sockets use WebSockets there until the network changes. If the request went out but failed or timed out, the socket closes without a WebSocket attempt. The app reopens chat sockets when the network changes or the app wakes.
+
+## Pairing-key check
+
+The pairing-key check keeps the app's device token away from a server it did not pair with. A private address such as `192.168.1.20` can belong to another computer on another network, so the server must prove it is the one the phone paired with before the app sends its token there.
+
+At sign-in, the app gets a pairing key separate from the token. It checks the server when it picks an address and when it returns from the background. After a network change, the app rechecks plain HTTP addresses before the next request. HTTPS addresses stay verified because the phone checks the certificate on every request.
+
+The server answers the app's pairing-key challenge only for addresses it recognizes. A host forwarding the challenge from an unrecognized address fails the check.
+
+| The challenge arrived | The server answers for |
+| --- | --- |
+| Directly | The IP address and port the challenge arrived on |
+| Through the relay | The connect address |
+| On loopback | Loopback and `localhost` |
+| Any way | Origins, host names, and IP addresses that `[serve] allowed_origins` or `allowed_hosts` lists. List only addresses that reach this server |
+
+The check cannot protect plain HTTP traffic from interception. Use [Caudra Connect](/docs/connect/) or Tailscale on networks you do not trust.
+
+### Port forwards
+
+A router or Docker port forward can change the address the server sees. If the app says `The server answers at this address through a port forward, so it cannot tell the address is its own.`, add the address the phone uses to `[serve] allowed_origins`.
+
+A router that forwards a public port to the server's private address has another effect. Anyone who reaches the public port gets answers for that private address. A host at the same private address on another network can then relay the phone's challenge to your server and pass the check.
+
+### When an address fails the check
+
+The app skips an address if the server fails the check, redirects, or does not recognize the challenge. If you see `The server at this address did not prove it is the one this device paired with.`, join the computer's network or pair again with a new link.
+
+- The app shows cached chat images as unavailable until an address passes the check. It loads images only from a verified address.
+- Only a 401 from an address that passed since the app last returned from the background or saw the network change signs the phone out.
+- If the app cannot read the pairing key it kept, it sends the token nowhere and asks you to pair again.
+- If you cancel a pairing after the server already signed the phone in, the app signs that device out only at an address that already passed the check. Otherwise the device stays in [Devices](/docs/serve/sign-in/#devices) until you sign it out there or it expires.
+
+### Phones and servers without a pairing key
+
+Without a pairing key, the app uses only the sign-in address and the connect address. Only those addresses receive the token or can sign the phone out.
+
+- A phone paired before the check existed gets a key from either address. If neither answers, the app asks you to pair again instead of using a local address it discovered.
+- If an older app saved no sign-in address and you have no Connect address, pair again.
+- If the server is too old to supply a key, update `caudra serve` to use its other addresses.
+
+### Pairing key warnings
+
+`caudra serve` warns at startup if phones need a new pairing key or the server cannot open `pairing.key`.
+
+- If the server made a new `pairing.key`, pair each phone again.
+- If the app says `The server cannot open its pairing key, so this device cannot pair with it or check it.`, read the startup warning. Fix the file or directory it names, then restart the server. For example, a parent of the state directory may allow your group to write to it. Browsers can still sign in.
+
+## Connection problems
+
+The app shows a warning when it cannot reach the server. If the server is too old, the app lists the controls that need an upgrade.
+
+| Warning | What to do |
+| --- | --- |
+| `The secure connection failed.` | If you just turned on Connect, allow a few minutes for the certificate and try again |
+| `The server refused the request's Origin.` | Use the address in a fresh pairing link or check `[serve] allowed_origins` |
+| `This device is signed out.` | Tap `Pair again` and use a new link |
+| `The server took too long to answer.` | Check your connection and try again |
