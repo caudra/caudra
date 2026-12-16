@@ -7,9 +7,9 @@ use std::sync::Arc;
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::notice::NoticeLogs;
-use caudra_agent::tools::ToolRegistry;
-use caudra_agent::tools::native::batch::child_parent;
+use caudra_agent::tools::native::batch::{child_calls, child_parent};
 use caudra_agent::tools::native::plan::PlanTarget;
+use caudra_agent::tools::{BATCH_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::{
     AgentMode, History, StoredSession, ToolOutput, open_stored_session, stored_todos,
@@ -17,8 +17,8 @@ use caudra_agent::{
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
-    HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
-    transcript_history_items,
+    HistoryItem, HistoryItemKind, TokenUsage, active_history_items, resolve_history_head,
+    settle_session, transcript_history_items,
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -38,6 +38,7 @@ use tracing::{debug, warn};
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
 use crate::notices::replayed_notices;
+use crate::translate::Media;
 use crate::turn::META_DURATION_MS;
 use crate::{structured, translate};
 
@@ -233,13 +234,52 @@ fn read_stored(
     session_id: SessionId,
 ) -> Result<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans), SessionError> {
     let database = SessionDatabase::open_read_only(storage)?;
-    let session = database.load(session_id)?;
+    let session = database.load_shown(session_id, shown_calls)?;
     Ok((
         session,
         database.load_engine_decisions(session_id),
         NoticeLogs::read(&database, session_id),
         database.load_commission_spans(session_id),
     ))
+}
+
+/// The calls whose outputs a restore shows: each call of the active history,
+/// and each stored one that may have set the todo list.
+fn shown_calls(session: &StoredSession) -> Vec<String> {
+    let head = resolve_history_head(
+        session.messages(),
+        session.meta.history_head,
+        session.meta.pending_revert.is_some(),
+    );
+    let calls = |items: &[HistoryItem], todo_only: bool| -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::ToolCall {
+                    call_id,
+                    name,
+                    input,
+                    ..
+                } if !todo_only || sets_todos(name, input) => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut shown = active_history_items(session.messages(), head)
+        .map(|history| calls(&history, false))
+        .unwrap_or_default();
+    shown.extend(calls(session.messages(), true));
+    shown.sort_unstable();
+    shown.dedup();
+    shown
+}
+
+fn sets_todos(name: &str, input: &Value) -> bool {
+    name == TODOWRITE_TOOL_NAME
+        || name == BATCH_TOOL_NAME
+            && child_calls(input)
+                .iter()
+                .any(|(tool, _)| tool == TODOWRITE_TOOL_NAME)
 }
 
 type StoredDecisions = Result<Vec<StoredEngineDecision>, SessionError>;
@@ -338,6 +378,7 @@ pub(crate) fn replay(
     cwd: &Path,
     storage: &StateDir,
     kept: &Kept<'_>,
+    media: Media,
 ) -> Vec<SessionUpdate> {
     let (mut updates, ends) = translate::replay_history_ends(
         registry,
@@ -345,6 +386,7 @@ pub(crate) fn replay(
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
+        media,
     );
     carry_decisions(
         &mut updates,
@@ -598,6 +640,7 @@ fn turn_totals(message_id: &str, totals: &TurnTotals) -> Value {
 
 /// Replays a session this process already runs, from what it has stored so far. A tab's
 /// session stores nothing while it is empty, so for a tab nothing stored replays as nothing.
+#[cfg(test)]
 pub(crate) fn replay_stored(
     registry: &ToolRegistry,
     storage: &StateDir,
@@ -605,26 +648,80 @@ pub(crate) fn replay_stored(
     request_cwd: &Path,
     tab: bool,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    let mut restored = match read_stored(storage, session) {
-        Err(SessionError::Storage(StorageError::NotFound(_))) if tab => return Ok(Vec::new()),
-        stored => {
-            let (stored, decisions, notices, spans) = stored.map_err(|error| internal(&error))?;
-            restored(
-                &stored,
-                agent_decisions(decisions, session, None),
-                notices,
-                readable_spans(spans, session),
-            )?
-        }
+    read_replay(storage, session, tab)?
+        .replay(registry, storage, request_cwd, Media::Inline)
+        .map(|translated| translated.updates)
+}
+
+/// What storage holds of a session this process already runs, read and not yet
+/// translated, so a read that must not race a save is no longer than the read.
+pub(crate) struct StoredReplay {
+    session: SessionId,
+    read: Option<(StoredSession, StoredDecisions, NoticeLogs, StoredSpans)>,
+}
+
+/// A replay's translation, with what it was made of.
+pub(crate) struct TranslatedReplay {
+    pub(crate) updates: Vec<SessionUpdate>,
+    /// The items storage holds, every branch and every compacted stretch counted.
+    pub(crate) stored_items: usize,
+    pub(crate) replayed_messages: usize,
+    pub(crate) tool_outputs: usize,
+}
+
+/// Reads what the replay of a session this process runs shows. A tab's session
+/// stores nothing while it is empty, so it reads as nothing.
+pub(crate) fn read_replay(
+    storage: &StateDir,
+    session: SessionId,
+    tab: bool,
+) -> Result<StoredReplay, AcpError> {
+    let read = match read_stored(storage, session) {
+        Err(SessionError::Storage(StorageError::NotFound(_))) if tab => None,
+        stored => Some(stored.map_err(|error| internal(&error))?),
     };
-    let history = History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
-    Ok(replay(
-        registry,
-        &history,
-        restored.cwd.as_deref().unwrap_or(request_cwd),
-        storage,
-        &restored.kept(),
-    ))
+    Ok(StoredReplay { session, read })
+}
+
+impl StoredReplay {
+    pub(crate) fn replay(
+        self,
+        registry: &ToolRegistry,
+        storage: &StateDir,
+        request_cwd: &Path,
+        media: Media,
+    ) -> Result<TranslatedReplay, AcpError> {
+        let Some((stored, decisions, notices, spans)) = self.read else {
+            return Ok(TranslatedReplay {
+                updates: Vec::new(),
+                stored_items: 0,
+                replayed_messages: 0,
+                tool_outputs: 0,
+            });
+        };
+        let mut restored = restored(
+            &stored,
+            agent_decisions(decisions, self.session, None),
+            notices,
+            readable_spans(spans, self.session),
+        )?;
+        let history =
+            History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
+        let updates = replay(
+            registry,
+            &history,
+            restored.cwd.as_deref().unwrap_or(request_cwd),
+            storage,
+            &restored.kept(),
+            media,
+        );
+        Ok(TranslatedReplay {
+            updates,
+            stored_items: stored.messages().len(),
+            replayed_messages: history.len(),
+            tool_outputs: restored.outputs.len(),
+        })
+    }
 }
 
 /// The updates replaying session `session` as stored, read without starting it or recording
@@ -642,6 +739,7 @@ pub(crate) fn observe_stored(
         restored.cwd.as_deref().unwrap_or(Path::new("")),
         storage,
         &restored.kept(),
+        Media::Inline,
     );
     Ok((updates, restored.spans))
 }
@@ -1043,6 +1141,7 @@ mod tests {
                 spans: &[],
                 archived: 0,
             },
+            Media::Inline,
         );
 
         let carried: Vec<_> = updates
@@ -1447,6 +1546,7 @@ mod tests {
                         spans: &[],
                         archived: 0,
                     },
+                    Media::Inline,
                 ),
                 structured,
             )

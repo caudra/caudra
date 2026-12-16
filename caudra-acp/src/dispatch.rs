@@ -4,15 +4,15 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::structured::{self, OutputRequest};
 use agent_client_protocol_schema::v1::{
     AgentResponse, CancelRequestNotification, CloseSessionRequest, CloseSessionResponse,
     DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, RequestId,
-    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse,
+    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
 };
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::anchor::HistoryAnchor;
@@ -28,7 +28,7 @@ use flume::{Sender, WeakSender};
 use serde::{Deserialize, Serialize};
 use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
@@ -55,8 +55,8 @@ use crate::listing::{list_sessions, with_prompts};
 use crate::methods;
 use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
-    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Observer, Outbound, ReplayRead,
-    ReservedReplay,
+    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Line, Observer, Outbound,
+    ReplayRead, ReservedReplay, replay_lines,
 };
 use crate::ownership::SessionOwnership;
 use crate::policy::ConnectionPolicy;
@@ -64,7 +64,7 @@ use crate::prompt_queue::{
     META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_GET, QUEUE_LIST, QUEUE_MOVE,
     QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
-use crate::restore::{replay_stored, stored_spans};
+use crate::restore::{TranslatedReplay, read_replay, stored_spans};
 use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
 use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
@@ -157,13 +157,77 @@ pub(crate) struct Replayed {
     /// What the connection watches when it only observes the session rather than loading it.
     observer: Option<Observer>,
     result: Result<ReplaySnapshot, AcpError>,
+    cost: ReplayCost,
 }
 
 struct ReplaySnapshot {
-    updates: Vec<SessionUpdate>,
+    lines: Vec<Line>,
     through: Option<u64>,
     /// The commission markers an observer is told of, none for a load.
     spans: Vec<CommissionSpan>,
+}
+
+/// Where a replay of a running session spent its time, and what it carried.
+#[derive(Default)]
+struct ReplayCost {
+    /// From the load's admission until the session's queue was listed.
+    queue_wait: Duration,
+    /// Storage reads, the ones a save raced included.
+    read: Duration,
+    reads: usize,
+    translate: Duration,
+    stored_items: usize,
+    replayed_messages: usize,
+    tool_outputs: usize,
+    lines: usize,
+    bytes: usize,
+}
+
+impl ReplayCost {
+    fn translated(&mut self, translated: &TranslatedReplay) {
+        self.stored_items = translated.stored_items;
+        self.replayed_messages = translated.replayed_messages;
+        self.tool_outputs = translated.tool_outputs;
+    }
+
+    fn lines(&mut self, lines: &[Line]) {
+        self.lines = lines.len();
+        self.bytes = lines.iter().map(|line| line.len()).sum();
+    }
+
+    fn log(&self, session: &SessionId, tabs: bool, attach: Duration, error: Option<&AcpError>) {
+        info!(
+            %session,
+            tabs,
+            error = error.map(|error| error.message.as_str()),
+            queue_wait_ms = self.queue_wait.as_millis(),
+            read_ms = self.read.as_millis(),
+            reads = self.reads,
+            translate_ms = self.translate.as_millis(),
+            attach_ms = attach.as_millis(),
+            stored_items = self.stored_items,
+            replayed_messages = self.replayed_messages,
+            tool_outputs = self.tool_outputs,
+            lines = self.lines,
+            bytes = self.bytes,
+            "session replay served"
+        );
+    }
+}
+
+/// Reads storage behind `reading`'s fence, counting the reads a save raced.
+fn read_snapshot<T>(
+    reading: &ReplayRead,
+    cost: &mut ReplayCost,
+    mut read: impl FnMut() -> Result<T, AcpError>,
+) -> Result<(T, Option<u64>), AcpError> {
+    let started = Instant::now();
+    let read = reading.read(|| {
+        cost.reads += 1;
+        read()
+    });
+    cost.read = started.elapsed();
+    read
 }
 
 pub(crate) enum SelectedSetting {
@@ -758,6 +822,8 @@ impl Server {
                 .outbound
                 .respond(caller.request, Err(still_replaying()));
         };
+        let started = Instant::now();
+        let media = reserved.media();
         let mut reading = state.outbound.begin_replay();
         reading.pause(
             &connection.outbound,
@@ -784,54 +850,64 @@ impl Server {
         let listing = state
             .owner
             .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }));
+        let replayed_session = session.clone();
+        let scoped = observer.clone();
         state.owner.dispatch(async move {
-            let queue = listing
-                .await
-                .map(queue_listing)
-                .map(Some)
-                .map_err(control_error);
-            smol::unblock(move || {
-                let (queue, result) = match queue {
-                    Err(error) => (None, Err(error)),
-                    Ok(queue) => (
-                        queue,
-                        reading
-                            .read(|| {
-                                #[cfg(test)]
-                                if let Some(reached) = &steps {
-                                    reached(session_ref.id(), StartStep::ReadingHistory);
-                                }
-                                replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
-                            })
-                            .map(|(mut updates, through)| {
-                                let spans = observer.as_ref().map_or_else(Vec::new, |observer| {
-                                    let mut spans = stored_spans(&storage, session_ref.id());
-                                    observe::scope(observer, &mut updates, &mut spans);
-                                    spans
-                                });
-                                ReplaySnapshot {
-                                    updates,
-                                    through,
-                                    spans,
-                                }
-                            }),
-                    ),
-                };
-                if let Some(events) = events.upgrade() {
-                    let _ = events.send(Incoming::Replayed(Box::new(Replayed {
-                        id,
-                        caller,
-                        session,
-                        connection,
-                        reading,
-                        reserved,
-                        queue,
-                        observer,
-                        result,
-                    })));
-                }
-            })
-            .await;
+            let listed = async {
+                let queue = listing.await;
+                (queue, started.elapsed())
+            };
+            let read = smol::unblock(move || {
+                let mut cost = ReplayCost::default();
+                let snapshot = read_snapshot(&reading, &mut cost, || {
+                    #[cfg(test)]
+                    if let Some(reached) = &steps {
+                        reached(session_ref.id(), StartStep::ReadingHistory);
+                    }
+                    read_replay(&storage, session_ref.id(), tab)
+                })
+                .and_then(|(stored, through)| {
+                    let translating = Instant::now();
+                    let translated = stored.replay(&tools, &storage, &cwd, media)?;
+                    cost.translated(&translated);
+                    let mut updates = translated.updates;
+                    let spans = scoped.as_ref().map_or_else(Vec::new, |observer| {
+                        let mut spans = stored_spans(&storage, session_ref.id());
+                        observe::scope(observer, &mut updates, &mut spans);
+                        spans
+                    });
+                    let lines = replay_lines(&replayed_session, updates);
+                    cost.lines(&lines);
+                    cost.translate = translating.elapsed();
+                    Ok(ReplaySnapshot {
+                        lines,
+                        through,
+                        spans,
+                    })
+                });
+                (reading, snapshot, cost)
+            });
+            let ((queue, queue_wait), (reading, snapshot, mut cost)) =
+                smol::future::zip(listed, read).await;
+            cost.queue_wait = queue_wait;
+            let (queue, result) = match queue.map(queue_listing).map_err(control_error) {
+                Err(error) => (None, Err(error)),
+                Ok(queue) => (Some(queue), snapshot),
+            };
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::Replayed(Box::new(Replayed {
+                    id,
+                    caller,
+                    session,
+                    connection,
+                    reading,
+                    reserved,
+                    queue,
+                    observer,
+                    result,
+                    cost,
+                })));
+            }
         });
     }
 
@@ -846,6 +922,7 @@ impl Server {
             queue,
             observer,
             result,
+            cost,
         } = replayed;
         let Some(current) = self
             .connections
@@ -867,22 +944,23 @@ impl Server {
         let client = current.profile();
         let queued = mem::take(&mut replaying.queued);
         drop(reserved);
+        let attaching = Instant::now();
         let result = match self.sessions.get_mut(&session) {
             Some(SessionSlot::Active(state))
                 if reading.belongs_to(&state.outbound) && !self.stopping =>
             {
                 result.and_then(|snapshot| {
                     let ReplaySnapshot {
-                        updates,
+                        lines,
                         through,
                         spans,
                     } = snapshot;
                     if let Some(observer) = observer.clone() {
                         let answer = observe::observed(&session, &observer, &spans, true);
-                        reading.observe(&connection, &session, updates, through, observer)?;
+                        reading.observe(&connection, lines, through, observer)?;
                         return ext_response(&answer);
                     }
-                    let unsent = reading.attach(&connection, &session, updates, through)?;
+                    let unsent = reading.attach(&connection, lines, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get(), &client);
                     if plan_choice {
@@ -900,6 +978,12 @@ impl Server {
             }
             _ => Err(request_cancelled()),
         };
+        cost.log(
+            &session,
+            self.serves_tabs(),
+            attaching.elapsed(),
+            result.as_ref().err(),
+        );
         let reopened = result.is_ok() && observer.is_none();
         connection.respond(caller.request, result);
         if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {

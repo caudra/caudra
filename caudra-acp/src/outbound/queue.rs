@@ -554,6 +554,10 @@ impl Reserved {
         self.queue.max_line
     }
 
+    pub(super) fn structured(&self) -> bool {
+        self.queue.is_structured()
+    }
+
     /// Holds the lines of `replay` to queue as their client takes them,
     /// counted in place of what it counted.
     pub(super) fn hold(&mut self, replay: &ShapedReplay<'_>) {

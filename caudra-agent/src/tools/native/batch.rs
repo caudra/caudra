@@ -487,7 +487,7 @@ pub fn child_parent(id: &str) -> Option<&str> {
 
 /// The `(tool, params)` of every child a batch called with `input` ran, read
 /// from a call already in history. Empty when the batch refused its input.
-pub(crate) fn child_calls(input: &Value) -> Vec<(String, Value)> {
+pub fn child_calls(input: &Value) -> Vec<(String, Value)> {
     let Some(calls) = input.get(CALLS_FIELD).and_then(Value::as_array) else {
         return Vec::new();
     };

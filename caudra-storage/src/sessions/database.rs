@@ -797,6 +797,10 @@ use crate::{
 
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
+/// What separates a nested call's id from the id of the call it ran in, and
+/// the character after it, which bounds the nested ids of one call.
+const NESTED_CALL_SEPARATOR: &str = ":";
+const NESTED_CALL_END: &str = ";";
 
 macro_rules! usage_params {
     ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
@@ -5036,6 +5040,34 @@ impl SessionDatabase {
         Ok(loaded)
     }
 
+    /// A session as a reader shows it, read in one snapshot: its conversation
+    /// and what it records about it, with the tool outputs and records of only
+    /// the calls `shown` names, and without its subagents' conversations. It is
+    /// never saved back.
+    pub fn load_shown<M, U, T>(
+        &self,
+        id: SessionId,
+        shown: impl FnOnce(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<Session<M, U, T>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        let transaction = self.connection.unchecked_transaction()?;
+        let Hydrated { mut session, .. } = hydrate_on(&transaction, id, Hydration::Conversation)?;
+        let calls = shown(&session);
+        let outputs = query_tool_outputs_of::<T>(&transaction, id, &calls)?;
+        transaction.commit()?;
+        session.tool_outputs = outputs
+            .readable
+            .into_iter()
+            .map(|(tool_id, output)| (tool_id, Arc::new(output)))
+            .collect();
+        session.tool_records = outputs.records;
+        Ok(session)
+    }
+
     /// One rich tool output, read without the session around it. An output
     /// this build cannot read is none, as a load leaves it out.
     pub fn tool_output<T: DeserializeOwned>(
@@ -6506,11 +6538,65 @@ fn session_location_from_row(row: &rusqlite::Row<'_>) -> Result<SessionLocation,
     })
 }
 
+/// How much of a session a read hydrates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hydration {
+    /// Everything, within the eager load budget, which a session that runs
+    /// again and saves needs.
+    Everything { limit: usize },
+    /// The conversation and what the session records about it, without its
+    /// tool outputs or its subagents' conversations, which a reader asks for
+    /// by call.
+    Conversation,
+}
+
 fn load_on<M, U, T>(
     connection: &Connection,
     id: SessionId,
     limit: usize,
 ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+{
+    let Hydrated {
+        session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs,
+        unreadable_tool_ids,
+    } = hydrate_on(connection, id, Hydration::Everything { limit })?;
+    let mut cursor = SessionCursor::new(
+        &session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs.values().map(String::len).sum(),
+        RowDigests::new(&session, &stored_task_specs),
+    );
+    // The session no longer holds these, so the next save cannot be a delta:
+    // the full rewrite it takes instead drops their rows and their count.
+    cursor.saved_tool_ids.extend(unreadable_tool_ids);
+    Ok((session, cursor))
+}
+
+struct Hydrated<M, U, T> {
+    session: Session<M, U, T>,
+    write_version: i64,
+    logical_bytes: usize,
+    /// The bytes of the session's own row the cursor counts.
+    scalar_bytes: usize,
+    stored_task_specs: HashMap<String, String>,
+    unreadable_tool_ids: Vec<String>,
+}
+
+fn hydrate_on<M, U, T>(
+    connection: &Connection,
+    id: SessionId,
+    hydration: Hydration,
+) -> Result<Hydrated<M, U, T>, SessionError>
 where
     M: DeserializeOwned + Send,
     U: DeserializeOwned + Default + Send,
@@ -6523,7 +6609,11 @@ where
             expected: SESSION_VERSION,
         });
     }
-    if root.logical_bytes > limit {
+    let everything = matches!(hydration, Hydration::Everything { .. });
+    let scalar_bytes = root.token_usage.len() + root.metadata.len() + root.workspace_binding.len();
+    if let Hydration::Everything { limit } = hydration
+        && root.logical_bytes > limit
+    {
         return Err(SessionError::LoadBudgetExceeded {
             id,
             logical_bytes: root.logical_bytes,
@@ -6542,7 +6632,15 @@ where
         readable: tool_outputs,
         unreadable: unreadable_tool_ids,
         records: tool_records,
-    } = query_tool_outputs::<T>(connection, id)?;
+    } = if everything {
+        query_tool_outputs::<T>(connection, id)?
+    } else {
+        StoredToolOutputs {
+            readable: Vec::new(),
+            unreadable: Vec::new(),
+            records: HashMap::new(),
+        }
+    };
     let tool_outputs = tool_outputs
         .into_iter()
         .map(|(key, value)| (key, Arc::new(value)))
@@ -6572,7 +6670,11 @@ where
     // A stream with no history items still has a row, which is what keeps a
     // completed or resumable empty subagent, so the map is built from the
     // stream list rather than from the histories the payload query returned.
-    let mut histories = query_subagent_histories::<M>(connection, id)?;
+    let mut histories = if everything {
+        query_subagent_histories::<M>(connection, id)?
+    } else {
+        HashMap::new()
+    };
     let subagent_messages: HashMap<_, _> = stream_ids
         .into_iter()
         .map(|stream| {
@@ -6586,7 +6688,7 @@ where
     let tool_usage = query_tool_usage(connection, id)?;
     let (turn_totals, subagent_turn_totals) = query_turn_totals(connection, id)?;
     let subagent_item_count = subagent_messages.values().map(|items| items.len()).sum();
-    for (field, actual, expected) in [
+    let counts = [
         (
             "history_item_count",
             messages.len(),
@@ -6602,7 +6704,13 @@ where
             subagent_item_count,
             root.subagent_item_count,
         ),
-    ] {
+    ];
+    let checked = if everything {
+        &counts[..]
+    } else {
+        &counts[..1]
+    };
+    for &(field, actual, expected) in checked {
         if actual != expected {
             return Err(SessionError::CorruptDatabaseValue {
                 field,
@@ -6655,18 +6763,14 @@ where
         unreadable_tool_outputs: unreadable_tool_ids.clone(),
         forked_tasks: None,
     };
-    let mut cursor = SessionCursor::new(
-        &session,
-        root.write_version,
-        root.logical_bytes,
-        root.token_usage.len() + root.metadata.len() + root.workspace_binding.len(),
-        stored_task_specs.values().map(String::len).sum(),
-        RowDigests::new(&session, &stored_task_specs),
-    );
-    // The session no longer holds these, so the next save cannot be a delta:
-    // the full rewrite it takes instead drops their rows and their count.
-    cursor.saved_tool_ids.extend(unreadable_tool_ids);
-    Ok((session, cursor))
+    Ok(Hydrated {
+        session,
+        write_version: root.write_version,
+        logical_bytes: root.logical_bytes,
+        scalar_bytes,
+        stored_task_specs,
+        unreadable_tool_ids,
+    })
 }
 
 fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionError> {
@@ -9242,6 +9346,62 @@ fn query_tool_outputs<T: DeserializeOwned + Send>(
             }
         }
         keys.push(tool_id);
+    }
+    let decoded = decode_payloads_with(stored, "payload", decode_readable_payload::<T>)?;
+    let mut outputs = StoredToolOutputs {
+        readable: Vec::with_capacity(keys.len()),
+        unreadable: Vec::new(),
+        records,
+    };
+    for (tool_id, decoded) in keys.into_iter().zip(decoded) {
+        match decoded {
+            Ok(output) => outputs.readable.push((tool_id, output)),
+            Err(error) => {
+                warn!(session_id = %id, tool_id, error, "skipping a stored tool output this build cannot read");
+                outputs.unreadable.push(tool_id);
+            }
+        }
+    }
+    Ok(outputs)
+}
+
+/// The outputs and records of the calls `tool_ids` names and of the calls nested in them,
+/// whose ids extend theirs after a [`NESTED_CALL_SEPARATOR`], as [`query_tool_outputs`] reads
+/// every call's.
+fn query_tool_outputs_of<T: DeserializeOwned + Send>(
+    connection: &Connection,
+    id: SessionId,
+    tool_ids: &[String],
+) -> Result<StoredToolOutputs<T>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT tool_id, payload, record FROM tool_outputs WHERE session_id = ?1 \
+         AND (tool_id = ?2 OR (tool_id > ?2 || ?3 AND tool_id < ?2 || ?4))",
+    )?;
+    let mut keys = Vec::new();
+    let mut stored = Vec::new();
+    let mut records = HashMap::new();
+    for called in tool_ids {
+        let mut rows = statement.query(params![
+            id.as_bytes().as_slice(),
+            called,
+            NESTED_CALL_SEPARATOR,
+            NESTED_CALL_END,
+        ])?;
+        while let Some(row) = rows.next()? {
+            let tool_id = row.get::<_, String>(0)?;
+            if let Some(record) = row.get::<_, Option<String>>(2)? {
+                match serde_json::from_str(&record) {
+                    Ok(record) => {
+                        records.insert(tool_id.clone(), record);
+                    }
+                    Err(error) => {
+                        warn!(session_id = %id, tool_id, %error, "showing a tool call without the record this build cannot read");
+                    }
+                }
+            }
+            stored.push(row.get::<_, Vec<u8>>(1)?);
+            keys.push(tool_id);
+        }
     }
     let decoded = decode_payloads_with(stored, "payload", decode_readable_payload::<T>)?;
     let mut outputs = StoredToolOutputs {
@@ -20487,6 +20647,37 @@ CREATE TABLE subagents (
         let mut ids: Vec<&str> = resaved.tool_outputs().keys().map(String::as_str).collect();
         ids.sort_unstable();
         assert_eq!(ids, [ADDED_ID, READABLE_ID]);
+    }
+
+    #[test]
+    fn a_shown_load_reads_the_conversation_and_only_the_shown_calls_outputs() {
+        const SHOWN: &str = "batch";
+        const SHOWN_CHILDREN: [&str; 2] = ["batch:0", "batch:12"];
+        const UNSHOWN: [&str; 3] = ["batched", "batch;", "other"];
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        for message in messages(&[CALL_A, CALL_B]) {
+            session.push_message(message);
+        }
+        for id in [SHOWN].iter().chain(&SHOWN_CHILDREN).chain(&UNSHOWN) {
+            session.insert_tool_output((*id).into(), json!({ "output": id }));
+        }
+        session.set_subagent_messages(CALL_B.into(), messages(&["child"]));
+        database.save(&session, None).unwrap();
+
+        let loaded = database
+            .load_shown::<TestMessage, Value, Value>(session.id, |loaded| {
+                assert_eq!(loaded.messages(), session.messages());
+                vec![SHOWN.into()]
+            })
+            .unwrap();
+
+        let mut ids: Vec<&str> = loaded.tool_outputs().keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [SHOWN, SHOWN_CHILDREN[0], SHOWN_CHILDREN[1]]);
+        assert_eq!(loaded.messages(), session.messages());
+        assert!(loaded.subagent_messages()[CALL_B].is_empty());
     }
 
     #[test_case(""; "empty")]

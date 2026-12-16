@@ -805,7 +805,24 @@ pub fn replay_history_from(
     media: Option<&MediaStore>,
     from: usize,
 ) -> Vec<SessionUpdate> {
-    replay_messages(registry, history, cwd, home, media, from, ReplayOf::Session).0
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        from,
+        ReplayOf::Session(Media::Inline),
+    )
+    .0
+}
+
+/// Whether a replay carries its stored images inline, or leaves their data
+/// out for clients that fetch them by the hash it names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Media {
+    Inline,
+    Referenced,
 }
 
 /// What [`replay_history_from`] shows of a task's conversation.
@@ -821,10 +838,11 @@ pub(crate) fn replay_task_history_from(
     replay_messages(registry, history, cwd, home, media, from, task).0
 }
 
-/// Whose conversation a replay shows, and whether each update names the index of its message.
+/// Whose conversation a replay shows: a session's, carrying its images as it says, or a
+/// task's, whose updates may each name the index of their message.
 #[derive(Clone, Copy)]
 enum ReplayOf {
-    Session,
+    Session(Media),
     Task { indexed: bool },
 }
 
@@ -850,8 +868,17 @@ pub(crate) fn replay_history_ends(
     cwd: &Path,
     home: Option<&Path>,
     media: Option<&MediaStore>,
+    inline: Media,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
-    replay_messages(registry, history, cwd, home, media, 0, ReplayOf::Session)
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        0,
+        ReplayOf::Session(inline),
+    )
 }
 
 fn replay_messages(
@@ -871,6 +898,10 @@ fn replay_messages(
         cwd,
         home,
         media,
+        inline: match of {
+            ReplayOf::Session(inline) => inline,
+            ReplayOf::Task { .. } => Media::Inline,
+        },
         task: matches!(of, ReplayOf::Task { .. }),
         names: HashMap::new(),
         updates: Vec::new(),
@@ -909,6 +940,7 @@ struct Replay<'a> {
     /// Where the images a restored session references are read back from,
     /// since the protocol carries them inline.
     media: Option<&'a MediaStore>,
+    inline: Media,
     /// The conversation is a task's, whose prompt can be the reminder a restart wrote.
     task: bool,
     /// The tool each replayed call ran, which its result names again.
@@ -1055,7 +1087,10 @@ impl<'a> Replay<'a> {
                         .push(replay_tool_result(tool_use_id, name, content, *is_error));
                 }
                 MsgBlock::Image { source } => {
-                    let block = image_block(source, self.media);
+                    let block = match (self.inline, source.stored()) {
+                        (Media::Referenced, Some(_)) => image_content(source, ""),
+                        _ => image_block(source, self.media),
+                    };
                     self.updates
                         .push(SessionUpdate::UserMessageChunk(chunk(block, id)));
                 }

@@ -2249,12 +2249,18 @@ impl SavedRun {
     /// during it, without holding the lock across that read. Blocks while a
     /// run is on its way to storage, which a read could see before the fence.
     pub fn snapshot(&self) -> (u64, Option<u64>) {
-        let run = self
-            .0
+        let run = self.hold();
+        (self.0.revision.load(Ordering::Relaxed), *run)
+    }
+
+    /// Waits out a run on its way to storage, then keeps the next from
+    /// starting while the guard lives, so a storage read under it holds
+    /// exactly the runs the guard names.
+    pub fn hold(&self) -> MutexGuard<'_, Option<u64>> {
+        self.0
             .settled
             .wait_while(self.lock(), |_| self.storing())
-            .unwrap_or_else(PoisonError::into_inner);
-        (self.0.revision.load(Ordering::Relaxed), *run)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Marks a run as on its way to storage. Call it before queueing the
