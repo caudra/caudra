@@ -40,7 +40,7 @@ use super::{
 };
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
-use crate::terminal::{Printed, TerminalId, TerminalInfo};
+use crate::terminal::{Inside, Printed, TerminalId, TerminalInfo};
 
 /// How long past its own timeout a command's output is awaited before it counts as out of time.
 const EXEC_GRACE: Duration = Duration::from_secs(5);
@@ -157,9 +157,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             json!(ComputerView::from(&created(service, request).await?))
         }
         AgentRequest::Get { name } => {
-            json!(ComputerView::from(
-                &service.computers().await?.get(&name).await?
-            ))
+            let computer = service.computers().await?.get(&name).await?;
+            if expected.is_some_and(|expected| computer.record.id != expected) {
+                return Err(RegistryError::Replaced(name).into());
+            }
+            json!(ComputerView::from(&computer))
         }
         AgentRequest::Start { name } => {
             json!(ComputerView::from(&started(service, name, expected).await?))
@@ -217,13 +219,8 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 }
             };
             let placed = state.terminals.placed(id)?;
-            if let Some(asked) = terminal
-                && placed.computer.name != name
-            {
-                return Err(ComputerRefusal::OtherComputer {
-                    terminal: asked,
-                    computer: placed.computer.name,
-                });
+            if let Some(asked) = terminal {
+                attachable(service, &placed.computer, asked, &name).await?;
             }
             json!({ "terminal": id, "cols": placed.cols, "rows": placed.rows })
         }
@@ -288,6 +285,32 @@ fn unreplaced(
     match inside.id == approved {
         true => Ok(()),
         false => Err(RegistryError::Replaced(inside.name).into()),
+    }
+}
+
+/// Refuses attaching to `terminal` under `computer`, a name or an ID, unless the computer that
+/// answers to it now is the one the terminal runs in.
+async fn attachable(
+    service: &ComputerService,
+    inside: &Inside,
+    terminal: u64,
+    computer: &str,
+) -> Result<(), ComputerRefusal> {
+    if computer
+        .parse::<ComputerId>()
+        .is_ok_and(|id| id == inside.id)
+    {
+        return Ok(());
+    }
+    if computer != inside.name {
+        return Err(ComputerRefusal::OtherComputer {
+            terminal,
+            computer: inside.name.clone(),
+        });
+    }
+    match service.computers().await?.get(computer).await?.record.id == inside.id {
+        true => Ok(()),
+        false => Err(RegistryError::Replaced(inside.name.clone()).into()),
     }
 }
 
@@ -1205,6 +1228,13 @@ mod tests {
         let reused = rig.created(NAME)["id"].as_str().unwrap().to_owned();
 
         let refused = rig.approved_in(Some(SESSION), Some(&approved), exec(COMMAND, None));
+        let looked_up = rig.approved_in(
+            Some(SESSION),
+            Some(&approved),
+            AgentRequest::Get {
+                name: NAME.to_owned(),
+            },
+        );
         let allowed = rig.approved_in(
             Some(SESSION),
             Some(&reused),
@@ -1217,7 +1247,52 @@ mod tests {
             refused,
             Err(RegistryError::Replaced(NAME.to_owned()).to_string())
         );
+        assert_eq!(
+            looked_up,
+            Err(RegistryError::Replaced(NAME.to_owned()).to_string())
+        );
         assert!(allowed.is_ok(), "{allowed:?}");
+    }
+
+    #[test_case(false ; "its_name")]
+    #[test_case(true ; "its_id")]
+    fn a_terminal_attaches_under_its_computers(by_id: bool) {
+        let rig = Rig::start();
+        let created = rig.created(NAME);
+        let terminal = rig.terminal(NAME);
+        let computer = match by_id {
+            true => created["id"].as_str().unwrap().to_owned(),
+            false => NAME.to_owned(),
+        };
+
+        let attached = rig.call(AgentRequest::Terminal {
+            name: computer,
+            terminal: Some(terminal),
+        });
+
+        assert_eq!(attached.unwrap()["terminal"], terminal);
+    }
+
+    #[test]
+    fn a_terminal_under_another_computers_id_is_refused() {
+        let rig = Rig::start();
+        rig.created(NAME);
+        let other = rig.created(OTHER_NAME)["id"].as_str().unwrap().to_owned();
+        let terminal = rig.terminal(NAME);
+
+        let refused = rig.call(AgentRequest::Terminal {
+            name: other,
+            terminal: Some(terminal),
+        });
+
+        assert_eq!(
+            refused,
+            Err(ComputerRefusal::OtherComputer {
+                terminal,
+                computer: NAME.to_owned()
+            }
+            .to_string())
+        );
     }
 
     #[test]

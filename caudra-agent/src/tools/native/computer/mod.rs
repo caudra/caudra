@@ -1470,12 +1470,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
+    use caudra_config::{Effect, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey};
+    use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::permission_patterns::{
         ArgumentDomain, ArgumentRole, OptionLikePolicy, PATTERN_SCHEMA_VERSION, PatternContext,
         PatternDefinition, PatternSlot, PatternToken, SlotCombinations, SlotId,
     };
+    use caudra_storage::permission_state::PermissionState;
     use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -1490,23 +1492,25 @@ mod tests {
         UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved, unavailable,
         write_approved,
     };
+    use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
         COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
         COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
-        NORMALIZED_COMMAND_ATTRIBUTE, PermissionAnswer, PermissionArgumentConstraint,
-        PermissionAuthorityProfile, PermissionExecutorKind, PermissionLifetime, PermissionManager,
-        PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-        PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-        StructuredPermissionEffect, StructuredPermissionRule, UnaskedStanding,
+        NORMALIZED_COMMAND_ATTRIBUTE, PERMISSION_DENIED_PREFIX, PermissionAnswer,
+        PermissionArgumentConstraint, PermissionAuthorityProfile, PermissionExecutorKind,
+        PermissionLifetime, PermissionManager, PermissionRequest, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionResourceSelector,
+        PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
+        StructuredPermissionRule, UnaskedStanding,
     };
     use crate::tool_output::shell_output_label;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use crate::tools::registry::{Tool, ToolEffect, ToolExecResult, ToolFailure};
-    use crate::tools::test_support::stub_ctx;
-    use crate::tools::{Deadline, ToolContext};
+    use crate::tools::test_support::{stub_ctx, stub_ctx_asking};
+    use crate::tools::{CODE_TOOL_NAME, Deadline, ToolContext};
     use crate::types::ToolOutput;
     use crate::{AgentEvent, AgentMode, AnswerBroker, CancelToken, EventSender};
 
@@ -1568,6 +1572,9 @@ mod tests {
     const ROWS: u16 = 24;
     const OTHER_BOX: &str = "other-box";
     const GUEST_HOSTS: &str = "/etc/hosts";
+    const STATE_DIR: &str = "state";
+    const PERMISSIONS_TOML: &str = "permissions.toml";
+    const PLAN_FILE: &str = "/tmp/plan.md";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -2445,8 +2452,12 @@ mod tests {
         intent_of(&ctx, input, vec![reply]).unwrap()
     }
 
-    /// A stored denial of every call like `asked` in its computer, whatever it names there.
-    fn computer_denial(asked: &Asked) -> StructuredPermissionRule {
+    /// A stored rule of `effect` over every call like `asked` in its computer, whatever it names
+    /// there.
+    fn computer_rule(
+        asked: &Asked,
+        effect: StructuredPermissionEffect,
+    ) -> StructuredPermissionRule {
         let (subject, executor) = computer_identity();
         let request = PermissionRequest::from_intent_with_identity(
             REQUEST_ID.into(),
@@ -2457,16 +2468,16 @@ mod tests {
             subject,
             executor,
         );
-        let mut denial = request
+        let mut rule = request
             .options
             .into_iter()
             .find(|option| option.id == EXACT_OPTION)
             .unwrap()
             .rule;
-        denial.lifetime = PermissionLifetime::Conversation;
-        denial.effect = StructuredPermissionEffect::Deny;
-        denial.arguments = PermissionArgumentConstraint::Unconstrained;
-        for resource in &mut denial.resources {
+        rule.lifetime = PermissionLifetime::Conversation;
+        rule.effect = effect;
+        rule.arguments = PermissionArgumentConstraint::Unconstrained;
+        for resource in &mut rule.resources {
             resource.selector = PermissionResourceSelector::Any;
             resource.access = None;
             resource.protected = None;
@@ -2474,7 +2485,7 @@ mod tests {
                 .attributes
                 .retain(|name, _| name == COMPUTER_ATTRIBUTE);
         }
-        denial
+        rule
     }
 
     #[test_case(json!({"action": "images"}), the_computer ; "images")]
@@ -2502,8 +2513,41 @@ mod tests {
         assert!(ran);
     }
 
-    #[test_case(json!({"action": "images"}), the_computer ; "images")]
-    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(json!({"action": "images"}), the_computer, Effect::Deny ; "images_denied")]
+    #[test_case(json!({"action": "list"}), the_computer, Effect::Deny ; "list_denied")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer, Effect::Deny ; "get_denied")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal, Effect::Deny ; "attach_denied")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal, Effect::Deny ; "open_denied")]
+    #[test_case(screen_of(TERMINAL), own_terminal, Effect::Deny ; "screen_denied")]
+    #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal, Effect::Deny ; "since_denied")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal, Effect::Deny ; "resize_denied")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal, Effect::Deny ; "close_denied")]
+    #[test_case(json!({"action": "list"}), the_computer, Effect::Ask ; "list_asked_about")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer, Effect::Ask ; "get_asked_about")]
+    #[test_case(screen_of(TERMINAL), own_terminal, Effect::Ask ; "screen_asked_about")]
+    fn a_rule_on_the_computer_tool_outranks_what_asks_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+        effect: Effect,
+    ) {
+        let asks = effect == Effect::Ask;
+        let rule = PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: None,
+            effect,
+        };
+        let manager = manager_with(vec![rule], false);
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &asked_by_session(COMPUTER_ID, input, reply),
+            PermissionAnswer::Deny,
+        );
+
+        assert_eq!(prompt.is_some(), asks);
+        assert!(!ran);
+    }
+
     #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
     #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal ; "attach")]
     #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal ; "open")]
@@ -2546,7 +2590,11 @@ mod tests {
         let manager = manager_with(Vec::new(), false);
         let asked = asked_by_session(COMPUTER_ID, input.clone(), reply);
         manager.load_structured_conversation_rules(vec![
-            PermissionRuleRecord::conversation(computer_denial(&asked)).unwrap(),
+            PermissionRuleRecord::conversation(computer_rule(
+                &asked,
+                StructuredPermissionEffect::Deny,
+            ))
+            .unwrap(),
         ]);
 
         let (prompt, ran) = enforced(&manager, &asked, PermissionAnswer::Deny);
@@ -2580,14 +2628,276 @@ mod tests {
     }
 
     #[test]
-    fn the_own_terminal_mark_cannot_be_passed_in() {
-        let forged = json!({
-            "action": "screen",
-            "terminal": TERMINAL,
-            COMPUTER_OWN_TERMINAL_ATTRIBUTE: COMPUTER_OWN_TERMINAL_VALUE,
-        });
+    fn a_call_whose_intent_lacks_the_own_terminal_mark_asks_whatever_its_input_claims() {
+        let manager = manager_with(Vec::new(), false);
+        let mut forged = asked_by_session(COMPUTER_ID, screen_of(TERMINAL), own_terminal);
+        assert!(runs_unasked(&manager, &forged));
+        for resource in &mut forged.intent.resources {
+            resource.attributes.remove(COMPUTER_OWN_TERMINAL_ATTRIBUTE);
+        }
+        forged.input[COMPUTER_OWN_TERMINAL_ATTRIBUTE] = COMPUTER_OWN_TERMINAL_VALUE.into();
 
-        assert!(ComputerTool.parse(&forged).is_err());
+        assert!(!runs_unasked(&manager, &forged));
+    }
+
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "screen")]
+    fn a_stored_ask_in_the_computer_outranks_what_asks_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let manager = manager_with(Vec::new(), false);
+        let asked = asked_by_session(COMPUTER_ID, input, reply);
+        manager.load_structured_conversation_rules(vec![
+            PermissionRuleRecord::conversation(computer_rule(
+                &asked,
+                StructuredPermissionEffect::Ask,
+            ))
+            .unwrap(),
+        ]);
+
+        let (prompt, ran) = enforced(&manager, &asked, PermissionAnswer::Deny);
+
+        assert!(prompt.is_some());
+        assert!(!ran);
+    }
+
+    #[test_case(PermissionLifetime::Project, json!({"action": "get", "name": BOX}), the_computer ; "get_in_the_project")]
+    #[test_case(PermissionLifetime::Global, json!({"action": "get", "name": BOX}), the_computer ; "get_everywhere")]
+    #[test_case(PermissionLifetime::Project, screen_of(TERMINAL), own_terminal ; "screen_in_the_project")]
+    #[test_case(PermissionLifetime::Global, screen_of(TERMINAL), own_terminal ; "screen_everywhere")]
+    #[test_case(PermissionLifetime::Project, json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close_in_the_project")]
+    #[test_case(PermissionLifetime::Global, json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close_everywhere")]
+    fn a_kept_denial_of_the_computer_refuses_what_asks_nothing(
+        lifetime: PermissionLifetime,
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let temp = TempDir::new().unwrap();
+        let project = fs::canonicalize(temp.path()).unwrap();
+        let state = StateDir::from_path(project.join(STATE_DIR));
+        let asked = asked_by_session(COMPUTER_ID, input.clone(), reply);
+        let mut denial = computer_rule(&asked, StructuredPermissionEffect::Deny);
+        let kept_for = (lifetime == PermissionLifetime::Project).then(|| project.clone());
+        denial.lifetime = lifetime;
+        PermissionState::open(&state)
+            .unwrap()
+            .insert(kept_for, denial)
+            .unwrap();
+        let manager = PermissionManager::new_persistent_in(
+            PermissionsConfig::default(),
+            project,
+            Arc::default(),
+            state,
+        );
+
+        let (prompt, ran) = enforced(&manager, &asked, PermissionAnswer::Deny);
+
+        assert!(prompt.is_none());
+        assert!(!ran);
+        assert!(runs_unasked(
+            &manager,
+            &asked_by_session(REUSED_ID, input, reply)
+        ));
+    }
+
+    #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "screen")]
+    fn a_denial_in_permissions_toml_refuses_what_asks_nothing(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join(PERMISSIONS_TOML),
+            format!("version = {PERMISSIONS_VERSION}\n\n[{NAME}]\ndeny = true\n"),
+        )
+        .unwrap();
+        let config = caudra_config::load_global_permissions_from(dir.path()).unwrap();
+        let manager = PermissionManager::new_nonpersistent(
+            config,
+            PathBuf::from(SHELL_WORKDIR),
+            Arc::default(),
+        );
+
+        let (prompt, ran) = enforced(
+            &manager,
+            &asked_by_session(COMPUTER_ID, input, reply),
+            PermissionAnswer::Deny,
+        );
+
+        assert!(prompt.is_none());
+        assert!(!ran);
+    }
+
+    /// What a `code` snippet's call of the computer tool came to.
+    struct Dispatched {
+        ran: bool,
+        asked: bool,
+        output: String,
+        /// The calls the server got past those that found what the call is approved in.
+        acted: usize,
+    }
+
+    /// Dispatches `input` as a `code` snippet calls the computer tool, in a session in `mode` under
+    /// `rules`, the server answering with what `reply` makes of computer
+    /// [`COMPUTER_ID`] and the session, then with an attached terminal. A prompt the call raises
+    /// is answered with a denial.
+    fn dispatched(
+        mode: AgentMode,
+        rules: Vec<PermissionRule>,
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) -> Dispatched {
+        let (sender, events) = flume::unbounded();
+        let sender = EventSender::new(sender, 0);
+        let config = PermissionsConfig {
+            rules,
+            ..PermissionsConfig::default()
+        };
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            config,
+            PathBuf::from(SHELL_WORKDIR),
+            Arc::default(),
+        ));
+        let mut ctx = stub_ctx_asking(&mode, Arc::clone(&permissions), &sender);
+        super::super::register(&ctx.registry).unwrap();
+        ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        ctx.hosted = Some(HostedCall::new(NAME, CALLED_AS.to_owned()));
+        let attached = json!({"terminal": TERMINAL, "cols": COLS, "rows": ROWS});
+        let replies = vec![
+            reply(COMPUTER_ID, &session_of(&ctx)),
+            AgentReply::Ok(attached),
+        ];
+        let (fake, _turn) = installed(None, replies);
+        let mut dispatch = Box::pin(tool_dispatch::run_screened(
+            &ctx.registry,
+            None,
+            REQUEST_ID.into(),
+            NAME,
+            &input,
+            &ctx,
+            Emit::Silent,
+        ));
+        let prompt = smol::block_on(future::race(
+            async { Err(dispatch.as_mut().await.0) },
+            async {
+                loop {
+                    if let AgentEvent::PermissionRequest(request) =
+                        events.recv_async().await.unwrap().event
+                    {
+                        break Ok(request.id);
+                    }
+                }
+            },
+        ));
+        let (done, asked) = match prompt {
+            Err(done) => (done, false),
+            Ok(request) => {
+                assert!(permissions.answer(&request, PermissionAnswer::Deny));
+                (smol::block_on(dispatch).0, true)
+            }
+        };
+        let acted = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| match call.request {
+                AgentRequest::Describe { .. } => false,
+                AgentRequest::Get { .. } => call.computer.is_some(),
+                _ => true,
+            })
+            .count();
+        Dispatched {
+            ran: !done.is_error,
+            asked,
+            output: done.output.as_text(),
+            acted,
+        }
+    }
+
+    fn allowed(tool: &str) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(tool),
+            scope: None,
+            effect: Effect::Allow,
+        }
+    }
+
+    #[test_case(json!({"action": "images"}), the_computer ; "images")]
+    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(json!({"action": "get", "name": BOX}), the_computer ; "get")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "an_own_screen")]
+    fn a_snippet_looks_unasked(input: Value, reply: fn(&str, &str) -> AgentReply) {
+        let call = dispatched(AgentMode::Build, Vec::new(), input, reply);
+
+        assert!(call.ran, "{}", call.output);
+        assert!(!call.asked);
+        assert_eq!(call.acted, 1);
+    }
+
+    #[test_case(json!({"action": "list"}), the_computer, true ; "list")]
+    #[test_case(screen_of(TERMINAL), own_terminal, true ; "an_own_screen")]
+    #[test_case(json!({"action": "terminal", "name": BOX, "terminal": TERMINAL}), own_terminal, false ; "attach")]
+    #[test_case(json!({"action": "open", "name": BOX, "terminal": TERMINAL}), own_terminal, false ; "open")]
+    #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal, false ; "resize")]
+    #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal, false ; "close")]
+    fn plan_mode_lets_a_snippet_look_but_not_steer(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+        runs: bool,
+    ) {
+        let plan = AgentMode::Plan(PathBuf::from(PLAN_FILE));
+
+        let call = dispatched(plan, Vec::new(), input, reply);
+
+        assert_eq!(call.ran, runs, "{}", call.output);
+        assert!(!call.asked);
+        assert_eq!(call.acted, usize::from(runs));
+    }
+
+    #[test_case(&[], send_of(TERMINAL, "q"), own_terminal ; "keys_in_an_own_terminal")]
+    #[test_case(&[], json!({"action": "open", "name": BOX}), the_computer ; "a_new_terminal")]
+    #[test_case(&[], json!({"action": "read", "name": BOX, "path": GUEST_NOTES}), the_computer ; "a_file")]
+    #[test_case(&[CODE_TOOL_NAME], send_of(TERMINAL, "q"), own_terminal ; "keys_in_a_code_call_already_allowed")]
+    fn a_snippet_is_asked_before_it_acts(
+        allowed_tools: &[&str],
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let rules = allowed_tools.iter().map(|tool| allowed(tool)).collect();
+
+        let call = dispatched(AgentMode::Build, rules, input, reply);
+
+        assert!(call.asked);
+        assert!(
+            call.output.starts_with(PERMISSION_DENIED_PREFIX),
+            "{}",
+            call.output
+        );
+        assert_eq!(call.acted, 0);
+    }
+
+    #[test_case(json!({"action": "list"}), the_computer ; "list")]
+    #[test_case(screen_of(TERMINAL), own_terminal ; "an_own_screen")]
+    fn a_snippet_a_denial_refuses_never_reaches_the_computer(
+        input: Value,
+        reply: fn(&str, &str) -> AgentReply,
+    ) {
+        let denial = PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: None,
+            effect: Effect::Deny,
+        };
+
+        let call = dispatched(AgentMode::Build, vec![denial], input, reply);
+
+        assert!(!call.ran);
+        assert!(!call.asked);
+        assert_eq!(call.acted, 0);
     }
 
     fn file_read_in(id: &str, path: &str) -> Asked {
@@ -2758,6 +3068,8 @@ mod tests {
     #[test_case(json!({"action": "start", "name": BOX}), AgentReply::Ok(json!({})) ; "start")]
     #[test_case(json!({"action": "stop", "name": BOX}), AgentReply::Ok(json!({})) ; "stop")]
     #[test_case(json!({"action": "remove", "name": BOX}), AgentReply::Ok(json!({})) ; "remove")]
+    #[test_case(json!({"action": "get", "name": BOX}), computer(COMPUTER_ID) ; "get")]
+    #[test_case(json!({"action": "read", "name": BOX, "path": GUEST_NOTES}), AgentReply::Ok(json!({})) ; "read")]
     fn an_approved_call_names_its_computer_to_the_server(input: Value, answer: AgentReply) {
         let ctx = served_ctx();
         let call = ComputerTool.parse(&input).unwrap();
