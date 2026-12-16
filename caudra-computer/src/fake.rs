@@ -22,6 +22,7 @@ pub const BACKEND_KIND: &str = "fake";
 pub const UNKNOWN_COMMAND_EXIT: i32 = 127;
 pub const UNKNOWN_COMMAND_STDERR: &str = "fake backend: no output was set for this command\n";
 pub const FAILED_CREATE: &str = "fake backend: create failed as the test asked";
+pub const FAILED_MOVE: &str = "fake backend: the port move failed as the test asked";
 const NO_SUCH_FILE: &str = "fake backend: no such file";
 const HUGE_FILE_READ: &str = "fake backend: a huge file was read past its size check";
 /// The exit code a killed command reports, as a shell reports SIGKILL.
@@ -75,6 +76,9 @@ struct FakeState {
     /// Every create asked for, in order, the failed ones too.
     creates: Vec<CreateSpec>,
     fail_next_create: bool,
+    /// How many starts to come find a published port taken, as if another process held it.
+    taken_starts: usize,
+    fail_next_move: bool,
     next_job: u64,
 }
 
@@ -115,6 +119,15 @@ impl FakeBackend {
 
     pub fn fail_next_create(&self) {
         self.state().fail_next_create = true;
+    }
+
+    /// Makes the next `starts` starts find a published port taken.
+    pub fn take_ports_at_start(&self, starts: usize) {
+        self.state().taken_starts = starts;
+    }
+
+    pub fn fail_next_move(&self) {
+        self.state().fail_next_move = true;
     }
 
     /// Drops a computer as if the backend lost it.
@@ -232,6 +245,13 @@ impl ComputerBackend for FakeBackend {
     }
 
     async fn start(&self, name: &str) -> Result<(), BackendError> {
+        {
+            let mut state = self.state();
+            if state.taken_starts > 0 {
+                state.taken_starts -= 1;
+                return Err(BackendError::AddressInUse);
+            }
+        }
         self.set_state(name, ComputerState::Running)
     }
 
@@ -253,6 +273,9 @@ impl ComputerBackend for FakeBackend {
         to: u16,
     ) -> Result<(), BackendError> {
         let mut state = self.state();
+        if mem::take(&mut state.fail_next_move) {
+            return Err(BackendError::Runtime(FAILED_MOVE.to_owned()));
+        }
         let computer = state
             .computers
             .get_mut(name)
@@ -262,7 +285,9 @@ impl ComputerBackend for FakeBackend {
             .ports
             .iter_mut()
             .find(|published| **published == port)
-            .ok_or_else(|| BackendError::Invalid(format!("`{name}` publishes no port {}", port.host)))?;
+            .ok_or_else(|| {
+                BackendError::Invalid(format!("`{name}` publishes no port {}", port.host))
+            })?;
         published.host = to;
         Ok(())
     }

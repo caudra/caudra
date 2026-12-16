@@ -163,9 +163,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             }
             json!(ComputerView::from(&computer))
         }
-        AgentRequest::Start { name } => {
-            json!(ComputerView::from(&started(service, name, expected).await?))
-        }
+        AgentRequest::Start { name } => match started(service, name.clone(), expected).await? {
+            Some(computer) => json!(ComputerView::from(&computer)),
+            None => json!({ "started": name }),
+        },
         AgentRequest::Stop { name } => {
             json!(ComputerView::from(&stopped(service, name, expected).await?))
         }
@@ -718,11 +719,11 @@ mod tests {
     };
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
     use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
-    use caudra_computer::desktop::DesktopError;
     use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use caudra_computer::desktop::input::{self, Button, Input};
     use caudra_computer::desktop::keys::{self, KeyError};
     use caudra_computer::desktop::shots::ShotError;
+    use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
     use http::{Method, StatusCode};
@@ -1093,9 +1094,15 @@ mod tests {
     fn keyboard_calls_reach_the_desktop(request: AgentRequest, expected: Vec<Input>) {
         let rig = Rig::start();
         let desktop = rig.desktop();
+        let refused = rig.call(request.clone());
+        rig.half_screenshot();
 
         rig.call(request).unwrap();
 
+        assert_eq!(
+            refused,
+            Err(DesktopError::Unreachable(NO_SESSION.to_owned()).to_string())
+        );
         assert_eq!(desktop.inputs(), expected);
     }
 

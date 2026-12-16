@@ -9,18 +9,23 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::future::{Future, ready};
-use std::io::Write as _;
-use std::mem;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::symlink_metadata;
+use std::future::{Future, ready};
+use std::io::{self, Write as _};
+use std::mem;
 use std::ops::RangeInclusive;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, is_screenshot_id};
+#[cfg(unix)]
+use rustix::process::geteuid;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -34,8 +39,7 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
     AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
-    MAX_EXEC_TIMEOUT_SECS, MAX_SCREENSHOT_ID_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
-    PointerButton, SCREENSHOT_ID_PREFIX, ScreenshotReply,
+    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton, ScreenshotReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -77,9 +81,18 @@ const SCREENSHOTS_DIR: &str = "computer-screenshots";
 const PNG_EXTENSION: &str = "png";
 #[cfg(unix)]
 const SCREENSHOT_FILE_MODE: u32 = 0o600;
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const PERMISSION_BITS: u32 = 0o777;
+/// The base64 of the largest PNG the server sends.
+const MAX_SCREENSHOT_BASE64_BYTES: usize = MAX_SCREENSHOT_PNG_BYTES.div_ceil(3) * 4;
+#[cfg(unix)]
+const SHARED_SCREENSHOTS_DIR: &str = "the screenshot directory belongs to another user or others may enter it, so Caudra writes no screenshot there";
 const READ_CLIPBOARD: &str = "read the clipboard";
 const TAKE_SCREENSHOT: &str = "take a screenshot";
-const NO_SCRATCH: &str = "screenshots are written to Caudra's scratch directory, which this process has none of";
+const NO_SCRATCH: &str =
+    "screenshots are written to Caudra's scratch directory, which this process has none of";
 const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -1279,20 +1292,14 @@ fn saved_screenshot(answer: Value) -> Result<Value, String> {
         height,
         screenshot_id,
     } = serde_json::from_value(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())?;
+    if png.len() > MAX_SCREENSHOT_BASE64_BYTES || !is_screenshot_id(&screenshot_id) {
+        return Err(UNREADABLE_ANSWER.to_owned());
+    }
     let png = STANDARD
         .decode(png)
         .map_err(|_| UNREADABLE_ANSWER.to_owned())?;
-    if !is_screenshot_id(&screenshot_id) {
-        return Err(UNREADABLE_ANSWER.to_owned());
-    }
-    let directory = scratch::local_dir()
-        .ok_or_else(|| NO_SCRATCH.to_owned())?
-        .join(SCREENSHOTS_DIR);
-    caudra_storage::paths::ensure_private_dir(&directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    let path = directory
-        .join(&screenshot_id)
-        .with_extension(PNG_EXTENSION);
+    let directory = screenshots_dir()?;
+    let path = directory.join(&screenshot_id).with_extension(PNG_EXTENSION);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1311,17 +1318,24 @@ fn saved_screenshot(answer: Value) -> Result<Value, String> {
     }))
 }
 
-/// Whether `id` is a name the server gives screenshots, which is safe as a file name.
-fn is_screenshot_id(id: &str) -> bool {
-    id.len() <= MAX_SCREENSHOT_ID_BYTES
-        && id
-            .strip_prefix(SCREENSHOT_ID_PREFIX)
-            .is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            })
+/// The screenshot directory of the private scratch directory startup made, refused unless this
+/// user owns it and nobody else may enter it.
+fn screenshots_dir() -> Result<PathBuf, String> {
+    let directory = scratch::private_dir()
+        .ok_or_else(|| NO_SCRATCH.to_owned())?
+        .join(SCREENSHOTS_DIR);
+    let failed = |error: io::Error| format!("{}: {error}", directory.display());
+    caudra_storage::paths::ensure_private_dir(&directory).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        let metadata = symlink_metadata(&directory).map_err(failed)?;
+        if metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & PERMISSION_BITS != PRIVATE_DIR_MODE
+        {
+            return Err(format!("{}: {SHARED_SCREENSHOTS_DIR}", directory.display()));
+        }
+    }
+    Ok(directory)
 }
 
 /// What a desktop call does, as its prompt shows it.
@@ -1741,6 +1755,7 @@ mod tests {
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
+    use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, screenshot_id};
     use caudra_config::{Effect, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId, SessionRef};
@@ -1757,20 +1772,16 @@ mod tests {
 
     use super::testing::installed;
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
-    use super::wire::{
-        AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, MAX_SCREENSHOT_ID_BYTES,
-        SCREENSHOT_ID_PREFIX, ScreenshotReply,
-    };
+    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, ScreenshotReply};
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME,
-        PNG_EXTENSION, Pending, READ_CLIPBOARD, SCREENSHOT_FILE_MODE, SCREENSHOTS_DIR,
-        TAKE_SCREENSHOT, UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved,
-        unavailable, write_approved,
+        PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, SCREENSHOT_FILE_MODE,
+        SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT, UNAVAILABLE, UNREADABLE_ANSWER, UPLOAD_ACTION,
+        permission_contract, read_approved, screenshots_dir, unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
-    use crate::scratch;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
         COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
@@ -1782,6 +1793,7 @@ mod tests {
         PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
         StructuredPermissionRule, UnaskedStanding,
     };
+    use crate::scratch;
     use crate::tool_output::shell_output_label;
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
     use crate::tools::registry::{Tool, ToolEffect, ToolExecResult, ToolFailure};
@@ -1857,6 +1869,7 @@ mod tests {
     const PNG_BYTES: &[u8] = b"\x89PNG not really";
     const PLANTED: &[u8] = b"planted";
     const MODE_BITS: u32 = 0o777;
+    const SHARED_MODE: u32 = 0o755;
     const ANY_COMMAND: &str = "any command";
     const SCREENSHOT_CALLED_AS: &str = "computer.screenshot";
 
@@ -3342,7 +3355,10 @@ mod tests {
             &manager,
             &asked_in(REUSED_ID, click_of(SHOT))
         ));
-        assert!(!runs_unasked(&manager, &asked_in(COMPUTER_ID, screenshot_of())));
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, screenshot_of())
+        ));
     }
 
     #[test]
@@ -3369,10 +3385,7 @@ mod tests {
 
     #[test_case(screenshot_of(), TAKE_SCREENSHOT ; "screenshot")]
     #[test_case(json!({"action": "clipboard", "name": BOX}), READ_CLIPBOARD ; "clipboard_read")]
-    fn reading_the_desktop_asks_and_a_grant_reaches_only_its_computer(
-        input: Value,
-        gesture: &str,
-    ) {
+    fn reading_the_desktop_asks_and_a_grant_reaches_only_its_computer(input: Value, gesture: &str) {
         let manager = manager_with(Vec::new(), false);
         let reading = asked_in(COMPUTER_ID, input);
 
@@ -3404,8 +3417,14 @@ mod tests {
                 ),
             ]
         );
-        assert!(runs_unasked(&manager, &asked_in(COMPUTER_ID, screenshot_of())));
-        assert!(!runs_unasked(&manager, &asked_in(REUSED_ID, screenshot_of())));
+        assert!(runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, screenshot_of())
+        ));
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(REUSED_ID, screenshot_of())
+        ));
         assert!(!runs_unasked(
             &manager,
             &asked_in(COMPUTER_ID, click_of(SHOT))
@@ -3464,10 +3483,15 @@ mod tests {
 
     /// Takes a screenshot the server answers with `screenshot_id`, and returns the tool's answer.
     fn screenshot_taken(screenshot_id: &str) -> Result<Value, String> {
+        screenshot_answer(PNG_BYTES, screenshot_id)
+    }
+
+    fn screenshot_answer(png: &[u8], screenshot_id: &str) -> Result<Value, String> {
+        scratch::settle(std::env::temp_dir());
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.hosted = Some(HostedCall::new(NAME, SCREENSHOT_CALLED_AS.to_owned()));
         let reply = ScreenshotReply {
-            png: STANDARD.encode(PNG_BYTES),
+            png: STANDARD.encode(png),
             width: SHOT_WIDTH,
             height: SHOT_HEIGHT,
             screenshot_id: screenshot_id.to_owned(),
@@ -3479,14 +3503,16 @@ mod tests {
 
         match ctx.hosted.as_ref().unwrap().take() {
             Some(answer) => Ok(answer),
-            None => Err(result.output.map_or_else(|error| error, |output| output.as_text())),
+            None => Err(result
+                .output
+                .map_or_else(|error| error, |output| output.as_text())),
         }
     }
 
     /// A screenshot id no other test or run uses.
     fn fresh_shot() -> String {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        format!("{SCREENSHOT_ID_PREFIX}{}-{}", std::process::id(), now.as_nanos())
+        screenshot_id(u64::from(std::process::id()), now.as_nanos() as u64)
     }
 
     #[test]
@@ -3509,8 +3535,8 @@ mod tests {
     #[test]
     fn a_screenshot_never_writes_through_a_file_already_at_its_path() {
         let shot = fresh_shot();
-        let directory = scratch::local_dir().unwrap().join(SCREENSHOTS_DIR);
-        caudra_storage::paths::ensure_private_dir(&directory).unwrap();
+        scratch::settle(std::env::temp_dir());
+        let directory = screenshots_dir().unwrap();
         let path = directory.join(&shot).with_extension(PNG_EXTENSION);
         let target = directory.join(format!("{shot}-target"));
         fs::write(&target, PLANTED).unwrap();
@@ -3528,15 +3554,37 @@ mod tests {
     #[test_case("shot-../escape" ; "a_path_after_the_prefix")]
     #[test_case("shot-" ; "the_prefix_alone")]
     #[test_case("shot-UPPER" ; "uppercase")]
+    #[test_case("shot-0123456789abcdef-01" ; "a_counter_with_a_leading_zero")]
     fn a_screenshot_whose_id_the_server_never_gives_is_refused(screenshot_id: &str) {
-        assert!(screenshot_taken(screenshot_id).is_err());
+        assert_eq!(
+            screenshot_taken(screenshot_id),
+            Err(UNREADABLE_ANSWER.to_owned())
+        );
     }
 
     #[test]
-    fn a_screenshot_id_past_the_bound_is_refused() {
-        let long = format!("{SCREENSHOT_ID_PREFIX}{}", "1".repeat(MAX_SCREENSHOT_ID_BYTES));
+    fn a_screenshot_past_the_largest_png_is_refused_before_it_is_decoded() {
+        let png = vec![0; MAX_SCREENSHOT_PNG_BYTES + 3];
 
-        assert!(screenshot_taken(&long).is_err());
+        assert_eq!(
+            screenshot_answer(&png, &fresh_shot()),
+            Err(UNREADABLE_ANSWER.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_screenshot_directory_others_may_enter_is_refused() {
+        scratch::settle(std::env::temp_dir());
+        let directory = screenshots_dir().unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(SHARED_MODE)).unwrap();
+
+        let refused = screenshots_dir();
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).unwrap();
+        assert_eq!(
+            refused,
+            Err(format!("{}: {SHARED_SCREENSHOTS_DIR}", directory.display()))
+        );
     }
 
     fn screen_of(terminal: u64) -> Value {

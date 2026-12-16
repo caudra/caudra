@@ -1,29 +1,58 @@
 #!/bin/bash
 set -eu
-pgrep -x 'Xvnc|Xtigervnc' >/dev/null && exit 0
+x_lock=/tmp/.X1-lock
+
+# Whether the X lock names a live VNC server showing display :1.
+serving() {
+    local pid
+    pid=$(tr -d ' \n' <"$x_lock" 2>/dev/null) || return 1
+    case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+        Xvnc | Xtigervnc) tr '\0' '\n' <"/proc/$pid/cmdline" | grep -qx ':1' ;;
+        *) return 1 ;;
+    esac
+}
+
+bus_answers() {
+    dbus-send "$1" --dest=org.freedesktop.DBus --type=method_call --print-reply \
+        /org/freedesktop/DBus org.freedesktop.DBus.GetId >/dev/null 2>&1
+}
+
 if [ "$(id -u)" = 0 ]; then
+    exec 9>/run/start-desktop.lock
+    flock -w 60 9
+    serving && exit 0
+    rm -f "$x_lock" /tmp/.X11-unix/X1
     install -d /run/dbus
     install -d -m700 -o ubuntu -g ubuntu "$XDG_RUNTIME_DIR"
     install -d -m1777 /tmp/.X11-unix
-    rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
     [ -s /etc/machine-id ] || dbus-uuidgen >/etc/machine-id
-    rm -f /run/dbus/pid
-    dbus-daemon --system --fork
-    printf '%s\n' "$(cat "${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}")" | tigervncpasswd -f > "$XDG_RUNTIME_DIR/passwd"
-    unset VNC_PASSWORD_FILE
+    if ! bus_answers --system; then
+        rm -f /run/dbus/pid
+        dbus-daemon --system --fork 9>&-
+    fi
+    password=$(cat "${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}")
+    if [ -z "$password" ]; then
+        echo "start-desktop: $VNC_PASSWORD_FILE is empty" >&2
+        exit 1
+    fi
+    printf '%s\n' "$password" | tigervncpasswd -f >"$XDG_RUNTIME_DIR/passwd"
+    unset password VNC_PASSWORD_FILE
     chmod 600 "$XDG_RUNTIME_DIR/passwd"
     chown ubuntu:ubuntu "$XDG_RUNTIME_DIR/passwd"
-    exec runuser -u ubuntu -- "$0"
+    # setpriv execs in place, so the lock stays held until the VNC server is up.
+    exec env HOME=/home/ubuntu USER=ubuntu LOGNAME=ubuntu \
+        setpriv --reuid=ubuntu --regid=ubuntu --init-groups -- "$0"
 fi
 cd "$HOME"
 touch .Xauthority
 chmod 600 .Xauthority
 xauth add :1 . "$(mcookie)"
-dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork
+bus_answers --session || dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --fork 9>&-
 Xvnc :1 -geometry 1280x800 -depth 24 -AlwaysShared -rfbport 5901 -localhost no \
   -SecurityTypes VncAuth -PasswordFile "$XDG_RUNTIME_DIR/passwd" -auth "$HOME/.Xauthority" \
-  -nolisten tcp -s 0 -dpms &
+  -nolisten tcp -s 0 -dpms 9>&- &
 for _ in {1..100}; do xset q >/dev/null 2>&1 && break; sleep .03; done
+exec 9>&-
 xset s off
 dbus-update-activation-environment DISPLAY XDG_RUNTIME_DIR GTK_MODULES NO_AT_BRIDGE QT_ACCESSIBILITY ACCESSIBILITY_ENABLED
 gsettings set org.gnome.desktop.interface toolkit-accessibility true

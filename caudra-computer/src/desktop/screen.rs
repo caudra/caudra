@@ -69,11 +69,12 @@ impl Screen {
         })
     }
 
-    /// Takes a new size, which starts a new geometry generation unless the size stayed.
-    pub fn resize(&mut self, width: u16, height: u16) -> Result<(), DesktopError> {
+    /// Takes a new size, which starts a new geometry generation unless the size stayed. True when
+    /// the size changed.
+    pub fn resize(&mut self, width: u16, height: u16) -> Result<bool, DesktopError> {
         dimensions(width, height)?;
         if (width, height) == (self.geometry.width, self.geometry.height) {
-            return Ok(());
+            return Ok(false);
         }
         self.geometry = Geometry {
             width,
@@ -82,7 +83,7 @@ impl Screen {
             epoch: self.geometry.epoch,
         };
         self.pixels = Arc::new(vec![0; pixel_bytes(width, height)]);
-        Ok(())
+        Ok(true)
     }
 
     /// Draws `pixels`, row after row of `rect`.
@@ -301,8 +302,9 @@ mod tests {
     fn resizing_counts_geometry_changes(width: u16, height: u16, generation: u64) {
         let mut screen = screen();
 
-        screen.resize(width, height).unwrap();
+        let changed = screen.resize(width, height).unwrap();
 
         assert_eq!(screen.geometry().generation, generation);
+        assert_eq!(changed, generation > 0);
     }
 }

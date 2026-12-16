@@ -44,8 +44,30 @@ pub enum BackendError {
     NotAFile(String),
     #[error("`{path}` holds {size} bytes, more than the {max} one call moves")]
     TooLarge { path: String, size: u64, max: u64 },
+    #[error("a host port the computer publishes is taken by another process")]
+    AddressInUse,
     #[error("the computer runtime failed: {0}")]
     Runtime(String),
+}
+
+impl BackendError {
+    /// What kind of failure this is, in words that hold none of the guest's own text.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "not_found",
+            Self::AlreadyExists(_) => "already_exists",
+            Self::NotRunning(_) => "not_running",
+            Self::StillRunning(_) => "still_running",
+            Self::ImageNotFound(_) => "image_not_found",
+            Self::TimedOut(_) => "timed_out",
+            Self::SpawnFailed(_) => "spawn_failed",
+            Self::Invalid(_) => "invalid",
+            Self::NotAFile(_) => "not_a_file",
+            Self::TooLarge { .. } => "too_large",
+            Self::AddressInUse => "address_in_use",
+            Self::Runtime(_) => "runtime",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

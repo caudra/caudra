@@ -2,6 +2,7 @@
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
 use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
+use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
 use microsandbox::sandbox::{
     ExecOptionsBuilder, FsEntryKind, FsMetadata, FsOpenOptions, MAX_SANDBOX_LIST_LIMIT,
     PortProtocol, PublishedPortKey, SandboxStatus,
@@ -39,6 +41,9 @@ const GUEST_FILE_MODE: u32 = 0o600;
 const EMPTY_TERMINAL: &str = "a terminal needs at least one row and one column";
 /// The most log entries one read holds in memory, whatever its byte budget.
 const MAX_LOG_ENTRIES: usize = 4096;
+/// How the host's OS words a port another process holds, for an SDK error that carries neither
+/// an `errno` nor an `io::Error`.
+const ADDRESS_IN_USE: &str = "Address already in use";
 
 #[derive(Debug, Error)]
 pub enum OpenError {
@@ -446,7 +451,7 @@ impl ExecRun for MicrosandboxRun {
                     return Ok(Some(ExecEvent::Exited(code)));
                 }
                 SdkExecEvent::Failed(failure) => {
-                    return Err(BackendError::SpawnFailed(failure.message));
+                    return Err(BackendError::SpawnFailed(spawn_failure(&failure)));
                 }
                 SdkExecEvent::Started { .. } | SdkExecEvent::StdinError(_) => {}
             }
@@ -546,8 +551,43 @@ fn backend_error(error: MicrosandboxError) -> BackendError {
         MicrosandboxError::SandboxStillRunning(name) => BackendError::StillRunning(name),
         MicrosandboxError::ImageNotFound(reference) => BackendError::ImageNotFound(reference),
         MicrosandboxError::ExecTimeout(limit) => BackendError::TimedOut(limit),
-        MicrosandboxError::ExecFailed(failure) => BackendError::SpawnFailed(failure.message),
-        other => BackendError::Runtime(other.to_string()),
+        MicrosandboxError::ExecFailed(failure) => {
+            BackendError::SpawnFailed(spawn_failure(&failure))
+        }
+        MicrosandboxError::BootStart { err, .. } if err.errno == Some(libc::EADDRINUSE) => {
+            BackendError::AddressInUse
+        }
+        MicrosandboxError::Io(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            BackendError::AddressInUse
+        }
+        other => {
+            let text = other.to_string();
+            match text.contains(ADDRESS_IN_USE) {
+                true => BackendError::AddressInUse,
+                false => BackendError::Runtime(text),
+            }
+        }
+    }
+}
+
+/// Why a command did not start, told by its kind and `errno` alone, since the message the guest's
+/// agent wrote is the guest's own text.
+fn spawn_failure(failure: &ExecFailed) -> String {
+    let kind = match failure.kind {
+        ExecFailureKind::NotFound => "the program was not found",
+        ExecFailureKind::PermissionDenied => "permission to run it was denied",
+        ExecFailureKind::NotExecutable => "the file cannot be run",
+        ExecFailureKind::BadCwd => "its working directory is unusable",
+        ExecFailureKind::BadArgs => "its arguments or environment are invalid",
+        ExecFailureKind::ResourceLimit => "a resource limit stopped it",
+        ExecFailureKind::UserSetupFailed => "its user could not be set up",
+        ExecFailureKind::OutOfMemory => "the computer is out of memory",
+        ExecFailureKind::PtySetupFailed => "its terminal could not be set up",
+        ExecFailureKind::Other => "it failed to start",
+    };
+    match failure.errno {
+        Some(errno) => format!("{kind} (errno {errno})"),
+        None => kind.to_owned(),
     }
 }
 

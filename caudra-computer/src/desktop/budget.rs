@@ -1,30 +1,39 @@
-//! How much drawing a desktop may ask of the server: a budget of pixels painted, copied or resized
-//! a second, which refills over time and holds a short burst. A guest drawing several whole 4K
-//! screens a second for longer than a moment runs out, and its session ends.
+//! How much a desktop may ask of the server: a budget of pixels painted, copied or resized a
+//! second, and a budget of bytes read from its connection, each refilling over time and holding a
+//! short burst. A guest drawing several whole 4K screens a second for longer than a moment runs
+//! out of pixels, and its session ends. A guest sending more bytes than that drawing takes waits
+//! until the byte budget refills, before any of them is decoded.
 
 use std::time::{Duration, Instant};
 
 use super::DesktopError;
-use super::screen::MAX_PIXELS;
+use super::screen::{BYTES_PER_PIXEL, MAX_PIXELS};
 
 /// Four whole 4K screens a second.
 pub const PIXELS_PER_SECOND: u64 = 4 * MAX_PIXELS as u64;
-/// How long the budget holds a burst for: a full budget is this many seconds of drawing.
+/// The bytes a second the pixel budget takes at most sent raw, 132,710,400.
+pub const BYTES_PER_SECOND: u64 = PIXELS_PER_SECOND * BYTES_PER_PIXEL as u64;
+/// How long a budget holds a burst for: a full budget is this many seconds of its rate.
 pub const BURST: Duration = Duration::from_secs(2);
-/// What each rectangle costs at least, a ZRLE tile's area, so tiny rectangles run out too.
+/// What each rectangle or other event costs at least, a ZRLE tile's area, so tiny ones run out
+/// too.
 pub const MIN_CHARGE: u64 = 64 * 64;
+/// The fewest bytes a read that ran out of budget waits for, so it wakes once per chunk rather
+/// than once per byte.
+const REFILL_CHUNK: u64 = 64 * 1024;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
-pub struct PixelBudget {
+/// A rate that refills over time and holds [`BURST`] of it.
+struct Bucket {
     per_second: u64,
     capacity: u64,
     left: u64,
     refilled: Instant,
 }
 
-impl PixelBudget {
-    pub fn new(per_second: u64, now: Instant) -> Self {
-        let capacity = earned(per_second, BURST);
+impl Bucket {
+    fn new(per_second: u64, now: Instant) -> Self {
+        let capacity = earned(per_second, BURST).max(1);
         Self {
             per_second,
             capacity,
@@ -33,8 +42,8 @@ impl PixelBudget {
         }
     }
 
-    /// Spends `pixels`, refused once the guest drew past the budget.
-    pub fn charge(&mut self, pixels: u64, now: Instant) -> Result<(), DesktopError> {
+    /// What is left once refilled up to `now`.
+    fn refill(&mut self, now: Instant) -> u64 {
         let refill = earned(
             self.per_second,
             now.saturating_duration_since(self.refilled),
@@ -43,11 +52,56 @@ impl PixelBudget {
             self.left = self.left.saturating_add(refill).min(self.capacity);
             self.refilled = now;
         }
-        self.left = self
-            .left
+        self.left
+    }
+}
+
+pub struct PixelBudget(Bucket);
+
+impl PixelBudget {
+    pub fn new(per_second: u64, now: Instant) -> Self {
+        Self(Bucket::new(per_second, now))
+    }
+
+    /// Spends `pixels`, refused once the guest drew past the budget.
+    pub fn charge(&mut self, pixels: u64, now: Instant) -> Result<(), DesktopError> {
+        let bucket = &mut self.0;
+        bucket.left = bucket
+            .refill(now)
             .checked_sub(pixels.max(MIN_CHARGE))
-            .ok_or(DesktopError::Flooded(self.per_second))?;
+            .ok_or(DesktopError::Flooded(bucket.per_second))?;
         Ok(())
+    }
+}
+
+/// The bytes a connection may still read, which a read waits on instead of failing.
+pub struct ByteBudget(Bucket);
+
+impl ByteBudget {
+    pub fn new(per_second: u64, now: Instant) -> Self {
+        Self(Bucket::new(per_second, now))
+    }
+
+    /// The bytes that may be read now.
+    pub fn available(&mut self, now: Instant) -> u64 {
+        self.0.refill(now)
+    }
+
+    pub fn spend(&mut self, bytes: u64) {
+        self.0.left = self.0.left.saturating_sub(bytes);
+    }
+
+    /// How long until a chunk of bytes is available again.
+    pub fn refill_wait(&self) -> Duration {
+        let Bucket {
+            per_second,
+            capacity,
+            left,
+            ..
+        } = self.0;
+        let chunk = REFILL_CHUNK.min(capacity).saturating_sub(left);
+        let nanos = (u128::from(chunk) * NANOS_PER_SECOND).div_ceil(u128::from(per_second));
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
     }
 }
 
@@ -61,7 +115,9 @@ mod tests {
     use std::iter;
     use std::time::{Duration, Instant};
 
-    use super::{BURST, PIXELS_PER_SECOND, PixelBudget};
+    use super::{
+        BURST, BYTES_PER_SECOND, ByteBudget, PIXELS_PER_SECOND, PixelBudget, REFILL_CHUNK,
+    };
     use crate::desktop::DesktopError;
 
     const TILE: u16 = 64;
@@ -130,5 +186,19 @@ mod tests {
         while budget.charge(screen(UHD), now).is_ok() {}
 
         assert!(budget.charge(screen(UHD), now + BURST).is_ok());
+    }
+
+    #[test]
+    fn spent_bytes_come_back_a_chunk_after_the_wait() {
+        let now = Instant::now();
+        let mut budget = ByteBudget::new(BYTES_PER_SECOND, now);
+        let burst = budget.available(now);
+
+        budget.spend(burst);
+        let wait = budget.refill_wait();
+
+        assert_eq!(burst, BYTES_PER_SECOND * BURST.as_secs());
+        assert_eq!(budget.available(now), 0);
+        assert!(budget.available(now + wait) >= REFILL_CHUNK);
     }
 }

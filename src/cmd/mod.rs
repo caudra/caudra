@@ -50,6 +50,7 @@ use std::time::Duration;
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 
+use caudra_agent::scratch;
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::browser;
@@ -600,14 +601,14 @@ fn redirect_temp_dir() {
             return;
         }
     };
-    if env::temp_dir() == scratch {
-        return;
+    if env::temp_dir() != scratch {
+        for name in TEMP_DIR_VARS {
+            // SAFETY: called before any thread is spawned, so nothing can be
+            // reading the environment concurrently.
+            unsafe { env::set_var(name, &scratch) };
+        }
     }
-    for name in TEMP_DIR_VARS {
-        // SAFETY: called before any thread is spawned, so nothing can be
-        // reading the environment concurrently.
-        unsafe { env::set_var(name, &scratch) };
-    }
+    scratch::settle(scratch);
 }
 
 /// Settings notices for subcommands. A session reports its own once its

@@ -2,6 +2,7 @@
 //! calls run in tests without a VM.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -18,6 +19,7 @@ pub const FAKE_HEIGHT: u16 = 800;
 pub struct FakeDesktop {
     geometry: Mutex<Geometry>,
     inputs: Mutex<Vec<Input>>,
+    closed: AtomicBool,
 }
 
 impl Default for FakeDesktop {
@@ -30,6 +32,7 @@ impl Default for FakeDesktop {
                 epoch: 1,
             }),
             inputs: Mutex::default(),
+            closed: AtomicBool::default(),
         }
     }
 }
@@ -53,6 +56,10 @@ impl FakeDesktop {
 
     pub fn inputs(&self) -> Vec<Input> {
         lock(&self.inputs).clone()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
     }
 }
 
@@ -83,6 +90,10 @@ impl Desktop for FakeDesktop {
         }
         lock(&self.inputs).extend(inputs);
         Ok(())
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
     }
 }
 

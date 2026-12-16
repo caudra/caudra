@@ -17,6 +17,13 @@ const DEFAULT_IDLE_STOP_MINUTES: u32 = 60;
 const MAX_CPUS: u32 = 64;
 const MIN_MEMORY_MIB: u32 = 256;
 const MIN_DISK_GIB: u32 = 1;
+/// How `caudra serve` names a screenshot: this prefix, a nonce of the server's start in 16 hex
+/// digits, a dash, then a counter from 1.
+pub const SCREENSHOT_ID_PREFIX: &str = "shot-";
+const SCREENSHOT_NONCE_DIGITS: usize = 16;
+const SCREENSHOT_COUNTER_SEPARATOR: char = '-';
+/// The largest PNG a screenshot answers with.
+pub const MAX_SCREENSHOT_PNG_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a new computer may reach on the network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,11 +128,33 @@ impl ComputersConfig {
     }
 }
 
+/// The name of the `counter`th screenshot a server whose start drew `nonce` took.
+pub fn screenshot_id(nonce: u64, counter: u64) -> String {
+    format!("{SCREENSHOT_ID_PREFIX}{nonce:016x}{SCREENSHOT_COUNTER_SEPARATOR}{counter}")
+}
+
+/// Whether `id` is exactly a name [`screenshot_id`] gives, which is safe as a file name.
+pub fn is_screenshot_id(id: &str) -> bool {
+    let Some((nonce, counter)) = id
+        .strip_prefix(SCREENSHOT_ID_PREFIX)
+        .and_then(|rest| rest.split_once(SCREENSHOT_COUNTER_SEPARATOR))
+    else {
+        return false;
+    };
+    nonce.len() == SCREENSHOT_NONCE_DIGITS
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
+        && !counter.starts_with('0')
+        && counter.parse::<u64>().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{ComputerNetwork, ComputersConfig};
+    use super::{ComputerNetwork, ComputersConfig, is_screenshot_id, screenshot_id};
     use crate::ConfigError;
 
     fn parse(text: &str) -> Result<ComputersConfig, ConfigError> {
@@ -166,5 +195,20 @@ mod tests {
             Err(ConfigError::Computers { field, .. }) => assert_eq!(field, expected),
             other => panic!("expected a refusal of {expected}, got {other:?}"),
         }
+    }
+
+    #[test_case(&screenshot_id(u64::MAX, 1), true ; "a_name_the_server_gives")]
+    #[test_case(&screenshot_id(0, u64::MAX), true ; "the_last_counter")]
+    #[test_case("shot-00000000000000ff-0", false ; "a_zero_counter")]
+    #[test_case("shot-00000000000000ff-01", false ; "a_padded_counter")]
+    #[test_case("shot-00000000000000ff-", false ; "no_counter")]
+    #[test_case("shot-00000000000000ff-18446744073709551616", false ; "a_counter_past_u64")]
+    #[test_case("shot-00000000000000FF-1", false ; "uppercase_hex")]
+    #[test_case("shot-ff-1", false ; "a_short_nonce")]
+    #[test_case("shot-00000000000000ff-1-2", false ; "a_second_dash")]
+    #[test_case("shot-../../00000000-1", false ; "a_path")]
+    #[test_case("png-00000000000000ff-1", false ; "another_prefix")]
+    fn only_exact_screenshot_names_are_accepted(id: &str, expected: bool) {
+        assert_eq!(is_screenshot_id(id), expected);
     }
 }

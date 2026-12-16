@@ -2,16 +2,21 @@
 //! under Caudra's data directory, and handed to the guest as a file so it never shows in the
 //! database, a command line, or a log.
 
-use std::io;
+use std::fs::{File, remove_file};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use caudra_storage::id::ComputerId;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const DESKTOPS_DIR: &str = "computer-desktops";
 /// VNC authentication reads only the first eight bytes of a password.
 const PASSWORD_LENGTH: usize = 8;
 const PASSWORD_MODE: u32 = 0o600;
+/// The most of a password file read, room for the password and a line ending, so the buffer never
+/// grows and leaves a copy behind.
+const MAX_PASSWORD_FILE_BYTES: usize = 2 * PASSWORD_LENGTH;
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 /// The largest multiple of the alphabet's length a byte holds, so every character is as likely.
 const UNBIASED_BELOW: u8 = (u8::MAX as usize / ALPHABET.len() * ALPHABET.len()) as u8;
@@ -66,14 +71,19 @@ pub fn create(directory: &Path, computer: ComputerId) -> Result<PathBuf, SecretE
     Ok(path)
 }
 
-pub fn read(path: &Path) -> io::Result<String> {
-    std::fs::read_to_string(path)
+/// The password in `path`, wiped from memory once dropped.
+pub fn read(path: &Path) -> io::Result<Zeroizing<String>> {
+    let mut password = Zeroizing::new(String::with_capacity(MAX_PASSWORD_FILE_BYTES));
+    File::open(path)?
+        .take(MAX_PASSWORD_FILE_BYTES as u64)
+        .read_to_string(&mut password)?;
+    Ok(password)
 }
 
 /// Forgets `computer`'s password, which is gone already when its desktop never had one.
 pub fn remove(directory: &Path, computer: ComputerId) -> Result<(), SecretError> {
     let path = password_path(directory, computer)?;
-    match std::fs::remove_file(&path) {
+    match remove_file(&path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SecretError::Write {
             path,
             source: error.into(),
@@ -124,7 +134,7 @@ mod tests {
 
         assert_eq!(password.len(), PASSWORD_LENGTH);
         assert!(password.bytes().all(|byte| ALPHABET.contains(&byte)));
-        assert_ne!(password, other);
+        assert_ne!(*password, *other);
         assert_eq!(mode, PASSWORD_MODE);
         assert!(!path.exists());
         remove(&directory, computer).unwrap();

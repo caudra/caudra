@@ -6,6 +6,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
+use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, SCREENSHOT_ID_PREFIX, screenshot_id};
 use caudra_storage::id::ComputerId;
 use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
@@ -18,9 +19,7 @@ use super::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 pub const DEFAULT_MAX_DIMENSION: u32 = 1280;
 pub const MIN_MAX_DIMENSION: u32 = 64;
 pub const MAX_MAX_DIMENSION: u32 = 2560;
-/// The largest PNG a screenshot answers with. A busier one is scaled down until it fits.
-pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
-/// Each try at fitting [`MAX_PNG_BYTES`] scales the longer edge to this share of the last.
+/// Each try at fitting [`MAX_SCREENSHOT_PNG_BYTES`] scales the longer edge to this share of the last.
 const SHRINK_NUMERATOR: u32 = 3;
 const SHRINK_DENOMINATOR: u32 = 4;
 /// How long a screenshot's coordinates may be used.
@@ -29,7 +28,6 @@ const SHOT_LIFETIME_MINUTES: u64 = SHOT_LIFETIME.as_secs() / 60;
 /// The screenshots kept for one computer, oldest forgotten first.
 const MAX_SHOTS_PER_COMPUTER: usize = 32;
 const RGB_BYTES: usize = 3;
-pub const SHOT_PREFIX: &str = "shot-";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ShotError {
@@ -53,7 +51,7 @@ pub enum ShotError {
     MaxDimension(u32),
     #[error("the screenshot could not be encoded: {0}")]
     Encode(String),
-    #[error("the screen is too busy for a screenshot of at most {MAX_PNG_BYTES} bytes")]
+    #[error("the screen is too busy for a screenshot of at most {MAX_SCREENSHOT_PNG_BYTES} bytes")]
     TooLarge,
 }
 
@@ -120,7 +118,7 @@ impl Default for Shots {
     fn default() -> Self {
         Self {
             taken: VecDeque::new(),
-            nonce: RandomState::new().hash_one(SHOT_PREFIX),
+            nonce: RandomState::new().hash_one(SCREENSHOT_ID_PREFIX),
             next: 0,
         }
     }
@@ -145,7 +143,7 @@ impl Shots {
             self.taken.retain(|shot| shot.id != oldest);
         }
         self.next += 1;
-        let id = format!("{SHOT_PREFIX}{:016x}-{}", self.nonce, self.next);
+        let id = screenshot_id(self.nonce, self.next);
         self.taken.push_back(Shot {
             id: id.clone(),
             computer,
@@ -215,20 +213,6 @@ pub fn max_dimension(asked: Option<u32>) -> Result<u32, ShotError> {
 /// `frame` as a PNG whose longer edge is at most `max`, scaled down further until it holds at most
 /// `max_bytes`.
 pub fn encode(frame: &Frame, max: u32, max_bytes: usize) -> Result<Encoded, ShotError> {
-    let mut edge = max.min(u32::from(frame.geometry.width.max(frame.geometry.height)));
-    loop {
-        let encoded = encode_at(frame, edge)?;
-        if encoded.png.len() <= max_bytes {
-            return Ok(encoded);
-        }
-        edge = edge * SHRINK_NUMERATOR / SHRINK_DENOMINATOR;
-        if edge < MIN_MAX_DIMENSION {
-            return Err(ShotError::TooLarge);
-        }
-    }
-}
-
-fn encode_at(frame: &Frame, max: u32) -> Result<Encoded, ShotError> {
     let Geometry { width, height, .. } = frame.geometry;
     let rgb: Vec<u8> = frame
         .pixels
@@ -239,10 +223,29 @@ fn encode_at(frame: &Frame, max: u32) -> Result<Encoded, ShotError> {
         .collect();
     let image = RgbImage::from_raw(u32::from(width), u32::from(height), rgb)
         .ok_or_else(|| ShotError::Encode("the frame's pixels do not fill its size".to_owned()))?;
+    let mut edge = max.min(u32::from(width.max(height)));
+    loop {
+        let encoded = encode_at(&image, width, height, edge)?;
+        if encoded.png.len() <= max_bytes {
+            return Ok(encoded);
+        }
+        edge = edge * SHRINK_NUMERATOR / SHRINK_DENOMINATOR;
+        if edge < MIN_MAX_DIMENSION {
+            return Err(ShotError::TooLarge);
+        }
+    }
+}
+
+/// `image`, a `width` by `height` screen, as a PNG whose longer edge is at most `max`.
+fn encode_at(image: &RgbImage, width: u16, height: u16, max: u32) -> Result<Encoded, ShotError> {
     let (shot_width, shot_height) = scaled(width, height, max);
+    let resized;
     let image = match (shot_width, shot_height) == (u32::from(width), u32::from(height)) {
         true => image,
-        false => imageops::resize(&image, shot_width, shot_height, FilterType::Triangle),
+        false => {
+            resized = imageops::resize(image, shot_width, shot_height, FilterType::Triangle);
+            &resized
+        }
     };
     let mut png = Cursor::new(Vec::new());
     image
@@ -278,6 +281,10 @@ mod tests {
     const PNG_MAGIC: &[u8] = b"\x89PNG";
     const NOISE_EDGE: u16 = 512;
     const NOISE_BYTES: usize = 64 * 1024;
+    /// The shifts of Marsaglia's 32-bit xorshift.
+    const XORSHIFT_LEFT: u32 = 13;
+    const XORSHIFT_RIGHT: u32 = 17;
+    const XORSHIFT_LEFT_AGAIN: u32 = 5;
 
     fn geometry(width: u16, height: u16, generation: u64, epoch: u64) -> Geometry {
         Geometry {
@@ -400,9 +407,9 @@ mod tests {
         let mut state: u32 = 1;
         let pixels = (0..edge * edge * BYTES_PER_PIXEL)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
+                state ^= state << XORSHIFT_LEFT;
+                state ^= state >> XORSHIFT_RIGHT;
+                state ^= state << XORSHIFT_LEFT_AGAIN;
                 state as u8
             })
             .collect();

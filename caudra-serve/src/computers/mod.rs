@@ -192,7 +192,10 @@ impl ComputerRefusal {
             | Self::Timeout(_)
             | Self::ClipboardTooLarge(_)
             | Self::Desktop(
-                DesktopError::Shot(_) | DesktopError::Key(_) | DesktopError::ScreenChanged,
+                DesktopError::Shot(_)
+                | DesktopError::Key(_)
+                | DesktopError::ScreenChanged
+                | DesktopError::ShotOutdated,
             ) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::Desktop(DesktopError::Unreachable(_) | DesktopError::Stalled(_)) => {
                 (StatusCode::SERVICE_UNAVAILABLE, REASON_DESKTOP_UNREACHABLE)
@@ -233,6 +236,7 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
         RegistryError::Running(_) | RegistryError::Backend(BackendError::StillRunning(_)) => {
             (StatusCode::CONFLICT, REASON_RUNNING)
         }
+        RegistryError::Backend(BackendError::AddressInUse) => (StatusCode::CONFLICT, REASON_FAILED),
         RegistryError::Backend(BackendError::NotRunning(_)) => {
             (StatusCode::CONFLICT, REASON_NOT_RUNNING)
         }
@@ -469,20 +473,30 @@ async fn start(
     State(state): State<Arc<NodeState>>,
     Path(name): Path<String>,
 ) -> Result<Response, ComputerRefusal> {
-    let computer = started(service(&state)?, name, None).await?;
-    Ok(Json(ComputerView::from(&computer)).into_response())
+    Ok(match started(service(&state)?, name, None).await? {
+        Some(computer) => Json(ComputerView::from(&computer)).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
-/// Starts computer `name`, refused when `expected` names another computer.
+/// Starts computer `name`, refused when `expected` names another computer. `None` when it
+/// started and its settings are unreadable, so it cannot be shown.
 async fn started(
     service: &Arc<ComputerService>,
     name: String,
     expected: Option<ComputerId>,
-) -> Result<Computer, ComputerRefusal> {
+) -> Result<Option<Computer>, ComputerRefusal> {
     service
         .mutate(move |computers| async move {
             computers.start(&name, expected.as_ref()).await?;
-            Ok(computers.get(&name).await?)
+            match computers.get(&name).await {
+                Ok(computer) => Ok(Some(computer)),
+                Err(error @ RegistryError::Settings { .. }) => {
+                    tracing::warn!(computer = %name, %error, "a started computer cannot be shown");
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            }
         })
         .await
 }

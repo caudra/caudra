@@ -3,8 +3,9 @@
 //! disk, and a reopened registry that finds the computer again. Needs `/dev/kvm`, access to Docker
 //! Hub and GitHub, and `CAUDRA_COMPUTER_KVM=1`; skipped otherwise. The desktop test also needs
 //! `CAUDRA_COMPUTER_DESKTOP_IMAGE` naming a `docker save` archive of the `desktop-ubuntu` image.
+//! Debug builds only, since it waits on the registry's and the server's test hooks.
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", debug_assertions))]
 
 use std::env;
 use std::future::Future;
@@ -20,7 +21,7 @@ use caudra_computer::backend::{
 use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
 use caudra_computer::desktop::shots::ShotError;
-use caudra_computer::desktop::{DesktopError, DesktopTarget, Desktops, keys};
+use caudra_computer::desktop::{DesktopError, DesktopTarget, Desktops, keys, rfb};
 use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
@@ -87,6 +88,8 @@ const TYPED: &str = "echo hi-$((6*7))\n";
 const ECHOED: &str = "hi-42";
 const SELECT_ALL_AND_COPY: &str = "ctrl+shift+a ctrl+shift+c";
 const XAUTHORITY_FILE: &str = ".Xauthority";
+const KILL_VNC_SERVER: &str = "pkill -x 'Xvnc|Xtigervnc'";
+const ROOT: &str = "root";
 const BYTES_PER_PIXEL: usize = 4;
 const WHOLE_FILE: FileRead = FileRead {
     offset: 0,
@@ -118,6 +121,7 @@ fn caudra_runs_computers_as_its_own_runtime() {
 /// Boots `desktop-ubuntu`, clicks into a terminal on its desktop through a scaled screenshot, types
 /// a command over VNC, and reads its output back through the clipboard call the server answers.
 /// Then restarts the computer and checks that the desktop comes back and refuses the old screenshot.
+/// Last, kills the VNC server in the guest and checks that a start brings the desktop back.
 #[test]
 fn caudra_drives_a_desktop_computer() {
     let archive = env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from);
@@ -257,8 +261,31 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     desktops.aim(&target, &fresh.id)?;
     let stale = desktops.aim(&target, &shot.id).err();
     ensure!(
-        matches!(stale, Some(DesktopError::Shot(ShotError::Stale(_)))),
-        "a screenshot from before the restart was not refused as stale: {stale:?}"
+        matches!(stale, Some(DesktopError::Shot(ShotError::Unknown(_)))),
+        "a screenshot from before the restart was not refused: {stale:?}"
+    );
+
+    let killing = Instant::now();
+    let killed = run_as(computers, name, KILL_VNC_SERVER, ROOT).await?;
+    ensure!(killed.code == 0, "{killed:?}");
+    let port = target.port;
+    let gone = until(|| async move { Ok(rfb::greets(port).await.is_err()) }).await?;
+    ensure!(gone, "the VNC server still greets after it was killed");
+    timed(
+        "started the computer whose VNC server died",
+        computers.start(name, None),
+    )
+    .await?;
+    let target = ready_desktop(computers, name).await?;
+    eprintln!("brought the VNC server back in {:?}", killing.elapsed());
+    let revived = timed(
+        "took a screenshot after the VNC server came back",
+        desktops.screenshot(&target, None),
+    )
+    .await?;
+    ensure!(
+        revived.png.starts_with(PNG_SIGNATURE),
+        "the screenshot is not a PNG"
     );
     Ok(())
 }
@@ -536,9 +563,26 @@ async fn read_until(attachment: &dyn PtyAttachment, expected: &str) -> Result<()
 }
 
 async fn run_script(computers: &Computers, name: &str, script: &str) -> Result<ExecOutput> {
+    run_spec(computers, name, script, ProcessSpec::default()).await
+}
+
+async fn run_as(computers: &Computers, name: &str, script: &str, user: &str) -> Result<ExecOutput> {
+    let process = ProcessSpec {
+        user: Some(user.to_owned()),
+        ..ProcessSpec::default()
+    };
+    run_spec(computers, name, script, process).await
+}
+
+async fn run_spec(
+    computers: &Computers,
+    name: &str,
+    script: &str,
+    process: ProcessSpec,
+) -> Result<ExecOutput> {
     let spec = ExecSpec {
         command: Command::Shell(script.to_owned()),
-        process: ProcessSpec::default(),
+        process,
         timeout: None,
     };
     let mut run = computers.exec(name, spec, None).await?;

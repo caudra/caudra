@@ -1807,6 +1807,7 @@ dependencies = [
  "tracing-subscriber",
  "vnc-rs",
  "workspace-hack",
+ "zeroize",
 ]
 
 [[package]]

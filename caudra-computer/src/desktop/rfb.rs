@@ -1,29 +1,37 @@
 //! A desktop reached over VNC (RFB) on the host's loopback. One task per desktop keeps the
-//! connection while the desktop is used, applies every update the guest sends to the in-memory
-//! screen within a budget of pixels a second, and reconnects with backoff when the guest drops it
-//! or sends something malformed. Each connection is a new epoch: nothing drawn in an earlier one is
-//! shown, and no input aimed at it is sent.
+//! connection while the desktop is used, owns the screen and applies every update the guest sends
+//! to it, and reconnects with backoff when the guest drops it or sends something malformed. The
+//! guest's bytes wait for a budget of bytes a second before vnc-rs decodes them, and its updates
+//! spend a budget of pixels a second. Both budgets and the time the desktop was last used carry
+//! over reconnects. Each connection is a new epoch, unique in the process: nothing drawn in an
+//! earlier one is shown, and no input aimed at it is sent.
 
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout, timeout_at};
+use tokio::task::{self, JoinHandle};
+use tokio::time::{
+    Instant, MissedTickBehavior, Sleep, interval, sleep, sleep_until, timeout, timeout_at,
+};
 use vnc::{
     ClientKeyEvent, ClientMouseEvent, PixelFormat, VncClient, VncConnector, VncEncoding, VncError,
     VncEvent, X11Event,
 };
+use zeroize::Zeroizing;
 
-use super::budget::{PIXELS_PER_SECOND, PixelBudget};
+use super::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND, PixelBudget};
 use super::input::Input;
 use super::listener::{self, Holder};
 use super::screen::{Frame, Geometry, Rect, Screen};
+use super::shots::SHOT_LIFETIME;
 use super::{Desktop, DesktopError, DesktopTarget, lock, secret};
 
 const LOOPBACK: &str = "127.0.0.1";
@@ -39,21 +47,46 @@ const FIRST_SCREEN_WAIT: Duration = Duration::from_secs(10);
 /// A screenshot is taken once the guest sent nothing for this long, or after the longest wait.
 const QUIET: Duration = Duration::from_millis(120);
 const LONGEST_SETTLE: Duration = Duration::from_millis(1500);
+/// How long a screenshot waits for the session task to hand over the screen.
+const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
 /// How long one input call may wait for the desktop, queued and written, before it is dropped.
 pub const INPUT_DEADLINE: Duration = Duration::from_secs(10);
-/// How long one write may wait for the connection before the session restarts.
+/// How long vnc-rs's queue may take to accept a message, and its connection loop to write what
+/// was queued, before the session restarts.
 const WRITE_DEADLINE: Duration = Duration::from_secs(5);
-/// A session nobody looked at or sent input to for this long closes until it is used again.
-pub const IDLE_SESSION: Duration = Duration::from_secs(5 * 60);
+/// A session nobody looked at or sent input to for this long closes until it is used again, no
+/// sooner than a screenshot taken in it expires.
+pub const IDLE_SESSION: Duration = SHOT_LIFETIME;
 const COMMAND_QUEUE: usize = 16;
 /// How a VNC server greets a client, as in `RFB 003.008\n`.
 const BANNER_PREFIX: &[u8] = b"RFB ";
 const BANNER_BYTES: usize = 12;
+/// The bytes of the messages a session queues: a FramebufferUpdateRequest, which vnc-rs's
+/// connection loop also writes first, a KeyEvent and a PointerEvent.
+const UPDATE_REQUEST_BYTES: u64 = 10;
+const KEY_EVENT_BYTES: u64 = 8;
+const POINTER_EVENT_BYTES: u64 = 6;
+const WRONG_PASSWORD: &str = "the desktop refused its password";
+const UNSUPPORTED_SECURITY: &str =
+    "the desktop asked for a kind of authentication Caudra does not use";
+const UNKNOWN_MESSAGE: &str = "the desktop sent a message VNC does not have";
+const UNDECODABLE: &str = "the desktop sent an update that could not be decoded";
+const CONNECTION_LOST: &str = "the desktop's VNC connection closed";
+const REFUSED: &str = "the desktop broke off the VNC session or sent what VNC does not allow";
+const JPEG_NEVER_OFFERED: &str = "the desktop sent a JPEG rectangle it was never offered";
+const DREW_BEFORE_SIZE: &str = "the desktop drew before it gave its size";
+const UNTRACED: &str =
+    "the desktop's connection could not be traced to the process that accepted it";
+
+/// Numbers every session in the process, so no two share an epoch.
+static EPOCHS: AtomicU64 = AtomicU64::new(0);
 
 enum Command {
     /// Asks the guest for what changed, and wakes a session that went idle.
     Refresh,
     Inputs(Inputs),
+    /// Asks for the screen of the session connected now, once the guest drew on it.
+    Snapshot(oneshot::Sender<Option<Frame>>),
 }
 
 struct Inputs {
@@ -72,6 +105,8 @@ enum Link {
     /// Closed after sitting unused, until the next call.
     Idle,
     Failed(String),
+    /// Closed for good, as the computer stopped or its desktop moved.
+    Closed,
 }
 
 #[derive(Clone, Default)]
@@ -80,12 +115,12 @@ struct Status {
     epoch: u64,
     /// The screen's size since the guest gave it in this session.
     geometry: Option<Geometry>,
-    /// How many rectangles the guest drew in this session.
+    /// How many rectangles the guest drew at this size in this session.
     updates: u64,
 }
 
 impl Status {
-    /// The screen once the guest drew on it in the session that is connected now.
+    /// The screen once the guest drew on it, at its size now, in the session connected now.
     fn shown(&self) -> Option<&Geometry> {
         match (&self.link, self.updates) {
             (Link::Connected, 1..) => self.geometry.as_ref(),
@@ -94,11 +129,10 @@ impl Status {
     }
 }
 
-/// What the session task and the callers share: the screen, how the session stands, and how many
-/// callers wait for a frame.
+/// What the session task and the callers share: how the session stands, and how many callers
+/// wait for a frame.
 #[derive(Default)]
 struct Shared {
-    screen: Mutex<Option<Screen>>,
     status: watch::Sender<Status>,
     wanted: AtomicUsize,
 }
@@ -106,10 +140,9 @@ struct Shared {
 impl Shared {
     /// Starts a session's epoch, with nothing shown yet.
     fn begin(&self) -> u64 {
-        let mut epoch = 0;
+        let epoch = EPOCHS.fetch_add(1, Ordering::Relaxed) + 1;
         self.status.send_modify(|status| {
-            status.epoch += 1;
-            epoch = status.epoch;
+            status.epoch = epoch;
             status.link = Link::Connected;
             status.geometry = None;
             status.updates = 0;
@@ -117,9 +150,8 @@ impl Shared {
         epoch
     }
 
-    /// Forgets the session's screen, so none of it is served once it ended.
+    /// Ends the session, so nothing of its screen is served.
     fn end(&self, link: Link) {
-        *lock(&self.screen) = None;
         self.status.send_modify(|status| {
             status.link = link;
             status.geometry = None;
@@ -131,56 +163,11 @@ impl Shared {
         self.status.send_modify(|status| status.link = link);
     }
 
-    fn apply(
-        &self,
-        event: VncEvent,
-        epoch: u64,
-        budget: &mut PixelBudget,
-    ) -> Result<(), DesktopError> {
-        let now = std::time::Instant::now();
-        let mut screen = lock(&self.screen);
-        let drew = match event {
-            VncEvent::SetResolution(size) => {
-                budget.charge(u64::from(size.width) * u64::from(size.height), now)?;
-                match screen.as_mut() {
-                    Some(screen) => screen.resize(size.width, size.height)?,
-                    None => *screen = Some(Screen::new(size.width, size.height, epoch)?),
-                }
-                false
-            }
-            VncEvent::RawImage(rect, pixels) => {
-                let rect = Rect::from(rect);
-                budget.charge(rect.pixels(), now)?;
-                drawn(&mut screen)?.paint(&rect, &pixels)?;
-                true
-            }
-            VncEvent::Copy(to, from) => {
-                let to = Rect::from(to);
-                budget.charge(to.pixels(), now)?;
-                drawn(&mut screen)?.copy(&to, &from.into())?;
-                true
-            }
-            VncEvent::JpegImage(..) => {
-                return Err(DesktopError::Malformed(
-                    "the desktop sent a JPEG rectangle it was never offered".to_owned(),
-                ));
-            }
-            VncEvent::Error(error) => return Err(DesktopError::Protocol(error)),
-            _ => return Ok(()),
-        };
-        let geometry = screen.as_ref().map(Screen::geometry);
-        drop(screen);
-        self.status.send_modify(|status| {
-            status.geometry = geometry;
-            status.updates += u64::from(drew);
-        });
-        Ok(())
-    }
-
     fn unreachable(&self) -> DesktopError {
         DesktopError::Unreachable(match &self.status.borrow().link {
             Link::Failed(error) => error.clone(),
             Link::Idle => "the desktop session is reconnecting after it sat unused".to_owned(),
+            Link::Closed => "the desktop's session was closed".to_owned(),
             Link::Connecting | Link::Connected => "the desktop is still starting".to_owned(),
         })
     }
@@ -202,12 +189,6 @@ impl Drop for Wanted<'_> {
     }
 }
 
-fn drawn(screen: &mut Option<Screen>) -> Result<&mut Screen, DesktopError> {
-    screen.as_mut().ok_or_else(|| {
-        DesktopError::Malformed("the desktop drew before it gave its size".to_owned())
-    })
-}
-
 impl From<vnc::Rect> for Rect {
     fn from(rect: vnc::Rect) -> Self {
         Self {
@@ -219,21 +200,51 @@ impl From<vnc::Rect> for Rect {
     }
 }
 
+/// A fixed account of `error`, since the reasons vnc-rs carries can hold the guest's own text.
 fn protocol(error: VncError) -> DesktopError {
-    DesktopError::Protocol(error.to_string())
+    DesktopError::Protocol(match error {
+        VncError::WrongPassword | VncError::NoPassword => WRONG_PASSWORD,
+        VncError::InvalidSecurityTyep(_)
+        | VncError::ArdAuthFailed(_)
+        | VncError::ArdNotOffered
+        | VncError::ArdVersionConflict(_)
+        | VncError::ArdProtocol(_) => UNSUPPORTED_SECURITY,
+        VncError::WrongServerMessage => UNKNOWN_MESSAGE,
+        VncError::InvalidImageData | VncError::WrongPixelFormat | VncError::NoEncoding => {
+            UNDECODABLE
+        }
+        VncError::IoError(_) | VncError::ClientNotRunning | VncError::ConnectError => {
+            CONNECTION_LOST
+        }
+        _ => REFUSED,
+    })
+}
+
+/// The decoder reports its errors as text, so only the ones vnc-rs words itself are told apart.
+fn decoder_failure(message: &str) -> DesktopError {
+    if message == VncError::WrongServerMessage.to_string() {
+        DesktopError::Protocol(UNKNOWN_MESSAGE)
+    } else {
+        DesktopError::Protocol(UNDECODABLE)
+    }
 }
 
 fn unreachable_io(error: io::Error) -> DesktopError {
     DesktopError::Unreachable(error.to_string())
 }
 
-/// Refuses a port that no process, or another user's, listens on.
-fn check_listener(port: u16) -> Result<(), DesktopError> {
-    match listener::holder(port).map_err(unreachable_io)? {
-        Holder::ThisUser => Ok(()),
-        Holder::Nobody => Err(DesktopError::Unreachable(format!(
-            "nothing listens on the desktop's port {port} yet"
-        ))),
+/// Connects to the desktop on the host's loopback `port`, refused unless the socket that accepted
+/// the connection, and every listener on the port, are this user's own process's. Nothing is sent
+/// before that is known.
+async fn connect_checked(port: u16) -> Result<TcpStream, DesktopError> {
+    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect((LOOPBACK, port)))
+        .await
+        .map_err(|_| DesktopError::Unreachable("the connection timed out".to_owned()))?
+        .map_err(unreachable_io)?;
+    let local = stream.local_addr().map_err(unreachable_io)?.port();
+    match listener::peer(local, port).map_err(unreachable_io)? {
+        Holder::ThisUser => Ok(stream),
+        Holder::Nobody => Err(DesktopError::Unreachable(UNTRACED.to_owned())),
         Holder::AnotherUser => Err(DesktopError::Squatted(port)),
     }
 }
@@ -241,19 +252,21 @@ fn check_listener(port: u16) -> Result<(), DesktopError> {
 /// Whether a VNC server held by this user's process greets a client on the host's loopback
 /// `port`, which is when a desktop is ready.
 pub async fn greets(port: u16) -> Result<(), DesktopError> {
-    check_listener(port)?;
     let greeting = async {
-        let mut stream = TcpStream::connect((LOOPBACK, port)).await?;
+        let mut stream = connect_checked(port).await?;
         let mut banner = [0; BANNER_BYTES];
-        stream.read_exact(&mut banner).await?;
-        Ok::<_, io::Error>(banner.starts_with(BANNER_PREFIX))
+        stream
+            .read_exact(&mut banner)
+            .await
+            .map_err(unreachable_io)?;
+        Ok::<_, DesktopError>(banner.starts_with(BANNER_PREFIX))
     };
     match timeout(CONNECT_TIMEOUT, greeting).await {
         Ok(Ok(true)) => Ok(()),
         Ok(Ok(false)) => Err(DesktopError::Malformed(
             "the desktop's port answers with something other than VNC".to_owned(),
         )),
-        Ok(Err(error)) => Err(unreachable_io(error)),
+        Ok(Err(error)) => Err(error),
         Err(_) => Err(DesktopError::Unreachable(
             "the desktop's VNC server did not greet in time".to_owned(),
         )),
@@ -273,6 +286,7 @@ impl RfbDesktop {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE);
         let limits = Limits {
             pixels_per_second: PIXELS_PER_SECOND,
+            bytes_per_second: BYTES_PER_SECOND,
             idle: IDLE_SESSION,
         };
         let task = tokio::spawn(keep(target, Arc::clone(&shared), receiver, limits));
@@ -301,7 +315,10 @@ impl Desktop for RfbDesktop {
     }
 
     async fn send(&self, inputs: Vec<Input>, aimed: Option<Geometry>) -> Result<(), DesktopError> {
-        if matches!(self.shared.status.borrow().link, Link::Failed(_)) {
+        if matches!(
+            self.shared.status.borrow().link,
+            Link::Failed(_) | Link::Closed
+        ) {
             return Err(self.shared.unreachable());
         }
         let deadline = Instant::now() + INPUT_DEADLINE;
@@ -320,6 +337,11 @@ impl Desktop for RfbDesktop {
             .await
             .map_err(|_| DesktopError::Expired(INPUT_DEADLINE))?
             .map_err(|_| self.shared.unreachable())?
+    }
+
+    fn close(&self) {
+        self.task.abort();
+        self.shared.end(Link::Closed);
     }
 }
 
@@ -345,10 +367,15 @@ async fn settled_frame(
     while Instant::now() < settle_until
         && let Ok(Ok(())) = timeout(QUIET, status.changed()).await
     {}
-    let screen = lock(&shared.screen);
-    match screen.as_ref().map(Screen::frame) {
-        Some(frame)
-            if frame.geometry.epoch == epoch && shared.status.borrow().shown().is_some() =>
+    let (reply, answer) = oneshot::channel();
+    let snapshot = timeout(SNAPSHOT_WAIT, async {
+        commands.send(Command::Snapshot(reply)).await.ok()?;
+        answer.await.ok().flatten()
+    });
+    match snapshot.await {
+        Ok(Some(frame))
+            if frame.geometry.epoch == epoch
+                && shared.status.borrow().shown() == Some(&frame.geometry) =>
         {
             Ok(frame)
         }
@@ -356,12 +383,35 @@ async fn settled_frame(
     }
 }
 
-/// What a session may cost: the pixels the guest may draw a second, and how long it may sit
-/// unused.
-#[derive(Clone, Copy)]
+/// What a desktop's sessions may cost: the pixels the guest may draw and the bytes it may send a
+/// second, and how long a session may sit unused.
 struct Limits {
     pixels_per_second: u64,
+    bytes_per_second: u64,
     idle: Duration,
+}
+
+/// What a desktop's sessions spent, kept across reconnects so that one neither refills the
+/// budgets nor counts as use.
+struct Spent {
+    pixels: PixelBudget,
+    bytes: Arc<Mutex<ByteBudget>>,
+    /// When a caller last asked for the screen or sent input.
+    used: Instant,
+}
+
+impl Spent {
+    fn new(limits: &Limits) -> Self {
+        let now = Instant::now();
+        Self {
+            pixels: PixelBudget::new(limits.pixels_per_second, now.into_std()),
+            bytes: Arc::new(Mutex::new(ByteBudget::new(
+                limits.bytes_per_second,
+                now.into_std(),
+            ))),
+            used: now,
+        }
+    }
 }
 
 /// How a session that did not fail ended.
@@ -371,65 +421,97 @@ enum Ended {
     Closed,
     /// Nobody used it for [`Limits::idle`].
     Idle,
+    /// Input was queued and then dropped as its caller left or its deadline passed, so the
+    /// connection, and what it still had queued, went with it.
+    Reset,
 }
 
 /// Connects to `target` again and again, waiting longer after each session that failed fast, and
-/// only once used again after a session that sat idle.
+/// only once used again after a session that sat idle or failed with nobody using it.
 async fn keep(
     target: DesktopTarget,
     shared: Arc<Shared>,
     mut commands: mpsc::Receiver<Command>,
     limits: Limits,
 ) {
+    let mut spent = Spent::new(&limits);
     let mut backoff = FIRST_BACKOFF;
     let mut waking = None;
     loop {
         let started = Instant::now();
         shared.set_link(Link::Connecting);
-        match connect(&target, &shared, &mut commands, waking.take(), limits).await {
+        let ended = connect(
+            &target,
+            &shared,
+            &mut commands,
+            waking.take(),
+            &limits,
+            &mut spent,
+        )
+        .await;
+        let idle = match ended {
             Ok(Ended::Closed) => return,
-            Ok(Ended::Idle) => {
-                shared.end(Link::Idle);
-                backoff = FIRST_BACKOFF;
-                match commands.recv().await {
-                    Some(command) => waking = Some(command),
-                    None => return,
-                }
+            Ok(Ended::Reset) => {
+                shared.end(Link::Connecting);
+                continue;
             }
+            Ok(Ended::Idle) => true,
             Err(error) => {
                 tracing::warn!(computer = %target.computer, port = target.port, %error, "desktop session ended");
+                if let Some(readiness) = &target.readiness {
+                    readiness.lost(target.computer, &error);
+                }
                 shared.end(Link::Failed(error.to_string()));
                 if started.elapsed() >= STABLE_SESSION {
                     backoff = FIRST_BACKOFF;
                 }
-                if !refuse_inputs(&shared, &mut commands, backoff).await {
+                if !refuse_inputs(&shared, &mut commands, backoff, &mut spent.used).await {
                     return;
                 }
                 backoff = (backoff * 2).min(MAX_BACKOFF);
+                spent.used.elapsed() >= limits.idle
+            }
+        };
+        if idle {
+            shared.end(Link::Idle);
+            backoff = FIRST_BACKOFF;
+            match commands.recv().await {
+                Some(command) => {
+                    spent.used = Instant::now();
+                    waking = Some(command);
+                }
+                None => return,
             }
         }
     }
 }
 
-/// Answers every input sent during `backoff` with the reason the session ended. False once every
+/// Answers every call made during `backoff` with the reason the session ended. False once every
 /// caller is gone.
 async fn refuse_inputs(
     shared: &Shared,
     commands: &mut mpsc::Receiver<Command>,
     backoff: Duration,
+    used: &mut Instant,
 ) -> bool {
     let retry = sleep(backoff);
     tokio::pin!(retry);
     loop {
         tokio::select! {
             () = &mut retry => return true,
-            command = commands.recv() => match command {
-                Some(Command::Inputs(inputs)) => {
-                    let _ = inputs.reply.send(Err(shared.unreachable()));
+            command = commands.recv() => {
+                *used = Instant::now();
+                match command {
+                    Some(Command::Inputs(inputs)) => {
+                        let _ = inputs.reply.send(Err(shared.unreachable()));
+                    }
+                    Some(Command::Snapshot(reply)) => {
+                        let _ = reply.send(None);
+                    }
+                    Some(Command::Refresh) => {}
+                    None => return false,
                 }
-                Some(Command::Refresh) => {}
-                None => return false,
-            },
+            }
         }
     }
 }
@@ -439,93 +521,260 @@ async fn connect(
     shared: &Shared,
     commands: &mut mpsc::Receiver<Command>,
     waking: Option<Command>,
-    limits: Limits,
+    limits: &Limits,
+    spent: &mut Spent,
 ) -> Result<Ended, DesktopError> {
-    check_listener(target.port)?;
     let password = secret::read(&target.password_file).map_err(unreachable_io)?;
-    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect((LOOPBACK, target.port)))
-        .await
-        .map_err(|_| DesktopError::Unreachable("the connection timed out".to_owned()))?
-        .map_err(unreachable_io)?;
-    session(stream, password, shared, commands, waking, limits).await
+    let stream = connect_checked(target.port).await?;
+    session(stream, password, shared, commands, waking, limits, spent).await
 }
 
 /// One VNC session over `stream`, until the guest ends it, it fails, it sits unused, or every
 /// caller is gone. `waking` is the call that woke an idle desktop, carried out once connected.
 async fn session<S>(
     stream: S,
-    password: String,
+    password: Zeroizing<String>,
     shared: &Shared,
     commands: &mut mpsc::Receiver<Command>,
     waking: Option<Command>,
-    limits: Limits,
+    limits: &Limits,
+    spent: &mut Spent,
 ) -> Result<Ended, DesktopError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    let (written, delivered) = watch::channel(0);
+    let stream = Metered {
+        stream,
+        reads: Arc::clone(&spent.bytes),
+        refill: None,
+        handshake: task::try_id(),
+        written,
+    };
     let client = timeout(CONNECT_TIMEOUT, handshake(stream, password))
         .await
         .map_err(|_| DesktopError::Unreachable("the VNC handshake timed out".to_owned()))??;
-    let epoch = shared.begin();
-    let mut budget = PixelBudget::new(limits.pixels_per_second, std::time::Instant::now());
+    let mut session = Session {
+        epoch: shared.begin(),
+        client,
+        shared,
+        screen: None,
+        queued: UPDATE_REQUEST_BYTES,
+        delivered,
+    };
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut used = Instant::now();
-    if let Some(command) = waking {
-        obey(&client, shared, command).await?;
+    if let Some(command) = waking
+        && let Some(ended) = session.obey(command).await?
+    {
+        return Ok(ended);
     }
     loop {
         let wanted = shared.wanted.load(Ordering::Relaxed) > 0;
         tokio::select! {
-            event = client.recv_event() => shared.apply(event.map_err(protocol)?, epoch, &mut budget)?,
+            event = session.client.recv_event() => session.apply(event.map_err(protocol)?, &mut spent.pixels)?,
             command = commands.recv() => match command {
                 Some(command) => {
-                    used = Instant::now();
-                    obey(&client, shared, command).await?;
+                    spent.used = Instant::now();
+                    if let Some(ended) = session.obey(command).await? {
+                        return Ok(ended);
+                    }
                 }
                 None => return Ok(Ended::Closed),
             },
-            _ = refresh.tick(), if wanted => write(&client, X11Event::Refresh).await?,
-            () = sleep_until(used + limits.idle), if !wanted => return Ok(Ended::Idle),
+            _ = refresh.tick(), if wanted => session.queue(X11Event::Refresh, UPDATE_REQUEST_BYTES).await?,
+            () = sleep_until(spent.used + limits.idle), if !wanted => return Ok(Ended::Idle),
         }
     }
 }
 
-/// Carries out `command`. Inputs whose caller left, whose deadline passed, or whose screen is no
-/// longer the one shown are dropped unsent.
-async fn obey(client: &VncClient, shared: &Shared, command: Command) -> Result<(), DesktopError> {
-    let job = match command {
-        Command::Refresh => return write(client, X11Event::Refresh).await,
-        Command::Inputs(job) => job,
-    };
-    if job.reply.is_closed() || Instant::now() >= job.deadline {
-        return Ok(());
+/// A connected session, which alone holds the screen the guest drew.
+struct Session<'a> {
+    client: VncClient,
+    shared: &'a Shared,
+    epoch: u64,
+    screen: Option<Screen>,
+    /// The bytes queued for vnc-rs's connection loop to write so far, its first request included.
+    queued: u64,
+    /// The bytes vnc-rs's connection loop wrote into the socket so far.
+    delivered: watch::Receiver<u64>,
+}
+
+impl Session<'_> {
+    /// Lands `event` on the screen, each event spending at least [`MIN_CHARGE`] of `budget`.
+    fn apply(&mut self, event: VncEvent, budget: &mut PixelBudget) -> Result<(), DesktopError> {
+        let now = Instant::now().into_std();
+        let (drew, resized) = match event {
+            VncEvent::SetResolution(size) => {
+                budget.charge(u64::from(size.width) * u64::from(size.height), now)?;
+                let resized = match self.screen.as_mut() {
+                    Some(screen) => screen.resize(size.width, size.height)?,
+                    None => {
+                        self.screen = Some(Screen::new(size.width, size.height, self.epoch)?);
+                        true
+                    }
+                };
+                (false, resized)
+            }
+            VncEvent::RawImage(rect, pixels) => {
+                let rect = Rect::from(rect);
+                budget.charge(rect.pixels(), now)?;
+                self.drawn()?.paint(&rect, &pixels)?;
+                (true, false)
+            }
+            VncEvent::Copy(to, from) => {
+                let to = Rect::from(to);
+                budget.charge(to.pixels(), now)?;
+                self.drawn()?.copy(&to, &from.into())?;
+                (true, false)
+            }
+            VncEvent::JpegImage(..) => {
+                return Err(DesktopError::Malformed(JPEG_NEVER_OFFERED.to_owned()));
+            }
+            VncEvent::Error(message) => return Err(decoder_failure(&message)),
+            VncEvent::Text(text) => {
+                return budget.charge(MIN_CHARGE.saturating_add(text.len() as u64), now);
+            }
+            _ => return budget.charge(MIN_CHARGE, now),
+        };
+        let geometry = self.screen.as_ref().map(Screen::geometry);
+        self.shared.status.send_modify(|status| {
+            status.geometry = geometry;
+            if resized {
+                status.updates = 0;
+            }
+            status.updates += u64::from(drew);
+        });
+        Ok(())
     }
-    let shown = shared.status.borrow().shown().cloned();
-    if job.aimed.is_some() && job.aimed != shown {
-        let _ = job.reply.send(Err(DesktopError::ScreenChanged));
-        return Ok(());
+
+    fn drawn(&mut self) -> Result<&mut Screen, DesktopError> {
+        self.screen
+            .as_mut()
+            .ok_or_else(|| DesktopError::Malformed(DREW_BEFORE_SIZE.to_owned()))
     }
-    match send_inputs(client, job.inputs).await {
-        Ok(()) => {
-            let _ = job.reply.send(Ok(()));
-            Ok(())
+
+    /// Carries out `command`. Inputs whose caller left, whose deadline passed, or whose screen is
+    /// no longer the one shown are dropped unsent. Some when the session ended for it.
+    async fn obey(&mut self, command: Command) -> Result<Option<Ended>, DesktopError> {
+        let job = match command {
+            Command::Refresh => {
+                self.queue(X11Event::Refresh, UPDATE_REQUEST_BYTES).await?;
+                return Ok(None);
+            }
+            Command::Snapshot(reply) => {
+                let shown = self.shared.status.borrow().shown().is_some();
+                let _ = reply.send(self.screen.as_ref().filter(|_| shown).map(Screen::frame));
+                return Ok(None);
+            }
+            Command::Inputs(job) => job,
+        };
+        if job.reply.is_closed() || Instant::now() >= job.deadline {
+            return Ok(None);
         }
-        Err(error) => {
-            let _ = job
-                .reply
-                .send(Err(DesktopError::Protocol(error.to_string())));
-            Err(error)
+        let shown = self.shared.status.borrow().shown().cloned();
+        if job.aimed.is_some() && job.aimed != shown {
+            let _ = job.reply.send(Err(DesktopError::ScreenChanged));
+            return Ok(None);
         }
+        self.send_inputs(job).await
+    }
+
+    /// Queues each input, checking between them that its caller is still there and its deadline
+    /// has not passed, then waits until vnc-rs's connection loop wrote them all into the socket.
+    /// That confirms the host's kernel took the bytes, not that the guest read them. A batch cut
+    /// short resets the connection, which drops what was already queued.
+    async fn send_inputs(&mut self, job: Inputs) -> Result<Option<Ended>, DesktopError> {
+        let Inputs {
+            inputs,
+            deadline,
+            reply,
+            ..
+        } = job;
+        for (index, input) in inputs.into_iter().enumerate() {
+            if index > 0 && (reply.is_closed() || Instant::now() >= deadline) {
+                let _ = reply.send(Err(DesktopError::Expired(INPUT_DEADLINE)));
+                return Ok(Some(Ended::Reset));
+            }
+            let (event, bytes) = event_of(input);
+            if let Err(error) = self.queue(event, bytes).await {
+                let _ = reply.send(Err(DesktopError::Unreachable(error.to_string())));
+                return Err(error);
+            }
+        }
+        let write_by = Instant::now() + WRITE_DEADLINE;
+        match timeout_at(write_by.min(deadline), self.delivered()).await {
+            Ok(Ok(())) => {
+                let _ = reply.send(Ok(()));
+                Ok(None)
+            }
+            Ok(Err(error)) => {
+                let _ = reply.send(Err(DesktopError::Unreachable(error.to_string())));
+                Err(error)
+            }
+            Err(_) if deadline < write_by => {
+                let _ = reply.send(Err(DesktopError::Expired(INPUT_DEADLINE)));
+                Ok(Some(Ended::Reset))
+            }
+            Err(_) => {
+                let _ = reply.send(Err(DesktopError::Stalled(WRITE_DEADLINE)));
+                Err(DesktopError::Stalled(WRITE_DEADLINE))
+            }
+        }
+    }
+
+    /// Hands `event`, `bytes` on the wire, to vnc-rs's queue, which counts as stalled when it
+    /// takes none for [`WRITE_DEADLINE`]. A queued event is not written yet: see
+    /// [`Session::delivered`].
+    async fn queue(&mut self, event: X11Event, bytes: u64) -> Result<(), DesktopError> {
+        timeout(WRITE_DEADLINE, self.client.input(event))
+            .await
+            .map_err(|_| DesktopError::Stalled(WRITE_DEADLINE))?
+            .map_err(protocol)?;
+        self.queued += bytes;
+        Ok(())
+    }
+
+    /// Waits until vnc-rs's connection loop wrote everything queued so far into the socket.
+    async fn delivered(&mut self) -> Result<(), DesktopError> {
+        let queued = self.queued;
+        self.delivered
+            .wait_for(|written| *written >= queued)
+            .await
+            .map(drop)
+            .map_err(|_| DesktopError::Protocol(CONNECTION_LOST))
     }
 }
 
-async fn handshake<S>(stream: S, password: String) -> Result<VncClient, DesktopError>
+/// `input` as vnc-rs queues it, and its bytes on the wire.
+fn event_of(input: Input) -> (X11Event, u64) {
+    match input {
+        Input::Pointer { x, y, buttons } => (
+            X11Event::PointerEvent(ClientMouseEvent {
+                position_x: x,
+                position_y: y,
+                bottons: buttons,
+            }),
+            POINTER_EVENT_BYTES,
+        ),
+        Input::Key { keysym, down } => (
+            X11Event::KeyEvent(ClientKeyEvent {
+                keycode: keysym,
+                down,
+            }),
+            KEY_EVENT_BYTES,
+        ),
+    }
+}
+
+/// The password is copied out of `password`, which wipes itself, only once vnc-rs asks for it.
+/// vnc-rs keeps that plain copy for as long as its handshake runs, and nothing here can wipe it.
+async fn handshake<S>(stream: S, password: Zeroizing<String>) -> Result<VncClient, DesktopError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
     VncConnector::new(stream)
-        .set_auth_method(async move { Ok(password) })
+        .set_auth_method(async move { Ok(String::clone(&password)) })
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
@@ -541,59 +790,106 @@ where
         .map_err(protocol)
 }
 
-/// Hands `event` to the connection, which counts as stalled when it takes none for
-/// [`WRITE_DEADLINE`].
-async fn write(client: &VncClient, event: X11Event) -> Result<(), DesktopError> {
-    timeout(WRITE_DEADLINE, client.input(event))
-        .await
-        .map_err(|_| DesktopError::Stalled(WRITE_DEADLINE))?
-        .map_err(protocol)
+/// The connection's stream as vnc-rs uses it. A read takes no more of the guest's bytes than the
+/// byte budget has left, and waits for it to refill, so nothing reaches the decoder past the
+/// budget. It buffers nothing of its own: the bytes go straight into vnc-rs's buffer, and a read
+/// dropped while it waits loses none. Writes pass straight through, and those of vnc-rs's
+/// connection loop, which runs in a task of its own after the handshake, are counted.
+struct Metered<S> {
+    stream: S,
+    reads: Arc<Mutex<ByteBudget>>,
+    refill: Option<Pin<Box<Sleep>>>,
+    /// The task the handshake runs in, whose writes come before anything queued.
+    handshake: Option<task::Id>,
+    written: watch::Sender<u64>,
 }
 
-async fn send_inputs(client: &VncClient, inputs: Vec<Input>) -> Result<(), DesktopError> {
-    for input in inputs {
-        let event = match input {
-            Input::Pointer { x, y, buttons } => X11Event::PointerEvent(ClientMouseEvent {
-                position_x: x,
-                position_y: y,
-                bottons: buttons,
-            }),
-            Input::Key { keysym, down } => X11Event::KeyEvent(ClientKeyEvent {
-                keycode: keysym,
-                down,
-            }),
+impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let allowed = loop {
+            if let Some(refill) = this.refill.as_mut() {
+                ready!(refill.as_mut().poll(context));
+                this.refill = None;
+            }
+            let mut reads = lock(&this.reads);
+            match reads.available(Instant::now().into_std()) {
+                0 => this.refill = Some(Box::pin(sleep(reads.refill_wait()))),
+                available => break available,
+            }
         };
-        write(client, event).await?;
+        let wanted = usize::try_from(allowed)
+            .unwrap_or(usize::MAX)
+            .min(buffer.remaining());
+        let mut limited = ReadBuf::new(buffer.initialize_unfilled_to(wanted));
+        ready!(Pin::new(&mut this.stream).poll_read(context, &mut limited))?;
+        let read = limited.filled().len();
+        buffer.advance(read);
+        lock(&this.reads).spend(read as u64);
+        Poll::Ready(Ok(()))
     }
-    Ok(())
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let written = ready!(Pin::new(&mut this.stream).poll_write(context, data))?;
+        if task::try_id() != this.handshake {
+            this.written.send_modify(|total| *total += written as u64);
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(context)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(context)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::mem::discriminant;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Waker};
     use std::time::Duration;
 
     use caudra_storage::id::ComputerId;
     use flate2::{Compress, Compression, FlushCompress};
     use test_case::test_case;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, WriteHalf, duplex, split};
-    use tokio::sync::{mpsc, oneshot};
-    use tokio::task::JoinHandle;
+    use tokio::io::{
+        AsyncRead, AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, WriteHalf, duplex, split,
+    };
+    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::task::{self, JoinHandle};
     use tokio::time::{Instant, timeout};
+    use zeroize::Zeroizing;
 
     use super::{
-        Command, Ended, INPUT_DEADLINE, Inputs, Limits, RfbDesktop, Shared, Wanted, session,
-        settled_frame,
+        Command, Ended, INPUT_DEADLINE, Inputs, Limits, Metered, REFUSED, RfbDesktop, Shared,
+        Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
     };
-    use crate::desktop::budget::{MIN_CHARGE, PIXELS_PER_SECOND};
+    use crate::desktop::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND};
     use crate::desktop::input::Input;
-    use crate::desktop::screen::{BYTES_PER_PIXEL, Geometry, MAX_PIXELS};
-    use crate::desktop::{Desktop, DesktopError, DesktopTarget, lock};
+    use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, MAX_PIXELS};
+    use crate::desktop::{Desktop, DesktopError, DesktopTarget};
 
     const PASSWORD: &str = "Rfb-Pw.1";
-    const WRONG_PASSWORD: &str = "nope";
+    const WRONG_PASSWORD_TEXT: &str = "nope";
     const CHALLENGE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     /// `CHALLENGE` DES-encrypted under `PASSWORD` with VNC's bit-reversed key.
     const RESPONSE: [u8; 16] = [
@@ -608,12 +904,14 @@ mod tests {
     const SERVER_PIXEL_FORMAT: [u8; 16] = [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
     const SERVER_NAME: &[u8] = b"test desktop";
     const FRAMEBUFFER_UPDATE: u8 = 0;
+    const BELL: u8 = 2;
     const SERVER_CUT_TEXT: u8 = 3;
-    const UNKNOWN_MESSAGE: u8 = 99;
+    const UNKNOWN_MESSAGE_TYPE: u8 = 99;
     const RAW: i32 = 0;
     const COPY_RECT: i32 = 1;
     const TIGHT: i32 = 7;
     const ZRLE: i32 = 16;
+    const DESKTOP_SIZE: i32 = -223;
     const ZRLE_SOLID_TILE: u8 = 1;
     const ZRLE_TILE: u16 = 64;
     const KEY_EVENT: u8 = 4;
@@ -633,13 +931,18 @@ mod tests {
     const KEYSYM_B: u32 = 0x62;
     const LIMITS: Limits = Limits {
         pixels_per_second: PIXELS_PER_SECOND,
+        bytes_per_second: BYTES_PER_SECOND,
         idle: WAIT,
     };
-    /// Two rectangles' worth of budget, so the third one floods.
+    /// Two events' worth of budget, so the third one floods.
     const TINY_BUDGET: Limits = Limits {
         pixels_per_second: MIN_CHARGE,
-        idle: WAIT,
+        ..LIMITS
     };
+    /// A byte a second, so a burst holds two.
+    const TRICKLE: u64 = 1;
+    const BURST_BYTES: usize = 2;
+    const SENT_BYTES: &[u8] = b"rfb!";
 
     struct Guest {
         writes: WriteHalf<DuplexStream>,
@@ -655,15 +958,18 @@ mod tests {
     fn start(client: DuplexStream, password: &str, limits: Limits) -> Running {
         let shared = Arc::new(Shared::default());
         let (commands, mut receiver) = mpsc::channel(super::COMMAND_QUEUE);
-        let (password, session_shared) = (password.to_owned(), Arc::clone(&shared));
+        let password = Zeroizing::new(password.to_owned());
+        let session_shared = Arc::clone(&shared);
         let ended = tokio::spawn(async move {
+            let mut spent = Spent::new(&limits);
             session(
                 client,
                 password,
                 &session_shared,
                 &mut receiver,
                 None,
-                limits,
+                &limits,
+                &mut spent,
             )
             .await
         });
@@ -774,8 +1080,18 @@ mod tests {
         message
     }
 
-    fn pixel(shared: &Shared, x: usize, y: usize) -> [u8; 3] {
-        let frame = lock(&shared.screen).as_ref().unwrap().frame();
+    /// The screen the session task holds, once the guest drew on it.
+    async fn snapshot(running: &Running) -> Option<Frame> {
+        let (reply, answer) = oneshot::channel();
+        running
+            .commands
+            .send(Command::Snapshot(reply))
+            .await
+            .unwrap();
+        timeout(WAIT, answer).await.unwrap().unwrap()
+    }
+
+    fn pixel(frame: &Frame, x: usize, y: usize) -> [u8; 3] {
         let start = (y * usize::from(frame.geometry.width) + x) * BYTES_PER_PIXEL;
         frame.pixels[start..start + 3].try_into().unwrap()
     }
@@ -845,13 +1161,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let shared = &running.shared;
+        let frame = snapshot(&running).await.unwrap();
         assert_eq!(
             [
-                pixel(shared, 0, 1),
-                pixel(shared, 3, 0),
-                pixel(shared, 2, 1),
-                pixel(shared, 3, 1)
+                pixel(&frame, 0, 1),
+                pixel(&frame, 3, 0),
+                pixel(&frame, 2, 1),
+                pixel(&frame, 3, 1)
             ],
             [RED, GREEN, RED, GREEN]
         );
@@ -876,12 +1192,9 @@ mod tests {
             MAX_PIXELS,
             "the burst covers the largest screen"
         );
+        let frame = snapshot(&running).await.unwrap();
         assert_eq!(
-            pixel(
-                &running.shared,
-                usize::from(width - 1),
-                usize::from(height - 1)
-            ),
+            pixel(&frame, usize::from(width - 1), usize::from(height - 1)),
             RED
         );
         assert!(!running.ended.is_finished());
@@ -999,47 +1312,77 @@ mod tests {
 
         running
             .shared
-            .end(super::Link::Failed(WRONG_PASSWORD.to_owned()));
+            .end(super::Link::Failed(WRONG_PASSWORD_TEXT.to_owned()));
 
         assert!(running.shared.status.borrow().shown().is_none());
-        assert!(lock(&running.shared.screen).is_none());
+        assert!(snapshot(&running).await.is_none());
     }
 
     #[tokio::test]
-    async fn each_session_starts_a_new_epoch() {
-        let shared = Shared::default();
+    async fn epochs_are_unique_across_desktops() {
+        let (first, second) = (Shared::default(), Shared::default());
 
-        let first = shared.begin();
-        shared.end(super::Link::Idle);
+        let epochs = [first.begin(), second.begin(), first.begin()];
 
-        assert_eq!(shared.begin(), first + 1);
+        assert!(epochs.is_sorted() && epochs[0] < epochs[1] && epochs[1] < epochs[2]);
     }
 
     #[tokio::test]
     async fn a_wrong_password_ends_the_session() {
-        let (_guest, running) = connected(WRONG_PASSWORD, (WIDTH, HEIGHT), LIMITS).await;
+        let (_guest, running) = connected(WRONG_PASSWORD_TEXT, (WIDTH, HEIGHT), LIMITS).await;
 
-        assert!(matches!(
-            ended(running).await,
-            Err(DesktopError::Protocol(_))
-        ));
+        assert_eq!(
+            ended(running).await.unwrap_err().to_string(),
+            DesktopError::Protocol(REFUSED).to_string()
+        );
     }
 
-    fn protocol() -> DesktopError {
-        DesktopError::Protocol(String::new())
-    }
-
-    #[test_case(WIDER_THAN_THE_BOUND, Vec::new(), protocol() ; "a_screen_wider_than_the_bound")]
-    #[test_case(WIDTH, update(&[raw(3, 0, 2, 1, RED)]), protocol() ; "a_rectangle_outside_the_screen")]
-    #[test_case(WIDTH, update(&[raw(0, 0, 0, 1, RED)]), protocol() ; "a_rectangle_without_width")]
-    #[test_case(WIDTH, update(&[copy_rect(0, 0, 1, 0, (1, 0))]), protocol() ; "a_copy_without_height")]
-    #[test_case(WIDTH, update(&[copy_rect(0, 0, 2, 2, (3, 0))]), protocol() ; "a_copy_from_outside_the_screen")]
-    #[test_case(WIDTH, update(&[[rect(0, 0, 1, 1, ZRLE), PAST_ZRLE_BOUND.to_be_bytes().to_vec()].concat()]), protocol() ; "zrle_past_the_compressed_bound")]
-    #[test_case(WIDTH, update(&[rect(0, 0, 1, 1, TIGHT)]), protocol() ; "an_encoding_never_offered")]
-    #[test_case(WIDTH, [&[SERVER_CUT_TEXT, 0, 0, 0][..], &PAST_TEXT_BOUND.to_be_bytes()].concat(), protocol() ; "cut_text_past_the_bound")]
-    #[test_case(WIDTH, vec![UNKNOWN_MESSAGE], protocol() ; "an_unknown_message")]
     #[tokio::test]
-    async fn a_malformed_guest_ends_the_session_with_an_error(
+    async fn a_screen_resized_shows_nothing_until_the_guest_draws_again() {
+        let (mut guest, running) = drawn().await;
+        let mut status = running.shared.status.subscribe();
+        let first = shown(&running.shared);
+
+        let resize = update(&[rect(0, 0, WIDTH * 2, HEIGHT, DESKTOP_SIZE)]);
+        guest.writes.write_all(&resize).await.unwrap();
+        timeout(
+            WAIT,
+            status.wait_for(|status| {
+                status
+                    .geometry
+                    .as_ref()
+                    .is_some_and(|geometry| geometry.generation > first.generation)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let blank = running.shared.status.borrow().shown().cloned();
+        guest
+            .writes
+            .write_all(&update(&[raw(0, 0, WIDTH * 2, HEIGHT, RED)]))
+            .await
+            .unwrap();
+        timeout(WAIT, status.wait_for(|status| status.shown().is_some()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(blank, None);
+        assert_eq!(shown(&running.shared).width, WIDTH * 2);
+    }
+
+    #[test_case(WIDER_THAN_THE_BOUND, Vec::new(), DesktopError::Protocol(UNDECODABLE) ; "a_screen_wider_than_the_bound")]
+    #[test_case(WIDTH, update(&[raw(3, 0, 2, 1, RED)]), DesktopError::Protocol(UNDECODABLE) ; "a_rectangle_outside_the_screen")]
+    #[test_case(WIDTH, update(&[raw(0, 0, 0, 1, RED)]), DesktopError::Protocol(UNDECODABLE) ; "a_rectangle_without_width")]
+    #[test_case(WIDTH, update(&[copy_rect(0, 0, 1, 0, (1, 0))]), DesktopError::Protocol(UNDECODABLE) ; "a_copy_without_height")]
+    #[test_case(WIDTH, update(&[copy_rect(0, 0, 2, 2, (3, 0))]), DesktopError::Protocol(UNDECODABLE) ; "a_copy_from_outside_the_screen")]
+    #[test_case(WIDTH, update(&[[rect(0, 0, 1, 1, ZRLE), PAST_ZRLE_BOUND.to_be_bytes().to_vec()].concat()]), DesktopError::Protocol(UNDECODABLE) ; "zrle_past_the_compressed_bound")]
+    #[test_case(WIDTH, update(&[rect(0, 0, 1, 1, TIGHT)]), DesktopError::Protocol(UNDECODABLE) ; "an_encoding_never_offered")]
+    #[test_case(WIDTH, [&[SERVER_CUT_TEXT, 0, 0, 0][..], &PAST_TEXT_BOUND.to_be_bytes()].concat(), DesktopError::Protocol(UNDECODABLE) ; "cut_text_past_the_bound")]
+    #[test_case(WIDTH, vec![UNKNOWN_MESSAGE_TYPE], DesktopError::Protocol(UNKNOWN_MESSAGE) ; "an_unknown_message")]
+    #[tokio::test]
+    async fn a_malformed_guest_ends_the_session_with_its_reason(
         width: u16,
         sent: Vec<u8>,
         expected: DesktopError,
@@ -1049,21 +1392,77 @@ mod tests {
         let _ = guest.writes.write_all(&sent).await;
         let error = ended(running).await.unwrap_err();
 
-        assert_eq!(discriminant(&error), discriminant(&expected), "{error}");
+        assert_eq!(error.to_string(), expected.to_string());
         drop(guest);
     }
 
+    #[test_case((0..WIDTH).map(|x| update(&[raw(x, 0, 1, 1, RED)])).collect() ; "rectangles")]
+    #[test_case(vec![vec![BELL]; 3] ; "bells")]
+    #[test_case(vec![[&[SERVER_CUT_TEXT, 0, 0, 0][..], &1u32.to_be_bytes(), b"x"].concat(); 3] ; "cut_text")]
     #[tokio::test]
-    async fn a_guest_drawing_past_the_budget_ends_the_session() {
+    async fn every_event_spends_the_budget(messages: Vec<Vec<u8>>) {
         let (mut guest, running) = connected(PASSWORD, (WIDTH, HEIGHT), TINY_BUDGET).await;
-        let pixels: Vec<Vec<u8>> = (0..WIDTH).map(|x| raw(x, 0, 1, 1, RED)).collect();
 
-        guest.writes.write_all(&update(&pixels)).await.unwrap();
+        guest.writes.write_all(&messages.concat()).await.unwrap();
 
         assert!(matches!(
             ended(running).await,
             Err(DesktopError::Flooded(MIN_CHARGE))
         ));
+    }
+
+    fn metered(
+        stream: DuplexStream,
+        per_second: u64,
+    ) -> (Metered<DuplexStream>, watch::Receiver<u64>) {
+        let (written, delivered) = watch::channel(0);
+        let reads = Arc::new(Mutex::new(ByteBudget::new(
+            per_second,
+            Instant::now().into_std(),
+        )));
+        let metered = Metered {
+            stream,
+            reads,
+            refill: None,
+            handshake: task::try_id(),
+            written,
+        };
+        (metered, delivered)
+    }
+
+    #[tokio::test]
+    async fn a_read_past_the_byte_budget_waits_without_taking_the_bytes() {
+        let (client, mut server) = duplex(PIPE_BYTES);
+        let (mut metered, _) = metered(client, TRICKLE);
+        server.write_all(SENT_BYTES).await.unwrap();
+        let mut buffer = [0; PIPE_BYTES];
+
+        let first = metered.read(&mut buffer).await.unwrap();
+        let mut waiting = ReadBuf::new(&mut buffer);
+        let second =
+            Pin::new(&mut metered).poll_read(&mut Context::from_waker(Waker::noop()), &mut waiting);
+
+        assert_eq!(first, BURST_BYTES);
+        assert!(second.is_pending());
+        assert!(waiting.filled().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_writes_after_the_handshake_count_as_delivered() {
+        let (client, mut server) = duplex(PIPE_BYTES);
+        let (mut metered, delivered) = metered(client, BYTES_PER_SECOND);
+
+        metered.write_all(SENT_BYTES).await.unwrap();
+        let _metered = tokio::spawn(async move {
+            metered.write_all(SENT_BYTES).await.unwrap();
+            metered
+        })
+        .await
+        .unwrap();
+        let mut received = vec![0; SENT_BYTES.len() * 2];
+        server.read_exact(&mut received).await.unwrap();
+
+        assert_eq!(*delivered.borrow(), SENT_BYTES.len() as u64);
     }
 
     #[tokio::test]
@@ -1074,6 +1473,7 @@ mod tests {
             guest_port: 5901,
             password_file: PathBuf::from("/nonexistent/password"),
             home: None,
+            readiness: None,
         });
 
         let sent = timeout(INPUT_DEADLINE / 2, desktop.send(Vec::new(), None)).await;
