@@ -801,6 +801,12 @@ pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 /// the character after it, which bounds the nested ids of one call.
 const NESTED_CALL_SEPARATOR: &str = ":";
 const NESTED_CALL_END: &str = ";";
+/// Two branches, so each searches the key's range: an `OR` of the two
+/// matches made SQLite scan every output of the session once per call.
+const CALL_OUTPUTS_QUERY: &str = "SELECT tool_id, payload, record FROM tool_outputs \
+     WHERE session_id = ?1 AND tool_id = ?2 \
+     UNION ALL SELECT tool_id, payload, record FROM tool_outputs \
+     WHERE session_id = ?1 AND tool_id > ?2 || ?3 AND tool_id < ?2 || ?4";
 
 macro_rules! usage_params {
     ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
@@ -9373,10 +9379,7 @@ fn query_tool_outputs_of<T: DeserializeOwned + Send>(
     id: SessionId,
     tool_ids: &[String],
 ) -> Result<StoredToolOutputs<T>, SessionError> {
-    let mut statement = connection.prepare_cached(
-        "SELECT tool_id, payload, record FROM tool_outputs WHERE session_id = ?1 \
-         AND (tool_id = ?2 OR (tool_id > ?2 || ?3 AND tool_id < ?2 || ?4))",
-    )?;
+    let mut statement = connection.prepare_cached(CALL_OUTPUTS_QUERY)?;
     let mut keys = Vec::new();
     let mut stored = Vec::new();
     let mut records = HashMap::new();
@@ -19092,6 +19095,29 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             plan.iter()
                 .any(|step| step.contains("COVERING INDEX sessions_listing")),
             "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_call_output_read_searches_the_call_ids_not_the_whole_session() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let mut statement = database
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {CALL_OUTPUTS_QUERY}"))
+            .unwrap();
+        let unbound = vec![SqlValue::Null; statement.parameter_count()];
+        let searches: Vec<String> = statement
+            .query_map(params_from_iter(unbound), |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|step| step.starts_with("SEARCH"))
+            .collect();
+
+        assert_eq!(searches.len(), 2, "{searches:?}");
+        assert!(
+            searches.iter().all(|step| step.contains("tool_id")),
+            "{searches:?}"
         );
     }
 
