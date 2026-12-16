@@ -42,6 +42,8 @@ The agent drives computers with the `computer` module of [`code`](/docs/code/#mo
 
 On an image with a desktop, such as `desktop-ubuntu`, the agent can also use the desktop. `screenshot` saves a picture of the screen on your machine for the agent to look at. `click`, `double_click`, `move`, `drag`, and `scroll` point at places in that screenshot, `type` and `key` send keystrokes, and `clipboard` reads or sets the clipboard. The agent still runs shell work with `exec` and terminals, which are faster and return text. On an image without a desktop, these calls fail with "image has no desktop".
 
+A desktop takes a few seconds to come up after the computer starts. The **Desktop** row of a computer's details says whether it is starting, ready, or failed, and why. Stopping and starting the computer boots a failed desktop again, and so does `caudra computer start` while it runs.
+
 The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to tell you why before it creates or removes a computer, and that your permissions hold per computer.
 
 ## Permissions
@@ -50,7 +52,8 @@ A computer keeps the agent's commands away from your machine, and your permissio
 
 - Creating, starting, stopping, or removing a computer asks every time, unless you run with `--yolo`. So does uploading a file into one.
 - Listing computers and images and looking at one ask nothing. Neither does a terminal the session opened when the agent attaches to it, reads it, resizes it, or closes it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
-- Taking a screenshot and reading the clipboard ask nothing. Clicking, typing, pressing keys, and setting the clipboard ask. You can allow them once, for the session, or always. That holds only in that computer and covers no commands. A rule that denies `computer` calls refuses all of them.
+- Taking a screenshot and reading the clipboard ask. You can allow them once, for the session, or always, and that holds only in that computer. Screenshots stay in the session's scratch directory, readable only by you.
+- Clicking, typing, pressing keys, and setting the clipboard ask. You can allow them once or for the conversation, never always, because typing into the desktop can run any command there. That holds only in that computer. A rule that denies `computer` calls refuses all desktop calls.
 - Reading a file in a computer asks. You can allow it once, for the session, or always, and that holds only in that computer.
 - Running a command, opening a shell, and typing into a terminal ask as `shell` commands do, and writing or downloading a file asks as a file write does. The prompt names the computer, and what you allow holds only in that computer.
 - Nothing you allowed for `shell` on your machine applies inside a computer, and a grant in one computer never reaches another.

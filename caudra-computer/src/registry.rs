@@ -2,8 +2,10 @@
 //! is the source of truth for who made a computer and how; the backend says whether it runs.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,15 +17,17 @@ use caudra_storage::id::ComputerId;
 use microsandbox_image::Reference;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, watch};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::backend::{
-    BackendError, Command, ComputerBackend, ComputerState, CreateSpec, ExecRun, ExecSpec, FileRead,
-    FileSlice, GuestFile, LogTail, ProcessSpec, PtyJob, PtySpec, PublishedPort, collect,
+    BackendError, Command, ComputerBackend, ComputerState, CreateSpec, ExecEvent, ExecRun,
+    ExecSpec, FileRead, FileSlice, GuestFile, LogTail, ProcessSpec, PtyJob, PtySpec,
+    PublishedPort,
 };
 use crate::catalog::{Catalog, CatalogError, ImageCapabilities};
-use crate::desktop::DesktopTarget;
 use crate::desktop::secret::{self, SecretError};
+use crate::desktop::{DesktopError, DesktopTarget, rfb};
 use crate::name::{self, NameError};
 
 /// `created_by` for a computer a person made rather than a session.
@@ -51,6 +55,14 @@ const DETACH_ARGV0: &str = "caudra-desktop";
 const ROOT_USER: &str = "root";
 const GUEST_ROOT: &str = "/";
 const DESKTOP_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most output a desktop's boot command may write before it is killed.
+const MAX_BOOT_OUTPUT: usize = 64 * 1024;
+/// How long a desktop that just booted has to greet before it counts as failed.
+const DESKTOP_READY_WAIT: Duration = Duration::from_secs(30);
+const READY_POLL: Duration = Duration::from_millis(250);
+/// How the host's OS words a port another process holds, as the backend's errors quote it.
+const ADDRESS_IN_USE: &str = "Address already in use";
+const KILLED_START: &str = "its start command was killed";
 
 #[derive(Debug, Error)]
 pub enum RegistryError {
@@ -140,7 +152,23 @@ pub struct Computer {
     pub settings: ComputerSettings,
     /// `None` when the backend no longer has the computer's VM.
     pub state: Option<ComputerState>,
+    /// How the desktop of a running desktop computer this process booted stands.
+    pub desktop: Option<DesktopState>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopState {
+    /// Booted, and its VNC server has not greeted yet.
+    Starting,
+    /// Its VNC server greets.
+    Ready,
+    Failed(String),
+}
+
+/// A desktop's state and the boot it belongs to, so a later boot's state is never overwritten
+/// by an earlier boot's wait.
+type Readiness = (u64, DesktopState);
+type DesktopStates = watch::Sender<HashMap<ComputerId, Readiness>>;
 
 pub struct Opened {
     pub computers: Computers,
@@ -160,6 +188,11 @@ pub struct Computers {
     /// names until the call on it started, so no call lands in another computer that took the
     /// name in between.
     removal: AsyncRwLock<()>,
+    /// Where desktop passwords live, when not under Caudra's data directory.
+    secrets: Option<PathBuf>,
+    desktops: Arc<DesktopStates>,
+    boots: AtomicU64,
+    ready_wait: Duration,
 }
 
 impl Computers {
@@ -177,6 +210,10 @@ impl Computers {
             config,
             lifecycle: AsyncMutex::default(),
             removal: AsyncRwLock::default(),
+            secrets: None,
+            desktops: Arc::default(),
+            boots: AtomicU64::default(),
+            ready_wait: DESKTOP_READY_WAIT,
         };
         let missing: Vec<String> = computers
             .list()
@@ -230,8 +267,9 @@ impl Computers {
             Ok(info) => ImageCapabilities::from_labels(&info.labels).vnc_port,
             Err(_) => None,
         };
+        let mut password = NewPassword::default();
         let desktop_port = match local_desktop {
-            Some(guest) => Some(provision_desktop(id, &mut spec, guest)?),
+            Some(guest) => Some(self.provision_desktop(id, &mut spec, guest, &mut password)?),
             None => None,
         };
         let now = now_millis();
@@ -253,16 +291,60 @@ impl Computers {
             self.forget_failed(id, &spec.name, false).await;
             return Err(error.into());
         }
-        let settings = self.record_image(&spec.name, &spec.image, settings).await?;
-        if desktop_port.is_none()
-            && let Some(guest) = settings.capabilities.vnc_port
-            && let Err(error) = self.publish_desktop(id, &mut spec, guest).await
-        {
-            self.forget_failed(id, &spec.name, true).await;
-            return Err(error);
-        }
-        self.boot_desktop(&spec.name, &settings).await;
+        let settings = match self.record_image(&spec.name, &spec.image, settings).await {
+            Ok(settings) => settings,
+            Err(error) => {
+                self.forget_failed(id, &spec.name, true).await;
+                return Err(error);
+            }
+        };
+        let desktop_port = match (desktop_port, settings.capabilities.vnc_port) {
+            (None, Some(guest)) => {
+                match self.publish_desktop(id, &mut spec, guest, &mut password).await {
+                    Ok(port) => Some(port),
+                    Err(error) => {
+                        self.forget_failed(id, &spec.name, true).await;
+                        return Err(error);
+                    }
+                }
+            }
+            (port, _) => port,
+        };
+        password.keep();
+        self.boot_desktop(id, &spec.name, &settings, desktop_port)
+            .await;
         self.get(&spec.name).await
+    }
+
+    /// Gives a new desktop computer its VNC password and a loopback port that reaches its VNC
+    /// server at `guest`, and returns that port.
+    fn provision_desktop(
+        &self,
+        computer: ComputerId,
+        spec: &mut CreateSpec,
+        guest: u16,
+        password: &mut NewPassword,
+    ) -> Result<u16, RegistryError> {
+        let host = free_loopback_port()?;
+        let file = secret::create(&self.secrets_dir()?, computer)?;
+        password.0 = Some(file.clone());
+        spec.ports.push(PublishedPort { host, guest });
+        spec.env.push((
+            VNC_PASSWORD_FILE_ENV.to_owned(),
+            VNC_PASSWORD_GUEST_PATH.to_owned(),
+        ));
+        spec.files.push(GuestFile {
+            host: file,
+            guest: VNC_PASSWORD_GUEST_PATH.to_owned(),
+        });
+        Ok(host)
+    }
+
+    fn secrets_dir(&self) -> Result<PathBuf, SecretError> {
+        match &self.secrets {
+            Some(directory) => Ok(directory.clone()),
+            None => secret::directory(),
+        }
     }
 
     /// Creates the VM again with its desktop published, for an image whose labels only showed
@@ -272,19 +354,49 @@ impl Computers {
         computer: ComputerId,
         spec: &mut CreateSpec,
         guest: u16,
-    ) -> Result<(), RegistryError> {
+        password: &mut NewPassword,
+    ) -> Result<u16, RegistryError> {
         self.backend.stop(&spec.name).await?;
         self.backend.remove(&spec.name).await?;
-        let port = provision_desktop(computer, spec, guest)?;
+        let port = self.provision_desktop(computer, spec, guest, password)?;
         self.backend.create(spec).await?;
         let name = spec.name.clone();
         self.with_store(move |store| store.set_desktop_port(&name, Some(port)))
-            .await
+            .await?;
+        Ok(port)
     }
 
-    /// Runs a desktop image's own command as root, detached, which starts its desktop. A desktop
-    /// that fails to start leaves the computer running, and the desktop calls report it.
-    async fn boot_desktop(&self, name: &str, settings: &ComputerSettings) {
+    /// Publishes computer `name`'s desktop on a free loopback port instead of `from`, which
+    /// another process took while the computer was stopped.
+    async fn move_desktop_port(
+        &self,
+        name: &str,
+        from: u16,
+        guest: u16,
+    ) -> Result<u16, RegistryError> {
+        let to = free_loopback_port()?;
+        let published = PublishedPort { host: from, guest };
+        self.backend
+            .move_port(name, published, to)
+            .await
+            .map_err(gone(name))?;
+        let owned = name.to_owned();
+        self.with_store(move |store| store.set_desktop_port(&owned, Some(to)))
+            .await?;
+        tracing::info!(computer = %name, from, to, "moved the computer's desktop to a free port");
+        Ok(to)
+    }
+
+    /// Runs a desktop image's own command as root, detached, which starts its desktop, then
+    /// waits in the background for its VNC server on host `port` to greet. A desktop that fails
+    /// to start leaves the computer running, and its state and the desktop calls report it.
+    async fn boot_desktop(
+        &self,
+        computer: ComputerId,
+        name: &str,
+        settings: &ComputerSettings,
+        port: Option<u16>,
+    ) {
         if settings.desktop_command.is_empty() {
             return;
         }
@@ -302,25 +414,80 @@ impl Computers {
             timeout: Some(DESKTOP_BOOT_TIMEOUT),
         };
         let launched = match self.backend.exec(name, &spec).await {
-            Ok(mut run) => collect(run.as_mut()).await,
+            Ok(mut run) => launch(run.as_mut()).await,
             Err(error) => Err(error),
         };
-        match launched {
-            Ok(output) if output.code == 0 => {}
-            Ok(output) => tracing::warn!(
-                computer = %name,
-                code = output.code,
-                stderr = %String::from_utf8_lossy(&output.stderr),
-                "the computer's desktop did not start"
-            ),
-            Err(error) => {
-                tracing::warn!(computer = %name, %error, "the computer's desktop did not start")
+        let failure = match launched {
+            Ok(Launch {
+                code: Some(0),
+                cut: None,
+                ..
+            }) => None,
+            Ok(launch) => {
+                tracing::warn!(
+                    computer = %name,
+                    code = ?launch.code,
+                    stdout_bytes = launch.stdout_bytes,
+                    stderr_bytes = launch.stderr_bytes,
+                    cut = ?launch.cut,
+                    "the computer's desktop did not start"
+                );
+                Some(match launch.code {
+                    Some(code) => format!("its start command exited with code {code}"),
+                    None => KILLED_START.to_owned(),
+                })
             }
+            Err(error) => {
+                tracing::warn!(computer = %name, %error, "the computer's desktop did not start");
+                Some(error.to_string())
+            }
+        };
+        let boot = self.boots.fetch_add(1, Ordering::Relaxed) + 1;
+        let state = match (failure, port) {
+            (Some(reason), _) => DesktopState::Failed(reason),
+            (None, None) => return,
+            (None, Some(port)) => {
+                tokio::spawn(await_desktop(
+                    Arc::clone(&self.desktops),
+                    computer,
+                    boot,
+                    port,
+                    self.ready_wait,
+                ));
+                DesktopState::Starting
+            }
+        };
+        self.desktops.send_modify(|states| {
+            states.insert(computer, (boot, state));
+        });
+    }
+
+    /// How computer `computer`'s desktop stands, once it is no longer starting. `None` when this
+    /// process booted no desktop on it, or the computer stopped.
+    pub async fn settled_desktop(&self, computer: ComputerId) -> Option<DesktopState> {
+        let mut states = self.desktops.subscribe();
+        let settled = states.wait_for(|states| {
+            !matches!(states.get(&computer), Some((_, DesktopState::Starting)))
+        });
+        match timeout(self.ready_wait + READY_POLL, settled).await {
+            Ok(Ok(states)) => states.get(&computer).map(|(_, state)| state.clone()),
+            _ => Some(DesktopState::Starting),
         }
     }
 
-    /// Drops what a create that failed left: its record, its desktop password, and its VM when
-    /// `made_vm`. A create that failed made no VM, and the name may be another's.
+    fn desktop_state(&self, computer: ComputerId) -> Option<DesktopState> {
+        self.desktops
+            .borrow()
+            .get(&computer)
+            .map(|(_, state)| state.clone())
+    }
+
+    fn forget_desktop(&self, computer: ComputerId) {
+        self.desktops.send_if_modified(|states| states.remove(&computer).is_some());
+    }
+
+    /// Drops what a create that failed left: its record, and its VM when `made_vm`. A create that
+    /// failed made no VM, and the name may be another's.
     async fn forget_failed(&self, computer: ComputerId, name: &str, made_vm: bool) {
         if made_vm {
             let _ = self.backend.stop(name).await;
@@ -334,9 +501,7 @@ impl Computers {
         if let Err(error) = self.with_store(move |store| store.remove(&owned)).await {
             tracing::warn!(computer = %name, %error, "a failed computer kept its record");
         }
-        if let Err(error) = secret::remove(computer) {
-            tracing::warn!(computer = %name, %error, "a failed computer kept its desktop password");
-        }
+        self.forget_desktop(computer);
     }
 
     /// Starts the computer `name`, refused when `expected` names another computer.
@@ -346,15 +511,64 @@ impl Computers {
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.expected(name, expected).await?;
+        let record = self.expected(name, expected).await?;
+        let settings = decode(&record)
+            .inspect_err(|error| {
+                tracing::warn!(computer = %name, %error, "the computer's desktop is not started");
+            })
+            .ok();
+        let desktop = settings
+            .as_ref()
+            .and_then(|settings| settings.capabilities.vnc_port.zip(record.desktop_port));
         let state = self.backend.info(name).await.map_err(gone(name))?.state;
-        if !state.is_up() {
-            self.ensure_capacity().await?;
-            self.backend.start(name).await.map_err(gone(name))?;
-            let record = self.record(name).await?;
-            self.boot_desktop(name, &decode(&record)?).await;
+        let port = match state.is_up() {
+            true if matches!(
+                self.desktop_state(record.id),
+                Some(DesktopState::Ready | DesktopState::Starting)
+            ) =>
+            {
+                return self.touch(name).await;
+            }
+            true => record.desktop_port,
+            false => {
+                self.ensure_capacity().await?;
+                self.start_published(name, desktop)
+                    .await?
+                    .or(record.desktop_port)
+            }
+        };
+        if let Some(settings) = &settings {
+            self.boot_desktop(record.id, name, settings, port).await;
         }
         self.touch(name).await
+    }
+
+    /// Boots stopped computer `name`, first moving its desktop's host port when another process
+    /// holds it, and once more after moving it when the boot found it taken. Returns the port the
+    /// desktop moved to.
+    async fn start_published(
+        &self,
+        name: &str,
+        desktop: Option<(u16, u16)>,
+    ) -> Result<Option<u16>, RegistryError> {
+        let Some((guest, port)) = desktop else {
+            self.backend.start(name).await.map_err(gone(name))?;
+            return Ok(None);
+        };
+        if port_taken(port) {
+            let moved = self.move_desktop_port(name, port, guest).await?;
+            self.backend.start(name).await.map_err(gone(name))?;
+            return Ok(Some(moved));
+        }
+        match self.backend.start(name).await {
+            Err(error) if error.to_string().contains(ADDRESS_IN_USE) => {
+                tracing::warn!(computer = %name, port, "the computer's desktop port was taken at boot");
+                let moved = self.move_desktop_port(name, port, guest).await?;
+                self.backend.start(name).await.map_err(gone(name))?;
+                Ok(Some(moved))
+            }
+            started => started.map(|()| None).map_err(gone(name)),
+        }
     }
 
     pub async fn stop(
@@ -363,17 +577,20 @@ impl Computers {
         expected: Option<&ComputerId>,
     ) -> Result<(), RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
-        self.expected(name, expected).await?;
-        self.backend.stop(name).await.map_err(gone(name))
+        let record = self.expected(name, expected).await?;
+        self.backend.stop(name).await.map_err(gone(name))?;
+        self.forget_desktop(record.id);
+        Ok(())
     }
 
-    /// Removes the computer and its disk. A running one is refused unless `stop_first`.
+    /// Removes the computer and its disk, and returns the id it had. A running one is refused
+    /// unless `stop_first`.
     pub async fn remove(
         &self,
         name: &str,
         stop_first: bool,
         expected: Option<&ComputerId>,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<ComputerId, RegistryError> {
         let _lifecycle = self.lifecycle.lock().await;
         let _removal = self.removal.write().await;
         let record = self.expected(name, expected).await?;
@@ -391,10 +608,14 @@ impl Computers {
         }
         let name = name.to_owned();
         self.with_store(move |store| store.remove(&name)).await?;
-        if let Err(error) = secret::remove(record.id) {
+        self.forget_desktop(record.id);
+        let removed = self
+            .secrets_dir()
+            .and_then(|directory| secret::remove(&directory, record.id));
+        if let Err(error) = removed {
             tracing::warn!(computer = %record.name, %error, "a removed computer kept its desktop password");
         }
-        Ok(())
+        Ok(record.id)
     }
 
     /// Where the desktop of running computer `name` listens, refused for an image without one.
@@ -426,7 +647,7 @@ impl Computers {
             computer: record.id,
             port,
             guest_port,
-            password_file: secret::password_path(record.id)?,
+            password_file: secret::password_path(&self.secrets_dir()?, record.id)?,
             home: settings.home(),
         })
     }
@@ -445,7 +666,7 @@ impl Computers {
             .into_iter()
             .map(|record| {
                 let state = states.get(&record.name).copied();
-                computer(record, state)
+                self.computer(record, state)
             })
             .collect()
     }
@@ -457,7 +678,24 @@ impl Computers {
             Err(BackendError::NotFound(_)) => None,
             Err(error) => return Err(error.into()),
         };
-        computer(record, state)
+        self.computer(record, state)
+    }
+
+    fn computer(
+        &self,
+        record: ComputerRecord,
+        state: Option<ComputerState>,
+    ) -> Result<Computer, RegistryError> {
+        let desktop = state
+            .is_some_and(ComputerState::is_up)
+            .then(|| self.desktop_state(record.id))
+            .flatten();
+        Ok(Computer {
+            settings: decode(&record)?,
+            record,
+            state,
+            desktop,
+        })
     }
 
     /// The end of the output the computer's commands wrote, at most `max_bytes`.
@@ -672,28 +910,110 @@ fn create_spec(
     })
 }
 
-/// Gives a new desktop computer its VNC password and a loopback port that reaches its VNC
-/// server at `guest`, and returns that port.
-fn provision_desktop(
-    computer: ComputerId,
-    spec: &mut CreateSpec,
-    guest: u16,
-) -> Result<u16, RegistryError> {
-    let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+/// A loopback port no process holds now.
+fn free_loopback_port() -> Result<u16, RegistryError> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| listener.local_addr())
         .map_err(RegistryError::DesktopPort)?
-        .port();
-    let password = secret::create(computer)?;
-    spec.ports.push(PublishedPort { host, guest });
-    spec.env.push((
-        VNC_PASSWORD_FILE_ENV.to_owned(),
-        VNC_PASSWORD_GUEST_PATH.to_owned(),
-    ));
-    spec.files.push(GuestFile {
-        host: password,
-        guest: VNC_PASSWORD_GUEST_PATH.to_owned(),
+        .port())
+}
+
+/// Whether another process holds loopback `port`.
+fn port_taken(port: u16) -> bool {
+    matches!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)),
+        Err(error) if error.kind() == ErrorKind::AddrInUse
+    )
+}
+
+/// A new desktop's password file, removed unless the create that wrote it kept it.
+#[derive(Default)]
+struct NewPassword(Option<PathBuf>);
+
+impl NewPassword {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for NewPassword {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take()
+            && let Err(error) = std::fs::remove_file(&file)
+            && error.kind() != ErrorKind::NotFound
+        {
+            tracing::warn!(%error, "a failed computer kept its desktop password");
+        }
+    }
+}
+
+/// What a desktop's start command did, told in byte counts so none of the guest's output reaches
+/// a log.
+#[derive(Debug, Default)]
+struct Launch {
+    code: Option<i32>,
+    stdout_bytes: usize,
+    stderr_bytes: usize,
+    /// Why the command was killed before it ended.
+    cut: Option<&'static str>,
+}
+
+/// Runs a desktop's start command to its end, killing it once it wrote more than
+/// [`MAX_BOOT_OUTPUT`] or ran past [`DESKTOP_BOOT_TIMEOUT`].
+async fn launch(run: &mut dyn ExecRun) -> Result<Launch, BackendError> {
+    let mut launch = Launch::default();
+    let drained = timeout(DESKTOP_BOOT_TIMEOUT, async {
+        while let Some(event) = run.next().await? {
+            match event {
+                ExecEvent::Stdout(chunk) => launch.stdout_bytes += chunk.len(),
+                ExecEvent::Stderr(chunk) => launch.stderr_bytes += chunk.len(),
+                ExecEvent::Exited(code) => launch.code = Some(code),
+            }
+            if launch.stdout_bytes + launch.stderr_bytes > MAX_BOOT_OUTPUT {
+                return Ok(Some("it wrote too much output"));
+            }
+        }
+        Ok::<_, BackendError>(None)
+    })
+    .await;
+    launch.cut = match drained {
+        Ok(drained) => drained?,
+        Err(_) => Some("it ran too long"),
+    };
+    if launch.cut.is_some() {
+        launch.code = None;
+        run.kill().await?;
+    }
+    Ok(launch)
+}
+
+/// Waits for the desktop on host `port` to greet, then records it ready, or failed once `wait`
+/// passed, unless a later boot of the computer took over.
+async fn await_desktop(
+    states: Arc<DesktopStates>,
+    computer: ComputerId,
+    boot: u64,
+    port: u16,
+    wait: Duration,
+) {
+    let deadline = Instant::now() + wait;
+    let state = loop {
+        match rfb::greets(port).await {
+            Ok(()) => break DesktopState::Ready,
+            Err(error @ DesktopError::Squatted(_)) => break DesktopState::Failed(error.to_string()),
+            Err(error) if Instant::now() >= deadline => {
+                break DesktopState::Failed(error.to_string());
+            }
+            Err(_) => sleep(READY_POLL).await,
+        }
+    };
+    states.send_if_modified(|states| match states.get_mut(&computer) {
+        Some(readiness) if readiness.0 == boot => {
+            readiness.1 = state;
+            true
+        }
+        _ => false,
     });
-    Ok(host)
 }
 
 /// Refuses what no registry could pull before the backend sees it.
@@ -708,17 +1028,6 @@ fn validate_image(reference: &str) -> Result<(), RegistryError> {
     }
     reference.parse::<Reference>().map(drop).map_err(|error| {
         RegistryError::Invalid(format!("`{reference}` is not an image reference: {error}"))
-    })
-}
-
-fn computer(
-    record: ComputerRecord,
-    state: Option<ComputerState>,
-) -> Result<Computer, RegistryError> {
-    Ok(Computer {
-        settings: decode(&record)?,
-        record,
-        state,
     })
 }
 
@@ -748,18 +1057,25 @@ fn gone(name: &str) -> impl FnOnce(BackendError) -> RegistryError + '_ {
 mod tests {
     use std::collections::BTreeMap;
     use std::future::Future;
+    use std::net::{Ipv4Addr, TcpListener as StdListener};
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use caudra_config::ComputersConfig;
     use caudra_storage::StateDir;
     use caudra_storage::computers::{ComputerStore, ComputerStoreError};
+    use rusqlite::Connection;
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
 
     use super::{
-        BOOT_SHELL, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT, MAX_CPUS, MAX_DISK_GIB,
-        MAX_IMAGE_REF_BYTES, MAX_MEMORY_MIB, MAX_PROJECT_BYTES, Opened, RegistryError,
-        SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH,
+        BOOT_SHELL, Computers, CreateRequest, DETACH_ARGV0, DETACH_SCRIPT, DesktopState,
+        KILLED_START, MAX_BOOT_OUTPUT, MAX_CPUS, MAX_DISK_GIB, MAX_IMAGE_REF_BYTES, MAX_MEMORY_MIB,
+        MAX_PROJECT_BYTES, Opened, RegistryError, SHELL_SCRIPT_FLAG, USER_CREATOR,
+        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH,
     };
     use crate::backend::{
         BackendError, Command, ComputerBackend, ComputerState, END_SHELL, ExecSpec, FileRead,
@@ -794,6 +1110,12 @@ mod tests {
     const LONG_IMAGE: &str = "a";
     const LONG_PROJECT: &str = "p";
     const DESKTOP_COMMAND: &str = "/usr/local/bin/start-desktop";
+    const PASSWORDS_DIR: &str = "desktop-passwords";
+    const DATABASE: &str = "caudra.db";
+    const REFUSE_SETTINGS: &str = "CREATE TRIGGER refuse_settings BEFORE UPDATE OF settings ON computers BEGIN SELECT RAISE(FAIL, 'refused'); END;";
+    const UNREADABLE_SETTINGS: &str = "UPDATE computers SET settings = 'not settings';";
+    const VNC_GREETING: &[u8] = b"RFB 003.008\n";
+    const BOOT_CHUNK: usize = 4096;
 
     struct Fixture {
         _state: TempDir,
@@ -815,16 +1137,35 @@ mod tests {
         async fn open_with(&self, config: ComputersConfig) -> Opened {
             let store = ComputerStore::open(&self.state).unwrap();
             let backend: Arc<dyn ComputerBackend> = self.backend.clone();
-            Computers::open(store, backend, config).await.unwrap()
+            let mut opened = Computers::open(store, backend, config).await.unwrap();
+            opened.computers.secrets = Some(self.secrets());
+            opened
         }
 
         async fn open(&self) -> Computers {
             self.open_with(ComputersConfig::default()).await.computers
         }
+
+        fn secrets(&self) -> PathBuf {
+            self.state.path().join(PASSWORDS_DIR)
+        }
+
+        fn passwords(&self) -> usize {
+            std::fs::read_dir(self.secrets()).map_or(0, Iterator::count)
+        }
+
+        /// Runs `sql` on the database the store keeps its computers in.
+        fn database(&self, sql: &str) {
+            Connection::open(self.state.path().join(DATABASE))
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        }
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
             .block_on(future)
@@ -889,7 +1230,7 @@ mod tests {
             assert!(replaced(computers.start(NAME, first).await));
             let ran = computers.exec(NAME, exec_spec(shell(SHELL)), first).await;
             assert!(replaced(ran.map(drop)));
-            assert!(replaced(computers.remove(NAME, true, first).await));
+            assert!(replaced(computers.remove(NAME, true, first).await.map(drop)));
             computers.stop(NAME, Some(&second.record.id)).await.unwrap();
         });
     }
@@ -1105,6 +1446,160 @@ mod tests {
 
             let specs = fixture.backend.creates();
             assert!(!specs[0].files[0].host.exists());
+        });
+    }
+
+    #[test]
+    fn a_create_refused_for_a_taken_name_leaves_no_desktop_password() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            let refused = computers.create(request(NAME, IMAGE)).await;
+
+            assert!(matches!(refused, Err(RegistryError::Store(_))));
+            assert_eq!(fixture.passwords(), 1);
+        });
+    }
+
+    #[test]
+    fn a_create_the_store_fails_leaves_no_vm_record_or_password() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        block_on(async {
+            let computers = fixture.open().await;
+            fixture.database(REFUSE_SETTINGS);
+
+            let refused = computers.create(request(NAME, IMAGE)).await;
+
+            assert!(matches!(refused, Err(RegistryError::Store(_))));
+            assert!(fixture.backend.list().await.unwrap().is_empty());
+            assert_unknown(computers.get(NAME).await, NAME);
+            assert_eq!(fixture.passwords(), 0);
+        });
+    }
+
+    #[test]
+    fn a_desktop_start_command_writing_too_much_is_killed() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        let flood = CannedExec {
+            stdout: vec![b'x'; MAX_BOOT_OUTPUT + 1],
+            chunk: Some(BOOT_CHUNK),
+            hangs: true,
+            ..CannedExec::default()
+        };
+        fixture.backend.on_exec(desktop_boot(), flood);
+        block_on(async {
+            let computers = fixture.open().await;
+
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+
+            assert_eq!(fixture.backend.kills(), 1);
+            assert_eq!(
+                created.desktop,
+                Some(DesktopState::Failed(KILLED_START.to_owned()))
+            );
+        });
+    }
+
+    /// Plays a VNC server's greeting on host `port`, as a desktop that came up does.
+    async fn greet_on(port: u16) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(VNC_GREETING).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_desktop_is_ready_once_its_vnc_server_greets_and_forgotten_once_stopped() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        fixture
+            .backend
+            .on_exec(desktop_boot(), CannedExec::default());
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            greet_on(created.record.desktop_port.unwrap()).await;
+
+            let settled = computers.settled_desktop(created.record.id).await;
+            computers.start(NAME, None).await.unwrap();
+            let booted = fixture.backend.execs();
+            computers.stop(NAME, None).await.unwrap();
+
+            assert_eq!(created.desktop, Some(DesktopState::Starting));
+            assert_eq!(settled, Some(DesktopState::Ready));
+            assert_eq!(booted, 1, "a ready desktop is not booted again");
+            assert_eq!(computers.get(NAME).await.unwrap().desktop, None);
+        });
+    }
+
+    #[test]
+    fn starting_a_running_computer_whose_desktop_failed_boots_it_again() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        fixture
+            .backend
+            .on_exec(desktop_boot(), CannedExec::default());
+        block_on(async {
+            let mut computers = fixture.open().await;
+            computers.ready_wait = Duration::ZERO;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            let failed = computers.settled_desktop(created.record.id).await;
+
+            computers.start(NAME, None).await.unwrap();
+
+            assert!(matches!(failed, Some(DesktopState::Failed(_))));
+            assert_eq!(fixture.backend.execs(), 2);
+        });
+    }
+
+    #[test]
+    fn a_desktop_port_taken_while_stopped_moves_before_the_boot() {
+        let fixture = Fixture::new();
+        fixture.backend.add_image(IMAGE, desktop_image());
+        block_on(async {
+            let computers = fixture.open().await;
+            let created = computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            let taken = created.record.desktop_port.unwrap();
+            let _squatter = StdListener::bind((Ipv4Addr::LOCALHOST, taken)).unwrap();
+
+            computers.start(NAME, None).await.unwrap();
+            let moved = computers.get(NAME).await.unwrap().record.desktop_port.unwrap();
+
+            assert_ne!(moved, taken);
+            assert_eq!(
+                fixture.backend.ports_of(NAME),
+                [PublishedPort {
+                    host: moved,
+                    guest: GUEST_VNC_PORT
+                }]
+            );
+            assert_eq!(computers.desktop(NAME, None).await.unwrap().port, moved);
+        });
+    }
+
+    #[test]
+    fn unreadable_settings_do_not_fail_a_start() {
+        let fixture = Fixture::new();
+        block_on(async {
+            let computers = fixture.open().await;
+            computers.create(request(NAME, IMAGE)).await.unwrap();
+            computers.stop(NAME, None).await.unwrap();
+            fixture.database(UNREADABLE_SETTINGS);
+
+            computers.start(NAME, None).await.unwrap();
+
+            assert_eq!(
+                fixture.backend.info(NAME).await.unwrap().state,
+                ComputerState::Running
+            );
         });
     }
 

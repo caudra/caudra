@@ -17,21 +17,21 @@ use caudra_computer::backend::{
     BackendError, Command, ComputerState, ExecEvent, ExecOutput, ExecSpec, FileRead, ProcessSpec,
     PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
 };
-use caudra_computer::desktop::input::{self, Button};
+use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
-use caudra_computer::desktop::{DesktopTarget, Desktops, keys};
+use caudra_computer::desktop::shots::ShotError;
+use caudra_computer::desktop::{DesktopError, DesktopTarget, Desktops, keys};
 use caudra_computer::microsandbox::MicrosandboxBackend;
-use caudra_computer::registry::{Computers, CreateRequest, Opened, USER_CREATOR};
+use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
 use caudra_computer::runtime::kernel::{self, KernelStatus};
 use caudra_config::ComputersConfig;
+use caudra_serve::desktop_clipboard;
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use microsandbox::config::set_sdk_msb_path;
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const GATE_ENV: &str = "CAUDRA_COMPUTER_KVM";
@@ -72,10 +72,8 @@ const DESKTOP_NAME_PREFIX: &str = "kvm-desktop";
 const DESKTOP_CPUS: u32 = 2;
 const DESKTOP_MEMORY_MIB: u32 = 2048;
 const DESKTOP_DISK_GIB: u32 = 4;
-const LOOPBACK: &str = "127.0.0.1";
-const RFB_BANNER: &[u8] = b"RFB 003.";
-/// `RFB 003.008\n`: the version the server announces first.
-const RFB_BANNER_BYTES: usize = 12;
+/// The longer edge of the scaled screenshot the test clicks through.
+const SMALL_DIMENSION: u32 = 640;
 const BOOT_WAIT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_millis(200);
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -88,7 +86,6 @@ const DESKTOP_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TYPED: &str = "echo hi-$((6*7))\n";
 const ECHOED: &str = "hi-42";
 const SELECT_ALL_AND_COPY: &str = "ctrl+shift+a ctrl+shift+c";
-const READ_CLIPBOARD: &str = "xclip -selection clipboard -o";
 const XAUTHORITY_FILE: &str = ".Xauthority";
 const BYTES_PER_PIXEL: usize = 4;
 const WHOLE_FILE: FileRead = FileRead {
@@ -118,8 +115,9 @@ fn caudra_runs_computers_as_its_own_runtime() {
         .block_on(run(home.path(), &state));
 }
 
-/// Boots `desktop-ubuntu`, clicks into a terminal on its desktop and types a command over VNC, and
-/// reads the command's output back through the terminal's clipboard.
+/// Boots `desktop-ubuntu`, clicks into a terminal on its desktop through a scaled screenshot, types
+/// a command over VNC, and reads its output back through the clipboard call the server answers.
+/// Then restarts the computer and checks that the desktop comes back and refuses the old screenshot.
 #[test]
 fn caudra_drives_a_desktop_computer() {
     let archive = env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from);
@@ -150,6 +148,7 @@ fn caudra_drives_a_desktop_computer() {
             }
             let name = format!("{DESKTOP_NAME_PREFIX}-{}", std::process::id());
             let Opened { computers, .. } = open(home.path(), &state).await.unwrap();
+            let computers = Arc::new(computers);
             let driven = drive_desktop(&computers, &name, &archive).await;
             let removed = timed("removed", computers.remove(&name, true, None)).await;
             driven.unwrap();
@@ -157,7 +156,7 @@ fn caudra_drives_a_desktop_computer() {
         });
 }
 
-async fn drive_desktop(computers: &Computers, name: &str, archive: &Path) -> Result<()> {
+async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -> Result<()> {
     let loaded = timed(
         "loaded the desktop image",
         computers.backend().load_image(archive),
@@ -177,9 +176,8 @@ async fn drive_desktop(computers: &Computers, name: &str, archive: &Path) -> Res
         ..CreateRequest::default()
     };
     timed("created the desktop computer", computers.create(request)).await?;
-    let target = computers.desktop(name, None).await?;
-    rfb_banner(target.port).await?;
-    eprintln!("booted to the RFB banner in {:?}", booting.elapsed());
+    let target = ready_desktop(computers, name).await?;
+    eprintln!("booted to a ready desktop in {:?}", booting.elapsed());
 
     let desktops = Desktops::rfb();
     let first = timed("took a screenshot", desktops.screenshot(&target, None)).await?;
@@ -191,25 +189,41 @@ async fn drive_desktop(computers: &Computers, name: &str, archive: &Path) -> Res
     ensure!(opened.code == 0, "{opened:?}");
     let window = timed(
         "found the terminal window",
-        desktop_command(computers, name, &target, TERMINAL_WINDOW),
+        terminal_window(computers, name, &target),
     )
     .await?;
-    let window = Window::parse(&String::from_utf8_lossy(&window.stdout))?;
 
     let shot = desktops.screenshot(&target, None).await?;
     let (x, y) = window.centre();
-    let point = desktops.point(&target, &shot.id, x, y)?;
+    let point = desktops.aim(&target, &shot.id)?.point(x, y)?;
     ensure!(
         point == (x as u16, y as u16),
         "a full-size screenshot moved the point to {point:?}"
     );
+    let small = desktops.screenshot(&target, Some(SMALL_DIMENSION)).await?;
+    ensure!(
+        small.width.max(small.height) == SMALL_DIMENSION,
+        "a {SMALL_DIMENSION} screenshot is {}x{}",
+        small.width,
+        small.height
+    );
+    let aim = desktops.aim(&target, &small.id)?;
+    let point = aim.point(x * small.width / shot.width, y * small.height / shot.height)?;
+    ensure!(
+        window.contains(point),
+        "a {SMALL_DIMENSION} screenshot moved the point out of the terminal to {point:?}"
+    );
     desktops
-        .send(&target, input::click(point, Button::Left, 1))
+        .send(
+            &target,
+            input::click(point, Button::Left, 1),
+            Some(aim.geometry().clone()),
+        )
         .await?;
     let session = &desktops.session(&target);
     let before = &session.frame().await?;
     let typing = Instant::now();
-    desktops.send(&target, keys::typed(TYPED)?).await?;
+    desktops.send(&target, keys::typed(TYPED)?, None).await?;
     let window = &window;
     let changed = until(|| async move {
         let after = session.frame().await?;
@@ -218,31 +232,67 @@ async fn drive_desktop(computers: &Computers, name: &str, archive: &Path) -> Res
     .await?;
     ensure!(changed, "the terminal looks the same after typing");
     desktops
-        .send(&target, keys::combos(SELECT_ALL_AND_COPY)?)
+        .send(&target, keys::combos(SELECT_ALL_AND_COPY)?, None)
         .await?;
-    let target = &target;
     let copied = until(|| async move {
-        let read = desktop_command(computers, name, target, READ_CLIPBOARD).await?;
-        Ok(String::from_utf8_lossy(&read.stdout).contains(ECHOED))
+        let read = desktop_clipboard(Arc::clone(computers), name)
+            .await
+            .map_err(|error| eyre!(error))?;
+        Ok(read.text.contains(ECHOED))
     })
     .await?;
-    ensure!(copied, "the terminal's text never held {ECHOED}");
+    ensure!(copied, "the clipboard never held {ECHOED}");
     eprintln!("typed and read back {ECHOED} in {:?}", typing.elapsed());
+
+    let restarting = Instant::now();
+    timed("stopped the desktop computer", computers.stop(name, None)).await?;
+    timed("started the desktop computer", computers.start(name, None)).await?;
+    let target = ready_desktop(computers, name).await?;
+    eprintln!("restarted to a ready desktop in {:?}", restarting.elapsed());
+    let fresh = timed(
+        "took a screenshot after the restart",
+        desktops.screenshot(&target, None),
+    )
+    .await?;
+    desktops.aim(&target, &fresh.id)?;
+    let stale = desktops.aim(&target, &shot.id).err();
+    ensure!(
+        matches!(stale, Some(DesktopError::Shot(ShotError::Stale(_)))),
+        "a screenshot from before the restart was not refused as stale: {stale:?}"
+    );
     Ok(())
 }
 
-/// Waits for the guest's VNC server to announce itself on the host's loopback port.
-async fn rfb_banner(port: u16) -> Result<()> {
-    let ready = until(|| async {
-        let Ok(mut stream) = TcpStream::connect((LOOPBACK, port)).await else {
-            return Ok(false);
-        };
-        let mut banner = [0; RFB_BANNER_BYTES];
-        Ok(stream.read_exact(&mut banner).await.is_ok() && banner.starts_with(RFB_BANNER))
-    })
-    .await?;
-    ensure!(ready, "no RFB banner on port {port} in {BOOT_WAIT:?}");
-    Ok(())
+/// The desktop of computer `name` once the registry saw its VNC server greet.
+async fn ready_desktop(computers: &Computers, name: &str) -> Result<DesktopTarget> {
+    let target = computers.desktop(name, None).await?;
+    let settled = timed(
+        "waited for the desktop",
+        computers.settled_desktop(target.computer),
+    )
+    .await;
+    ensure!(settled == Some(DesktopState::Ready), "{settled:?}");
+    Ok(target)
+}
+
+/// The terminal's window once `xdotool` reports its place, which it can miss while the window
+/// manager is still mapping the window.
+async fn terminal_window(
+    computers: &Computers,
+    name: &str,
+    target: &DesktopTarget,
+) -> Result<Window> {
+    let started = Instant::now();
+    loop {
+        let found = desktop_command(computers, name, target, TERMINAL_WINDOW).await?;
+        match Window::parse(&String::from_utf8_lossy(&found.stdout)) {
+            Ok(window) => return Ok(window),
+            Err(error) if started.elapsed() >= BOOT_WAIT => {
+                return Err(error.wrap_err(format!("{found:?}")));
+            }
+            Err(_) => tokio::time::sleep(RETRY).await,
+        }
+    }
 }
 
 /// Polls `check` until it holds or [`BOOT_WAIT`] passes.
@@ -316,6 +366,11 @@ impl Window {
 
     fn centre(&self) -> (u32, u32) {
         (self.x + self.width / 2, self.y + self.height / 2)
+    }
+
+    fn contains(&self, (x, y): Point) -> bool {
+        (self.x..self.x + self.width).contains(&u32::from(x))
+            && (self.y..self.y + self.height).contains(&u32::from(y))
     }
 
     /// Whether any pixel inside the window differs between two frames of the same size.

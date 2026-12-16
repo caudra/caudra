@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{Receiver, Sender, channel};
 use crate::backend::{
     BackendError, Command, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent,
     ExecRun, ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, PtyAttachment,
-    PtyEvent, PtyJob, PtySize, PtySpec,
+    PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort,
 };
 
 pub const BACKEND_KIND: &str = "fake";
@@ -142,6 +142,15 @@ impl FakeBackend {
         self.kills.load(Ordering::SeqCst)
     }
 
+    /// The host ports `name` publishes.
+    pub fn ports_of(&self, name: &str) -> Vec<PublishedPort> {
+        self.state()
+            .computers
+            .get(name)
+            .map(|computer| computer.spec.ports.clone())
+            .unwrap_or_default()
+    }
+
     pub fn image_of(&self, name: &str) -> Option<String> {
         self.state()
             .computers
@@ -234,6 +243,27 @@ impl ComputerBackend for FakeBackend {
             .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
         computer.state = ComputerState::Stopped;
         computer.end_jobs();
+        Ok(())
+    }
+
+    async fn move_port(
+        &self,
+        name: &str,
+        port: PublishedPort,
+        to: u16,
+    ) -> Result<(), BackendError> {
+        let mut state = self.state();
+        let computer = state
+            .computers
+            .get_mut(name)
+            .ok_or_else(|| BackendError::NotFound(name.to_owned()))?;
+        let published = computer
+            .spec
+            .ports
+            .iter_mut()
+            .find(|published| **published == port)
+            .ok_or_else(|| BackendError::Invalid(format!("`{name}` publishes no port {}", port.host)))?;
+        published.host = to;
         Ok(())
     }
 

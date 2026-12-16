@@ -11,7 +11,7 @@ use microsandbox::jobs::{JobEvent, JobReplay};
 use microsandbox::logs::LogOptions;
 use microsandbox::sandbox::{
     ExecOptionsBuilder, FsEntryKind, FsMetadata, FsOpenOptions, MAX_SANDBOX_LIST_LIMIT,
-    SandboxStatus,
+    PortProtocol, PublishedPortKey, SandboxStatus,
 };
 use microsandbox::{
     Context, ExecEvent as SdkExecEvent, ExecHandle, Image, JobAttachment, JobError, LocalContext,
@@ -23,7 +23,7 @@ use thiserror::Error;
 use crate::backend::{
     BackendError, ComputerBackend, ComputerInfo, ComputerState, CreateSpec, ExecEvent, ExecRun,
     ExecSpec, FileRead, FileSlice, ImageInfo, JobSummary, LogTail, ProcessSpec, PtyAttachment,
-    PtyEvent, PtyJob, PtySize, PtySpec,
+    PtyEvent, PtyJob, PtySize, PtySpec, PublishedPort,
 };
 use crate::runtime::home::{self, HomeError};
 use crate::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
@@ -32,6 +32,8 @@ pub const BACKEND_KIND: &str = "microsandbox";
 /// Never created: naming it keeps `~/.microsandbox/config.json` and `MSB_CONFIG_PATH` out.
 const CONFIG_FILE: &str = "config.json";
 const MIB_PER_GIB: u32 = 1024;
+/// Where the SDK publishes a port unless told otherwise.
+const PUBLISHED_HOST: &str = "127.0.0.1";
 /// Files Caudra hands a guest hold secrets, readable by root alone.
 const GUEST_FILE_MODE: u32 = 0o600;
 const EMPTY_TERMINAL: &str = "a terminal needs at least one row and one column";
@@ -144,6 +146,29 @@ impl ComputerBackend for MicrosandboxBackend {
             return Ok(());
         }
         sandbox.stop().await.map_err(backend_error)
+    }
+
+    async fn move_port(
+        &self,
+        name: &str,
+        port: PublishedPort,
+        to: u16,
+    ) -> Result<(), BackendError> {
+        let published = PublishedPortKey {
+            host_bind: PUBLISHED_HOST.to_owned(),
+            host_port: port.host,
+            protocol: PortProtocol::Tcp,
+        };
+        self.sandbox(name)
+            .await?
+            .modify()
+            .remove_port(published)
+            .port(to, port.guest)
+            .next_start()
+            .apply()
+            .await
+            .map(drop)
+            .map_err(backend_error)
     }
 
     async fn remove(&self, name: &str) -> Result<(), BackendError> {

@@ -153,10 +153,12 @@ pub enum ComputerAction {
     Download,
     /// Pointer, keyboard and clipboard input on the computer's desktop.
     Gui,
+    /// Screenshots and clipboard reads of the computer's desktop.
+    ReadDesktop,
 }
 
 impl ComputerAction {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Exec,
         Self::Send,
         Self::Write,
@@ -167,6 +169,7 @@ impl ComputerAction {
         Self::Upload,
         Self::Download,
         Self::Gui,
+        Self::ReadDesktop,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -181,6 +184,7 @@ impl ComputerAction {
             Self::Upload => "upload",
             Self::Download => "download",
             Self::Gui => "gui",
+            Self::ReadDesktop => "read_desktop",
         }
     }
 
@@ -203,7 +207,10 @@ impl ComputerAction {
             Self::ReadFile => "reading any file in this computer",
             Self::Upload => "sending files of this machine into this computer",
             Self::Download => "bringing files of this computer onto this machine",
-            Self::Gui => "pointer, keyboard and clipboard input on this computer's desktop",
+            Self::Gui => {
+                "pointer, keyboard and clipboard input on this computer's desktop, which can type and run any command there"
+            }
+            Self::ReadDesktop => "screenshots and clipboard reads of this computer's desktop",
         }
     }
 }
@@ -1032,7 +1039,8 @@ fn command_pattern_constraints(
 
 /// What a call in a computer can be remembered as: the call itself this once, its command
 /// patterns for this session, or every call of its kind in this computer for this session or for
-/// good, which for commands and keys asks the user to confirm. Each grant names the computer by
+/// good, which for commands and keys asks the user to confirm. Desktop input, which can type any
+/// command, is remembered for this session at most. Each grant names the computer by
 /// its ID and the action, so it reaches no other computer, no other kind of call, and none of this
 /// machine's commands. A read of another session's terminal is remembered for the session, for
 /// that terminal only, so it asks once.
@@ -1117,12 +1125,20 @@ fn add_computer_options(
             constraints.push(constraint);
         }
     }
+    let lifetimes = match action {
+        ComputerAction::Gui => reusable
+            .iter()
+            .filter(|lifetime| **lifetime == PermissionLifetime::Conversation)
+            .cloned()
+            .collect(),
+        _ => reusable.to_vec(),
+    };
     options.push(grant(
         COMPUTER_OPTION,
         action.scope().to_owned(),
         format!("Allow {}. It reaches no other computer.", action.scope()),
         constraints,
-        reusable.to_vec(),
+        lifetimes,
         commands.then(|| BROAD_SHELL_PHRASE.to_owned()),
     ));
     let ladder = match commands {

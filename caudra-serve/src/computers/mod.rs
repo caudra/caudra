@@ -25,8 +25,11 @@ use caudra_agent::tools::native::computer::wire::{
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
 use caudra_computer::desktop::DesktopError;
+use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::microsandbox::OpenError;
-use caudra_computer::registry::{Computer, CreateRequest, RegistryError, USER_CREATOR};
+use caudra_computer::registry::{
+    Computer, CreateRequest, DesktopState, RegistryError, USER_CREATOR,
+};
 use caudra_computer::runtime::home::HomeError;
 use caudra_computer::runtime::kernel::KernelError;
 use caudra_config::computers::ComputerNetwork;
@@ -43,6 +46,8 @@ use crate::node::NodeState;
 use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 
 pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
+#[cfg(debug_assertions)]
+pub use desktop::desktop_clipboard;
 pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
 pub(crate) use unavailable::COMPUTERS_PATH;
@@ -149,6 +154,12 @@ impl From<JsonRejection> for ComputerRefusal {
     }
 }
 
+impl From<ShotError> for ComputerRefusal {
+    fn from(error: ShotError) -> Self {
+        Self::Desktop(error.into())
+    }
+}
+
 impl From<QueryRejection> for ComputerRefusal {
     fn from(rejection: QueryRejection) -> Self {
         Self::Request {
@@ -180,11 +191,14 @@ impl ComputerRefusal {
             | Self::NotBase64(_)
             | Self::Timeout(_)
             | Self::ClipboardTooLarge(_)
-            | Self::Desktop(DesktopError::Shot(_) | DesktopError::Key(_)) => {
-                (StatusCode::BAD_REQUEST, REASON_INVALID)
-            }
-            Self::Desktop(DesktopError::Unreachable(_)) => {
+            | Self::Desktop(
+                DesktopError::Shot(_) | DesktopError::Key(_) | DesktopError::ScreenChanged,
+            ) => (StatusCode::BAD_REQUEST, REASON_INVALID),
+            Self::Desktop(DesktopError::Unreachable(_) | DesktopError::Stalled(_)) => {
                 (StatusCode::SERVICE_UNAVAILABLE, REASON_DESKTOP_UNREACHABLE)
+            }
+            Self::Desktop(DesktopError::Expired(_)) => {
+                (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
             }
             Self::Desktop(_) | Self::Clipboard(_) => (StatusCode::BAD_GATEWAY, REASON_FAILED),
             Self::OtherComputer { .. } => (StatusCode::CONFLICT, REASON_INVALID),
@@ -289,6 +303,27 @@ struct ComputerView<'a> {
     created_ms: u64,
     used_ms: u64,
     capabilities: CapabilitiesView<'a>,
+    /// How the desktop of a running desktop computer stands, when this server booted it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<DesktopView<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DesktopView<'a> {
+    Starting,
+    Ready,
+    Failed { reason: &'a str },
+}
+
+impl<'a> From<&'a DesktopState> for DesktopView<'a> {
+    fn from(state: &'a DesktopState) -> Self {
+        match state {
+            DesktopState::Starting => Self::Starting,
+            DesktopState::Ready => Self::Ready,
+            DesktopState::Failed(reason) => Self::Failed { reason },
+        }
+    }
 }
 
 /// What the computer's image declares it offers.
@@ -322,6 +357,7 @@ impl<'a> From<&'a Computer> for ComputerView<'a> {
                 a11y: settings.capabilities.a11y.is_some(),
                 user: settings.capabilities.user.as_deref(),
             },
+            desktop: computer.desktop.as_ref().map(DesktopView::from),
         }
     }
 }
@@ -464,12 +500,30 @@ async fn stopped(
     name: String,
     expected: Option<ComputerId>,
 ) -> Result<Computer, ComputerRefusal> {
-    service
+    let computer = service
         .mutate(move |computers| async move {
             computers.stop(&name, expected.as_ref()).await?;
             Ok(computers.get(&name).await?)
         })
-        .await
+        .await?;
+    service.desktops().close(computer.record.id);
+    Ok(computer)
+}
+
+/// Removes computer `name` and its disk, refused when `expected` names another computer.
+async fn removed(
+    service: &Arc<ComputerService>,
+    name: String,
+    stop: bool,
+    expected: Option<ComputerId>,
+) -> Result<(), ComputerRefusal> {
+    let computer = service
+        .mutate(move |computers| async move {
+            Ok(computers.remove(&name, stop, expected.as_ref()).await?)
+        })
+        .await?;
+    service.desktops().close(computer);
+    Ok(())
 }
 
 /// Removes a computer and its disk.
@@ -479,11 +533,7 @@ async fn remove(
     query: Result<Query<RemoveQuery>, QueryRejection>,
 ) -> Result<StatusCode, ComputerRefusal> {
     let Query(query) = query?;
-    service(&state)?
-        .mutate(
-            move |computers| async move { Ok(computers.remove(&name, query.stop, None).await?) },
-        )
-        .await?;
+    removed(service(&state)?, name, query.stop, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

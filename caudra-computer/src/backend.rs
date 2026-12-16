@@ -315,6 +315,9 @@ pub trait ComputerBackend: Send + Sync {
     async fn start(&self, name: &str) -> Result<(), BackendError>;
     /// Shuts a computer down, keeping its disk; a stopped one stays as it is.
     async fn stop(&self, name: &str) -> Result<(), BackendError>;
+    /// Publishes a stopped computer's `port` on host port `to` instead, from its next start.
+    async fn move_port(&self, name: &str, port: PublishedPort, to: u16)
+    -> Result<(), BackendError>;
     /// Deletes a stopped computer and its disk.
     async fn remove(&self, name: &str) -> Result<(), BackendError>;
     async fn info(&self, name: &str) -> Result<ComputerInfo, BackendError>;

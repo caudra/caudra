@@ -16,6 +16,7 @@ const TAB: u32 = 0xff09;
 const FIRST_FUNCTION_KEY: u32 = 0xffbe;
 const FUNCTION_KEYS: u32 = 24;
 const COMBO_SEPARATOR: char = '+';
+const CRLF: &str = "\r\n";
 
 const MODIFIERS: &[(&str, u32)] = &[
     ("ctrl", 0xffe3),
@@ -71,12 +72,16 @@ pub enum KeyError {
     OnlyModifiers(String),
 }
 
-/// `text` as each character pressed and let go.
+/// `text` as each character pressed and let go, a `\r\n` line ending as one Return.
 pub fn typed(text: &str) -> Result<Vec<Input>, KeyError> {
     if text.chars().count() > MAX_TYPED_CHARS {
         return Err(KeyError::TextTooLong);
     }
-    let keysyms = text.chars().map(character).collect::<Result<Vec<_>, _>>()?;
+    let keysyms = text
+        .replace(CRLF, "\n")
+        .chars()
+        .map(character)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(keysyms.into_iter().flat_map(tap).collect())
 }
 
@@ -210,6 +215,7 @@ mod tests {
     #[test_case("日本", &[0x0100_65e5, 0x0100_672c] ; "cjk")]
     #[test_case("🙂", &[0x0101_f642] ; "outside_the_basic_plane")]
     #[test_case("a\nb\t", &[0x61, RETURN, 0x62, 0xff09] ; "newlines_and_tabs_press_their_keys")]
+    #[test_case("a\r\nb\rc", &[0x61, RETURN, 0x62, RETURN, 0x63] ; "a_crlf_presses_return_once")]
     fn each_character_types_its_keysym(text: &str, expected: &[u32]) {
         assert_eq!(downs(&typed(text).unwrap()), expected);
     }

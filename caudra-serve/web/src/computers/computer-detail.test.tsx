@@ -18,6 +18,7 @@ const STOPPED = "old"
 const TERMINAL_ID = 3
 const OTHER_TERMINAL_ID = 4
 const NOT_CLOSED = "the terminal did not close"
+const DESKTOP_FAILED = "its start command was killed"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -95,6 +96,18 @@ test("a stopped computer says to start it for a terminal", async () => {
   await mount(STOPPED, [computer(STOPPED, "stopped")])
   expect(document.body.textContent).toContain(NOT_RUNNING)
   expect(testId("computer-start")).not.toBeNull()
+})
+
+test.each<[string, Computer["desktop"], string]>([
+  ["unknown", undefined, "DesktopYes"],
+  ["starting", { state: "starting" }, "DesktopStarting"],
+  ["ready", { state: "ready" }, "DesktopReady"],
+  ["failed", { state: "failed", reason: DESKTOP_FAILED }, `DesktopFailed because ${DESKTOP_FAILED}`],
+])("a desktop computer's details say its desktop is %s", async (_, desktop, row) => {
+  await mount(NAME, [{ ...computer(NAME, "running"), capabilities: { desktop: true, a11y: false, user: "ubuntu" }, desktop }])
+  const details = [...document.querySelectorAll<HTMLElement>('[role="tab"]')].find((tab) => tab.textContent === DETAILS)!
+  await act(async () => details.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 })))
+  expect(testId("computer-details")!.textContent).toContain(row)
 })
 
 test("a computer the server does not list says so", async () => {

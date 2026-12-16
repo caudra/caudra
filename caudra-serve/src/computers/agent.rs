@@ -35,8 +35,8 @@ use workcell_output_filter::{
 use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream, StreamDecoder};
 
 use super::{
-    ComputerRefusal, ComputerService, ComputerView, created, desktop, plain, service, started,
-    stopped, terminal_in,
+    ComputerRefusal, ComputerService, ComputerView, created, desktop, plain, removed, service,
+    started, stopped, terminal_in,
 };
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
@@ -84,7 +84,7 @@ async fn agent(
     let call = match serde_json::from_slice::<Versioned>(&body) {
         Ok(Versioned { version }) if version != PROTOCOL_VERSION => {
             return Json(AgentReply::Error(format!(
-                "this server speaks computer protocol {PROTOCOL_VERSION}, the caller {version}; run the same Caudra version in both"
+                "this server speaks computer protocol {PROTOCOL_VERSION} and the caller speaks {version}. Restart whichever Caudra process is older so both run the same version."
             )))
             .into_response();
         }
@@ -170,12 +170,7 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             json!(ComputerView::from(&stopped(service, name, expected).await?))
         }
         AgentRequest::Remove { name, stop } => {
-            let removing = name.clone();
-            service
-                .mutate(move |computers| async move {
-                    Ok(computers.remove(&removing, stop, expected.as_ref()).await?)
-                })
-                .await?;
+            removed(service, name.clone(), stop, expected).await?;
             json!({ "removed": name })
         }
         AgentRequest::Exec {
@@ -736,7 +731,7 @@ mod tests {
     use tokio::time::{self, Instant};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
-    use super::super::desktop::{GET_CLIPBOARD, SET_CLIPBOARD};
+    use super::super::desktop::{CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD};
     use super::{Capture, ComputerRefusal, NEWLINE, since};
     use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
@@ -772,6 +767,8 @@ mod tests {
     const HALF_HEIGHT: u32 = FAKE_HEIGHT as u32 / 2;
     const UNKNOWN_SHOT: &str = "shot-999";
     const CLIPBOARD_TEXT: &str = "hi-42";
+    const NUL_TEXT: &str = "a\0b";
+    const INVALID_UTF8: u8 = 0xff;
     const XCLIP_FAILED: i32 = 1;
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     /// Where a PNG's header chunk holds the width, the height following it.
@@ -1038,6 +1035,40 @@ mod tests {
     }
 
     #[test]
+    fn a_screenshot_from_before_the_desktop_reconnected_is_stale() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+        desktop.reconnect();
+
+        let refused = rig.call(click(&shot.screenshot_id, 0, 0));
+
+        assert_eq!(
+            refused,
+            Err(ShotError::Stale(shot.screenshot_id).to_string())
+        );
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_stopped_computer_forgets_its_screenshots() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+        let name = || NAME.to_owned();
+        rig.call(AgentRequest::Stop { name: name() }).unwrap();
+        rig.call(AgentRequest::Start { name: name() }).unwrap();
+
+        let refused = rig.call(click(&shot.screenshot_id, 0, 0));
+
+        assert_eq!(
+            refused,
+            Err(ShotError::Unknown(shot.screenshot_id).to_string())
+        );
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
     fn a_pointer_call_outside_the_screenshot_is_refused() {
         let rig = Rig::start();
         let desktop = rig.desktop();
@@ -1147,8 +1178,22 @@ mod tests {
         assert_eq!(rig.backend().execs(), execs);
     }
 
+    #[test]
+    fn clipboard_text_holding_a_nul_is_refused_before_it_runs() {
+        let rig = Rig::start();
+        rig.desktop();
+        let execs = rig.backend().execs();
+
+        let refused = rig.clipboard(Some(NUL_TEXT));
+
+        assert_eq!(refused, Err(CLIPBOARD_NUL.to_owned()));
+        assert_eq!(rig.backend().execs(), execs);
+    }
+
     #[test_case(CLIPBOARD_TEXT.as_bytes().to_vec(), CLIPBOARD_TEXT.to_owned(), false ; "short_text")]
-    #[test_case(vec![b'x'; MAX_CLIPBOARD_BYTES + 10], "x".repeat(MAX_CLIPBOARD_BYTES), true ; "text_past_the_limit")]
+    #[test_case(vec![b'x'; 2 * MAX_CLIPBOARD_BYTES], "x".repeat(MAX_CLIPBOARD_BYTES), true ; "one_chunk_past_the_limit")]
+    #[test_case(vec![INVALID_UTF8; MAX_CLIPBOARD_BYTES], char::REPLACEMENT_CHARACTER.to_string().repeat(MAX_CLIPBOARD_BYTES / char::REPLACEMENT_CHARACTER.len_utf8()), true ;
+        "invalid_utf8_that_grows_past_the_limit")]
     #[test_case([vec![b'x'; MAX_CLIPBOARD_BYTES - 1], "é".as_bytes().to_vec()].concat(), "x".repeat(MAX_CLIPBOARD_BYTES - 1), true ;
         "a_character_cut_at_the_limit")]
     fn the_clipboard_is_read_with_xclip(stdout: Vec<u8>, text: String, truncated: bool) {

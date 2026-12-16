@@ -47,6 +47,21 @@ export function imageText(computer: Pick<Computer, "image" | "image_id">, images
   return listed?.title ?? computer.image
 }
 
+/** Whether it has a desktop and, while it runs, whether that desktop came up. */
+export function desktopText({ capabilities, desktop }: Pick<Computer, "capabilities" | "desktop">): string {
+  if (!capabilities.desktop) return "No"
+  switch (desktop?.state) {
+    case "starting":
+      return "Starting"
+    case "ready":
+      return "Ready"
+    case "failed":
+      return `Failed because ${desktop.reason}`
+    default:
+      return "Yes"
+  }
+}
+
 /** Who created it, `user` for a person at a page, else the session whose agent did. */
 export function creatorText(createdBy: string): string {
   return createdBy === USER_CREATOR ? "Created by you" : CREATED_BY_AGENT

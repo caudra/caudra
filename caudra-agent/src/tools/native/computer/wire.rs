@@ -30,6 +30,9 @@ pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 /// The most text one `clipboard` call sets or answers.
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+/// How the server names a screenshot: this prefix, then lowercase letters, digits and dashes.
+pub const SCREENSHOT_ID_PREFIX: &str = "shot-";
+pub const MAX_SCREENSHOT_ID_BYTES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCall {

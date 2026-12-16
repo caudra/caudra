@@ -1830,8 +1830,9 @@ version = 14
 # Type: boolean.
 # slide_decks = true
 
-# Offer the builtin caudra-computers skill: running commands, files and shared
-# terminals in the computers of `caudra serve`, and which calls ask.
+# Offer the builtin caudra-computers skill: running commands, files, shared
+# terminals and desktops in the computers of `caudra serve`, and which calls
+# ask.
 # Type: boolean.
 # computers = true
 

@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router"
 import { ArrowLeftIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
-import { creatorText, imageText, isRunning, resourcesText } from "@/computers/text"
+import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerLogs, useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { useApp } from "@/store"
@@ -112,7 +112,7 @@ function DetailsSection({ computer, images }: { computer: Computer; images: Comp
       {computer.image_digest && <DetailRow name="Digest"><code className="break-all">{computer.image_digest}</code></DetailRow>}
       <DetailRow name="Resources">{`${resourcesText(computer)} · ${computer.disk_gib} GiB disk`}</DetailRow>
       <DetailRow name="Network">{computer.network === "public" ? "Internet, not this machine's network" : "None"}</DetailRow>
-      <DetailRow name="Desktop">{capabilities.desktop ? "Yes" : "No"}</DetailRow>
+      <DetailRow name="Desktop">{desktopText(computer)}</DetailRow>
       {capabilities.user && <DetailRow name="User">{capabilities.user}</DetailRow>}
       {computer.project && <DetailRow name="Project">{computer.project}</DetailRow>}
       <DetailRow name="Created">{`${formatTime(computer.created_ms)} · ${creatorText(computer.created_by).toLowerCase()}`}</DetailRow>

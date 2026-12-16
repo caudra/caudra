@@ -1,7 +1,8 @@
 //! Screenshots the agent took, so the pixels it points at in one are turned into the desktop's
-//! own once, and refused when the screen changed size since.
+//! own once, and refused when the screen changed size or the desktop reconnected since.
 
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
@@ -10,28 +11,34 @@ use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
 use thiserror::Error;
 
+use super::input::Point;
 use super::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 
 /// The longest edge of a screenshot unless the call asks for another.
 pub const DEFAULT_MAX_DIMENSION: u32 = 1280;
 pub const MIN_MAX_DIMENSION: u32 = 64;
-pub const MAX_MAX_DIMENSION: u32 = 8192;
+pub const MAX_MAX_DIMENSION: u32 = 2560;
+/// The largest PNG a screenshot answers with. A busier one is scaled down until it fits.
+pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
+/// Each try at fitting [`MAX_PNG_BYTES`] scales the longer edge to this share of the last.
+const SHRINK_NUMERATOR: u32 = 3;
+const SHRINK_DENOMINATOR: u32 = 4;
 /// How long a screenshot's coordinates may be used.
 pub const SHOT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const SHOT_LIFETIME_MINUTES: u64 = SHOT_LIFETIME.as_secs() / 60;
 /// The screenshots kept for one computer, oldest forgotten first.
 const MAX_SHOTS_PER_COMPUTER: usize = 32;
 const RGB_BYTES: usize = 3;
-const SHOT_PREFIX: &str = "shot-";
+pub const SHOT_PREFIX: &str = "shot-";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ShotError {
-    #[error("no screenshot `{0}` of this computer is known; take one with screenshot")]
+    #[error("no screenshot `{0}` of this computer is known. Take one with screenshot.")]
     Unknown(String),
-    #[error("screenshot `{0}` is older than {SHOT_LIFETIME_MINUTES} minutes; take a new one")]
+    #[error("screenshot `{0}` is older than {SHOT_LIFETIME_MINUTES} minutes. Take a new one.")]
     Expired(String),
     #[error(
-        "the screen changed size since screenshot `{0}`, so its coordinates no longer hold; take a new one"
+        "the screen changed size or the desktop reconnected since screenshot `{0}`, so its coordinates no longer hold. Take a new one."
     )]
     Stale(String),
     #[error("({x}, {y}) is outside screenshot `{id}`, which is {width}x{height}")]
@@ -46,6 +53,8 @@ pub enum ShotError {
     MaxDimension(u32),
     #[error("the screenshot could not be encoded: {0}")]
     Encode(String),
+    #[error("the screen is too busy for a screenshot of at most {MAX_PNG_BYTES} bytes")]
+    TooLarge,
 }
 
 /// A screenshot as a PNG, the size it was scaled to.
@@ -55,6 +64,7 @@ pub struct Encoded {
     pub height: u32,
 }
 
+#[derive(Clone)]
 struct Shot {
     id: String,
     computer: ComputerId,
@@ -64,10 +74,56 @@ struct Shot {
     taken: Instant,
 }
 
-#[derive(Default)]
+/// A screenshot the agent points into, still matching the screen shown.
+pub struct Aim(Shot);
+
+impl Aim {
+    /// The screen the aimed-at screenshot shows, which input sent through it must still match.
+    pub fn geometry(&self) -> &Geometry {
+        &self.0.geometry
+    }
+
+    /// The desktop pixel under (`x`, `y`) of the screenshot.
+    pub fn point(&self, x: u32, y: u32) -> Result<Point, ShotError> {
+        let Shot {
+            id,
+            geometry,
+            width,
+            height,
+            ..
+        } = &self.0;
+        if x >= *width || y >= *height {
+            return Err(ShotError::Outside {
+                id: id.clone(),
+                x,
+                y,
+                width: *width,
+                height: *height,
+            });
+        }
+        Ok((
+            scale_coordinate(x, *width, geometry.width),
+            scale_coordinate(y, *height, geometry.height),
+        ))
+    }
+}
+
+/// The screenshots taken since the server started, named with a nonce of this start so no name
+/// repeats one an earlier server gave.
 pub struct Shots {
     taken: VecDeque<Shot>,
+    nonce: u64,
     next: u64,
+}
+
+impl Default for Shots {
+    fn default() -> Self {
+        Self {
+            taken: VecDeque::new(),
+            nonce: RandomState::new().hash_one(SHOT_PREFIX),
+            next: 0,
+        }
+    }
 }
 
 impl Shots {
@@ -89,7 +145,7 @@ impl Shots {
             self.taken.retain(|shot| shot.id != oldest);
         }
         self.next += 1;
-        let id = format!("{SHOT_PREFIX}{}", self.next);
+        let id = format!("{SHOT_PREFIX}{:016x}-{}", self.nonce, self.next);
         self.taken.push_back(Shot {
             id: id.clone(),
             computer,
@@ -101,17 +157,15 @@ impl Shots {
         id
     }
 
-    /// The desktop pixel under (`x`, `y`) of screenshot `id`, refused when the screen, now
-    /// `current`, changed size since it was taken.
-    pub fn point(
+    /// Screenshot `id` to point into, refused when the screen, now `current`, changed size or the
+    /// desktop reconnected since it was taken.
+    pub fn aim(
         &self,
         computer: ComputerId,
         id: &str,
-        x: u32,
-        y: u32,
-        current: &Geometry,
+        current: Option<&Geometry>,
         now: Instant,
-    ) -> Result<(u16, u16), ShotError> {
+    ) -> Result<Aim, ShotError> {
         let shot = self
             .taken
             .iter()
@@ -120,22 +174,10 @@ impl Shots {
         if now.duration_since(shot.taken) >= SHOT_LIFETIME {
             return Err(ShotError::Expired(id.to_owned()));
         }
-        if shot.geometry != *current {
+        if current != Some(&shot.geometry) {
             return Err(ShotError::Stale(id.to_owned()));
         }
-        if x >= shot.width || y >= shot.height {
-            return Err(ShotError::Outside {
-                id: id.to_owned(),
-                x,
-                y,
-                width: shot.width,
-                height: shot.height,
-            });
-        }
-        Ok((
-            scale_coordinate(x, shot.width, current.width),
-            scale_coordinate(y, shot.height, current.height),
-        ))
+        Ok(Aim(shot.clone()))
     }
 
     pub fn forget(&mut self, computer: ComputerId) {
@@ -170,8 +212,23 @@ pub fn max_dimension(asked: Option<u32>) -> Result<u32, ShotError> {
     }
 }
 
-/// `frame` as a PNG whose longer edge is at most `max`.
-pub fn encode(frame: &Frame, max: u32) -> Result<Encoded, ShotError> {
+/// `frame` as a PNG whose longer edge is at most `max`, scaled down further until it holds at most
+/// `max_bytes`.
+pub fn encode(frame: &Frame, max: u32, max_bytes: usize) -> Result<Encoded, ShotError> {
+    let mut edge = max.min(u32::from(frame.geometry.width.max(frame.geometry.height)));
+    loop {
+        let encoded = encode_at(frame, edge)?;
+        if encoded.png.len() <= max_bytes {
+            return Ok(encoded);
+        }
+        edge = edge * SHRINK_NUMERATOR / SHRINK_DENOMINATOR;
+        if edge < MIN_MAX_DIMENSION {
+            return Err(ShotError::TooLarge);
+        }
+    }
+}
+
+fn encode_at(frame: &Frame, max: u32) -> Result<Encoded, ShotError> {
     let Geometry { width, height, .. } = frame.geometry;
     let rgb: Vec<u8> = frame
         .pixels
@@ -207,7 +264,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DEFAULT_MAX_DIMENSION, SHOT_LIFETIME, ShotError, Shots, encode, max_dimension, scaled,
+        DEFAULT_MAX_DIMENSION, MAX_MAX_DIMENSION, SHOT_LIFETIME, ShotError, Shots, encode,
+        max_dimension, scaled,
     };
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 
@@ -218,17 +276,27 @@ mod tests {
     const SMALL_WIDTH: u16 = 4;
     const SMALL_HEIGHT: u16 = 2;
     const PNG_MAGIC: &[u8] = b"\x89PNG";
+    const NOISE_EDGE: u16 = 512;
+    const NOISE_BYTES: usize = 64 * 1024;
 
-    fn geometry(width: u16, height: u16, generation: u64) -> Geometry {
+    fn geometry(width: u16, height: u16, generation: u64, epoch: u64) -> Geometry {
         Geometry {
             width,
             height,
             generation,
+            epoch,
         }
     }
 
     fn desktop() -> Geometry {
-        geometry(DESKTOP_WIDTH, DESKTOP_HEIGHT, 0)
+        geometry(DESKTOP_WIDTH, DESKTOP_HEIGHT, 0, 1)
+    }
+
+    fn frame(width: u16, height: u16, pixels: Vec<u8>) -> Frame {
+        Frame {
+            geometry: geometry(width, height, 0, 1),
+            pixels: Arc::new(pixels),
+        }
     }
 
     fn taken(computer: ComputerId, now: Instant) -> (Shots, String) {
@@ -245,16 +313,17 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        assert_eq!(
-            shots.point(computer, &id, x, y, &desktop(), now),
-            Ok(expected)
-        );
+        let aim = shots.aim(computer, &id, Some(&desktop()), now).unwrap();
+
+        assert_eq!(aim.point(x, y), Ok(expected));
     }
 
-    #[test_case(geometry(DESKTOP_WIDTH, DESKTOP_HEIGHT, 1), Duration::ZERO, ShotError::Stale ; "the_screen_changed_size")]
-    #[test_case(desktop(), SHOT_LIFETIME, ShotError::Expired ; "too_old")]
+    #[test_case(Some(geometry(DESKTOP_WIDTH, DESKTOP_HEIGHT, 1, 1)), Duration::ZERO, ShotError::Stale ; "the_screen_changed_size")]
+    #[test_case(Some(geometry(DESKTOP_WIDTH, DESKTOP_HEIGHT, 0, 2)), Duration::ZERO, ShotError::Stale ; "the_desktop_reconnected")]
+    #[test_case(None, Duration::ZERO, ShotError::Stale ; "nothing_is_shown")]
+    #[test_case(Some(desktop()), SHOT_LIFETIME, ShotError::Expired ; "too_old")]
     fn a_screenshot_that_no_longer_holds_is_refused(
-        current: Geometry,
+        current: Option<Geometry>,
         later: Duration,
         refusal: fn(String) -> ShotError,
     ) {
@@ -262,9 +331,9 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let pointed = shots.point(computer, &id, 0, 0, &current, now + later);
+        let aimed = shots.aim(computer, &id, current.as_ref(), now + later);
 
-        assert_eq!(pointed, Err(refusal(id)));
+        assert_eq!(aimed.err(), Some(refusal(id)));
     }
 
     #[test]
@@ -273,9 +342,9 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let pointed = shots.point(ComputerId::generate(), &id, 0, 0, &desktop(), now);
+        let aimed = shots.aim(ComputerId::generate(), &id, Some(&desktop()), now);
 
-        assert_eq!(pointed, Err(ShotError::Unknown(id)));
+        assert_eq!(aimed.err(), Some(ShotError::Unknown(id)));
     }
 
     #[test_case(SHOT_WIDTH, 0 ; "right_of_it")]
@@ -285,9 +354,9 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let pointed = shots.point(computer, &id, x, y, &desktop(), now);
+        let aim = shots.aim(computer, &id, Some(&desktop()), now).unwrap();
 
-        assert!(matches!(pointed, Err(ShotError::Outside { .. })));
+        assert!(matches!(aim.point(x, y), Err(ShotError::Outside { .. })));
     }
 
     #[test_case(1280, 800, 1280, (1280, 800) ; "within_the_bound")]
@@ -305,7 +374,8 @@ mod tests {
 
     #[test_case(None, Ok(DEFAULT_MAX_DIMENSION) ; "the_default")]
     #[test_case(Some(63), Err(ShotError::MaxDimension(63)) ; "too_small")]
-    #[test_case(Some(8193), Err(ShotError::MaxDimension(8193)) ; "too_large")]
+    #[test_case(Some(MAX_MAX_DIMENSION), Ok(MAX_MAX_DIMENSION) ; "the_largest")]
+    #[test_case(Some(MAX_MAX_DIMENSION + 1), Err(ShotError::MaxDimension(MAX_MAX_DIMENSION + 1)) ; "too_large")]
     fn max_dimension_is_bounded(asked: Option<u32>, expected: Result<u32, ShotError>) {
         assert_eq!(max_dimension(asked), expected);
     }
@@ -314,16 +384,42 @@ mod tests {
     fn a_frame_encodes_to_a_png_of_the_scaled_size() {
         let pixels =
             vec![0; usize::from(SMALL_WIDTH) * usize::from(SMALL_HEIGHT) * BYTES_PER_PIXEL];
-        let frame = Frame {
-            geometry: geometry(SMALL_WIDTH, SMALL_HEIGHT, 0),
-            pixels: Arc::new(pixels),
-        };
+        let frame = frame(SMALL_WIDTH, SMALL_HEIGHT, pixels);
 
-        let encoded = encode(&frame, 64).unwrap();
-        let halved = encode(&frame, 2).unwrap();
+        let encoded = encode(&frame, 64, usize::MAX).unwrap();
+        let halved = encode(&frame, 2, usize::MAX).unwrap();
 
         assert!(encoded.png.starts_with(PNG_MAGIC));
         assert_eq!((encoded.width, encoded.height), (4, 2));
         assert_eq!((halved.width, halved.height), (2, 1));
+    }
+
+    #[test]
+    fn a_busy_screen_scales_down_until_its_png_fits() {
+        let edge = usize::from(NOISE_EDGE);
+        let mut state: u32 = 1;
+        let pixels = (0..edge * edge * BYTES_PER_PIXEL)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        let frame = frame(NOISE_EDGE, NOISE_EDGE, pixels);
+
+        let encoded = encode(&frame, u32::from(NOISE_EDGE), NOISE_BYTES).unwrap();
+
+        assert!(encoded.png.len() <= NOISE_BYTES);
+        assert!(encoded.width < u32::from(NOISE_EDGE));
+    }
+
+    #[test]
+    fn a_screen_too_busy_for_any_size_is_refused() {
+        let pixels =
+            vec![0; usize::from(SMALL_WIDTH) * usize::from(SMALL_HEIGHT) * BYTES_PER_PIXEL];
+        let frame = frame(SMALL_WIDTH, SMALL_HEIGHT, pixels);
+
+        assert_eq!(encode(&frame, 64, 0).err(), Some(ShotError::TooLarge));
     }
 }

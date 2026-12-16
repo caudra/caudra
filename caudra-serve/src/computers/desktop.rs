@@ -11,7 +11,7 @@ use caudra_agent::tools::native::computer::wire::{
     AgentRequest, ClipboardReply, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::input::{self, Button, Point};
+use caudra_computer::desktop::input::{self, Button};
 use caudra_computer::desktop::{DesktopTarget, keys};
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
@@ -32,6 +32,7 @@ const DISPLAY_VAR: &str = "DISPLAY";
 const XAUTHORITY_VAR: &str = "XAUTHORITY";
 const XAUTHORITY_FILE: &str = ".Xauthority";
 const DOUBLE: u8 = 2;
+pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
 
 /// Answers one of the desktop calls.
 pub(super) async fn answer(
@@ -43,13 +44,15 @@ pub(super) async fn answer(
         Some(name) => name.to_owned(),
         None => return Err(not_a_desktop_call(&request)),
     };
-    let target = service
-        .computers()
-        .await?
-        .desktop(&name, expected.as_ref())
-        .await?;
+    let computers = service.computers().await?;
+    let target = computers.desktop(&name, expected.as_ref()).await?;
     let desktops = service.desktops();
-    let point = |id: &str, x: u32, y: u32| desktops.point(&target, id, x, y);
+    let mut aimed = None;
+    let mut aim = |id: &str| {
+        let aim = desktops.aim(&target, id)?;
+        aimed = Some(aim.geometry().clone());
+        Ok::<_, ComputerRefusal>(aim)
+    };
     let inputs = match request {
         AgentRequest::Screenshot { max_dimension, .. } => {
             let shot = desktops.screenshot(&target, max_dimension).await?;
@@ -68,8 +71,15 @@ pub(super) async fn answer(
                 "height": geometry.height,
             }));
         }
-        AgentRequest::Clipboard { text, .. } => {
-            return clipboard(service, &name, &target, expected, text).await;
+        AgentRequest::Clipboard {
+            text: Some(text), ..
+        } => {
+            return set_clipboard(computers, &name, &target, expected, text).await;
+        }
+        AgentRequest::Clipboard { text: None, .. } => {
+            return Ok(json!(
+                read_clipboard(computers, &name, &target, expected).await?
+            ));
         }
         AgentRequest::Click {
             x,
@@ -77,20 +87,20 @@ pub(super) async fn answer(
             screenshot_id,
             button,
             ..
-        } => input::click(point(&screenshot_id, x, y)?, button_of(button), 1),
+        } => input::click(aim(&screenshot_id)?.point(x, y)?, button_of(button), 1),
         AgentRequest::DoubleClick {
             x,
             y,
             screenshot_id,
             button,
             ..
-        } => input::click(point(&screenshot_id, x, y)?, button_of(button), DOUBLE),
+        } => input::click(aim(&screenshot_id)?.point(x, y)?, button_of(button), DOUBLE),
         AgentRequest::Move {
             x,
             y,
             screenshot_id,
             ..
-        } => input::moved(point(&screenshot_id, x, y)?),
+        } => input::moved(aim(&screenshot_id)?.point(x, y)?),
         AgentRequest::Drag {
             x,
             y,
@@ -100,8 +110,8 @@ pub(super) async fn answer(
             button,
             ..
         } => {
-            let from: Point = point(&screenshot_id, x, y)?;
-            input::drag(from, point(&screenshot_id, to_x, to_y)?, button_of(button))
+            let aim = aim(&screenshot_id)?;
+            input::drag(aim.point(x, y)?, aim.point(to_x, to_y)?, button_of(button))
         }
         AgentRequest::Scroll {
             x,
@@ -110,13 +120,13 @@ pub(super) async fn answer(
             dx,
             dy,
             ..
-        } => input::scroll(point(&screenshot_id, x, y)?, dx, dy),
+        } => input::scroll(aim(&screenshot_id)?.point(x, y)?, dx, dy),
         AgentRequest::Type { text, .. } => keys::typed(&text).map_err(desktop_error)?,
         AgentRequest::Key { keys: pressed, .. } => keys::combos(&pressed).map_err(desktop_error)?,
         other => return Err(not_a_desktop_call(&other)),
     };
     let sent = inputs.len();
-    desktops.send(&target, inputs).await?;
+    desktops.send(&target, inputs, aimed).await?;
     Ok(json!({ "sent": sent }))
 }
 
@@ -139,15 +149,69 @@ fn not_a_desktop_call(request: &AgentRequest) -> ComputerRefusal {
     }
 }
 
-/// Sets the clipboard to `text`, or reads it when `text` is unset, with `xclip` on the
-/// desktop's display as the image's user.
-async fn clipboard(
-    service: &ComputerService,
+/// Sets the clipboard of the desktop to `text` with `xclip` as the image's user.
+async fn set_clipboard(
+    computers: Arc<Computers>,
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
-    text: Option<String>,
+    text: String,
 ) -> Result<Value, ComputerRefusal> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        return Err(ComputerRefusal::ClipboardTooLarge(text.len()));
+    }
+    if text.contains('\0') {
+        return Err(ComputerRefusal::Request {
+            status: StatusCode::BAD_REQUEST,
+            message: CLIPBOARD_NUL.to_owned(),
+        });
+    }
+    let mut spec = xclip(target, SET_CLIPBOARD);
+    spec.process
+        .env
+        .push((CLIPBOARD_VAR.to_owned(), text.clone()));
+    let (_, code) = bounded_run(computers, name.to_owned(), spec, expected).await?;
+    match code {
+        Some(0) => Ok(json!({ "bytes": text.len() })),
+        Some(code) => Err(ComputerRefusal::Clipboard(format!(
+            "xclip exited with {code}"
+        ))),
+        None => Err(ComputerRefusal::Clipboard(
+            "xclip ended without an exit code".to_owned(),
+        )),
+    }
+}
+
+/// Reads the clipboard of the desktop with `xclip` as the image's user.
+async fn read_clipboard(
+    computers: Arc<Computers>,
+    name: &str,
+    target: &DesktopTarget,
+    expected: Option<ComputerId>,
+) -> Result<ClipboardReply, ComputerRefusal> {
+    let spec = xclip(target, GET_CLIPBOARD);
+    let (stdout, _) = bounded_run(computers, name.to_owned(), spec, expected).await?;
+    Ok(clipboard_text(&stdout))
+}
+
+/// Reads computer `name`'s clipboard as the agent's `clipboard` call does, for tests that drive a
+/// real desktop.
+#[cfg(debug_assertions)]
+pub async fn desktop_clipboard(
+    computers: Arc<Computers>,
+    name: &str,
+) -> Result<ClipboardReply, String> {
+    let target = computers
+        .desktop(name, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    read_clipboard(computers, name, &target, None)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Runs `script` on the desktop's display for at most [`CLIPBOARD_TIMEOUT`].
+fn xclip(target: &DesktopTarget, script: &str) -> ExecSpec {
     let mut env = vec![(DISPLAY_VAR.to_owned(), target.display())];
     if let Some(home) = &target.home {
         env.push((
@@ -155,17 +219,7 @@ async fn clipboard(
             format!("{home}/{XAUTHORITY_FILE}"),
         ));
     }
-    let script = match &text {
-        Some(text) if text.len() > MAX_CLIPBOARD_BYTES => {
-            return Err(ComputerRefusal::ClipboardTooLarge(text.len()));
-        }
-        Some(text) => {
-            env.push((CLIPBOARD_VAR.to_owned(), text.clone()));
-            SET_CLIPBOARD
-        }
-        None => GET_CLIPBOARD,
-    };
-    let spec = ExecSpec {
+    ExecSpec {
         command: Command::Shell(script.to_owned()),
         process: ProcessSpec {
             cwd: None,
@@ -173,32 +227,30 @@ async fn clipboard(
             user: None,
         },
         timeout: Some(CLIPBOARD_TIMEOUT),
-    };
-    let computers = service.computers().await?;
-    let (stdout, code) = bounded_run(computers, name.to_owned(), spec, expected).await?;
-    match (text, code) {
-        (Some(text), Some(0)) => Ok(json!({ "bytes": text.len() })),
-        (Some(_), code) => Err(ComputerRefusal::Clipboard(match code {
-            Some(code) => format!("xclip exited with {code}"),
-            None => "xclip ended without an exit code".to_owned(),
-        })),
-        (None, _) => {
-            let truncated = stdout.len() > MAX_CLIPBOARD_BYTES;
-            let kept = &stdout[..stdout.len().min(MAX_CLIPBOARD_BYTES)];
-            let text = match std::str::from_utf8(kept) {
-                Ok(text) => text.to_owned(),
-                Err(error) if truncated && error.error_len().is_none() => {
-                    String::from_utf8_lossy(&kept[..error.valid_up_to()]).into_owned()
-                }
-                Err(_) => String::from_utf8_lossy(kept).into_owned(),
-            };
-            Ok(json!(ClipboardReply { text, truncated }))
-        }
     }
 }
 
-/// Runs `spec` for at most [`CLIPBOARD_TIMEOUT`], keeping one byte more of its output than a
-/// clipboard answers, and killing it once it wrote that much.
+/// The text of clipboard output `read`, at most [`MAX_CLIPBOARD_BYTES`] once its invalid UTF-8
+/// is replaced, and truncated when `read` held more or the replacing grew it past that.
+fn clipboard_text(read: &[u8]) -> ClipboardReply {
+    let mut truncated = read.len() > MAX_CLIPBOARD_BYTES;
+    let mut kept = &read[..read.len().min(MAX_CLIPBOARD_BYTES)];
+    if truncated
+        && let Err(error) = std::str::from_utf8(kept)
+        && error.error_len().is_none()
+    {
+        kept = &kept[..error.valid_up_to()];
+    }
+    let mut text = String::from_utf8_lossy(kept).into_owned();
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        text.truncate(text.floor_char_boundary(MAX_CLIPBOARD_BYTES));
+        truncated = true;
+    }
+    ClipboardReply { text, truncated }
+}
+
+/// Runs `spec` for at most [`CLIPBOARD_TIMEOUT`], keeping at most one byte more of its output
+/// than a clipboard answers, and killing it once it wrote that much.
 async fn bounded_run(
     computers: Arc<Computers>,
     name: String,
@@ -213,7 +265,10 @@ async fn bounded_run(
             && let Some(event) = run.next().await.map_err(RegistryError::Backend)?
         {
             match event {
-                ExecEvent::Stdout(chunk) => stdout.extend_from_slice(&chunk),
+                ExecEvent::Stdout(chunk) => {
+                    let room = MAX_CLIPBOARD_BYTES + 1 - stdout.len();
+                    stdout.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
                 ExecEvent::Stderr(_) => {}
                 ExecEvent::Exited(exited) => code = Some(exited),
             }
@@ -233,6 +288,5 @@ async fn bounded_run(
         true => run.kill().await,
         false => run.ended(),
     }
-    stdout.truncate(MAX_CLIPBOARD_BYTES + 1);
     Ok((stdout, code))
 }

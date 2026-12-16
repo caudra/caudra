@@ -36,14 +36,18 @@ pub enum SecretError {
     },
 }
 
-/// Where the password of `computer`'s desktop lives.
-pub fn password_path(computer: ComputerId) -> Result<PathBuf, SecretError> {
-    let directory = caudra_storage::paths::data_dir()
+/// Where desktop passwords live under Caudra's data directory.
+pub fn directory() -> Result<PathBuf, SecretError> {
+    Ok(caudra_storage::paths::data_dir()
         .map_err(SecretError::DataDir)?
-        .join(DESKTOPS_DIR);
-    let directory = caudra_storage::paths::ensure_private_dir(&directory).map_err(|source| {
+        .join(DESKTOPS_DIR))
+}
+
+/// Where the password of `computer`'s desktop lives in `directory`, which is made owner-only.
+pub fn password_path(directory: &Path, computer: ComputerId) -> Result<PathBuf, SecretError> {
+    let directory = caudra_storage::paths::ensure_private_dir(directory).map_err(|source| {
         SecretError::Directory {
-            path: directory,
+            path: directory.to_owned(),
             source,
         }
     })?;
@@ -51,8 +55,8 @@ pub fn password_path(computer: ComputerId) -> Result<PathBuf, SecretError> {
 }
 
 /// Writes a new random password for `computer`'s desktop and returns its file.
-pub fn create(computer: ComputerId) -> Result<PathBuf, SecretError> {
-    let path = password_path(computer)?;
+pub fn create(directory: &Path, computer: ComputerId) -> Result<PathBuf, SecretError> {
+    let path = password_path(directory, computer)?;
     caudra_storage::atomic_write_permissions(&path, &generate()?, PASSWORD_MODE).map_err(
         |source| SecretError::Write {
             path: path.clone(),
@@ -67,8 +71,8 @@ pub fn read(path: &Path) -> io::Result<String> {
 }
 
 /// Forgets `computer`'s password, which is gone already when its desktop never had one.
-pub fn remove(computer: ComputerId) -> Result<(), SecretError> {
-    let path = password_path(computer)?;
+pub fn remove(directory: &Path, computer: ComputerId) -> Result<(), SecretError> {
+    let path = password_path(directory, computer)?;
     match std::fs::remove_file(&path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(SecretError::Write {
             path,
@@ -99,26 +103,30 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use caudra_storage::id::ComputerId;
+    use tempfile::TempDir;
 
     use super::{ALPHABET, PASSWORD_LENGTH, PASSWORD_MODE, create, read, remove};
 
     const MODE_BITS: u32 = 0o777;
+    const PASSWORDS: &str = "passwords";
 
     #[test]
     fn a_password_is_random_owner_only_and_removable() {
+        let root = TempDir::new().unwrap();
+        let directory = root.path().join(PASSWORDS);
         let computer = ComputerId::generate();
 
-        let path = create(computer).unwrap();
+        let path = create(&directory, computer).unwrap();
         let password = read(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & MODE_BITS;
-        let other = read(&create(ComputerId::generate()).unwrap()).unwrap();
-        remove(computer).unwrap();
+        let other = read(&create(&directory, ComputerId::generate()).unwrap()).unwrap();
+        remove(&directory, computer).unwrap();
 
         assert_eq!(password.len(), PASSWORD_LENGTH);
         assert!(password.bytes().all(|byte| ALPHABET.contains(&byte)));
         assert_ne!(password, other);
         assert_eq!(mode, PASSWORD_MODE);
         assert!(!path.exists());
-        remove(computer).unwrap();
+        remove(&directory, computer).unwrap();
     }
 }

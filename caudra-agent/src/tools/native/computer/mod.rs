@@ -8,9 +8,12 @@ pub mod wire;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::OpenOptions;
 use std::future::{Future, ready};
+use std::io::Write as _;
 use std::mem;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -31,7 +34,8 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
     AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
-    MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton, ScreenshotReply,
+    MAX_EXEC_TIMEOUT_SECS, MAX_SCREENSHOT_ID_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION,
+    PointerButton, SCREENSHOT_ID_PREFIX, ScreenshotReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -71,6 +75,11 @@ const PATH_FIELD: &str = "path";
 /// Where screenshots of a computer's desktop are written, under the scratch directory.
 const SCREENSHOTS_DIR: &str = "computer-screenshots";
 const PNG_EXTENSION: &str = "png";
+#[cfg(unix)]
+const SCREENSHOT_FILE_MODE: u32 = 0o600;
+const READ_CLIPBOARD: &str = "read the clipboard";
+const TAKE_SCREENSHOT: &str = "take a screenshot";
+const NO_SCRATCH: &str = "screenshots are written to Caudra's scratch directory, which this process has none of";
 const UNREADABLE_ANSWER: &str = "the server's answer could not be read";
 const GUEST_WORKDIR: &str = "~";
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -112,7 +121,7 @@ const KEYS_RESOURCE: &str = "computer_keys";
 const FILE_RESOURCE: &str = "computer_file";
 pub(crate) const TERMINAL_RESOURCE: &str = "computer_terminal";
 pub(crate) const METADATA_RESOURCE: &str = "computer_metadata";
-pub(crate) const DESKTOP_RESOURCE: &str = "computer_desktop";
+const DESKTOP_RESOURCE: &str = "computer_desktop";
 const ENV_SEPARATOR: &str = ",";
 /// How many hex digits of the digest of an exec's variables its grant pins.
 const ENV_DIGEST_DIGITS: usize = 32;
@@ -615,19 +624,6 @@ impl Placed {
         .with_place(self.place())
     }
 
-    /// The intent of a call on this computer's desktop: a look, which a builtin rule lets run
-    /// unasked, or input, which asks with `value` saying what it does.
-    fn desktop(&self, value: String, access: PermissionResourceAccess) -> PermissionIntent {
-        let reads = access == PermissionResourceAccess::Read;
-        let mut intent = self.intent(DESKTOP_RESOURCE, value, access, ComputerAction::Gui);
-        if reads {
-            for resource in &mut intent.resources {
-                resource.requires_prompt = false;
-            }
-        }
-        intent
-    }
-
     /// The intent of running `line`, a command line `analysis` read, with `attributes` besides
     /// the computer's: one command resource for each command in it, or the whole line, asked
     /// about as it is, when it could not be read or controls edited it. Each command of the
@@ -1114,14 +1110,23 @@ impl ToolInvocation for ComputerCall {
                     AgentRequest::Images | AgentRequest::List => {
                         metadata(action(request), BTreeMap::new())
                     }
+                    AgentRequest::Desktop { name } => {
+                        let placed = self.placed(ctx, name).await?;
+                        metadata(
+                            name.clone(),
+                            BTreeMap::from([(COMPUTER_ATTRIBUTE.to_owned(), placed.id.clone())]),
+                        )
+                        .with_place(placed.place())
+                    }
                     AgentRequest::Screenshot { name, .. }
-                    | AgentRequest::Desktop { name }
                     | AgentRequest::Clipboard {
                         name, text: None, ..
-                    } => self
-                        .placed(ctx, name)
-                        .await?
-                        .desktop(gesture(request), PermissionResourceAccess::Read),
+                    } => self.placed(ctx, name).await?.intent(
+                        DESKTOP_RESOURCE,
+                        gesture(request),
+                        PermissionResourceAccess::Read,
+                        ComputerAction::ReadDesktop,
+                    ),
                     AgentRequest::Click { name, .. }
                     | AgentRequest::DoubleClick { name, .. }
                     | AgentRequest::Move { name, .. }
@@ -1129,10 +1134,12 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Scroll { name, .. }
                     | AgentRequest::Type { name, .. }
                     | AgentRequest::Key { name, .. }
-                    | AgentRequest::Clipboard { name, .. } => self
-                        .placed(ctx, name)
-                        .await?
-                        .desktop(gesture(request), PermissionResourceAccess::Write),
+                    | AgentRequest::Clipboard { name, .. } => self.placed(ctx, name).await?.intent(
+                        DESKTOP_RESOURCE,
+                        gesture(request),
+                        PermissionResourceAccess::Write,
+                        ComputerAction::Gui,
+                    ),
                     AgentRequest::Create { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
@@ -1259,12 +1266,13 @@ async fn screenshot(
     request: AgentRequest,
     approved: Option<&String>,
 ) -> Result<Value, String> {
-    let computer = request.computer().unwrap_or_default().to_owned();
     let answer = ask(ctx, request, approved).await?;
-    smol::unblock(move || saved_screenshot(answer, &computer)).await
+    smol::unblock(move || saved_screenshot(answer)).await
 }
 
-fn saved_screenshot(answer: Value, computer: &str) -> Result<Value, String> {
+/// Writes the screenshot `answer` holds to a new owner-only file of the scratch directory, named
+/// by its id, which the file lives as long as.
+fn saved_screenshot(answer: Value) -> Result<Value, String> {
     let ScreenshotReply {
         png,
         width,
@@ -1274,20 +1282,46 @@ fn saved_screenshot(answer: Value, computer: &str) -> Result<Value, String> {
     let png = STANDARD
         .decode(png)
         .map_err(|_| UNREADABLE_ANSWER.to_owned())?;
+    if !is_screenshot_id(&screenshot_id) {
+        return Err(UNREADABLE_ANSWER.to_owned());
+    }
     let directory = scratch::local_dir()
-        .unwrap_or_else(std::env::temp_dir)
+        .ok_or_else(|| NO_SCRATCH.to_owned())?
         .join(SCREENSHOTS_DIR);
+    caudra_storage::paths::ensure_private_dir(&directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
     let path = directory
-        .join(format!("{computer}-{screenshot_id}"))
+        .join(&screenshot_id)
         .with_extension(PNG_EXTENSION);
-    fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-    fs::write(&path, &png).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options
+        .mode(SCREENSHOT_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW);
+    options
+        .open(&path)
+        .and_then(|mut file| file.write_all(&png))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(json!({
         PATH_FIELD: path,
         "width": width,
         "height": height,
         "screenshot_id": screenshot_id,
     }))
+}
+
+/// Whether `id` is a name the server gives screenshots, which is safe as a file name.
+fn is_screenshot_id(id: &str) -> bool {
+    id.len() <= MAX_SCREENSHOT_ID_BYTES
+        && id
+            .strip_prefix(SCREENSHOT_ID_PREFIX)
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            })
 }
 
 /// What a desktop call does, as its prompt shows it.
@@ -1346,6 +1380,8 @@ fn gesture(request: &AgentRequest) -> String {
         AgentRequest::Clipboard {
             text: Some(text), ..
         } => format!("set the clipboard to {text}"),
+        AgentRequest::Clipboard { text: None, .. } => READ_CLIPBOARD.to_owned(),
+        AgentRequest::Screenshot { .. } => TAKE_SCREENSHOT.to_owned(),
         _ => format!("{action} {}", request.computer().unwrap_or_default()),
     }
 }
@@ -1701,7 +1737,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -1721,15 +1757,20 @@ mod tests {
 
     use super::testing::installed;
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
-    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, ScreenshotReply};
+    use super::wire::{
+        AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, MAX_SCREENSHOT_ID_BYTES,
+        SCREENSHOT_ID_PREFIX, ScreenshotReply,
+    };
     use super::{
-        ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME, Pending,
-        UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved, unavailable,
-        write_approved,
+        ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME,
+        PNG_EXTENSION, Pending, READ_CLIPBOARD, SCREENSHOT_FILE_MODE, SCREENSHOTS_DIR,
+        TAKE_SCREENSHOT, UNAVAILABLE, UPLOAD_ACTION, permission_contract, read_approved,
+        unavailable, write_approved,
     };
     use crate::agent::tool_dispatch::{self, Emit};
     use crate::code::app_tabs::{AppTabHost, Opening};
     use crate::code::hosted::HostedCall;
+    use crate::scratch;
     use crate::permissions::PermissionRisk;
     use crate::permissions::{
         COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_OPTION,
@@ -1814,6 +1855,9 @@ mod tests {
     const SHOT_WIDTH: u32 = 1280;
     const SHOT_HEIGHT: u32 = 800;
     const PNG_BYTES: &[u8] = b"\x89PNG not really";
+    const PLANTED: &[u8] = b"planted";
+    const MODE_BITS: u32 = 0o777;
+    const ANY_COMMAND: &str = "any command";
     const SCREENSHOT_CALLED_AS: &str = "computer.screenshot";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
@@ -2754,8 +2798,6 @@ mod tests {
     #[test_case(json!({"action": "since", "terminal": TERMINAL, "cursor": 5}), own_terminal ; "since")]
     #[test_case(json!({"action": "resize", "terminal": TERMINAL, "cols": COLS, "rows": ROWS}), own_terminal ; "resize")]
     #[test_case(json!({"action": "close", "terminal": TERMINAL}), own_terminal ; "close")]
-    #[test_case(json!({"action": "screenshot", "name": BOX}), the_computer ; "screenshot")]
-    #[test_case(json!({"action": "clipboard", "name": BOX}), the_computer ; "clipboard_read")]
     #[test_case(desktop_of(BOX), the_computer ; "open_the_desktop")]
     fn looking_and_using_an_own_terminal_ask_nothing(
         input: Value,
@@ -3288,11 +3330,7 @@ mod tests {
                 (EXACT_OPTION.to_owned(), vec![PermissionLifetime::Once]),
                 (
                     COMPUTER_OPTION.to_owned(),
-                    vec![
-                        PermissionLifetime::Conversation,
-                        PermissionLifetime::Project,
-                        PermissionLifetime::Global,
-                    ]
+                    vec![PermissionLifetime::Conversation]
                 ),
             ]
         );
@@ -3303,6 +3341,74 @@ mod tests {
         assert!(!runs_unasked(
             &manager,
             &asked_in(REUSED_ID, click_of(SHOT))
+        ));
+        assert!(!runs_unasked(&manager, &asked_in(COMPUTER_ID, screenshot_of())));
+    }
+
+    #[test]
+    fn the_desktop_input_grant_says_it_covers_typing_commands() {
+        let manager = manager_with(Vec::new(), false);
+
+        let (prompt, _) = enforced(
+            &manager,
+            &asked_in(COMPUTER_ID, click_of(SHOT)),
+            PermissionAnswer::Deny,
+        );
+
+        let options = prompt.unwrap().options;
+        let grant = options
+            .iter()
+            .find(|option| option.id == COMPUTER_OPTION)
+            .unwrap();
+        assert!(grant.label.contains(ANY_COMMAND), "{}", grant.label);
+    }
+
+    fn screenshot_of() -> Value {
+        json!({"action": "screenshot", "name": BOX})
+    }
+
+    #[test_case(screenshot_of(), TAKE_SCREENSHOT ; "screenshot")]
+    #[test_case(json!({"action": "clipboard", "name": BOX}), READ_CLIPBOARD ; "clipboard_read")]
+    fn reading_the_desktop_asks_and_a_grant_reaches_only_its_computer(
+        input: Value,
+        gesture: &str,
+    ) {
+        let manager = manager_with(Vec::new(), false);
+        let reading = asked_in(COMPUTER_ID, input);
+
+        let offered = offered(&reading);
+        let (prompt, ran) = enforced(
+            &manager,
+            &reading,
+            allow(COMPUTER_OPTION, PermissionLifetime::Conversation),
+        );
+
+        assert!(prompt.is_some());
+        assert!(ran);
+        assert_eq!(reading.intent.resources[0].value, gesture);
+        assert_eq!(
+            reading.intent.resources[0].attributes[COMPUTER_ACTION_ATTRIBUTE],
+            ComputerAction::ReadDesktop.as_str()
+        );
+        assert_eq!(
+            offered,
+            [
+                (EXACT_OPTION.to_owned(), vec![PermissionLifetime::Once]),
+                (
+                    COMPUTER_OPTION.to_owned(),
+                    vec![
+                        PermissionLifetime::Conversation,
+                        PermissionLifetime::Project,
+                        PermissionLifetime::Global,
+                    ]
+                ),
+            ]
+        );
+        assert!(runs_unasked(&manager, &asked_in(COMPUTER_ID, screenshot_of())));
+        assert!(!runs_unasked(&manager, &asked_in(REUSED_ID, screenshot_of())));
+        assert!(!runs_unasked(
+            &manager,
+            &asked_in(COMPUTER_ID, click_of(SHOT))
         ));
     }
 
@@ -3356,29 +3462,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_screenshot_is_written_to_a_png_file_the_answer_names() {
+    /// Takes a screenshot the server answers with `screenshot_id`, and returns the tool's answer.
+    fn screenshot_taken(screenshot_id: &str) -> Result<Value, String> {
         let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.hosted = Some(HostedCall::new(NAME, SCREENSHOT_CALLED_AS.to_owned()));
         let reply = ScreenshotReply {
             png: STANDARD.encode(PNG_BYTES),
             width: SHOT_WIDTH,
             height: SHOT_HEIGHT,
-            screenshot_id: SHOT.to_owned(),
+            screenshot_id: screenshot_id.to_owned(),
         };
         let (_fake, _turn) = installed(None, vec![AgentReply::Ok(json!(reply))]);
         let input = json!({"action": "screenshot", "name": BOX});
 
-        smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
+        let result = smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
 
-        let answer = ctx.hosted.as_ref().unwrap().take().unwrap();
+        match ctx.hosted.as_ref().unwrap().take() {
+            Some(answer) => Ok(answer),
+            None => Err(result.output.map_or_else(|error| error, |output| output.as_text())),
+        }
+    }
+
+    /// A screenshot id no other test or run uses.
+    fn fresh_shot() -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        format!("{SCREENSHOT_ID_PREFIX}{}-{}", std::process::id(), now.as_nanos())
+    }
+
+    #[test]
+    fn a_screenshot_is_written_to_an_owner_only_png_file_the_answer_names() {
+        let shot = fresh_shot();
+
+        let answer = screenshot_taken(&shot).unwrap();
+
         let path = PathBuf::from(answer["path"].as_str().unwrap());
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & MODE_BITS;
         assert_eq!(fs::read(&path).unwrap(), PNG_BYTES);
+        assert_eq!(mode, SCREENSHOT_FILE_MODE);
         assert_eq!(
             answer,
-            json!({"path": path, "width": SHOT_WIDTH, "height": SHOT_HEIGHT, "screenshot_id": SHOT})
+            json!({"path": path, "width": SHOT_WIDTH, "height": SHOT_HEIGHT, "screenshot_id": shot})
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_screenshot_never_writes_through_a_file_already_at_its_path() {
+        let shot = fresh_shot();
+        let directory = scratch::local_dir().unwrap().join(SCREENSHOTS_DIR);
+        caudra_storage::paths::ensure_private_dir(&directory).unwrap();
+        let path = directory.join(&shot).with_extension(PNG_EXTENSION);
+        let target = directory.join(format!("{shot}-target"));
+        fs::write(&target, PLANTED).unwrap();
+        symlink(&target, &path).unwrap();
+
+        let refused = screenshot_taken(&shot);
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(fs::read(&target).unwrap(), PLANTED);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(target).unwrap();
+    }
+
+    #[test_case("../escape" ; "a_path")]
+    #[test_case("shot-../escape" ; "a_path_after_the_prefix")]
+    #[test_case("shot-" ; "the_prefix_alone")]
+    #[test_case("shot-UPPER" ; "uppercase")]
+    fn a_screenshot_whose_id_the_server_never_gives_is_refused(screenshot_id: &str) {
+        assert!(screenshot_taken(screenshot_id).is_err());
+    }
+
+    #[test]
+    fn a_screenshot_id_past_the_bound_is_refused() {
+        let long = format!("{SCREENSHOT_ID_PREFIX}{}", "1".repeat(MAX_SCREENSHOT_ID_BYTES));
+
+        assert!(screenshot_taken(&long).is_err());
     }
 
     fn screen_of(terminal: u64) -> Value {

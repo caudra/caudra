@@ -1,15 +1,16 @@
 #!/bin/bash
 set -eu
+pgrep -x 'Xvnc|Xtigervnc' >/dev/null && exit 0
 if [ "$(id -u)" = 0 ]; then
     install -d /run/dbus
     install -d -m700 -o ubuntu -g ubuntu "$XDG_RUNTIME_DIR"
     install -d -m1777 /tmp/.X11-unix
+    rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
     [ -s /etc/machine-id ] || dbus-uuidgen >/etc/machine-id
     rm -f /run/dbus/pid
-    env -u VNC_PASSWORD dbus-daemon --system --fork
-    if [ -n "${VNC_PASSWORD_FILE:-}" ]; then VNC_PASSWORD=$(cat "$VNC_PASSWORD_FILE"); fi
-    printf '%s\n' "${VNC_PASSWORD:?need VNC_PASSWORD or VNC_PASSWORD_FILE}" | tigervncpasswd -f > "$XDG_RUNTIME_DIR/passwd"
-    unset VNC_PASSWORD VNC_PASSWORD_FILE
+    dbus-daemon --system --fork
+    printf '%s\n' "$(cat "${VNC_PASSWORD_FILE:?need VNC_PASSWORD_FILE}")" | tigervncpasswd -f > "$XDG_RUNTIME_DIR/passwd"
+    unset VNC_PASSWORD_FILE
     chmod 600 "$XDG_RUNTIME_DIR/passwd"
     chown ubuntu:ubuntu "$XDG_RUNTIME_DIR/passwd"
     exec runuser -u ubuntu -- "$0"

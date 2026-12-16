@@ -27,6 +27,7 @@ impl Default for FakeDesktop {
                 width: FAKE_WIDTH,
                 height: FAKE_HEIGHT,
                 generation: 0,
+                epoch: 1,
             }),
             inputs: Mutex::default(),
         }
@@ -41,7 +42,13 @@ impl FakeDesktop {
             width,
             height,
             generation: geometry.generation + 1,
+            epoch: geometry.epoch,
         };
+    }
+
+    /// Connects again, as after the guest dropped the session.
+    pub fn reconnect(&self) {
+        lock(&self.geometry).epoch += 1;
     }
 
     pub fn inputs(&self) -> Vec<Input> {
@@ -70,7 +77,10 @@ impl Desktop for FakeDesktop {
         Some(lock(&self.geometry).clone())
     }
 
-    async fn send(&self, inputs: Vec<Input>) -> Result<(), DesktopError> {
+    async fn send(&self, inputs: Vec<Input>, aimed: Option<Geometry>) -> Result<(), DesktopError> {
+        if aimed.is_some_and(|aimed| aimed != *lock(&self.geometry)) {
+            return Err(DesktopError::ScreenChanged);
+        }
         lock(&self.inputs).extend(inputs);
         Ok(())
     }

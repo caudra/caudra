@@ -23,8 +23,9 @@ A computer is a Linux microVM with its own disk. `caudra serve` runs it, and the
 
 Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other images they fail with "image has no desktop".
 
-- `computer.screenshot(name)` saves a PNG on this machine and returns `{ path, width, height, screenshot_id }`. Look at it with `view_image(path)`.
-- `click`, `double_click`, `move`, `drag` and `scroll` take `x` and `y` in that screenshot's pixels, with its `screenshot_id`. An id stops working after 10 minutes or once the screen changes size. Take a new screenshot then, and after any input whose result you need to see.
+- `computer.screenshot(name)` saves a PNG in this session's scratch directory and returns `{ path, width, height, screenshot_id }`. Look at it with `view_image(path)`. Pass `{ max_dimension: 640 }` for a smaller picture.
+- `click`, `double_click`, `move`, `drag` and `scroll` take `x` and `y` in that screenshot's pixels, with its `screenshot_id`. An id stops working after 10 minutes, once the screen changes size, or once the computer stops. Take a new screenshot then, and after any input whose result you need to see.
+- A desktop takes a few seconds to come up after `start`. `computer.get(name)` shows `desktop.state` as `starting`, `ready` or `failed`. When it failed, `start` boots it again.
 - `computer.type(name, text)` types into the focused window, and `computer.key(name, "ctrl+l")` presses shortcuts.
 - `computer.clipboard(name)` reads the clipboard, and `computer.clipboard(name, text)` sets it.
 - `computer.open(name, { view: "desktop" })` shows the desktop to the user, with the same `opened` count as a terminal.
@@ -38,10 +39,11 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 ## Which calls ask
 
 - `create`, `start`, `stop`, `remove` and `upload` ask every time, unless Caudra runs with `--yolo`.
-- `images`, `list`, `get`, `screenshot`, reading the clipboard and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
+- `images`, `list`, `get` and opening the desktop ask nothing. Neither do calls on a terminal this session opened that attach to it with `terminal` or `open`, read it with `screen` or `since`, resize it, or close it. Typing into it asks as `shell` does. A rule that denies `computer` calls, in every computer or in that one, still refuses them.
 - `read` asks before it reads a file. The user can allow it once, for the session, or always, and that holds only in that computer.
 - Commands, opening a shell and keys you type into a terminal ask as `shell` does, and `write` and `download` ask as a file write does. What the user allows holds only in the computer they allowed it in.
-- Pointer and keyboard calls and setting the clipboard ask. The user can allow them once, for the session, or always. That holds only in that computer and covers no commands.
+- `screenshot` and reading the clipboard ask. The user can allow them once, for the session, or always, and that holds only in that computer.
+- Pointer and keyboard calls and setting the clipboard ask. The user can allow them once or for this conversation only, since typing can run any command on the desktop. That holds only in that computer.
 - Nothing the user allowed for `shell` on this machine applies inside a computer, and a grant in one computer never reaches another.
 - A command the user denied for `shell` is denied in every computer too.
 - When the user refuses a call, do not run the same work another way, such as typing it into a terminal.

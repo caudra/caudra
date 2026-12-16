@@ -269,18 +269,6 @@ pub(super) fn builtin_structured_rules() -> Vec<PolicyRule> {
                 attributes: BTreeMap::new(),
             },
         ),
-        allow(
-            computer_subject(),
-            PermissionResourceConstraint {
-                kind: PermissionResourceKind::Custom {
-                    name: native::computer::DESKTOP_RESOURCE.into(),
-                },
-                selector: PermissionResourceSelector::Any,
-                access: Some(PermissionResourceAccess::Read),
-                protected: Some(false),
-                attributes: BTreeMap::new(),
-            },
-        ),
     ]
     .into_iter()
     .chain(

@@ -17,6 +17,11 @@ const NO_COMPUTERS_HERE = "this server runs no computers"
 export const COMPUTER_STATES = ["starting", "running", "paused", "stopped", "crashed", "missing"] as const
 const stateSchema = z.enum(COMPUTER_STATES)
 const networkSchema = z.enum(["public", "none"])
+const desktopSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("starting") }),
+  z.object({ state: z.literal("ready") }),
+  z.object({ state: z.literal("failed"), reason: z.string() }),
+])
 
 const computerSchema = z.object({
   name: z.string(),
@@ -36,6 +41,8 @@ const computerSchema = z.object({
   created_ms: z.number(),
   used_ms: z.number(),
   capabilities: z.object({ desktop: z.boolean(), a11y: z.boolean(), user: z.string().nullable() }),
+  /** How the desktop of a running desktop computer stands, when this server booted it. */
+  desktop: desktopSchema.optional(),
 })
 const imageSchema = z.object({
   id: z.string(),

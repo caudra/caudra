@@ -479,7 +479,7 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         max: None,
         env: None,
         choices: &[],
-        description: "Offer the builtin caudra-computers skill: running commands, files and shared terminals in the computers of `caudra serve`, and which calls ask.",
+        description: "Offer the builtin caudra-computers skill: running commands, files, shared terminals and desktops in the computers of `caudra serve`, and which calls ask.",
         ..ConfigField::SHARED
     },
     ConfigField {
