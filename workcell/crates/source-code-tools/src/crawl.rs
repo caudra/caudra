@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 use workcell_files::{
     FileGlobInput, FileResourceAccess, FileToolGroup, FilesystemError, FilesystemLimits,
 };
-use workcell_source_code_graph::{Language, SourceInput};
+use workcell_source_code_graph::{Language, SourceInput, fingerprint};
 
 use crate::limits::SourceCodeGraphLimits;
 use crate::progress::{GraphPhase, GraphProgressSink, PROGRESS_FILE_INTERVAL, report};
@@ -72,6 +72,34 @@ pub struct Crawled {
     /// Reported for the same reason a skipped file is: a map that silently omits a repository
     /// cannot be told apart from a map of a tree that never held one.
     pub pruned_repositories: Vec<String>,
+}
+
+/// Everything about a crawl that a built graph or its summary depends on. Two crawls with equal
+/// keys build byte-identical answers.
+#[derive(Debug, Eq, PartialEq)]
+pub struct CrawlKey {
+    inputs: [u8; 32],
+    skipped: Vec<(String, CrawlSkip)>,
+    truncated: Option<CrawlTruncation>,
+    scan_complete: bool,
+    files_ignored: usize,
+    ignore_complete: bool,
+    pruned_repositories: Vec<String>,
+}
+
+impl Crawled {
+    #[must_use]
+    pub fn key(&self) -> CrawlKey {
+        CrawlKey {
+            inputs: fingerprint(&self.inputs),
+            skipped: self.skipped.clone(),
+            truncated: self.truncated,
+            scan_complete: self.scan_complete,
+            files_ignored: self.files_ignored,
+            ignore_complete: self.ignore_complete,
+            pruned_repositories: self.pruned_repositories.clone(),
+        }
+    }
 }
 
 /// Hand-written because two of these fields assert completeness, and `bool`'s default asserts the

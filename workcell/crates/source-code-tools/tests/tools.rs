@@ -531,6 +531,50 @@ async fn repeated_calls_return_byte_identical_results() {
     assert_eq!(first.model_text(), second.model_text());
 }
 
+enum TreeChange {
+    Edit,
+    Add,
+    Move,
+    Delete,
+}
+
+#[test_case::test_case(TreeChange::Edit ; "an edited file")]
+#[test_case::test_case(TreeChange::Add ; "an added file")]
+#[test_case::test_case(TreeChange::Move ; "a moved file")]
+#[test_case::test_case(TreeChange::Delete ; "a deleted file")]
+#[tokio::test]
+async fn a_reused_group_answers_a_changed_tree_like_a_fresh_one(change: TreeChange) {
+    let (directory, group) = group().await;
+    let walk = || refs_input(NORMALIZE, Direction::Callers, Some(3));
+    let _ = refs(&group, walk()).await.expect("resolved");
+    let _ = context(&group, context_input(NORMALIZE_TASK, None, None)).await;
+
+    let root = directory.path();
+    match change {
+        TreeChange::Edit => std::fs::write(
+            root.join("src/cache.rs"),
+            "pub fn invalidate_cache_entry(key: &str) { crate::normalize::normalize_sku(key); }\n",
+        ),
+        TreeChange::Add => std::fs::write(
+            root.join("src/export.rs"),
+            "pub fn export_row(sku: &str) { crate::normalize::normalize_sku(sku); }\n",
+        ),
+        TreeChange::Move => std::fs::rename(root.join("src/import.rs"), root.join("src/ingest.rs")),
+        TreeChange::Delete => std::fs::remove_file(root.join("src/catalog.rs")),
+    }
+    .expect("change the tree");
+
+    let fresh = SourceCodeGraphToolGroup::new(root, None)
+        .await
+        .expect("group");
+    let reused_refs = refs(&group, walk()).await.expect("resolved");
+    let fresh_refs = refs(&fresh, walk()).await.expect("resolved");
+    assert_eq!(reused_refs.model_text(), fresh_refs.model_text());
+    let reused_context = context(&group, context_input(NORMALIZE_TASK, None, None)).await;
+    let fresh_context = context(&fresh, context_input(NORMALIZE_TASK, None, None)).await;
+    assert_eq!(reused_context.model_text(), fresh_context.model_text());
+}
+
 #[tokio::test]
 async fn a_limit_narrows_the_result_and_the_truncation_is_disclosed() {
     let (_directory, group) = group().await;

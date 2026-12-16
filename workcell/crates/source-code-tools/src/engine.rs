@@ -1,17 +1,19 @@
 //! Building one graph and answering the two questions against it.
 //!
-//! Each tool call builds a graph, answers, and drops it. The group is stateless between calls
-//! except for the extraction cache, which is a cost decision that cannot change an answer: the
-//! engine's warm==cold gate is what makes that claim checkable rather than aspirational.
+//! A graph is built from one crawl and answers every call whose crawl matches it. The group keeps
+//! the last few graphs and the extraction cache between calls, both cost decisions that cannot
+//! change an answer: the warm==cold gate is what makes that claim checkable rather than
+//! aspirational.
 
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
+    sync::OnceLock,
 };
 
 use workcell_source_code_graph::{
-    CallSite, Facts, FactsCache, Graph, NodeId, Ranking, SymbolKind, Teleport, ingest_cached,
-    pagerank, proven_reaching, reaching_hops, resolve, retrieve,
+    CallSite, Facts, FactsCache, Graph, LexicalIndex, NodeId, Ranking, SymbolKind, Teleport,
+    ingest_cached, pagerank, proven_reaching, reaching_hops, resolve, retrieve,
 };
 
 use crate::{
@@ -88,6 +90,8 @@ pub struct SourceCodeGraph {
     pub graph: Graph,
     pub ranking: Ranking,
     out_adjacency: Vec<Vec<NodeId>>,
+    /// Built by the first retrieval, since a graph that only answers references never needs it.
+    lexical: OnceLock<LexicalIndex>,
     pub summary: GraphSummary,
 }
 
@@ -164,6 +168,7 @@ impl SourceCodeGraph {
             graph,
             ranking,
             out_adjacency,
+            lexical: OnceLock::new(),
             summary,
         }
     }
@@ -438,7 +443,10 @@ impl SourceCodeGraph {
     /// Task-shaped retrieval over the built graph.
     #[must_use]
     pub fn retrieve(&self, task: &str, limit: usize) -> retrieve::Retrieval {
-        retrieve::retrieve(&self.facts, &self.ranking, task, limit)
+        let index = self
+            .lexical
+            .get_or_init(|| LexicalIndex::build(&self.facts));
+        retrieve::retrieve(&self.facts, &self.ranking, index, task, limit)
     }
 }
 

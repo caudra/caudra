@@ -29,6 +29,7 @@ use workcell_source_languages::Language;
 use crate::extract::{
     ExtractItem, ExtractLimits, FileFacts, extract, extract_batch, worker_threads,
 };
+use crate::ingest::SourceInput;
 use crate::model::SkipReason;
 
 /// A content digest of one file's source text.
@@ -48,8 +49,8 @@ pub struct CacheLimits {
 impl Default for CacheLimits {
     fn default() -> Self {
         Self {
-            max_entries: NonZeroUsize::new(4_096).unwrap_or(NonZeroUsize::MIN),
-            max_bytes: 64 * 1024 * 1024,
+            max_entries: NonZeroUsize::new(20_000).unwrap_or(NonZeroUsize::MIN),
+            max_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -226,6 +227,23 @@ impl FactsCache {
             self.stats.evictions += 1;
         }
     }
+}
+
+/// A digest of a whole input set: every path and its source, in order.
+///
+/// Two input sets with the same fingerprint ingest to the same facts, which is what lets a caller
+/// reuse a graph built from one for the other.
+#[must_use]
+pub fn fingerprint(inputs: &[SourceInput]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((inputs.len() as u64).to_le_bytes());
+    for input in inputs {
+        for part in [input.path.as_bytes(), input.source.as_bytes()] {
+            hasher.update((part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    hasher.finalize().into()
 }
 
 /// Estimated retained bytes for one extraction result.

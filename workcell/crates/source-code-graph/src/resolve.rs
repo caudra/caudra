@@ -818,7 +818,7 @@ fn select(facts: &Facts, index: &NameIndex, rust: &RustScope, reference: &Refere
     } else {
         compatible
     };
-    if let Some(precise) = select_precise(facts, &compatible, reference) {
+    if let Some(precise) = select_precise(facts, index, &compatible, reference) {
         return bound(ResolutionTier::Precise, &precise, true);
     }
     ladder(facts, reference, referring_file, &compatible, true)
@@ -1039,6 +1039,7 @@ fn ladder(
 /// precise label.
 fn select_precise<'facts>(
     facts: &Facts,
+    index: &NameIndex,
     compatible: &[&'facts Definition],
     reference: &Reference,
 ) -> Option<Vec<&'facts Definition>> {
@@ -1059,10 +1060,10 @@ fn select_precise<'facts>(
     // A qualifier that names a type defined in this tree, where exactly one definition of the
     // called name sits in the same file as that type. The pairing is what makes it sound: both the
     // qualifier and the member resolve, and they agree on a file.
-    let qualifier_files: Vec<_> = facts
-        .definitions
+    let qualifier_files: Vec<_> = index
+        .candidates(qualifier)
         .iter()
-        .filter(|definition| definition.name == qualifier)
+        .filter_map(|&node| facts.definition(node))
         .map(|definition| definition.file)
         .collect();
     if qualifier_files.len() != 1 {

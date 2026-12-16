@@ -1,15 +1,18 @@
 //! The source-code tool group.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use tokio_util::sync::CancellationToken;
 use workcell_files::{FileResource, FileResourceAccess, FileToolGroup};
-use workcell_source_code_graph::{FactsCache, NodeId};
+use workcell_source_code_graph::{CacheStats, FactsCache, NodeId};
 
 use crate::{
-    crawl::{crawl, crawl_filesystem_limits},
+    crawl::{CrawlKey, Crawled, crawl, crawl_filesystem_limits},
     engine::{SourceCodeGraph, estimate_tokens},
     error::SourceCodeGraphError,
     limits::SourceCodeGraphLimits,
@@ -28,6 +31,9 @@ use crate::{
 /// given enough hops, and the answer is true, useless, and expensive.
 pub(crate) const MAX_REFS_DEPTH: usize = 8;
 const DEFAULT_REFS_DEPTH: usize = 1;
+/// Built graphs kept for reuse. A session mostly asks about one tree; a second slot keeps a
+/// subdirectory scope from evicting the whole-tree graph it alternates with.
+const KEPT_GRAPHS: usize = 2;
 const CALLEES_DEPTH_REFUSED: &str =
     "depth walks callers only; callees are one body's own calls, so ask for them with depth 1";
 
@@ -108,14 +114,17 @@ impl PreparedSourceCodeRefs {
 
 /// Task retrieval and reference tools over one confined root.
 ///
-/// Holds no per-call state. The extraction cache is shared across calls and cannot change an
-/// answer; see the engine's warm==cold gate.
+/// Holds no per-call state. The extraction cache and the recently built graphs are shared across
+/// calls and cannot change an answer: a graph is reused only for a crawl with the same key, and
+/// the extraction cache is content-addressed.
 pub struct SourceCodeGraphToolGroup {
     files: Arc<FileToolGroup>,
     limits: SourceCodeGraphLimits,
     // Shared rather than owned so the blocking build task can hold it across a await-free section
     // without borrowing the group.
     cache: Arc<Mutex<FactsCache>>,
+    /// The most recently used graphs, newest first, each with the crawl it was built from.
+    graphs: AsyncMutex<VecDeque<(CrawlKey, Arc<SourceCodeGraph>)>>,
 }
 
 impl std::fmt::Debug for SourceCodeGraphToolGroup {
@@ -167,7 +176,15 @@ impl SourceCodeGraphToolGroup {
             files,
             limits,
             cache: Arc::new(Mutex::new(cache)),
+            graphs: AsyncMutex::new(VecDeque::with_capacity(KEPT_GRAPHS)),
         }
+    }
+
+    /// The extraction cache's counters, entry count, and retained bytes.
+    #[must_use]
+    pub fn cache_usage(&self) -> Option<(CacheStats, usize, usize)> {
+        let cache = self.cache.lock().ok()?;
+        Some((cache.stats(), cache.len(), cache.retained_bytes()))
     }
 
     #[must_use]
@@ -235,7 +252,7 @@ impl SourceCodeGraphToolGroup {
         scope: &PreparedScope,
         progress: Option<&dyn GraphProgressSink>,
         token: &CancellationToken,
-    ) -> Result<SourceCodeGraph, SourceCodeGraphError> {
+    ) -> Result<Arc<SourceCodeGraph>, SourceCodeGraphError> {
         let authoritative_path = scope.resource.path.to_string_lossy();
         let current = self
             .files
@@ -256,6 +273,34 @@ impl SourceCodeGraphToolGroup {
             token,
         )
         .await?;
+        let (crawled, key) = tokio::task::spawn_blocking(move || {
+            let key = crawled.key();
+            (crawled, key)
+        })
+        .await
+        .map_err(|_| SourceCodeGraphError::Internal("crawl fingerprint did not complete"))?;
+
+        // Held across the build, so a second call over the same tree waits for the first build
+        // and reuses it instead of building it again beside it.
+        let mut graphs = self.graphs.lock().await;
+        if let Some(position) = graphs.iter().position(|(kept, _)| *kept == key)
+            && let Some(entry) = graphs.remove(position)
+        {
+            let graph = Arc::clone(&entry.1);
+            graphs.push_front(entry);
+            return Ok(graph);
+        }
+        let graph = Arc::new(self.build(crawled, progress).await?);
+        graphs.push_front((key, Arc::clone(&graph)));
+        graphs.truncate(KEPT_GRAPHS);
+        Ok(graph)
+    }
+
+    async fn build(
+        &self,
+        crawled: Crawled,
+        progress: Option<&dyn GraphProgressSink>,
+    ) -> Result<SourceCodeGraph, SourceCodeGraphError> {
         let cache = Arc::clone(&self.cache);
         let limits = self.limits;
         // The build cannot await, so its phase changes arrive over a channel that this function
@@ -332,7 +377,7 @@ impl SourceCodeGraphToolGroup {
             total_matched: retrieval.total_matched,
             counts_floor: true,
             estimated_tokens: 0,
-            graph: graph.summary,
+            graph: graph.summary.clone(),
         };
         output.estimated_tokens = estimate_tokens(output.model_text().len());
         Ok(output)
@@ -390,7 +435,7 @@ impl SourceCodeGraphToolGroup {
             total,
             counts_floor: true,
             estimated_tokens: 0,
-            graph: graph.summary,
+            graph: graph.summary.clone(),
         };
         output.estimated_tokens = estimate_tokens(output.model_text().len());
         Ok(Ok(output))

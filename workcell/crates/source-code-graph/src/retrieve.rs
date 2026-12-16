@@ -201,12 +201,12 @@ pub fn route(task: &str) -> QueryShape {
     QueryShape::Conceptual
 }
 
-/// A BM25 index over one lane of the corpus.
+/// A BM25 index over one lane of the corpus, as postings so a query touches only the documents
+/// holding one of its terms.
 struct Bm25 {
-    /// Document frequency per term.
-    document_frequency: HashMap<String, usize>,
-    /// Per-document term counts, parallel to the definition table.
-    documents: Vec<HashMap<String, usize>>,
+    /// Per term, `(document, term frequency)` in ascending document order. A term's document
+    /// frequency is its list's length.
+    postings: HashMap<String, Vec<(u32, u32)>>,
     lengths: Vec<usize>,
     average_length: f64,
     document_count: usize,
@@ -215,22 +215,21 @@ struct Bm25 {
 impl Bm25 {
     fn build(documents: Vec<Vec<String>>) -> Self {
         let document_count = documents.len();
-        let mut document_frequency: HashMap<String, usize> = HashMap::new();
-        let mut counted = Vec::with_capacity(document_count);
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut lengths = Vec::with_capacity(document_count);
         let mut total_length = 0usize;
 
-        for terms in documents {
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            for term in &terms {
-                *counts.entry(term.clone()).or_default() += 1;
-            }
-            for term in counts.keys() {
-                *document_frequency.entry(term.clone()).or_default() += 1;
-            }
+        for (document, terms) in documents.into_iter().enumerate() {
+            let document = u32::try_from(document).unwrap_or(u32::MAX);
             lengths.push(terms.len());
             total_length += terms.len();
-            counted.push(counts);
+            for term in terms {
+                let list = postings.entry(term).or_default();
+                match list.last_mut() {
+                    Some((last, frequency)) if *last == document => *frequency += 1,
+                    _ => list.push((document, 1)),
+                }
+            }
         }
 
         #[expect(
@@ -244,42 +243,74 @@ impl Bm25 {
         };
 
         Self {
-            document_frequency,
-            documents: counted,
+            postings,
             lengths,
             average_length,
             document_count,
         }
     }
 
+    /// Every document's score for `query`, parallel to the definition table. Terms add in query
+    /// order, a repeated term once per repetition.
     #[expect(
         clippy::cast_precision_loss,
         reason = "corpus and term counts are bounded by the ingest ceiling, far inside f64"
     )]
-    fn score(&self, document: usize, query: &[String]) -> f64 {
+    fn scores(&self, query: &[String]) -> Vec<f64> {
+        let mut scores = vec![0.0; self.document_count];
         if self.average_length <= 0.0 {
-            return 0.0;
+            return scores;
         }
-        let Some(counts) = self.documents.get(document) else {
-            return 0.0;
-        };
-        let length = self.lengths[document] as f64;
-        let mut score = 0.0;
+        let total = self.document_count as f64;
         for term in query {
-            let Some(&frequency) = counts.get(term) else {
+            let Some(list) = self.postings.get(term) else {
                 continue;
             };
-            let document_frequency = *self.document_frequency.get(term).unwrap_or(&0) as f64;
-            let total = self.document_count as f64;
+            let document_frequency = list.len() as f64;
             // Robertson/Sparck-Jones IDF with the +0.5 smoothing, so a term present in most
             // documents contributes near zero rather than a negative score.
             let idf = ((total - document_frequency + 0.5) / (document_frequency + 0.5) + 1.0).ln();
-            let frequency = frequency as f64;
-            let denominator =
-                frequency + BM25_K1 * BM25_B.mul_add(length / self.average_length, 1.0 - BM25_B);
-            score += idf * (frequency * (BM25_K1 + 1.0)) / denominator;
+            for &(document, frequency) in list {
+                let document = document as usize;
+                let length = self.lengths[document] as f64;
+                let frequency = f64::from(frequency);
+                let denominator = frequency
+                    + BM25_K1 * BM25_B.mul_add(length / self.average_length, 1.0 - BM25_B);
+                scores[document] += idf * (frequency * (BM25_K1 + 1.0)) / denominator;
+            }
         }
-        score
+        scores
+    }
+}
+
+/// The two BM25 lanes over a fact table, built once per graph and reused by every query against it.
+pub struct LexicalIndex {
+    names: Bm25,
+    prose: Bm25,
+}
+
+impl LexicalIndex {
+    #[must_use]
+    pub fn build(facts: &Facts) -> Self {
+        let mut name_lane = Vec::with_capacity(facts.definitions.len());
+        let mut prose_lane = Vec::with_capacity(facts.definitions.len());
+        for definition in &facts.definitions {
+            let path = facts
+                .file(definition.file)
+                .map_or("", |file| file.path.as_str());
+            name_lane.push(subtokens(&definition.name));
+            let mut prose = subtokens(&definition.name);
+            prose.extend(subtokens(path));
+            if let Some(documentation) = &definition.documentation {
+                prose.extend(subtokens(documentation));
+            }
+            prose.push(definition.kind.name().to_owned());
+            prose_lane.push(prose);
+        }
+        Self {
+            names: Bm25::build(name_lane),
+            prose: Bm25::build(prose_lane),
+        }
     }
 }
 
@@ -289,34 +320,23 @@ impl Bm25 {
 /// ranking. RRF is used rather than a weighted score sum because the three produce incomparable
 /// magnitudes, and normalizing them against each other would invent a calibration none of them has.
 #[must_use]
-pub fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> Retrieval {
+pub fn retrieve(
+    facts: &Facts,
+    ranking: &Ranking,
+    index: &LexicalIndex,
+    task: &str,
+    limit: usize,
+) -> Retrieval {
     let shape = route(task);
     let query: Vec<String> = subtokens(task);
-
-    let mut name_lane = Vec::with_capacity(facts.definitions.len());
-    let mut prose_lane = Vec::with_capacity(facts.definitions.len());
-    for definition in &facts.definitions {
-        let path = facts
-            .file(definition.file)
-            .map_or("", |file| file.path.as_str());
-        name_lane.push(subtokens(&definition.name));
-        let mut prose = subtokens(&definition.name);
-        prose.extend(subtokens(path));
-        if let Some(documentation) = &definition.documentation {
-            prose.extend(subtokens(documentation));
-        }
-        prose.push(definition.kind.name().to_owned());
-        prose_lane.push(prose);
-    }
-
-    let names = Bm25::build(name_lane);
-    let prose = Bm25::build(prose_lane);
+    let name_scores = index.names.scores(&query);
+    let prose_scores = index.prose.scores(&query);
 
     let lowered = task.to_lowercase();
     let mut lexical: Vec<Scored> = Vec::with_capacity(facts.definitions.len());
-    for (index, definition) in facts.definitions.iter().enumerate() {
-        let name_score = names.score(index, &query);
-        let prose_score = prose.score(index, &query);
+    for (position, definition) in facts.definitions.iter().enumerate() {
+        let name_score = name_scores[position];
+        let prose_score = prose_scores[position];
         let mut score = match shape {
             // The router does not switch lanes outright; it reweights them. A name-shaped task
             // still benefits from a matching doc comment, just less.
@@ -606,6 +626,10 @@ mod tests {
         let graph = resolve(&ingested.facts);
         let ranking = pagerank(&graph, &Teleport::Uniform);
         (ingested.facts, ranking)
+    }
+
+    fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> Retrieval {
+        super::retrieve(facts, ranking, &LexicalIndex::build(facts), task, limit)
     }
 
     fn names(facts: &Facts, retrieval: &Retrieval) -> Vec<String> {
