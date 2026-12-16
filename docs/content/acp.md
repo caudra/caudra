@@ -1,197 +1,283 @@
 ---
 title: "ACP (Agent Client Protocol)"
-description: "Drive Caudra from your editor, like Zed, over the Agent Client Protocol."
+description: "Drive Caudra from an editor or desktop app over the Agent Client Protocol."
 ---
 
-Run Caudra inside your editor. `caudra acp` starts an [ACP](https://agentclientprotocol.com/) server over stdio, so any ACP-capable editor (like [Zed](https://zed.dev/)) or desktop app can drive Caudra as its coding agent.
-
-```bash
-caudra acp
-```
+`caudra acp` starts an [ACP](https://agentclientprotocol.com/) server over stdio. Any ACP editor or desktop app can use Caudra as its coding agent.
 
 ## Zed setup
 
-Add Caudra as a custom agent in Zed's `settings.json`:
+Add Caudra as a custom agent in [Zed](https://zed.dev/)'s `settings.json`:
 
 ```json
-"agent_servers": {
-  "Caudra": {
-    "default_config_options": {
-      "model": "deepseek/deepseek-v4-flash"
-    },
-    "type": "custom",
-    "command": "caudra",
-    "args": ["acp"],
-    "env": {}
+{
+  "agent_servers": {
+    "Caudra": {
+      "default_config_options": {
+        "model": "deepseek/deepseek-v4-flash"
+      },
+      "type": "custom",
+      "command": "caudra",
+      "args": ["acp"],
+      "env": {}
+    }
   }
 }
 ```
 
-The `model` value is a `provider/model-id` spec, in the same format that `caudra --model` takes.
+`model` takes the same `provider/model-id` as `caudra --model`.
 
 ## Launch flags
 
-```bash
-caudra acp
-caudra acp -m anthropic/claude-sonnet-4-6
-caudra --yolo acp
-caudra --auto acp
-```
+`caudra acp` uses your usual [provider configuration](/docs/providers/) and permissions.
 
-`-m` / `--model` picks the model new sessions open on. `--yolo` and `--auto` set the starting [permission mode](#config-options) and work on either side of `acp`. `--login` signs in as `caudra auth login` does and exits instead of serving. Other flags go before the subcommand, and [`caudra acp`](/docs/cli/subcommands/#caudra-acp) lists the ones that also work after it. `--autopilot` is refused with `acp`.
+| Example | Effect |
+| --- | --- |
+| `caudra acp -m anthropic/claude-sonnet-4-6` | `-m` or `--model` sets the starting model for new sessions. |
+| `caudra --yolo acp` | Start with full access. |
+| `caudra --auto acp` | Start in auto [permission mode](#config-options). |
+| `caudra acp --login` | Run `caudra auth login` and exit without serving. |
 
-ACP uses your normal [provider configuration](/docs/providers/) and permissions.
+Put flags before `acp` unless [the subcommand](/docs/cli/subcommands/#caudra-acp) accepts them after it. `--auto` and `--yolo` work on either side. ACP refuses `--autopilot`.
 
 ## Authentication
 
-ACP and the TUI share [provider accounts](/docs/accounts/). `initialize` offers one auth method, `caudra-login`, in the form the editor can run:
+ACP shares [provider accounts](/docs/accounts/) with the TUI, so a client can sign in and retry a failed session request without restarting Caudra.
 
-| Editor advertises | Auth method |
+```mermaid
+sequenceDiagram
+  Client->>Caudra: initialize
+  Caudra-->>Client: caudra-login and model catalog
+  Client->>Caudra: session/new
+  Caudra-->>Client: auth_required
+  Client->>Terminal: caudra acp --login
+  Terminal-->>Client: Sign-in complete
+  Client->>Caudra: authenticate with caudra-login
+  Caudra-->>Client: Success
+  Client->>Caudra: Retry session/new
+```
+
+`initialize` offers one method, `caudra-login`.
+
+| Client capability | How to run the method |
 | --- | --- |
-| `clientCapabilities.auth.terminal: true` | `type: "terminal"` with `args: ["--login"]`. The editor runs its `caudra acp` command with `--login` added, which opens the provider picker of `caudra auth login`. |
-| Anything else | A plain method whose `_meta["terminal-auth"]` holds `command` (the path of the running `caudra`), `args: ["auth", "login"]`, and `label`. Zed reads this form. |
+| `clientCapabilities.auth.terminal: true` | `type: "terminal"` supplies `args: ["--login"]`. Append them to the editor's `caudra acp` command to open the provider picker. |
+| Otherwise, including Zed | The plain method supplies `_meta["terminal-auth"]` with `command` (the running binary's path), `args: ["auth", "login"]`, and `label`. |
 
-A session needs credentials for the provider of its model. `session/new`, `session/load`, `session/resume`, and `session/fork` check this before they start anything. When the provider has no account, the request fails with `auth_required` (`-32000`), and `message` and `data.details` say which `caudra auth login` command to run. Credentials a provider rejects during a turn fail the prompt the same way. Local providers such as Ollama need no key, so they always pass.
-
-`authenticate` with `methodId: "caudra-login"` reads your provider accounts again after you sign in. It also resolves the default model again, the way `caudra acp` did at startup, and adds the models of the providers you signed in to. It answers `{}` when the default model now has credentials, and `auth_required` with details when it still has none. Any other method id gets `invalid_params`. Caudra does not offer `logout`. Run `caudra auth logout` in a terminal instead.
-
-When no provider is signed in and neither `-m` nor `default_model` names a model, `caudra acp` still starts, so the editor can connect and offer the sign-in. A custom provider with a credential counts as signed in, and new sessions open on one of its models, as [Default model](/docs/quick-start/#default-model-optional) describes.
+- Even without a signed-in provider, `-m`, or `default_model`, ACP starts so the editor can offer sign-in. A custom provider with credentials counts as signed in, and new sessions open on one of its models. See [Default model](/docs/quick-start/#default-model-optional).
+- `session/new`, `session/load`, `session/resume`, and `session/fork` check the model's provider before starting. Keyless providers such as Ollama always pass.
+- A missing provider account or credentials rejected mid-turn fail the request with `auth_required` (`-32000`). `message` and `data.details` name the `caudra auth login` command to run.
+- After sign-in exits, send `authenticate` with `methodId: "caudra-login"`. Caudra rereads provider accounts, resolves the default model as at startup, and adds newly available models. Retry the session request after `{}`. Missing default model credentials return `auth_required` with details. Other method IDs return `invalid_params`.
+- For sign-out, run `caudra auth logout` in a terminal. ACP has no `logout` method.
 
 ## What works
 
-- **Sessions persist.** Load, resume, list, fork, rename, close, and delete sessions. One process serves every session the editor opens. See [Sessions](/docs/acp/sessions/).
-- **Model, effort, mode, and permissions.** The editor's pickers change them mid-session. See [Config options](#config-options) and [Model catalog](#model-catalog).
-- **Slash commands.** `/compact`, your skills, and MCP prompts. See [Slash commands](#slash-commands).
-- **Cancellation and steering.** A turn can be cancelled at any point, and an editor can steer a running turn with another prompt. See [Prompts, cancellation, and steering](/docs/acp/prompts/#prompts-cancellation-and-steering).
-- **Queue, rewind, retry, and fork (experimental).** An editor can queue prompts behind a running turn and edit the queue, run the last prompt again or an edited version of it, and rewind or fork a session to before one of its prompts. See [Prompt queue](/docs/acp/prompts/#prompt-queue-experimental) and [Rewind, retry, and fork](/docs/acp/sessions/#rewind-retry-and-fork-experimental).
-- **Live tool calls.** Tool progress streams as it happens, including batched calls, with diffs, structured shell output, usage, and spend. See [Turn updates](/docs/acp/prompts/#turn-updates).
-- **Permissions and questions.** Tool permission prompts and the `question` tool appear in the editor. See [Permissions and questions](#permissions-and-questions).
-- **Subagents and background tasks.** The editor sees what subagents do and which shell commands run in the background, in the most detailed form it supports. It can also send a running subagent guidance and read its transcript. See [Subagents and background tasks](/docs/acp/subagents/).
-- **Hooks and autopilot (experimental).** An editor can arm hooks and engage autopilot in the sessions it opens. See [Native session controls](/docs/acp/session-controls/#native-session-controls-experimental).
-- **Images and context.** Prompts can include images, PDFs, editor-attached text, and links to files in the session's directory. See [Prompts, cancellation, and steering](/docs/acp/prompts/#prompts-cancellation-and-steering).
-- **MCP servers.** Servers from `mcp.toml` and the stdio and HTTP servers the editor passes. See [Sessions](/docs/acp/sessions/).
+An ACP client can control a session and display work as it runs.
+
+| Client feature | Reference |
+| --- | --- |
+| Saved chats, MCP servers, and shared sessions | [Sessions](#sessions) |
+| Model, effort, mode, and permission pickers | [Config options](#config-options) and [Model catalog](#model-catalog) |
+| Compaction, skills, MCP prompts, and custom commands | [Slash commands](#slash-commands) |
+| Attachments and live control | [Prompts, cancellation, and steering](#prompts-cancellation-and-steering) |
+| Edit pending prompts or rerun earlier work (experimental) | [Prompt queue](/docs/acp/prompts/#prompt-queue-experimental) and [Rewind, retry, and fork](/docs/acp/sessions/#rewind-retry-and-fork-experimental) |
+| Streaming replies, tools, usage, and spend | [Turn updates](#turn-updates) and [Structured output](#structured-output-experimental) (experimental) |
+| Tool approval and user input | [Permissions and questions](#permissions-and-questions) |
+| Child transcripts, guidance, and shell jobs | [Subagents and background tasks](#subagents-and-background-tasks) |
+| Hooks and autopilot (experimental) | [Native session controls](/docs/acp/session-controls/#native-session-controls-experimental) |
 
 ## Sessions
 
-ACP session ids are Caudra session ids, and one `caudra acp` process serves every session the editor opens. Clients can follow, observe, rewind, and fork sessions, and share a session a native Caudra process owns. See [ACP sessions](/docs/acp/sessions/) and [ACP session controls](/docs/acp/session-controls/).
+One `caudra acp` process serves all the editor's sessions under their Caudra session IDs. Clients can list, load, resume, rename, follow, observe, rewind, fork, close, and delete [ACP sessions](/docs/acp/sessions/). Sessions accept MCP servers from `mcp.toml` and stdio or HTTP servers from the editor.
+
+[ACP session controls](/docs/acp/session-controls/) let clients share a session a native Caudra process owns (experimental).
+
+### Worktree removal
+
+While `caudra serve` or the TUI's `/worktree` moves an open session, new prompts, goals, autopilot, and side questions fail with `invalid_request` and `The worktree this session works in is being removed`.
+
+- Retry once the move finishes or Caudra refuses removal.
+- Before removal, `caudra serve` closes idle sessions as `session/close` does. Each attached connection first gets `_caudra/session/closed` with `sessionId` and `worktree` (the path being removed).
+- To continue after removal, find the new directory with [`GET /api/sessions/<id>`](/docs/serve/api/) and load the session again.
 
 ## Config options
 
-Every session offers these ACP config options, always in this order. Editors such as Zed and Orca draw their pickers from them.
+Every session offers these config options, always in this order. Editors such as Zed and Orca build their pickers from them.
 
-| Id | Category | Values |
+| ID | Category | Values |
 | --- | --- | --- |
-| `model` | `model` | `provider/model-id` specs, grouped by provider |
-| `effort` | `thought_level` | The levels the TUI's thinking picker offers for the current model: `off` when the model can stop reasoning, then its effort levels |
-| `mode` | `mode` | `build` or `plan`, the same as `session/set_mode` |
-| `permissions` | none | `ask`, `auto`, or `yolo`, starting from `--auto`, `--yolo`, your config, or the mode the session saved |
-| `fast` | `model_config` | A boolean, offered only for a model that sells fast mode and only to an editor that advertises boolean config options |
+| `model` | `model` | `provider/model-id` values grouped by provider. All configured providers appear. |
+| `effort` | `thought_level` | The TUI's thinking levels for reasoning models only. `off` comes first if the model can stop reasoning. |
+| `mode` | `mode` | `build` or `plan`, as in `session/set_mode`. |
+| `permissions` | None | `ask`, `auto`, or `yolo`. The starting value comes from `--auto`, `--yolo`, configuration, or the saved session. |
+| `fast` | `model_config` | Boolean, only when the model sells fast mode and the client supports boolean options. |
 
-`effort` is absent for a model that cannot reason. Caudra remembers the level you last chose for each model, in an editor or in the TUI. A new session opens on that level for its model, unless `always_thinking` sets one. A model switch moves to the level remembered for the new model. Without one, the switch keeps the level you asked for and sends the nearest level the new model declares. The option shows the level in force. A level you change while a prompt runs applies from that prompt's next model request. A model you pick is remembered for the current mode too, and the TUI and later sessions start from it. A mode switch moves to the model you last picked in that mode, and the `model` option shows it. The session keeps its model when a Plan job binding picks the plan model, or when your model policy no longer allows the remembered one. The level and fast mode are saved with the session and come back when it loads, resumes, or forks.
+`session/set_config_option` returns the full list. An unknown ID or unavailable value returns `invalid_params` naming it.
 
-All configured providers show up in `model`. Caudra discovers the models of providers that publish a model list, such as OpenRouter, in the background, so the list keeps filling up for a moment after the session starts, one provider at a time.
+| Change | What the client sees |
+| --- | --- |
+| Editor selection, model discovery, or agent switch to another provider on low quota | `config_option_update` when the list differs. Providers such as OpenRouter fill in their published models one provider at a time after opening. |
+| Mode change | `current_mode_update` and the selected mode's remembered model in `model`. The session keeps its model if a Plan job binding selects the plan model or policy excludes the remembered one. |
+| Model selection | Caudra remembers the model for this mode across the TUI and later sessions. Switching models restores the new model's remembered effort. Without one, Caudra keeps the requested level and sends the nearest supported level. `effort` shows the level in force. |
+| Effort selection | The change applies on the next model request, even mid-prompt. New sessions use the last choice per model across editors and the TUI unless `always_thinking` sets one. |
+| Load, resume, or fork | Restores saved effort and fast mode. |
 
-`session/set_config_option` answers with the full list. Caudra also sends a `config_option_update` whenever the options change: after a change from the editor, when discovery adds models, and when the agent moves the conversation to another provider's model because its own ran low on quota. A mode change also sends `current_mode_update`. In a session no TUI tab owns, a switch to `plan` waits for running tasks, shell jobs, and their reports to finish. Until then the session stays in its earlier mode, unless a Plan prompt sent with `stop` stops that work first. A client that sets [`caudra/planChoice`](/docs/acp/prompts/#prompt-queue-experimental) also learns which mode stays in force. Its `current_mode_update` carries `_meta.caudra.inForce`, such as `build`, and the next update without the field means the mode in its `currentModeId` is now in force. The `modes` in its `session/load` or `session/resume` response carry the same field, also when the session reopens with the switch still waiting. An update that would repeat the list the editor already has is not sent. An unknown option id or a value the option does not offer gets an `invalid_params` error that names it.
+### Pending Plan mode
+
+In a session no TUI tab owns, a switch to `plan` waits for running tasks, shell jobs, and their reports to finish, and the session stays in its earlier mode until then. A Plan prompt sent with `stop` stops that work first.
+
+Clients that set [`caudra/planChoice`](/docs/acp/prompts/#prompt-queue-experimental) can distinguish the selected mode from the active one:
+
+- While the switch waits, `current_mode_update` carries `_meta.caudra.inForce`, for example `build`. The `modes` in `session/load` and `session/resume` include the same field, even after reopening.
+- The next update without that field means `currentModeId` is in force.
 
 ## Model catalog
 
-An editor can show models before it opens a session. The `initialize` response carries `_meta.caudra.models` and `_meta.caudra.defaultModel`, the `provider/model-id` spec a new session opens on. Each model has these fields:
+Before opening a session, read `_meta.caudra.models` and `_meta.caudra.defaultModel` from `initialize`. The default is the `provider/model-id` for new sessions.
 
-| Field | Value |
+| Model field | Value |
 | --- | --- |
-| `id` | The `provider/model-id` spec, the value the `model` config option takes |
-| `name` | The model id without its provider |
-| `provider` | The provider slug |
-| `contextWindow` | The context window in tokens |
-| `efforts` | The values the `effort` config option offers on this model, empty for a model that cannot reason |
+| `id` | `provider/model-id` for the `model` option |
+| `name` | Model ID without the provider |
+| `provider` | Provider slug |
+| `contextWindow` | Context window in tokens |
+| `efforts` | Available `effort` values, empty for models without reasoning |
 | `fast` | Whether the model sells fast mode |
-| `favorite` | `true` for a model you marked as a favorite. Other models leave the field out. Experimental |
+| `favorite` | `true` for favorites, otherwise absent (experimental) |
 
-The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. It also sends one when the default model had no credential and discovery listed a model that has one, which becomes the new `defaultModel`. An editor that does not know these extension methods ignores them.
+`initialize` lists models known at connection time. Clients can ignore these extensions or use them to keep the catalog current:
 
-Favorites are the [favorite models](/docs/providers/#model-jobs) you star with `Ctrl+F` in `/model`, saved globally, so the TUI and every editor share them. The experimental `_caudra/models/favorite` request takes `modelId`, a `provider/model-id` spec, and `favorite`, a boolean. It marks or unmarks the model, saves the favorites, and answers with the catalog as `_caudra/models/list` does. Marking a model that `_caudra/models/list` does not list fails with `invalid_params`. Unmarking works for any model, so a favorite whose provider is gone can still be removed. Each `_caudra/models/list` reads the saved favorites again, so a star set in the TUI shows up there, and every connected editor gets `_caudra/models/changed` when the favorites differ from what it last heard.
+| Method | Behavior |
+| --- | --- |
+| `_caudra/models/list` | Returns `models` and `defaultModel` anytime after `initialize`, even without a session. Each call rereads saved favorites. |
+| `_caudra/models/changed` | Notifies connected editors with the same fields when discovery or sign-in adds models or favorites differ from the last update. When the default model has no credential and discovery lists a model that has one, that model becomes the new `defaultModel` and this notification follows. |
+| `_caudra/models/favorite` (experimental) | Takes `modelId` (`provider/model-id`) and boolean `favorite`. Saves the change and returns the catalog. Marking an unlisted model returns `invalid_params`. Unmarking works even after provider removal. |
+
+Editors and the TUI share [favorites](/docs/providers/#model-jobs) globally. Toggle one with `Ctrl+F` in `/model`.
 
 ## Slash commands
 
-The editor gets an `available_commands_update` after it opens a session, and again when the list changes, for example once MCP servers finish connecting, or after a skill or custom command changes on disk, as [Hot reload](/docs/configuration/#hot-reload) describes. A prompt that starts with `/name` runs that command when the session offers it. Any other text, including an unknown `/name`, goes to the model as typed.
+A prompt starting with `/name` runs an available command. Other text, including unknown commands, goes to the model unchanged.
 
-| Command | What it does |
+`available_commands_update` lists commands after opening and whenever the list changes. This includes MCP connections and [changes on disk](/docs/configuration/#hot-reload) to skills, personal commands, or [hub copies](/docs/skills/#hub-library).
+
+For duplicate names, the first match wins:
+
+| Command | Behavior |
 | --- | --- |
-| `compact` | Summarizes and compacts the conversation, as the TUI's `/compact` does. The prompt ends with `end_turn` once compaction completes, or with `cancelled` after `session/cancel` stops it. |
-| A skill's name | Loads that skill into the turn, then sends your prompt. Text after the name is optional instructions. |
-| An MCP prompt's `server:prompt` name | Expands the prompt, as the TUI does. Words after the name fill its arguments in order, the last taking the rest of the line. A missing required argument gets an `invalid_params` error. |
-| A [custom command](/docs/commands/#custom-commands)'s name | Sends the command's text as the prompt, with the words after the name as its arguments. The session finds its custom commands when it opens, and again when your personal command directory or the [hub's copies](/docs/skills/#hub-library) change. |
-
-When two commands share a name, `compact` wins, then a skill, then an MCP prompt, then a custom command. A custom command carries `_meta.caudra.custom: true` in the list, so a client can also offer it in [side questions](/docs/acp/sessions/#side-questions-experimental).
+| `compact` | Summarizes the conversation like `/compact` in the TUI. Returns `end_turn` on completion or `cancelled` after `session/cancel`. |
+| Skill name | Loads the skill before sending the prompt. Trailing text supplies optional instructions. |
+| MCP `server:prompt` | Expands the prompt as in the TUI. Words fill arguments in order, with the last taking the remaining text. Missing required arguments return `invalid_params`. |
+| [Custom command](/docs/commands/#custom-commands) name | Sends the command text with trailing words as arguments. `_meta.caudra.custom: true` identifies commands available for [side questions](/docs/acp/sessions/#side-questions-experimental). |
 
 ## Prompts, cancellation, and steering
 
-Prompts can be retried after a disconnect, cancelled, steered while a turn runs, and queued. See [Prompts and turns](/docs/acp/prompts/).
+[Prompts](/docs/acp/prompts/) accept images, PDFs, editor text, and links to files in the session directory. Clients can retry after disconnect, cancel at any point, steer a running turn, or queue work.
 
 ## Turn updates
 
-Message and thought chunks carry ids, and tool calls name their tool and report their output. See [Prompts and turns](/docs/acp/prompts/#turn-updates).
+[Turn updates](/docs/acp/prompts/#turn-updates) identify message and thought chunks by ID and stream named tool calls, including batches, with diffs, structured shell output, usage, and spend.
 
 ## Structured output (experimental)
 
-A client can opt in to an extension that sends structured tool output, output pages, and more events. See [Structured output](/docs/acp/structured-output/).
+[Structured output](/docs/acp/structured-output/) adds structured tool results, output pages, and events for clients that opt in.
 
 ## Permissions and questions
 
-Tool permission prompts arrive as `session/request_permission`. "Allow exact call for conversation" stores only the reviewed input and resources. ACP does not expose broad tool authority.
+Caudra sends tool permission prompts as `session/request_permission`. `Allow exact call for conversation` covers only the reviewed input and resources. ACP offers no broad tool grants.
 
-The `question` tool becomes a native form in an editor that supports ACP form elicitation. An editor without it that sets `clientCapabilities._meta["caudra/questionsViaPermission"]: true` gets a question with a single choice list as a `session/request_permission` instead, with the tool call id `interaction_<call id>` and one option per answer, `answer_0`, `answer_1`, and so on. The `openmausbot` client gets this too, matched by its `clientInfo.name`, because it used this convention before the flag existed. If the client supports neither, Caudra removes the tool and the model asks in plain text. URL-mode MCP elicitations send `elicitation/complete` when they finish.
+The client's `initialize` capabilities determine how the `question` and `request_secret` tools ask for input.
 
-The `request_secret` card becomes a form with a masked field when the editor supports form elicitation, and is refused otherwise. See [Secrets](/docs/secrets/#where-secrets-work).
+| Client support | Delivery |
+| --- | --- |
+| Shared native session or [structured output](/docs/acp/structured-output/) with `clientCapabilities._meta["caudra/nativeQuestions"]: true` for sessions the client starts | [Native questions](#native-questions) keep both tools available regardless of form support. MCP server questions still use forms. |
+| ACP form elicitation | Native editor forms for questions and [secret cards](/docs/secrets/#where-secrets-work) with masked fields. |
+| No forms, with `clientCapabilities._meta["caudra/questionsViaPermission"]: true` or `clientInfo.name` of `openmausbot` | A single choice list arrives as `session/request_permission`. Route `interaction_<call id>` to the user even in a full-access host. Options are `answer_0`, `answer_1`, and so on. Caudra refuses secrets. |
+| None of these | Caudra removes `question`, asks in plain text, and refuses secrets. |
 
-A shared native session sends its questions as `_caudra/question` requests with `{sessionId, question, subagentId}`. The native `question` object carries `request_id`, `questions`, optional `call_id` and `source`, and optional `delivery`. An omitted delivery means blocking. Otherwise it has `{kind: "deferrable"}` or `{kind: "deferred", task_id, docked}`. Answer the JSON-RPC request with `result: {reply}`. A string reply passes through unchanged, and another JSON value is serialized for the native question to decode. Secret fields must remain masked.
+URL-mode MCP elicitations send `elicitation/complete` on completion.
 
-A client with [structured output](/docs/acp/structured-output/) that sets `clientCapabilities._meta["caudra/nativeQuestions"]: true` in `initialize` gets the questions of the sessions it starts the same way, as `_caudra/question`. Those sessions keep the `question` and `request_secret` tools whatever forms the client supports. A reply can carry a note for the agent, and a question with a `deferrable` delivery can be answered later, as in the TUI. Questions an MCP server asks still arrive as form elicitations. Other connections attached to the session get the same `_caudra/question`, and the first `reply` settles it. A connection that fails the request leaves the question to the others. When every connection has failed it, the question waits for a connection that answers it, or for a cancel.
+### Native questions
 
-The first native or remote answer wins. `$/cancel_request` or `_caudra/request/resolved` dismisses the other open copies, as the next paragraph describes. `_caudra/question/resolved` carries `{sessionId, requestId, status, by}`, where `status` is `answered` or `closed`. `_caudra/permission/resolved` carries `{sessionId, requestId, by}`. `by` is `"user"`, `"autopilot"`, or `{controller: {label}}`, and is `null` for a closed question. Resolution notifications never contain the answer or secret value.
+`_caudra/question` lets a client show a native question, accept a note for the agent, or defer an answer as in the TUI.
 
-When several connections share sessions, as in `caudra serve`, a session keeps the client capabilities of the connection that opened it, except for how each connection sees [subagents](/docs/acp/subagents/). Which updates it sends and which questions its agent may ask stay the same as other connections attach and leave. A permission prompt or question goes to every attached connection that advertised it can show one, including a connection that attaches while it is open. The first answer settles it, and the other connections get `_caudra/request/resolved`, as does the answering connection when it has a line limit, after any copy of the prompt still queued for it. A prompt or question asked while no such connection is attached waits for the next one. It is answered `cancelled` at once only when no connection can be sent it: every connection attached was too small for even a stand-in, or its session or tool call id alone is longer than any browser connection takes and no stdio connection is attached.
+| Message | Fields |
+| --- | --- |
+| Request | `{sessionId, question, subagentId}` |
+| `question` | `request_id`, `questions`, optional `call_id`, `source`, and `delivery`. Keep secret fields masked. |
+| `delivery` | Absent for blocking questions, `{kind: "deferrable"}` to allow a later answer, or `{kind: "deferred", task_id, docked}` |
+| JSON-RPC response | `result: {reply}`. Caudra passes strings unchanged and serializes other JSON values for the native question. |
 
-A permission prompt or form too large for a connection is never shortened. That connection gets a stand-in marked `_meta.caudra.replaced: true`, which offers only the reject options, or only declining, and any other answer from it counts as `cancelled`. When an update changes what an open prompt shows, each connection with a line limit that was asked the prompt, such as a browser, is asked it again under the same id, as it stands after the update. An update that leaves the prompt as it was asks nobody again. A connection sent only a shortened update gets the stand-in, and its answers count the same way. A stdio connection is never asked the same id twice. A connection that attaches later is asked the prompt as it stands after the update.
+If a connection fails the request, others can still reply. If all fail, the question waits for an answer or cancellation.
 
-When `caudra serve` removes a worktree, it first closes its idle sessions there. Each connection attached to one gets the `_caudra/session/closed` notification, with the `sessionId` and the `worktree`, the path of the worktree being removed. The session is then closed, as after `session/close`. Load it again to go on: [`GET /api/sessions/<id>`](/docs/serve/api/) names the directory it works in once the removal has moved it.
+### Shared requests
 
-While a removal, by `caudra serve` or by `/worktree` in a TUI, moves an open session out of the worktree, the session refuses new prompts, goals, autopilot, and side questions with `invalid_request` and `The worktree this session works in is being removed`. Once the session has moved, or stays because the removal was refused, it takes work again.
+When several connections share a session, the first native or remote answer settles a permission prompt or question.
+
+```mermaid
+sequenceDiagram
+  Caudra->>Editor: session/request_permission
+  Browser->>Caudra: Attach while open
+  Caudra->>Browser: Same permission prompt
+  Editor-->>Caudra: Answer
+  Caudra-->>Browser: _caudra/request/resolved
+```
+
+In shared sessions such as `caudra serve`, the opening connection determines available questions and updates, except for each connection's [subagent view](/docs/acp/subagents/).
+
+- Every capable connection gets the current request, even on late attachment. With none attached, the request waits for one.
+- Caudra immediately returns `cancelled` if all attached connections are too small even for a replacement. The same applies if the session or tool call ID exceeds every browser limit and no stdio connection is attached.
+- If a permission prompt or form exceeds a line limit, Caudra replaces it instead of shortening it. `_meta.caudra.replaced: true` allows only rejection or declining. Other answers count as `cancelled`.
+- If an update changes an open prompt, connections with line limits receive the revised request under the same ID. A shortened update means a replacement request. Unchanged prompts and stdio connections never get a repeat.
+
+Resolution notifications omit answers and secrets.
+
+| Notification | Action or fields |
+| --- | --- |
+| `$/cancel_request` or `_caudra/request/resolved` | Dismiss open copies. Other connections get `_caudra/request/resolved` after any queued copy. The answering connection also gets it if it has a line limit. |
+| `_caudra/question/resolved` | `{sessionId, requestId, status, by}` with `status` of `answered` or `closed` |
+| `_caudra/permission/resolved` | `{sessionId, requestId, by}` |
+
+`by` is `"user"`, `"autopilot"`, or `{controller: {label}}`, and `null` for a closed question.
 
 ## Subagents and background tasks
 
-Subagents and background shell commands work as they do in the TUI, and the client can guide a running task. See [Subagents and background tasks](/docs/acp/subagents/).
+[Subagents and background shell commands](/docs/acp/subagents/) work as in the TUI. Clients can read transcripts and guide running tasks.
 
 ## Errors
 
-A failed request carries its text in both `message` and `data.details`, so an editor can show what went wrong instead of a bare "Internal error".
+A failed request returns the same explanation in `message` and `data.details`.
 
-| Code | When |
+| Code | Cause or recovery |
 | --- | --- |
-| `-32000` (`auth_required`) | The model's provider has no credentials, or rejected them. See [Authentication](#authentication). |
-| `-32001` (session in use) | Another Caudra process has the session open. See [Sessions](/docs/acp/sessions/). |
-| `-32002` (resource not found) | The request names a session that is not open, or a stored session that does not exist. |
-| `-32003` (try again) | Caudra refused the request for now, and the request changes nothing. A `session/load` or `session/resume` gets this while this client has too much left to read of the sessions it loaded or is still loading. Keep reading what was sent, then send the request again. A request that opens a session (`session/new`, `session/load`, `session/resume`, or `session/fork`) also gets this while Caudra is busy starting many other sessions. Send it again once one of those sessions has started. |
-| `-32600` (invalid request) | A request before `initialize`, a second prompt to a busy session, or a request line over the stdin limit. |
-| `-32601` (method not found) | An unknown method. |
-| `-32602` (invalid params) | Malformed params, an unknown config option or value, or a subagent or task that is not running. |
-| `-32603` (internal error) | Any other failure. A rate limit that outlasted its retries adds `data.kind: "rate_limit"`. |
-| `-32800` (request cancelled) | A queued request that `$/cancel_request` removed. |
+| `-32000` (`auth_required`) | Missing or rejected provider credentials. [Sign in](#authentication). |
+| `-32001` (session in use) | Another process owns the [session](/docs/acp/sessions/). |
+| `-32002` (resource not found) | The session is not open or the saved session does not exist. |
+| `-32003` (try again) | Caudra refused the request for now and changed nothing. For `session/load` or `session/resume`, read outstanding session data before retrying. If many sessions are starting, retry `session/new`, `session/load`, `session/resume`, or `session/fork` once one starts. |
+| `-32600` (invalid request) | Request before `initialize`, second prompt to a busy session, or oversized stdin line. |
+| `-32601` (method not found) | Unknown method. |
+| `-32602` (invalid params) | Malformed params, unknown config option or value, or inactive subagent or task. |
+| `-32603` (internal error) | Other failures. `data.kind: "rate_limit"` means retries ran out. |
+| `-32800` (request cancelled) | `$/cancel_request` removed a queued request. |
 
-A line on stdin that is not JSON is skipped. A line over 64 MiB is skipped too, and a request that names its `id` within the first 64 KiB of that line is answered with `invalid_request`.
+Caudra skips non-JSON stdin lines and lines over 64 MiB. Oversized requests get `invalid_request` if `id` appears within the first 64 KiB.
 
 ## Embedding Caudra in a desktop client
 
-A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) runs Caudra the way an editor does, and uses these parts of the protocol:
+A desktop app or orchestrator such as [Orca](https://github.com/stablyai/orca) can use ACP version 1 without client filesystem or terminal capabilities. Caudra runs its own tools.
 
-- **Launch.** Run `caudra acp` with the session's working directory in `session/new`. Put flags before the subcommand: `caudra --yolo acp` for full access, `caudra --auto acp` for auto mode, and `caudra -m provider/model-id acp` for the starting model. Caudra speaks protocol version 1 and needs no client file system or terminal capabilities, because it runs its own tools.
-- **Sign-in.** Run `caudra auth login`, or `caudra acp --login`, in a terminal for the person. After it exits, call `authenticate` with `caudra-login` and retry the session request. Session requests fail with `-32000` and `data.details` while the model's provider has no account. See [Authentication](#authentication).
-- **Models without a session.** Read `_meta.caudra.models` and `_meta.caudra.defaultModel` from `initialize`, or call `_caudra/models/list`, and listen for `_caudra/models/changed`. Each model lists its context window and effort levels. See [Model catalog](#model-catalog).
-- **Pickers.** Find the options by category: `model`, `thought_level` for effort, and `mode`. The `permissions` option has no category. See [Config options](#config-options).
-- **Turn identity.** Send your own id in `session/prompt` `_meta.promptId`. Caudra echoes it in `_meta.caudra.promptId` on every update of the turn and in the response. See [Prompts, cancellation, and steering](/docs/acp/prompts/#prompts-cancellation-and-steering).
-- **Steering.** Cancel and prompt again at once, and the new prompt starts as soon as the cancelled turn ends. A host that wants the message to join the running turn instead sends it with `_meta.caudra.delivery: "steer"`.
-- **Child work.** With structured output, advertise `clientCapabilities._meta["caudra/childWork"]: true` and `"caudra/childSessions": true` for subagent sessions with structured calls and `_caudra/*` subagent and background task notifications, with `_caudra/subagent/cancel` and `_caudra/task/kill` to stop one. Advertise `clientCapabilities.subagents` for ACP subagent sessions instead. See [Subagents and background tasks](/docs/acp/subagents/).
-- **Task guidance.** With structured output, set `clientCapabilities._meta["caudra/taskQueue"]: true` to list, edit, reorder, and delete the guidance waiting for each subagent, and to get back the guidance a subagent ends without reading. See [Task guidance queue](/docs/acp/subagents/#task-guidance-queue-experimental).
-- **Questions.** Advertise form elicitation, or set `clientCapabilities._meta["caudra/questionsViaPermission"]: true` and claim permission requests whose tool call id starts with `interaction_`, so a full-access host does not answer them on its own. With structured output, set `clientCapabilities._meta["caudra/nativeQuestions"]: true` instead to get them as `_caudra/question`, with notes and answers given later. See [Permissions and questions](#permissions-and-questions).
-- **Editors.** Set `clientCapabilities._meta["caudra/editorSaves"]: true` and answer `_caudra/editor/save` once your editors of the named files have saved, so a `drawing` or `sheet` call works on the person's latest edits. See [Editor saves](/docs/acp/sessions/#editor-saves-experimental).
-- **History.** `session/list` lists the sessions, and `caudra storage sessions --json` lists them without a running server, with each session's `model`, `first_prompt`, and `last_prompt`. To continue a chat in a terminal, close it with `session/close` and run `caudra --resume <id>` in its directory, or `session/fork` it and resume the copy while the chat stays open.
+1. Start `caudra acp` with the [launch flags](#launch-flags) you need, for example `caudra -m provider/model-id acp`.
+2. Send `initialize` with client capabilities. Read the [model catalog](#model-catalog).
+3. Send `session/new` with the working directory. Handle [sign-in](#authentication) and build [pickers](#config-options) by category.
+4. Send `session/prompt` with `_meta.promptId`. Match turn updates and the response by `_meta.caudra.promptId`. To replace a turn, cancel and prompt immediately. The next prompt starts when cancellation finishes. To [steer](/docs/acp/prompts/#prompts-cancellation-and-steering), send `_meta.caudra.delivery: "steer"` instead.
+
+Choose capabilities for the UI you support:
+
+| Feature | Client capability |
+| --- | --- |
+| [Subagents](/docs/acp/subagents/) | `clientCapabilities.subagents` for ACP sessions. With structured output, use `clientCapabilities._meta["caudra/childWork"]: true` and `"caudra/childSessions": true` for structured calls and `_caudra/*` child notifications. Stop work with `_caudra/subagent/cancel` or `_caudra/task/kill`. |
+| [Task guidance queue](/docs/acp/subagents/#task-guidance-queue-experimental) (experimental) | With structured output, `clientCapabilities._meta["caudra/taskQueue"]: true` lets clients list, edit, reorder, delete, and recover unread guidance. |
+| [Questions](#permissions-and-questions) | Choose native questions, forms, or questions via permission requests. |
+| [Editor saves](/docs/acp/sessions/#editor-saves-experimental) (experimental) | Set `clientCapabilities._meta["caudra/editorSaves"]: true`. Answer `_caudra/editor/save` after saving the named files so `drawing` or `sheet` sees current edits. |
+
+For history, use `session/list` or run `caudra storage sessions --json` offline for `model`, `first_prompt`, and `last_prompt`. To continue in a terminal, send `session/close` and run `caudra --resume <id>` in the session directory. To keep the original open, use `session/fork` and resume the copy.

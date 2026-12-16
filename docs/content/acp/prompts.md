@@ -5,96 +5,190 @@ description: "Send, retry, cancel, steer, and queue prompts over ACP, and read t
 
 ## Prompts, cancellation, and steering
 
-To retry `session/prompt` after a disconnect, check for `promptRetry` in the session's `_meta.caudra.features`, then resend with the same `_meta.caudra.messageId` in that session. If the original is queued or running, both requests get its answer. The session keeps its latest 256 answers and returns the original result for those IDs. If only the session history still holds the message, the retry gets `stopReason: "end_turn"` without the original usage. None of these retries runs the prompt again.
+Send `session/prompt` to start a turn and match its `session/update` notifications by prompt ID.
 
-Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when that is a string and generates one otherwise. An id longer than 128 bytes is refused with an invalid-params error that names the limit. Every `session/update` the turn sends carries it in `_meta.caudra.promptId`, beside `controller`, the `{id, label}` of the connection that sent the prompt, and `runId`, the run that took the prompt in. The `user_message_chunk` that shows the prompt to other connections carries them too. The prompt response carries `_meta.caudra` with `promptId`, `durationMs`, and `usage`, the turn's token usage in full. A turn Caudra starts on its own, such as the one that reports a finished background task, answers no prompt, and its updates carry no `promptId`. A prompt sent while it runs waits for it to end. Caudra starts a turn of its own for a finished background task, a [message from another session](/docs/headless/#cross-session-messaging) that is not [quiet](/docs/messaging/#quiet-messages), a goal check-in, a hook, or to resume a turn a restart cut off. A prompt or steer that is waiting always starts first.
+| Field | Use |
+| --- | --- |
+| `_meta.promptId` | Supply a string up to 128 bytes. Caudra generates an ID for other types or a missing field. Longer IDs return `invalid_params` naming the limit. |
+| `_meta.caudra.promptId` | Identifies the prompt on every turn update and response. Updates also include `controller` (`{id, label}` of the sender) and `runId` for the run that took the prompt. |
+| `_meta.caudra.messageId` | Choose the message ID for [retries](#retry-after-a-disconnect) and [rewind](/docs/acp/sessions/#rewind-retry-and-fork-experimental). |
+| `_meta.caudra` in the response | `promptId`, `durationMs`, and full turn token `usage` |
 
-A `resource_link` block whose `file://` URI names a file in the session's working directory reaches the agent as an [@ mention](/docs/context/#mention-a-file-with) of that file does in the TUI. Caudra reads the file when the prompt is sent and puts its contents in the request ahead of the prompt. A link to a file outside the working directory, or to one that does not exist, fails with `invalid_params` and `a file resource link must name a file in the session's directory: <uri>`. A link to a directory, or with another scheme, reaches the agent as the text `[Resource: <uri>]`. A link to a PDF attaches the file, as a [PDF mention](/docs/context/#mention-a-file-with) does. A linked PDF that would take the prompt past the 16 MiB or page limits below reaches the model as a note, and the turn still starts.
+In shared sessions such as `caudra serve`, other connections get a `user_message_chunk` with `messageId` and the same update metadata. Once a turn accepts a steer or queued prompt, the sender also gets this echo. Show the echoed text and images in conversation order, including edits that reached the queue first.
 
-A prompt takes text, images, embedded text resources, and PDFs. Caudra cannot pass any other embedded binary resource to the model. A prompt that carries one fails with `invalid_params` and `Caudra cannot pass a binary resource to the model: <MIME type>`, and no turn starts.
+Caudra can start a turn to report a finished background task, deliver a [message from another session](/docs/headless/#cross-session-messaging) unless [quiet](/docs/messaging/#quiet-messages), check a goal, run a hook, or resume interrupted work. These turns have no prompt response or `promptId`. Waiting prompts and steers take priority before an automatic turn starts. Prompts arriving during it wait for it to end.
 
-A PDF is a `resource` block whose `mimeType` is `application/pdf` and whose `blob` holds the file in base64. Caudra stores it in the media store and puts it in the request ahead of the prompt's text. A model that cannot read PDFs gets a note in its place with the file's name and page count. The PDFs in one prompt may total 16 MiB. A prompt over that fails with `invalid_params` and `this prompt's PDFs are too large to send`. The pages one request may carry depend on the model, as [`webfetch`](/docs/tools/#webfetch) describes, and fetched and attached PDFs share them. A prompt whose PDFs have more pages fails with `invalid_params` and `this prompt's PDFs have more pages than the model reads in one request`. Caudra counts a PDF's pages from the page objects in the file, or from its size when it cannot read them all, so the count can be higher than the real one.
+### Retry after a disconnect
 
-A client that opted into structured output sees a prompt's PDFs as one more `user_message_chunk` with empty text, under the prompt's `messageId`. Its `_meta.caudra.documents` lists each PDF with `url`, `filename`, `page_count`, and `stored`. `stored` holds the file's `sha256` and `bytes`, and the [media endpoints](/docs/serve/previews/) serve the file by that hash. The list holds the PDFs sent in the prompt and the ones its resource links and `@` mentions attached. A `session/load` replay sends the chunk after the prompt's text. During a turn, Caudra sends it once the turn has stored the PDFs, after the echo, to every structured client, the prompter's included. Other clients do not receive that chunk.
+If `_meta.caudra.features` lists `promptRetry`, resend `session/prompt` in the same session with the same `_meta.caudra.messageId` to avoid duplicate work.
 
-The cancellation rules below describe sessions started by ACP. Shared native sessions use their owner's [run-fenced cancellation](/docs/acp/session-controls/#shared-native-queues-and-boundaries). The busy-session rule, steering, and the [prompt queue](#prompt-queue-experimental) work the same way in every session, a session a TUI tab runs included.
+| Original prompt | Retry result |
+| --- | --- |
+| Queued or running | Both requests get the same answer without another queue entry. |
+| Among the latest 256 answers | The session returns the original result. |
+| Only in history | `stopReason: "end_turn"` without the original usage. |
 
-A second prompt to a busy session is refused with `invalid_request` (`-32600`), unless its turn was cancelled, or the prompt steers or waits in the [queue](#prompt-queue-experimental).
+### Attach files and PDFs
 
-`session/cancel` ends the running turn with stop reason `cancelled`, and the prompt is answered exactly once:
+`session/prompt` accepts text, images, embedded text resources, PDFs, and resource links.
 
-- Permission prompts and questions still open in the editor are withdrawn with `$/cancel_request` and count as denied.
-- Caudra waits up to 5 seconds for the agent to stop. If it has not stopped by then, calls still running are reported `failed` and the prompt is answered `cancelled` anyway.
-- A cancel that arrives before the turn starts, or while it is settling, still answers `cancelled`.
-- A prompt sent after `session/cancel`, before the cancelled prompt is answered, waits for that answer and then starts the next turn. Cancelling and prompting again at once is how editors such as Orca steer. Another `session/cancel` answers the waiting prompt `cancelled` too.
-- A `session/cancel` sent while the session is idle never cancels a prompt sent after it.
-- It ends autopilot and pauses the session's hooks. They stay paused until a client sends the hook control's `resume` action.
+| Content block | What the agent receives |
+| --- | --- |
+| `resource_link` with a `file://` URI that names a file in the session's working directory | File contents at send time before the prompt, like a TUI [@ mention](/docs/context/#mention-a-file-with). A PDF attaches as a document. Over-limit linked PDFs become notes and the turn still starts. |
+| Link to a directory or another URI scheme | `[Resource: <uri>]` as text |
+| `resource` with `mimeType` of `application/pdf` and base64 `blob` | PDF before the prompt text. Models without PDF support get a note with filename and page count. |
 
-`$/cancel_request` naming a running `session/prompt` does the same as `session/cancel`. Naming a request still queued behind a session that is starting or closing removes it, and it fails with `request_cancelled` (`-32800`). Any other request runs to completion.
+Invalid attachments prevent the turn from starting. `invalid_params` identifies the problem:
 
-Caudra advertises `agentCapabilities._meta.caudra.steering: true`. A prompt sent with `_meta.caudra.delivery: "steer"` while a turn runs joins that turn instead of being refused:
+| Condition | Message |
+| --- | --- |
+| Missing file or path outside the working directory | `a file resource link must name a file in the session's directory: <uri>` |
+| Other embedded binary resource | `Caudra cannot pass a binary resource to the model: <MIME type>` |
+| Embedded PDFs total over 16 MiB | `this prompt's PDFs are too large to send` |
+| PDFs exceed the model's [page limit](/docs/tools/#webfetch), shared with fetched PDFs. Estimates can exceed actual pages. | `this prompt's PDFs have more pages than the model reads in one request` |
 
-- The agent reads it at its next step, as a message typed into the TUI while a turn runs does. A steer joins the running turn only when the turn reaches another step before it ends, and only in the mode the turn runs in.
-- A steer the turn took is answered when that turn ends, with the same stop reason and `_meta.caudra.steeredInto` naming the turn's prompt id. When the turn is cancelled or fails, its steers end the same way.
-- A steer the turn ended without taking stays in the queue and becomes the next turn, ahead of every queued prompt, as in the TUI. It is answered when that turn ends, without `steeredInto`. A cancel drops only the steers its own connection sent and answers them `cancelled`. Steers from other connections stay queued, and so do steers left when a profile switch ends the turn.
-- A steer that a Plan choice queued, or that stopped the running work, is answered like a queued or interrupting prompt, without `steeredInto`.
-- `/compact` cannot steer, and a steer sent after a cancel is refused.
+Only [structured clients](/docs/acp/structured-output/) get an extra empty-text `user_message_chunk` under the same `messageId` for PDFs, including links and `@` mentions.
 
-A steer with no running turn is an ordinary prompt.
+- Live, every structured client including the sender gets it after the echo once the files are available. `session/load` replays it after the prompt text.
+- `_meta.caudra.documents` lists `url`, `filename`, `page_count`, and `stored` per PDF. Use `stored.sha256` with the [media endpoints](/docs/serve/previews/). `stored.bytes` gives the size.
 
-When several connections share a session, as in `caudra serve`, a prompt that starts a turn reaches the other connections as a `user_message_chunk` under its `messageId`. Caudra sends a steered or queued prompt the same way once a turn takes it in, and also sends it to the connection that sent it, so that connection can show the prompt at its place in the conversation. The echo carries the text and images the turn took, so an edit from any connection that reached the queue first shows in it.
+### Cancel and replace a turn
+
+In ACP-started sessions, `session/cancel` ends the running turn with stop reason `cancelled`. A prompt sent after the cancel, before the cancelled prompt is answered, waits for that answer and then starts the next turn. Editors such as Orca steer this way. Shared native sessions use [cancellation by run ID](/docs/acp/session-controls/#shared-native-queues-and-boundaries).
+
+- Caudra answers the prompt exactly once, also when the cancel arrives before the turn starts or while it settles. After 5 seconds it reports remaining calls as `failed` and answers even if the agent has not stopped.
+- Open permissions and questions count as denied. Dismiss them on `$/cancel_request`.
+- A second cancel cancels the waiting replacement too. An idle cancel leaves future prompts alone.
+- Cancellation stops autopilot and pauses hooks until a client sends the [hook control](/docs/acp/session-controls/#hook-controls) action `resume`.
+
+To cancel one request, name it in `$/cancel_request`:
+
+| Target | Effect |
+| --- | --- |
+| Running `session/prompt` | Same as `session/cancel` |
+| Queued prompt | Removes only that prompt and answers `cancelled` |
+| Active replay or request waiting for replay, session startup, or close | `request_cancelled` (`-32800`) |
+| [Change request text](/docs/acp/sessions/#change-request-text-experimental) | Stops generation |
+| Other requests | Run to completion |
+
+### Steer a running turn
+
+Caudra advertises `agentCapabilities._meta.caudra.steering: true`. A prompt sent with `_meta.caudra.delivery: "steer"` while a turn runs joins that turn instead of being refused, in every session, a session a TUI tab runs included.
+
+| Condition | Result |
+| --- | --- |
+| Another step in the same mode | The agent reads the steer at that step as in the TUI. At turn end the steer shares the stop reason or failure. `_meta.caudra.steeredInto` names the original prompt ID. |
+| Turn ends before reading it | The steer waits for its own turn ahead of queued prompts, even after a profile switch. Its answer omits `steeredInto`. |
+| Cancellation | Unread steers from the cancelling connection get `cancelled`. Other connections' steers stay queued. Steers sent after cancellation while the turn stops fail. |
+| Plan choice queues or stops work | Normal queued or interrupting prompt response without `steeredInto` |
+| No running turn | Ordinary prompt |
+
+`/compact` cannot steer. A second prompt to a busy session returns `invalid_request` (`-32600`) unless the turn was cancelled or the prompt steers, queues, or interrupts.
 
 ### Prompt queue (experimental)
 
-A prompt sent with `_meta.caudra.delivery: "queue"` while a turn runs waits in the session's queue for a turn of its own, as a prompt queued in the [TUI](/docs/queue/) does. With no running turn, it is an ordinary prompt. Each queued prompt is answered when its own turn ends. A prompt sent with `_meta.caudra.delivery: "interrupt"` stops the running turn and becomes the next turn, ahead of every queued prompt.
+Set `_meta.caudra.delivery` on `session/prompt` to choose when a busy session takes the prompt, as the [TUI queue](/docs/queue/) does, in every session, a session a TUI tab runs included. When a turn ends, Caudra picks the next turn in this order.
 
-- When a turn ends, the next turn takes a waiting interrupt first, then a steer the turn did not take, then the queued prompts in order. Each queued prompt runs as a turn of its own, or, with `batch` delivery, the queued prompts run together in one turn, as the TUI's Together mode does.
-- A turn that fails answers the prompts it took in with its error. Queued prompts keep waiting for the next turn.
-- `session/cancel` drops the prompts its connection queued behind the cancelled run and answers each one `cancelled`. Prompts other connections queued stay, as [Shared native queues and boundaries](/docs/acp/session-controls/#shared-native-queues-and-boundaries) describes. A cancel whose `_meta.caudra.runId` names a turn Caudra started on its own stops only that turn, and the queued prompts run next. A prompt sent after the cancel waits for the next turn. `session/close` answers every prompt `cancelled`, except in a session a TUI tab runs, where it only detaches the connection. `$/cancel_request` naming a queued prompt removes it and answers only that one `cancelled`.
-- A queued prompt stays in the queue when the connection that sent it closes, as when a browser tab reloads. Every connection still lists it, and it runs in its turn. This holds in a native session that an ACP host shares too.
-- `/compact` sent while a turn runs waits in the `compact` lane. Its prompt is answered when the compaction ends, as [Slash commands](/docs/acp/#slash-commands) describes. A compaction that fails answers it with an error.
-- Resending a queued prompt with the same [`_meta.caudra.messageId`](#prompts-cancellation-and-steering) waits for its answer without adding another queue entry.
+```mermaid
+flowchart TD
+  A[Turn ends] --> B{Interrupt waiting?}
+  B -->|Yes| C[Run interrupt]
+  B -->|No| D{Unread steer?}
+  D -->|Yes| E[Run steer]
+  D -->|No| F{Queued prompts?}
+  F -->|Yes| G[Run next prompt or batch]
+  F -->|No| H[No queued work]
+```
 
-When the session is in Plan mode while work started outside Plan still runs, such as a Build turn or a subagent, the TUI asks a person whether a new prompt waits for that work or stops it. A client that sets `clientCapabilities._meta["caudra/planChoice"]: true` in `initialize` makes that choice itself with `_meta.caudra.planChoice` on `session/prompt`:
+| Delivery | Behavior |
+| --- | --- |
+| `_meta.caudra.delivery: "queue"` | Wait for a turn. In an idle session this is an ordinary prompt. |
+| `_meta.caudra.delivery: "interrupt"` | Stop the current turn and run next, ahead of unread steers and queued prompts. |
+| `steer` | [Join the running turn](#steer-a-running-turn) if it takes another step in the same mode. |
 
-- `"queue"`: the prompt waits in the queue until the work started outside Plan and its reports finish, then runs in Plan, as **Queue in Plan** does.
-- `"stop"`: the prompt stops the running work and runs in its place, as `delivery: "interrupt"` does. As in the TUI, this stops the session's background tasks and shells too.
+Each queued prompt gets its answer at the end of its turn. With `separate` delivery, each queued prompt runs as a turn of its own, in order. With `batch`, they run together in one turn, as the TUI's `Together` mode does. Choose with `_caudra/queue/delivery`. `/compact` waits in the `compact` lane and returns the [compaction result](/docs/acp/#slash-commands) or error.
 
-In a session no TUI tab owns, a Plan prompt sent with `"stop"`, or one that starts after a stop failed, stops that work first. If the work does not stop, the prompt fails with `data.kind: "stopFailed"` and is not queued. Send it again to retry the stop. A prompt from such a client that needs the choice and lacks it fails with `invalid_request` and `data.kind: "planChoice"`, and nothing is queued. Ask the user, then send the prompt again with the choice. Any other value fails with `invalid_params`. Caudra ignores the field when the prompt needs no choice. A client that does not set the flag is never refused for it. Its Plan prompt that meets such work waits as with `queue`, whatever its `delivery`. So does one from a TUI tab linked to a `caudra serve` or headless session. Sessions that support the choice list `prompt/planChoice` in their features. A TUI tab linked to another Caudra process leaves it out, because the host may be an older build that drops the choice. On such a tab, a missing choice is never refused, and a prompt that carries one fails with `invalid_request`.
+| Event | Waiting prompts |
+| --- | --- |
+| Turn failure | Only prompts the turn took receive the error. The rest keep waiting. |
+| `session/cancel` | Drops the caller's queued prompts behind that run as `cancelled`. Other connections' prompts remain. Later prompts wait for the next turn. |
+| `_meta.caudra.runId` targets an automatic turn | Stops only the turn. Queued prompts run next. |
+| `session/close` | Answers all prompts `cancelled` except for TUI tabs, where it only detaches. |
+| Disconnect or browser reload | Entries remain listed and run in order, including in [shared native sessions](/docs/acp/session-controls/#shared-native-queues-and-boundaries). |
 
-To stop the work a prompt waits for, send `session/cancel` without `runId`, or `_caudra/queue/admission` with `interrupt` on the waiting entry. The cancel also withdraws your waiting prompts. The admission keeps the prompt and runs it next. After a switch back to Build, the session refuses that admission for a Plan prompt still waiting. Delete it and send it again to run it in Build, or let it run in Plan when the work ends. An edit keeps it in Plan, and a held Plan prompt cannot be sent on while the session is in Build: `_caudra/queue/send` refuses it with `planChoice`. A waiting prompt blocks rewind and revert like any queued prompt. Work in a runtime that failed or is unavailable can never finish, so it never holds a prompt.
+### Plan prompts while Build work runs (experimental)
 
-`_caudra/queue/list` takes `sessionId` and answers `{revision, delivery, items}`. The items come in the queue's own order, with the lanes mixed, so a client groups them by lane itself. Within a lane, the order is the order in which turns take the entries. Each item has `{id, messageId, lane, controller, summary, editing, mode, attachments}`:
+When Plan mode overlaps earlier work outside Plan, such as a Build turn or subagent, a client can offer the TUI's choice to wait or stop.
 
-- `messageId` is the id the prompt's message is saved under when it runs: the one its client named in `_meta.caudra.messageId`, or one Caudra picked. It can be `null`.
-- `lane` is `submitted`, `queue`, `steer`, `interrupt`, `held`, or `compact`. A `held` entry is a prompt the session saved in its queue when it closed, or one a person held in the TUI. It runs only once it is sent again.
-- `controller` is `{id, label}` for the client that queued the entry, or `null` for the owner itself.
-- `summary` is the prompt's text, and `editing` is `true` while the entry is open in the TUI's editor.
-- `mode` is `build` or `plan`, the mode the prompt runs in. It is `null` for a `/compact` entry and for a held prompt saved without a mode.
-- `attachments` is `{images, documents, commits, mentions}`, how many of each the prompt carries. A held prompt the session saved when it closed counts only its images.
+1. Set `clientCapabilities._meta["caudra/planChoice"]: true` in `initialize` and check for `prompt/planChoice` in session features.
+2. Ask the user and send `_meta.caudra.planChoice` on `session/prompt`.
 
-`delivery` is `separate` or `batch`. The methods below change an entry by its `id`. Each takes `sessionId` and the `expectedRevision` from the last listing.
+| Choice | Result |
+| --- | --- |
+| `"queue"` | The prompt waits in the queue until the work started outside Plan and its reports finish, then runs in Plan, as `Queue in Plan` does. Work in a runtime that failed or is unavailable never holds it. |
+| `"stop"` | Like `delivery: "interrupt"`, replaces the work and stops background tasks and shells too. |
+| Missing when required | `invalid_request` with `data.kind: "planChoice"`. Nothing queues. Ask and resend. |
+| Other value | `invalid_params`. When no choice is needed, Caudra ignores the field. |
+
+In a session no TUI tab owns, a Plan prompt sent with `"stop"`, or one that starts after a stop failed, stops that work first. If the work does not stop, the prompt fails with `data.kind: "stopFailed"` and is not queued. Send it again to retry the stop.
+
+- A client without the flag is never refused for a missing choice. Its Plan prompt that meets such work waits as with `"queue"`, whatever its `delivery`. So does one from a TUI tab linked to a `caudra serve` or headless session.
+- A TUI tab linked to another process omits `prompt/planChoice`. Omit the field there. Supplying it returns `invalid_request`.
+- To stop work, send `session/cancel` without `runId` to withdraw your prompts too, or `_caudra/queue/admission` with `interrupt` to keep the waiting entry and run it next.
+- After a switch back to Build, the session refuses that admission for a Plan prompt still waiting, and `_caudra/queue/send` refuses a held Plan prompt with `planChoice`. An edit keeps the prompt in Plan. Delete it and send it again to run it in Build, or let it run in Plan when the work ends.
+- A waiting prompt blocks rewind and revert like any queued prompt.
+
+### Read the prompt queue (experimental)
+
+`_caudra/queue/list` takes `sessionId` and returns `{revision, delivery, items}`, where `delivery` is `separate` or `batch`. The `items` come in the queue's own order with the lanes mixed, so group them by lane. Within a lane, the order is the order in which turns take the entries.
+
+| Item field | Value |
+| --- | --- |
+| `id` | Entry to read or change |
+| `messageId` | Saved message ID from `_meta.caudra.messageId` or Caudra. Can be `null`. |
+| `lane` | `submitted`, `queue`, `steer`, `interrupt`, `held`, or `compact`. A `held` entry, saved when the session closed or held by a person in the TUI, runs only once it is sent again. |
+| `controller` | `{id, label}` of the submitting connection or `null` for the owner |
+| `summary`, `editing` | Prompt text and whether the TUI editor has it open |
+| `mode` | `build` or `plan` at execution, `null` for `/compact` or held prompts saved without a mode |
+| `attachments` | Counts `{images, documents, commits, mentions}`. Held prompts saved on close count only images. |
+
+To fill an editor, send `_caudra/queue/get` with `sessionId` and `id` without `expectedRevision`. Read-only `{prompt}` contains complete `session/prompt` blocks including images and documents, or `null` if gone.
+
+`_caudra/queue/changed` carries `sessionId` and the listing fields:
+
+- [Structured clients](/docs/acp/structured-output/) attached to the session get each new revision once in increasing order, including TUI edits, cancellations, and turns taking entries.
+- Other clients get updates only for changes by connections or turns taking or dropping waiting prompts.
+
+### Edit the prompt queue (experimental)
+
+Send `sessionId` and the latest listing's `revision` as `expectedRevision` for every change. An unopened session returns `-32002`.
 
 | Method | Other params | What changes |
 | --- | --- | --- |
-| `_caudra/queue/edit` | `id`, `prompt`, optional `replaceAttachments` | Replaces the prompt's text and keeps its place, lane, mode, message id, and controller. The new text is read as `session/prompt` reads it, so the entry loses any command context it had unless the new text runs a command again. Without `replaceAttachments: true`, the images and documents in `prompt` replace the entry's, and a `prompt` with neither keeps the entry's. With it, the entry has exactly the images and documents in `prompt`. Either way, the entry keeps each commit and mention whose text is still in the new text. In a session another Caudra process hosts, the edit replaces the whole content, as with `replaceAttachments: true`, and keeps no commits |
+| `_caudra/queue/edit` | `id`, `prompt`, optional `replaceAttachments` | Replaces text while keeping position, lane, mode, message ID, and controller. |
 | `_caudra/queue/remove` | `id` | Removes one entry and answers its `session/prompt` `cancelled` |
 | `_caudra/queue/move` | `id`, `up` | Moves one entry up or down |
 | `_caudra/queue/place` | `id`, `before` | Puts the entry right before the entry `before` names. With `before: null`, it goes to the end of its lane, ahead of the next waiting `/compact` |
-| `_caudra/queue/admission` | `id`, `admission: "queue" \| "steer" \| "interrupt"` | Changes how the entry is admitted. `interrupt` stops the running turn and runs the entry next, as Replace does in the TUI |
-| `_caudra/queue/send` | `id` | Sends a held entry on, as Send now does in the TUI. It waits in the `queue` lane, or starts a turn when the session is idle |
+| `_caudra/queue/admission` | `id`, `admission: "queue" \| "steer" \| "interrupt"` | Changes how the entry is admitted. `interrupt` stops the running turn and runs the entry next, as `Replace` does in the TUI |
+| `_caudra/queue/send` | `id` | Sends a held entry on, as `Send now` does in the TUI. It waits in the `queue` lane, or starts a turn when the session is idle |
 | `_caudra/queue/delivery` | `delivery: "separate" \| "batch"` | Chooses separate turns or a batch for the next turn |
 
-`_caudra/queue/place` moves an entry only within its own lane. `before` must name an entry of the same lane, and the move may not pass a waiting `/compact`. Only `queue` and `steer` entries have an order a client changes, so placing a `held`, `interrupt`, or `compact` entry, or placing an entry before a held one, is refused with `otherLane`. Placing an entry where it already is answers `notApplied` without a `reason` and leaves the revision as it was.
+Editing follows `session/prompt` rules. Repeat a command to keep its context.
 
-`_caudra/queue/admission` with `interrupt` takes the entry out of the queue and puts it in the running turn's place, with a new `id`. The session checks first whether it can, so a refusal such as `closed`, `planChoice`, or `busy` leaves the entry where it waits and the running turn going. If the session refuses only after it took the entry, the entry goes back under its `id`, and the answer says why. It returns to the place it left, behind the entries that waited ahead of it and still wait, so it stays ahead of every `/compact` that waited behind it. When the session has stopped taking prompts, it goes into the `held` lane instead.
+- By default supplied images and documents replace existing ones. Supplying neither keeps both. `replaceAttachments: true` uses exactly the supplied set.
+- Commits and mentions remain if their text remains. Another process hosting the session replaces all content and keeps no commits.
+- Place only `queue` or `steer` entries within the same lane, without passing `/compact`. Placing a held, interrupt, or compact entry or targeting a held entry returns `otherLane`. An unchanged position returns `notApplied` without a reason or revision change.
+- `interrupt` admission assigns a new `id`. Early refusal (`closed`, `planChoice`, or `busy`) leaves the entry and running turn unchanged. Later refusal explains why and restores the original ID behind surviving predecessors and ahead of later compactions. If the session stopped accepting prompts, the entry becomes `held`.
 
-`_caudra/queue/get` takes `sessionId` and `id` and answers `{prompt}`, the entry's whole content as the content blocks `session/prompt` takes, images and documents included. Use it to fill an editor before an edit. `prompt` is `null` once the entry no longer waits. It changes nothing and takes no `expectedRevision`.
+Owners with limited controls, including remote hosts, omit `queue/place`, `queue/send`, `queue/content`, and `queue/replace`. Their `_caudra/queue/place`, `_caudra/queue/send`, and `_caudra/queue/get` return unsupported-control errors. An `interrupt` admission can also fail.
 
-A change answers `{outcome, queue}` with the listing as it stands after the change. `outcome.status` is `applied`, `notApplied`, or `stale`:
+Changes return `{outcome, queue}` with the updated listing.
 
-- `stale` means `expectedRevision` is not the queue's revision. The answer includes `expectedRevision` and `actualRevision` and changes nothing. Reload the listing instead of retrying an old revision.
-- `notApplied` means the session refused the change, and `reason` says why. Without `reason`, the change found nothing to do.
+| `outcome.status` | Meaning |
+| --- | --- |
+| `applied` | The change took effect. |
+| `stale` | `expectedRevision` differs from `actualRevision`. Both are included. Nothing changed. Reload instead of retrying the old revision. |
+| `notApplied` | `reason` explains refusal. Without one there was nothing to change. |
 
 | `reason` | Meaning |
 | --- | --- |
@@ -107,15 +201,17 @@ A change answers `{outcome, queue}` with the listing as it stands after the chan
 | `closed` | The session takes no more prompts |
 | `busy` | The session is already stopping a run |
 
-A session this connection does not have open fails with `-32002`. After every change to the queue's revision, every connection attached to the session with [structured output](/docs/acp/structured-output/) gets `_caudra/queue/changed` with `sessionId` and the listing's fields, once per revision, and never one at a revision older than one it already got. That includes a turn taking an entry, a cancel dropping one, and every change a person makes in the TUI. A connection without structured output gets it only when a connection changes the queue, or a turn takes or drops a prompt that waited.
-
-A session whose owner cannot place, send on, or read the whole of a queued prompt, such as one another Caudra process hosts, leaves `queue/place`, `queue/send`, `queue/content`, and `queue/replace` out of its features. There, `_caudra/queue/place`, `_caudra/queue/send`, and `_caudra/queue/get` fail with an unsupported-control error, and an `interrupt` admission can fail too.
-
 ## Turn updates
 
-- **Message ids.** Every message and thought chunk carries a `messageId`, and so does every prompt chunk a load replays. A message keeps its id when the session is loaded later. Each run of thinking in a message gets `<message id>:thought:<n>`.
-- **Tool calls.** Every tool call names its tool in `_meta.caudra.toolName`. A shell call's `rawOutput` is `{stdout, stderr, exitCode}`, beside the output as text. A write that replaces a file sends a diff of the whole old and new file. A call still running when its turn ends or is cancelled is reported `failed` with the text `Cancelled` before the prompt is answered.
-- **Plans.** The agent's todo list is sent as a `plan` update. While the model writes a `todo_write` call, the plan grows by one entry each time an item is finished, and the stored list replaces it when the call completes. If the call fails, or its turn ends before the call runs, the client gets the last list a call stored, or an empty plan if no call in this process has stored one. Cancelled items are left out of the plan.
-- **Usage.** A `usage_update` follows every model response, and every load, resume, or fork. It carries the context gauge and the session's spend so far, including side calls such as titles and compaction. After a load, the gauge is estimated from the stored conversation. The prompt response repeats the turn's usage in `usage` and in `_meta`.
-- **Compaction and retries.** An editor that advertises `session.compaction` sees a `compaction_update` when compaction starts and when it completes, fails, or is cancelled. An editor that advertises `session.notices` gets a warning `notice` each time a provider request is retried. Other editors get neither. A loaded session does not replay past compactions.
-- **Stop reasons.** A provider refusal or content filter ends the prompt with stop reason `refusal`.
+`session/update` streams conversation and tool progress before the prompt response.
+
+| Update | Client behavior |
+| --- | --- |
+| Messages and thoughts | Use `messageId` across reloads, including replayed prompt chunks. Each thinking run has `<message id>:thought:<n>`. |
+| Tool calls | Read `_meta.caudra.toolName`. Shell calls include text and `rawOutput` with `{stdout, stderr, exitCode}`. A write that replaces a file sends a diff of the whole old and new file. Calls still running at turn end or cancellation report `failed` with `Cancelled` before the response. |
+| `plan` | The agent's todo list. While the model writes a `todo_write` call, the plan grows by one entry each time an item is finished, and the saved list replaces it when the call completes. Failure or turn end before execution restores the last list saved in this process, or an empty plan. Cancelled items stay out. |
+| `usage_update` | After each model response, load, resume, or fork, show context and cumulative session spend including titles and compaction. Load estimates context from saved history. Prompt responses repeat turn totals in `usage` and `_meta`. |
+| `compaction_update` | Advertise `session.compaction` for start, completion, failure, and cancellation. Load skips past compactions. |
+| Warning `notice` | Advertise `session.notices` for each provider retry. |
+
+A provider refusal or content filter ends the prompt with stop reason `refusal`.
