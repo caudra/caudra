@@ -133,3 +133,20 @@
 (new_expression
   constructor: (member_expression
     property: (property_identifier) @name)) @reference.call
+
+(extends_clause
+  value: [
+    (identifier) @name
+    (member_expression property: (property_identifier) @name)
+  ] @reference.extends)
+
+; ---- mentions ----
+; Names the file imports, constructs or spells as a type: the evidence that a member call on an
+; untyped receiver may reach a method of that type.
+
+(import_specifier name: (identifier) @mention)
+(import_specifier alias: (identifier) @mention)
+(import_clause (identifier) @mention)
+(namespace_import (identifier) @mention)
+(new_expression constructor: (identifier) @mention)
+(type_identifier) @mention

@@ -242,6 +242,227 @@ const SELF_VALUE: &str = "self";
 /// Path roots that name a module of this crate rather than a type.
 const RUST_MODULE_ROOTS: &[&str] = &["crate", "self", "super"];
 const RUST_EXTENSION: &str = ".rs";
+/// Python methods of `str`, `list`, `dict`, `set` and file objects. Sorted by byte.
+const PYTHON_BUILTIN_METHODS: &[&str] = &[
+    "add",
+    "append",
+    "clear",
+    "close",
+    "copy",
+    "count",
+    "decode",
+    "discard",
+    "encode",
+    "endswith",
+    "extend",
+    "find",
+    "format",
+    "get",
+    "index",
+    "insert",
+    "items",
+    "join",
+    "keys",
+    "lower",
+    "lstrip",
+    "partition",
+    "pop",
+    "popitem",
+    "read",
+    "readline",
+    "readlines",
+    "remove",
+    "replace",
+    "reverse",
+    "rsplit",
+    "rstrip",
+    "setdefault",
+    "sort",
+    "split",
+    "splitlines",
+    "startswith",
+    "strip",
+    "union",
+    "update",
+    "upper",
+    "values",
+    "write",
+];
+/// Python's builtin functions. A bare call by one of these names reaches the builtin unless the
+/// calling file defines the name itself. Sorted by byte.
+const PYTHON_BUILTIN_FUNCTIONS: &[&str] = &[
+    "abs",
+    "all",
+    "any",
+    "bool",
+    "callable",
+    "dict",
+    "enumerate",
+    "filter",
+    "float",
+    "format",
+    "getattr",
+    "hasattr",
+    "hash",
+    "id",
+    "int",
+    "isinstance",
+    "issubclass",
+    "iter",
+    "len",
+    "list",
+    "map",
+    "max",
+    "min",
+    "next",
+    "open",
+    "print",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "setattr",
+    "sorted",
+    "str",
+    "sum",
+    "super",
+    "tuple",
+    "type",
+    "vars",
+    "zip",
+];
+/// JavaScript globals a member call names as its receiver: `Promise.resolve()`, `console.log()`.
+/// Sorted by byte.
+const JAVASCRIPT_GLOBAL_RECEIVERS: &[&str] = &[
+    "Array",
+    "Atomics",
+    "BigInt",
+    "Date",
+    "Intl",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "Set",
+    "String",
+    "Symbol",
+    "WeakMap",
+    "WeakSet",
+    "console",
+    "document",
+    "globalThis",
+    "navigator",
+    "process",
+    "window",
+];
+/// Methods of JavaScript's `Array`, `Map`, `Set`, `Promise`, `String`, `Number` and `Function`.
+/// Sorted by byte.
+const JAVASCRIPT_BUILTIN_METHODS: &[&str] = &[
+    "add",
+    "apply",
+    "at",
+    "bind",
+    "call",
+    "catch",
+    "charAt",
+    "concat",
+    "delete",
+    "endsWith",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "finally",
+    "find",
+    "findIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "get",
+    "has",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "map",
+    "match",
+    "padEnd",
+    "padStart",
+    "pop",
+    "push",
+    "reduce",
+    "replace",
+    "replaceAll",
+    "reverse",
+    "set",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "split",
+    "startsWith",
+    "substring",
+    "test",
+    "then",
+    "toFixed",
+    "toLowerCase",
+    "toString",
+    "toUpperCase",
+    "trim",
+    "trimEnd",
+    "trimStart",
+    "unshift",
+    "values",
+];
+/// Shortest owner a receiver's spelling may name. `a.save()` says nothing about a type `A`.
+const MIN_RECEIVER_OWNER_LENGTH: usize = 3;
+/// Shortest receiver that names a type by a part of its name: `chatVariables` for
+/// `ChatVariablesCollection`, where `nodes` for `Node` would be a guess.
+const MIN_RECEIVER_PART_LENGTH: usize = 6;
+/// The prefix an interface name carries in TypeScript code: `IArrangement`.
+const INTERFACE_PREFIX: char = 'I';
+/// File stems that stand for their directory: a module named by its folder.
+const DIRECTORY_MODULE_STEMS: &[&str] = &["index", "__init__", "mod"];
+
+/// Member-call rules for a dynamically typed language, where the receiver's type is never in the
+/// syntax and the evidence for a binding has to come from what the calling file spells.
+struct MemberRules {
+    /// Receivers that name the current object, whose methods are the caller's own type's.
+    self_receivers: &'static [&'static str],
+    /// Method names the language's own types define, declined without evidence.
+    builtin_methods: &'static [&'static str],
+    /// Bare-call names that reach the language's builtins unless the calling file defines them.
+    builtin_functions: &'static [&'static str],
+    /// Receivers that name the language's own objects, whose methods the tree never defines.
+    global_receivers: &'static [&'static str],
+}
+
+impl MemberRules {
+    const fn of(language: Language) -> Option<&'static Self> {
+        match language {
+            Language::Python => Some(&Self {
+                self_receivers: &["cls", "self"],
+                builtin_methods: PYTHON_BUILTIN_METHODS,
+                builtin_functions: PYTHON_BUILTIN_FUNCTIONS,
+                global_receivers: &[],
+            }),
+            Language::TypeScript | Language::Tsx | Language::JavaScript => Some(&Self {
+                self_receivers: &["this"],
+                builtin_methods: JAVASCRIPT_BUILTIN_METHODS,
+                builtin_functions: &[],
+                global_receivers: JAVASCRIPT_GLOBAL_RECEIVERS,
+            }),
+            _ => None,
+        }
+    }
+}
 
 /// One reference that produced an edge, for the refs surfaces to cite.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -559,6 +780,54 @@ impl RustScope {
     }
 }
 
+/// For every type an inheritance clause names, the types whose clause names it, each with the file
+/// that defines it: a name alone would hand the edges to every same-named type in the tree.
+struct Subtypes(HashMap<String, Vec<(String, FileId)>>);
+
+impl Subtypes {
+    fn build(facts: &Facts) -> Self {
+        let mut by_supertype: HashMap<String, Vec<(String, FileId)>> = HashMap::new();
+        for reference in facts
+            .references
+            .iter()
+            .filter(|reference| reference.kind == ReferenceKind::Extends)
+        {
+            let Some(subtype) = reference
+                .enclosing
+                .and_then(|node| facts.definition(node))
+                .filter(|definition| {
+                    matches!(definition.kind, SymbolKind::Class | SymbolKind::Interface)
+                })
+            else {
+                continue;
+            };
+            by_supertype
+                .entry(reference.name.clone())
+                .or_default()
+                .push((subtype.name.clone(), subtype.file));
+        }
+        for subtypes in by_supertype.values_mut() {
+            subtypes.sort_unstable();
+            subtypes.dedup();
+        }
+        Self(by_supertype)
+    }
+
+    /// Every type below `owner`, through any number of inheritance clauses, as its name and file.
+    fn below(&self, owner: &str) -> HashSet<(&str, FileId)> {
+        let mut below = HashSet::new();
+        let mut pending = vec![owner];
+        while let Some(supertype) = pending.pop() {
+            for (subtype, file) in self.0.get(supertype).into_iter().flatten() {
+                if subtype != owner && below.insert((subtype.as_str(), *file)) {
+                    pending.push(subtype);
+                }
+            }
+        }
+        below
+    }
+}
+
 /// What resolution decided for one reference.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Resolution {
@@ -593,6 +862,7 @@ pub struct ReferenceMatch {
 pub struct Resolver {
     names: NameIndex,
     rust: RustScope,
+    subtypes: Subtypes,
 }
 
 impl Resolver {
@@ -601,6 +871,7 @@ impl Resolver {
         Self {
             names: NameIndex::build(facts),
             rust: RustScope::build(facts, None),
+            subtypes: Subtypes::build(facts),
         }
     }
 
@@ -613,6 +884,7 @@ impl Resolver {
         Self {
             names: NameIndex::build(facts),
             rust: RustScope::build(facts, Some(&tree.rust)),
+            subtypes: Subtypes::build(facts),
         }
     }
 
@@ -622,7 +894,7 @@ impl Resolver {
     /// with the call form its syntax gave it, so a type read as a bare name binds like a bare call.
     #[must_use]
     pub fn resolve_reference(&self, facts: &Facts, reference: &Reference) -> Resolution {
-        select(facts, &self.names, &self.rust, reference)
+        select(facts, self, reference)
     }
 
     /// Every reference that resolves to `target`, of any kind, in [`Facts::references`] order.
@@ -783,13 +1055,14 @@ const fn bare_call_never_reaches_a_method(language: Language) -> bool {
 ///
 /// If nothing matches at any tier the edge is dropped: no phantom node is ever invented for a name
 /// the tree does not define.
-fn select(facts: &Facts, index: &NameIndex, rust: &RustScope, reference: &Reference) -> Resolution {
+fn select(facts: &Facts, resolver: &Resolver, reference: &Reference) -> Resolution {
     let Some(referring_file) = facts.file(reference.file) else {
         return Resolution::Unresolved;
     };
     // Same-language only. A YAML key and a Go function that share a spelling are not the same
     // symbol, and joining them manufactures an edge out of a coincidence.
-    let compatible: Vec<&Definition> = index
+    let compatible: Vec<&Definition> = resolver
+        .names
         .candidates(&reference.name)
         .iter()
         .filter_map(|&node| facts.definition(node))
@@ -804,7 +1077,33 @@ fn select(facts: &Facts, index: &NameIndex, rust: &RustScope, reference: &Refere
     }
 
     if referring_file.language == Language::Rust {
-        return select_rust(facts, rust, reference, referring_file, compatible);
+        return select_rust(facts, &resolver.rust, reference, referring_file, compatible);
+    }
+    if let Some(rules) = MemberRules::of(referring_file.language) {
+        match reference.call_form {
+            CallForm::Member => {
+                return select_dynamic_member(
+                    facts,
+                    rules,
+                    &resolver.subtypes,
+                    reference,
+                    referring_file,
+                    &compatible,
+                );
+            }
+            CallForm::Bare
+                if rules
+                    .builtin_functions
+                    .binary_search(&reference.name.as_str())
+                    .is_ok()
+                    && !compatible
+                        .iter()
+                        .any(|definition| definition.file == reference.file) =>
+            {
+                return Resolution::Declined;
+            }
+            _ => {}
+        }
     }
 
     let compatible = if reference.call_form == CallForm::Bare
@@ -818,7 +1117,7 @@ fn select(facts: &Facts, index: &NameIndex, rust: &RustScope, reference: &Refere
     } else {
         compatible
     };
-    if let Some(precise) = select_precise(facts, index, &compatible, reference) {
+    if let Some(precise) = select_precise(facts, &resolver.names, &compatible, reference) {
         return bound(ResolutionTier::Precise, &precise, true);
     }
     ladder(facts, reference, referring_file, &compatible, true)
@@ -942,6 +1241,168 @@ fn select_rust_member(
         return Resolution::Declined;
     }
     ladder(facts, reference, referring_file, &methods, false)
+}
+
+/// A member call in Python or the JavaScript family: `value.name()`.
+///
+/// `self.name()` and `this.name()` name the caller's own type: its method in the caller's file, or
+/// in any file when that file has none, and every override in a type below it. Otherwise a
+/// candidate needs evidence in the calling file: a receiver spelled for its owner (`store.save()`
+/// for `Store`), a receiver naming the imported module of a function without an owner, or, unless
+/// the language's own types define the name, its owner imported, constructed or spelled as a type
+/// there, or the candidate defined in the same file. A call with evidence binds at full weight.
+/// Without it, a name the language's own types define is declined, and any other name binds by
+/// name alone: listed, but carrying no rank. A type's data attribute is never a call target, and a
+/// global such as `Promise` or `console` reaches the tree only when the file imports it.
+fn select_dynamic_member(
+    facts: &Facts,
+    rules: &MemberRules,
+    subtypes: &Subtypes,
+    reference: &Reference,
+    referring_file: &SourceFile,
+    compatible: &[&Definition],
+) -> Resolution {
+    let compatible: Vec<&Definition> = compatible
+        .iter()
+        .copied()
+        .filter(|definition| !is_attribute(definition))
+        .collect();
+    if compatible.is_empty() {
+        return Resolution::Declined;
+    }
+    let receiver = reference.receiver.as_deref();
+    let on_self = receiver.is_some_and(|receiver| rules.self_receivers.contains(&receiver));
+    if on_self
+        && let Some(caller) = reference
+            .enclosing
+            .and_then(|caller| facts.definition(caller))
+        && let Some(owner) = caller.owner.as_deref()
+    {
+        let own = owned_by(&compatible, owner);
+        let in_caller_file: Vec<&Definition> = own
+            .iter()
+            .copied()
+            .filter(|definition| definition.file == caller.file)
+            .collect();
+        let mut targets = if in_caller_file.is_empty() {
+            own
+        } else {
+            in_caller_file
+        };
+        let below = subtypes.below(owner);
+        targets.extend(compatible.iter().copied().filter(|definition| {
+            definition
+                .owner
+                .as_deref()
+                .is_some_and(|owner| below.contains(&(owner, definition.file)))
+        }));
+        if !targets.is_empty() {
+            targets.sort_unstable_by_key(|definition| definition.node);
+            targets.dedup_by_key(|definition| definition.node);
+            return bound(ResolutionTier::Precise, &targets, true);
+        }
+    }
+    if receiver.is_some_and(|receiver| {
+        rules.global_receivers.binary_search(&receiver).is_ok()
+            && !referring_file.mentions(receiver)
+    }) {
+        return Resolution::Declined;
+    }
+    let builtin = rules
+        .builtin_methods
+        .binary_search(&reference.name.as_str())
+        .is_ok();
+    let evidenced: Vec<&Definition> = compatible
+        .iter()
+        .copied()
+        .filter(|definition| {
+            let in_view = definition.file == reference.file
+                || definition
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| referring_file.mentions(owner));
+            let spelled = receiver.is_some_and(|receiver| match definition.owner.as_deref() {
+                Some(owner) => receiver_names(receiver, owner, in_view),
+                None => {
+                    referring_file.mentions(receiver)
+                        && facts
+                            .file(definition.file)
+                            .is_some_and(|file| module_names(&file.path, receiver))
+                }
+            });
+            spelled || !builtin && in_view
+        })
+        .collect();
+    if !evidenced.is_empty() {
+        return ladder(facts, reference, referring_file, &evidenced, true);
+    }
+    if on_self {
+        return ladder(facts, reference, referring_file, &compatible, true);
+    }
+    if builtin {
+        return Resolution::Declined;
+    }
+    ladder(facts, reference, referring_file, &compatible, false)
+}
+
+/// A value a type holds rather than a function it defines: a Python class attribute or a field.
+fn is_attribute(definition: &Definition) -> bool {
+    definition.owner.is_some()
+        && matches!(definition.kind, SymbolKind::Constant | SymbolKind::Field)
+}
+
+/// Whether a receiver is spelled for a type: `store`, `_store` and `userStore` for `Store`, and a
+/// long receiver that is part of the type's name, such as `chatVariables` for
+/// `ChatVariablesCollection`.
+///
+/// A one-word part such as `adapter` or `client` is part of too many names to say which, so it
+/// counts only for a type the calling file names or defines (`owner_in_view`). Only the receiver
+/// drops its underscores, so a private `_Threading` never answers `threading`.
+fn receiver_names(receiver: &str, owner: &str, owner_in_view: bool) -> bool {
+    let folded: String = receiver
+        .chars()
+        .filter(|character| *character != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    let unprefixed = owner
+        .strip_prefix(INTERFACE_PREFIX)
+        .filter(|rest| rest.starts_with(char::is_uppercase))
+        .unwrap_or(owner);
+    let named_in_part = folded.len() >= MIN_RECEIVER_PART_LENGTH
+        && !owner.starts_with('_')
+        && (owner_in_view || words(receiver) > 1)
+        && unprefixed.to_lowercase().contains(&folded);
+    let owner = owner.to_lowercase();
+    named_in_part || owner.len() >= MIN_RECEIVER_OWNER_LENGTH && folded.ends_with(&owner)
+}
+
+/// The words in a camel-case or snake-case identifier: three in `_mcpToolCache` and `tool_call_id`.
+fn words(identifier: &str) -> usize {
+    let mut previous = '_';
+    identifier
+        .chars()
+        .filter(|&character| {
+            let starts = character != '_'
+                && (previous == '_' || character.is_uppercase() && previous.is_lowercase());
+            previous = character;
+            starts
+        })
+        .count()
+}
+
+/// Whether a receiver names the module a path defines: its file stem, or its directory when the
+/// stem stands for the directory (`index.ts`, `__init__.py`).
+fn module_names(path: &str, receiver: &str) -> bool {
+    let mut segments = path.rsplit('/');
+    let stem = segments
+        .next()
+        .and_then(|name| name.split('.').next())
+        .unwrap_or_default();
+    if DIRECTORY_MODULE_STEMS.contains(&stem) {
+        segments.next() == Some(receiver)
+    } else {
+        stem == receiver
+    }
 }
 
 fn methods<'facts>(candidates: &[&'facts Definition]) -> Vec<&'facts Definition> {
@@ -1413,12 +1874,353 @@ mod tests {
         }
     }
 
+    #[test_case(RUST_BUILTIN_METHODS ; "rust methods")]
+    #[test_case(PYTHON_BUILTIN_METHODS ; "python methods")]
+    #[test_case(PYTHON_BUILTIN_FUNCTIONS ; "python functions")]
+    #[test_case(JAVASCRIPT_BUILTIN_METHODS ; "javascript methods")]
+    #[test_case(JAVASCRIPT_GLOBAL_RECEIVERS ; "javascript globals")]
+    fn a_builtin_table_is_sorted_for_binary_search(table: &[&str]) {
+        assert!(table.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Binding {
+        Proven,
+        NameOnly,
+        Absent,
+    }
+
+    /// How `caller` binds every definition named `name`, by the path that defines it.
+    fn bindings_by_path<'facts>(
+        facts: &'facts Facts,
+        graph: &Graph,
+        caller: &str,
+        name: &str,
+    ) -> Vec<(&'facts str, Binding)> {
+        let caller = node(facts, caller);
+        let mut bindings: Vec<(&str, Binding)> = facts
+            .definitions
+            .iter()
+            .filter(|definition| definition.name == name)
+            .filter_map(|definition| {
+                let path = facts.file(definition.file)?.path.as_str();
+                Some((path, binding(graph, caller, definition.node)))
+            })
+            .collect();
+        bindings.sort_unstable_by_key(|(path, _)| *path);
+        bindings
+    }
+
+    fn binding(graph: &Graph, caller: NodeId, target: NodeId) -> Binding {
+        match (
+            has_edge(graph, caller, target),
+            graph.name_only(caller, target),
+        ) {
+            (false, _) => Binding::Absent,
+            (true, true) => Binding::NameOnly,
+            (true, false) => Binding::Proven,
+        }
+    }
+
+    const STORE_TS: (&str, &str) = ("src/store.ts", "export class Store { save() {} push() {} }");
+    const CACHE_TS: (&str, &str) = ("lib/cache.ts", "export class Cache { save() {} }");
+
+    #[test_case(
+        "import { Store } from './store';\nfunction run(s) { s.save(); }", "Store", "save", Binding::Proven
+        ; "an imported owner"
+    )]
+    #[test_case(
+        "import { Store } from './store';\nfunction run(s) { s.save(); }", "Cache", "save", Binding::Absent
+        ; "an owner the file never names"
+    )]
+    #[test_case(
+        "function run(store) { store.save(); }", "Store", "save", Binding::Proven
+        ; "a receiver spelled for the owner"
+    )]
+    #[test_case(
+        "function run(s: Store) { s.save(); }", "Store", "save", Binding::Proven
+        ; "an owner spelled as a type"
+    )]
+    #[test_case(
+        "function run(x) { x.save(); }", "Store", "save", Binding::NameOnly
+        ; "a receiver nothing names"
+    )]
+    #[test_case(
+        "function run(items) { items.push(); }", "Store", "push", Binding::Absent
+        ; "an array method on a receiver nothing names"
+    )]
+    fn a_typescript_member_call_binds_on_the_evidence_its_file_holds(
+        caller_source: &str,
+        owner: &str,
+        name: &str,
+        expected: Binding,
+    ) {
+        let (facts, graph) = graph_of(&[STORE_TS, CACHE_TS, ("src/app.ts", caller_source)]);
+        let run = node(&facts, "run");
+        assert_eq!(binding(&graph, run, owned(&facts, owner, name)), expected);
+    }
+
+    #[test_case("src/a.ts", "class Store { save() {} flush() { this.save(); } }" ; "this in typescript")]
+    #[test_case("a.py", "class Store:\n    def save(self):\n        pass\n    def flush(self):\n        self.save()\n" ; "self in python")]
+    fn a_call_on_the_current_object_binds_its_own_types_method(path: &str, source: &str) {
+        let (facts, graph) = graph_of(&[
+            (path, source),
+            CACHE_TS,
+            (
+                "lib/cache.py",
+                "class Cache:\n    def save(self):\n        pass\n",
+            ),
+        ]);
+        let flush = node(&facts, "flush");
+        assert_eq!(
+            binding(&graph, flush, owned(&facts, "Store", "save")),
+            Binding::Proven
+        );
+        assert_eq!(
+            binding(&graph, flush, owned(&facts, "Cache", "save")),
+            Binding::Absent
+        );
+    }
+
+    #[test_case(
+        "base.py",
+        "class Base:\n    def save(self):\n        pass\n    def flush(self):\n        self.save()\n",
+        "child.py",
+        "from base import Base\nclass Mid(Base):\n    pass\nclass Leaf(Mid):\n    def save(self):\n        pass\n"
+        ; "python"
+    )]
+    #[test_case(
+        "src/base.ts",
+        "export class Base { save() {} flush() { this.save(); } }",
+        "src/child.ts",
+        "import { Base } from './base';\nclass Mid extends Base {}\nclass Leaf extends Mid { save() {} }"
+        ; "typescript"
+    )]
+    fn a_call_on_the_current_object_reaches_every_override_below_its_type(
+        base_path: &str,
+        base: &str,
+        child_path: &str,
+        child: &str,
+    ) {
+        let (facts, graph) = graph_of(&[(base_path, base), (child_path, child)]);
+        let flush = node(&facts, "flush");
+        for owner in ["Base", "Leaf"] {
+            assert_eq!(
+                binding(&graph, flush, owned(&facts, owner, "save")),
+                Binding::Proven,
+                "{owner}"
+            );
+        }
+    }
+
     #[test]
-    fn the_builtin_method_table_is_sorted_for_binary_search() {
-        assert!(
-            RUST_BUILTIN_METHODS
-                .windows(2)
-                .all(|pair| pair[0] < pair[1])
+    fn an_override_belongs_to_the_subtype_its_file_defines_not_to_its_namesakes() {
+        let (facts, graph) = graph_of(&[
+            (
+                "app/base.py",
+                "class Base:\n    def flush(self):\n        self.save()\n",
+            ),
+            (
+                "app/runner.py",
+                "from app.base import Base\nclass Runner(Base):\n    def save(self):\n        pass\n",
+            ),
+            (
+                "tests/test_other.py",
+                "class Runner:\n    def save(self):\n        pass\n",
+            ),
+        ]);
+        assert_eq!(
+            bindings_by_path(&facts, &graph, "flush", "save"),
+            [
+                ("app/runner.py", Binding::Proven),
+                ("tests/test_other.py", Binding::Absent)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_on_the_current_object_keeps_to_its_own_file_when_that_file_defines_the_method() {
+        let (facts, graph) = graph_of(&[
+            (
+                "src/a.ts",
+                "class Store { save() {} flush() { this.save(); } }",
+            ),
+            ("lib/b.ts", "class Store { save() {} }"),
+        ]);
+        assert_eq!(
+            bindings_by_path(&facts, &graph, "flush", "save"),
+            [("lib/b.ts", Binding::Absent), ("src/a.ts", Binding::Proven)]
+        );
+    }
+
+    #[test_case("import { Labels } from './labels';\nfunction run(m) { m.get(); }", Binding::Absent ; "an owner the file only mentions")]
+    #[test_case("function run(labels) { labels.get(); }", Binding::Proven ; "a receiver spelled for the owner")]
+    fn a_builtin_method_name_binds_only_on_its_receivers_spelling(
+        caller_source: &str,
+        expected: Binding,
+    ) {
+        let (facts, graph) = graph_of(&[
+            ("src/labels.ts", "export class Labels { get() {} }"),
+            ("src/app.ts", caller_source),
+        ]);
+        assert_eq!(
+            binding(&graph, node(&facts, "run"), owned(&facts, "Labels", "get")),
+            expected
+        );
+    }
+
+    #[test_case("store", "Store", false, true ; "the type lowercased")]
+    #[test_case("_userStore", "Store", false, true ; "a prefixed receiver")]
+    #[test_case("chatVariables", "ChatVariablesCollection", false, true ; "a part of several words")]
+    #[test_case("adapter", "RecordingAdapter", false, false ; "a one word part of a type out of view")]
+    #[test_case("arrangement", "IArrangement", true, true ; "an interface in view without its prefix")]
+    #[test_case("nodes", "Node", true, false ; "a short receiver the type does not end")]
+    #[test_case("threading", "_Threading", true, false ; "a private type")]
+    #[test_case("a", "A", true, false ; "a type too short to name")]
+    fn a_receiver_names_a_type_by_its_spelling(
+        receiver: &str,
+        owner: &str,
+        owner_in_view: bool,
+        expected: bool,
+    ) {
+        assert_eq!(receiver_names(receiver, owner, owner_in_view), expected);
+    }
+
+    #[test_case("adapter", 1 ; "one word")]
+    #[test_case("_mcpToolCache", 3 ; "camel case behind an underscore")]
+    #[test_case("tool_call_id", 3 ; "snake case")]
+    #[test_case("HTTPClient", 1 ; "an acronym run")]
+    fn an_identifier_counts_its_words(identifier: &str, expected: usize) {
+        assert_eq!(words(identifier), expected);
+    }
+
+    #[test]
+    fn a_module_receiver_never_names_a_private_type_spelled_like_it() {
+        let (facts, graph) = graph_of(&[
+            (
+                "tests/test_jobs.py",
+                "class _Threading:\n    def Event(self):\n        pass\n",
+            ),
+            (
+                "app/jobs.py",
+                "import threading\ndef run():\n    threading.Event()\n",
+            ),
+        ]);
+        assert_eq!(
+            binding(
+                &graph,
+                node(&facts, "run"),
+                owned(&facts, "_Threading", "Event")
+            ),
+            Binding::NameOnly
+        );
+    }
+
+    #[test]
+    fn a_class_attribute_is_never_the_target_of_a_member_call() {
+        let (facts, graph) = graph_of(&[
+            (
+                "app/result.py",
+                "from typing import Optional\nclass SendResult:\n    error: Optional[str] = None\n",
+            ),
+            (
+                "app/send.py",
+                "from app.result import SendResult\ndef run(logger):\n    logger.error()\n",
+            ),
+        ]);
+        assert_eq!(
+            binding(
+                &graph,
+                node(&facts, "run"),
+                owned(&facts, "SendResult", "error")
+            ),
+            Binding::Absent
+        );
+    }
+
+    #[test_case("def run(utils):\n    utils.helper()\n", Binding::NameOnly ; "a local named like the module")]
+    #[test_case("from pkg import utils\ndef run():\n    utils.helper()\n", Binding::Proven ; "the imported module")]
+    fn a_python_receiver_names_a_module_only_once_the_file_imports_it(
+        caller_source: &str,
+        expected: Binding,
+    ) {
+        let (facts, graph) = graph_of(&[
+            ("pkg/utils.py", "def helper():\n    pass\n"),
+            ("app/main.py", caller_source),
+        ]);
+        assert_eq!(
+            binding(&graph, node(&facts, "run"), node(&facts, "helper")),
+            expected
+        );
+    }
+
+    #[test_case("import { CompletionItem } from './item';\nfunction run() { Promise.resolve(); }" ; "a mentioned owner")]
+    #[test_case("function run() { console.resolve(); }" ; "a module named like the global")]
+    fn a_javascript_global_receiver_never_reaches_the_tree(caller_source: &str) {
+        let (facts, graph) = graph_of(&[
+            (
+                "src/item.ts",
+                "export class CompletionItem { resolve() {} }",
+            ),
+            ("src/console.ts", "export function resolve() {}"),
+            ("src/app.ts", caller_source),
+        ]);
+        let run = node(&facts, "run");
+        for resolve in facts
+            .definitions
+            .iter()
+            .filter(|definition| definition.name == "resolve")
+        {
+            assert_eq!(binding(&graph, run, resolve.node), Binding::Absent);
+        }
+    }
+
+    #[test_case("pkg/utils.py" ; "a module file")]
+    #[test_case("pkg/utils/__init__.py" ; "a package")]
+    fn a_python_call_through_a_module_binds_its_function(path: &str) {
+        let (facts, graph) = graph_of(&[
+            (path, "def helper():\n    pass\n"),
+            (
+                "app/main.py",
+                "from pkg import utils\ndef run():\n    utils.helper()\n",
+            ),
+        ]);
+        assert_eq!(
+            binding(&graph, node(&facts, "run"), node(&facts, "helper")),
+            Binding::Proven
+        );
+    }
+
+    #[test_case("def run():\n    len([])\n", Binding::Absent ; "the builtin")]
+    #[test_case("def len(x):\n    pass\ndef run():\n    len([])\n", Binding::Proven ; "a len the file defines")]
+    fn a_python_bare_builtin_call_binds_only_a_definition_in_its_own_file(
+        caller_source: &str,
+        expected: Binding,
+    ) {
+        let (facts, graph) = graph_of(&[
+            ("lib/sizes.py", "def len(x):\n    pass\n"),
+            ("app/main.py", caller_source),
+        ]);
+        let run = node(&facts, "run");
+        let local = facts
+            .definitions
+            .iter()
+            .find(|definition| {
+                definition.name == "len" && facts.path_of(definition.node) == Some("app/main.py")
+            })
+            .map(|definition| definition.node);
+        let elsewhere = facts
+            .definitions
+            .iter()
+            .find(|definition| {
+                definition.name == "len" && facts.path_of(definition.node) == Some("lib/sizes.py")
+            })
+            .expect("lib len")
+            .node;
+        assert_eq!(binding(&graph, run, elsewhere), Binding::Absent);
+        assert_eq!(
+            local.map_or(Binding::Absent, |local| binding(&graph, run, local)),
+            expected
         );
     }
 
