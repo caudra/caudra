@@ -1437,9 +1437,12 @@ fn an_unknown_project_create_retries_and_stores_the_canonical_target(relink: boo
     joined(&rig, &node, &[TRAIL]);
     let database =
         SessionDatabase::open_state(&node.state().for_class(StateClass::Persistent)).unwrap();
+    // Synced, so the node never offers them on its projects channel. One it
+    // offered after the refusal would let its next create through, and the
+    // hub learns `offered` only from the alias this test adds.
     let offered = database
         .project_registry()
-        .create(TEAM, ProjectKind::Git, LOCAL_NODE, false)
+        .create(TEAM, ProjectKind::Git, LOCAL_NODE, true)
         .unwrap();
     let target = Target {
         project: offered.id,
@@ -1448,7 +1451,7 @@ fn an_unknown_project_create_retries_and_stores_the_canonical_target(relink: boo
     let first = if relink {
         let earlier = database
             .project_registry()
-            .create(TRAIL, ProjectKind::Git, LOCAL_NODE, false)
+            .create(TRAIL, ProjectKind::Git, LOCAL_NODE, true)
             .unwrap();
         Target {
             project: earlier.id,
