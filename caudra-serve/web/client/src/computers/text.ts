@@ -6,6 +6,7 @@ const MIB_PER_GIB = 1024
 const USER_CREATOR = "user"
 
 export const COMPUTERS_TITLE = "Computers"
+export const CREATED_BY_AGENT = "Created by an agent"
 
 export const COMPUTER_STATE: Record<ComputerState, { label: string; tone: PillTone }> = {
   starting: { label: "Starting", tone: "busy" },
@@ -48,5 +49,5 @@ export function imageText(computer: Pick<Computer, "image" | "image_id">, images
 
 /** Who created it, `user` for a person at a page, else the session whose agent did. */
 export function creatorText(createdBy: string): string {
-  return createdBy === USER_CREATOR ? "Created by you" : "Created by an agent"
+  return createdBy === USER_CREATOR ? "Created by you" : CREATED_BY_AGENT
 }
