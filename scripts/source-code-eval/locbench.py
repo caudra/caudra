@@ -29,6 +29,9 @@ TIMEOUT_SECONDS = 120
 SPLIT_SALT = "ripwire-a7-v2\0"
 TRAIN_BELOW = 128
 PATCH_FILE = re.compile(r"^diff --git a/(.+?) b/", re.M)
+ROWS_TOTAL = 560
+# A quoted CPython frame or a `path.ext:line` location, the evidence the trace lift reads.
+QUOTED_LOCATION = re.compile(r'File "[^"]+", line \d+|[\w.\\/-]+\.\w+:\d+')
 
 
 def locbench_dir() -> Path:
@@ -121,10 +124,14 @@ def convert(row: dict, root: Path) -> dict | None:
     }
 
 
-def fetch(n: int, offset: int, out: Path) -> None:
+def fetch(n: int, offset: int, out: Path, traces: bool) -> None:
     instances = []
     skipped = []
-    for index, row in enumerate(fetch_rows(n, offset)):
+    rows = [
+        row for row in fetch_rows(ROWS_TOTAL, 0)
+        if QUOTED_LOCATION.search(row["problem_statement"][:MAX_TASK_CHARS])
+    ][offset:offset + n] if traces else fetch_rows(n, offset)
+    for index, row in enumerate(rows):
         print(f"[{index + 1}/{n}] {row['instance_id']}", file=sys.stderr)
         try:
             root = checkout(row["repo"], row["base_commit"])
@@ -150,8 +157,11 @@ def main() -> None:
     fetch_parser.add_argument("--n", type=int, default=20)
     fetch_parser.add_argument("--offset", type=int, default=0)
     fetch_parser.add_argument("--out", type=Path, help="default: <cache>/datasets/locbench.jsonl")
+    fetch_parser.add_argument("--traces", action="store_true",
+                              help="only rows whose task quotes a stack frame or path:line location;"
+                                   " --n and --offset then count those rows")
     args = parser.parse_args()
-    fetch(args.n, args.offset, args.out or cache_dir() / "datasets" / "locbench.jsonl")
+    fetch(args.n, args.offset, args.out or cache_dir() / "datasets" / "locbench.jsonl", args.traces)
 
 
 if __name__ == "__main__":

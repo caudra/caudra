@@ -12,7 +12,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
-    model::{Facts, NodeId},
+    model::{Definition, Facts, FileId, NodeId},
     rank::Ranking,
 };
 
@@ -61,6 +61,18 @@ const MIN_TEMPLATE_KEPT_BYTES: usize = 12;
 const COMMENT_OPEN: &str = "<!--";
 const COMMENT_CLOSE: &str = "-->";
 const TASK_LIST_ITEMS: &[&str] = &["- [ ]", "- [x]", "- [X]", "* [ ]", "* [x]", "* [X]"];
+/// Most quoted stack frames or locations lifted for one task.
+const LIFT_MAX_FRAMES: usize = 3;
+/// Trailing path components a quoted path must share with an indexed file. One is a bare file name,
+/// and `main.py` or `mod.rs` names no file in particular.
+const MIN_FRAME_COMPONENTS: usize = 2;
+const PYTHON_FRAME_OPEN: &str = "File \"";
+const PYTHON_FRAME_LINE: &str = "\", line ";
+const PYTHON_FRAME_FUNCTION: &str = ", in ";
+const V8_FRAME_OPEN: &str = "at ";
+const V8_FRAME_LOCATION: &str = " (";
+const LOCATION_SEPARATOR: char = ':';
+const PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 
 /// Which lane the query-shape router chose, and why.
 ///
@@ -415,6 +427,7 @@ pub fn retrieve(
     let total_matched = lexical.iter().filter(|scored| scored.score > 0.0).count();
     let mut fused = fuse(&lexical, ranking);
     lift_named(facts, task, &mut fused);
+    lift_frames(facts, task, &mut fused);
     fused.truncate(limit);
     let (confidence, margin_percent) = separation(&fused);
 
@@ -719,6 +732,228 @@ fn lift_named(facts: &Facts, task: &str, fused: &mut Vec<Scored>) {
     }
     fused.extend(raised);
     fused.extend(rest);
+}
+
+/// A place in the code the task quotes: a stack frame or a `path:line` location.
+#[derive(Debug, PartialEq)]
+struct Frame<'task> {
+    path: &'task str,
+    line: usize,
+    function: Option<&'task str>,
+}
+
+/// The frames and locations the task quotes, innermost first.
+///
+/// CPython prints the innermost frame last, so its frames are reversed. V8, Rust and plain
+/// `path:line` locations are taken in the order written, which for a V8 or Rust trace is innermost
+/// first.
+fn frames(task: &str) -> Vec<Frame<'_>> {
+    let mut python = Vec::new();
+    let mut located = Vec::new();
+    for line in task.lines().map(str::trim) {
+        if let Some(frame) = python_frame(line) {
+            python.push(frame);
+            continue;
+        }
+        let function = v8_function(line);
+        located.extend(
+            line.split_whitespace()
+                .filter_map(location)
+                .map(|(path, line)| Frame {
+                    path,
+                    line,
+                    function,
+                }),
+        );
+    }
+    python.reverse();
+    python.extend(located);
+    python
+}
+
+/// `File "path", line N, in name`.
+fn python_frame(line: &str) -> Option<Frame<'_>> {
+    let (path, rest) = line
+        .strip_prefix(PYTHON_FRAME_OPEN)?
+        .split_once(PYTHON_FRAME_LINE)?;
+    let digits = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let number = rest[..digits].parse().ok()?;
+    let function = rest[digits..]
+        .strip_prefix(PYTHON_FRAME_FUNCTION)
+        .map(str::trim)
+        .filter(|name| is_identifier(name));
+    Some(Frame {
+        path,
+        line: number,
+        function,
+    })
+}
+
+/// The function of a V8 frame, `at Class.name (path:line:column)`, as its last segment.
+fn v8_function(line: &str) -> Option<&str> {
+    let (callee, _) = line
+        .strip_prefix(V8_FRAME_OPEN)?
+        .split_once(V8_FRAME_LOCATION)?;
+    callee
+        .rsplit(['.', ' '])
+        .next()
+        .filter(|name| is_identifier(name))
+}
+
+/// `path:line` or `path:line:column`, with whatever punctuation quotes it trimmed away.
+fn location(word: &str) -> Option<(&str, usize)> {
+    let word = word
+        .trim_matches(|character: char| {
+            !(character.is_alphanumeric()
+                || character == LOCATION_SEPARATOR
+                || PATH_SEPARATORS.contains(&character)
+                || matches!(character, '.' | '_' | '-'))
+        })
+        .trim_end_matches(LOCATION_SEPARATOR);
+    let (head, last) = word.rsplit_once(LOCATION_SEPARATOR)?;
+    let last: usize = last.parse().ok()?;
+    let (path, line) = if let Some((path, line)) = head.rsplit_once(LOCATION_SEPARATOR)
+        && let Ok(line) = line.parse::<usize>()
+    {
+        (path, line)
+    } else {
+        (head, last)
+    };
+    (line > 0 && !path.is_empty()).then_some((path, line))
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
+}
+
+fn path_components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.split(PATH_SEPARATORS)
+        .filter(|component| !component.is_empty() && *component != ".")
+}
+
+fn files_by_name(facts: &Facts) -> HashMap<&str, Vec<FileId>> {
+    let mut by_name: HashMap<&str, Vec<FileId>> = HashMap::new();
+    for file in &facts.files {
+        if let Some(name) = path_components(&file.path).next_back() {
+            by_name.entry(name).or_default().push(file.id);
+        }
+    }
+    by_name
+}
+
+/// The indexed file a quoted path names: the one sharing the longest run of trailing components,
+/// at least [`MIN_FRAME_COMPONENTS`] of them, and sharing it alone.
+fn frame_file(
+    facts: &Facts,
+    by_file_name: &HashMap<&str, Vec<FileId>>,
+    path: &str,
+) -> Option<FileId> {
+    let quoted: Vec<&str> = path_components(path).collect();
+    let mut best = 0;
+    let mut found = None;
+    for &file in by_file_name.get(quoted.last()?)? {
+        let Some(source) = facts.file(file) else {
+            continue;
+        };
+        let shared = path_components(&source.path)
+            .rev()
+            .zip(quoted.iter().rev())
+            .take_while(|(indexed, quoted)| indexed == *quoted)
+            .count();
+        if shared > best {
+            best = shared;
+            found = Some(file);
+        } else if shared == best {
+            found = None;
+        }
+    }
+    found.filter(|_| best >= MIN_FRAME_COMPONENTS)
+}
+
+/// The definition a frame points into.
+///
+/// A frame that names its function picks that definition, since an installed copy's line numbers
+/// drift from the tree's. Otherwise, or when the file defines no such name, the innermost
+/// definition spanning the line.
+fn frame_definition(facts: &Facts, file: FileId, frame: &Frame<'_>) -> Option<NodeId> {
+    let definitions = facts.definitions_in(file);
+    let spans_line = |definition: &&Definition| {
+        definition.lines.start <= frame.line && frame.line <= definition.lines.end
+    };
+    if let Some(function) = frame.function {
+        let named: Vec<&Definition> = definitions
+            .iter()
+            .filter(|definition| definition.name == function)
+            .collect();
+        let chosen = named
+            .iter()
+            .copied()
+            .filter(spans_line)
+            .max_by_key(|definition| definition.span.start)
+            .or_else(|| {
+                named
+                    .iter()
+                    .copied()
+                    .min_by_key(|definition| definition.lines.start.abs_diff(frame.line))
+            });
+        if let Some(definition) = chosen {
+            return Some(definition.node);
+        }
+    }
+    definitions
+        .iter()
+        .filter(spans_line)
+        .max_by_key(|definition| definition.span.start)
+        .map(|definition| definition.node)
+}
+
+/// Places the definitions the task's stack frames and locations point into directly below the head.
+///
+/// A quoted frame is the most precise pointer a task can carry: it names a line in a file, which no
+/// term overlap can match. At most [`LIFT_MAX_FRAMES`] frames are lifted, innermost first, and they
+/// enter the list whether or not they matched lexically. The head stays the head, as with named
+/// identifiers.
+fn lift_frames(facts: &Facts, task: &str, fused: &mut Vec<Scored>) {
+    let frames = frames(task);
+    if frames.is_empty() {
+        return;
+    }
+    let by_file_name = files_by_name(facts);
+    let head = fused.first().map(|scored| scored.node);
+    let mut lifted: Vec<NodeId> = Vec::new();
+    for frame in &frames {
+        if lifted.len() == LIFT_MAX_FRAMES {
+            break;
+        }
+        if let Some(node) = frame_file(facts, &by_file_name, frame.path)
+            .and_then(|file| frame_definition(facts, file, frame))
+            && Some(node) != head
+            && !lifted.contains(&node)
+        {
+            lifted.push(node);
+        }
+    }
+    if lifted.is_empty() {
+        return;
+    }
+    fused.retain(|scored| !lifted.contains(&scored.node));
+    let ceiling = fused
+        .get(1)
+        .or_else(|| fused.first())
+        .map_or(0.0, |scored| scored.score);
+    let slot = fused.len().min(1);
+    fused.splice(
+        slot..slot,
+        lifted.into_iter().map(|node| Scored {
+            node,
+            score: ceiling,
+        }),
+    );
 }
 
 /// Derives confidence from how far the top score sits above the head's median.
@@ -1165,6 +1400,127 @@ mod tests {
             names(&facts, &retrieval).first().map(String::as_str),
             Some("split_chunk")
         );
+    }
+
+    #[test_case("src/main.rs:10:5", Some(("src/main.rs", 10)) ; "a rust panic location")]
+    #[test_case("(lib/a.js:3:14)", Some(("lib/a.js", 3)) ; "a quoted v8 location")]
+    #[test_case("crates/gpui/src/scene.rs:1359,", Some(("crates/gpui/src/scene.rs", 1359)) ; "trailing punctuation")]
+    #[test_case(r"C:\proj\pkg\mod.py:12", Some((r"C:\proj\pkg\mod.py", 12)) ; "a windows drive")]
+    #[test_case("src/main.rs:0", None ; "line zero")]
+    #[test_case("note:", None ; "no line")]
+    fn a_word_reads_as_a_location_only_when_it_ends_in_a_line(
+        word: &str,
+        expected: Option<(&str, usize)>,
+    ) {
+        assert_eq!(location(word), expected);
+    }
+
+    #[test]
+    fn a_python_traceback_reads_innermost_first_and_a_v8_trace_as_written() {
+        let task = "Traceback (most recent call last):\n  \
+                    File \"/venv/site-packages/pkg/cli.py\", line 9, in <module>\n  \
+                    File \"/venv/site-packages/pkg/core.py\", line 41, in parse\n\
+                    TypeError: boom\n    \
+                    at Parser.next (src/parser.js:7:3)\n    \
+                    at src/main.js:2:1";
+        assert_eq!(
+            frames(task),
+            [
+                Frame {
+                    path: "/venv/site-packages/pkg/core.py",
+                    line: 41,
+                    function: Some("parse"),
+                },
+                Frame {
+                    path: "/venv/site-packages/pkg/cli.py",
+                    line: 9,
+                    function: None,
+                },
+                Frame {
+                    path: "src/parser.js",
+                    line: 7,
+                    function: Some("next"),
+                },
+                Frame {
+                    path: "src/main.js",
+                    line: 2,
+                    function: None,
+                },
+            ]
+        );
+    }
+
+    #[test_case("/venv/lib/site-packages/pkg/io/reader.py", Some("src/pkg/io/reader.py") ; "an installed copy")]
+    #[test_case(r"C:\venv\Lib\pkg\io\reader.py", Some("src/pkg/io/reader.py") ; "a windows path")]
+    #[test_case("reader.py", None ; "a bare file name")]
+    #[test_case("/home/me/other/util.py", None ; "a tie between two files")]
+    #[test_case("/home/me/script/pkg/missing.py", None ; "a file outside the tree")]
+    fn a_quoted_path_names_the_file_sharing_its_tail(path: &str, expected: Option<&str>) {
+        let (facts, _) = corpus(&[
+            ("src/pkg/io/reader.py", "def read():\n    pass\n"),
+            ("src/pkg/reader.py", "def read():\n    pass\n"),
+            ("a/other/util.py", "def helper():\n    pass\n"),
+            ("b/other/util.py", "def helper():\n    pass\n"),
+        ]);
+        let named = frame_file(&facts, &files_by_name(&facts), path)
+            .and_then(|file| facts.file(file))
+            .map(|file| file.path.as_str());
+        assert_eq!(named, expected);
+    }
+
+    const TRACED_SOURCE: &str = "class Reader:\n    def read(self):\n        return self.decode()\n\n    \
+                                 def decode(self):\n        raise ValueError()\n\n\
+                                 def unrelated_reader_helper():\n    pass\n";
+
+    #[test_case(5, Some("decode"), "decode" ; "the named function")]
+    #[test_case(90, Some("decode"), "decode" ; "the named function despite a drifted line")]
+    #[test_case(6, None, "decode" ; "the innermost definition spanning the line")]
+    #[test_case(1, None, "Reader" ; "the class at its own line")]
+    fn a_frame_points_into_the_definition_it_names(
+        line: usize,
+        function: Option<&str>,
+        expected: &str,
+    ) {
+        let (facts, _) = corpus(&[("pkg/reader.py", TRACED_SOURCE)]);
+        let frame = Frame {
+            path: "pkg/reader.py",
+            line,
+            function,
+        };
+        let node = frame_definition(&facts, 0, &frame).expect("a definition");
+        assert_eq!(
+            facts
+                .definition(node)
+                .map(|definition| definition.name.as_str()),
+            Some(expected)
+        );
+    }
+
+    #[test_case(&["write_value", "Reader"], &["write_value", "decode", "read", "Reader"] ; "frames that never matched enter below the head")]
+    #[test_case(&["decode", "write_value"], &["decode", "read", "write_value"] ; "a frame at the head stays the head")]
+    #[test_case(&[], &["decode", "read"] ; "an empty list takes the frames")]
+    fn quoted_locations_are_lifted_below_the_head_innermost_first(
+        before: &[&str],
+        expected: &[&str],
+    ) {
+        let (facts, _) = corpus(&[
+            ("pkg/codec.py", TRACED_SOURCE),
+            ("pkg/writer.py", "def write_value():\n    pass\n"),
+        ]);
+        let order: Vec<NodeId> = before.iter().map(|name| defined(&facts, name)).collect();
+        let mut fused = scored(&order);
+        lift_frames(
+            &facts,
+            "fails here\n  at /srv/app/pkg/codec.py:6:9\n  at /srv/app/pkg/codec.py:3:5",
+            &mut fused,
+        );
+        let lifted: Vec<&str> = fused
+            .iter()
+            .filter_map(|scored| facts.definition(scored.node))
+            .map(|definition| definition.name.as_str())
+            .collect();
+        assert_eq!(lifted, expected);
+        assert!(fused.windows(2).all(|pair| pair[0].score >= pair[1].score));
     }
 
     #[test]
