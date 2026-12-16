@@ -5,65 +5,117 @@ description: "What the Caudra Connect relay sees, who you trust when you use it,
 
 ## What the relay sees
 
-The relay sees:
+The relay sees connection details, including the secret label in your Connect address. Only the client and `caudra serve` hold the keys that encrypt traffic after the first TLS handshake messages.
 
-- the server name each client asks for in its TLS handshake, secret label included
-- each client's IP address, and every address a QUIC connection moves to
-- the connection IDs of QUIC packets, which start with a route the relay gives each server so that it knows where to send each packet
-- when connections open and close, and how many bytes they carry
+| Visible to the relay | Details |
+| --- | --- |
+| Requested server name | The TLS handshake exposes the full name over TCP and QUIC. Anyone can derive the initial QUIC keys from the packet |
+| Client IP address | Includes every address a QUIC connection moves to |
+| QUIC connection IDs | Include a route that identifies the destination server |
+| Traffic volume and timing | Opening and closing times and bytes transferred |
 
-Over QUIC, a client's first packets carry its TLS handshake under keys that anyone can derive from the packet, so the relay reads the server name there as it does over TCP. Over TCP and QUIC alike, the client and your server encrypt everything after the first messages of the handshake with keys that only they hold.
+See the [trust model](#trust-model) for the risks if someone controls the relay or the certificate issuer.
 
-A link between a node and its hub stays private even from a relay operator who turns malicious. The Noise keys both sides pinned when they paired authenticate the link, and the link does not rely on TLS. Its handshake adds ML-KEM-768 to X25519 on its own, so link traffic a relay records stays private from a future quantum computer, whatever key exchange the TLS around it used. See [Linked processes](/docs/serve/nodes/).
+### Secret labels
 
-Browsers rely on TLS and the public certificate authorities. The default relay keeps the account that orders certificates and the DNS token for the device names on a separate issuer host, which the internet cannot reach. That issuer binds each name to the key of the server that registered it, checks every request signature itself, and never moves a name to another key. Someone who takes over the relay host can therefore see traffic metadata and turn servers away, but cannot get a certificate for your server's name. Whoever runs the issuer can get one, as the [trust model](#trust-model) explains.
+The secret label keeps someone who knows only the public server name from reaching the sign-in page. Treat the full address as a private link.
 
-Certificate Transparency logs publish every certificate, so anyone can learn your server's name. The name is random and says nothing about you. The certificate names only `*.<name>.<location>.d.caudra.net`, so the logs never show the secret label. The relay closes every connection whose server name lacks the right label before it reaches your server or counts against the [client network limit](#abuse-and-limits). A scanner that reads the logs finds the name but cannot reach your sign-in page.
+- Certificate Transparency logs publish the wildcard `*.<name>.<location>.d.caudra.net`. The random name reveals nothing about you. The wildcard omits the label.
+- The relay closes connections with a missing or incorrect label before they reach your server or count against the [client network limit](#abuse-and-limits).
+- The label appears in DNS lookups and TLS handshakes in clear text. Browser history, bookmarks, sign-in links, QR codes, and `caudra link` commands also contain it.
+- Anyone with the full address can open the sign-in page. Signing in still requires a one-time code.
 
-The label is not a password. Each TLS handshake and DNS lookup sends it unencrypted, and browser history, bookmarks, sign-in links, QR codes, and `caudra link` commands all hold it. Anyone who has the address can reach the sign-in page, and signing in still needs a one-time code. Share the address as you would a private link.
+The relay accepts 4 label changes per server in 24 hours. Beyond that limit, it keeps the current label and the server retries later.
 
-A server that registered before secret labels makes one at its next start and orders a new certificate. Its address changes to the labelled form, and the address without the label stops working. Nodes that also reach this server over LAN or a tailnet learn the new address the next time they link. A node that reaches it only through connect needs a new invitation. Browsers must open the new address and sign in again. A relay that predates secret labels cannot store one. `caudra connect status` then says that its operator must upgrade it, and the server has no connect address until then. A relay with secret labels refuses to register a new server from a Caudra version without them.
-
-A server changes its label when you [rotate the address](/docs/connect/#rotate-the-address), or when it lost the saved one. The relay takes 4 label changes per server in 24 hours. Past that, the relay keeps the label it has and the server sends the new label again later. A server that lost its label shows no connect address until the relay accepts the new one, and gives none to browsers or linked nodes. `caudra connect status` and the caudra connect section of the web UI say that it is waiting for the relay to accept a new address.
+| Event | Effect |
+| --- | --- |
+| [Address rotation](/docs/connect/#rotate-the-address) | The old address works until the relay accepts the new label |
+| Server loses its saved label | `caudra connect status` and the web UI show `Waiting for the relay to accept a new address.` Until then the server shows no Connect address and gives none to browsers or nodes |
+| First start after upgrading a server registered without labels | The server creates a label and orders a new certificate. The old address stops working. Sign in again at the new address. LAN and tailnet nodes learn it on their next link. Connect-only nodes need new invitations |
+| Relay cannot store labels | `caudra connect status` reports `the relay predates secret-label addresses, and its operator must upgrade it`. The server has no Connect address until then |
+| New registration from a version without labels | A relay that supports labels refuses registration |
 
 ## Trust model
 
-Whoever runs the issuer can obtain a certificate for your server's name without your server asking for it. The issuer holds the DNS credentials for the device names and the only certificate authority account that their CAA records allow. With such a certificate, they could read and change browser traffic to your server, as with other hosted tunnels. Linked nodes are safe from this, because the Noise keys they pinned authenticate the link.
+Browsers rely on TLS and public certificate authorities, so you trust the issuer's operator with browser traffic. [Linked nodes](/docs/serve/nodes/) authenticate the hub independently of TLS.
 
-Browsers accept a certificate only if public Certificate Transparency logs signed a promise to publish it. So every certificate a browser would trust for your name becomes public, but a log can take hours to publish one. Only your server knows which TLS keys it made, so it watches the logs while connect is on:
+| Who controls what | What they can do |
+| --- | --- |
+| Hosted relay machine alone | An attacker can see metadata and refuse connections but cannot obtain a certificate for your name |
+| Issuer | Obtain a certificate without your server requesting one, then use it to read and change browser traffic. The issuer holds the DNS token and the only certificate authority account the device names' CAA records allow |
+| Malicious relay or issuer serving linked nodes | Cannot read the link. Both peers authenticate it with Noise keys pinned at pairing. Noise combines ML-KEM-768 with X25519 independently of TLS, so recorded links stay private against future quantum computers |
 
-- It searches [crt.sh](https://crt.sh) for `*.<name>.<location>.d.caudra.net`, every name below it, and `<name>.<location>.d.caudra.net` itself. The search never includes the secret label.
-- It checks when connect starts, then about every 6 hours. After a failed check, it tries again after 10 minutes, and doubles the wait after each further failure, up to 6 hours.
-- crt.sh indexes the logs and can lag behind them by weeks or miss entries. A check counts as clean only once crt.sh lists your server's current certificate. If crt.sh still does not list it a day after its start of validity, the status says that the state is unknown. That usually means crt.sh lags behind, so the server checks again at the usual interval rather than after 10 minutes. During that first day, and while the server has no certificate from the issuer, a check can be clean without it. A clean check means only that crt.sh listed no foreign certificate at that time.
-- It compares the public key of each logged certificate with every TLS key it made for its own orders. It records each key before it sends the order, so a certificate for an order whose answer never arrived still counts as its own. It reads each log entry once, and tries an entry that does not load or parse again at the next check.
+The hosted issuer runs on a separate machine unreachable from the internet. It verifies every request signature and permanently binds each name to the registering server's key. Your server keeps its [TLS private key](/docs/connect/#certificates).
 
-A logged certificate with any other key is foreign. `caudra connect status` and Devices then warn about it and show its serial number, issuer, validity, and a link to its log entry. While the warning shows, Devices shows the address as plain text, without its link or copy button. The server also logs the warning once. The warning stays until 30 days after that certificate expires. The status lists the 100 foreign certificates that stay valid longest, and counts the others. Someone other than your server obtained that certificate, most likely whoever runs the issuer, or someone with access to its DNS or its certificate authority account. Stop opening the connect address in browsers, and reach the server in one of the ways below.
+To control both the DNS credentials and the certificate authority account, [run your own relay](/docs/connect/self-host/) with `--issuer local`, the default. A tailnet or a direct link bypasses the relay.
 
-When the log is out of reach, one of its entries does not load or parse, or the server cannot read its own certificate or its record of the keys it made, the status says that the state is unknown and when the last full check succeeded. A foreign certificate may go unseen until a check succeeds again.
+### Certificate Transparency warnings
 
-If the server could not save its record of TLS keys before it replaced a certificate or dropped an order, or that record does not load, it may have lost track of keys of its own. It then holds back the warning for a logged certificate with a key it does not know, if that certificate states a start of validity at or before the loss. While it holds one back, even one crt.sh no longer lists, the status says that the state is unknown, until that certificate has been expired for 30 days. A certificate with a key the server does not know and a later start of validity gets a warning at once.
+`caudra connect status` and the `caudra connect` page warn when a logged certificate for your name uses a key your server never made.
 
-When crt.sh lists more than 500 certificates for your server's names, each check reads only the newest 500. A foreign certificate among the older entries would go unseen, so the status warns that someone may be flooding the log for the name. Treat that warning like a foreign certificate.
+If you see either warning, stop opening the Connect address in browsers. Use a tailnet, a direct link, or [your own relay](#trust-model).
 
-To avoid trusting a relay operator with your browser traffic, [run your own relay](/docs/connect/self-host/) with its issuer inside it (`--issuer local`, the default), so the DNS credentials and the certificate authority account are yours. A tailnet or a direct link reaches the server without any relay.
+| Warning | Risk |
+| --- | --- |
+| `Warning: a logged certificate for this device's name has a key this device never made.` | Someone else obtained a certificate, most likely the issuer's operator or someone with access to its DNS or certificate authority account |
+| `Warning: someone may be flooding the log for this device's name.` | [crt.sh](https://crt.sh) lists more than 500 certificates. Checks cover only the newest 500, so older foreign certificates can go undetected |
+
+For a foreign certificate:
+
+- Status shows its serial number, issuer, validity, and log entry link. The web UI removes the address link and copy button, leaving plain text.
+- The server logs the warning once. It stays visible until 30 days after expiry. Status lists the 100 foreign certificates that expire last and counts the rest.
+
+### Certificate checks and unknown results
+
+While Connect is on, the server checks public Certificate Transparency logs for foreign certificates. A clean check means only that [crt.sh](https://crt.sh) showed none at that time.
+
+Browsers require signed promises from public logs to publish trusted certificates. Publication can take hours. The crt.sh index can lag by weeks or miss entries.
+
+- The server searches for `<name>.<location>.d.caudra.net`, its wildcard, and all names below it. The query never includes the secret label.
+- Only your server knows which TLS keys it made. It records each key before sending the order, so even a lost reply leaves a record for comparison with logged public keys.
+- A check runs when Connect starts and again periodically.
+
+`Certificate Transparency: unknown. The last check failed:` gives the reason. Status shows when the last full check succeeded. A foreign certificate can go undetected until checks succeed again.
+
+| Reason | When the result is unknown |
+| --- | --- |
+| Current certificate missing from crt.sh | After its first 24 hours of validity, until it appears. Before then, or without an issuer certificate, a check can still be clean |
+| Log unavailable, unreadable entry, or unreadable local certificate or key history | Until the server completes a check |
+| Incomplete key history | If the server cannot load its record or save it before replacing a certificate or dropping an order, it can mistake its own key for a foreign one. It applies the rules in [Lost TLS key history](#lost-tls-key-history) |
+
+### Lost TLS key history
+
+If the server loses its key history, it uses each logged certificate's validity start to decide whether to warn about a key it has no record of.
+
+- Validity starts more than 1 hour after the loss: the server warns at once.
+- Validity starts earlier: the certificate could be the server's own, so the server withholds the warning. The result stays unknown until 30 days after that certificate expires, even if crt.sh stops listing it.
 
 ## Abuse and limits
 
-Connect is for reaching your own server, not for serving the public. The relay counts the distinct client networks that connect to each device in a rolling 24-hour window. One IPv4 address or one IPv6 /48 counts as a network. Connections without the device's secret label close before they count, so scanners that read public certificate logs do not use up this limit. A device that reaches 32 networks is flagged for review. Beyond 32 networks, the relay refuses new networks until one of the counted networks has not connected for 24 hours. Networks already counted keep working. `caudra connect status` and Devices show when new networks can connect again.
+Connect limits access to your own server by counting distinct client networks per device over the last 24 hours. One IPv4 address or IPv6 `/48` counts as a network.
 
-Registration requires proof of work. Your server solves it locally, which takes a few seconds once per new device. Status stays at Registering while it works. A relay can also ban a network from registering devices or close a location to new registrations. Existing devices keep working when registration is closed. Caudra shows the refusal and retries with backoff.
+- At 32 networks, the relay flags the device for review. It refuses additional networks until one counted network goes 24 hours without connecting. Counted networks keep working. `caudra connect status` and the web UI show `New client networks are refused until` with the time.
+- `Registering` lasts a few seconds for local proof of work once per new device. A relay can ban registrations from a network or close a location to new registrations. Existing devices keep working. Caudra shows the refusal and retries at increasing intervals.
+- Suspension turns Connect off, disables the address, and revokes the certificate. Device files and the suspension record survive restarts. Enabling Connect again cannot register another device.
 
-If the relay suspends a device, connect turns off, its address stops working, and the relay revokes its certificate. Caudra keeps the device files and the suspension record on disk. Restarting or enabling connect does not register another device. Run `caudra connect forget`, then `caudra connect`, to start over. Contact [abuse@caudra.ai](mailto:abuse@caudra.ai) to appeal a suspension.
+To start over after suspension, run `caudra connect forget`, then `caudra connect`. Appeal or report abuse at [abuse@caudra.ai](mailto:abuse@caudra.ai). You can also use the [abuse report page](https://caudra.ai/connect-abuse/).
 
-Hosted relays log one line per connection with the device, its name and location, the client address, transport, time, duration, bytes transferred, and how the connection ended. Over QUIC, one line covers the traffic between one client address and port and one server, until that address sends nothing for a minute. They never log content or the server name the client asked for, so a secret label never reaches the logs. These logs are kept for 30 days.
+### Hosted logs and abuse checks
 
-Automatic abuse checks count a reported address against a server only when the address carries a secret label that the server holds or held in the last year, so changing the label does not hide an address the server already served. A report of the name alone, or of the name with a label the server never held, suspends no server. The issuer stores only hashes of labels, so Google Web Risk lookups ask about the name without its label. They match a listing of that name or a zone above it, never a labelled address. Labelled addresses reach the checks through abuse feeds and urlscan.io.
+Hosted relays retain one log line per connection or [QUIC flow](#how-connections-and-flows-count) for 30 days.
 
-Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse report page](https://caudra.ai/connect-abuse/).
+| Record or check | Data used |
+| --- | --- |
+| Connection log | Device, name, location, client address, transport, time, duration, bytes transferred, and how it ended. Logs exclude content and the requested server name, including the secret label |
+| Automatic checks of reported addresses | Abuse feeds and urlscan.io supply labelled addresses. Only current labels or those held within the last year count, even after rotation. A bare name or a label the server never held cannot trigger suspension from a report |
+| Google Web Risk | The issuer stores only label hashes and queries the bare name. Matches cover that name or a parent zone, never a labelled address |
 
 ## Limits
 
-`caudra-relay` enforces these limits by default. A relay you run sets its own with the flag beside each. With a [separate issuer](/docs/connect/self-host/#run-the-issuer-on-a-host-of-its-own), the issuer enforces new servers, certificate orders, and retired names, and takes those flags instead of the relay. New servers, registration attempts, API requests, connections, QUIC flows, and QUIC handshakes count one IPv4 address or one IPv6 /64 as a network. Each IPv6 /48 also gets four times that limit, shared by all the /64s inside it. Network bans and the client networks of a server count one IPv4 address or a whole IPv6 /48 as a network.
+`caudra-relay` enforces these defaults, and a relay you run sets its own with the flag beside each. With a [separate issuer](/docs/connect/self-host/#run-the-issuer-on-a-host-of-its-own), set the flags for new servers, certificate orders, and name retirement on the issuer. Set the others on the relay.
+
+- New servers, registration attempts, API requests, connections, QUIC flows, and QUIC handshakes count one IPv4 address or IPv6 `/64` as a network. All `/64`s in one `/48` also share a limit four times as high.
+- Network bans and [client network counts](#abuse-and-limits) use one IPv4 address or an entire IPv6 `/48`.
 
 | Limit | Default | Flag |
 |---|---|---|
@@ -87,12 +139,21 @@ Report abuse to [abuse@caudra.ai](mailto:abuse@caudra.ai) or through [the abuse 
 | Time a TCP connection may carry nothing before it closes | 10 minutes | `--idle-secs` |
 | Time without contact before the relay retires a server's name | 90 days | `--inactive-days` |
 
-A server whose name the relay retired cannot connect, and `caudra connect status` shows the relay's error. Run `caudra connect forget`, then `caudra connect`, to register a new name.
+If `caudra connect status` reports a retired name, the server cannot reconnect. Run `caudra connect forget`, then `caudra connect`, to register a new name.
 
-The connection limits count TCP connections, and the two limits on connections to the relay also count servers' tunnels over QUIC. The relay counts clients' QUIC traffic in flows. A flow is all the QUIC traffic between one client IP address and UDP port and one server, and it ends once that address and port have sent nothing for a minute. A connection that moves to a new address starts a new flow, and the old flow stays until its minute runs out.
+### How connections and flows count
 
-A browser that speaks HTTP/2 uses one connection to a server for its pages, requests and live updates. Other browsers hold one connection for each request and each open socket, so many open tabs can use up the server's 32. A browser with WebTransport opens one QUIC connection for pages and requests and one for each open socket, and connections that share an address and port share a flow. When a network reaches its flow limit, the relay refuses a QUIC handshake that would need another flow. A socket refused this way opens as a WebSocket, which counts toward the connection limits. If the refusal does not reach the browser within 3 seconds, the page's later sockets open as WebSockets too. Each node that reaches a hub through the relay also holds one connection or flow. The relay refuses further connections and flows until some finish.
+The relay counts TCP connections and client QUIC flows separately. Both relay-wide connection limits also count servers' QUIC tunnels.
 
-The server compresses the web UI and large API responses, so the bandwidth limit goes further.
+A flow covers one client IP address and UDP port talking to one server. It expires after 1 minute of silence from that address and port. Changing addresses starts a new flow while the old one counts until expiry.
 
-Traffic between a linked node and the server skips these limits once it takes a [direct connection](/docs/connect/#direct-connections). Browser traffic always passes through the relay.
+| Client | Usage per server |
+| --- | --- |
+| HTTP/2 browser | One connection for pages, requests, and live updates |
+| HTTP/1.1 browser | One connection per request and open socket. Multiple tabs can exhaust the 32 connections |
+| WebTransport browser | One QUIC connection for pages and requests, plus one per open socket. Connections sharing an address and port share a flow |
+| Linked node | One connection or flow through the relay. [Direct connections](/docs/connect/#direct-connections) bypass these limits |
+
+Browser traffic to a Connect address always uses the relay.
+
+At a limit, the relay refuses additional connections or flows until capacity returns. A QUIC handshake that needs another flow fails at the network limit. The socket opens as a WebSocket and counts against connection limits. If the refusal takes longer than 3 seconds, [later sockets on the page](/docs/connect/#browser-sockets) also use WebSockets.

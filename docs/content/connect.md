@@ -1,28 +1,31 @@
 ---
 title: "Caudra Connect"
-description: "Reach Caudra Serve and link nodes to it from anywhere through a relay that sees only encrypted traffic."
+description: "Reach Caudra Serve from anywhere through an encrypted tunnel, without a VPN or an inbound port."
 ---
 
-`caudra connect` gives a running [`caudra serve`](/docs/serve/) an HTTPS address of its own, such as `https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net`, that works from anywhere. Browsers sign in there, and [linked nodes and TUIs](/docs/serve/nodes/) reach the server there when they are away from its network. The server opens one connection out to a relay, and the relay sends each client down it. So it works behind NAT and firewalls, with no VPN and no inbound port.
-
-TLS ends inside `caudra serve`, with a key that never leaves your machine. The relay forwards bytes it cannot read.
+`caudra connect` gives [`caudra serve`](/docs/serve/) an HTTPS address that browsers, [linked nodes, and TUIs](/docs/serve/nodes/) can reach through a relay.
 
 ```mermaid
 flowchart LR
   B[Browser] -->|HTTPS| R[Relay]
-  N[Node or TUI] -->|link| R
+  T[TUI] --> N[caudra node]
+  N -->|link| R
   R -->|tunnel| S[caudra serve]
 ```
 
+The server opens one outbound tunnel, so Connect works behind NAT and firewalls without a VPN or an inbound port. TLS ends at `caudra serve`. The private key stays on your machine, so the relay forwards encrypted traffic it cannot read.
+
 ## Set up
 
-With `caudra serve` running, run:
+`caudra connect` turns on Connect and saves `enabled = true` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml` for future starts.
 
-```bash
-caudra connect
-```
+1. Start `caudra serve`. Without a running server, `caudra connect` saves the setting and prints `caudra connect is on. No Caudra server runs; caudra serve connects when it starts.`
+2. Run `caudra connect`. The command waits up to 15 seconds for the tunnel.
+3. Use the sign-in link on another device or run the `caudra link` command on another machine. Each works once within 5 minutes.
 
-The first time, the server registers with the relay, which gives it a random name that is never reused, and opens its tunnel. The server also makes a secret label of 128 random bits, and its address is `https://<label>.<name>.<location>.d.caudra.net`. The relay stores only a hash of the label. The command waits up to 15 seconds for the tunnel, then prints the address, a sign-in link, and a `caudra link` command:
+On first registration, the relay assigns a random name it never reuses. The server generates a secret label of 128 random bits. The hosted address is `https://<label>.<name>.<location>.d.caudra.net`. The relay stores only a hash of the label.
+
+Example output, shortened:
 
 ```text
 caudra connect is online at https://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net.
@@ -36,176 +39,288 @@ Run this command where another Caudra process runs to link it, once, within 5 mi
 caudra link 'wss://k7q2mz4xnv5r3tbw6hjd2cpgea.quiet-otter-7f3k.eu.d.caudra.net/link#v=1&id=…&secret=…&hub=…&via=connect'
 ```
 
-The QR code appears only in a terminal. Until the address has its [certificate](#certificates), a line saying that it waits stands in for the sign-in link.
-
-`caudra connect` also sets `enabled = true` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, so the server connects each time it starts. When no server runs, it saves the setting and says that the next `caudra serve` connects.
-
-In the web UI, the **caudra connect** [server page](/docs/serve/web-ui/#server-pages), beside **Devices**, shows a card. Its badge shows whether connect is off, registering, connecting, waiting for its certificate, online, failing, or suspended. While connect comes up, a row of icons marks each step: registering with the relay, opening the tunnel, getting the address, getting the certificate, and becoming reachable. The page then checks the status every 1.5 seconds instead of every 5. Once browsers can open the address, it is a link that opens in a new tab, with a button that copies it. Until then, the address is plain text with a line that says what it waits for. Errors and warnings stay on the card. **Details** opens a dialog with each step and what it waits on, the location, what carries the tunnel, when the certificate expires, the last Certificate Transparency check, and the **Disable**, **Rotate address**, and **Forget** buttons.
-
-The Enable and Disable buttons in Devices save the same setting. The tunnel uses Caudra's proxy settings, including `NO_PROXY`. It supports HTTP CONNECT through an `http://` proxy, including Basic authentication. Other proxy schemes produce a status error instead of a direct connection.
-
-Right after you turn connect off, turning it on again can fail as busy for a couple of seconds while the tunnel closes. Try again in a moment.
+Only a terminal shows the QR code. Until the [certificate](#certificates) arrives, the output includes `Browsers wait for its certificate. Linked nodes reach it meanwhile.` instead of a sign-in link.
 
 | Command | Effect |
-|---|---|
-| `caudra connect` | Turn connect on, wait for the tunnel, and print the address, a sign-in link, and a `caudra link` command |
-| `caudra connect status` | Print whether the running server is registering, dialling the relay, or online, its address, when its certificate expires, whether QUIC or a WebSocket carries the tunnel, whether browsers reach it over HTTP/3, and any tunnel or certificate error. Exits with code 1 when no server runs |
-| `caudra connect disable` | Close the tunnel and set `enabled = false`. The server keeps its name and certificate, so `caudra connect` brings back the same address |
-| `caudra connect forget` | Forget this device, and the devices kept at other locations, locally and queue their revocation at the relay. The next `caudra connect` registers a new device. Works when no server runs too |
-| `caudra connect rotate` | Give the server a new secret label, and with it a new address, and revoke the devices kept at other locations. See [Rotate the address](#rotate-the-address) |
+| --- | --- |
+| `caudra connect status` | Shows registration and connection status, address, certificate expiry, tunnel transport, HTTP/3 availability, and tunnel or certificate errors. Exits with code 1 if no server runs |
+| `caudra connect disable` | Closes the tunnel and sets `enabled = false`. The server keeps its name and certificate. Run `caudra connect` to restore the address |
+| `caudra connect forget` | Removes the active and kept devices locally and queues [revocation](#device-revocation), even without a running server. The next `caudra connect` registers a new device |
+| `caudra connect rotate` | [Changes the secret label](#rotate-the-address) and revokes devices kept at other locations |
 
-The server keeps its keys and certificates in `connect/` in the [state directory](/docs/configuration/#directory-layout), in files only your user can read.
+Right after you turn Connect off, enabling it again can fail with `caudra connect is busy with another change. Try again in a moment.` for a couple of seconds while the tunnel closes.
 
-When forgetting a device, or moving it to or from a self-hosted relay, Caudra first saves its old identity in owner-only files under `connect-retiring/`, then clears the active device. It never reuses a retiring device. A move between hosted locations keeps the old device instead, under `connect-kept/`, as [Locations](#locations) describes. An unreachable old relay does not block a move or `forget`.
+### Connect in the web UI
 
-`caudra serve` retries revocation with backoff, at most an hour between attempts, even while connect is off. It keeps retrying until the relay confirms that the device is revoked or that a previously registered device is gone. Retirement records do not expire. Repeated failures are logged at most daily for each retirement. Offline `forget` tries once and reports if a later server run must finish revocation.
+The `caudra connect` [server page](/docs/serve/web-ui/#server-pages) beside `Devices` shows the address and setup progress.
 
-If the original registration reply was lost, Caudra registers the same key again to recover or establish its name before revoking it. A missing-device reply alone does not finish that retirement because the original registration might still be in progress. If registration was never sent or the relay refused it, a missing-device reply finishes retirement without another registration attempt.
+- The badge reads `Off`, `Registering`, `Connecting`, `Waiting for address`, `Waiting for certificate`, `Online`, `Error`, or `Suspended`.
+- During setup, icons mark `Register with the relay`, `Open the tunnel`, `Get a public address`, `Get an HTTPS certificate`, and `Reachable from anywhere`.
+- The card shows the address as text with the reason for the wait. Once browsers can reach it, the link opens in a new tab and a button copies it. Errors and warnings stay on the card.
+- `Details` shows what each step awaits, the location, tunnel transport, certificate expiry, and last Certificate Transparency check. It includes `Rotate address` and `Forget`. `Enable` and `Disable` save the same setting as the CLI.
 
-If a relay is gone for good, its retirement keeps retrying in the background. Pending retirements are not shown by `caudra connect status`. To abandon revocation, stop `caudra serve` and delete that device's file under `connect-retiring/` in the state directory. Caudra then cannot revoke the old device if its relay returns.
+### Device revocation
+
+`caudra connect forget` and moves to or from a self-hosted relay retire the old device even if its relay is unreachable.
+
+| Owner-only files in the [state directory](/docs/configuration/#directory-layout) | What the server keeps |
+| --- | --- |
+| `connect/` | Active keys and certificates |
+| `connect-kept/` | Devices available for a [move back to a hosted location](#locations) |
+| `connect-retiring/` | Old identities saved before removal from active use. Caudra never reuses them |
+
+- Offline `forget` tries revocation once and reports if `caudra serve` must finish it later.
+- Even with Connect off, `caudra serve` keeps retrying until the relay confirms revocation or confirms a registered device is gone.
+- Pending retirements never expire and do not appear in `caudra connect status`. The server logs repeated failures.
+
+To abandon revocation for a relay that is gone permanently, stop `caudra serve` and delete the device's file under `connect-retiring/`. Caudra then cannot revoke that device if the relay returns.
 
 ## Locations
 
-Hosted devices use one of two relay locations:
+Hosted devices use one of two relay locations.
 
 | Location | Relay | Device address |
-|---|---|---|
+| --- | --- | --- |
 | Europe, Falkenstein, Germany (`eu`) | `https://eu.relay.caudra.net` | `<label>.<name>.eu.d.caudra.net` |
 | United States, Ashburn, Virginia (`us`) | `https://us.relay.caudra.net` | `<label>.<name>.us.d.caudra.net` |
 
-The default, **Closest (automatic)**, measures the fastest relay from where `caudra serve` runs, through any proxy or VPN. At registration it makes three fresh connections to each relay, in parallel across locations, and compares each location's lowest round-trip time. Each location has a three-second budget. Unreachable locations are skipped. If none answers, registration retries later.
+`Closest (automatic)` chooses the fastest reachable relay at registration, as measured from `caudra serve` through any proxy or VPN. If neither answers, registration retries later. Restarts, network changes, and switching back to automatic selection keep an existing hosted device in place.
 
-Auto chooses once. The device stays on that relay across restarts and network changes. To choose a location yourself, use **Location** under **Details** in the Devices panel or run:
+Choose `Location` under `Details` on the `caudra connect` page or run one of these commands. Choosing a location also enables Connect.
 
-```bash
-caudra connect --location eu
-caudra connect --location us
-caudra connect --location auto
+| Command | Global `caudra.toml` under `[connect]` |
+| --- | --- |
+| `caudra connect --location auto` | `location = "auto"` (default) |
+| `caudra connect --location eu` | `location = "eu"` |
+| `caudra connect --location us` | `location = "us"` |
+
+- `caudra connect status` shows the region and whether Connect chose it automatically.
+- With the default setting, a legacy device outside the hosted locations moves on the next server start or enable.
+- For a [self-hosted relay](/docs/connect/self-host/), set `relay` and leave `location` unset or `"auto"`. Only self-hosted relays use `device_zone`. Hosted addresses always use `d.caudra.net`.
+
+### Move between hosted locations
+
+A move gives the server a different address and keeps the previous device for a return trip.
+
+```mermaid
+flowchart TD
+  A[Move to a reachable location] --> B{Kept device there?}
+  B -->|no| C[Register a new random name]
+  B -->|yes| D{Relay still knows it?}
+  D -->|no| E[Queue revocation]
+  E --> C
+  D -->|yes| F{Certificate expired?}
+  F -->|yes| G[Renew under the same name]
+  F -->|no| H[Reuse the address and certificate]
 ```
 
-The choice is saved as `location = "auto"`, `"eu"`, or `"us"` under `[connect]` in the global `caudra.toml`. `caudra connect status` shows the chosen region and whether auto chose it. Returning to auto keeps an existing hosted device where it is.
+1. Confirm the move in the web UI or CLI, even for plain `caudra connect` if enabling moves the device. The CLI shows the old address and the destination address or its pattern if registration assigns the name. For scripts, pass `--yes`.
+2. If another client changes the device before confirmation takes effect, refresh the status and confirm again.
+3. Sign in at the new address. Nodes with LAN or tailnet access learn it automatically. Nodes with only Connect access need new invitations.
 
-Choosing a location in Devices also enables connect, even when it is Off. Auto is the default, so a legacy device whose relay is not one of the hosted locations moves at the next server start or enable.
+Editing `location` by hand moves a device outside that location at the next server start without confirmation.
 
-Moving to another location checks that the destination answers and keeps the old device, with its name, secret label, and certificate, in owner-only files under `connect-kept/` in the state directory. The first move to a location registers a new device there with a new random name. Moving back asks the relay whether it still knows the kept device. If it does, the server returns to that address and certificate without a new registration or certificate order, and bookmarks and QR codes for that address work again. If the kept certificate expired while the server was away, the server renews it under the same name. If the relay no longer knows the kept device, for example after 90 days without contact, Caudra queues it for revocation and registers a new device. A kept device has no tunnel, so its address does not answer while the server is at the other location. The [certificate watch](/docs/connect/security/#trust-model) covers only the active device. [Rotating the address](#rotate-the-address) and `caudra connect forget` revoke the kept devices.
+- Caudra checks that the destination answers before moving. It keeps the old name, label, and certificate in `connect-kept/`. The old tunnel closes, so its address, bookmarks, and QR codes stop working. The [certificate watch](/docs/connect/security/#trust-model) covers only the active device.
+- Returning to a kept device restores its address, bookmarks, and QR codes. The relay forgets devices after 90 days without contact.
+- [Rotating the address](#rotate-the-address) or running `caudra connect forget` revokes kept devices.
 
-The CLI and Devices panel ask for confirmation first, including plain `caudra connect` when enabling would move the device. The CLI shows the old address and the destination address, or the destination address pattern when the new name is assigned at registration. For scripts, pass `--yes`. If another client changes the device before confirmation is applied, refresh its status and confirm again.
+### Hosted data locations
 
-Editing `location` by hand moves a non-fitting device at the next server start without asking.
+Each hosted relay holds only its region's devices. An EU device's tunnel, traffic, DNS answers, and relay copy stay in the EU.
 
-Nodes that still reach this server over LAN or a tailnet learn the new address automatically. A node that reaches it only through connect needs a new invitation. Existing bookmarks and QR codes stop working, and browsers must sign in at the new address.
-
-An EU device's tunnel, traffic, DNS answers, and relay copy stay in the EU. Each relay holds only its own region's devices. One issuer in the EU stores every device's name, public key, certificates, and registration network, including US devices. Device names are public in Certificate Transparency logs, and secret labels are not.
-
-For a self-hosted relay, set `relay` instead. `location` does not apply and must be unset or `auto`.
-
-`device_zone` applies only to self-hosted relays. Hosted locations always use `d.caudra.net` and ignore this setting.
+One EU issuer stores every device's name, public key, certificates, and registration network, including those of US devices. Certificate Transparency logs publish device names and omit secret labels.
 
 ## Browsers
 
-Open the sign-in link that `caudra connect` prints, or scan its QR code. While the certificate is valid, `caudra serve pair` and **Pair a device** list **caudra connect** first, with the same one-time code as the other interfaces. Before that, they say that the address waits for its certificate and list the other interfaces. [Signing in](/docs/serve/sign-in/) works as it does at any other address. A browser keeps one sign-in per address, so a browser signed in on your LAN signs in once more at the connect address.
+Open the sign-in link from `caudra connect` or scan its QR code. [Sign-in](/docs/serve/sign-in/) applies to one address, so a browser signed in on your LAN signs in again at the Connect address.
 
-While connect is on, the server answers requests for its connect address over HTTPS without an `allowed_hosts` entry.
+- With a valid certificate, `caudra serve pair` and `Pair a device` list `caudra connect` first. All interfaces share the one-time code. While the certificate is pending, they say that the address waits for it and list the other interfaces.
+- While Connect is on, the server accepts HTTPS for its Connect address without an `allowed_hosts` entry.
+- When the relay accepts QUIC, HTTP/2 and HTTP/1.1 responses advertise HTTP/3 in `Alt-Svc`. Browsers can switch on a later request. HTTP/3 connections survive tunnel reconnects and browser network changes.
+- To keep browsers on HTTP/2 and HTTP/1.1, set `http3 = false` under [`[connect]`](/docs/configuration/#connect) and restart `caudra serve`. The server refuses HTTP/3, so even browsers that remember it fall back to HTTP/2 immediately. `caudra connect status` and the web UI show whether HTTP/3 is on and why it is off.
 
-When the relay takes QUIC, browsers also reach the server over HTTP/3. Responses on HTTP/2 and HTTP/1.1 then carry an `Alt-Svc` header that names HTTP/3, so a browser switches on a later request. A connection keeps working when the tunnel reconnects or the browser changes networks. To keep browsers on HTTP/2 and HTTP/1.1, set `http3 = false` under [`[connect]`](/docs/configuration/#connect) and restart `caudra serve`. The server then refuses HTTP/3 connections, so a browser that remembered HTTP/3 goes back to HTTP/2 at once. `caudra connect status` and the web UI show whether HTTP/3 is on, and why not.
+### Browser sockets
 
-While HTTP/3 is on, a browser with WebTransport opens the page's sockets for chats, terminals, the workbench, and the browser viewer over WebTransport. When a session fails to open, that socket opens as a WebSocket instead. When a session does not open within 3 seconds, or the browser cannot start one, the page's later sockets open as WebSockets too, until you reload it. Once a session has opened, a failure closes its socket without a WebSocket attempt, as a dropped WebSocket closes.
+With HTTP/3 on, browsers that support WebTransport use it for chats, terminals, the workbench, and the browser viewer.
 
-On Android, the [mobile app](/docs/mobile/addresses/) also opens its sockets to a hosted connect address over HTTP/3.
+| WebTransport result | Socket behavior |
+| --- | --- |
+| Session fails to open | That socket opens as a WebSocket |
+| Browser cannot start a session or it takes longer than 3 seconds to open | This and later sockets use WebSockets until the page reloads |
+| Session fails after opening | The socket closes without a WebSocket retry |
 
-The server dials its tunnel to the relay over QUIC. When QUIC does not reach the relay within 3 seconds, the tunnel runs over a WebSocket instead, and HTTP/3 still works through it. The server tries QUIC again after 30 seconds, then waits twice as long after each failure, at most 10 minutes. A QUIC tunnel that ends within 30 seconds counts as a failure. When an HTTP proxy carries the server's traffic to the relay, the tunnel always runs over a WebSocket and the server never tries QUIC. Moving the tunnel to QUIC closes the HTTP/2 and HTTP/1.1 connections that the WebSocket tunnel carried, and browsers open them again. HTTP/3 connections stay open. `caudra connect status` shows which one carries the tunnel.
+The [Android app](/docs/mobile/addresses/) also opens sockets to hosted Connect addresses over HTTP/3.
+
+### Tunnel transport and proxies
+
+`caudra connect status` shows whether QUIC or a WebSocket carries the server's tunnel. HTTP/3 works over either tunnel.
+
+- If QUIC cannot reach the relay, the server uses a WebSocket and tries QUIC again later.
+- Switching to QUIC closes HTTP/2 and HTTP/1.1 connections on the WebSocket tunnel. Browsers reopen them. HTTP/3 connections stay open.
+- The tunnel follows Caudra's proxy settings, including `NO_PROXY`. Through an `http://` proxy it uses HTTP `CONNECT` with optional Basic authentication and always uses a WebSocket. Other proxy schemes produce a status error instead of a direct connection.
 
 ## Linked nodes
 
-Run the `caudra link` command that `caudra connect` printed to pair a node through the relay. A TUI on that machine reaches the hub through its `caudra node`, as [Link a TUI](/docs/serve/link-tui/) describes. Nodes skip the TLS certificate check on a connect address. The Noise handshake inside TLS proves the hub's key, which the node pinned when it paired, and the invitation's secret never crosses the network. So a node links as soon as the server registers, on the self-signed certificate the server presents until its real one arrives, and it keeps linking if the certificate authority is slow.
+Run the `caudra link` command from `caudra connect` to pair a node through the relay. A [TUI on that machine](/docs/serve/link-tui/) reaches the hub through `caudra node`.
 
-A node dials a connect address over QUIC, as a WebSocket over HTTP/3, and over TCP 250 milliseconds later, or at once if QUIC fails sooner. The first connection to open carries the link. When QUIC opens but the Noise handshake over it fails or stalls, and a new TCP connection then links, TCP gets the 250 millisecond head start at that address for 5 minutes, twice as long after each further such failure, at most 6 hours. Outside that time, a link over TCP makes the next dial to that address start both at once. After a dial that links over neither, the next dial uses QUIC alone and the one after it TCP alone. The node keeps this in memory until it exits. Links to direct and Tailscale addresses, and links through an HTTP proxy, always use TCP. With `http3 = false`, the server refuses QUIC, so nodes link over TCP. The Noise handshake is the same over both.
+Nodes can link as soon as the server registers, even while it presents a self-signed certificate. At a Connect address, nodes skip TLS certificate verification. Inside TLS, the Noise handshake verifies the hub key pinned at pairing over either transport. The invitation secret never crosses the network.
+
+At a Connect address, a node tries a WebSocket over HTTP/3 on QUIC and TCP, and the first connection to open carries the link. These links use TCP only:
+
+- links to direct and Tailscale addresses
+- links through an HTTP proxy
+- links to a server with `http3 = false`, which refuses QUIC at its Connect address
 
 ### Address fallback
 
-A hub tells remote nodes its direct addresses except loopback, its Tailscale addresses, and its connect address while connect is on. It sends the list each time a node links, and again when the list changes, such as when you turn connect on or off. The node keeps the list in `link/hubs.json` and replaces it each time.
+A linked node can follow its hub off the local network and return without pairing again. To link, the node tries addresses in this order:
 
-To link, a node first dials the address that worked last time. Then it tries the direct and Tailscale addresses, waiting up to 3 seconds for each, and then the connect address. A laptop paired on your LAN therefore reaches the hub through the relay when you take it elsewhere.
+1. The last working address, recorded as `url` in `link/hubs.json`, while the hub still lists it.
+2. The hub's direct and Tailscale addresses, waiting up to 3 seconds for each.
+3. The Connect address, if the hub lists it.
 
-While a node is linked through the relay, it tries the hub's direct and Tailscale addresses again in the background: 5 seconds after the link opens, then after 30 seconds, waiting twice as long after each try that fails, at most 10 minutes. A new list of addresses from the hub starts the waits over. It skips addresses that a proxy would carry. When one address completes the Noise handshake, the node opens a link there, and the hub closes the link through the relay once the new one works. The node's sessions stay online during the move. Sockets that a page opened to the node through the old link close, and the page opens them again over the new one. The address becomes the one that worked last.
+- The hub sends its direct addresses except loopback, its Tailscale addresses, and its Connect address when enabled. The node replaces `addresses` in `link/hubs.json` on each link and each change. An older pairing has only its original address until it links once.
+- Editing `url` alone cannot direct the node to an unlisted address.
+- On a relay link, the node checks the direct and Tailscale addresses again in the background. Checks skip addresses that require a proxy.
+- With [direct connections](#direct-connections) on, a TCP link to a LAN or Tailscale IP also tries QUIC on that IP at the hub's direct port, under the Connect host name, in the same background checks. A failed attempt leaves TCP in place. Links made by host name, such as `studio.local`, stay on TCP.
+- After the Noise handshake succeeds, the node opens the new link before the hub closes the old one. Sessions stay online. The page reopens affected sockets over the new link, and the node records the new address as last working.
 
-When the hub has [direct connections](#direct-connections) on, a node linked over TCP to one of the hub's LAN or Tailscale IP addresses also tries QUIC at the hub's direct port on that same IP, on the same schedule. It dials under the connect address's name and moves the link the same way when QUIC works. When QUIC fails, the link stays on TCP. A node that dialed a host name, such as `studio.local`, stays on TCP.
-
-**Nodes** in the web UI shows the network each node's link crosses, **LAN**, **Direct**, **Tailscale**, **Relay**, or **This machine**, and whether QUIC or TCP carries it, such as `Relay · QUIC`, as [Nodes](/docs/serve/nodes/) describes.
-
-`url` in `link/hubs.json` records the address that worked last. The node dials it only while `addresses` lists it, so editing `url` by hand no longer moves a node to another address. A node paired before this version has only the address it paired at, until it links once.
+[`Nodes`](/docs/serve/nodes/) shows the route (`LAN`, `Direct`, `Tailscale`, `Relay`, or `This machine`) and transport (`QUIC` or `TCP`), for example `Relay · QUIC`.
 
 ## Direct connections
 
-A node away from the server's networks can link to the server over the internet without the relay. This is off by default, because it tells the server's public IP address to every node and device paired with it. Turn it on in the global `caudra.toml` and restart `caudra serve`:
+Direct connections let remote nodes bypass the relay over the internet. They default to off because they disclose the server's public IP address to paired nodes and devices.
+
+To enable direct connections, set this in the global `caudra.toml` and restart `caudra serve`:
 
 ```toml
 [connect]
 direct = true
 ```
 
-The server then takes QUIC connections from clients on the UDP socket that carries its tunnel. The relay tells the server the public address and port it saw that socket arrive from. The server offers that address and each global IPv6 address of its network interfaces, at the same port. It offers no public address while the tunnel runs over a WebSocket or through a proxy, because then it has no UDP socket that the internet reaches. The server also offers its Tailscale and local network addresses at that port, so that clients already on those networks can use QUIC there. Hole punching never uses these.
+The server accepts QUIC on the UDP port it uses for its tunnel.
 
-The server sends its addresses to each linked node over the link, and only to a node whose version understands them. A node keeps them in memory and never writes them to `link/hubs.json`. While it is linked through the relay, it tries them over QUIC in its background check, after the direct and Tailscale addresses, as [Address fallback](#address-fallback) describes. It skips them when a proxy would carry the connect address. The node dials under the connect address's name, and the Noise handshake proves the server's key, as it does through the relay. A link that moves shows as **Direct** in `/link` and **Nodes**.
+| Address | Availability |
+| --- | --- |
+| Public address and port reported by the relay, plus each global IPv6 address at that port | No public offer with a WebSocket tunnel or a proxy |
+| LAN and Tailscale addresses at the same port | For QUIC on those networks only. Hole punching skips them |
 
-A direct connection gets the same checks as one through the relay. The server closes a connection whose TLS server name lacks the current secret label, refuses a request for another host, and counts failed [sign-ins](#sign-ins-from-the-internet) against the address the connection came from. It asks a client it has not heard from before to prove its address, and takes at most 8 direct connections from one address at once. Turning connect off, forgetting the device, a suspension, and a revocation close the socket and every direct connection on it.
+- Compatible nodes receive the addresses over their link without saving them to `link/hubs.json`. During [background checks](#address-fallback) on a relay link, nodes try public addresses after direct and Tailscale addresses. They skip public addresses if the Connect address requires a proxy.
+- The node uses the Connect host name and verifies the server key with Noise. `/link` and `Nodes` mark a public link `Direct`.
+- Signed-in devices get the `direct` list and host name from `GET /api/addresses`. [Android](/docs/mobile/addresses/) uses them for chat and terminal sockets. Browsers never use them.
 
-Most home routers and firewalls drop QUIC that the server did not start. When no offered address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends then send small signed packets at each other's public address for up to 3 seconds, from the sockets that carry their QUIC, so each router sees outgoing traffic and lets the other end's packets in. The node then dials again. The server counts a connection from an address whose punch it verified in the last 60 seconds as hole-punched. A node asks at most 3 times per link, a device at most 3 times a minute, and the server runs one round at a time for each.
+Direct connections require the current secret label in the TLS server name. The server closes connections without it, rejects requests for other hosts, and counts failed [sign-ins](#sign-ins-from-the-internet) against the source address.
 
-A client may reach the relay over IPv6 while the server offers only IPv4 addresses, as a phone on mobile data often does. Before each round, the client sends one small request to the relay over each address family it has, from the same socket, so the server learns the client's public address in both. A device sends it to `POST /api/direct/punch/gather` with its device token. A node has no device token, so it sends the request to `POST /link/gather` with the number of the round it is about to ask for over its link. Only the node and the server know that number. The server punches only toward client addresses in a family it offers an address in. The client punches only toward offered addresses in a family it reached the relay over. Both ends log at the `info` level whether a round got through.
+- New clients must prove their address. The limit is 8 simultaneous direct connections per address.
+- Disabling Connect, forgetting the device, suspension, or revocation closes the socket and all its connections.
 
-Punching fails when both routers give each new destination a different public port, as many mobile networks and some corporate firewalls do, and when UDP to the relay is blocked. The node then stays on the relay. A server with a public IPv6 address and a firewall that lets UDP through to its port needs no punching.
+### Hole punching
 
-Signed-in devices also get the addresses from `GET /api/addresses`, in a `direct` list beside the host name to dial them under. Browsers never use them. The Android app dials them for chat and terminal sockets, as [Addresses](/docs/mobile/addresses/) describes.
+Hole punching lets a client and server behind routers or firewalls try a direct QUIC connection when unsolicited UDP traffic cannot get through.
 
-`caudra connect status` shows whether direct connections are on and at which addresses, and how many linked nodes and devices reach the server directly or through the relay. When it offers no public address or no IPv6 address, it says why: the tunnel runs over a WebSocket, the relay did not report the server's public address, or the machine has no global IPv6 address. A relay that reports no address needs an update. **Details** on the **caudra connect** page's card shows the same under **Direct connections**. **Devices** and **Nodes** show a direct connection as `Direct · IPv6`, `Direct · Public address`, or `Direct · Hole-punched`. A QUIC connection over Tailscale or the local network shows as **Tailscale** or **LAN**, with QUIC as its transport.
+When no offered public address answers, a node linked through the relay over QUIC asks the server to punch a hole. Both ends send packets to each other's public address, and the node dials again. If that fails, the node stays on the relay.
+
+- A server with public IPv6 and an open UDP port needs no punching.
+- Punching fails if UDP to the relay is blocked or both routers assign a different public port per destination, as on many mobile and some corporate networks.
+- A phone using IPv6 to reach the relay can still punch toward an IPv4 server if the phone also has IPv4 connectivity.
+- Both ends log at `info` whether a round got through.
+
+### Direct connection status
+
+`caudra connect status` and `Direct connections` under `Details` on the `caudra connect` page show whether direct connections are on, the addresses, and counts of nodes and devices connected directly or through the relay.
+
+The CLI explains missing addresses:
+
+- `No public address, because the tunnel runs over a WebSocket and the relay sees no UDP address for this server.`
+- `No public address, because the relay did not report one. The relay may need an update.`
+- `No IPv6 address, because this machine has no global IPv6 address.`
+
+`Devices` and `Nodes` show `Direct · IPv6`, `Direct · Public address`, or `Direct · Hole-punched`. Local QUIC connections show `Tailscale · QUIC` or `LAN · QUIC`.
 
 ## What the relay sees
 
-The relay sees server names, client addresses, and when connections open and close, but not what they carry. See [Relay trust and limits](/docs/connect/security/).
+The [relay](/docs/connect/security/) sees server names, client addresses, and connection times. Traffic content stays encrypted.
 
 ## Trust model
 
-Whoever runs the issuer can obtain a certificate for your server's name. See [Relay trust and limits](/docs/connect/security/#trust-model).
+The issuer's operator can [obtain a certificate for your server's name](/docs/connect/security/#trust-model).
 
 ## Rotate the address
 
-Rotate the address when it reached someone who should not have it, such as through a shared screenshot or a forwarded link. The server keeps its name and certificate and makes a new secret label, so only the label part of the address changes. It also revokes the devices it kept at other hosted locations, so their addresses stop working for good, and a later move there registers a new name. Run:
+Rotate a Connect address exposed in a screenshot or forwarded link to replace its secret label while keeping the name and certificate.
 
-```bash
-caudra connect rotate
-```
+Rotation leaves browser sign-ins and node pairings intact. For a lost or compromised device, [sign it out](/docs/serve/sign-in/#devices) in `Devices` and [revoke its nodes](/docs/serve/nodes/) before rotating. Anyone with the new address still needs to sign in.
 
-The command shows the current address and asks for confirmation. Without a terminal, pass `--yes`. In the web UI, open Devices, choose **Details** on the caudra connect card, then **Rotate address**. Connect must be on, and the relay must hold the server's current label. Otherwise the command says why and changes nothing. While connect is busy with another change, such as turning off, the command says so. Try again in a moment.
+Rotation needs Connect on and the relay holding the current label. Otherwise the command explains why it cannot rotate and changes nothing.
 
-The server sends the hash of the new label to the relay and keeps the current label until the relay accepts it. Once the relay accepts it, the old address stops working. The relay refuses new connections to it, and the server refuses new requests for it on connections that are already open. Sockets that are already open, such as a signed-in browser's live updates or a terminal, stay open until they close. The tunnel stays open. Bookmarks, sign-in links, and QR codes for the old address stop working. A browser that rotated through the old address and is still signed in when the relay accepts opens the new address and signs in there. Other browsers sign in again at the new address. Linked nodes keep their link and get the new address over it, including nodes that reach the server only through connect, so they need no new invitation. A node that reaches the server only through connect and was not linked during the rotation needs a new invitation. The [mobile app](/docs/mobile/addresses/) learns the new address the next time it reaches the server at a local or Tailscale address. A phone that reaches the server only through connect must pair again.
+1. Run `caudra connect rotate` or choose `Details` then `Rotate address` on the `caudra connect` page.
+2. Confirm the current address. Without a terminal, pass `--yes`. If another change is in progress, retry in a moment.
 
-Rotations count against the relay's limit of 4 label changes per server in 24 hours. Past that limit, the current address keeps working, and `caudra connect status` and the web UI say that the rotation is waiting and why. The server sends the new label again at least once an hour until the relay accepts it. A server that stops before the relay answers keeps the new label pending. At its next start, it moves to the new label at once if it saved that the relay accepted it. Otherwise it keeps the current label and sends the new one again. From just before the server sends the new label until the relay answers for certain, the server also answers at the new address, after a restart as well, so a relay that took the new label before its answer was lost never leaves the server unreachable. A relay that predates labels, or that calls the request malformed, ends the rotation, unless the relay may already hold the new label from an earlier attempt. The current address keeps working, and `caudra connect status` and the web UI say that the relay refused the new address until you rotate again or forget the device. While it is unclear whether the relay took the new label, such as after a network failure, the server tries again after 2 seconds, then waits longer after each failure, at most a minute. After any other refusal, it tries again at its next device check. While connect is off, `caudra connect status` and the web UI say nothing of a pending rotation, and it resumes at the next start. When a browser on the current address starts a rotation that waits, the caudra connect section warns that this browser loses the address once the relay accepts the new one. A browser on the current address whose rotation finishes without a sign-in link for the new address gets a warning that it can no longer reach the server at the old address. When the rotation fails and the server then no longer answers at the old address, the warning says that the address may have changed. Either way, it then needs a sign-in link from another signed-in device or from `caudra serve pair`.
+Rotation revokes devices kept at other hosted locations permanently. Returning to one registers a new name.
 
-Rotation protects the address, not credentials. It signs no browser out and unpairs no node. Anyone with the new address still needs to sign in. For a lost or compromised device, [sign it out](/docs/serve/sign-in/#devices) in Devices, [revoke](/docs/serve/nodes/) any linked node it held, and then rotate the address.
+### After the relay accepts a rotation
+
+The old Connect address stops working once the relay accepts the new label hash. The tunnel stays open.
+
+| Client or connection | What changes |
+| --- | --- |
+| Old address | The relay refuses new connections. The server rejects new requests even on existing connections. Open sockets, including live updates and terminals, stay open until they close |
+| Bookmarks, sign-in links, and QR codes | Those for the old address stop working |
+| Browser that started rotation at the old address | If still signed in when the relay accepts, it opens the new sign-in link when available |
+| Other browsers | Sign in again at the new address |
+| Linked nodes | Keep the link and receive the new address over it, even with only Connect access |
+| Offline node with only Connect access | Needs a new invitation |
+| [Mobile app](/docs/mobile/addresses/) | Learns the address on its next local or Tailscale connection. With only Connect access, pair again |
+
+### Pending or refused rotations
+
+`caudra connect status` and the web UI show `Address rotation pending:` with the reason while a rotation waits. The current address keeps working.
+
+| Condition | Server behavior |
+| --- | --- |
+| Relay limit of 4 label changes per server in 24 hours | Retries until accepted |
+| Uncertain reply, including network failure | Retries. From just before submission until a definite reply, the server also answers at the new address, even after restart |
+| Relay predates labels or rejects the request as malformed | Ends rotation unless an earlier attempt could have succeeded. The refusal stays visible until you rotate again or forget the device |
+| Other refusal | Retries at the next device check |
+| Server restarts | Switches immediately if acceptance was saved. Otherwise keeps the pending label and retries |
+| Connect off | Hides pending rotation until Connect starts again and resumes it |
+
+If you rotate from the current address, the web UI warns when you need a sign-in link from another signed-in device or `caudra serve pair`.
+
+| When | Warning begins with |
+| --- | --- |
+| Rotation waits | `This browser uses the current address. Once the relay accepts the new one, this browser can no longer reach this server here.` |
+| Rotation finishes without a sign-in link | `This browser can no longer reach this server at its old address.` |
+| Rotation fails and the server stops answering | `The rotation failed and this server no longer answers here, so it may have moved to a new address that this browser cannot reach.` |
 
 ## Sign-ins from the internet
 
-Anyone who knows the connect address can open it and reach the sign-in page. A sign-in code is 256 random bits, works once, and expires after 5 minutes, which makes it too long to guess. After 10 failed sign-ins in a minute from one network, an IPv4 address or an IPv6 /64, the tunnel answers further attempts from that network with `429 Too Many Requests`. Successful sign-ins do not use this budget. There is no shared sign-in limit that one network can exhaust for everyone else.
+Anyone who knows the Connect address can reach the sign-in page. A code has 256 random bits, works once, and expires after 5 minutes.
 
-Each sign-in prints a line in the server's terminal with the browser and the address it came from. If you did not cause a line, someone else used a link. Open [Devices](/docs/serve/sign-in/#devices) and sign every device out.
+- After 10 failed sign-ins in a minute from one IPv4 address or IPv6 `/64`, further attempts from that network get `429 Too Many Requests`. Successes and other networks do not count against that limit.
+- Each sign-in prints the browser and source address in the server terminal. If you did not initiate one, someone else used a link. Sign every device out in [`Devices`](/docs/serve/sign-in/#devices).
 
 ## Certificates
 
-From the moment it registers, the server presents a self-signed certificate, which linked nodes accept and browsers refuse. It then makes a TLS key and sends the relay a certificate request, and the relay orders a wildcard certificate for every name below the server's name, such as `*.quiet-otter-7f3k.eu.d.caudra.net`. The relay never receives the TLS key. The server keeps the certificate across restarts and renews it with a fresh key inside the window the certificate authority sets.
+`caudra serve` starts with a self-signed certificate that nodes accept and browsers refuse. It generates a TLS key locally and sends only a certificate request to the relay.
 
-Before the server presents a certificate and shows its browser link, it checks that the certificate holds its own TLS key and names the wildcard below its own name and nothing else. When the relay hands it any other certificate, the server waits an hour before it asks again. The server asks the relay about its certificate every hour. When the relay reports it revoked, the server orders a new one with a fresh key at once, and keeps presenting the old one until the new one arrives.
-
-The default relay orders from Let's Encrypt, which limits how many new certificates one domain gets each week. Renewals do not count. In a week when many new servers register, a new name may wait for its certificate. `caudra connect status` says so, and linked nodes work meanwhile. While the relay cannot reach the certificate authority, it turns orders away without counting them, and the server tries again later.
+| Event | Result |
+| --- | --- |
+| First order | The relay orders a wildcard such as `*.quiet-otter-7f3k.eu.d.caudra.net`. The private key stays on the server |
+| Certificate arrives | Before presenting it or showing the browser link, the server checks its key and requires exactly the wildcard below its own name. After a mismatch it asks again later |
+| Restart or renewal | The certificate survives restarts. The server renews with a fresh key in the certificate authority's renewal window |
+| Relay reports the certificate revoked | The server immediately orders a replacement with a fresh key and presents the old certificate until the new one arrives |
+| Let's Encrypt weekly limit on new certificates per domain | New names on the default relay wait. `caudra connect status` reports the delay. Nodes still link. Renewals do not count |
+| Certificate authority unreachable | The relay refuses orders without counting them. The server retries later |
 
 ## Abuse and limits
 
-Connect is for reaching your own server, not for serving the public, and the relay limits how many client networks reach each device. See [Relay trust and limits](/docs/connect/security/#abuse-and-limits).
+Connect is for access to your own server. The relay [limits how many client networks reach each device](/docs/connect/security/#abuse-and-limits).
 
 ## Limits
 
-`caudra-relay` limits new servers, certificate orders, connections, and bandwidth by default, and a relay you run sets its own. See [Relay trust and limits](/docs/connect/security/#limits).
+`caudra-relay` sets [configurable limits](/docs/connect/security/#limits) on registrations, certificate orders, connections, and bandwidth.
 
 ## Run your own relay
 
-The relay is the `caudra-relay` program, and you can run it on a domain of your own. See [Run your own relay](/docs/connect/self-host/).
+You can [run `caudra-relay` on your own domain](/docs/connect/self-host/).

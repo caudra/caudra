@@ -3,49 +3,66 @@ title: "Run your own relay"
 description: "Run caudra-relay on a domain of your own: DNS records, the relay, the issuer, and the zone."
 ---
 
-The relay is the `caudra-relay` program, and you can run it on a domain of your own. It needs a host with a public IP address and port 443 free, and a domain whose DNS Cloudflare or Porkbun serves. The issuer answers the certificate authority's DNS challenges for server names through that DNS host's API.
+`caudra-relay` gives Caudra servers HTTPS addresses on your domain. You need a public IP address, port 443, and a domain with DNS at Cloudflare or Porkbun.
 
 ## DNS records
 
-In the zone, point two names at the host with A and AAAA records. [`caudra-relay dns`](#manage-the-zone) can write them, along with every other record the zone needs:
+Point both names at the relay with A and AAAA records. [`caudra-relay dns`](#manage-the-zone) can manage the whole zone.
 
 | Name | Serves |
-|---|---|
-| `relay.example.net` | the relay's API and the servers' tunnels |
-| `*.d.example.net` | each server, at `<label>.<name>.d.example.net` |
+| --- | --- |
+| `relay.example.net` | Relay API and server tunnels |
+| `*.d.example.net` | Servers at `<label>.<name>.d.example.net` |
 
-At Cloudflare, set both to **DNS only**. Cloudflare's proxy would end TLS itself, and the relay must receive it untouched.
+At Cloudflare, select `DNS only` for both. The relay needs the original TLS connection, which the Cloudflare proxy would terminate.
 
-The issuer changes two kinds of records under the device zone. It writes a server's `_acme-challenge.<name>.d.example.net` TXT record, and while that record exists it also points `*.<name>.d.example.net` at `_relay.d.example.net` with a CNAME, which it creates before the TXT record. Without the CNAME, the challenge record would hide the server's addresses from the zone's wildcard, and they would stop resolving during each order. The wildcard answers `_relay.d.example.net` with the relay's addresses. The CNAME does not point at `relay.example.net`, because the certificate authority follows it when it looks up CAA records, and the relay's name allows only TLS-ALPN-01. Publish no records at `_relay.d.example.net`, so that its CAA lookup comes back empty and the device zone's CAA records apply. The issuer warns at start when it finds CAA records there. The issuer removes the CNAME with the last challenge record for that name. If creating the challenge record fails, the issuer tries to remove the new CNAME at once. At each start, it tries to remove every such CNAME that no challenge record needs, and every CNAME at a bare server name that older issuers wrote.
+### DNS credentials
 
-At Porkbun, every record has a TTL of at least 600 seconds, and the issuer waits up to 5 minutes for a challenge record to reach public resolvers, rather than 2 minutes at Cloudflare.
+The issuer uses the DNS provider's API to answer certificate challenges for server names. Keep separate credentials for [`caudra-relay dns`](#manage-the-zone) on your own machine.
 
-The relay orders its own certificate for `relay.example.net` with the TLS-ALPN-01 challenge on port 443, whether the issuer runs in the relay or on a host of its own. It orders the certificate when it first starts and renews it. Until it has that certificate, port 443 answers only the certificate authority's challenge, and `/healthz` answers `503`. A relay that already holds a certificate keeps serving it while the certificate authority is unreachable, and replaces it only once the new one is issued.
+| Provider | Issuer permissions | Challenge propagation wait |
+| --- | --- | --- |
+| Cloudflare | API token with `Zone`, `DNS`, `Edit` for this zone only | Up to 2 minutes |
+| Porkbun | API key with `dns` only, never `domains`. Restrict it to this domain and the host's address | Up to 5 minutes. Minimum TTL is 600 seconds for every record |
+
+### Device certificate challenges
+
+The issuer keeps device addresses resolvable while the challenge TXT record hides them from the zone wildcard.
+
+1. The issuer creates a CNAME from `*.<name>.d.example.net` to `_relay.d.example.net`. The zone wildcard supplies the relay addresses there.
+2. It creates the TXT record at `_acme-challenge.<name>.d.example.net`. If that fails, it tries to remove the new CNAME immediately.
+3. It removes the CNAME with the last challenge record for that name. At startup it also tries to remove unused challenge CNAMEs and older issuers' CNAMEs at bare server names.
+
+Publish no records at `_relay.d.example.net`. The certificate authority follows the CNAME for CAA checks. An empty CAA answer there lets the [device zone's CAA records](#caa-records) apply. Pointing at `relay.example.net` would allow only TLS-ALPN-01.
 
 ## Redirect the domain itself
 
-The relay can also answer for the domain itself, such as `example.net`, and redirect every HTTPS request there to a site of your choice. Start it with `--apex-host example.net --apex-redirect https://example.com/`, and publish the relay's addresses at the domain with [`caudra-relay dns --apex-redirect`](#manage-the-zone). The relay answers with `301` and the given URL as `Location`, without the request's path. It also sends `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload`, so the domain can join the browsers' HSTS preload list. That header covers every name under the domain. The relay's name and the servers answer only HTTPS.
+An optional redirect sends every HTTPS request for the domain itself to one URL, discarding the request path.
 
-The relay orders a separate certificate for the domain, with TLS-ALPN-01 as well. Until it has that certificate, connections to the domain close, and the relay's own name and the servers are not affected. A certificate authority that refuses the domain never delays the relay's own certificate.
+1. Start the relay with `--apex-host example.net --apex-redirect https://example.com/`.
+2. Publish the relay's addresses at the domain with [`caudra-relay dns`](#manage-the-zone) and `--apex-redirect`.
 
-Give whatever answers the challenges credentials for that alone:
+The relay returns `301` with the URL in `Location`. It sends `Strict-Transport-Security: max-age=63072000; includeSubDomains; preload` for browser HSTS preload eligibility. This header covers all subdomains. The relay and server names accept only HTTPS.
 
-| DNS host | Credentials |
-|---|---|
-| Cloudflare | An API token with Zone, DNS, Edit on this one zone only |
-| Porkbun | An API key with the `dns` permission only, never `domains`, restricted to this domain and to the address of the host that uses it |
-
-Both let the issuer write the challenge TXT records and the CNAME records at server names. Keep separate credentials for `caudra-relay dns` on your own machine.
+The domain gets a separate TLS-ALPN-01 certificate. Until it arrives, connections to the domain close. A refusal leaves the relay's certificate order and service to other names unaffected.
 
 ## Start the relay
 
-No release ships `caudra-relay` yet. Build its container image from a checkout of the [source](https://github.com/caudra/caudra):
+`caudra-relay` and `caudra-relay relay` both start the relay. No release includes it yet.
+
+Before starting the container:
+
+- Give UID `10001`, the container user, ownership of `/srv/caudra-relay`.
+- Allow TCP and UDP port `443` through the firewall. Browsers use UDP for HTTP/3.
+- Preserve client addresses. The relay uses them for quotas and reports them to servers for sign-in limits. Put nothing in front of the relay that replaces client addresses with its own.
+
+Build the image from a [source checkout](https://github.com/caudra/caudra):
 
 ```bash
 docker build -f caudra-relay/Dockerfile -t caudra-relay .
 ```
 
-Then run it, with the token in `CAUDRA_RELAY_CLOUDFLARE_TOKEN` in your shell:
+For Cloudflare, set `CAUDRA_RELAY_CLOUDFLARE_TOKEN` in your shell and substitute your zone ID:
 
 ```bash
 docker run --detach --restart unless-stopped --publish 443:443 --publish 443:443/udp \
@@ -60,9 +77,11 @@ docker run --detach --restart unless-stopped --publish 443:443 --publish 443:443
   caudra-relay
 ```
 
-The container runs as UID 10001, which must own `/srv/caudra-relay`. Browsers reach servers over HTTP/3 on UDP port 443, so the host's firewall must allow UDP 443 as well as TCP 443. The relay counts its quotas by client address, and each server counts sign-ins by the address the relay reports. Put nothing in front of the relay that replaces client addresses with its own.
+On first start, the relay orders its own `relay.example.net` certificate with TLS-ALPN-01 on port `443`, even with a separate issuer. Until it arrives, only that challenge works on port `443` and `/healthz` returns `503`. The relay renews the certificate and keeps serving the old one until a replacement arrives, even during a certificate authority outage.
 
-Each flag also reads the variable beside it:
+### Relay options
+
+`caudra-relay` accepts flags or the corresponding environment variables.
 
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
@@ -89,21 +108,45 @@ Each flag also reads the variable beside it:
 | `--metrics` | - | `127.0.0.1:9090` | The address of Prometheus `/metrics` and `/healthz` |
 | `--drain-secs` | `CAUDRA_RELAY_DRAIN_SECS` | `80`, at most `90` | How long `SIGTERM` waits for open connections |
 
-[Limits](/docs/connect/security/#limits) lists the quota flags. The relay logs JSON to standard output, one event per connection or QUIC flow without its content, and `RUST_LOG` sets the level, `info` by default. `caudra-relay` and `caudra-relay relay` both run the relay.
+See [Limits](/docs/connect/security/#limits) for quota flags. The relay writes JSON to standard output, one event per connection or QUIC flow, excluding content. `RUST_LOG` defaults to `info`.
 
 ## Run the issuer on a host of its own
 
-The issuer holds what can obtain a certificate for a server's name: the ACME account, the DNS credentials, and the registry that binds each name to its server's key. Run it as `caudra-relay issuer` on a second host that only the relay can reach, such as over a private network, so that someone who takes over the relay host cannot obtain a certificate for an existing name.
+A separate issuer protects existing device names if someone takes over the relay host. Run `caudra-relay issuer` on a second machine only the relay can reach, such as over a private network.
 
-The relay passes each server's signed request on unchanged with the client address it saw, and the issuer checks the signature itself. The relay keeps a copy of its own servers' names, keys, label hashes, and revoked flags to admit tunnels and clients. It asks the issuer for changes every minute, and at once when an answer shows its copy is out of date, and fetches the whole list of its own servers every hour. A server the issuer revokes loses its tunnel within a minute. While the issuer does not answer, the relay answers registrations and orders with `503`, and the issuer counts nothing against any quota.
+```mermaid
+flowchart LR
+  S[caudra serve] -->|signed requests| R[Public relay]
+  subgraph Private
+  I[Issuer]
+  end
+  R -->|pinned HTTPS| I
+  I -->|device challenges| D[DNS provider]
+  I -->|device orders| C[Certificate authority]
+  R -->|relay orders| C
+```
 
-The issuer trusts the client address the relay reports and the servers the relay says it saw. Someone who takes over the relay host can therefore report false addresses, which spends other networks' registration quota, and report idle servers as seen, which keeps their names from being retired. Neither gets them a certificate. The daily limit on new servers from all networks together caps how many names such a relay can register.
+- Keep the device ACME account, DNS credentials, and registry binding names to server keys on the issuer. The credentials need access only to the device zone. The relay uses its own ACME account and holds no DNS credentials.
+- The relay forwards signed requests unchanged with the client address. The issuer verifies each signature. The relay retains its own servers' names, keys, label hashes, and revocation status. Revoked servers lose their tunnels within a minute.
+- The issuer trusts reported addresses and activity. A compromised relay can consume another network's registration quota or keep idle names from retiring. Neither grants a certificate. The daily registration limit across all networks caps new names.
+- If the issuer stops responding, registrations and orders return `503` without consuming issuer quotas.
 
-The two hosts prove themselves to each other with self-signed certificates, each pinned by its SHA-256. Each host creates its certificate on first start, then logs its SHA-256 as `pin`. The same value comes from `openssl x509 -in identity.pem -outform DER | sha256sum`. A pin of 64 zeros lets a host start and log its own pin while it admits no peer. Start both hosts that way, copy each pin to the other host, and restart them.
+### Pin the relay and issuer certificates
 
-With a separate issuer, the relay holds no DNS credentials. It gets its own certificate with TLS-ALPN-01 under an ACME account of its own, as a relay with a local issuer does. The issuer answers DNS challenges for the device zone only, and its credentials need no access to the relay's name.
+The relay and issuer authenticate each other with SHA-256 pins of their self-signed certificates.
 
-Run the issuer with these flags, each of which also reads the variable beside it:
+1. Start each host with 64 zeros as its peer's pin. Use `--issuer-cert-sha256` on the relay and `--relays` on the issuer. Each creates its certificate on first start and refuses all peers with the zero pin.
+2. Read `pin` in each host's log or run `openssl x509 -in identity.pem -outform DER | sha256sum` on its identity file.
+3. Copy each pin to the other host and restart both.
+
+| Issuer setting | Device locations |
+| --- | --- |
+| `--relays <sha256>` | One relay without a location label |
+| `--relays eu=<sha256>,us=<sha256>` | Each relay gets only its location's records. Set `CAUDRA_RELAY_DEVICE_ZONE` on each relay to `<location>.<issuer device zone>`, such as `eu.d.example.net`. Keep `d.example.net` on the issuer |
+
+### Issuer options
+
+`caudra-relay issuer` accepts flags or the corresponding environment variables.
 
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
@@ -129,17 +172,39 @@ Run the issuer with these flags, each of which also reads the variable beside it
 | `--orders-per-week` | `CAUDRA_ISSUER_ORDERS_PER_WEEK` | `3` | Certificate orders per server a week, renewals excluded |
 | `--new-certificates-per-week` | `CAUDRA_ISSUER_NEW_CERTIFICATES_PER_WEEK` | `40` | New certificates across all servers a week, renewals excluded |
 
-CAA records limit which certificate authority, account, and challenge may issue for each name. For Let's Encrypt, give the device zone `0 issue "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"` and `0 issuewild "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"`, since each server's certificate is a wildcard. Give the relay's name `0 issue "letsencrypt.org; validationmethods=tls-alpn-01"`. Give the domain itself the same record and `0 issuewild ";"`, since the relay validates the domain with TLS-ALPN-01 too. A certificate authority uses the CAA records closest to a name, so the relay's name and the device zone follow their own records and never the domain's. Without the device zone's record, someone who takes over the relay host could answer the TLS-ALPN-01 challenge for a server's name under an account of their own. The issuer looks up the device zone's CAA records when its account opens, and logs a warning when they let another account or challenge issue. It logs a separate warning when no `issuewild` record lets that account issue, because every server certificate order then fails.
+### CAA records
 
-With a bare pin, the issuer serves one relay with no location label. With `--relays eu=<sha256>,us=<sha256>`, it assigns each relay's devices to that relay's location and shares only that location's records with the relay. Each relay must set `CAUDRA_RELAY_DEVICE_ZONE` to `<location>.<issuer device zone>`, for example `eu.d.example.net`. The issuer keeps the base zone, `d.example.net`.
+CAA records restrict the certificate authority, account, and validation method for each name. The closest records apply, so the relay and device zone use their own records instead of the domain's.
+
+For Let's Encrypt, publish these records:
+
+| Name | CAA record |
+| --- | --- |
+| Device zone | `0 issue "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"` |
+| Device zone | `0 issuewild "letsencrypt.org; accounturi=<issuer account URL>; validationmethods=dns-01"` |
+| Relay name and domain itself | `0 issue "letsencrypt.org; validationmethods=tls-alpn-01"` |
+| Domain itself | `0 issuewild ";"` |
+
+Without the device zone restriction, someone controlling the relay could answer TLS-ALPN-01 for a server name using another account. Server certificates are wildcards, so the issuer's account must be able to issue them.
+
+The issuer checks CAA when it opens its account. These warning prefixes identify configuration problems:
+
+| Warning starts with | What to check |
+| --- | --- |
+| `CAA on the device zone does not bind issuance to this ACME account and DNS-01` | Restrict issuance to the issuer's account and DNS-01 |
+| `CAA issuewild on the device zone does not let this ACME account issue` | Every server order fails. Check the `issuewild` record |
+| `the alias target has CAA records` | Remove CAA records that answer for `_relay.d.example.net`, including wildcard CAA records |
 
 ## Manage the zone
 
-`caudra-relay dns plan` prints the changes that would bring the whole zone to what the relay needs, and a digest of those changes, and changes nothing. Review the changes, then pass the digest to `caudra-relay dns apply --plan <digest>`. Apply plans again, and refuses and prints the new plan if the zone changed since. Otherwise it makes the changes, lists the zone again, and fails unless the zone matches. Run both from your own machine. The relay and the issuer never need these credentials. Before planning, the command checks that every record the DNS host lists lies in `--zone`, and stops otherwise, so a Cloudflare zone id for another domain changes nothing. At Cloudflare, give the token DNS Edit on the zone and SSL and Certificates Read, so that the plan can warn while Universal SSL is on. Cloudflare then serves CAA records for its own certificate authorities beside yours.
+`caudra-relay dns` manages the entire zone and deletes unrelated records. Run both commands on your own machine with credentials separate from the relay and issuer.
 
-The command owns every record in the zone. It writes the A, AAAA, and CAA records above, the domain's CAA records included, at a TTL of 300 seconds or the DNS host's minimum. Beside the A and AAAA records of `*.d.example.net`, or `*.<location>.d.example.net` with locations, it writes the HTTPS record `1 . alpn="h3,h2"`, so a browser can use HTTP/3 on its first visit to a server's address. The relay's name and the domain get no HTTPS record. The zone takes no mail. The domain and the device names get a null MX record, the domain gets `v=spf1 -all`, `_dmarc` rejects all mail, and `*._domainkey` holds an empty DKIM key. The device names get no wildcard TXT record, because it would answer for a server's `_acme-challenge` name until the challenge record spreads, and resolvers would keep that answer past the issuer's deadline. The DMARC record already covers mail from device names.
+At Cloudflare, grant `DNS Edit` on the zone and `SSL and Certificates Read`. The latter lets the plan warn about `Cloudflare Universal SSL is on for this zone`. Universal SSL adds CAA records for Cloudflare's own certificate authorities.
 
-The command deletes every other record, except NS and SOA records and the issuer's `_acme-challenge` records. It also leaves every CNAME from `*.<name>.d.example.net` or a bare server name to `_relay.d.example.net` alone, even one without a challenge record beside it, because the issuer may be about to create that record. Only the issuer removes these CNAMEs. It changes a record in place when one of the same name and type exists, so that no name stops resolving. A name that holds a CNAME, or Porkbun's ALIAS, can hold no other record, so the command changes that record's type in place instead. Apply changes records in place first, then creates records, then deletes them. It stops at the first change that fails, prints which changes it made and which it did not, and exits with an error, so it never deletes a record before the records that replace it exist. Plan lines start with `+` for a record to create, `~` for one to change, and `-` for one to delete:
+1. Run `caudra-relay dns plan`. It makes no changes. Review `+` for creation, `~` for modification, and `-` for deletion.
+2. Pass the printed digest to `caudra-relay dns apply --plan <digest>` with the same options.
+
+Example for Porkbun:
 
 ```bash
 caudra-relay dns plan --dns-provider porkbun --zone example.net --device-zone d.example.net \
@@ -150,11 +215,47 @@ caudra-relay dns apply --plan <digest> --dns-provider porkbun --zone example.net
   --acme-account-url https://acme-v02.api.letsencrypt.org/acme/acct/<id>
 ```
 
-For multiple locations, replace `--relay-ipv4` and `--relay-ipv6` with one `--location <id>=<ipv4>,<ipv6>` per location. The single-relay and location flags cannot be combined. For example, `--location eu=192.0.2.1,2001:db8::1 --location us=192.0.2.2,2001:db8::2` publishes regional relay names and device zones. In `CAUDRA_DNS_LOCATIONS`, separate the entries with spaces. If the domain itself redirects, also pass `--apex-redirect --apex-location eu` to choose the relay that serves it.
+### DNS changes and errors
 
-When you remove a location, delete its leftover `_acme-challenge` TXT records and `*.<name>.<location>.d` and `<name>.<location>.d` aliases by hand.
+`caudra-relay dns apply` recalculates the plan before changing the zone and changes nothing unless it matches the digest you pass.
 
-Each flag also reads the variable beside it:
+- Before planning, both commands stop at `the DNS host lists a record outside the zone` if a record lies outside `--zone`. Check the zone ID or domain.
+- If you see `the zone no longer matches the plan you reviewed, so nothing was changed`, review the new plan and use its digest.
+- Updates preserve resolution by changing records with the same name and type in place. A CNAME or Porkbun ALIAS cannot coexist with another record, so the command changes its type in place.
+- The first failed change stops the command with an error and a list of completed and outstanding changes. Replacements exist before deletion. Final verification lists the zone again and fails on a mismatch.
+
+### Records managed by the DNS command
+
+`caudra-relay dns` sets TTLs to 300 seconds or the provider's minimum if higher. The zone accepts no mail.
+
+| Name | Records |
+| --- | --- |
+| Relay and device addresses | [A and AAAA](#dns-records) |
+| Domain, relay, and device zone | [CAA](#caa-records) |
+| `*.d.example.net` or `*.<location>.d.example.net` | HTTPS `1 . alpn="h3,h2"` for HTTP/3 on the first visit. The relay name and domain get no HTTPS record |
+| Domain and device names | Null MX |
+| Domain | `v=spf1 -all` |
+| `_dmarc` | Rejects all mail, including mail from device names |
+| `*._domainkey` | Empty DKIM key |
+
+Device names get no wildcard TXT record. Resolvers could cache it for `_acme-challenge` past the issuer's deadline.
+
+The command deletes other records except:
+
+- NS, SOA, and the issuer's `_acme-challenge` records.
+- CNAMEs from `*.<name>.d.example.net` or bare server names to `_relay.d.example.net`. Only the issuer removes these, even without a matching challenge record.
+
+### DNS for multiple locations
+
+`caudra-relay dns` publishes regional relay names and device zones with one `--location <id>=<ipv4>,<ipv6>` per location.
+
+- Replace `--relay-ipv4` and `--relay-ipv6` with, for example, `--location eu=192.0.2.1,2001:db8::1 --location us=192.0.2.2,2001:db8::2`.
+- For a domain redirect, add `--apex-redirect --apex-location eu` to select the serving relay.
+- After removing a location, delete leftover `_acme-challenge` TXT records and `*.<name>.<location>.d` and `<name>.<location>.d` aliases by hand.
+
+### DNS options
+
+`caudra-relay dns` accepts flags or the corresponding environment variables.
 
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
@@ -176,15 +277,22 @@ Each flag also reads the variable beside it:
 
 ## Revoke a server
 
-`caudra-relay issuer revoke <id or name>` marks a server's current certificate revoked in the registry, then asks the certificate authority to revoke it. Within the hour, the server sees it revoked and orders a new certificate with a fresh key under the same name. Add `--device` to revoke the server itself. Its orders in flight fail, every certificate it holds is revoked, its name is never given out again, and the relay drops its tunnel within a minute.
+`caudra-relay issuer revoke` can revoke a certificate or the entire device while the issuer runs.
 
-The registry keeps each certificate it marked revoked until the certificate authority confirms the revocation or the certificate expires. When the certificate authority does not confirm one, the command fails and says so. Run the same command again. It finishes the certificates the certificate authority has not confirmed and marks nothing new. The issuer also retries them every 5 minutes. The command opens the ACME account before it changes anything, so a missing or unreadable account key leaves the registry as it was.
+| Command | Effect |
+| --- | --- |
+| `caudra-relay issuer revoke <id or name>` | Marks the current certificate revoked, then asks the certificate authority to revoke it. Within an hour the server orders a replacement with a fresh key under the same name |
+| `caudra-relay issuer revoke <id or name> --device` | Revokes every certificate and permanently retires the name. Pending orders fail and the relay drops the tunnel within a minute |
 
-The command reads `--db`, `--acme-account`, and `--acme-directory` from the same variables as the issuer, and runs beside a running issuer. For a relay with the issuer built in, pass the relay's `--db` and `--acme-account` instead.
+The command reads `--db`, `--acme-account`, and `--acme-directory` from the [issuer variables](#issuer-options). With a built-in issuer, pass the relay's `--db` and `--acme-account` instead.
+
+- A missing or unreadable account key leaves the registry unchanged.
+- If the certificate authority fails to confirm revocation, the command exits with an error. Run the same command again. It retries only unconfirmed revocations without marking new ones.
+- The issuer also retries unconfirmed revocations on its own. The registry retains revoked certificates until confirmation or expiry.
 
 ## Point Caudra at it
 
-Set `relay` and `device_zone` under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`, then restart `caudra serve`:
+Configure your self-hosted relay under [`[connect]`](/docs/configuration/#connect) in the global `caudra.toml`. The URL must use `https`. Leave `location` unset or `"auto"`.
 
 ```toml
 [connect]
@@ -192,4 +300,4 @@ relay = "https://relay.example.net"
 device_zone = "d.example.net"
 ```
 
-The relay URL must use `https`. Leave `location` unset or `auto`. A server that registered with another relay checks that the new relay answers, queues the old device for background revocation, and registers under a new name when it starts. It does not wait for the old relay to answer.
+Restart `caudra serve`. If the server registered elsewhere, it checks that the new relay answers, queues the old device for [revocation](/docs/connect/#device-revocation), and registers a new name. It proceeds even if the old relay is unreachable.
