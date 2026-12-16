@@ -20,8 +20,9 @@ use crate::{
 const BM25_K1: f64 = 1.2;
 /// BM25 length normalization.
 const BM25_B: f64 = 0.75;
-/// Reciprocal-rank fusion constant. Damps the head so one lane cannot dictate the fused order.
-const RRF_K: f64 = 60.0;
+/// How far the graph lane lifts a lexical score: the most central matching symbol scores 10% above
+/// an equal match nothing calls. Enough to order near-ties, never to outvote the task's words.
+const GRAPH_BOOST: f64 = 0.1;
 /// Multiplier for symbols whose path looks like fixtures, generated output, or vendored code.
 ///
 /// Not a filter. Such a symbol can still be the answer, and demoting rather than dropping is what
@@ -362,9 +363,8 @@ impl LexicalIndex {
 
 /// Ranks definitions against a task description.
 ///
-/// Fuses three signals with reciprocal-rank fusion: the name lane, the prose lane, and the graph
-/// ranking. RRF is used rather than a weighted score sum because the three produce incomparable
-/// magnitudes, and normalizing them against each other would invent a calibration none of them has.
+/// Scores the name and prose lanes against the task, then lets the graph ranking order matches the
+/// words leave close: see [`fuse`].
 #[must_use]
 pub fn retrieve(
     facts: &Facts,
@@ -578,21 +578,19 @@ fn tied_ranks<F: Fn(&Scored) -> f64>(candidates: &[&Scored], score: F) -> Vec<us
     ranks
 }
 
-/// Reciprocal-rank fusion of the lexical score and the graph ranking.
+/// The lexical score lifted by the graph: `score * (1 + GRAPH_BOOST * percentile)`, where the
+/// percentile is the symbol's graph rank among the candidates.
 ///
 /// Only symbols with a non-zero lexical score participate. Fusing over the whole corpus would let
 /// PageRank alone answer a question it never read, which is how a task-shaped query ends up
 /// returning a repository's most-called utility regardless of what was asked.
 ///
-/// Both lanes are ranked over that same candidate set. Using each symbol's position in the global
-/// rank vector instead would make the graph lane a no-op for every candidate outside the repository
-/// head, since `1/(k + 5000)` is indistinguishable from `1/(k + 5001)`: importance among the
-/// symbols that actually matched is the question, not importance in the repository.
+/// The lexical score leads. Reciprocal-rank fusion gave the graph an equal vote, so a central
+/// symbol that barely matched outranked the definition the task's words named.
 ///
-/// Equal scores within a lane share a rank. Breaking a lane's internal ties by node id before
-/// fusion would promote an arbitrary ordering into a vote: two symbols a lane genuinely cannot
-/// distinguish would arrive with different ranks, and that manufactured difference would outweigh
-/// the other lane's real one. A lane that has no opinion must cast no vote.
+/// The graph rank is taken over the candidates, not the repository: importance among the symbols
+/// that matched is the question. Equal graph scores share a rank, so a lane with no opinion between
+/// two candidates lifts both alike.
 fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
     let mut candidates: Vec<&Scored> = lexical.iter().filter(|scored| scored.score > 0.0).collect();
     candidates.sort_by(|left, right| {
@@ -603,7 +601,6 @@ fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
             .then_with(|| left.node.cmp(&right.node))
     });
 
-    let lexical_rank = tied_ranks(&candidates, |scored| scored.score);
     let graph_rank = tied_ranks(&candidates, |scored| {
         ranking
             .scores
@@ -616,13 +613,13 @@ fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
         clippy::cast_precision_loss,
         reason = "ranks are bounded by the definition ceiling, far inside f64"
     )]
-    let contribution = |rank: usize| 1.0 / (RRF_K + rank as f64 + 1.0);
+    let percentile = |rank: usize| 1.0 - rank as f64 / candidates.len() as f64;
     let mut fused: Vec<Scored> = candidates
         .iter()
-        .enumerate()
-        .map(|(position, scored)| Scored {
+        .zip(&graph_rank)
+        .map(|(scored, &rank)| Scored {
             node: scored.node,
-            score: contribution(lexical_rank[position]) + contribution(graph_rank[position]),
+            score: scored.score * GRAPH_BOOST.mul_add(percentile(rank), 1.0),
         })
         .collect();
 
