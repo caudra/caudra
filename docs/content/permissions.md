@@ -54,7 +54,7 @@ In a permission prompt or `/permissions`, choose what a rule covers (its authori
 
 Subtasks also share the root conversation's permission mode. A fork you create and a conversation you start with `/new` inherit neither conversation grants nor an explicit permission mode.
 
-Caudra generates the authority from the tool implementation, validated input, [typed resources](#typed-resources), and execution type. The default covers one exact call, the exact paths of an eligible read, or one exact shell command in its reviewed working directory.
+The default authority covers one exact call, the exact paths of an eligible read, or one exact shell command in its reviewed working directory.
 
 A trusted tool profile can offer wider scopes:
 
@@ -62,7 +62,7 @@ A trusted tool profile can offer wider scopes:
 - Match a URL prefix, a command pattern, or a shell working directory.
 - Use a search provider or a whole MCP tool.
 
-Caudra never infers these scopes from field names in an external tool schema. Project and global rules also depend on the tool contract:
+Project and global rules also depend on the tool contract:
 
 | Tool | What a saved rule follows |
 | --- | --- |
@@ -103,7 +103,7 @@ The prompt title names the action, such as `Allow fetching a web page?`.
 | Where to look | What to check |
 | --- | --- |
 | Right edge of the title | The requesting subagent, queue position such as `1 of 3`, and number of batch commands that need an answer |
-| Request | Caudra masks likely secrets and URL query values and escapes terminal controls. It highlights commands as [shell code](/docs/markdown/#shell-code) and heredoc bodies in the receiving program's language. |
+| Request | Caudra masks likely secrets and URL query values. It highlights commands as [shell code](/docs/markdown/#shell-code) and heredoc bodies in the receiving program's language. |
 | Working directory | The starting folder appears if it differs from the project root. `⚠ Outside this project` marks an external path. |
 | Warnings above the answers | `⚠` marks protected paths, lines Caudra cannot check command by command, broad scopes, and [decision engine cautions](/docs/permissions/auto-mode/#decision-engine-advice) such as `⚠ May delete files (88%)`. |
 | Muted text | An unusual reason for asking, such as `Plan mode asks before anything it can't prove read-only.` or a line starting with `Auto asked:`. [Details](#details) gives the usual reason. |
@@ -169,9 +169,9 @@ Caudra shows the scheme only for URLs other than HTTPS. For paths deeper than ei
 
 ### Pending permission requests
 
-Caudra queues prompts by request ID so a subtask cannot replace another subtask's request or the main agent's request.
+Permission prompts from the main agent and its subtasks wait in a queue, and one never replaces another.
 
-When policy changes, Caudra checks each pending request against its current rules and updates which resources have approval. Separate grants can resolve one request together. Caudra resolves it automatically only if the grants cover every resource and satisfy current deny, ask, lifetime, and workspace restrictions.
+A grant you save can answer other waiting prompts too. Separate grants can answer one prompt together. Caudra answers a waiting prompt only when the grants cover every resource in it and no deny, ask, lifetime, or workspace restriction stops it.
 
 The [lifetime](#lifetimes-and-authorities) determines which waiting requests can share a grant. Caudra checks policy again before execution, even if the prompt still shows earlier approvals.
 
@@ -262,7 +262,7 @@ Press `?` on a permission prompt to see why Caudra asks and what each answer wou
 | `Tool` | The tool and its source, such as `shell (built-in)` |
 | `Input` | The input as the tool receives it, with likely secrets masked |
 
-If Caudra stores only a fingerprint, the value appears as `a fixed value Caudra can't show`.
+A value Caudra cannot show again appears as `a fixed value Caudra can't show`.
 
 ## Per-command scopes
 
@@ -485,7 +485,7 @@ Each call requests a `session_history` resource as `code`. The resource names th
 
 | Scope | Default behavior |
 | --- | --- |
-| Current project | A built-in rule covers the main checkout and verified linked worktrees. It follows `/cd`. Only `history` can mark a read as belonging to the current project. |
+| Current project | A built-in rule covers the main checkout and verified linked worktrees. It follows `/cd`. |
 | Another project | The prompt offers to remember `reads history of <project>`. |
 | All projects | The prompt offers to remember `reads history of all projects`. |
 
@@ -590,12 +590,12 @@ The transcript card, peer manager review, and web inbox review show the findings
 
 Screening limits apply per machine:
 
-- The first verdict uses the mode in effect at admission. Redelivery, delivery to several local subscribers, and a restart all reuse it.
-- Received messages use at most two of the engine's four screening slots. If 64 messages already await screening, the next check counts as incomplete.
+- Changing `content_screening` does not screen again the messages a machine already accepted.
+- If 64 messages already wait for screening, the next message counts as incompletely checked.
 
 ### Screening group work and tool results
 
-A machine screens group work before a member starts it and reuses an existing message verdict if it screened the same item as mail.
+A machine screens group work before a member starts it.
 
 | Condition | Group work |
 | --- | --- |

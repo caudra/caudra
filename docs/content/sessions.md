@@ -80,7 +80,7 @@ When Caudra stops while a session is working, the next open of that session pick
 Caudra resumes this work:
 
 - The main turn, when one was running. It continues from its saved transcript.
-- Every agent task the main chat started, foreground or background. Each task keeps its task ID and continues from the transcript it saved while it ran, which is at most one second old. A task that ran in the foreground resumes in the background, and its result arrives as a report.
+- Every agent task the main chat started, foreground or background. Each task keeps its task ID and continues from the transcript it saved while it ran. A task that ran in the foreground resumes in the background, and its result arrives as a report.
 
 Caudra does not rerun shell commands or repeat questions. A shell command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes the command detached may still be running.
 
@@ -230,16 +230,12 @@ An [ephemeral session](#ephemeral-sessions) can still search its own chat, and i
 
 ## Search index
 
-The search index is a full-text index in `caudra.db` that the [history search](#search-past-sessions) and the `code` tool's [`history` module](/docs/code/#search-past-conversations) use to find stored conversations. The index holds which words each item contains, without a copy of the text.
+The search index is what the [history search](#search-past-sessions) and the `code` tool's [`history` module](/docs/code/#search-past-conversations) use to find stored conversations.
 
-- Forgetting a session removes its index rows with it.
-- Trimming leaves the conversation, so a trimmed session stays searchable.
+- A saved session becomes searchable shortly after it is saved, in the TUI, headless, and ACP sessions alike.
+- Forgetting a session removes it from the index.
+- A trimmed session keeps its conversation, so it stays searchable.
 - An ephemeral session is never indexed.
-
-The index fills lazily:
-
-- While the TUI is open, a background thread indexes saved sessions, newest first, in short transactions that never hold a session save back for long. Then it checks for new history every 30 seconds.
-- Each search first indexes what changed in its own scope, for up to 1.5 seconds. Headless and ACP sessions keep up this way.
 
 ## Message actions
 
@@ -247,7 +243,7 @@ Message Actions is the menu for one message in the transcript. Click `⋮` in th
 
 The top of the menu shows details of the message:
 
-- The first line says when the message was sent, or when the tool call started, with its date when that was not today. In a restored session, the time comes from the message's saved ID.
+- The first line says when the message was sent, or when the tool call started, with its date when that was not today.
 - A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Usage shows only for requests made since the session was opened. Card headers show neither the time nor the usage.
 - For a reply, reasoning, or tool call, the next line names the model that wrote it and the thinking level its request carried, such as `anthropic/claude-opus-5-5 · thinking high`. A model without thinking levels shows only its name. Messages saved before Caudra recorded the model have no model line. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs) for the rows that mark a change.
 
@@ -411,35 +407,29 @@ Ephemeral mode starts with an empty session store, so saved sessions and the per
 
 ## Managed tool outputs
 
-A retained tool output belongs to one session and is stored compressed in the session database, `caudra.db`. An output ID can be read or searched only from its owning session.
+A retained tool output belongs to one session and is stored in the session database, `caudra.db`. An output ID can be read or searched only from its owning session.
 
 - Each retained output is capped at 32 MiB.
 - Retained outputs expire only through [retention](#retention).
-- Deleting or trimming a session deletes its retained outputs in the same transaction.
-- A fork copies the outputs that its selected ancestor path and reachable subagent histories refer to into the child session, as part of the child's first save, and keeps their opaque IDs there. If an output cannot be copied, the fork is not saved.
-- The [sweep](#retention) deletes an output that nothing in its session's conversation, subagent transcripts, or rewind archives refers to, seven days after it was saved. A turn cancelled before it recorded the call can leave such an output.
-
-Earlier versions kept outputs as files under `tool-output/` in the state directory. The upgrade to schema 41 imports them into the database and then removes the directory. Files it cannot import are skipped and deleted with the directory, such as symbolic links, files over the cap, text that is not UTF-8, and outputs of sessions that no longer exist or were trimmed.
+- Deleting or trimming a session deletes its retained outputs.
+- A fork copies the outputs that its conversation and subagent histories refer to, so `tool_output` works in the child. If an output cannot be copied, the fork is not saved.
 
 ## Fetched PDFs
 
-A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs goes into the media store under `media/` in the state directory, as an image does. The saved session keeps its URL, file name, page count, and a reference to the stored file, so a resumed or forked session attaches the PDF again.
+A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs is saved under `media/` in the state directory, as an image is. A resumed or forked session attaches the PDF again.
 
-A PDF saved before the media store existed, or one whose file is gone, reaches the model as a note with those details. The model can fetch the PDF again to read it.
+When the saved file is gone, the model gets a note with the PDF's URL, file name, and page count instead, and can fetch the PDF again to read it.
 
 ## Size ceiling
 
-Opening a session hydrates all of it at once: the conversation, every rich tool output record, and every subagent transcript. `storage.max_eager_load_mb` caps what Caudra will hydrate, at 1024 MB by default.
+Opening a session loads all of it at once: the conversation, every tool card, and every subagent transcript. `storage.max_eager_load_mb` caps how much Caudra loads, at 1024 MB by default.
 
 - A session above the cap refuses to open. The error names both ways out: raise `storage.max_eager_load_mb`, or run `caudra storage trim <ID>` to drop the session's large tool outputs and rewind archives.
 - `CAUDRA_MAX_EAGER_LOAD_MB` raises the cap for a single run, which is the quickest way to reach a session that already refuses to open.
-- A rich record this build cannot read, such as the card of a tool that no longer exists, is skipped, and that call shows the text the model received. The next save drops the skipped records.
+- A tool card this version cannot show, such as the card of a tool that no longer exists, shows the text the model received instead.
+- The cap counts the session's uncompressed size, which is usually several times its size on disk.
 
-The measured figure is the sum of uncompressed payload sizes. It is a proxy for the work of loading rather than for disk or memory, and compression usually puts the file itself at a fraction of that number.
-
-Saving has no cap, so a long session can grow past a ceiling that is set too low. The storage writer warns once when a session reaches 80 percent of the ceiling, while there is still room to act. Then trim the session, fork it to carry the useful part forward, or raise the ceiling.
-
-Payloads are stored with zstd compression. A save that only adds to a session writes just the new rows, and a load spreads decompression and parsing across CPU cores. The transcript lays out again only the messages near the viewport, so scrolling stays responsive in a long session.
+Saving has no cap, so a long session can grow past a ceiling that is set too low. Caudra warns once when a session reaches 80 percent of the ceiling. Then trim the session, fork it to carry the useful part forward, or raise the ceiling.
 
 ## Retention
 
@@ -498,15 +488,13 @@ Examples:
 
 ### Retention sweep
 
-The sweep applies the retention policies on a background thread once per interval while the TUI is open. It runs these steps in order:
+The sweep applies the retention policies once per interval while the TUI is open. It runs these steps in order:
 
 1. Trim.
 2. Forget.
-3. Prune. Pruning runs due cleanup jobs and removes orphaned artifact directories, unreferenced tool outputs, and image and PDF files that no saved session, archive, or backup refers to, once they are seven days old. It also releases the file change records of deleted sessions older than seven days, trims each change store to its size budget, checkpoints the write-ahead log, and returns free pages to the filesystem.
+3. Prune. Pruning deletes tool outputs, images, PDFs, and file change records that no session, archive, or backup uses any more, once they are seven days old, and returns the free space to the disk.
 
-With the policies left empty, the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
-
-A schema migration prunes as its last step. Rewriting rows puts the pages they occupied on the free list, so without that prune an upgrade could leave the file larger than the data it holds until the next sweep came due.
+With the policies left empty, the sweep only prunes, which reclaims space and leaves session data alone. A sweep that is cut off leaves your sessions intact, and the next sweep finishes the work.
 
 ### Retention commands
 
@@ -532,10 +520,10 @@ Retention never removes spending records. What a session cost is written to a se
 
 ## What the state directory holds
 
-`/storage` shows what uses disk space in the state directory. Measuring walks the stores on disk, so the modal opens at once and fills in when the walk finishes.
+`/storage` shows what uses disk space in the state directory. The modal opens at once and fills in the sizes when measuring finishes.
 
 - A proportional bar splits the state directory between the session database, file change records, archives, and the images and PDFs in the media store. A legend gives each part its exact size. The session database also holds retained tool outputs.
-- The database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
+- The database section shows the database size, the space a prune would reclaim, and the session and item counts behind them.
 - The change record section lists the stores largest first, one per workspace directory, with their size, object count, records, holding sessions, open records, and pending reverts.
 - A store whose directory is gone, or that no session works in any more, shows its key instead.
 - A store that no existing session holds is marked as orphaned rather than hidden.
