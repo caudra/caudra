@@ -11,6 +11,7 @@ import {
   mouseButton,
   point,
   resizeMessage,
+  touchGesture,
   touchPoints,
   wheelDelta
 } from "./input"
@@ -58,11 +59,15 @@ export type BrowserViewProps = {
   area?: AreaControl | null
   /** What the canvas is called to assistive technology. */
   label?: string
-  /** Sends a tap as a mouse click, for a screen that takes no touch. */
+  /** Sends touches as mouse and wheel input, for a screen that takes no touch: a tap clicks, a
+   * finger that rests first drags, and a swipe scrolls. */
   touchAsMouse?: boolean
-  /** Sends what the on-screen keyboard types only as text, for a screen where a key press types
-   * too. */
+  /** Sends what the on-screen keyboard types only as committed text, for a screen where a key
+   * press types too, and copy and cut as the keys that do them there. */
   typedAsText?: boolean
+  /** Asks for the whole screen again after a frame that did not decode, instead of acknowledging
+   * it. */
+  refresh?: () => void
 }
 
 /** Draws a decoded frame of a `header.width` by `header.height` page or screen, then frees its
@@ -94,7 +99,8 @@ export default function Screencast({
   area,
   label = "Browser page",
   touchAsMouse = false,
-  typedAsText = false
+  typedAsText = false,
+  refresh
 }: BrowserViewProps) {
   const grabbing = grab?.on ?? false
   const touch = useTouchTargets()
@@ -122,16 +128,23 @@ export default function Screencast({
       const decoded = createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
       const shown = (header.rect ? drawn.then(() => decoded) : decoded)
         .then((bitmap) => {
-          if (disposed || (!header.rect && header.seq !== newest)) return bitmap.close()
+          if (disposed || (!header.rect && header.seq !== newest)) {
+            bitmap.close()
+            return true
+          }
           viewport.current = { width: header.width, height: header.height }
           paint(element, bitmap, header)
           setFrameError(false)
+          return true
         })
         .catch(() => {
           if (!disposed) setFrameError(true)
+          return false
         })
-        .finally(() => {
-          if (!disposed) ack({ type: "ack", seq: header.seq })
+        .then((painted) => {
+          if (disposed) return
+          if (painted || !refresh) ack({ type: "ack", seq: header.seq })
+          else refresh()
         })
       if (header.rect) drawn = shown
     })
@@ -139,7 +152,7 @@ export default function Screencast({
       disposed = true
       unsubscribe()
     }
-  }, [subscribe, ack])
+  }, [subscribe, ack, refresh])
 
   useEffect(() => {
     const element = stage.current!
@@ -193,10 +206,25 @@ export default function Screencast({
       send({ ...mouse, event: "mousePressed", button: "left", buttons: 1 })
       send({ ...mouse, event: "mouseReleased", button: "left" })
     }
+    const gesture = touchGesture()
+    const mouseTouch = (event: TouchEvent) => {
+      const [finger] = Array.from(event.changedTouches)
+      if (!finger || (event.type === "touchstart" && event.touches.length > 1)) return
+      const client = { x: finger.clientX, y: finger.clientY }
+      const at = { client, at: point(client.x, client.y, element.getBoundingClientRect(), viewport.current) }
+      const now = performance.now()
+      const messages =
+        event.type === "touchstart" ? (gesture.start(at, now), [])
+        : event.type === "touchmove" ? gesture.move(at, now)
+        : event.type === "touchend" ? gesture.end()
+        : gesture.cancel()
+      for (const message of messages) send(message)
+    }
     const touch = (event: TouchEvent) => {
       if (!enabled) return
       event.preventDefault()
-      if (grabbing || touchAsMouse) return pick(event)
+      if (grabbing) return pick(event)
+      if (touchAsMouse) return mouseTouch(event)
       if (event.type === "touchstart") element.focus({ preventScroll: true })
       send({
         type: "touch",
@@ -232,8 +260,8 @@ export default function Screencast({
   }
   const release = () => {
     releaseKeys()
-    send({ type: "touch", event: "touchCancel", points: [] })
-    if (composing.current) send({ type: "ime", text: "", selStart: 0, selEnd: 0 })
+    if (!touchAsMouse) send({ type: "touch", event: "touchCancel", points: [] })
+    if (composing.current && !typedAsText) send({ type: "ime", text: "", selStart: 0, selEnd: 0 })
     composing.current = false
     keyboard.current?.blur()
     canvas.current?.blur()
@@ -254,7 +282,8 @@ export default function Screencast({
       }
       escape.current = now
     }
-    if ((event.ctrlKey || event.metaKey) && ["v", "c", "x"].includes(event.key.toLowerCase())) {
+    const shortcut = (event.ctrlKey || event.metaKey) && event.key.toLowerCase()
+    if (shortcut === "v" || (!typedAsText && (shortcut === "c" || shortcut === "x"))) {
       return
     }
     if (
@@ -310,6 +339,7 @@ export default function Screencast({
           })
       }}
       onCopy={(event) => {
+        if (typedAsText) return
         event.preventDefault()
         event.stopPropagation()
         event.clipboardData.setData("text/plain", selection)
@@ -403,21 +433,19 @@ export default function Screencast({
           onCompositionStart={() => {
             composing.current = true
           }}
-          onCompositionUpdate={(event) =>
-            send({
-              type: "ime",
-              text: event.data,
-              selStart: event.data.length,
-              selEnd: event.data.length
-            })
-          }
+          onCompositionUpdate={(event) => {
+            if (!typedAsText)
+              send({
+                type: "ime",
+                text: event.data,
+                selStart: event.data.length,
+                selEnd: event.data.length
+              })
+          }}
           onCompositionEnd={(event) => {
             composing.current = false
-            send(
-              event.data
-                ? { type: "insertText", text: event.data }
-                : { type: "ime", text: "", selStart: 0, selEnd: 0 }
-            )
+            if (event.data) send({ type: "insertText", text: event.data })
+            else if (!typedAsText) send({ type: "ime", text: "", selStart: 0, selEnd: 0 })
             event.currentTarget.value = TEXT_ANCHOR
           }}
           onInput={(event) => {

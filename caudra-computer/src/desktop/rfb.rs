@@ -29,7 +29,7 @@ use vnc::{
 use zeroize::Zeroizing;
 
 use super::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND, PixelBudget};
-use super::control::Claim;
+use super::control::Fence;
 use super::input::Input;
 use super::listener::{self, Holder};
 use super::screen::{Frame, Geometry, Rect, Screen};
@@ -79,6 +79,7 @@ const JPEG_NEVER_OFFERED: &str = "the desktop sent a JPEG rectangle it was never
 const DREW_BEFORE_SIZE: &str = "the desktop drew before it gave its size";
 const UNTRACED: &str =
     "the desktop's connection could not be traced to the process that accepted it";
+const WRITE_REVOKED: &str = "the user took control of the desktop";
 
 /// Numbers every session in the process, so no two share an epoch.
 static EPOCHS: AtomicU64 = AtomicU64::new(0);
@@ -95,10 +96,19 @@ struct Inputs {
     inputs: Vec<Input>,
     /// The screen the inputs' coordinates point into, which must still be the one shown.
     aimed: Option<Geometry>,
-    /// The agent's claim, which the user taking over loses mid-batch.
-    claim: Option<Claim>,
+    /// The generation the batch was let through at, which a takeover moves past mid-batch.
+    fence: Option<Fence>,
     deadline: Instant,
     reply: oneshot::Sender<Result<(), DesktopError>>,
+}
+
+/// What the connection may write to the guest now.
+enum Gate {
+    Open,
+    /// Only while the fence of the batch in flight stands.
+    Fenced(Fence),
+    /// Nothing more, as the connection is being dropped.
+    Shut,
 }
 
 #[derive(Clone, Default)]
@@ -329,7 +339,7 @@ impl Desktop for RfbDesktop {
         &self,
         inputs: Vec<Input>,
         aimed: Option<Geometry>,
-        claim: Option<Claim>,
+        fence: Option<Fence>,
     ) -> Result<(), DesktopError> {
         if matches!(
             self.shared.status.borrow().link,
@@ -342,7 +352,7 @@ impl Desktop for RfbDesktop {
         let command = Command::Inputs(Inputs {
             inputs,
             aimed,
-            claim,
+            fence,
             deadline,
             reply,
         });
@@ -561,12 +571,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
     let (written, delivered) = watch::channel(0);
+    let gate = Arc::new(Mutex::new(Gate::Open));
     let stream = Metered {
         stream,
         reads: Arc::clone(&spent.bytes),
         refill: None,
         handshake: task::try_id(),
         written,
+        gate: Arc::clone(&gate),
     };
     let client = timeout(CONNECT_TIMEOUT, handshake(stream, password))
         .await
@@ -578,6 +590,7 @@ where
         screen: None,
         queued: UPDATE_REQUEST_BYTES,
         delivered,
+        gate,
     };
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -615,6 +628,7 @@ struct Session<'a> {
     queued: u64,
     /// The bytes vnc-rs's connection loop wrote into the socket so far.
     delivered: watch::Receiver<u64>,
+    gate: Arc<Mutex<Gate>>,
 }
 
 impl Session<'_> {
@@ -690,7 +704,7 @@ impl Session<'_> {
         if job.reply.is_closed() || Instant::now() >= job.deadline {
             return Ok(None);
         }
-        if job.claim.as_ref().is_some_and(Claim::lost) {
+        if job.fence.as_ref().is_some_and(Fence::lost) {
             let _ = job.reply.send(Err(DesktopError::TookControl));
             return Ok(None);
         }
@@ -702,65 +716,72 @@ impl Session<'_> {
         self.send_inputs(job).await
     }
 
-    /// Queues each input, checking between them that its caller is still there, its deadline has
-    /// not passed and the user did not take over, then waits until vnc-rs's connection loop wrote
-    /// them all into the socket. That confirms the host's kernel took the bytes, not that the
-    /// guest read them. A batch cut short resets the connection, which drops what was already
-    /// queued.
+    /// Queues each input, checking between them that its caller is still there and its deadline
+    /// has not passed, then waits until vnc-rs's connection loop wrote them all into the socket.
+    /// That confirms the host's kernel took the bytes, not that the guest read them. Until then
+    /// the connection writes only while the batch's fence stands, so a takeover lets none of it
+    /// through: the takeover cuts a waiting queue or write short at once, and a batch cut short
+    /// shuts the gate and resets the connection, which drops what vnc-rs still had queued.
     async fn send_inputs(&mut self, job: Inputs) -> Result<Option<Ended>, DesktopError> {
         let Inputs {
             inputs,
-            mut claim,
+            mut fence,
             deadline,
             reply,
             ..
         } = job;
-        for (index, input) in inputs.into_iter().enumerate() {
-            if index > 0 && claim.as_ref().is_some_and(Claim::lost) {
-                let _ = reply.send(Err(DesktopError::TookControl));
-                return Ok(Some(Ended::Reset));
+        if let Some(fence) = &fence {
+            *lock(&self.gate) = Gate::Fenced(fence.clone());
+        }
+        let sent = self.send_fenced(inputs, &mut fence, deadline, &reply).await;
+        let (answer, ended) = match sent {
+            Ok(None) => {
+                *lock(&self.gate) = Gate::Open;
+                let _ = reply.send(Ok(()));
+                return Ok(None);
             }
+            Ok(Some(DesktopError::Stalled(stalled))) => (
+                DesktopError::Stalled(stalled),
+                Err(DesktopError::Stalled(stalled)),
+            ),
+            Ok(Some(refused)) => (refused, Ok(Some(Ended::Reset))),
+            Err(error) => (DesktopError::Unreachable(error.to_string()), Err(error)),
+        };
+        *lock(&self.gate) = Gate::Shut;
+        let _ = reply.send(Err(answer));
+        ended
+    }
+
+    /// Sends `inputs` behind `fence`, answering why the batch stopped short when it did, or the
+    /// error that ended the session.
+    async fn send_fenced(
+        &mut self,
+        inputs: Vec<Input>,
+        fence: &mut Option<Fence>,
+        deadline: Instant,
+        reply: &oneshot::Sender<Result<(), DesktopError>>,
+    ) -> Result<Option<DesktopError>, DesktopError> {
+        for (index, input) in inputs.into_iter().enumerate() {
             if index > 0 && (reply.is_closed() || Instant::now() >= deadline) {
-                let _ = reply.send(Err(DesktopError::Expired(INPUT_DEADLINE)));
-                return Ok(Some(Ended::Reset));
+                return Ok(Some(DesktopError::Expired(INPUT_DEADLINE)));
             }
             let (event, bytes) = event_of(input);
-            if let Err(error) = self.queue(event, bytes).await {
-                let _ = reply.send(Err(DesktopError::Unreachable(error.to_string())));
-                return Err(error);
+            tokio::select! {
+                biased;
+                () = moved(fence) => return Ok(Some(DesktopError::TookControl)),
+                queued = self.queue(event, bytes) => queued?,
             }
         }
         let write_by = Instant::now() + WRITE_DEADLINE;
-        let taken = async {
-            match claim.as_mut() {
-                Some(claim) => claim.taken().await,
-                None => pending().await,
-            }
-        };
         let delivered = tokio::select! {
+            biased;
+            () = moved(fence) => return Ok(Some(DesktopError::TookControl)),
             delivered = timeout_at(write_by.min(deadline), self.delivered()) => delivered,
-            () = taken => {
-                let _ = reply.send(Err(DesktopError::TookControl));
-                return Ok(Some(Ended::Reset));
-            }
         };
         match delivered {
-            Ok(Ok(())) => {
-                let _ = reply.send(Ok(()));
-                Ok(None)
-            }
-            Ok(Err(error)) => {
-                let _ = reply.send(Err(DesktopError::Unreachable(error.to_string())));
-                Err(error)
-            }
-            Err(_) if deadline < write_by => {
-                let _ = reply.send(Err(DesktopError::Expired(INPUT_DEADLINE)));
-                Ok(Some(Ended::Reset))
-            }
-            Err(_) => {
-                let _ = reply.send(Err(DesktopError::Stalled(WRITE_DEADLINE)));
-                Err(DesktopError::Stalled(WRITE_DEADLINE))
-            }
+            Ok(delivered) => delivered.map(|()| None),
+            Err(_) if deadline < write_by => Ok(Some(DesktopError::Expired(INPUT_DEADLINE))),
+            Err(_) => Ok(Some(DesktopError::Stalled(WRITE_DEADLINE))),
         }
     }
 
@@ -784,6 +805,14 @@ impl Session<'_> {
             .await
             .map(drop)
             .map_err(|_| DesktopError::Protocol(CONNECTION_LOST))
+    }
+}
+
+/// Resolves once `fence`'s generation moved on, never without one.
+async fn moved(fence: &mut Option<Fence>) {
+    match fence {
+        Some(fence) => fence.moved().await,
+        None => pending().await,
     }
 }
 
@@ -834,8 +863,9 @@ where
 /// The connection's stream as vnc-rs uses it. A read takes no more of the guest's bytes than the
 /// byte budget has left, and waits for it to refill, so nothing reaches the decoder past the
 /// budget. It buffers nothing of its own: the bytes go straight into vnc-rs's buffer, and a read
-/// dropped while it waits loses none. Writes pass straight through, and those of vnc-rs's
-/// connection loop, which runs in a task of its own after the handshake, are counted.
+/// dropped while it waits loses none. Writes pass straight through while the gate lets them, and
+/// those of vnc-rs's connection loop, which runs in a task of its own after the handshake, are
+/// counted.
 struct Metered<S> {
     stream: S,
     reads: Arc<Mutex<ByteBudget>>,
@@ -843,6 +873,7 @@ struct Metered<S> {
     /// The task the handshake runs in, whose writes come before anything queued.
     handshake: Option<task::Id>,
     written: watch::Sender<u64>,
+    gate: Arc<Mutex<Gate>>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
@@ -885,6 +916,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        let revoked = || io::Error::new(io::ErrorKind::PermissionDenied, WRITE_REVOKED);
+        let gate = lock(&this.gate);
+        let _standing = match &*gate {
+            Gate::Open => None,
+            Gate::Fenced(fence) => Some(fence.standing().ok_or_else(revoked)?),
+            Gate::Shut => return Poll::Ready(Err(revoked())),
+        };
         let written = ready!(Pin::new(&mut this.stream).poll_write(context, data))?;
         if task::try_id() != this.handshake {
             this.written.send_modify(|total| *total += written as u64);
@@ -903,6 +941,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
     use std::path::PathBuf;
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -921,12 +960,13 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        Command, Ended, INPUT_DEADLINE, Inputs, Limits, Metered, REFUSED, RfbDesktop, Shared,
+        Command, Ended, Gate, INPUT_DEADLINE, Inputs, Limits, Metered, REFUSED, RfbDesktop, Shared,
         Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
     };
     use crate::desktop::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND};
-    use crate::desktop::control::{Claim, Controls};
+    use crate::desktop::control::{Controls, Fence};
     use crate::desktop::input::Input;
+    use crate::desktop::lock;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, MAX_PIXELS};
     use crate::desktop::{Desktop, DesktopError, DesktopTarget};
 
@@ -985,6 +1025,12 @@ mod tests {
     const TRICKLE: u64 = 1;
     const BURST_BYTES: usize = 2;
     const SENT_BYTES: &[u8] = b"rfb!";
+    /// A pipe the session's first message after the handshake fills, so a guest that reads
+    /// nothing more leaves every later write waiting.
+    const STALLED_PIPE_BYTES: usize = 1;
+    /// The SetPixelFormat and SetEncodings the client sends as it ends its handshake.
+    const CLIENT_SETUP_BYTES: usize = 40;
+    const QUEUED_KEYS: usize = 8;
 
     struct Guest {
         writes: WriteHalf<DuplexStream>,
@@ -1022,8 +1068,22 @@ mod tests {
         }
     }
 
-    /// Plays a VNC server up to the end of its initialisation, then hands the stream to the test.
-    async fn serve(mut stream: DuplexStream, (width, height): (u16, u16)) -> Guest {
+    /// Plays a VNC server up to the end of its initialisation, then hands the stream to the test,
+    /// which reads what the guest received as it arrives.
+    async fn serve(stream: DuplexStream, size: (u16, u16)) -> Guest {
+        let (mut reads, writes) = split(greeted(stream, size).await);
+        let (sender, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut buffer = vec![0; PIPE_BYTES];
+            while let Ok(read @ 1..) = reads.read(&mut buffer).await {
+                let _ = sender.send(buffer[..read].to_vec());
+            }
+        });
+        Guest { writes, received }
+    }
+
+    /// Plays a VNC server up to the end of its initialisation, reading nothing after it.
+    async fn greeted(mut stream: DuplexStream, (width, height): (u16, u16)) -> DuplexStream {
         let mut version = [0; VERSION.len()];
         stream.write_all(VERSION).await.unwrap();
         stream.read_exact(&mut version).await.unwrap();
@@ -1045,15 +1105,7 @@ mod tests {
             stream.write_u32(SERVER_NAME.len() as u32).await.unwrap();
             stream.write_all(SERVER_NAME).await.unwrap();
         }
-        let (mut reads, writes) = split(stream);
-        let (sender, received) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut buffer = vec![0; PIPE_BYTES];
-            while let Ok(read @ 1..) = reads.read(&mut buffer).await {
-                let _ = sender.send(buffer[..read].to_vec());
-            }
-        });
-        Guest { writes, received }
+        stream
     }
 
     async fn connected(password: &str, size: (u16, u16), limits: Limits) -> (Guest, Running) {
@@ -1159,14 +1211,14 @@ mod tests {
         running: &Running,
         inputs: Vec<Input>,
         aimed: Option<Geometry>,
-        claim: Option<Claim>,
+        fence: Option<Fence>,
         deadline: Instant,
     ) -> oneshot::Receiver<Result<(), DesktopError>> {
         let (reply, answer) = oneshot::channel();
         let command = Command::Inputs(Inputs {
             inputs,
             aimed,
-            claim,
+            fence,
             deadline,
             reply,
         });
@@ -1320,7 +1372,7 @@ mod tests {
             &running,
             vec![key(KEYSYM_A)],
             None,
-            Some(claim),
+            Some(claim.fence()),
             Instant::now() + WAIT,
         )
         .await;
@@ -1339,6 +1391,45 @@ mod tests {
             timeout(WAIT, taken).await.unwrap().unwrap(),
             Err(DesktopError::TookControl)
         ));
+        assert!(!contains(&received, &key_event(KEYSYM_A)));
+    }
+
+    #[tokio::test]
+    async fn a_takeover_while_the_guest_stalls_lets_none_of_the_queued_batch_through() {
+        let (client, server) = duplex(STALLED_PIPE_BYTES);
+        let running = start(client, PASSWORD, LIMITS);
+        let mut stalled = greeted(server, (WIDTH, HEIGHT)).await;
+        let mut setup = [0; CLIENT_SETUP_BYTES];
+        timeout(WAIT, stalled.read_exact(&mut setup))
+            .await
+            .unwrap()
+            .unwrap();
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+
+        let keys = vec![key(KEYSYM_A); QUEUED_KEYS];
+        let answer = send(
+            &running,
+            keys,
+            None,
+            Some(claim.fence()),
+            Instant::now() + WAIT,
+        )
+        .await;
+        for _ in 0..QUEUED_KEYS {
+            task::yield_now().await;
+        }
+        controls.take_over(computer);
+        let refused = timeout(WAIT, answer).await.unwrap().unwrap();
+        let mut received = Vec::new();
+        timeout(WAIT, stalled.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(refused, Err(DesktopError::TookControl)));
+        assert!(matches!(ended(running).await, Ok(Ended::Reset)));
         assert!(!contains(&received, &key_event(KEYSYM_A)));
     }
 
@@ -1512,8 +1603,29 @@ mod tests {
             refill: None,
             handshake: task::try_id(),
             written,
+            gate: Arc::new(Mutex::new(Gate::Open)),
         };
         (metered, delivered)
+    }
+
+    #[tokio::test]
+    async fn a_gate_whose_fence_fell_writes_nothing() {
+        let (client, mut server) = duplex(PIPE_BYTES);
+        let (mut metered, _) = metered(client, BYTES_PER_SECOND);
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        *lock(&metered.gate) = Gate::Fenced(claim.fence());
+
+        metered.write_all(SENT_BYTES).await.unwrap();
+        controls.take_over(computer);
+        let refused = metered.write_all(SENT_BYTES).await;
+        drop(metered);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+
+        assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(received, SENT_BYTES);
     }
 
     #[tokio::test]

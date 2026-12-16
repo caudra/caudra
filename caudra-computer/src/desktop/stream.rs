@@ -1,6 +1,7 @@
-//! What the desktop viewer streams: the part of the screen that changed since the frame sent
-//! last, as a JPEG scaled for the viewer's link.
+//! What the desktop viewer streams: the bands of the screen that changed since the frame sent
+//! last, as JPEGs scaled for the viewer's link.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
@@ -11,6 +12,8 @@ use image::{ImageError, RgbImage};
 use super::screen::{BYTES_PER_PIXEL, Frame, Rect};
 
 const RGB_BYTES: usize = 3;
+/// The rows of one band, the unit of the screen a viewer is sent again once it changed.
+pub const BAND_ROWS: u16 = 64;
 
 /// The whole of `frame`'s screen.
 pub fn whole(frame: &Frame) -> Rect {
@@ -22,52 +25,56 @@ pub fn whole(frame: &Frame) -> Rect {
     }
 }
 
-/// The smallest rectangle holding every pixel of `now` that differs from `before`, the whole
-/// screen when there is no `before` of the same size. None when nothing changed.
-pub fn damage(before: Option<&Frame>, now: &Frame) -> Option<Rect> {
-    let Some(before) = before.filter(|before| {
-        (before.geometry.width, before.geometry.height) == (now.geometry.width, now.geometry.height)
-    }) else {
-        return Some(whole(now));
+/// Which bands of [`BAND_ROWS`] rows of `now` hold a pixel that differs from `before`, every one
+/// when there is no `before` of the same size.
+pub fn changed_bands(before: Option<&Frame>, now: &Frame) -> Vec<bool> {
+    let (width, height) = (now.geometry.width, now.geometry.height);
+    let count = usize::from(height.div_ceil(BAND_ROWS));
+    let Some(before) =
+        before.filter(|before| (before.geometry.width, before.geometry.height) == (width, height))
+    else {
+        return vec![true; count];
     };
     if Arc::ptr_eq(&before.pixels, &now.pixels) {
-        return None;
+        return vec![false; count];
     }
-    let stride = usize::from(now.geometry.width) * BYTES_PER_PIXEL;
-    let mut bounds: Option<(usize, usize, usize, usize)> = None;
-    let rows = before
+    let band_bytes = usize::from(width) * BYTES_PER_PIXEL * usize::from(BAND_ROWS);
+    before
         .pixels
-        .chunks_exact(stride)
-        .zip(now.pixels.chunks_exact(stride));
-    for (y, (old, new)) in rows.enumerate() {
-        if old == new {
-            continue;
-        }
-        let pixels = || {
-            old.as_chunks::<BYTES_PER_PIXEL>()
-                .0
-                .iter()
-                .zip(new.as_chunks::<BYTES_PER_PIXEL>().0)
-        };
-        let (Some(first), Some(last)) = (
-            pixels().position(|(old, new)| old != new),
-            pixels().rposition(|(old, new)| old != new),
-        ) else {
-            continue;
-        };
-        bounds = Some(match bounds {
-            Some((left, top, right, _)) => (left.min(first), top, right.max(last), y),
-            None => (first, y, last, y),
-        });
+        .chunks(band_bytes)
+        .zip(now.pixels.chunks(band_bytes))
+        .map(|(old, new)| old != new)
+        .collect()
+}
+
+/// The rows of `frame`'s screen that `bands` covers, the whole width of each.
+pub fn band_rect(frame: &Frame, bands: &Range<usize>) -> Rect {
+    let row = |band: usize| {
+        u16::try_from(band * usize::from(BAND_ROWS))
+            .unwrap_or(u16::MAX)
+            .min(frame.geometry.height)
+    };
+    let top = row(bands.start);
+    Rect {
+        x: 0,
+        y: top,
+        width: frame.geometry.width,
+        height: row(bands.end) - top,
     }
-    let (left, top, right, bottom) = bounds?;
-    let edge = |at: usize| u16::try_from(at).unwrap_or(u16::MAX);
-    Some(Rect {
-        x: edge(left),
-        y: edge(top),
-        width: edge(right - left + 1),
-        height: edge(bottom - top + 1),
-    })
+}
+
+/// The `pending` bands as at most `most` runs, each the bands from its first pending one to its
+/// last. Past `most`, the last run takes in every pending band after it.
+pub fn runs(pending: &[bool], most: usize) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for (band, _) in pending.iter().enumerate().filter(|(_, pending)| **pending) {
+        let full = runs.len() >= most;
+        match runs.last_mut() {
+            Some(run) if run.end == band || full => run.end = band + 1,
+            _ => runs.push(band..band + 1),
+        }
+    }
+    runs
 }
 
 /// `rect` of `frame`, scaled by `scale`, as a JPEG of `quality`.
@@ -110,11 +117,14 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{damage, encode, whole};
+    use super::{BAND_ROWS, band_rect, changed_bands, encode, runs, whole};
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
     const WIDTH: u16 = 8;
-    const HEIGHT: u16 = 6;
+    /// Two whole bands and part of a third.
+    const HEIGHT: u16 = BAND_ROWS * 2 + 6;
+    const BANDS: usize = 3;
+    const LAST_ROW: usize = HEIGHT as usize - 1;
     const QUALITY: u8 = 70;
     const HALF: f64 = 0.5;
     const JPEG_START: [u8; 2] = [0xFF, 0xD8];
@@ -135,32 +145,65 @@ mod tests {
         }
     }
 
-    #[test_case(&[(2, 1), (5, 3)], Some(Rect { x: 2, y: 1, width: 4, height: 3 }) ; "the box around every change")]
-    #[test_case(&[(7, 5)], Some(Rect { x: 7, y: 5, width: 1, height: 1 }) ; "one corner pixel")]
-    #[test_case(&[], None ; "nothing changed")]
-    fn damage_bounds_the_changed_pixels(changed: &[(usize, usize)], expected: Option<Rect>) {
+    #[test_case(&[(2, 1), (5, 3)], [true, false, false] ; "changes_in_one_band")]
+    #[test_case(&[(7, LAST_ROW)], [false, false, true] ; "the_short_last_band")]
+    #[test_case(&[(0, 0), (7, LAST_ROW)], [true, false, true] ; "bands_apart")]
+    #[test_case(&[], [false; BANDS] ; "nothing_changed")]
+    fn the_bands_that_changed(changed: &[(usize, usize)], expected: [bool; BANDS]) {
         assert_eq!(
-            damage(Some(&frame(WIDTH, &[])), &frame(WIDTH, changed)),
+            changed_bands(Some(&frame(WIDTH, &[])), &frame(WIDTH, changed)),
             expected
         );
     }
 
     #[test]
-    fn a_first_frame_or_a_new_size_sends_the_whole_screen() {
+    fn a_first_frame_or_a_new_size_sends_every_band() {
         let now = frame(WIDTH, &[]);
 
-        assert_eq!(damage(None, &now), Some(whole(&now)));
+        assert_eq!(changed_bands(None, &now), [true; BANDS]);
         assert_eq!(
-            damage(Some(&frame(WIDTH + 1, &[])), &now),
-            Some(whole(&now))
+            changed_bands(Some(&frame(WIDTH + 1, &[])), &now),
+            [true; BANDS]
         );
     }
 
     #[test]
-    fn the_same_pixels_are_no_damage() {
+    fn the_same_pixels_change_no_band() {
         let now = frame(WIDTH, &[(1, 1)]);
 
-        assert_eq!(damage(Some(&now.clone()), &now), None);
+        assert_eq!(changed_bands(Some(&now.clone()), &now), [false; BANDS]);
+    }
+
+    #[test_case(&[true, false, true], 2, &[(0, 1), (2, 3)] ; "runs_apart")]
+    #[test_case(&[true, true, false], 2, &[(0, 2)] ; "neighbours_join")]
+    #[test_case(&[true, false, true, false, true], 2, &[(0, 1), (2, 5)] ; "the_last_run_takes_the_rest")]
+    #[test_case(&[false, false], 2, &[] ; "nothing_pending")]
+    fn pending_bands_make_at_most_so_many_runs(
+        pending: &[bool],
+        most: usize,
+        expected: &[(usize, usize)],
+    ) {
+        let made: Vec<_> = runs(pending, most)
+            .into_iter()
+            .map(|run| (run.start, run.end))
+            .collect();
+        assert_eq!(made, expected);
+    }
+
+    #[test]
+    fn a_run_covers_its_bands_rows_clipped_to_the_screen() {
+        let now = frame(WIDTH, &[]);
+
+        assert_eq!(
+            band_rect(&now, &(1..BANDS)),
+            Rect {
+                x: 0,
+                y: BAND_ROWS,
+                width: WIDTH,
+                height: HEIGHT - BAND_ROWS
+            }
+        );
+        assert_eq!(band_rect(&now, &(0..BANDS)), whole(&now));
     }
 
     #[test]

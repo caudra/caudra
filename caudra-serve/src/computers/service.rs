@@ -29,6 +29,8 @@ use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelSta
 use caudra_config::ComputersConfig;
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
+use caudra_storage::id::SessionId;
+use caudra_storage::sessions::SessionName;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
@@ -38,8 +40,9 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::ComputerRefusal;
+use super::streams::Streams;
 use crate::link::spawn_blocking;
-use crate::node::NodeChanges;
+use crate::node::{NodeChanges, SessionNames};
 
 /// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
 /// kernel that starts missing, for the web e2e tests.
@@ -187,6 +190,8 @@ pub(crate) struct ComputerService {
     seen: Mutex<Seen>,
     install: Mutex<Install>,
     desktops: Desktops,
+    streams: Streams,
+    names: Mutex<SessionNames>,
 }
 
 impl ComputerService {
@@ -228,6 +233,8 @@ impl ComputerService {
             listings: AtomicU64::default(),
             seen: Mutex::default(),
             install: Mutex::default(),
+            streams: Streams::default(),
+            names: Mutex::default(),
         }
     }
 
@@ -250,6 +257,23 @@ impl ComputerService {
     /// The VNC sessions with the running computers' desktops.
     pub(crate) fn desktops(&self) -> &Desktops {
         &self.desktops
+    }
+
+    pub(super) fn streams(&self) -> &Streams {
+        &self.streams
+    }
+
+    /// The title of `session` from the session store, None for one untitled or not held here,
+    /// such as a linked node's. Blocks.
+    pub(super) fn session_title(&self, session: &str) -> Option<String> {
+        let session = session.parse::<SessionId>().ok()?;
+        match lock(&self.names)
+            .of(&self.state_dir, &[session])
+            .remove(&session)
+        {
+            Some(SessionName::Title(title)) => Some(title),
+            _ => None,
+        }
     }
 
     /// The registry, opened on first use. A kernel that is missing is refused each time until
@@ -489,7 +513,7 @@ async fn opened(watched: &mut watch::Receiver<bool>) -> bool {
     watched.wait_for(|open| *open).await.is_ok()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

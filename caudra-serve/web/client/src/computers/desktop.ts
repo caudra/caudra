@@ -1,16 +1,19 @@
 import { z } from "zod"
 
-import { holdSchema, ownerSchema, statsMessageSchema } from "@/browser/schema"
+import { holdSchema, ownerSchema, statsMessageSchema, type ClientMessage } from "@/browser/schema"
 
 /** The desktop viewer socket protocol this client speaks: `STREAM_PROTOCOL_VERSION` in `caudra-serve/src/computers/viewer.rs`. */
-export const DESKTOP_PROTOCOL_VERSION = 1
+export const DESKTOP_PROTOCOL_VERSION = 2
 
 const natural = z.number().int().nonnegative()
+
+/** The hold a session waits on, with the id that stopping it names. */
+const desktopHoldSchema = holdSchema.extend({ id: natural })
 
 /** What a desktop viewer hears besides frames: `Outgoing` in `caudra-serve/src/computers/viewer.rs`. */
 export const desktopMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural }),
-  z.strictObject({ type: z.literal("control"), owner: ownerSchema, hold: holdSchema.nullable() }),
+  z.strictObject({ type: z.literal("control"), owner: ownerSchema, generation: natural, hold: desktopHoldSchema.nullable() }),
   z.strictObject({ type: z.literal("agentCursor"), x: natural, y: natural, action: z.string() }),
   statsMessageSchema,
   z.strictObject({ type: z.literal("pong"), t: z.number() }),
@@ -27,3 +30,24 @@ export type DesktopMessage = z.infer<typeof desktopMessageSchema>
 export type DesktopFrameHeader = z.infer<typeof desktopFrameHeaderSchema>
 export type DesktopControl = Omit<Extract<DesktopMessage, { type: "control" }>, "type">
 export type DesktopCursor = Omit<Extract<DesktopMessage, { type: "agentCursor" }>, "type">
+
+/** What a desktop viewer sends: `DesktopMessage` and the browser input it takes in `caudra-serve/src/computers/viewer.rs`. */
+export type DesktopClientMessage =
+  | Exclude<ClientMessage, { type: "handBack" | "stopWaiting" }>
+  | { type: "handBack"; generation: number; note?: string | null }
+  | { type: "stopWaiting"; hold: number }
+  | { type: "refresh" }
+
+/** `message` as the desktop takes it: a hand-back names the generation the user was shown, and a
+ * stop names the hold the user saw, so one that crossed another viewer's takeover is ignored.
+ * Null for one with no hold or control to name. */
+export function forDesktop(message: ClientMessage, control: DesktopControl | null): DesktopClientMessage | null {
+  switch (message.type) {
+    case "handBack":
+      return control && { type: "handBack", generation: control.generation, note: message.note }
+    case "stopWaiting":
+      return control?.hold ? { type: "stopWaiting", hold: control.hold.id } : null
+    default:
+      return message
+  }
+}

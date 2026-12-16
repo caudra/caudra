@@ -23,8 +23,8 @@ export function retryDelay(attempt: number) {
 
 /** Keeps a viewer connected through `connect`, reconnecting with backoff. `noun` names what it
  * views in the reasons it gives. */
-export function connectViewer<M extends { type: string }, F, R = never>(
-  connect: (events: ViewerListeners<M, F, R>) => Promise<Viewer>,
+export function connectViewer<M extends { type: string }, F, R = never, C = ClientMessage>(
+  connect: (events: ViewerListeners<M, F, R>) => Promise<Viewer<C>>,
   events: Omit<ViewerListeners<M, F, R>, "closed"> & {
     state: (state: ConnectionState, reason?: string) => void
   },
@@ -34,7 +34,7 @@ export function connectViewer<M extends { type: string }, F, R = never>(
   },
   noun = "Browser"
 ) {
-  let viewer: Viewer | undefined
+  let viewer: Viewer<C> | undefined
   let stopped = false
   let generation = 0
   let attempt = 0
@@ -93,7 +93,7 @@ export function connectViewer<M extends { type: string }, F, R = never>(
   }
   start()
   return {
-    send(message: ClientMessage) {
+    send(message: C) {
       if (ready) viewer?.send(message)
     },
     close() {

@@ -114,17 +114,72 @@ pub fn scroll(point: Point, dx: i32, dy: i32) -> Vec<Input> {
     inputs
 }
 
+/// What lets go of the keys and buttons `batch` may have left pressed: those still down at its
+/// end once it `finished`, else every one it pressed, as it may have stopped anywhere.
+pub fn releases(batch: &[Input], finished: bool) -> Vec<Input> {
+    let mut keys: Vec<u32> = Vec::new();
+    let mut pointer = None;
+    let mut pressed = false;
+    for input in batch {
+        match *input {
+            Input::Key { keysym, down } => {
+                if down && !keys.contains(&keysym) {
+                    keys.push(keysym);
+                } else if !down && finished {
+                    keys.retain(|held| *held != keysym);
+                }
+            }
+            Input::Pointer { x, y, buttons } => {
+                pointer = Some((x, y));
+                pressed = buttons != 0 || (pressed && !finished);
+            }
+        }
+    }
+    let mut releases: Vec<Input> = keys
+        .into_iter()
+        .map(|keysym| Input::Key {
+            keysym,
+            down: false,
+        })
+        .collect();
+    releases.extend(pointer.filter(|_| pressed).map(|point| at(point, 0)));
+    releases
+}
+
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
 
-    use super::{Button, Input, MAX_SCROLL_NOTCHES, Point, click, dom_buttons, drag, scroll};
+    use super::{
+        Button, Input, MAX_SCROLL_NOTCHES, Point, click, dom_buttons, drag, releases, scroll,
+    };
 
     const POINT: Point = (10, 20);
     const ELSEWHERE: Point = (90, 4);
+    const KEYSYM: u32 = 0x61;
 
     fn pointer((x, y): Point, buttons: u8) -> Input {
         Input::Pointer { x, y, buttons }
+    }
+
+    fn key(down: bool) -> Input {
+        Input::Key {
+            keysym: KEYSYM,
+            down,
+        }
+    }
+
+    #[test_case(vec![key(true), key(false)], true, Vec::new() ; "a_finished_key_press")]
+    #[test_case(vec![key(true), key(false)], false, vec![key(false)] ; "a_key_press_cut_short")]
+    #[test_case(vec![key(true)], true, vec![key(false)] ; "a_key_left_down")]
+    #[test_case(drag(POINT, ELSEWHERE, Button::Left), true, Vec::new() ; "a_finished_drag")]
+    #[test_case(drag(POINT, ELSEWHERE, Button::Left), false, vec![pointer(ELSEWHERE, 0)] ; "a_drag_cut_short")]
+    fn a_batch_releases_what_it_may_have_left_pressed(
+        batch: Vec<Input>,
+        finished: bool,
+        expected: Vec<Input>,
+    ) {
+        assert_eq!(releases(&batch, finished), expected);
     }
 
     fn held(inputs: &[Input]) -> Vec<u8> {

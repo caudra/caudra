@@ -294,6 +294,10 @@ static REASON_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "For handoff, what the user should do before handing the desktop back.",
 };
+static HOLD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "For handoff, the hold an earlier handoff answered, to keep waiting on it.",
+};
 static CURSOR_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "For since, the cursor the last since answered.",
@@ -340,6 +344,7 @@ static PROPERTIES: &[Property] = &[
     ("dx", &DX_PARAM, false, &[]),
     ("dy", &DY_PARAM, false, &[]),
     ("reason", &REASON_PARAM, false, &[]),
+    ("hold", &HOLD_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1303,20 +1308,30 @@ async fn open(
     Ok(answer)
 }
 
-/// Hands the desktop to the user and waits in the call until they hand it back or stop the wait,
-/// or the computer stops. Past the call's deadline it answers that the hold still waits, which
-/// handoff waits on again. Cancelled, it tells the server the session stopped waiting.
+/// Hands the desktop to the user, showing it in the session's web pages, and waits in the call
+/// until they hand it back or stop the wait, or the computer stops. Past the call's deadline it
+/// answers that the hold still waits, which handoff with the hold's id waits on again. Cancelled
+/// or dropped, it tells the server the session stopped waiting.
 async fn handoff(
     ctx: &ToolContext,
     request: AgentRequest,
     approved: Option<&String>,
 ) -> Result<Value, String> {
     let name = request.computer().unwrap_or_default().to_owned();
+    let fresh = matches!(request, AgentRequest::Handoff { hold: None, .. });
     let mut state: HoldState = read_state(ask(ctx, request, approved).await)?;
+    if let (true, HoldState::Waiting { .. }, Some(session)) = (fresh, &state, &ctx.session_id) {
+        app_tabs::open(session.id(), Opening::Desktop { computer: &name });
+    }
     while let HoldState::Waiting { hold } = state {
         let Ok(left) = ctx.deadline.remaining() else {
             break;
         };
+        let forget = AgentRequest::ForgetWait {
+            name: name.clone(),
+            hold,
+        };
+        let mut abandoned = Abandoned(Some(call(ctx, forget, approved, None)));
         let waiting = AgentRequest::AwaitHandBack {
             name: name.clone(),
             hold,
@@ -1325,28 +1340,42 @@ async fn handoff(
             Timer::after(left.unwrap_or(Duration::MAX)).await;
             None
         });
-        match ctx.cancel.race(waited).await {
+        let raced = ctx.cancel.race(waited).await;
+        let forget = abandoned.0.take();
+        match raced {
             Ok(Some(answer)) => state = read_state(answer)?,
             Ok(None) => break,
             Err(_) => {
-                let forget = AgentRequest::ForgetWait {
-                    name: name.clone(),
-                    hold,
-                };
-                future::or(
-                    async {
-                        let _ = ask(ctx, forget, approved).await;
-                    },
-                    async {
-                        Timer::after(FORGET_DEADLINE).await;
-                    },
-                )
-                .await;
+                if let (Some(forget), Some(reach)) = (forget, reach()) {
+                    future::or(
+                        async {
+                            reach.call(forget).await;
+                        },
+                        async {
+                            Timer::after(FORGET_DEADLINE).await;
+                        },
+                    )
+                    .await;
+                }
                 return Err(WAIT_CANCELLED.to_owned());
             }
         }
     }
     Ok(json!(state))
+}
+
+/// Tells the server the session stopped waiting on a hold when the wait goes without an answer.
+struct Abandoned(Option<AgentCall>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let (Some(forget), Some(reach)) = (self.0.take(), reach()) {
+            smol::spawn(async move {
+                reach.call(forget).await;
+            })
+            .detach();
+        }
+    }
 }
 
 fn read_state(answer: Result<Value, String>) -> Result<HoldState, String> {
@@ -1616,15 +1645,24 @@ async fn checked(
 ) -> Result<Value, String> {
     let reach = reach().ok_or(UNAVAILABLE)?;
     reach
-        .call(AgentCall {
-            version: PROTOCOL_VERSION,
-            session: ctx.session_id.as_ref().map(ToString::to_string),
-            computer: approved.cloned(),
-            control,
-            request,
-        })
+        .call(call(ctx, request, approved, control))
         .await
         .into()
+}
+
+fn call(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+    control: Option<u64>,
+) -> AgentCall {
+    AgentCall {
+        version: PROTOCOL_VERSION,
+        session: ctx.session_id.as_ref().map(ToString::to_string),
+        computer: approved.cloned(),
+        control,
+        request,
+    }
 }
 
 /// Runs a command and answers as the shell tool does, through the same capture, filter,
@@ -1952,6 +1990,8 @@ mod tests {
     const SOCKET: &str = "socket";
     const OPEN_CALLED_AS: &str = "computer.open";
     const PAGES: usize = 2;
+    const HANDOFF_CALLED_AS: &str = "computer.handoff";
+    const HOLD: u64 = 7;
     const COLS: u16 = 80;
     const ROWS: u16 = 24;
     const OTHER_BOX: &str = "other-box";
@@ -3575,6 +3615,120 @@ mod tests {
                 "opened": PAGES
             }))
         );
+    }
+
+    fn handoff_of(hold: Option<u64>) -> Value {
+        let mut input = json!({"action": "handoff", "name": BOX});
+        if let Some(hold) = hold {
+            input["hold"] = hold.into();
+        }
+        input
+    }
+
+    /// Runs a handoff the server answers with `replies`, and returns the requests it sent, the
+    /// desktops it showed and its answer.
+    fn handed_off(
+        input: &Value,
+        replies: Vec<AgentReply>,
+        setup: impl FnOnce(&mut ToolContext),
+    ) -> (Vec<AgentRequest>, Vec<String>, Option<Value>, bool) {
+        let mut ctx = session_ctx();
+        ctx.hosted = Some(HostedCall::new(NAME, HANDOFF_CALLED_AS.to_owned()));
+        setup(&mut ctx);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let heard = Arc::clone(&shown);
+        let _pages = AppTabHost::new(ctx.session_id.as_ref().unwrap().id(), move |opening| {
+            heard.lock().unwrap().push(format!("{opening:?}"));
+            PAGES
+        });
+        let (fake, _turn) = installed(None, replies);
+
+        let result = smol::block_on(ComputerTool.parse(input).unwrap().execute(&ctx));
+
+        let requests = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.request.clone())
+            .collect();
+        let shown = shown.lock().unwrap().clone();
+        (
+            requests,
+            shown,
+            ctx.hosted.as_ref().unwrap().take(),
+            result.is_error,
+        )
+    }
+
+    #[test]
+    fn a_handoff_past_its_deadline_answers_the_hold_it_waits_on() {
+        let waiting = json!({"state": "waiting", "hold": HOLD});
+
+        let (requests, shown, answer, failed) = handed_off(
+            &handoff_of(None),
+            vec![AgentReply::Ok(waiting.clone())],
+            |ctx| {
+                ctx.deadline = Deadline::after(Duration::ZERO);
+            },
+        );
+
+        assert_eq!(
+            requests,
+            [AgentRequest::Handoff {
+                name: BOX.to_owned(),
+                reason: None,
+                hold: None
+            }]
+        );
+        assert_eq!(shown, [format!("{:?}", Opening::Desktop { computer: BOX })]);
+        assert_eq!(answer, Some(waiting));
+        assert!(!failed);
+    }
+
+    #[test]
+    fn handing_off_again_with_the_hold_answers_how_it_ended() {
+        let stopped = json!({"state": "stopped"});
+
+        let (requests, shown, answer, _) = handed_off(
+            &handoff_of(Some(HOLD)),
+            vec![AgentReply::Ok(stopped.clone())],
+            |_| {},
+        );
+
+        assert_eq!(
+            requests,
+            [AgentRequest::Handoff {
+                name: BOX.to_owned(),
+                reason: None,
+                hold: Some(HOLD)
+            }]
+        );
+        assert!(shown.is_empty());
+        assert_eq!(answer, Some(stopped));
+    }
+
+    #[test]
+    fn a_cancelled_wait_tells_the_server_to_forget_the_hold() {
+        let replies = vec![
+            AgentReply::Ok(json!({"state": "waiting", "hold": HOLD})),
+            AgentReply::Ok(json!({"state": "forgotten"})),
+        ];
+
+        let (requests, _, _, failed) = handed_off(&handoff_of(Some(HOLD)), replies, |ctx| {
+            let (trigger, token) = CancelToken::new();
+            trigger.cancel();
+            ctx.cancel = token;
+        });
+
+        assert_eq!(
+            requests[1..],
+            [AgentRequest::ForgetWait {
+                name: BOX.to_owned(),
+                hold: HOLD
+            }]
+        );
+        assert!(failed);
     }
 
     /// Takes a screenshot the server answers with `screenshot_id`, and returns the tool's answer.

@@ -28,8 +28,8 @@ export type ViewerListeners<M, F, R = never> = {
 
 export type ViewerEvents = ViewerListeners<ServerMessage, Frame, Region>
 
-export type Viewer = {
-  send: (message: ClientMessage) => void
+export type Viewer<C = ClientMessage> = {
+  send: (message: C) => void
   close: () => void
 }
 
@@ -80,7 +80,7 @@ function socketScheme(location: Pick<Location, "protocol">) {
 /** Opens the viewer socket at `viewer`, speaking `protocol`, with a ticket the server hands out
  * there, and hands `message` what `read` reads. A message it cannot read, or a newer server's
  * hello, closes the socket. */
-export async function openViewer<M extends { type: string }>(
+export async function openViewer<M extends { type: string }, C = ClientMessage>(
   send: Send,
   viewer: string,
   protocol: string,
@@ -88,7 +88,7 @@ export async function openViewer<M extends { type: string }>(
   events: { message: (message: M) => void; closed: (code: number, reason: string) => void },
   location: Pick<Location, "protocol" | "host">,
   query = "",
-): Promise<Viewer> {
+): Promise<Viewer<C>> {
   const { ticket } = ticketReplySchema.parse(await (await send(`${viewer}/ticket`, { method: "POST" })).json())
   const socket = openSocket(`${socketScheme(location)}://${location.host}${viewer}/connect${query}`, [protocol, TICKET_PROTOCOL_PREFIX + ticket])
   socket.binaryType = "arraybuffer"

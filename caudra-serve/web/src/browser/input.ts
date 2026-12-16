@@ -124,3 +124,62 @@ export function resizeMessage(size: Size, dpr: number, mobile: boolean): ClientM
     mobile
   }
 }
+
+/** How long a finger rests before moving it drags rather than scrolls. */
+export const LONG_PRESS_MS = 400
+/** How far, in CSS pixels, a finger moves before a touch stops being a tap. */
+export const TOUCH_SLOP_PX = 10
+
+type Point = { x: number; y: number }
+/** Where a touch is: `client` on the page, `at` on the screen it sends to. */
+export type TouchAt = { client: Point; at: Point }
+type Mouse = Extract<ClientMessage, { type: "mouse" }>
+
+/** One finger's touches as mouse and wheel input, for a screen that takes no touch: a tap clicks,
+ * a finger that rests before it moves drags, and one that moves at once scrolls without
+ * clicking. */
+export function touchGesture() {
+  let start: (TouchAt & { since: number }) | null = null
+  let last: Point | null = null
+  let mode: "pending" | "dragging" | "scrolling" = "pending"
+  const mouse = (event: Mouse["event"], { x, y }: Point, pressed: boolean): Mouse => ({
+    type: "mouse", event, x, y, button: event === "mouseMoved" ? "none" : "left", buttons: pressed ? 1 : 0, clickCount: 1,
+  })
+  return {
+    start(touch: TouchAt, now: number) {
+      start = { ...touch, since: now }
+      last = touch.at
+      mode = "pending"
+    },
+    move(touch: TouchAt, now: number): ClientMessage[] {
+      if (!start || !last) return []
+      const from = last
+      last = touch.at
+      if (mode === "pending") {
+        if (Math.hypot(touch.client.x - start.client.x, touch.client.y - start.client.y) < TOUCH_SLOP_PX) return []
+        if (now - start.since >= LONG_PRESS_MS) {
+          mode = "dragging"
+          return [mouse("mouseMoved", start.at, false), mouse("mousePressed", start.at, true), mouse("mouseMoved", touch.at, true)]
+        }
+        mode = "scrolling"
+        return [{ type: "wheel", x: start.at.x, y: start.at.y, dx: start.at.x - touch.at.x, dy: start.at.y - touch.at.y, modifiers: 0 }]
+      }
+      if (mode === "dragging") return [mouse("mouseMoved", touch.at, true)]
+      return [{ type: "wheel", x: touch.at.x, y: touch.at.y, dx: from.x - touch.at.x, dy: from.y - touch.at.y, modifiers: 0 }]
+    },
+    end(): ClientMessage[] {
+      const ended = start && last && mode !== "scrolling"
+        ? mode === "dragging"
+          ? [mouse("mouseReleased", last, false)]
+          : [mouse("mouseMoved", start.at, false), mouse("mousePressed", start.at, true), mouse("mouseReleased", start.at, false)]
+        : []
+      start = null
+      return ended
+    },
+    cancel(): ClientMessage[] {
+      const ended = mode === "dragging" && last ? [mouse("mouseReleased", last, false)] : []
+      start = null
+      return ended
+    },
+  }
+}

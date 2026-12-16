@@ -1,19 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { MonitorIcon } from "lucide-react"
+import { MonitorIcon, Undo2Icon } from "lucide-react"
 
 import type { ClientMessage } from "@/browser/schema"
 import { ownerControl, reachingForPage } from "@/browser/take-over"
-import type { DesktopControl, DesktopCursor, DesktopMessage } from "@/computers/desktop"
+import { forDesktop, type DesktopClientMessage, type DesktopControl, type DesktopCursor, type DesktopMessage } from "@/computers/desktop"
 import { DESKTOP_LABEL } from "@/computers/text"
 import { signedIn } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import { connectViewer, type ConnectionState } from "#web/browser/connection"
 import { Control } from "#web/browser/control"
-import { HoldBar } from "#web/browser/hold"
+import { HAND_BACK, HoldBar } from "#web/browser/hold"
 import Screencast from "#web/browser/screencast"
 import { ASK_TAKE_OVER_DESKTOP, TakeOverBar } from "#web/browser/take-over"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Button } from "#web/components/ui/button"
 import { usePageVisible } from "#web/hooks/use-page-visible"
 import { connectDesktop, type DesktopFrame } from "./desktop-client"
 import "#web/browser/browser.css"
@@ -25,6 +26,7 @@ const CONNECTION: Record<Exclude<ConnectionState, "live">, string> = {
   reconnecting: "Reconnecting…",
   failed: "Disconnected",
 }
+export const USER_HOLDS = "You control this desktop. The agent cannot use it until you hand it back."
 const OFFLINE: Record<Exclude<ConnectionState, "live">, string> = {
   connecting: "The desktop is still connecting.",
   reconnecting: "The desktop is reconnecting.",
@@ -41,12 +43,17 @@ function useDesktop(node: NodeId, name: string) {
   const [error, setError] = useState<string | null>(null)
   const [control, setControl] = useState<DesktopControl | null>(null)
   const [cursor, setCursor] = useState<DesktopCursor | null>(null)
-  const viewer = useRef<{ send: (message: ClientMessage) => void } | null>(null)
+  const viewer = useRef<{ send: (message: DesktopClientMessage) => void } | null>(null)
+  const shown = useRef<DesktopControl | null>(null)
   const listener = useRef<Listener | null>(null)
   /** Frames that came before the screen subscribed. Each draws over the ones before, so none is dropped. */
   const waiting = useRef<DesktopFrame[]>([])
 
-  const send = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
+  const send = useCallback((message: ClientMessage) => {
+    const sent = forDesktop(message, shown.current)
+    if (sent) viewer.current?.send(sent)
+  }, [])
+  const refresh = useCallback(() => viewer.current?.send({ type: "refresh" }), [])
   const subscribe = useCallback((next: Listener) => {
     listener.current = next
     for (const frame of waiting.current.splice(0)) next(frame)
@@ -57,7 +64,7 @@ function useDesktop(node: NodeId, name: string) {
 
   useEffect(() => {
     if (!visible) return
-    const socket = connectViewer<DesktopMessage, DesktopFrame>(
+    const socket = connectViewer<DesktopMessage, DesktopFrame, never, DesktopClientMessage>(
       (events) => connectDesktop(signedIn(fetch, localStorage), node, name, events),
       {
         state: (state, reason) => {
@@ -72,7 +79,9 @@ function useDesktop(node: NodeId, name: string) {
         message: (message) => {
           switch (message.type) {
             case "control":
-              setControl({ owner: message.owner, hold: message.hold })
+              shown.current = { owner: message.owner, generation: message.generation, hold: message.hold }
+              setControl(shown.current)
+              if (message.owner === "user") setCursor(null)
               break
             case "agentCursor":
               setCursor({ x: message.x, y: message.y, action: message.action })
@@ -93,12 +102,12 @@ function useDesktop(node: NodeId, name: string) {
     }
   }, [node, name, visible])
 
-  return { connection, error, control, cursor, send, subscribe }
+  return { connection, error, control, cursor, send, refresh, subscribe }
 }
 
 /** Computer `name`'s desktop, which the user watches, takes over from the agent, and hands back. */
 export function DesktopView({ node, name }: { node: NodeId; name: string }) {
-  const { connection, error, control, cursor, send, subscribe } = useDesktop(node, name)
+  const { connection, error, control, cursor, send, refresh, subscribe } = useDesktop(node, name)
   const [reaching] = useState(reachingForPage)
   const [asked, setAsked] = useState(false)
   const driven = control?.owner === "agent"
@@ -144,6 +153,17 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
       )}
       {driven && asked && <TakeOverBar send={send} unavailable={unavailable} dismiss={() => setAsked(false)} ask={ASK_TAKE_OVER_DESKTOP} />}
       {control?.hold && <HoldBar hold={control.hold} send={send} unavailable={unavailable} held={DESKTOP} />}
+      {control?.owner === "user" && !control.hold && (
+        <div className="browser-run" data-testid="desktop-user-holds">
+          <Notice tone="info" role="status">
+            {USER_HOLDS}
+          </Notice>
+          <Button size="sm" className="self-start" disabled={!!unavailable} onClick={() => send({ type: "handBack" })}>
+            <Undo2Icon />
+            {HAND_BACK}
+          </Button>
+        </div>
+      )}
       <div className="browser-viewport flex min-h-0 flex-1 flex-col [&_.browser-canvas]:w-auto [&_.browser-canvas]:max-w-full">
         {live ? (
           <Screencast
@@ -156,6 +176,7 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
             label={DESKTOP_LABEL}
             touchAsMouse
             typedAsText
+            refresh={refresh}
           />
         ) : (
           <div className="browser-empty">

@@ -1,6 +1,6 @@
 import { FRAME_FORMAT_VERSION } from "@/browser/schema"
 import { computerPath } from "@/computers/api"
-import { DESKTOP_PROTOCOL_VERSION, desktopFrameHeaderSchema, desktopMessageSchema, type DesktopFrameHeader, type DesktopMessage } from "@/computers/desktop"
+import { DESKTOP_PROTOCOL_VERSION, desktopFrameHeaderSchema, desktopMessageSchema, type DesktopClientMessage, type DesktopFrameHeader, type DesktopMessage } from "@/computers/desktop"
 import type { Send } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
 import { decodeImage, openViewer, type Viewer, type ViewerListeners, type ViewerReader } from "#web/browser/client"
@@ -29,7 +29,7 @@ export function connectDesktop(
   name: string,
   events: DesktopEvents,
   location: Pick<Location, "protocol" | "host"> = globalThis.location,
-): Promise<Viewer> {
+): Promise<Viewer<DesktopClientMessage>> {
   const read: ViewerReader<DesktopMessage> = {
     noun: "desktop",
     binary: (bytes) => {
@@ -40,5 +40,5 @@ export function connectDesktop(
     text: parseDesktopMessage,
     newer: (message) => message.type === "hello" && (message.protocol !== DESKTOP_PROTOCOL_VERSION || message.frameFormat !== FRAME_FORMAT_VERSION),
   }
-  return openViewer(send, `${computerPath(name, node)}/desktop`, DESKTOP_VIEWER_PROTOCOL, read, events, location)
+  return openViewer<DesktopMessage, DesktopClientMessage>(send, `${computerPath(name, node)}/desktop`, DESKTOP_VIEWER_PROTOCOL, read, events, location)
 }

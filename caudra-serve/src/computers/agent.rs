@@ -743,15 +743,27 @@ mod tests {
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
     use caudra_computer::registry::{AGENT_CREATOR, RegistryError};
+    use caudra_config::LinkService;
     use caudra_storage::id::ComputerId;
+    use caudra_storage::sessions::PermissionMode;
+    use futures_util::{SinkExt, StreamExt};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
+    use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::io::{DuplexStream, duplex};
     use tokio::time::{self, Instant};
+    use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
     use super::super::desktop::{CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD};
+    use super::super::viewer::view;
     use super::{Capture, ComputerRefusal, NEWLINE, since};
+    use crate::link::{ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission};
+    use crate::roots::Roots;
     use crate::terminal::{Printed, TerminalRefusal};
     use crate::test_server::{Reply, TestServer, self_path};
 
@@ -792,6 +804,10 @@ mod tests {
     const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
     /// Where a PNG's header chunk holds the width, the height following it.
     const PNG_WIDTH_AT: usize = 16;
+    const SOCKET_BYTES: usize = 1024 * 1024;
+    const TYPE: &str = "type";
+    const HELLO: &str = "hello";
+    const PONG: &str = "pong";
 
     struct Rig {
         server: TestServer,
@@ -966,6 +982,91 @@ mod tests {
                 text: text.map(str::to_owned),
             })
         }
+
+        /// A desktop viewer of [`NAME`] over an in-memory socket, revoked by `policy`, once the
+        /// first frame showed it the screen.
+        fn viewer(&self, policy: Option<ChannelPolicy>) -> Viewer {
+            let service = Arc::clone(self.server.server.computers());
+            self.server.block_on(async move {
+                let computers = service.computers().await.unwrap();
+                let target = computers.desktop(NAME, None).await.unwrap();
+                let computer = target.computer;
+                let stream = service.streams().join(&service, NAME, target).unwrap();
+                let (served, client) = duplex(SOCKET_BYTES);
+                let served = WebSocketStream::from_raw_socket(served, Role::Server, None).await;
+                let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+                tokio::spawn(async move {
+                    view(served, &service, &stream, computer, policy).await;
+                });
+                told(&mut client, HELLO).await;
+                framed(&mut client).await;
+                client
+            })
+        }
+
+        /// Sends `message` and waits for the viewer to have taken it.
+        fn say(&self, viewer: &mut Viewer, message: Value) {
+            self.server.block_on(async {
+                viewer
+                    .send(Message::text(message.to_string()))
+                    .await
+                    .unwrap();
+                viewer
+                    .send(Message::text(json!({"type": "ping", "t": 0.0}).to_string()))
+                    .await
+                    .unwrap();
+                told(viewer, PONG).await;
+            });
+        }
+
+        fn owner(&self, id: ComputerId) -> Owner {
+            self.controls().watch(id).borrow().owner
+        }
+    }
+
+    type Viewer = WebSocketStream<DuplexStream>;
+
+    /// The next message of `kind` the viewer is told, past frames and other messages.
+    async fn told(viewer: &mut Viewer, kind: &str) -> Value {
+        time::timeout(WAIT, async {
+            loop {
+                if let Message::Text(text) = viewer.next().await.unwrap().unwrap() {
+                    let told: Value = serde_json::from_str(&text).unwrap();
+                    if told[TYPE] == kind {
+                        return told;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn framed(viewer: &mut Viewer) {
+        time::timeout(WAIT, async {
+            while !matches!(viewer.next().await, Some(Ok(Message::Binary(_)))) {}
+        })
+        .await
+        .unwrap();
+    }
+
+    /// How the viewer's socket closed: its close frame, None when it just ended.
+    async fn ended(viewer: &mut Viewer) -> Option<CloseFrame> {
+        time::timeout(WAIT, async {
+            loop {
+                match viewer.next().await {
+                    Some(Ok(Message::Close(frame))) => return frame,
+                    Some(Ok(_)) => {}
+                    _ => return None,
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn pressed_at(x: u16, y: u16) -> Value {
+        json!({"type": "mouse", "event": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1})
     }
 
     fn canned(stdout: &[u8], code: i32) -> CannedExec {
@@ -1105,7 +1206,8 @@ mod tests {
 
         rig.controls().take_over(id);
         let held = rig.call(click(&shot.screenshot_id, 0, 0));
-        rig.controls().hand_back(id, None);
+        let generation = rig.controls().generation(id);
+        rig.controls().hand_back(id, generation, None);
         let stale_shot = rig.call(click(&shot.screenshot_id, 0, 0));
         let fresh = rig.half_screenshot();
         let stale_ticket = rig.checked_at(
@@ -1162,7 +1264,7 @@ mod tests {
                 action: "click"
             })
         );
-        assert_eq!(control.borrow().owner, Owner::Agent);
+        assert_eq!(control.borrow().owner, Owner::Unclaimed);
     }
 
     #[test]
@@ -1173,6 +1275,7 @@ mod tests {
         let handoff = AgentRequest::Handoff {
             name: NAME.to_owned(),
             reason: Some(NAME.to_owned()),
+            hold: None,
         };
 
         let waiting: HoldState = serde_json::from_value(rig.call(handoff).unwrap()).unwrap();
@@ -1180,7 +1283,9 @@ mod tests {
             panic!("a handoff answered {waiting:?}");
         };
         let owner = rig.controls().watch(id).borrow().owner;
-        rig.controls().hand_back(id, Some(NAME.to_owned()));
+        let generation = rig.controls().generation(id);
+        rig.controls()
+            .hand_back(id, generation, Some(NAME.to_owned()));
         let back = rig.call(AgentRequest::AwaitHandBack {
             name: NAME.to_owned(),
             hold,
@@ -1193,6 +1298,151 @@ mod tests {
                 note: Some(NAME.to_owned())
             }))
         );
+    }
+
+    #[test]
+    fn a_viewer_takes_the_desktop_and_sends_the_users_input_while_they_hold_it() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let (id, _) = rig.checked();
+        let mut viewer = rig.viewer(None);
+
+        rig.say(&mut viewer, json!({"type": "takeControl"}));
+        let owner = rig.owner(id);
+        rig.say(&mut viewer, pressed_at(1, 2));
+
+        assert_eq!(owner, Owner::User);
+        let pressed = Input::Pointer {
+            x: 1,
+            y: 2,
+            buttons: 1,
+        };
+        assert_eq!(desktop.inputs(), [pressed]);
+    }
+
+    #[test]
+    fn the_users_input_is_refused_while_the_agent_holds_the_desktop() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let (id, _) = rig.checked();
+        let mut viewer = rig.viewer(None);
+        let claim = rig.controls().claim(id, None).unwrap();
+
+        rig.say(&mut viewer, pressed_at(1, 2));
+
+        assert_eq!(rig.owner(id), Owner::Agent);
+        assert!(desktop.inputs().is_empty());
+        drop(claim);
+    }
+
+    #[test]
+    fn a_stale_hand_back_leaves_the_user_holding_the_desktop() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, _) = rig.checked();
+        let mut viewer = rig.viewer(None);
+        rig.say(&mut viewer, json!({"type": "takeControl"}));
+        let generation = rig.controls().generation(id);
+
+        rig.say(
+            &mut viewer,
+            json!({"type": "handBack", "generation": generation - 1}),
+        );
+        let kept = rig.owner(id);
+        rig.say(
+            &mut viewer,
+            json!({"type": "handBack", "generation": generation}),
+        );
+
+        assert_eq!(kept, Owner::User);
+        assert_eq!(rig.owner(id), Owner::Unclaimed);
+    }
+
+    #[test]
+    fn the_agent_screenshots_and_clicks_with_a_viewer_open() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let _viewer = rig.viewer(None);
+
+        let shot = rig.half_screenshot();
+        let sent = rig.call(click(&shot.screenshot_id, 0, 0));
+
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(
+            desktop.inputs(),
+            input::click(doubled(0, 0), Button::Left, 1)
+        );
+    }
+
+    #[test]
+    fn a_viewer_ends_when_the_computer_stops() {
+        let rig = Rig::start();
+        rig.desktop();
+        let mut viewer = rig.viewer(None);
+
+        rig.call(AgentRequest::Stop {
+            name: NAME.to_owned(),
+        })
+        .unwrap();
+
+        assert!(rig.server.block_on(ended(&mut viewer)).is_none());
+    }
+
+    #[test]
+    fn a_viewer_closes_when_the_links_policy_revokes_it() {
+        let rig = Rig::start();
+        rig.desktop();
+        let root = TempDir::new().unwrap();
+        let source = LiveNodePolicy::from(NodePolicy {
+            roots: Arc::new(Roots::new(&[root.path().to_owned()]).unwrap()),
+            services: LinkService::ALL.into(),
+            max_permission_mode: PermissionMode::Auto,
+            allow_new_sessions: true,
+        });
+        let channel = source.channel(
+            LinkService::Terminal,
+            root.path(),
+            PolicyAdmission(source.snapshot().revision),
+        );
+        let mut viewer = rig.viewer(Some(channel));
+
+        source.set_paused(true).unwrap();
+
+        let closed = rig.server.block_on(ended(&mut viewer)).unwrap();
+        assert_eq!(closed.code, CloseCode::Policy);
+        assert!(
+            closed.reason.starts_with(POLICY_CHANGED),
+            "{}",
+            closed.reason
+        );
+    }
+
+    #[test]
+    fn the_clipboard_is_refused_while_the_user_holds_the_desktop_or_took_it_since() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, ticket) = rig.checked();
+        rig.backend().on_exec(
+            Command::Shell(GET_CLIPBOARD.to_owned()),
+            canned(CLIPBOARD_TEXT.as_bytes(), 0),
+        );
+
+        rig.controls().take_over(id);
+        let held = rig.clipboard(None);
+        rig.controls()
+            .hand_back(id, rig.controls().generation(id), None);
+        let stale = rig.checked_at(
+            Some(SESSION),
+            None,
+            Some(ticket),
+            AgentRequest::Clipboard {
+                name: NAME.to_owned(),
+                text: None,
+            },
+        );
+
+        assert_eq!(held, Err(DesktopError::UserHolds.to_string()));
+        assert_eq!(stale, Err(DesktopError::TookControl.to_string()));
     }
 
     #[test]

@@ -33,7 +33,7 @@ Images with a desktop, such as `desktop-ubuntu`, take desktop calls. On other im
 ## Share the desktop
 
 - The user can take over the desktop in the web UI at any time. Your next pointer or keyboard call then fails with "the user controls the desktop", and calls you made before they took it fail with "the user took control". Wait for them rather than retrying.
-- `computer.handoff(name, reason)` hands the desktop to the user, for a sign-in, a captcha or a choice only they can make, and waits until they hand it back. It returns the user's `note`. When it returns `{ state: "waiting" }`, call it again to keep waiting.
+- `computer.handoff(name, reason)` hands the desktop to the user, for a sign-in, a captcha or a choice only they can make, and waits until they hand it back. It opens the desktop in the session's web pages and returns the user's `note`. When it returns `{ state: "waiting", hold }`, call `computer.handoff({ name, hold })` to keep waiting on the same hold. A `stopped` state means the user kept the desktop and wants you to stop waiting. Only one session at a time can hand a computer's desktop to the user.
 - After the user hands the desktop back, take a new screenshot. The old ones no longer work.
 
 ## Ask before you create or remove

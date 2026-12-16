@@ -22,8 +22,9 @@ const SESSION_SETTINGS = "Session settings"
 const PERMISSIONS_PICKER = "picker-permissions"
 const ASK_MODE = "Ask"
 const DESKTOP_TAB = "Desktop"
-const TAKE_OVER = "Take over"
 const AGENT_CLICKED = `Agent: click at ${DESKTOP_CLICK.x}, ${DESKTOP_CLICK.y}`
+/** The refusal of the agent's input while the user holds the desktop: `DesktopError::UserHolds`. */
+const USER_CONTROLS = "the user controls the desktop, so no input was sent"
 /** Where Cargo puts a release build, whose server never runs the in-memory computers this spec needs. */
 const RELEASE_BUILD = /[\\/]release[\\/]/
 
@@ -134,17 +135,19 @@ test("a person watches the agent's desktop, takes it over so the agent's click i
 
     await agentClicks(page, 1, "succeeded")
     await expect(watcher.getByText(AGENT_CLICKED, { exact: true })).toBeVisible()
-    await expect(owner).toHaveAttribute("data-owner", "agent")
+    await expect(owner).toHaveAttribute("data-owner", "unclaimed")
 
     await desktopOf(watcher).click()
-    await watcher.getByTestId("browser-take-over").getByRole("button", { name: TAKE_OVER }).click()
     await expect(owner).toHaveAttribute("data-owner", "user")
+    await expect(watcher.getByText(AGENT_CLICKED, { exact: true })).toBeHidden()
     await agentClicks(page, 2, "failed")
+    await expect(page.getByTestId("tool-card").filter({ visible: true }).last()).toContainText(USER_CONTROLS)
+    await expect(watcher.getByText(AGENT_CLICKED, { exact: true })).toBeHidden()
 
     await owner.click()
     await expect(owner).toHaveAttribute("data-owner", "unclaimed")
     await agentClicks(page, 3, "succeeded")
-    await expect(owner).toHaveAttribute("data-owner", "agent")
+    await expect(watcher.getByText(AGENT_CLICKED, { exact: true })).toBeVisible()
   } finally {
     await request.post(slots, { data: { [COMPUTER_SLOT]: null } })
     await watcher.close()

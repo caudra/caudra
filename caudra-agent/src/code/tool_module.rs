@@ -3334,11 +3334,17 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
                     Fallback::Null,
                     "What the user should do, such as signing in, shown above their view of the desktop.",
                 ),
+                Param::optional(
+                    "hold",
+                    Type::Int,
+                    Fallback::Null,
+                    "The `hold` an earlier `handoff` answered, to keep waiting on it.",
+                ),
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Hands the desktop to the user and waits until they hand it back. Returns `{ state: \"handed_back\", note }` with the user's note, `{ state: \"stopped\" }` when they keep the desktop and tell you to go on without it, `{ state: \"closed\" }` when the computer stopped, or `{ state: \"waiting\", hold }` when the snippet's deadline came first. Call `handoff` again to keep waiting. Take a new screenshot after the hand-back: the old ones no longer work.",
+            page: "Hands the desktop to the user, opens it in the web pages that show this session, and waits until they hand it back. Returns `{ state: \"handed_back\", note }` with the user's note, `{ state: \"stopped\" }` when they keep the desktop and tell you to go on without it, `{ state: \"closed\" }` when the computer stopped, or `{ state: \"waiting\", hold }` when the snippet's deadline came first. Pass that `hold` to `handoff` to keep waiting on the same hold: it answers how the hold ended if it already did, and `{ state: \"forgotten\" }` when an earlier call stopped waiting because it was cancelled. Only one session at a time can hand a desktop to the user. Take a new screenshot after the hand-back: the old ones no longer work.",
         },
     ],
 };

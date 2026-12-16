@@ -11,9 +11,9 @@ use caudra_agent::tools::native::computer::wire::{
     AgentRequest, ClipboardReply, HoldState, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::control::{AgentCursor, HoldEnd};
+use caudra_computer::desktop::control::{AgentCursor, HoldEnd, HoldError};
 use caudra_computer::desktop::input::{self, Button, Point};
-use caudra_computer::desktop::{DesktopTarget, keys};
+use caudra_computer::desktop::{DesktopError, DesktopTarget, keys};
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -88,15 +88,19 @@ pub(super) async fn answer(
                 "height": geometry.height,
             }));
         }
-        AgentRequest::Clipboard {
-            text: Some(text), ..
-        } => {
-            return set_clipboard(computers, &name, &target, expected, text).await;
-        }
-        AgentRequest::Clipboard { text: None, .. } => {
-            return Ok(json!(
-                read_clipboard(computers, &name, &target, expected).await?
-            ));
+        AgentRequest::Clipboard { text, .. } => {
+            let claim = desktops
+                .controls()
+                .claim(target.computer, control)
+                .map_err(DesktopError::from)?;
+            let answer = match text {
+                Some(text) => set_clipboard(computers, &name, &target, expected, text).await?,
+                None => json!(read_clipboard(computers, &name, &target, expected).await?),
+            };
+            return match claim.lost() {
+                true => Err(DesktopError::TookControl.into()),
+                false => Ok(answer),
+            };
         }
         AgentRequest::Click {
             x,
@@ -167,15 +171,14 @@ pub(super) async fn answer(
         other => return Err(not_a_desktop_call(&other)),
     };
     let sent = inputs.len();
-    desktops.send(&target, inputs, aimed, control).await?;
-    if let Some(cursor) = cursor {
-        desktops.controls().point(target.computer, cursor);
-    }
+    desktops
+        .send(&target, inputs, aimed, control, cursor)
+        .await?;
     Ok(json!({ "sent": sent }))
 }
 
 /// Answers the calls that hand the desktop to the user and wait for it back. `session` is the
-/// one that waits.
+/// one that waits, which each call needs.
 pub(super) async fn hold(
     service: &ComputerService,
     request: AgentRequest,
@@ -186,6 +189,9 @@ pub(super) async fn hold(
         Some(name) => name.to_owned(),
         None => return Err(not_a_desktop_call(&request)),
     };
+    let session = session
+        .filter(|session| !session.is_empty())
+        .ok_or(DesktopError::Hold(HoldError::NeedsSession))?;
     let computer = service
         .computers()
         .await?
@@ -193,24 +199,36 @@ pub(super) async fn hold(
         .await?
         .computer;
     let controls = service.desktops().controls();
+    let ended = |hold, end: Option<HoldEnd>| match end {
+        None => HoldState::Waiting { hold },
+        Some(HoldEnd::HandedBack(note)) => HoldState::HandedBack { note },
+        Some(HoldEnd::Stopped) => HoldState::Stopped,
+        Some(HoldEnd::Forgotten) => HoldState::Forgotten,
+        Some(HoldEnd::Closed) => HoldState::Closed,
+    };
     let state = match request {
-        AgentRequest::Handoff { reason, .. } => HoldState::Waiting {
-            hold: controls.handoff(computer, &session.unwrap_or_default(), reason),
-        },
-        AgentRequest::AwaitHandBack { hold, .. } => {
-            match controls
-                .await_hand_back(computer, hold, HAND_BACK_SLICE)
+        AgentRequest::Handoff { reason, hold, .. } => {
+            let hold = controls
+                .handoff(computer, &session, reason, hold)
+                .map_err(DesktopError::from)?;
+            let end = controls
+                .await_hand_back(computer, &session, hold, Duration::ZERO)
                 .await
-            {
-                None => HoldState::Waiting { hold },
-                Some(HoldEnd::HandedBack(note)) => HoldState::HandedBack { note },
-                Some(HoldEnd::Stopped) => HoldState::Stopped,
-                Some(HoldEnd::Closed) => HoldState::Closed,
-            }
+                .map_err(DesktopError::from)?;
+            ended(hold, end)
+        }
+        AgentRequest::AwaitHandBack { hold, .. } => {
+            let end = controls
+                .await_hand_back(computer, &session, hold, HAND_BACK_SLICE)
+                .await
+                .map_err(DesktopError::from)?;
+            ended(hold, end)
         }
         AgentRequest::ForgetWait { hold, .. } => {
-            controls.forget_wait(computer, hold);
-            HoldState::Stopped
+            controls
+                .forget_wait(computer, &session, hold)
+                .map_err(DesktopError::from)?;
+            HoldState::Forgotten
         }
         other => return Err(not_a_desktop_call(&other)),
     };

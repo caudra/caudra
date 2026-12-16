@@ -212,11 +212,14 @@ pub enum AgentRequest {
     Desktop {
         name: String,
     },
-    /// Hands computer `name`'s desktop to the user, and answers the hold to wait on.
+    /// Hands computer `name`'s desktop to the user, and answers the hold to wait on. With `hold`,
+    /// waits on that hold again, or answers how it ended.
     Handoff {
         name: String,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default)]
+        hold: Option<u64>,
     },
     /// Waits a while for the user to hand back `hold`.
     AwaitHandBack {
@@ -234,9 +237,17 @@ pub enum AgentRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum HoldState {
-    Waiting { hold: u64 },
-    HandedBack { note: Option<String> },
+    /// The call's time ran out with the user still holding the desktop.
+    Waiting {
+        hold: u64,
+    },
+    HandedBack {
+        note: Option<String>,
+    },
+    /// The user kept the desktop and told the session to stop waiting.
     Stopped,
+    /// The session stopped waiting when its call was cancelled.
+    Forgotten,
     Closed,
 }
 

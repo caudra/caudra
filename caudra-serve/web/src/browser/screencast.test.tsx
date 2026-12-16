@@ -385,14 +385,44 @@ test("on a screen that takes no touch, a tap clicks where it landed", async () =
   const view = mount(true, { touchAsMouse: true })
   await act(async () => view.frame())
   spyOn(view.canvas, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 1280, height: 800 } as DOMRect)
-  const tap = new Event("touchend", { bubbles: true, cancelable: true })
-  Object.defineProperty(tap, "changedTouches", { value: [{ clientX: 100, clientY: 50, identifier: 1 }] })
-  act(() => view.canvas.dispatchEvent(tap))
+  for (const type of ["touchstart", "touchend"]) {
+    const tap = new Event(type, { bubbles: true, cancelable: true })
+    const finger = { clientX: 100, clientY: 50, identifier: 1 }
+    Object.defineProperties(tap, { changedTouches: { value: [finger] }, touches: { value: type === "touchstart" ? [finger] : [] } })
+    act(() => view.canvas.dispatchEvent(tap))
+  }
   expect(view.sent.flatMap((message) => (message.type === "mouse" ? [[message.event, message.x, message.y]] : []))).toEqual([
     ["mouseMoved", 100, 50],
     ["mousePressed", 100, 50],
     ["mouseReleased", 100, 50],
   ])
+})
+
+test("where a key press types, Ctrl+C reaches the screen as a key rather than copying the page", () => {
+  const view = mount(true, { typedAsText: true })
+  const copy = new KeyboardEvent("keydown", { key: "c", code: "KeyC", ctrlKey: true, bubbles: true, cancelable: true })
+  act(() => {
+    view.keyboard.focus()
+    view.keyboard.dispatchEvent(copy)
+  })
+  expect(copy.defaultPrevented).toBe(true)
+  expect(view.sent).toContainEqual(expect.objectContaining({ type: "key", event: "keyDown", key: "c", modifiers: 2 }))
+})
+
+test("a rectangle that fails to decode asks for a fresh screen instead of acknowledging it", async () => {
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    value: async () => {
+      throw new Error("Invalid JPEG")
+    }
+  })
+  const refresh = mock(() => {})
+  const view = mount(true, { refresh })
+  await act(async () => {
+    view.frame()
+  })
+  expect(refresh).toHaveBeenCalledTimes(1)
+  expect(view.sent).toEqual([])
 })
 
 test("where a key press types, letters from the keyboard go only as text, so they type once", () => {

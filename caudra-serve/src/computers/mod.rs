@@ -9,6 +9,7 @@ mod desktop;
 #[cfg(test)]
 mod parity;
 mod service;
+mod streams;
 mod unavailable;
 mod viewer;
 
@@ -26,6 +27,7 @@ use caudra_agent::tools::native::computer::wire::{
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
 use caudra_computer::desktop::DesktopError;
+use caudra_computer::desktop::control::HoldError;
 use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::microsandbox::OpenError;
 use caudra_computer::registry::{
@@ -198,8 +200,12 @@ impl ComputerRefusal {
                 DesktopError::Shot(_)
                 | DesktopError::Key(_)
                 | DesktopError::ScreenChanged
-                | DesktopError::ShotOutdated,
+                | DesktopError::ShotOutdated
+                | DesktopError::Hold(HoldError::NeedsSession | HoldError::Unknown(_)),
             ) => (StatusCode::BAD_REQUEST, REASON_INVALID),
+            Self::Desktop(DesktopError::Hold(HoldError::OtherSession)) => {
+                (StatusCode::CONFLICT, REASON_USER_CONTROLS)
+            }
             Self::Desktop(DesktopError::Unreachable(_) | DesktopError::Stalled(_)) => {
                 (StatusCode::SERVICE_UNAVAILABLE, REASON_DESKTOP_UNREACHABLE)
             }

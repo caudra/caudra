@@ -2,16 +2,20 @@
 //! takeover and hand-back moves the desktop's generation on, which refuses the agent input
 //! approved, queued or aimed at a screenshot before it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_storage::id::ComputerId;
 use serde::Serialize;
+use thiserror::Error;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::lock;
+
+/// How many ended holds a desktop remembers, for a session that asks how its hold ended.
+const ENDED_KEPT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,8 +40,21 @@ pub struct Hold {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HoldEnd {
     HandedBack(Option<String>),
+    /// The user kept the desktop and told the session to stop waiting.
     Stopped,
+    /// The session stopped waiting, its call cancelled.
+    Forgotten,
     Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum HoldError {
+    #[error("handoff needs a session to wait in")]
+    NeedsSession,
+    #[error("the user holds the desktop for another session")]
+    OtherSession,
+    #[error("hold {0} is not one this session handed to the user")]
+    Unknown(u64),
 }
 
 /// Where the agent's pointer input last landed, in desktop pixels.
@@ -53,30 +70,64 @@ pub struct Control {
     pub generation: u64,
     pub owner: Owner,
     pub hold: Option<Hold>,
-    /// The hold that ended last, which a waiter that missed the moment still reads.
-    pub ended: Option<(u64, HoldEnd)>,
     pub cursor: Option<AgentCursor>,
     /// Counts the times the computer stopped, which ends its viewers.
     pub closed: u64,
+    /// The holds that ended last, which a waiter that missed the moment still reads.
+    ended: VecDeque<(Hold, HoldEnd)>,
     holds: u64,
+    /// The agent's claims at this generation not yet done.
+    claims: usize,
 }
 
 impl Control {
     fn bump(&mut self) {
         self.generation += 1;
+        self.claims = 0;
     }
 
     fn end_hold(&mut self, end: HoldEnd) {
         if let Some(hold) = self.hold.take() {
-            self.ended = Some((hold.id, end));
+            if self.ended.len() == ENDED_KEPT {
+                self.ended.pop_front();
+            }
+            self.ended.push_back((hold, end));
         }
     }
 
-    fn outcome(&self, hold: u64) -> Option<HoldEnd> {
-        match (&self.hold, &self.ended) {
-            (Some(pending), _) if pending.id == hold => None,
-            (_, Some((id, end))) if *id == hold => Some(end.clone()),
-            _ => Some(HoldEnd::Stopped),
+    /// How `session`'s hold `id` ended. None while it still holds.
+    fn outcome(&self, session: &str, id: u64) -> Result<Option<HoldEnd>, HoldError> {
+        if let Some(hold) = self.hold.as_ref().filter(|hold| hold.id == id) {
+            return match hold.session == session {
+                true => Ok(None),
+                false => Err(HoldError::OtherSession),
+            };
+        }
+        self.ended
+            .iter()
+            .find(|(hold, _)| hold.id == id && hold.session == session)
+            .map(|(_, end)| Some(end.clone()))
+            .ok_or(HoldError::Unknown(id))
+    }
+
+    /// Lets the agent send one batch, answering the generation it was let through at.
+    fn claim(&mut self, ticket: Option<u64>) -> Result<u64, Refusal> {
+        if self.owner == Owner::User {
+            return Err(Refusal::UserHolds);
+        }
+        if ticket.is_some_and(|ticket| ticket != self.generation) {
+            return Err(Refusal::TookControl);
+        }
+        self.owner = Owner::Agent;
+        self.claims += 1;
+        Ok(self.generation)
+    }
+
+    fn take(&mut self) {
+        if self.owner != Owner::User {
+            self.owner = Owner::User;
+            self.cursor = None;
+            self.bump();
         }
     }
 }
@@ -90,24 +141,88 @@ pub enum Refusal {
     UserHolds,
 }
 
-/// The agent's right to send one batch, lost the moment the user takes over.
-pub struct Claim {
+/// The generation a batch was let through at, which a takeover or hand-back moves past.
+#[derive(Clone)]
+pub struct Fence {
     generation: u64,
     control: watch::Receiver<Control>,
 }
 
-impl Claim {
+impl Fence {
     pub fn lost(&self) -> bool {
         self.control.borrow().generation != self.generation
     }
 
-    /// Resolves once the user took over.
-    pub async fn taken(&mut self) {
+    /// Resolves once the generation moved on.
+    pub async fn moved(&mut self) {
         let generation = self.generation;
         let _ = self
             .control
             .wait_for(|control| control.generation != generation)
             .await;
+    }
+
+    /// The control while the fence stands. Holding it keeps any takeover from landing until it
+    /// drops, so what is written meanwhile was written before the takeover.
+    pub fn standing(&self) -> Option<watch::Ref<'_, Control>> {
+        let control = self.control.borrow();
+        (control.generation == self.generation).then_some(control)
+    }
+}
+
+/// The agent's right to send one batch, lost the moment the user takes over. Dropped while the
+/// generation stands, the last claim leaves the desktop free again.
+pub struct Claim {
+    fence: Fence,
+    control: watch::Sender<Control>,
+}
+
+impl Claim {
+    fn new(generation: u64, control: &watch::Sender<Control>) -> Self {
+        Self {
+            fence: Fence {
+                generation,
+                control: control.subscribe(),
+            },
+            control: control.clone(),
+        }
+    }
+
+    pub fn fence(&self) -> Fence {
+        self.fence.clone()
+    }
+
+    pub fn lost(&self) -> bool {
+        self.fence.lost()
+    }
+
+    /// Shows where the agent's pointer landed, unless the user took the desktop since.
+    pub fn point(&self, cursor: AgentCursor) {
+        let generation = self.fence.generation;
+        self.control.send_if_modified(|control| {
+            let held = control.generation == generation && control.owner == Owner::Agent;
+            if held {
+                control.cursor = Some(cursor);
+            }
+            held
+        });
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let generation = self.fence.generation;
+        self.control.send_if_modified(|control| {
+            if control.generation != generation {
+                return false;
+            }
+            control.claims = control.claims.saturating_sub(1);
+            let freed = control.claims == 0 && control.owner == Owner::Agent;
+            if freed {
+                control.owner = Owner::Unclaimed;
+            }
+            freed
+        });
     }
 }
 
@@ -134,132 +249,146 @@ impl Controls {
     /// the generation moved past `ticket`, the one its call was checked at.
     pub fn claim(&self, computer: ComputerId, ticket: Option<u64>) -> Result<Claim, Refusal> {
         let sender = self.sender(computer);
-        let mut refusal = None;
+        let mut granted = Err(Refusal::UserHolds);
         sender.send_if_modified(|control| {
-            if control.owner == Owner::User {
-                refusal = Some(Refusal::UserHolds);
-            } else if ticket.is_some_and(|ticket| ticket != control.generation) {
-                refusal = Some(Refusal::TookControl);
-            }
-            let claims = refusal.is_none() && control.owner != Owner::Agent;
-            if claims {
-                control.owner = Owner::Agent;
-            }
-            claims
+            let owner = control.owner;
+            granted = control.claim(ticket);
+            owner != control.owner
         });
-        match refusal {
-            Some(refusal) => Err(refusal),
-            None => Ok(Claim {
-                generation: sender.borrow().generation,
-                control: sender.subscribe(),
-            }),
-        }
+        Ok(Claim::new(granted?, &sender))
     }
 
-    /// Whether the viewer's input may reach the desktop: always while the user holds it, never
-    /// while the agent does. Input that `claims`, a press or typing, takes a desktop no one holds.
-    pub fn user_input(&self, computer: ComputerId, claims: bool) -> bool {
-        let mut allowed = false;
-        self.sender(computer)
-            .send_if_modified(|control| match control.owner {
-                Owner::User => {
-                    allowed = true;
-                    false
-                }
-                Owner::Agent => false,
-                Owner::Unclaimed => {
-                    allowed = claims;
-                    if claims {
-                        control.owner = Owner::User;
-                        control.bump();
-                    }
-                    claims
-                }
-            });
-        allowed
+    /// The fence the viewer's input is sent behind: while the user holds the desktop, never while
+    /// the agent does. Input that `claims`, a press or typing, takes a desktop no one holds.
+    pub fn user_input(&self, computer: ComputerId, claims: bool) -> Option<Fence> {
+        let sender = self.sender(computer);
+        let mut allowed = None;
+        sender.send_if_modified(|control| {
+            let took = claims && control.owner == Owner::Unclaimed;
+            if took {
+                control.take();
+            }
+            if control.owner == Owner::User {
+                allowed = Some(control.generation);
+            }
+            took
+        });
+        allowed.map(|generation| Fence {
+            generation,
+            control: sender.subscribe(),
+        })
     }
 
     pub fn take_over(&self, computer: ComputerId) {
-        self.sender(computer).send_modify(|control| {
-            control.owner = Owner::User;
-            control.cursor = None;
-            control.bump();
-        });
-    }
-
-    pub fn hand_back(&self, computer: ComputerId, note: Option<String>) {
-        self.sender(computer).send_modify(|control| {
-            control.owner = Owner::Unclaimed;
-            control.end_hold(HoldEnd::HandedBack(note));
-            control.bump();
-        });
-    }
-
-    /// Lets the waiting session go on without the desktop, which the user keeps.
-    pub fn stop_waiting(&self, computer: ComputerId) {
-        self.sender(computer)
-            .send_modify(|control| control.end_hold(HoldEnd::Stopped));
-    }
-
-    /// Hands the desktop to the user for `session` until they hand it back, and names the hold.
-    /// The session's own pending hold is answered again rather than replaced.
-    pub fn handoff(&self, computer: ComputerId, session: &str, reason: Option<String>) -> u64 {
-        let mut id = 0;
-        self.sender(computer).send_modify(|control| {
-            if let Some(hold) = control.hold.as_ref().filter(|hold| hold.session == session) {
-                id = hold.id;
-                return;
-            }
-            control.end_hold(HoldEnd::Stopped);
-            control.holds += 1;
-            id = control.holds;
-            control.hold = Some(Hold {
-                id,
-                session: session.to_owned(),
-                reason,
-                since: epoch_millis(),
-            });
-            control.owner = Owner::User;
-            control.cursor = None;
-            control.bump();
-        });
-        id
-    }
-
-    /// How hold `id` ended, waiting at most `within`. None while it still holds.
-    pub async fn await_hand_back(
-        &self,
-        computer: ComputerId,
-        id: u64,
-        within: Duration,
-    ) -> Option<HoldEnd> {
-        let mut control = self.watch(computer);
-        let ended = timeout(
-            within,
-            control.wait_for(|control| control.outcome(id).is_some()),
-        )
-        .await;
-        match ended {
-            Ok(Ok(control)) => control.outcome(id),
-            Ok(Err(_)) => Some(HoldEnd::Closed),
-            Err(_) => None,
-        }
-    }
-
-    /// Ends hold `id` when its session stopped waiting for it, leaving the user in control.
-    pub fn forget_wait(&self, computer: ComputerId, id: u64) {
         self.sender(computer).send_if_modified(|control| {
-            let pending = control.hold.as_ref().is_some_and(|hold| hold.id == id);
+            let free = control.owner != Owner::User;
+            control.take();
+            free
+        });
+    }
+
+    /// Gives the desktop back, unless the user does not hold it at `generation`, the one the
+    /// viewer was shown, as when another viewer handed it back or took it since.
+    pub fn hand_back(&self, computer: ComputerId, generation: u64, note: Option<String>) -> bool {
+        self.sender(computer).send_if_modified(|control| {
+            let held = control.owner == Owner::User && control.generation == generation;
+            if held {
+                control.owner = Owner::Unclaimed;
+                control.end_hold(HoldEnd::HandedBack(note));
+                control.bump();
+            }
+            held
+        })
+    }
+
+    /// Lets the session waiting on `hold` go on without the desktop, which the user keeps.
+    pub fn stop_waiting(&self, computer: ComputerId, hold: u64) -> bool {
+        self.sender(computer).send_if_modified(|control| {
+            let pending = control.owner == Owner::User
+                && control.hold.as_ref().is_some_and(|held| held.id == hold);
             if pending {
                 control.end_hold(HoldEnd::Stopped);
             }
             pending
-        });
+        })
     }
 
-    pub fn point(&self, computer: ComputerId, cursor: AgentCursor) {
-        self.sender(computer)
-            .send_modify(|control| control.cursor = Some(cursor));
+    /// Hands the desktop to the user for `session` until they hand it back, and names the hold
+    /// to wait on. With `resume`, the session's hold of that id, which may have ended. The
+    /// session's own pending hold is answered again rather than replaced, and another session's
+    /// is never ended.
+    pub fn handoff(
+        &self,
+        computer: ComputerId,
+        session: &str,
+        reason: Option<String>,
+        resume: Option<u64>,
+    ) -> Result<u64, HoldError> {
+        let mut answer = Err(HoldError::NeedsSession);
+        self.sender(computer).send_if_modified(|control| {
+            if let Some(id) = resume {
+                answer = control.outcome(session, id).map(|_| id);
+                return false;
+            }
+            if let Some(hold) = &control.hold {
+                answer = match hold.session == session {
+                    true => Ok(hold.id),
+                    false => Err(HoldError::OtherSession),
+                };
+                return false;
+            }
+            control.holds += 1;
+            control.hold = Some(Hold {
+                id: control.holds,
+                session: session.to_owned(),
+                reason,
+                since: epoch_millis(),
+            });
+            control.take();
+            answer = Ok(control.holds);
+            true
+        });
+        answer
+    }
+
+    /// How `session`'s hold `id` ended, waiting at most `within`. None while it still holds.
+    pub async fn await_hand_back(
+        &self,
+        computer: ComputerId,
+        session: &str,
+        id: u64,
+        within: Duration,
+    ) -> Result<Option<HoldEnd>, HoldError> {
+        let mut control = self.watch(computer);
+        let ended = timeout(
+            within,
+            control.wait_for(|control| !matches!(control.outcome(session, id), Ok(None))),
+        )
+        .await;
+        match ended {
+            Ok(Ok(control)) => control.outcome(session, id),
+            Ok(Err(_)) => Ok(Some(HoldEnd::Closed)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Ends `session`'s hold `id` once it stopped waiting for it, leaving the user in control.
+    pub fn forget_wait(
+        &self,
+        computer: ComputerId,
+        session: &str,
+        id: u64,
+    ) -> Result<(), HoldError> {
+        let mut answer = Ok(());
+        self.sender(computer).send_if_modified(|control| {
+            answer = control.outcome(session, id).map(drop);
+            let pending = answer.is_ok() && control.hold.as_ref().is_some_and(|hold| hold.id == id);
+            if pending {
+                control.end_hold(HoldEnd::Forgotten);
+            }
+            pending
+        });
+        answer
     }
 
     /// Frees the desktop of a computer that stopped, ending its hold.
@@ -274,7 +403,8 @@ impl Controls {
     }
 }
 
-fn epoch_millis() -> u64 {
+/// Now, in Unix epoch milliseconds.
+pub fn epoch_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| {
@@ -287,13 +417,23 @@ mod tests {
     use std::time::Duration;
 
     use caudra_storage::id::ComputerId;
+    use test_case::test_case;
 
-    use super::{Controls, HoldEnd, Owner, Refusal};
+    use super::{AgentCursor, Claim, Controls, HoldEnd, HoldError, Owner, Refusal};
 
     const SESSION: &str = "session";
     const OTHER_SESSION: &str = "other";
     const NOTE: &str = "done";
     const NO_WAIT: Duration = Duration::ZERO;
+    const CURSOR: AgentCursor = AgentCursor {
+        x: 1,
+        y: 2,
+        action: "click",
+    };
+
+    fn owner(controls: &Controls, computer: ComputerId) -> Owner {
+        controls.watch(computer).borrow().owner
+    }
 
     #[test]
     fn a_takeover_loses_the_agents_claim_and_refuses_its_old_ticket() {
@@ -309,7 +449,7 @@ mod tests {
             controls.claim(computer, None).err(),
             Some(Refusal::UserHolds)
         );
-        controls.hand_back(computer, None);
+        assert!(controls.hand_back(computer, controls.generation(computer), None));
         assert_eq!(
             controls.claim(computer, Some(ticket)).err(),
             Some(Refusal::TookControl)
@@ -318,64 +458,163 @@ mod tests {
     }
 
     #[test]
+    fn a_takeover_between_granting_a_claim_and_making_it_loses_it() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let sender = controls.sender(computer);
+        let mut granted = None;
+        sender.send_modify(|control| granted = Some(control.claim(None)));
+
+        controls.take_over(computer);
+        let claim = Claim::new(granted.unwrap().unwrap(), &sender);
+
+        assert!(claim.lost());
+        assert!(claim.fence().standing().is_none());
+    }
+
+    #[test]
+    fn the_last_claim_done_frees_the_desktop() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let first = controls.claim(computer, None).unwrap();
+        let second = controls.claim(computer, None).unwrap();
+
+        drop(first);
+        assert_eq!(owner(&controls, computer), Owner::Agent);
+        drop(second);
+
+        assert_eq!(owner(&controls, computer), Owner::Unclaimed);
+        assert!(controls.user_input(computer, true).is_some());
+    }
+
+    #[test]
+    fn a_claim_lost_to_a_takeover_leaves_the_user_holding() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        claim.point(CURSOR);
+
+        controls.take_over(computer);
+        claim.point(CURSOR);
+        drop(claim);
+
+        let control = controls.watch(computer).borrow().clone();
+        assert_eq!((control.owner, control.cursor), (Owner::User, None));
+    }
+
+    #[test]
     fn viewer_input_takes_a_free_desktop_but_never_the_agents() {
         let controls = Controls::default();
         let computer = ComputerId::generate();
 
-        assert!(!controls.user_input(computer, false));
-        let _claim = controls.claim(computer, None).unwrap();
-        assert!(!controls.user_input(computer, true));
-        controls.hand_back(computer, None);
-        assert!(controls.user_input(computer, true));
-        assert_eq!(controls.watch(computer).borrow().owner, Owner::User);
-        assert!(controls.user_input(computer, false));
+        assert!(controls.user_input(computer, false).is_none());
+        let claim = controls.claim(computer, None).unwrap();
+        assert!(controls.user_input(computer, true).is_none());
+        drop(claim);
+        let fence = controls.user_input(computer, true).unwrap();
+        assert_eq!(owner(&controls, computer), Owner::User);
+        assert!(controls.user_input(computer, false).is_some());
+
+        assert!(controls.hand_back(computer, controls.generation(computer), None));
+        assert!(fence.lost());
+    }
+
+    #[test]
+    fn a_stale_hand_back_or_stop_is_ignored() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let hold = controls.handoff(computer, SESSION, None, None).unwrap();
+        let shown = controls.generation(computer);
+
+        assert!(!controls.hand_back(computer, shown - 1, None));
+        assert!(!controls.stop_waiting(computer, hold + 1));
+        assert!(controls.hand_back(computer, shown, None));
+        assert!(!controls.hand_back(computer, controls.generation(computer), None));
+        assert!(!controls.stop_waiting(computer, hold));
     }
 
     #[tokio::test]
     async fn a_handoff_waits_until_the_user_hands_back() {
         let controls = Controls::default();
         let computer = ComputerId::generate();
-        let hold = controls.handoff(computer, SESSION, None);
+        let hold = controls.handoff(computer, SESSION, None, None).unwrap();
 
-        assert_eq!(controls.handoff(computer, SESSION, None), hold);
+        assert_eq!(controls.handoff(computer, SESSION, None, None), Ok(hold));
         assert_eq!(
-            controls.await_hand_back(computer, hold, NO_WAIT).await,
-            None
+            controls
+                .await_hand_back(computer, SESSION, hold, NO_WAIT)
+                .await,
+            Ok(None)
         );
-        controls.hand_back(computer, Some(NOTE.to_owned()));
-
-        assert_eq!(
-            controls.await_hand_back(computer, hold, NO_WAIT).await,
-            Some(HoldEnd::HandedBack(Some(NOTE.to_owned())))
+        controls.hand_back(
+            computer,
+            controls.generation(computer),
+            Some(NOTE.to_owned()),
         );
-    }
-
-    #[tokio::test]
-    async fn another_sessions_handoff_stops_the_first_wait() {
-        let controls = Controls::default();
-        let computer = ComputerId::generate();
-        let first = controls.handoff(computer, SESSION, None);
-
-        controls.handoff(computer, OTHER_SESSION, None);
 
         assert_eq!(
-            controls.await_hand_back(computer, first, NO_WAIT).await,
-            Some(HoldEnd::Stopped)
+            controls
+                .await_hand_back(computer, SESSION, hold, NO_WAIT)
+                .await,
+            Ok(Some(HoldEnd::HandedBack(Some(NOTE.to_owned()))))
+        );
+        assert_eq!(
+            controls.handoff(computer, SESSION, None, Some(hold)),
+            Ok(hold)
         );
     }
 
-    #[tokio::test]
-    async fn closing_the_computer_ends_its_hold() {
+    #[test]
+    fn another_sessions_handoff_never_ends_the_first() {
         let controls = Controls::default();
         let computer = ComputerId::generate();
-        let hold = controls.handoff(computer, SESSION, None);
-
-        controls.close(computer);
+        let first = controls.handoff(computer, SESSION, None, None).unwrap();
 
         assert_eq!(
-            controls.await_hand_back(computer, hold, NO_WAIT).await,
-            Some(HoldEnd::Closed)
+            controls.handoff(computer, OTHER_SESSION, None, None),
+            Err(HoldError::OtherSession)
         );
-        assert_eq!(controls.watch(computer).borrow().owner, Owner::Unclaimed);
+        assert_eq!(
+            controls.forget_wait(computer, OTHER_SESSION, first),
+            Err(HoldError::OtherSession)
+        );
+        assert_eq!(
+            controls
+                .watch(computer)
+                .borrow()
+                .hold
+                .as_ref()
+                .map(|hold| hold.id),
+            Some(first)
+        );
+    }
+
+    #[test_case(HoldEnd::Stopped ; "the_user_stopped_the_wait")]
+    #[test_case(HoldEnd::Forgotten ; "the_session_stopped_waiting")]
+    #[test_case(HoldEnd::Closed ; "the_computer_stopped")]
+    #[tokio::test]
+    async fn an_ended_hold_answers_how_it_ended(end: HoldEnd) {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let hold = controls.handoff(computer, SESSION, None, None).unwrap();
+
+        match end {
+            HoldEnd::Stopped => assert!(controls.stop_waiting(computer, hold)),
+            HoldEnd::Forgotten => controls.forget_wait(computer, SESSION, hold).unwrap(),
+            _ => controls.close(computer),
+        }
+
+        assert_eq!(
+            controls
+                .await_hand_back(computer, SESSION, hold, NO_WAIT)
+                .await,
+            Ok(Some(end))
+        );
+        assert_eq!(
+            controls
+                .await_hand_back(computer, OTHER_SESSION, hold, NO_WAIT)
+                .await,
+            Err(HoldError::Unknown(hold))
+        );
     }
 }

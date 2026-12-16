@@ -82,6 +82,11 @@ impl<T> Ladder<T> {
         self.in_flight.len() < WINDOW
     }
 
+    /// How many more frames may go before an ack comes back.
+    pub fn room(&self) -> usize {
+        WINDOW.saturating_sub(self.in_flight.len())
+    }
+
     /// Whether every frame sent was acknowledged.
     pub fn caught_up(&self) -> bool {
         self.in_flight.is_empty()

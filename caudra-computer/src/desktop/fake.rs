@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use caudra_storage::id::ComputerId;
 use tokio::sync::Notify;
 
-use super::control::Claim;
+use super::control::Fence;
 use super::input::Input;
 use super::screen::{Frame, Geometry};
 use super::{Connector, Desktop, DesktopError, DesktopTarget, lock};
@@ -120,16 +120,17 @@ impl Desktop for FakeDesktop {
         &self,
         inputs: Vec<Input>,
         aimed: Option<Geometry>,
-        claim: Option<Claim>,
+        fence: Option<Fence>,
     ) -> Result<(), DesktopError> {
         if aimed.is_some_and(|aimed| aimed != *lock(&self.geometry)) {
             return Err(DesktopError::ScreenChanged);
         }
         for input in inputs {
-            if claim.as_ref().is_some_and(Claim::lost) {
-                return Err(DesktopError::TookControl);
-            }
             let recorded = {
+                let _standing = match &fence {
+                    Some(fence) => Some(fence.standing().ok_or(DesktopError::TookControl)?),
+                    None => None,
+                };
                 let mut recorded = lock(&self.inputs);
                 recorded.push(input);
                 recorded.len()
