@@ -3,58 +3,61 @@ title: "Context"
 description: "What enters the model's context and when, and where to put project knowledge."
 ---
 
-Everything the model knows about your project passes through one context window. Each token adds to the cost and the material the model must process. This page explains what Caudra loads, when it loads it, and where to put project knowledge.
+The context window holds what the model can use in one request. Each token takes space and adds to the cost.
 
 ## Inspect the active window
 
-`/context` shows a compact snapshot of the context Caudra would send for the transcript currently open. Clicking the token counter in the status bar opens the same view. Main has one context. Each task has its own system prompt, tool set, and transcript, so opening a task and running `/context` reports that task alone. Return to Main to inspect Main. A task restored after restart has no request snapshot until the task is continued.
+Run `/context` or click the status bar token counter to see what Caudra would send for the open transcript. Neither `/context` view adds its report to the conversation.
 
-The summary shows the active model and window size, estimated tokens grouped by source, the compaction reserve, and the space available before automatic compaction. Once a call has been billed it also shows the size the provider measured, which is the figure the status bar draws and the one automatic compaction decides on. `/context all` adds item-level built-in tool, MCP tool, profile, memory, and skill inventories. Opening either view does not add its report to the transcript.
+| Command | What it shows |
+| --- | --- |
+| `/context` | Active model, window size, estimated tokens by source, compaction reserve, and space left before [automatic compaction](#when-the-window-fills) |
+| `/context all` | The summary plus individual built-in tools, MCP tools, profiles, memory, and skills |
+| [`/projection`](#inspect-the-projection) | The system prompt, tools, and history that `/context` counts for `Main` |
+| [`/usage`](/docs/token-economy/#lifetime-spend) | Provider-reported tokens and priced spend for completed calls in the session, project, or lifetime. Repeated requests add to spend even when `/context` stays flat. |
 
-`/tools` lists every built-in and MCP tool with its state, token cost, and the rule behind that state. Tools turned off by configuration appear only in this inventory and cost no context.
+Each task has its own system prompt, tools, and transcript. Open a task to inspect its window. After a restart, continue a restored task to get a new snapshot. Return to `Main` to inspect the main conversation.
 
-While Main is idle, the inventory previews the selected Plan or Build mode for the next user message. During an active turn, including a permission wait, it shows the committed execution mode and labels a different composer selection as pending. A task view uses that task's own snapshot. Queued messages and automatic continuations retain their captured or committed mode, so the idle preview does not change their tools or permissions. Once Main settles with no background work left, the selected mode becomes the execution mode. Opening `/tools` does not create a plan, load a tool, or change execution mode.
+[Estimates by source](/docs/token-economy/#watching-it-work) can differ from billed totals. After the first billed call, `Measured` shows the provider's count plus an estimate for newer material. The status bar and automatic compaction use this figure.
 
-The `plan` tool needs a session plan, which a session gets the first time it enters Plan. Without one, its row explains `requires a session plan`. With one, the selected profile or global restrictions can still disable it. Preview token estimates belong to the labelled tool inventory and do not replace the `/context` request snapshot.
+### Preview tools by mode
 
-Press `g` to leave the inventory for what those tools have actually done, counted per session, per project, and across every run. See [Token Economy](/docs/token-economy/#what-the-tools-cost).
+`/tools` lists every built-in and MCP tool, its state, and the rule behind it. Built-ins show a token cost. MCP tools show `via code` or `off`. Tools disabled in configuration appear only in the inventory and cost no context.
 
-The per-source breakdown is an estimate. Caudra counts text and images locally with one tokenizer, which is exact only for the GPT-4o and GPT-5 families, and scales the count by what it has [learned about the model's own tokenizer](/docs/token-economy/#watching-it-work) from what the provider billed. The total a provider bills for the same request can still differ. The measured line and the status bar carry the provider's own count instead, extended by a local estimate of whatever arrived after it.
+| Open transcript | Mode that `/tools` shows |
+| --- | --- |
+| `Main` idle | The selected `Plan` or `Build` mode for your next message |
+| `Main` during a turn, including permission waits | The execution mode for that turn. A different composer selection appears as pending. |
+| Task | The task's own snapshot |
 
-`/context` shows current capacity. `/usage` shows cumulative spend:
-
-| Command | Scope | Numbers |
-|---------|-------|---------|
-| `/context` | One snapshot of the active Main or task window | Local estimates for the next projected request |
-| `/usage` | Completed calls accumulated across the current session | Provider-reported tokens and priced spend, with a global view for lifetime spend |
-
-Repeated requests increase `/usage` even when the current `/context` total stays flat. See [Token Economy](/docs/token-economy/#lifetime-spend) for the spending ledger.
-
-`/projection` shows the request that `/context` counts: the system prompt, the tools, and the history as the provider receives them. It covers Main only. See [Inspect the projection](#inspect-the-projection).
+- Queued messages and automatic continuations keep their original modes, tools, and permissions. The selected mode takes effect when `Main` finishes with no background work left.
+- `requires a session plan` means the session has not yet entered `Plan`. Once it has a plan, profile or global rules can still disable `plan`.
+- Previewing tools leaves the `/context` snapshot and execution mode unchanged. It neither creates a plan nor loads a tool.
+- Press `g` to see [recorded tool activity](/docs/token-economy/#what-the-tools-cost) by session, project, and across all runs.
 
 ## What loads when
 
-```
-session start (paid every request)   on demand (paid when used)
-──────────────────────────────────   ─────────────────────────────────
-effective system prompt              file contents   file_read / file_index / file_grep
-tool definitions                     skill bodies    skill tool
-instruction files (AGENTS.md, ...)   memory notes    memory tool
-memory view (up to 32 KiB)           subdir rules    first file_read there
-skill names + descriptions           MCP tool defs   mcp.search()
-                                     module pages    help() in code
-MCP server list (about 2k tokens)
-```
+Every request pays for the starting context. Material loaded on demand enters only the `Main` or task transcript that requested it. `/context` counts what is present without loading anything else.
 
-The left column is the fixed overhead of every request. A selected [system prompt profile](/docs/system-prompts/) changes the effective system prompt and its overhead. A skill contributes one description line. Memory contributes a [view of its notes](/docs/memory/#the-view) capped at 32 KiB. Your MCP servers contribute a [server list](/docs/mcp/#the-server-list) of about 2,000 tokens, which the `code` tool reaches. The bodies stay on disk until the agent asks.
-
-The `/context` views report what currently contributes without loading deferred material to size it. MCP servers contribute their server list, and a tool's full description arrives only when `mcp.search()` returns it. A `code` module's full reference arrives only when `help()` returns it. Memory contributes its view and skills contribute their names and descriptions. A note or a skill body enters the transcript only when its tool reads it. These loads belong to the Main or task context that requested them.
+| Source | In the starting context | Added on demand |
+| --- | --- | --- |
+| System prompt | The selected [profile](/docs/system-prompts/) determines the prompt and its cost | |
+| Tools | Tool definitions | Full `code` module references through `help()` |
+| Files | [Instruction files](#instruction-files) | File contents, outlines, or matches through `file_read`, `file_index`, or `file_grep`. The first `file_read` in a subdirectory adds its rules. |
+| Skills | Name and one description line per skill | Skill body through `skill` |
+| Memory | [Note view](/docs/memory/#the-view), up to 32 KiB | Full notes through `memory` |
+| MCP | [Server list](/docs/mcp/#the-server-list), about 2,000 tokens | Tool descriptions through `mcp.search()` in `code` |
 
 ## Mention a file with @
 
-Typing `@` in the composer opens a path completion popup drawn from the same project walk as the file picker, so it honours your ignore rules and skips `.git`. Arrow keys move through the list, Enter selects a path, Tab opens a directory, and Esc closes the popup. You can also type the path yourself. Moving the pointer over a row highlights it, the wheel scrolls the list, and a click selects the row or opens a directory as `Tab` does. A file chosen in the file picker (`Ctrl+S`) is inserted as a mention too.
+Type `@` in the composer to attach a file or directory without spending a turn on `file_read`. Type the path yourself or pick a suggestion. The popup and the `Ctrl+S` file picker both insert mentions, respect ignore rules, and skip `.git`.
 
-A mention names a file, and optionally a line range:
+| Action | Key or pointer |
+| --- | --- |
+| Browse paths | Arrow keys, hover to highlight, or scroll with the wheel |
+| Select a path | `Enter` or click a file |
+| Open a directory | `Tab` or click the directory |
+| Close the popup | `Esc` |
 
 | Written | Sent to the model |
 |---------|-------------------|
@@ -65,27 +68,33 @@ A mention names a file, and optionally a line range:
 | `@docs/spec.pdf` | The PDF, attached to your message |
 | `@"my notes.md"` | Quote a path that contains spaces |
 
-At send time Caudra reads each mentioned file and puts the contents in the request ahead of your message, so the model has them without spending a turn on `file_read`. The reading goes through `file_read` itself, so truncation limits, binary detection and line numbering match what the model sees when it calls the tool. An image lands as a real image when the model supports vision. A file that is missing, binary or past the per-turn budget is reported to the model as a short note rather than silently omitted.
+A path must exist in the working directory to resolve. Otherwise text such as `@dataclass`, `@media`, or an email address stays text.
 
-Caudra attaches a mentioned PDF to your message, so a model that reads PDFs reads the file itself. Any other model gets a note with the file's name and page count. Caudra attaches the whole file even when the mention names lines, and attaches a file you mention twice only once. A file counts as a PDF when its name ends in `.pdf` and it has a PDF header. Caudra reads a `.pdf` file without that header the way it reads any other file. The PDFs in one message may total 16 MiB, and their pages must fit what the model reads in one request. A PDF past either limit reaches the model as a note.
+Caudra reads the contents once, when you send the message, and puts them in the request before your message. Later turns see the file as it was at that moment. The transcript keeps the short mention.
 
-The transcript keeps the short `@src/main.rs:L42-L88` you typed. Contents are read once, when you send, so a later turn sees what the file said at that moment.
+- Text follows `file_read` limits, binary detection, and line numbering.
+- A whole-file mention counts as a read, so a later edit is blocked if the file changed in between. A line range does not count as a read.
+- Vision models receive images. Missing files, binary files, and files over the [shared mention budget](#mention-a-commit-with) get short notes.
+- A `.pdf` with a PDF header attaches in full, even with a line range. Repeated mentions attach it once. Without the header, normal file rules apply.
+- PDFs can total 16 MiB per message and must fit the model's page limit per request. Over-limit PDFs get notes. Models without PDF support get the file name and page count.
 
-A mention only resolves when the path exists in your working directory. That is what keeps `@dataclass`, `@media` and an email address from being treated as files.
+Hover over a mention to highlight it. In the transcript, the status bar shows its path. Click to open the [workbench](/docs/workbench/) at the named lines with the file selected in the expanded explorer. In the workbench, `Ctrl+X Enter` sends the file and selected lines to the composer as a mention.
 
-Caudra records a whole-file mention as a read, so a later edit is blocked if the file changed in between. A line range is not recorded, because seeing part of a file is not enough to edit the rest of it safely.
-
-A mention is highlighted when you hover over it, like a paste label. Click it to open the file in the [workbench](/docs/workbench/), scrolled to the lines it names, with the explorer expanded to it and the row selected. `Ctrl+X Enter` in the workbench sends the file and the selected lines to the composer as a mention.
-
-A mention you already sent stays clickable in the transcript. Hovering one puts the path in the status bar, the way a hovered link does, and clicking it opens the same workbench view. Only mentions in your own messages are clickable. A path the model writes with an `@` stays as text. A mention wrapped in emphasis, a code span, or link text also stays as text because its displayed form differs from the path you typed.
+Only plain mentions in your own messages are clickable. Model replies, emphasis, code spans, and link text keep the path as text.
 
 ## Mention a commit with #
 
-Typing `#` opens a completion popup over the project's recent log. The fuzzy match runs across the hash, the subject, and the author together, so `#login` finds the commit that fixed login and `#ada` finds the ones Ada wrote. The keys and the pointer behave as they do in the file popup. Picking a row writes the abbreviated hash into your message.
+Type `#` in the composer to search recent commits by hash, subject, or author. For example, `#login` matches a login fix and `#ada` finds Ada's commits. Use the [file popup controls](#mention-a-file-with) to insert an abbreviated hash.
 
-Typing `#` also requests the log. Caudra re-reads it each time the popup opens, so commits made during the session appear without restarting or changing directory. The read happens off the drawing thread, so the popup opens immediately. It shows a spinner the first time. On later openings it shows the previous log window until the new one arrives.
+The popup refreshes the log each time it opens. The first load shows a spinner. Later loads show the previous results until the new ones arrive.
 
-At send time Caudra reads the commit and puts it in the request ahead of your message:
+| Input | When it resolves |
+| --- | --- |
+| 7 to 40 hexadecimal characters after `#` | The hash matches a commit in the loaded log. Before the first load, only a full 40-character hash works. |
+| `# Heading`, `#1234`, `#a1b2c3`, `HEAD~3`, branches, tags, or ranges | Always plain text |
+| Any `#` outside a repository | Always plain text |
+
+At send time, Caudra puts the commit before your message:
 
 ```xml
 <commit hash="a1b2c3d" author="Ada Lovelace <ada@example.com>" date="2024-03-11T09:41:02Z">
@@ -100,19 +109,15 @@ A src/guard.rs
 </commit>
 ```
 
-The file list carries the same letters git uses: `A` added, `D` deleted, `M` modified, `R` renamed, `C` copied, `T` type changed, `U` unmerged. Diff text is not included. Ask for the parts you want and the model will run `git show` itself, which keeps a large commit from filling the window.
+The file list uses git status letters: `A` added, `D` deleted, `M` modified, `R` renamed, `C` copied, `T` type changed, and `U` unmerged. The diff is not included. To see part of it, ask the model to run `git show` for that part.
 
-A `#` resolves only when the hash names a commit in the loaded log window, and the check runs against that list rather than the repository. So a `#` in prose costs nothing, and `# Heading`, `#1234` and a CSS colour such as `#a1b2c3` stay text. The hash itself must be 7 to 40 hex characters. Symbolic revisions like `HEAD~3`, branch names, tags, and ranges are not mentions, because they mean different things on different days.
+File and commit mentions share 96 KiB of inline content per turn. If the commit is no longer available or the budget runs out, the model gets a short note. For `not inlined: this turn's mention budget was already spent`, send the mention in another message.
 
-Before the first window arrives, a full 40-character hash resolves without a log-window check. It is unlikely to occur by accident, and Caudra can look it up when you send the message. An abbreviation waits for the window. In a project with no repository, every `#` stays text.
-
-Mentioned files and mentioned commits share one budget per turn, so a message carrying both cannot send more than a message carrying either. A commit past the budget, or one the log no longer holds, is reported to the model as a short note rather than dropped in silence.
-
-A sent hash stays clickable in the transcript. Hovering one puts the commit subject, author, and date in the status bar. Clicking it opens [source control](/docs/workbench/) in the workbench with the cursor on that commit. Only hashes in your own messages are clickable. A hash the model quotes back stays as text.
+Hover over a sent hash to see the subject, author, and date in the status bar. Click to select the commit in [workbench source control](/docs/workbench/). Only hashes in your own messages are clickable. A hash the model quotes stays text.
 
 ## Instruction files
 
-At session start Caudra walks from the project git root down to the working directory. If there is no `.git` root, it checks only the working directory. In each directory it loads the first project instruction file it finds in this order:
+Caudra loads project instructions at session start, from the git root down to the working directory. Outside git, it checks only the working directory. Each directory contributes the first matching file in this order:
 
 | Order | File |
 |------|------|
@@ -127,7 +132,11 @@ At session start Caudra walks from the project git root down to the working dire
 | 9 | `GEMINI.md` |
 | 10 | `CODING_AGENT.md` |
 
-After the match it always loads `AGENTS.local.md` from the same directory if present. Use that file for your own rules and keep it gitignored. Closer directories win on conflicts. Finally, Caudra loads the global `~/.config/caudra/AGENTS.md` for preferences that apply across projects.
+- In each directory, Caudra also loads `AGENTS.local.md` if present. Keep this file gitignored for personal rules. Closer directories take precedence.
+- Caudra loads `~/.config/caudra/AGENTS.md` last for global preferences.
+- The first `file_read` under another subdirectory loads any missing instructions there. In a monorepo, keep rules near the code they govern.
+
+For example, with `~/repo/api` as the working directory:
 
 ```
 ~/repo/AGENTS.md           loaded (root)
@@ -137,9 +146,7 @@ After the match it always loads `AGENTS.local.md` from the same directory if pre
 ~/.config/caudra/AGENTS.md   loaded (global)
 ```
 
-Caudra loads `web/AGENTS.md` the first time `file_read` opens a file under that subdirectory. The same rule applies to any subdirectory whose instructions have not been loaded. Monorepo rules can stay next to the code they govern without adding to context until the agent works there.
-
-Each file arrives in the system prompt wrapped in a tag naming where it came from, so your rules cannot be mistaken for Caudra's own and a file that opens with a heading cannot read as a new prompt section:
+Each instruction block in the system prompt identifies its path and `scope` (`project`, `local`, or `global`):
 
 ```
 <instructions scope="project" path="/home/you/repo/AGENTS.md">
@@ -147,74 +154,85 @@ Each file arrives in the system prompt wrapped in a tag naming where it came fro
 </instructions>
 ```
 
-`scope` is `project`, `local`, or `global`.
+Edits take effect on your next message. To preserve the prompt cache, Caudra sends changes separately until the next [rebuild](/docs/configuration/#when-caudra-rebuilds).
 
-Editing one of these files mid-session takes effect on your next message. The system prompt keeps the text it was built with, because rewriting it would invalidate the whole cached prefix on every save. The change reaches the model as a diff against that text instead. A session that started with no instruction files has nothing in its prompt for a diff to patch, so the first file to appear arrives whole. The system prompt takes the files in at the next rebuild, such as after a compaction or a model switch. See [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds).
-
-Putting a file back the way it was withdraws the announcement rather than leaving it standing. Deleting a file that appeared does the same, and so does a rebuild while an announcement is outstanding. In each case the model is told to go back to following the system prompt as written.
-
-Put coding conventions, repo quirks, and off-limits directories in these files. Keep them short, for the reason the next section gives.
+| Change | What the model receives |
+| --- | --- |
+| Edit an instruction file | A diff against the system prompt |
+| Add the first file to a session that started without instructions | The whole file |
+| Restore the original text or delete a newly added file | A notice to follow the system prompt again |
+| Rebuild, for example after compaction or a model switch | Current instructions in the prompt and withdrawal of any outstanding notice |
 
 ## What Caudra writes on your behalf
 
-Part of what the model reads was written by Caudra rather than typed by you. These messages carry your role, because that is the only role a provider accepts for them, and each one is wrapped in a `<system-reminder>` tag so the model can tell it apart from something you asked for.
+Caudra sends reminders under your role in `<system-reminder>` tags. They keep the cached system prompt stable and usually appear only when something changes.
 
-| Injected | Sent |
-|----------|------|
-| Environment | At session start, and again whenever the date, working directory, or model changes |
-| Mode announcement | On the first message after you switch between plan and build |
-| Instruction change | On the first message after you edit or create an instruction file, and again to withdraw that when you put the file back |
-| Memory update | On the first message after a note changes outside this session, and again to withdraw that once the [memory view](/docs/memory/#when-the-view-changes) is taken again |
-| Configuration change | On the first message after a config edit changes the tools or the system prompt the model was given, and again to withdraw that once they match again. See [What the model is told](/docs/configuration/#what-the-model-is-told) |
-| Goal check-in | While a goal is running, to report progress against it |
-| Continuation | After a nudge or a compaction, to say what the model should pick up |
-| Background work | Before an already-scheduled main request when a task changes state or the configured response interval expires, and after successful compaction of a session with background work |
-| Open todo items | When the main agent is about to hand control back while its todo list has pending or in-progress items and no background work is running, at most once per run |
-| Starting a todo list | After a tool round, once per request, when the main agent has made `todo_nudge_edits` changes across files or `todo_nudge_rounds` rounds of tool calls without a todo list |
-| Stalled work | After a compaction, when a request has gone through `work_nudge_compactions` compactions with no work started |
-| Long-running shell | Every `shell_wait_nudge_minutes` while a background shell runs, to the agent waiting on it |
-| Save what you learned | After a recovered command, a long search ending in an edit, a correction, or near compaction, while the project has few [memory notes](/docs/memory/#reminders-to-save-notes) |
-| Autopilot | When [autopilot](/docs/autopilot/) engages, and again to withdraw that when it ends |
-| Model favorites | On the first message once the main agent can choose a task's model and you have [favorite models](/docs/commands/#models-and-reasoning), again when they or the jobs bound to them change, and once to withdraw them when none apply |
+| Reminder | When it arrives |
+| --- | --- |
+| Environment | Session start and changes to date, working directory, or model |
+| Mode | First message after switching between `Plan` and `Build` |
+| [Instructions](#instruction-files) | First message after an edit or addition, with a withdrawal if you undo it |
+| [Memory](/docs/memory/#when-the-view-changes) | First message after an external note change, with a withdrawal when the view refreshes |
+| [Configuration](/docs/configuration/#what-the-model-is-told) | First message after an edit changes tools or the system prompt, with a withdrawal when they match again |
+| Goal progress | While a goal runs |
+| Continuation | After a nudge or compaction, to say where to resume |
+| [Background work](#background-work-awareness) | Task state changes, the configured interval, or successful compaction with background work |
+| [Open todos](#open-todo-items) | Before the main agent hands control back with unfinished items |
+| [Starting a list](#starting-a-todo-list) | After a tool round when work reaches a threshold without a list |
+| [Stalled work](#stalled-work-after-compaction) | After repeated compactions without starting work |
+| [Long-running shell](#long-running-background-shells) | At the configured interval, to the waiting agent |
+| [Save a memory note](/docs/memory/#reminders-to-save-notes) | With few project notes, after a recovered command, a long search ending in an edit, a correction, or near compaction |
+| [Autopilot](/docs/autopilot/) | When it engages and when it ends |
+| [Favorite models](/docs/commands/#models-and-reasoning) | First message when the main agent can choose a task model and you have favorites. Updates follow changes to favorites or their jobs, with a withdrawal when none apply. |
 
-These runtime snapshots arrive as messages, keeping the cached system prefix stable. Most are sent only when their content changes. Background-work snapshots can also repeat at a configured interval or after compaction.
+A dim transcript row shows the heading. Click to read the exact text sent to the model, then click again to fold it. Mentioned file contents stay behind `@path`.
 
-The position of a reminder depends on whether another copy exists. Caudra appends standing reminders, such as the environment, a mode announcement, or an instruction change, after the message they apply to. Rewinding that message also removes the reminder because Caudra sends it again on the next turn. One-shot notices include a finished background task, the output of a `/!` command, and an MCP prompt's predefined exchange. Caudra appends them before the message so a rewind preserves them. They happened before the message, and the transcript holds their only copy.
+| Setting | Effect |
+| --- | --- |
+| `ui.show_reminders = false` | Hide reminders in the transcript. The model still receives them. |
+| `ui.show_decisions` | Control [decision rows](/docs/permissions/auto-mode/#decision-rows-in-the-transcript), which the model never sees. |
 
-Compaction keeps standing reminders in force. When the summarized turns hold the latest block of a kind and the turns kept after the summary hold none, Caudra restates that block after them. A planning turn that compacts midway keeps its plan rules, and switching to build afterwards is still announced.
+Rewind and compaction treat notices differently:
 
-Each one appears in the transcript as a dim row folded to its heading. Click the row to read the exact text the model was sent, and click again to fold it back. Mentioned file contents are the exception: the model gets them, and the transcript shows the `@path` you typed rather than the body behind it.
-
-Set `ui.show_reminders = false` to keep the transcript to the conversation alone. The messages still reach the model.
-
-Rows about what the decision engine changed are a separate kind. The model never sees them, and `ui.show_decisions` controls them. See [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript).
+- Standing reminders such as environment, mode, and instruction changes follow your message. Rewinding removes them until the next turn. Compaction restates the latest reminder if the summary replaced it, so plan rules and later mode changes still apply.
+- One-time notices precede your message and survive rewind. Examples include completed tasks, `/!` output, and an MCP prompt's predefined exchange.
 
 ### Background-work awareness
 
-Caudra keeps the main agent aware of delegated work with a compact snapshot of background tasks and its own asynchronous shell jobs. It includes readable IDs, short assignments, current states, and counts for entries that do not fit. Child agents receive owner-scoped command state. Their shell jobs are not repeated as independent main-agent assignments. Snapshots read runtime state without polling tools or consuming result notifications.
+The main agent sees background tasks and its own shell jobs, with IDs, short assignments, states, and counts of omitted entries. Subagents see their own commands. Their jobs do not appear as separate main assignments.
 
-Periodic refresh is disabled by default (`0`). To opt in, a conservative starting interval is 32 parent response groups:
+`agent.background_reminder_turns` defaults to `0`. State changes and successful compactions still refresh the snapshot. To refresh every 32 parent responses as well:
 
 ```toml
 [agent]
 background_reminder_turns = 32
 ```
 
-The interval counts parent response groups committed to history. A response with several tool calls counts once, as does a committed partial or reasoning-only response. Child responses, compaction summaries, and retries without a committed response do not advance the count. Set `0` to disable periodic refresh. State-change and successful post-compaction refresh remain enabled.
-
-These snapshots accompany requests the main agent was already going to make. They do not wake an idle chat, poll on a timer, or override Stop. The [long-running shell](#long-running-background-shells) reminder is the one reminder that can start a turn. Actual task reports and outcomes retain their [automatic continuation behavior](/docs/sessions/background-tasks/).
-
-Compaction preserves a Delegated work section with assignments, scope, expected results, and the parent's next steps. After summarization, Caudra reads runtime state again so a child that finished during compaction is not described as still running. Summary status is last observed. The host snapshot supplies current execution state, while attributed reports supply results. When nothing remains active, a clearing snapshot does not claim that the user's overall request is complete.
+- Each recorded parent response counts once, even with several tools, partial output, or reasoning alone. Child responses, summaries, and retries without a recorded response do not count.
+- Snapshots accompany scheduled requests. They never wake idle chats or override `Stop`. Only [long-running shell reminders](#long-running-background-shells) can start a turn. [Reports and outcomes](/docs/sessions/background-tasks/) still trigger automatic continuation.
+- After compaction, `Delegated work` gives the assignments, scope, expected results, next steps, and last observed status. The new snapshot shows current state, including work finished during compaction. Reports supply results. An empty snapshot means no active work, not that the request is complete.
 
 ### Open todo items
 
-When the main agent ends its answer while its todo list still has pending or in-progress items, Caudra holds the handoff once and sends a reminder. The reminder repeats the whole list as last recorded, including completed and cancelled items. It asks the model to check each open item against the work, correct the list with `todo_write`, and continue any work it can do now. Blocked items, items waiting on you, and background work may stay open. After one more answer, control returns to you whatever the list says.
+Before handing control back, the main agent gets at most one extra request per run to review pending or in-progress items.
 
-Caudra checks the list before a queued next prompt starts and before an automatic `/goal` check, so both come after the model has answered the reminder. While a background task or shell job is still running, the answer hands control back without a reminder. That work wakes the main agent when it reports, and the run it starts is checked when it ends with nothing left running. Work that ends without a report, such as work you stop, leaves no reminder behind.
+```mermaid
+flowchart TD
+  A{Already reminded?} -->|Yes| B[Skip reminder]
+  A -->|No| C{Background work running?}
+  C -->|Yes| B
+  C -->|No| D{Open items?}
+  D -->|No| B
+  D -->|Yes| E[Review list and answer again]
+```
 
-The reminder adds at most one request per run, whether you or a background report started it. Subagents never receive it. Runs that are cancelled, fail, or reach the turn limit end as they would without it. A resumed session reads its last list back from the stored transcript, including across compaction.
+The reminder repeats the whole list, including completed and cancelled items. It asks the agent to check progress, correct the list with `todo_write`, and continue available work. Blocked items, work waiting on you, and background work can stay open. After one more answer, control returns to you whatever the list says.
 
-To turn it off:
+- The check precedes queued prompts and automatic `/goal` checks. While background work runs, control returns without a reminder. A report starts a new run with its own check. Work that stops without a report triggers no reminder.
+- Subagents, sessions with a saved plan, and agents without `todo_write` skip the check. Cancellation, failure, and the turn limit end the run as usual.
+- Resuming restores the latest list, even after compaction.
+
+To disable the reminder:
 
 ```toml
 [agent]
@@ -223,20 +241,20 @@ todo_reminder = false
 
 ### Starting a todo list
 
-A todo list shows you the progress on a request that takes several steps, and compaction keeps it. Most models write one unprompted, but some start editing and never do. Once the work on a request grows past a few steps with no list, Caudra adds a reminder after the latest tool results. It asks the model to write the list if more than one step remains, or to give its answer if only that is left.
+A todo list shows progress across steps and survives compaction. If the main agent works without one, Caudra asks it to write a list when multiple steps remain or answer if only the reply remains.
 
-The reminder goes in when either count is reached since your latest message:
+Either threshold since your latest message triggers the reminder after a tool round:
 
 | Setting | Default | Counts |
 |---------|---------|--------|
 | `todo_nudge_edits` | `3` | Successful file writes, edits, and patches, and tasks that do not run in plan mode, once they reach at least two files |
 | `todo_nudge_rounds` | `8` | Responses that called tools, whatever the tools did. Parallel calls and a `batch` count once |
 
-It goes in at most once per request, and never once the model has called `todo_write` for the request, even with an empty list, or while the list still has open items. Subagents never get it, and neither does read-only mode or a session whose plan is saved. Caudra adds it to a request the model was already going to make, so it never reopens a finished answer. When another reminder went into the same request, it waits for the next tool round.
+- Caudra adds the reminder to a scheduled request at most once per user request. If another reminder takes that turn, it waits until the next tool round. It never reopens an answer.
+- Open items or any `todo_write` call for this request, even with an empty list, suppress the reminder. Subagents, read-only mode, and sessions with a saved plan skip it.
+- With a [decision endpoint](/docs/providers/#decision-endpoints), `todo_nudge` scores whether each turn asks for multiple steps. The default `shadow` mode only records scores. In `advise`, a score at or above `decisions.thresholds.todo_nudge` allows a reminder after one change.
 
-With a [decision endpoint](/docs/providers/#decision-endpoints), the `todo_nudge` feature judges at the start of each turn whether your message asks for work of several steps. It runs in `shadow` by default and only records its score. In `advise`, a score at or above `decisions.thresholds.todo_nudge` lets the reminder go in after one change.
-
-To turn either count off, set it to `0`:
+Set either threshold to `0` to disable it:
 
 ```toml
 [agent]
@@ -246,9 +264,7 @@ todo_nudge_rounds = 0
 
 ### Stalled work after compaction
 
-A model that thinks at length can keep investigating until the window fills, compact, and start investigating again. Each compaction replaces what it gathered with a summary, so the loop can run for a long time without progress. When a request reaches its second compaction with no work started, Caudra adds a reminder right after the compaction and asks the model to act on what it knows.
-
-What counts as work depends on the mode:
+By default, the second compaction without work on a request prompts the agent to act on what it knows. The reminder repeats with the current count after each later compaction until work starts.
 
 | Mode | Counts as work | The reminder asks for |
 |------|----------------------------|-----------------------|
@@ -256,9 +272,11 @@ What counts as work depends on the mode:
 | Plan | Writing the plan, or asking a question | The plan with its assumptions marked, or the question that blocks it |
 | Read-only task | Nothing | A report of what the task found and what it has not verified |
 
-A failed attempt still counts as work. Shell commands never count, so an agent that edits through the shell can still get the reminder. The count starts again at each message you send, and at the message with which [autopilot](/docs/autopilot/#plans) approves a plan. It applies to subagents as well as the main agent. The reminder repeats after every later compaction, with the current count, until work starts. A `/compact` you run while the session is idle does not count.
+- Failed attempts count. Shell commands never count, even when they edit files.
+- The count applies to the main agent and subagents. Each message you send and each [autopilot plan approval](/docs/autopilot/#plans) resets it.
+- An idle `/compact` does not count.
 
-Set the number of compactions, or `0` to turn the reminder off:
+Set the threshold in compactions, or use `0` to disable the reminder:
 
 ```toml
 [agent]
@@ -267,19 +285,19 @@ work_nudge_compactions = 3
 
 ### Long-running background shells
 
-A command can hang: it waits for input nobody gives, for a lock, or for a server that never answers. A background shell does not hold up the turn, so the agent waiting on it may not notice until the command reaches its `timeoutSec` deadline. Every 30 minutes a background shell runs, Caudra asks the agent waiting on it whether waiting longer is still necessary.
+Every 30 minutes by default, Caudra asks the waiting agent whether to keep waiting for a background command. A command waiting for input, a lock, or a server can otherwise go unnoticed until its `timeoutSec` deadline.
 
-The reminder gives the command, how long it has run, its estimate and timeout, and the last 20 lines of its output, filtered like a final result. When the output has not changed since the previous reminder, it says so. The agent then keeps waiting, cancels the command with `task_control` and fixes the cause, or checks on it first.
+The reminder shows the command, elapsed time, estimate, timeout, and last 20 output lines filtered like a final result. It flags unchanged output. The agent can wait, check the command, or cancel it with `task_control` and fix the cause.
 
-The reminder reaches the agent the same way a shell result does:
+| Condition | What happens |
+| --- | --- |
+| Main session idle | The reminder starts a turn, like a result. |
+| Waiting for your answer or automatic continuation stopped | The reminder waits until continuation is possible. |
+| Subagent waiting on its own shell | The subagent receives the reminder and continues. |
+| Previous reminder unread | One updated reminder waits until read or the command ends. |
+| [Command moved to the background](/docs/sessions/background-tasks/#execution-policies) | The interval counts from command start. Foreground commands get no reminders. |
 
-- A main agent that ended its turn is woken for it while the session is idle. A session waiting on your answer, or one whose automatic continuation you stopped, is woken once it can be again.
-- A subagent waiting on its own shell gets the reminder and continues.
-- A reminder nobody has read yet is updated in place, so one reminder waits at most. It is dropped once the command ends.
-
-The intervals count from the start of the command, including a command that [moved to the background](/docs/sessions/background-tasks/#execution-policies) at the foreground limit. Commands that run in the foreground are never asked about. Each reminder costs one model request.
-
-Set the interval in minutes, or `0` to turn the reminder off:
+Each reminder costs one model request. Set the interval in minutes, or `0` to disable it:
 
 ```toml
 [agent]
@@ -288,7 +306,7 @@ shell_wait_nudge_minutes = 60
 
 ## Four places to put knowledge
 
-All four end up in context, but at different times and prices:
+Choose where to keep project knowledge by how often the model needs it.
 
 | | Loaded | Costs | Good for |
 |---|--------|-------|----------|
@@ -297,56 +315,95 @@ All four end up in context, but at different times and prices:
 | [Memory](/docs/memory/) | a summary view every session, a whole note on demand | the view, up to 32 KiB, on every request | gotchas the agent learns while working |
 | [Commands](/docs/commands/) | when you type `/name` | nothing until invoked | prompts you keep retyping |
 
-When `AGENTS.md` grows past a screen, consider putting new material in a skill. `AGENTS.md` adds tokens to every request. A skill body adds tokens only in sessions that load it.
+If `AGENTS.md` exceeds a screen, consider a skill for new material.
 
 ## Provider request projection
 
-The request for each turn carries a projection of the session history: a copy adapted to the model and provider the request goes to. Five steps build it.
+A projection adapts the conversation to the active model and provider for each request. The live request, `/btw`, and `/context` use this version. Its message count can be smaller than the transcript's. Switching models or providers changes what goes into the request without changing saved history.
 
-1. **Old-result pruning.** A successful tool result that Caudra [retained](/docs/token-economy/#smaller-results), from before your last two messages, becomes a marker naming its output ID, so the model can still read or search the full result with `tool_output`. The newest of those results stay whole until the next one would take them past 40,000 tokens, and pruning starts only once the rest add up to more than 20,000. Results from `tool_output` and `skill` are never pruned. The step needs `tool_output` in the request's tools, because the marker points there.
-2. **Foreign-reasoning lowering.** Reasoning goes back as reasoning only to the provider, model, and API that produced it, and only when it is complete. Otherwise it is sent as plain text, and redacted reasoning and signatures are dropped, because only the provider that issued them can use them.
-3. **Empty-turn filler.** An assistant turn with no text and no tool call, such as one that only reasoned, is sent with the text `(empty)`, since providers reject an empty turn. When a model stalls on empty replies, only the latest empty turn and the recovery prompt after it are sent, so the model does not take a run of them as the pattern to follow.
-4. **Tool-pair repair.** Providers reject a tool call without its result and a result without its call. A result whose call is missing is dropped, and a call whose result is missing is answered with the error `[Tool result not available]`.
-5. **Image fallback.** For a model without image input, each image becomes a note saying it was omitted. Switching back to a vision model sends the images again.
+| In the conversation | In the request |
+| --- | --- |
+| Older [retained results](/docs/token-economy/#retrieve-a-long-result) | An output ID replaces each pruned result. The model can read or search it with `tool_output`. |
+| Complete reasoning for the original provider, model, and API | Reasoning |
+| Other reasoning | Plain text without redacted reasoning or signatures |
+| Assistant turn without text or tool calls | `(empty)`. After repeated empty replies, only the last empty turn and its recovery prompt remain. |
+| Tool result without a call | Omitted |
+| Tool call without a result | `[Tool result not available]` |
+| Image sent to a model without vision | An omission note. Switching back to a vision model restores the images. |
 
-Each change exists only in the request. The stored session history stays intact, so the next request is projected from the original again. Compaction is separate and can rewrite the live log as described below.
+Pruning requires `tool_output` in the request:
 
-The live request, `/context`, and `/btw` all use this projection. `/context` counts it rather than the raw transcript, so its message total can be smaller than the on-disk log, and changing the active model or provider can change the projection.
+- Only successful retained results before your last two messages qualify. `tool_output` and `skill` results stay intact.
+- The newest qualifying results stay whole until another would exceed 40,000 tokens. Caudra prunes the rest only if they total more than 20,000 tokens.
+
+[Compaction](#when-the-window-fills) changes the live history separately.
 
 ### Inspect the projection
 
-`/projection` shows the conversation as the provider receives it: the system prompt, the tools, and the history after these five steps. It covers Main only. The modal takes a snapshot when it opens and holds still while you read, so reopen it to see a newer request.
+`/projection` shows the request as the provider receives it: the system prompt, the tools, and the history after [projection](#provider-request-projection). It covers `Main` only and takes a snapshot when it opens, so reopen it to see a newer request.
 
-The Projection view lays the request out in sections. `SYSTEM` holds the system prompt. `TOOLS` holds each tool offered in full: its name, its description as written, and its input schema and other fields as JSON. Each message follows as `#1 USER`, `#2 ASSISTANT`, and so on, with its text as written and its markdown syntax visible. Labels mark each `thinking`, `redacted thinking`, `tool_use`, `tool_result`, and `image` block, and an image shows its media type and size in place of the pixels. Dim tags on a message header, such as `synthetic` or `compaction summary`, record what Caudra knows about the message and never sends.
+| Section in `Projection` | Contents |
+| --- | --- |
+| `SYSTEM` | System prompt |
+| `TOOLS` | Each offered tool's name, full description, input schema, and other JSON fields |
+| `#1 USER`, `#2 ASSISTANT`, and later messages | Original text with Markdown visible. Labels identify `thinking`, `redacted thinking`, `tool_use`, `tool_result`, and `image` blocks. Images show media type and size. |
+| Dim header tags such as `synthetic` and `compaction summary` | Information Caudra keeps out of the request |
 
-`n` and `p` jump to the next and previous section. Drag to select a passage, and releasing the mouse button copies it. Press `Ctrl+A` to select the whole view. With a selection standing, `y` and `Ctrl+C` copy it. With nothing selected, `y` copies the whole view as unwrapped text without the bars in the margin, and `Ctrl+C` closes the modal.
+`Wire` shows the JSON body the active provider would send for the same messages, with the method and URL in the title. It omits headers, so no key or token appears. If the body is unavailable, the view explains why. For example, Copilot needs your first message to determine its endpoint.
 
-Press `r` for the Wire view, the JSON body the active provider would send for the same messages, and `r` again to go back. The title shows the method and URL. Headers are left out, and credentials travel only in headers, so no key or token appears. Caudra builds the body with the same code as the real request, using only the credentials and caches it already holds. When those are not enough yet, the view says why: Copilot, for example, learns its API endpoint from the first message you send.
+The JSON is formatted for reading. Long lines do not wrap. Large base64 strings such as images or encrypted reasoning show their size on screen.
 
-The body is pretty-printed for reading rather than byte-identical to the one sent. Long lines run past the edge rather than wrapping, and `Shift+Left` and `Shift+Right` pan across them as in any [wide modal](/docs/keybindings/#focus). A long base64 string, such as image data or encrypted reasoning, is shortened on screen to its size, and `y` copies the body with every string whole.
+| Control | Action |
+| --- | --- |
+| `r` | Switch between `Projection` and `Wire` |
+| `n`, `p` | Next or previous section |
+| `Shift+Left`, `Shift+Right` | [Scroll sideways](/docs/keybindings/#focus) |
+| Drag and release | Select and copy a passage |
+| `Ctrl+A` | Select the whole displayed view |
+| `y` or `Ctrl+C` with a selection | Copy the selection |
+| `y` without a selection | Copy everything, including full strings, without wrapping or margin bars |
+| `Ctrl+C` without a selection | Close the modal |
 
-Opened while tool calls are still running, both views leave the last assistant turn's calls open, without the placeholder results that repair would add. The Wire body then carries those calls with no results. Each view ends with a note that their results join the next request.
-
-A view taller than 65,535 rows keeps its newest rows behind a notice that the earlier ones are left out. `Ctrl+A` then selects only the rows kept. With nothing selected, `y` still copies everything.
+Both views leave running calls in the latest assistant turn open without placeholder results. A note explains that the results join the next request. Above 65,535 rows, a notice precedes the newest rows. `Ctrl+A` selects only those rows, but `y` without a selection still copies everything.
 
 ## When the window fills
 
-Long sessions eventually approach the model's context limit. Caudra reserves a slice of the window (`agent.compaction_buffer`) and before running out it summarizes everything that came before the most recent turns. Those recent turns carry over word for word, up to a quarter of the usable window and at most 15,000 tokens, so the work in flight keeps its exact detail. The cut always lands on one of your messages, which keeps every tool call paired with its result. When a session compacts more than once, the earlier summary is folded into the new one rather than summarized again. `/context` shows this compaction reserve separately from occupied context. The reserve is held capacity rather than content or spend. `/compact` triggers compaction early, and `agent.compaction_instructions` steers what the summary keeps.
+Before the context window fills, Caudra replaces older turns with a summary and keeps recent turns word for word. The reserve shown in `/context` sets the compaction point without adding content or spend.
 
-When the compaction model is the chat model and that model caches prompts, Caudra sends the conversation exactly as the last chat request sent it and adds the summary instructions at the end. The request then reads the prompt cache, so the conversation is billed at the cache read rate rather than written to the cache again. In every other case Caudra sends a trimmed copy with no tools, in which images become placeholders and older tool results shrink. It also falls back to the trimmed copy when the full conversation would not fit the window or the reply holds no summary.
+| Window | Default reserve |
+| --- | --- |
+| Prompt and reply share the window | 20%. The reserve grows to fit the model's output allowance, up to half the window. |
+| Output allowance separate from input, as with wide Claude windows, OpenAI Coding Plan models, and Copilot prompt limits | 10% |
 
-A main-session summary ends with a `# User requirements` section: the list of what you asked for, drawn by the Extract model from every message you wrote, every question you answered, and the reply each message was answering, across the whole transcript rather than only the turns being summarized. It runs beside the summary rather than inside it, so it costs no extra wait, and a failed extraction carries the previous summary's section forward. `/extract` shows the same list on demand, and `agent.compaction_requirements = false` turns the section off. See [Requirements](/docs/commands/#requirements).
+| Control | Effect |
+| --- | --- |
+| `agent.compaction_buffer` | Override either default. A shared window still reserves room for output. |
+| `/compact` | Summarize early, even with automatic compaction off. |
+| `CAUDRA_DISABLE_AUTOCOMPACT=1` | Disable automatic compaction. |
+| `agent.compaction_instructions` | Specify what the summary should keep. |
+| `agent.compaction_requirements = false` | Omit the requirements section. |
 
-The default reserve is 20%, because for most models the context window is the total the prompt and the response share, so the slice has to fit a whole reply. When the model may reply with more than that, the reserve grows to its output allowance, up to half the window, so compaction fires before the provider refuses a prompt that leaves no room for the reply. Where the window is an input budget instead and the output allowance sits on top of it, as with the wide Claude windows, the OpenAI Coding Plan models and the prompt limits Copilot reports, the reserve only absorbs estimation drift and drops to 10%. Setting `agent.compaction_buffer` yourself overrides both percentages, and on a shared window it still grows to the output allowance.
+In the status bar, `300.1k/372k (81%/90%)` means 81% used and compaction at 90%. The gauge `▕████████░│▏` fills to current usage and marks the threshold with a tick. Both turn amber past the threshold.
 
-The reserve moves the point where compaction fires below the window, so the status bar counter names both: `300.1k/372k (81%/90%)` reads as 81% of the window in use and compaction at 90%. Exact multiples omit the empty decimal. When its row has room, a gauge in front of the counter draws the same pair as `▕████████░│▏`, filled to the share in use with a tick in the cell where compaction fires. Both turn amber once the border is behind you. A narrow terminal drops the gauge first, then the border, then the counts, then the figure itself. `/context` names the same pair on its `Used` and `Measured` lines, showing tenths when they are nonzero.
+- As space shrinks, the bar drops the gauge, threshold, counts, then the remaining figure.
+- `/context` shows both percentages on `Used` and `Measured`. Counts and percentages omit zero tenths.
 
-Compaction replaces the summarized turns in the session's stored history with the summary and keeps the preserved ones after it. The dropped turns are not lost: before the rewrite, Caudra writes the whole session as it stood to `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout). It keeps the newest three per session, and at most 32 MB of them. The names count up, so the highest number is the newest.
+### What compaction keeps
 
-An archive is a JSON Lines file, so `jq` or an editor reads it as it is. Caudra keeps sessions in `caudra.db` and does not open an archive as a session. Images and PDFs in an archive are references into `media/` in the state directory, named by the SHA-256 of their bytes, and prune keeps every file an archive refers to. To keep those files with an archive you copy elsewhere, copy the `media/` directory too.
+Compaction preserves recent turns starting at one of your messages, up to a quarter of the usable window and at most 15,000 tokens. Tool calls stay with their results. Later summaries incorporate earlier summaries without summarizing them again.
 
-The model can still find what a summary left out. In the `code` tool, `history.search(query, scope="session")` searches the whole stored conversation, compacted turns and subagent transcripts included, and `history.read()` returns an item in full. See [Search past conversations](/docs/code/#search-past-conversations).
+The main session summary ends with `# User requirements`, the list of what you asked for. The Extract model uses all your messages, answers to questions, and the replies you responded to across the whole transcript. If extraction fails, the previous list carries over. Run [`/extract`](/docs/commands/#requirements) to see the list on demand.
 
-`CAUDRA_DISABLE_AUTOCOMPACT=1` turns off the automatic compaction. A manual `/compact` still compacts.
+When the chat model also handles compaction and supports prompt caching, compaction sends the conversation as the last chat request did, so it is billed at the cache-read rate. Otherwise the summary uses a shorter request without tools, with image placeholders and shorter older results. The shorter request also applies if the full conversation does not fit or produces no summary.
 
-See [Token Economy](/docs/token-economy/) for token costs and savings, and [Configuration](/docs/configuration/) for the available settings.
+### Find earlier turns
+
+The model can still find what a summary left out. In `code`, `const { hits } = await history.search(query, { scope: "session" })` searches the [stored conversation](/docs/code/#search-past-conversations), including compacted turns and subagent transcripts. `await history.read(hits[0].ref)` returns a hit in full.
+
+Before compaction replaces turns, Caudra archives the session under `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout).
+
+- Caudra keeps the newest 3 archives per session, up to 32 MB. The highest number is newest.
+- Read an archive with `jq` or an editor. Caudra cannot open it as a session.
+- An archive refers to its images and PDFs in `media/` in the state directory rather than holding them. Pruning keeps every file an archive refers to. To keep them with an archive you copy elsewhere, copy `media/` too.
+
+See [Token Economy](/docs/token-economy/) for costs and savings and [Configuration](/docs/configuration/) for settings.
