@@ -2,6 +2,7 @@ import "@ironcalc/workbook/style.css"
 import { darkThemeVariables, IronCalc, type Model } from "@ironcalc/workbook"
 import type { SelectedView } from "@ironcalc/wasm"
 import { Component, memo, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import { toast } from "sonner"
 
 import { SELECTION_REFERENCES } from "../../scripts/ironcalc-edit-start"
@@ -273,7 +274,8 @@ export default function SheetViewer({
           saver.adopt(next, hash, liveWrite(live, where, saver))
           opening.current.saving = true
         }
-        setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly })
+        // Shown in this task: a click or key landing before would select on the old model, which then goes.
+        flushSync(() => setLoaded({ key, serial: ++loads, model: next, hash, dropped, saveRefused, readOnly }))
       })
       .catch((error: unknown) => {
         if (!stopping(error)) renote()

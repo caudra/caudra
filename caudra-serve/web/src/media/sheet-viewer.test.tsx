@@ -10,7 +10,7 @@ import { UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { setTheme } from "#web/components/theme"
 import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
 import { appRouter } from "#web/router"
-import { shownEngine, STAND_IN_SHEETS, type StandInModel } from "#web/test/ironcalc"
+import { shownEngine, STAND_IN_SHEETS, StandInModel } from "#web/test/ironcalc"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { notesName } from "#web/workbench/image-notes"
 import { addToLabel, SELECTION } from "#web/sessions/send-to-session"
@@ -1416,6 +1416,30 @@ test("the latest turn that wrote the workbook lists its changes beside the grid,
   expect(model.view).toMatchObject({ sheet: 0, row: 2, column: 2, range: [2, 2, 2, 2] })
   expect(shownEngine.escapes).toBe(escapes + 1)
   expect(shownEngine.draws).toHaveLength(draws)
+})
+
+test("a row clicked as the view reloads selects its cell in the workbook the view goes on to show", async () => {
+  const disk = leftByTurn()
+  turnWroteBook()
+  const show = await opened(disk)
+  shownModel()!.view = PICKED_VIEW
+  const row = changes()!.querySelector<HTMLButtonElement>("li button")!
+  const { setTopLeftVisibleCell } = StandInModel.prototype
+  let clicked = false
+  const kept = spyOn(StandInModel.prototype, "setTopLeftVisibleCell").mockImplementation(function (this: StandInModel, ...cell) {
+    setTopLeftVisibleCell.apply(this, cell)
+    if (clicked) return
+    clicked = true
+    queueMicrotask(() => row.click())
+  })
+  spies.push(kept)
+
+  show(disk.write(BOOK, OUTSIDE_EDIT))
+  await elapse(RELOAD_DELAY_MS)
+
+  expect(clicked).toBe(true)
+  expect([...shownModel()!.bytes]).toEqual(OUTSIDE_EDIT)
+  expect(shownModel()!.view).toMatchObject({ sheet: 0, row: 2, column: 2, range: [2, 2, 2, 2] })
 })
 
 test("a stored version lists the changes of its turn's calls up to the one that left it, with no revert", async () => {
