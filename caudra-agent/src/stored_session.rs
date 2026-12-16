@@ -330,6 +330,21 @@ fn read_stored_session_with_cursor(
     result
 }
 
+/// The user opening the session to read it, as [`open_stored_session`]
+/// records, with the outputs of only the calls `shown` names and without its
+/// subagents' conversations. It is never saved back.
+pub fn open_stored_session_shown(
+    id: SessionId,
+    storage: &StateDir,
+    shown: impl Fn(&StoredSession) -> Vec<String>,
+) -> Result<StoredSession, SessionError> {
+    let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
+    let database = SessionDatabase::open_for_session(storage, &retry)?;
+    let session = database.load_shown_for_session(id, &retry, shown)?;
+    database.mark_opened_for_session(id, &retry)?;
+    Ok(session)
+}
+
 /// A load that is the user opening the session: resume, `--continue`, the
 /// picker, an ACP `session/load`. Records the activity retention keys on.
 pub fn open_stored_session(

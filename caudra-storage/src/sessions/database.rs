@@ -5061,17 +5061,25 @@ impl SessionDatabase {
         T: DeserializeOwned + Send,
     {
         let transaction = self.connection.unchecked_transaction()?;
-        let Hydrated { mut session, .. } = hydrate_on(&transaction, id, Hydration::Conversation)?;
-        let calls = shown(&session);
-        let outputs = query_tool_outputs_of::<T>(&transaction, id, &calls)?;
+        let session = shown_on(&transaction, id, shown)?;
         transaction.commit()?;
-        session.tool_outputs = outputs
-            .readable
-            .into_iter()
-            .map(|(tool_id, output)| (tool_id, Arc::new(output)))
-            .collect();
-        session.tool_records = outputs.records;
         Ok(session)
+    }
+
+    /// [`SessionDatabase::load_shown`] as an open reads, retrying while a
+    /// writer holds the database as [`SessionOpenRetry`] allows.
+    pub fn load_shown_for_session<M, U, T>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        shown: impl Fn(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<Session<M, U, T>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        self.session_read_transaction(retry, |transaction| shown_on(transaction, id, &shown))
     }
 
     /// One rich tool output, read without the session around it. An output
@@ -6586,6 +6594,28 @@ where
     // the full rewrite it takes instead drops their rows and their count.
     cursor.saved_tool_ids.extend(unreadable_tool_ids);
     Ok((session, cursor))
+}
+
+fn shown_on<M, U, T>(
+    connection: &Connection,
+    id: SessionId,
+    shown: impl FnOnce(&Session<M, U, T>) -> Vec<String>,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+{
+    let Hydrated { mut session, .. } = hydrate_on(connection, id, Hydration::Conversation)?;
+    let calls = shown(&session);
+    let outputs = query_tool_outputs_of::<T>(connection, id, &calls)?;
+    session.tool_outputs = outputs
+        .readable
+        .into_iter()
+        .map(|(tool_id, output)| (tool_id, Arc::new(output)))
+        .collect();
+    session.tool_records = outputs.records;
+    Ok(session)
 }
 
 struct Hydrated<M, U, T> {

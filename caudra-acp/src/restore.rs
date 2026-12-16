@@ -13,7 +13,7 @@ use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{BATCH_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::{
-    AgentMode, History, StoredSession, ToolOutput, open_stored_session, stored_todos,
+    AgentMode, History, StoredSession, ToolOutput, open_stored_session_shown, stored_todos,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -182,7 +182,7 @@ fn opened(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<(Restored, StoredSession), AcpError> {
-    let session = open_stored_session(session_id, storage)
+    let session = open_stored_session_shown(session_id, storage, shown_calls)
         .map_err(|error| stored_not_found(session_id, &error))?;
     let (decisions, notices) = stored_logs(storage, session_id);
     let restored = restored(
