@@ -1081,7 +1081,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         suite = "name: Test native platform installer without skipped coverage"
         provisioning = textwrap.dedent("""\
             if ! command -v fish >/dev/null 2>&1; then
-              brew install fish
+              curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/fish.pkg" \\
+                "https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION/fish-$FISH_VERSION.pkg"
+              echo "$FISH_PKG_SHA256  $RUNNER_TEMP/fish.pkg" | shasum -a 256 -c -
+              sudo installer -pkg "$RUNNER_TEMP/fish.pkg" -target /
             fi
             for shell in sh bash zsh fish; do
               command -v "$shell"
