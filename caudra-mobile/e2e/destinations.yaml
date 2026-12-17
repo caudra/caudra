@@ -1,0 +1,28 @@
+appId: ${APP_ID}
+---
+- runFlow: dismiss-warning.yaml
+- tapOn:
+    id: nav-workspace
+- assertVisible:
+    id: session-search
+- tapOn: Projects
+- extendedWaitUntil:
+    visible: All projects
+    timeout: 10000
+- tapOn:
+    id: nav-apps
+- extendedWaitUntil:
+    visible:
+      id: apps-empty
+    timeout: 10000
+- tapOn:
+    id: nav-workspace
+- assertVisible: All projects
+- tapOn: All projects
+- assertVisible:
+    id: session-search
+- back
+- assertVisible:
+    id: session-${SESSION_ID}
+- assertNotVisible:
+    id: session-search
