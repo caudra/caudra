@@ -1,5 +1,4 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
-import { renderToStaticMarkup } from "react-dom/server"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -15,11 +14,11 @@ import {
   type OwnerQueue,
   type OwnerQueueItem,
 } from "@/acp/controls"
-import { ACTION_LABELS, EDITING_TEXT, SECTION_NAMES, TOGETHER_LABEL, COLLAPSE_LABEL, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, ROW_MENU_LABEL, sectionHeading } from "@/composer/lanes"
+import { ACTION_LABELS, EDITING_TEXT, SECTION_NAMES, TOGETHER_LABEL, COLLAPSE_LABEL, DISMISS_LABEL, MOVE_CHAIN_LIMIT, MOVES_WAIT_TEXT, queuedText, ROW_MENU_LABEL, sectionHeading } from "@/composer/lanes"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
 import { AREA_ATTRIBUTE } from "#web/composer/sortable"
-import { SendButton, SendHints } from "#web/composer/send-button"
-import { hintText, NEXT_LABEL, SEND_LABEL } from "@/composer/send-keys"
+import { SendButton } from "#web/composer/send-button"
+import { NEXT_LABEL, SEND_LABEL } from "@/composer/send-keys"
 import { KEEPS_KEYBOARD } from "#web/lib/soft-keyboard"
 import { controlsOf, noticeOf, StoreContext, type AppStore } from "@/store"
 import { FEATURES, listing, opened, PHONE, placing, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
@@ -29,6 +28,7 @@ const ROW = '[data-testid="owner-queued-prompt"]'
 const ANNOUNCEMENT = '[data-testid="queue-announcement"]'
 const NOTICE = '[data-testid="queue-notice"]'
 const SUMMARY = '[data-testid="queue-summary"]'
+const TRAY = '[data-testid="queue-tray"]'
 const DRAG_BADGE = '[data-testid="queue-drag-badge"]'
 const DROP_SLOT = '[data-testid="queue-drop-slot"]'
 const DROP_AREA = `[${AREA_ATTRIBUTE}]`
@@ -67,11 +67,7 @@ interface Mounted {
   handle: { current: TrayHandle | null }
 }
 
-async function tray(features: string[], returnFocus = () => undefined, listed = LISTED): Promise<Mounted> {
-  const agent = listing(features)
-  agent.answers[QUEUE_LIST] = listed
-  const [store] = await opened(agent)
-  await store.getState().refreshQueue(SESSION)
+function mountTray(store: AppStore, returnFocus: () => void, summaryIn?: HTMLElement | null): Pick<Mounted, "container" | "handle"> {
   const handle: { current: TrayHandle | null } = { current: null }
   const container = document.createElement("div")
   document.body.append(container)
@@ -80,10 +76,23 @@ async function tray(features: string[], returnFocus = () => undefined, listed = 
   act(() =>
     root.render(
       <StoreContext.Provider value={store}>
-        <QueueTray sessionId={SESSION} returnFocus={returnFocus} ref={handle} />
+        <QueueTray sessionId={SESSION} returnFocus={returnFocus} summaryIn={summaryIn} ref={handle} />
       </StoreContext.Provider>
     )
   )
+  return { container, handle }
+}
+
+const summaryOf = (container: HTMLElement) => container.querySelector<HTMLButtonElement>(SUMMARY)
+
+async function tray(features: string[], returnFocus = () => undefined, listed = LISTED, open = true): Promise<Mounted> {
+  const agent = listing(features)
+  agent.answers[QUEUE_LIST] = listed
+  const [store] = await opened(agent)
+  await store.getState().refreshQueue(SESSION)
+  const { container, handle } = mountTray(store, returnFocus)
+  const summary = summaryOf(container)
+  if (open && summary) act(() => summary.click())
   return { container, agent, store, handle }
 }
 
@@ -100,6 +109,43 @@ function changed(agent: OwnerAgent, queue: OwnerQueue) {
 }
 
 const focusedRow = () => document.activeElement?.getAttribute("data-queue-row")
+
+test("the tray starts shut, with the count in the element it is given, and the count opens and shuts it", async () => {
+  const agent = listing(ALL_FEATURES)
+  agent.answers[QUEUE_LIST] = LISTED
+  const [store] = await opened(agent)
+  await store.getState().refreshQueue(SESSION)
+  const line = document.body.appendChild(document.createElement("div"))
+  const { container } = mountTray(store, () => undefined, line)
+  const summary = summaryOf(line)!
+  const shut = [rows(container).length, summaryOf(container), summary.textContent, summary.getAttribute("aria-expanded")]
+
+  act(() => summary.click())
+  const shown = [rows(container).length, summary.getAttribute("aria-expanded"), summary.getAttribute("aria-controls") === container.querySelector(TRAY)?.id]
+  act(() => summary.click())
+
+  expect(shut).toEqual([0, null, queuedText(3), "false"])
+  expect(shown).toEqual([3, "true", true])
+  expect(rows(container)).toHaveLength(0)
+})
+
+test("a count given no element yet shows nowhere until one comes", async () => {
+  const agent = listing(ALL_FEATURES)
+  agent.answers[QUEUE_LIST] = LISTED
+  const [store] = await opened(agent)
+  await store.getState().refreshQueue(SESSION)
+
+  expect(summaryOf(mountTray(store, () => undefined, null).container)).toBeNull()
+})
+
+test("a queue that fills while the tray is shut only counts, and a notice still shows", async () => {
+  const { container, agent, store } = await tray(ALL_FEATURES, undefined, listingOf(REVISION, []))
+
+  await changed(agent, listingOf(REVISION + 1, [entry(1), entry(2)]))
+  act(() => store.getState().patchControls(SESSION, { queueNotice: noticeOf(QUEUE_REFUSAL_TEXTS.gone) }))
+
+  expect([summaryOf(container)?.textContent, rows(container).length, container.querySelector(NOTICE)?.textContent]).toEqual([queuedText(2), 0, QUEUE_REFUSAL_TEXTS.gone])
+})
 
 test("the tray shows each section with its own count, and one row takes Tab", async () => {
   const { container } = await tray(ALL_FEATURES)
@@ -248,6 +294,7 @@ test("the live region stays one node while the queue fills, collapses and emptie
 
   await changed(agent, listingOf(REVISION + 1, [entry(1)]))
   const filled = container.querySelector(ANNOUNCEMENT)
+  act(() => summaryOf(container)!.click())
   act(() => container.querySelector<HTMLButtonElement>(`[aria-label="${COLLAPSE_LABEL}"]`)!.click())
   const collapsed = container.querySelector(ANNOUNCEMENT)
   await changed(agent, listingOf(REVISION + 2, []))
@@ -294,7 +341,7 @@ test("the same notice given twice in a row is read twice", async () => {
 test("on a phone the one live region moves into the open sheet, which hides the page around it", async () => {
   const media = spyOn(window, "matchMedia").mockImplementation((query) => ({ matches: true, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
   try {
-    const { handle } = await tray(ALL_FEATURES)
+    const { handle } = await tray(ALL_FEATURES, undefined, LISTED, false)
     const regions = () => [...document.querySelectorAll(ANNOUNCEMENT)].map((region) => region.closest('[role="dialog"]') !== null)
     const closed = regions()
 
@@ -313,7 +360,7 @@ test("on a phone the sheet takes focus from the message box, and closing it give
   document.body.append(field)
   try {
     field.focus()
-    const { container, handle } = await tray(ALL_FEATURES)
+    const { container, handle } = await tray(ALL_FEATURES, undefined, LISTED, false)
     act(() => void handle.current!.focus())
     await nextFrame()
     const taken = document.activeElement?.hasAttribute("data-queue-row")
@@ -494,19 +541,6 @@ test.each([
   expect([...container.querySelectorAll("button")].map((button) => button.textContent)).toEqual([...labels])
 })
 
-test.each([
-  [true, ["next", "guide", "replace"]],
-  [false, ["next", "guide"]],
-] as const)("the hint row with replace %p names %p", (replace, actions) => {
-  const container = document.createElement("div")
-  document.body.append(container)
-  const root = createRoot(container)
-  roots.push(root)
-  act(() => root.render(<SendHints replace={replace} />))
-
-  expect([...container.querySelectorAll("span")].map((hint) => hint.textContent)).toEqual(actions.map(hintText))
-})
-
 test("the owner's queue shows each lane, who queued each prompt, and an entry open in the TUI", async () => {
   const [store] = await opened()
   store.getState().receiveOwnerQueue(SESSION, {
@@ -519,10 +553,9 @@ test("the owner's queue shows each lane, who queued each prompt, and an entry op
     ],
   })
 
-  store.getInitialState = store.getState
-  const html = renderToStaticMarkup(
-    <StoreContext.Provider value={store}><QueueTray sessionId={SESSION} returnFocus={() => undefined} /></StoreContext.Provider>
-  )
+  const { container } = mountTray(store, () => undefined)
+  act(() => summaryOf(container)!.click())
+  const html = container.innerHTML
 
   for (const shown of [SECTION_NAMES.guide, SECTION_NAMES.next, SECTION_NAMES.held, PHONE, EDITING_TEXT, TOGETHER_LABEL, 'aria-pressed="true"']) {
     expect(html).toContain(shown)

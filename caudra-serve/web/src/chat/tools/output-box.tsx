@@ -2,6 +2,9 @@ import { memo, useCallback, useContext, useMemo, useRef, useState, type CSSPrope
 
 import { ParentContext, useParent } from "#web/chat/children/source"
 import { Clock } from "#web/chat/clock-leaf"
+import { WrapTextIcon } from "lucide-react"
+import { useWordWrap } from "#web/workbench/word-wrap-setting"
+import { WRAP_LINES } from "#web/chat/code-block"
 import { useFramed } from "@/chat/framed"
 import { useFollowingWindow } from "#web/chat/following-window"
 import { useHeldInSight } from "#web/chat/near"
@@ -101,6 +104,7 @@ export function OutputBox({
   ref?: Ref<HTMLDivElement>
 }) {
   const [showsRaw, setShowsRaw] = useState(false)
+  const [wrap, setWrap] = useWordWrap()
   const source = showsRaw && raw !== null ? raw : text
   const shownText = boxText(source)
   const lines = lineCount(shownText)
@@ -126,7 +130,7 @@ export function OutputBox({
   }
   const shownLines = useMemo(() => (window.shown === "" ? [] : window.shown.split("\n")), [window.shown])
   const [view, setView] = useState<LinesInView | null>(null)
-  const band = lineBand(shownLines.length, !status.running, view, cap)
+  const band = wrap ? null : lineBand(shownLines.length, !status.running, view, cap)
   const windowed = band !== null
   const columns = useMemo(() => (windowed ? widestLine(shownLines) : undefined), [windowed, shownLines])
   const onScroll = (event: UIEvent<HTMLElement>) => {
@@ -135,7 +139,7 @@ export function OutputBox({
     const seen = linesInView(event.currentTarget)
     setView((previous) => (previous !== null && sameChunk(previous, seen) ? previous : seen))
   }
-  const above = cap === null || window.paused ? null : aboveText(shownLines.length, height, status.running ? printedLines : undefined)
+  const above = wrap || cap === null || window.paused ? null : aboveText(shownLines.length, height, status.running ? printedLines : undefined)
   const resume = (event: MouseEvent<HTMLButtonElement>) => {
     const focused = event.currentTarget === document.activeElement
     window.resume()
@@ -146,12 +150,14 @@ export function OutputBox({
     setView(null)
     setShowsRaw(!showsRaw)
   }
-  const style = cap === null ? undefined : ({ [BOX_LINES_VAR]: height, [BOX_GUTTER_VAR]: `${gutter}px` } as CSSProperties)
+  const style = cap === null ? undefined : ({ [BOX_LINES_VAR]: height, "--box-cap": cap, [BOX_GUTTER_VAR]: `${gutter}px` } as CSSProperties)
   return (
     <div ref={ref} className="output-box" data-testid="output-box" data-running={status.running} data-fill={cap === null || undefined} style={style}>
-      <div ref={attach} className="output-box-scroll" role="group" aria-label={status.running ? LIVE_OUTPUT : COMMAND_OUTPUT} onScroll={onScroll} {...capture}>
+      <div ref={attach} className="output-box-scroll" data-wrap={wrap || undefined} role="group" aria-label={status.running ? LIVE_OUTPUT : COMMAND_OUTPUT} onScroll={onScroll} {...capture}>
         {shownLines.length === 0 ? (
           <p className="output-box-text output-box-empty">{status.running ? NO_OUTPUT_YET : NO_OUTPUT}</p>
+        ) : wrap ? (
+          <pre className="output-box-text">{window.shown}</pre>
         ) : (
           <BoxLines lines={shownLines} start={band?.start ?? 0} end={band?.end ?? shownLines.length} columns={columns} />
         )}
@@ -167,6 +173,9 @@ export function OutputBox({
           )}
         </span>
         {above !== null && <span className="output-box-above">{above}</span>}
+        <Button type="button" variant="ghost" size="icon-xs" aria-label={WRAP_LINES} title={WRAP_LINES} aria-pressed={wrap} onClick={() => setWrap(!wrap)}>
+          <WrapTextIcon />
+        </Button>
         {!status.running && raw !== null && (
           <Button type="button" variant="link" size="xs" className={RAW_TOGGLE} aria-pressed={showsRaw} onClick={switchRaw} data-testid="output-box-raw">
             {RAW_OUTPUT}

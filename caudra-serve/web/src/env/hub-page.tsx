@@ -1,8 +1,10 @@
 import { useId, useState, type FormEvent } from "react"
-import { PlusIcon, RefreshCwIcon } from "lucide-react"
+import { PencilIcon, PlusIcon, Trash2Icon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
@@ -14,9 +16,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { Field, MaskedValue, Section } from "#web/env/env-sections"
 import { NodeEnvBody } from "#web/env/node-env-page"
 import { PageHeader } from "#web/fleet/layout"
-import { ManageNodes, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
+import { ManageNodes, ResourceActions, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
 import { lentKindSchema, type HubEntry, type HubName, type LentKind } from "@/env/api"
 import {
+  ACTIONS_FOR,
   ADD_ENTRY,
   CANCEL,
   DELETE,
@@ -53,7 +56,6 @@ import { useNodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE } from "@/lib/node"
 import { usedBy } from "@/hub-provider-accounts/text"
 
-const REFRESH = "Refresh"
 const CHANGE_VALUE = "Change the value"
 const EMPTY_VARIABLE_HINT = `${VALUE_HINT} Leave it empty to set an empty value.`
 
@@ -163,35 +165,37 @@ function showOwnSection(entry: HubEntry) {
   target?.focus()
 }
 
-function EntryRow({ hub, group, entry, label, onEdit }: { hub: HubEnv; group: HubName; entry: HubEntry; label: (node: string) => string; onEdit: () => void }) {
+function EntryRow({ hub, group, entry, label, onEdit }: { hub: HubEnv; group: HubName; entry: HubEntry; label: (node: string) => string; onEdit?: () => void }) {
   const [deleting, setDeleting] = useState(false)
   return (
     <li id={`entry-${entry.id}`} className="flex scroll-mt-16 flex-col gap-1 py-2.5" data-testid="hub-env-entry" data-entry={entry.id} data-name={entry.name}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <span className="font-medium break-words" data-testid="hub-env-entry-label">{entry.label}</span>
+        <span className="min-w-0 font-medium break-words" data-testid="hub-env-entry-label">{entry.label}</span>
         <StatusPill size="sm" label={KIND_LABELS[entry.kind]} />
         {entry.config_backed && <StatusPill size="sm" label={FROM_CONFIG} data-testid="hub-env-config" />}
         {entry.reference !== undefined
           ? <span className="font-mono text-xs break-all text-muted-foreground">{entry.reference}</span>
           : <MaskedValue reveal={entry.kind === "variable" ? () => hub.reveal(entry) : null} testId="hub-env-value-shown" />}
+        <ResourceActions>
+          {onEdit && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onEdit} data-testid="hub-env-edit"><PencilIcon />{EDIT}</Button>}
+          <ManageNodes
+            resource={{ kind: "variable", id: entry.id }}
+            name={entry.label}
+            lendable
+            hub={hub.hubSide(group, entry)}
+            siblings={siblingsOf(group, entry)}
+            onChanged={() => void hub.reload()}
+            onOpened={() => undefined}
+          />
+          {!entry.config_backed && <RowMenu label={ACTIONS_FOR(entry.label)} testId="hub-env-menu" actions={[
+            { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => setDeleting(true), testId: "hub-env-delete" },
+          ]} />}
+        </ResourceActions>
       </div>
       <p className="text-xs text-muted-foreground" data-testid={entry.used_on_hub ? "hub-env-used" : "hub-env-held"}>{usedBy(entry.used_on_hub, entry.holders.map(label))}</p>
       {entry.refusals.map((refusal) => (
         <p key={refusal.node} className="text-xs text-destructive">{`${label(refusal.node)}: ${variableRefused(refusal.code)}`}</p>
       ))}
-      <div className="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={entry.config_backed ? () => showOwnSection(entry) : onEdit} data-testid="hub-env-edit">{EDIT}</Button>
-        {!entry.config_backed && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setDeleting(true)} data-testid="hub-env-delete">{DELETE}</Button>}
-        <ManageNodes
-          resource={{ kind: "variable", id: entry.id }}
-          name={entry.label}
-          lendable
-          hub={hub.hubSide(group, entry)}
-          siblings={siblingsOf(group, entry)}
-          onChanged={() => void hub.reload()}
-          onOpened={() => undefined}
-        />
-      </div>
       <ConfirmAction
         open={deleting}
         onOpenChange={setDeleting}
@@ -205,7 +209,7 @@ function EntryRow({ hub, group, entry, label, onEdit }: { hub: HubEnv; group: Hu
   )
 }
 
-function LendableEntries({ hub }: { hub: HubEnv }) {
+function LendableEntries({ hub, canEditConfig }: { hub: HubEnv; canEditConfig: boolean }) {
   const label = useNodeLabel()
   const [editing, setEditing] = useState<HubEntry | null | undefined>(undefined)
   const groups = hub.reply === null ? [] : entryGroups(hub.reply)
@@ -228,7 +232,10 @@ function LendableEntries({ hub }: { hub: HubEnv }) {
             <span className="text-xs text-muted-foreground">{entryCount(group.entries.length)}</span>
           </Sticky>
           <ul className="flex flex-col divide-y">
-            {group.entries.map((entry) => <EntryRow key={entry.id} hub={hub} group={group} entry={entry} label={label} onEdit={() => setEditing(entry)} />)}
+            {group.entries.map((entry) => {
+              const editConfig = canEditConfig ? () => showOwnSection(entry) : undefined
+              return <EntryRow key={entry.id} hub={hub} group={group} entry={entry} label={label} onEdit={entry.config_backed ? editConfig : () => setEditing(entry)} />
+            })}
           </ul>
         </div>
       ))}
@@ -253,18 +260,13 @@ export function HubEnvPage() {
         title={ENV_TITLE}
         topic="hub-env"
         description={HUB_ENV_DETAIL}
-        actions={
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { void hub.reload(); env.reread() }} title={REFRESH} data-testid="hub-env-refresh">
-            <RefreshCwIcon />
-            <span className="max-sm:sr-only">{REFRESH}</span>
-          </Button>
-        }
+        actions={<RefreshButton refresh={() => { void hub.reload(); env.reread() }} busy={env.busy || env.view.state === "loading"} testId="hub-env-refresh" />}
       />
       {hub.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="hub-env-notice">{hub.notice}</p>}
       {hub.failure && <Notice tone="danger" role="alert" data-testid="hub-env-failed-page">{hub.failure}</Notice>}
       <div className="flex flex-col gap-6">
         <NodeEnvBody env={env} node={SELF_NODE} />
-        <LendableEntries hub={hub} />
+        <LendableEntries hub={hub} canEditConfig={env.canWrite} />
       </div>
     </>
   )

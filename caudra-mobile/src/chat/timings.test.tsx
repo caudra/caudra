@@ -110,16 +110,17 @@ function endedTurn(): ChatSession {
   }
 }
 
-test("a turn's footer says how long it ran, what it cost behind that, and copies the response", async () => {
+test("a turn's footer keeps duration and cost in details and copies the response", async () => {
   await render(
     <TranscriptContext value={fixedTranscript(endedTurn())}>
       <TurnFooter messageId={MESSAGE_ID} />
     </TranscriptContext>
   )
-  expect(screen.getByTestId("turn-usage")).toHaveTextContent(formatElapsed(TOOK_MS))
+  expect(screen.getByTestId("turn-usage")).not.toHaveTextContent(formatElapsed(TOOK_MS), { exact: false })
   await fireEvent.press(screen.getByRole("button", { name: COPY_RESPONSE }))
   expect(setStringAsync).toHaveBeenLastCalledWith("Fixed.")
-  await fireEvent.press(screen.getByRole("button", { name: `${formatElapsed(TOOK_MS)} · ${TURN_DETAILS}` }))
+  await fireEvent.press(screen.getByRole("button", { name: `${TURN_DETAILS} · ${formatElapsed(TOOK_MS)}` }))
+  expect(screen.getByTestId("turn-details")).toHaveTextContent(formatElapsed(TOOK_MS), { exact: false })
   expect(screen.getByText(TURN_LABELS.model)).toBeOnTheScreen()
   expect(screen.getByText("opus")).toBeOnTheScreen()
   expect(screen.getByText(formatCost(COST))).toBeOnTheScreen()

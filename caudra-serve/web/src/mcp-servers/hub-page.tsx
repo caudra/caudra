@@ -1,13 +1,14 @@
 import { useState } from "react"
-import { GlobeIcon, RefreshCwIcon, ServerCogIcon, TerminalIcon } from "lucide-react"
+import { GlobeIcon, LogInIcon, ServerCogIcon, TerminalIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
-import { ManageNodes, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
+import { ManageNodes, ResourceActions, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
 import type { HubRow } from "#web/hub-provider-accounts/manage-nodes"
 import { AddServer, asksSignIn, asksSignInOnMachine, LOADING_MCP, McpNotices, ServerCard, ServerList, useServerEditor, type CardActions } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
@@ -37,7 +38,6 @@ import {
   unresolvedHeaders,
 } from "@/mcp-servers/text"
 
-const REFRESH = "Refresh"
 const SIGN_IN_DETAILS = { signed_out: SIGNED_OUT_DETAIL, refused: REFUSED_DETAIL } as const
 
 /** How the hub lends a server, as pills: how a node signs in, that it is never lent, and the hub's own sign-in,
@@ -56,10 +56,11 @@ function LendingPills({ server, owned }: { server: FleetMcpServer; owned: boolea
 
 /** Which nodes a server is assigned to, and this hub when `hub` uses it, why the hub keeps it to itself, where its
  * sign-in stands, and Manage nodes, which lists this hub first for a server of its own. */
-function Lending({ server, label, signIn, offersSignIn, hub, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; offersSignIn: boolean; hub?: HubRow; onChanged: () => void }) {
+function useLending({ server, label, signIn, offersSignIn, hub, onChanged }: { server: FleetMcpServer | undefined; label: (node: string) => string; signIn: McpSignIn; offersSignIn: boolean; hub?: HubRow; onChanged: () => void }) {
   const [managed, setManaged] = useState(false)
+  if (!server) return {}
   const signing = server.sign_in === "signed_out" || server.sign_in === "refused" ? server.sign_in : null
-  return (
+  const details = (
     <>
       {(server.lendable || hub?.on || server.nodes.length > 0) && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-assigned">{usedBy(hub?.on ?? null, server.nodes.map(label))}</p>}
       {!server.lendable && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-unlendable">{unlendableText(server.unlendable, server.reason)}</p>}
@@ -67,31 +68,36 @@ function Lending({ server, label, signIn, offersSignIn, hub, onChanged }: { serv
       {signing && <p className="mt-1 text-xs text-muted-foreground">{SIGN_IN_DETAILS[signing]}</p>}
       {signing && offersSignIn && server.url_reference && <p className="mt-1 text-xs text-muted-foreground" data-testid="hub-mcp-sign-in-on-machine">{signInOnMachine(server.name)}</p>}
       {server.shared_identity && <div className="mt-1.5"><Notice tone="warning" data-testid="hub-mcp-shared">{SHARED_IDENTITY}</Notice></div>}
-      <div className="mt-2 flex flex-wrap gap-2 empty:hidden">
-        {signing && offersSignIn && !server.url_reference && (
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={signIn.busy} onClick={() => void signIn.start(server.name)} data-testid="hub-mcp-sign-in">
-            {signing === "refused" ? SIGN_IN_AGAIN : SIGN_IN}
-          </Button>
-        )}
-        {(server.lendable || server.nodes.length > 0 || managed || hub?.changeable) && (
-          <ManageNodes
-            resource={{ kind: "mcp", name: server.name, keyless: server.auth === "none" }}
-            name={server.name}
-            lendable={server.lendable}
-            unlendable={server.lendable ? undefined : unlendableText(server.unlendable, server.reason)}
-            sharingWarning={server.auth === "none" ? undefined : SHARED_IDENTITY}
-            hub={hub}
-            onChanged={onChanged}
-            onOpened={() => setManaged(true)}
-          />
-        )}
-      </div>
     </>
   )
+  const actions = (
+    <>
+      {signing && offersSignIn && !server.url_reference && (
+        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={signIn.busy} onClick={() => void signIn.start(server.name)} data-testid="hub-mcp-sign-in">
+          <LogInIcon />{signing === "refused" ? SIGN_IN_AGAIN : SIGN_IN}
+        </Button>
+      )}
+      {(server.lendable || server.nodes.length > 0 || managed || hub?.changeable) && (
+        <ManageNodes
+          resource={{ kind: "mcp", name: server.name, keyless: server.auth === "none" }}
+          name={server.name}
+          lendable={server.lendable}
+          unlendable={server.lendable ? undefined : unlendableText(server.unlendable, server.reason)}
+          sharingWarning={server.auth === "none" ? undefined : SHARED_IDENTITY}
+          hub={hub}
+          onChanged={onChanged}
+          onOpened={() => setManaged(true)}
+        />
+      )}
+    </>
+  )
+  return { details, actions }
 }
 
 /** A server the lending list names but the hub's own list does not hold, such as one read before a change landed. */
 function LentOnlyCard({ server, label, signIn, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; onChanged: () => void }) {
+  const { details, actions } = useLending({ server, label, signIn, offersSignIn: true, onChanged })
+  const header = <><LendingPills server={server} owned={false} /><ResourceActions>{actions}</ResourceActions></>
   const meta = (
     <>
       {server.url && <span className="font-mono break-all">{server.url}</span>}
@@ -99,8 +105,8 @@ function LentOnlyCard({ server, label, signIn, onChanged }: { server: FleetMcpSe
     </>
   )
   return (
-    <ListCard icon={server.transport === "stdio" ? TerminalIcon : GlobeIcon} title={server.name} pills={<LendingPills server={server} owned={false} />} meta={meta} data-testid="hub-mcp-server" data-server={server.name}>
-      <Lending server={server} label={label} signIn={signIn} offersSignIn onChanged={onChanged} />
+    <ListCard icon={server.transport === "stdio" ? TerminalIcon : GlobeIcon} title={server.name} pills={header} meta={meta} data-testid="hub-mcp-server" data-server={server.name}>
+      {details}
     </ListCard>
   )
 }
@@ -123,6 +129,8 @@ const hubRow = (server: McpServer, mcp: NodeMcp): HubRow => ({
 })
 
 function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions }: HubCardProps) {
+  const offersSignIn = !asksSignIn(server, mcp) && !asksSignInOnMachine(server, mcp)
+  const lending = useLending({ server: lent, label, signIn, offersSignIn, hub: hubRow(server, mcp), onChanged })
   return (
     <ServerCard
       {...actions}
@@ -130,13 +138,14 @@ function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions
       mcp={mcp}
       signIn={signIn}
       pills={lent && <LendingPills server={lent} owned />}
+      headerActions={(toggle, login, menu) => <ResourceActions>{toggle}{login}{lending.actions}{menu}</ResourceActions>}
       showSignedIn={lent?.sign_in === undefined ? undefined : lent.sign_in === "signed_in"}
       shownUrl={lent?.url}
       switchText={{ shown: ON_THIS_HUB, label: onThisHubLabel(server.name) }}
       offLabel={lent !== undefined && lent.nodes.length > 0 ? NODES_ONLY : undefined}
       testId="hub-mcp-server"
     >
-      {lent && <Lending server={lent} label={label} signIn={signIn} offersSignIn={!asksSignIn(server, mcp) && !asksSignInOnMachine(server, mcp)} hub={hubRow(server, mcp)} onChanged={onChanged} />}
+      {lending.details}
     </ServerCard>
   )
 }
@@ -166,10 +175,7 @@ export function HubMcpPage() {
         description={HUB_MCP_DETAIL}
         actions={
           <>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={refresh} title={REFRESH} data-testid="hub-mcp-refresh">
-              <RefreshCwIcon />
-              <span className="max-sm:sr-only">{REFRESH}</span>
-            </Button>
+            <RefreshButton refresh={refresh} busy={mcp.busy || view.state === "loading"} testId="hub-mcp-refresh" />
             <AddServer editor={editor} mcp={mcp} />
           </>
         }

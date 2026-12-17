@@ -52,8 +52,8 @@ export const OPEN_COMPARISON = "Open Comparison"
 const CARD_ACTION = "inline-flex items-center gap-1 rounded px-1 hover:bg-accent"
 const DASH = "2 2"
 /** The room, in rem, a `Summary` leaves its row's badges: one label, a label and its count, and each change request. */
-const ONE_LABEL_ROOM = 2.75
-const LABELS_ROOM = 4.5
+const ONE_LABEL_ROOM = 4.5
+const LABELS_ROOM = 6.5
 const REQUEST_ROOM = 2.75
 export const GRAPH_ROW = "flex items-center gap-1.5 pr-2 text-[13px] [--graph-halo:var(--background)] hover:bg-accent hover:[--graph-halo:var(--accent)]"
 /** `GRAPH_ROW`'s `gap-1.5`, in pixels. */

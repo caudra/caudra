@@ -1,4 +1,5 @@
-import { createContext, Fragment, useContext, useEffect, useRef, useState, type PointerEvent } from "react"
+import { createContext, Fragment, useContext, useState } from "react"
+import { HOVER_DELAY_MS, useHover } from "#web/hooks/use-hover"
 
 import { formatElapsed } from "@/chat/clock"
 import { Clock } from "#web/chat/clock-leaf"
@@ -11,9 +12,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popo
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "#web/components/ui/sheet"
 import { usePhoneLayout, useCoarsePointer } from "#web/hooks/use-mobile"
 
-export const HOVER_OPEN_MS = 150
+export const HOVER_OPEN_MS = HOVER_DELAY_MS
 export const HOVER_CLOSE_MS = 200
-const MOUSE = "mouse"
 
 type Props = { decisions?: readonly Decision[] }
 export const CallDecisionContext = createContext<Pick<ToolItem, "key" | "id" | "decisions"> | null>(null)
@@ -66,41 +66,21 @@ function Chip({ chip }: { chip: DecisionChip }) {
 /** A popover a mouse opens by resting on its trigger and closes by leaving both
  * the trigger and the popover, which a click keeps open until dismissed. */
 function useHoverOpen() {
-  const [open, setOpen] = useState(false)
-  const hovering = useRef(false)
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
-  useEffect(() => () => clearTimeout(timer.current), [])
-  const after = (next: boolean, ms: number) => {
-    clearTimeout(timer.current)
-    timer.current = setTimeout(() => setOpen(next), ms)
-  }
-  const hover = {
-    onPointerEnter: (event: PointerEvent) => {
-      if (event.pointerType !== MOUSE) return
-      if (open) clearTimeout(timer.current)
-      else {
-        hovering.current = true
-        after(true, HOVER_OPEN_MS)
-      }
-    },
-    onPointerLeave: (event: PointerEvent) => {
-      if (event.pointerType === MOUSE && hovering.current) after(false, HOVER_CLOSE_MS)
-    },
-  }
+  const [pinned, setPinned] = useState(false)
+  const { hovered, events, cancel } = useHover(HOVER_CLOSE_MS)
   return {
-    open,
-    hover,
-    hovering,
+    open: hovered || pinned,
+    hover: pinned ? undefined : events,
+    hovering: hovered,
     onOpenChange: (next: boolean) => {
-      clearTimeout(timer.current)
-      hovering.current = false
-      setOpen(next)
+      cancel()
+      setPinned(next)
     },
     /** A click on a popover the mouse opened keeps it open rather than closing it. */
     pin: () => {
-      if (!open || !hovering.current) return false
-      clearTimeout(timer.current)
-      hovering.current = false
+      if (!hovered) return false
+      cancel()
+      setPinned(true)
       return true
     },
   }
@@ -130,7 +110,7 @@ function DecisionButton({ decisions, warnings }: { decisions: readonly Decision[
           align="end"
           aria-label={DECISIONS_TITLE}
           className="w-96 max-w-[calc(100vw-2rem)] overflow-y-auto"
-          onOpenAutoFocus={event => { if (hover.hovering.current) event.preventDefault() }}
+          onOpenAutoFocus={event => { if (hover.hovering) event.preventDefault() }}
           {...hover.hover}
         >
           {details}

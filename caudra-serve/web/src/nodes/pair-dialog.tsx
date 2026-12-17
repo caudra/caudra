@@ -102,7 +102,7 @@ export function PairDialog() {
   return (
     <Dialog open={pairing !== null} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button data-testid="pair-node">
+        <Button size="sm" data-testid="pair-node">
           <LinkIcon />
           Pair a node
         </Button>

@@ -1,9 +1,10 @@
 import { useState } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
-import { ChevronDownIcon, RefreshCwIcon, XIcon } from "lucide-react"
+import { ChevronDownIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -76,7 +77,6 @@ import {
   RANGE,
   RANGE_LABELS,
   RANGE_NAMES,
-  REFRESH,
   removeFilter,
   SPLIT_BY,
   SPLIT_LABELS,
@@ -307,10 +307,7 @@ function Toolbar({ search, change, aggregate, data, busy, stale, refresh, source
         )}
         <div className="ml-auto flex items-center gap-2">
           {stale && <span role="status" className="text-xs text-muted-foreground" data-testid="usage-updating">{UPDATING}</span>}
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={refresh} data-testid="usage-refresh">
-            <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
-            {REFRESH}
-          </Button>
+          <RefreshButton busy={busy} refresh={refresh} testId="usage-refresh" />
         </div>
       </div>
       {chips.length > 0 && (

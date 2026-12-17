@@ -267,7 +267,7 @@ test("a paired node's menu offers its actions", async () => {
   const container = mountList(store)
   await act(() => store.getState().refreshNodes())
 
-  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "copy-node-id", "rename-node", "remove-node", "revoke-node"])
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "customize-machine", "copy-node-id", "rename-node", "remove-node", "revoke-node"])
 })
 
 /** What the page copies, through a clipboard that keeps it. */
@@ -299,7 +299,7 @@ test("the hub's menu and its overview copy the id the server names, never self",
   store.setState({ info: { ...INFO, name: HUB_HOST, node_id: HUB_NODE_ID } })
   const container = mountList(store)
 
-  expect(await menuOf(container.querySelector<HTMLElement>(HUB_CARD)!)).toEqual([undefined, "copy-hub-id", "rename-hub"])
+  expect(await menuOf(container.querySelector<HTMLElement>(HUB_CARD)!)).toEqual([undefined, "customize-machine", "copy-hub-id", "rename-hub"])
   await click(document.querySelector('[data-testid="copy-hub-id"]'))
   mount(store, <HubOverview />)
   const details = document.querySelector<HTMLElement>('[data-testid="hub-details"]')!
@@ -329,7 +329,7 @@ test("the processes of the hub's own machine fold into the hub's card, whose det
   expect(card.querySelector('[data-testid="hub-processes"]')?.textContent).toBe(" · 2 processes · 3 sessions, 1 offline")
   expect([...card.querySelectorAll('[data-testid="hub-route"]')].map((pill) => pill.textContent)).toEqual(["Unix socket"])
   expect(card.textContent).not.toContain(ROUTE_PATHS.local)
-  expect(await menuOf(card)).toEqual([undefined, "rename-hub"])
+  expect(await menuOf(card)).toEqual([undefined, "customize-machine", "rename-hub"])
   await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })))
 
   mount(store, <HubOverview />)
@@ -362,7 +362,7 @@ test("renaming the hub saves the trimmed name, and its host name comes back on r
   const card = () => container.querySelector<HTMLElement>(HUB_CARD)!
   const label = () => card().querySelector('[data-testid="hub-label"]')?.textContent
 
-  expect(await menuOf(card())).toEqual([undefined, "rename-hub"])
+  expect(await menuOf(card())).toEqual([undefined, "customize-machine", "rename-hub"])
   await click(document.querySelector('[data-testid="rename-hub"]'))
   const input = card().querySelector("input")!
   await act(async () => {
@@ -377,7 +377,7 @@ test("renaming the hub saves the trimmed name, and its host name comes back on r
   expect(card().textContent).toContain(HUB_HOST)
   expect(card().querySelector("form")).toBeNull()
 
-  expect(await menuOf(card())).toEqual([undefined, "rename-hub", "reset-hub-name"])
+  expect(await menuOf(card())).toEqual([undefined, "customize-machine", "rename-hub", "reset-hub-name"])
   await click(document.querySelector('[data-testid="reset-hub-name"]'))
   await act(async () => undefined)
 
@@ -470,7 +470,7 @@ test("revoking a node asks first, then lists it revoked without actions", async 
 
   expect(hub.asked).toContainEqual({ method: "DELETE", path: nodePath(REMOTE.id) })
   expect(cardOf(container, REMOTE).textContent).toContain(REVOKED)
-  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "copy-node-id"])
+  expect(await menuOf(cardOf(container, REMOTE))).toEqual([undefined, "customize-machine", "copy-node-id"])
 })
 
 test("removing a node asks first, then lists it no more", async () => {

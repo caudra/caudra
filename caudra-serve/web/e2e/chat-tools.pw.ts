@@ -456,7 +456,10 @@ test("calls inside calls are rows on a rail, never boxes", async ({ page }, info
   const first = nested.first().locator(".tool-toggle")
   const height = (await first.boundingBox())!.height
   if (touch) expect(height).toBeGreaterThanOrEqual(MIN_TOUCH_PX)
-  else expect(height).toBeLessThanOrEqual(MAX_NESTED_ROW_PX)
+  else {
+    const headers = nested.locator(":scope > .tool-header")
+    for (const header of await headers.all()) expect((await header.boundingBox())!.height).toBeLessThanOrEqual(MAX_NESTED_ROW_PX)
+  }
   await first.focus()
   await expect(first).toHaveAttribute("aria-expanded", "false")
   await page.keyboard.press("Enter")

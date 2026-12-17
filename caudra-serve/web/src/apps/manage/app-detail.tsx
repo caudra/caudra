@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from "react"
 import { Link, useNavigate } from "@tanstack/react-router"
-import { ArrowLeftIcon, ExternalLinkIcon, MessageSquarePlusIcon, Trash2Icon } from "lucide-react"
+import { AppWindowIcon, ArrowLeftIcon, ExternalLinkIcon, MessageSquarePlusIcon, Trash2Icon } from "lucide-react"
 import { toast } from "sonner"
 
 import { RevisionChanged, type AppBinding, type AppDetail, type RunStatus } from "@/apps/api"
@@ -148,24 +148,7 @@ function Actions({ detail, uninstall }: { detail: AppDetail; uninstall: (revisio
     leave()
   }
   return (
-    <div className="flex flex-wrap gap-2" data-testid="app-actions">
-      {detail.ui && (
-        <>
-          <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => openTab(detail.name)} data-testid="app-open">
-            {OPEN_UI}
-          </Button>
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
-            <a href={appPageHref(detail.name)} target="_blank" rel="noopener noreferrer">
-              <ExternalLinkIcon aria-hidden />
-              {OPEN_IN_BROWSER_TAB}
-            </a>
-          </Button>
-        </>
-      )}
-      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={edit} data-testid="app-edit">
-        <MessageSquarePlusIcon aria-hidden />
-        {EDIT_IN_SESSION}
-      </Button>
+    <div className="flex flex-wrap items-center justify-end gap-2" data-testid="app-actions">
       <ConfirmAction
         title={uninstallTitle(detail.name)}
         detail={UNINSTALL_DETAIL}
@@ -180,6 +163,23 @@ function Actions({ detail, uninstall }: { detail: AppDetail; uninstall: (revisio
           {UNINSTALL}
         </Button>
       </ConfirmAction>
+      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={edit} data-testid="app-edit">
+        <MessageSquarePlusIcon aria-hidden />
+        {EDIT_IN_SESSION}
+      </Button>
+      {detail.ui && (
+        <>
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
+            <a href={appPageHref(detail.name)} target="_blank" rel="noopener noreferrer">
+              <ExternalLinkIcon aria-hidden />
+              {OPEN_IN_BROWSER_TAB}
+            </a>
+          </Button>
+          <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => openTab(detail.name)} data-testid="app-open">
+            <AppWindowIcon />{OPEN_UI}
+          </Button>
+        </>
+      )}
     </div>
   )
 }
@@ -208,14 +208,13 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
     })
   return (
     <>
-      <PageHeader title={detail.name} topic="apps-page" description={detail.description} />
+      <PageHeader title={detail.name} topic="apps-page" description={detail.description} actions={<Actions detail={detail} uninstall={uninstall} />} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <HealthPill health={detail.health} reasons={detail.reasons} />
         <span>
           Revision <code title={detail.revision}>{shortDigest(detail.revision)}</code>, active since <When at={detail.activated_at} />
         </span>
       </div>
-      <Actions detail={detail} uninstall={uninstall} />
       <Tabs value={address.tab ?? "overview"} onValueChange={(tab) => setAddress({ tab: tab === "overview" ? undefined : (tab as AppTab) })}>
         <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
           {APP_TABS.map((tab) => (

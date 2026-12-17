@@ -6,6 +6,7 @@ import { ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 import { Button } from "#web/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { useTouchTargets } from "#web/hooks/use-mobile"
+import { useHover } from "#web/hooks/use-hover"
 import type { ChangeRow, Status } from "./model"
 import type { GitRunner } from "./use-git"
 
@@ -45,6 +46,8 @@ const STATUS_TONE: Record<Status, string> = {
  * shows them renders again. */
 export function Action({ label, reason, detail, children, className, disabled, ...props }: { label: string; reason?: string | null; detail?: string | null } & ComponentProps<"button">) {
   const [armed, setArmed] = useState<Armed | null>(null)
+  const hover = useHover()
+  if (!armed && hover.hovered) setArmed("pointer")
   const pressed = useRef(false)
   const wrapper = useRef<HTMLSpanElement>(null)
   const button = useRef<HTMLButtonElement>(null)
@@ -53,14 +56,14 @@ export function Action({ label, reason, detail, children, className, disabled, .
     if (armed === "button") button.current?.focus()
   }, [armed])
   const trigger = <span ref={wrapper} className="inline-flex" tabIndex={reason ? 0 : undefined}
-    onPointerEnter={armed ? undefined : event => { if (event.pointerType !== "touch") flushSync(() => setArmed("pointer")) }}
-    onPointerDown={armed ? undefined : () => { pressed.current = true }}
+    {...(!armed && hover.events)}
+    onPointerDown={armed ? undefined : () => { hover.cancel(); pressed.current = true }}
     onBlur={armed ? undefined : () => { pressed.current = false }}
     onFocus={armed ? undefined : event => { if (!pressed.current) flushSync(() => setArmed(event.target === event.currentTarget ? "wrapper" : "button")) }}>
     <Button ref={button} variant="ghost" size="icon-xs" aria-label={label} disabled={disabled || !!reason} className={cn("rounded-sm", className)} {...props}>{children}</Button>
   </span>
   if (!armed) return trigger
-  return <Tooltip defaultOpen>
+  return <Tooltip defaultOpen disableHoverableContent onOpenChange={open => { if (!open) hover.cancel() }}>
     <TooltipTrigger asChild>{trigger}</TooltipTrigger>
     <TooltipContent>{reason ?? (detail ? <>{label}<br /><span className="opacity-70">{detail}</span></> : label)}</TooltipContent>
   </Tooltip>

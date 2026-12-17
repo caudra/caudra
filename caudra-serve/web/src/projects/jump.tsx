@@ -39,7 +39,6 @@ export function useJump(): (jump: Jump) => void {
   }
 }
 
-/** What a pick also does where the project tree is shown, as closing what holds it. */
 export const PickedContext = createContext<() => void>(() => undefined)
 
 /** A name that shows what it names, after `onJump`, which closes what holds it. */

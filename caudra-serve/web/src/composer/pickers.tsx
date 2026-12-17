@@ -1,12 +1,21 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
-import { ChevronDownIcon, SlidersHorizontalIcon, StarIcon } from "lucide-react"
-import { useState } from "react"
+import {
+  ChevronDownIcon,
+  ClipboardListIcon,
+  HammerIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  StarIcon,
+  WorkflowIcon,
+  type LucideIcon
+} from "lucide-react"
+import { useId, useState } from "react"
 import { toast } from "sonner"
 import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
-import { MODEL_OPTION } from "@/acp/wire"
-import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
+import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import { choiceName, CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -25,6 +34,20 @@ import { modelsOf, sessionNode, useApp } from "@/store"
 export const omittedNote = (count: number, groups: boolean) =>
   `… ${count} more ${groups ? "groups " : ""}not shown in the browser`
 export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
+export const SESSION_OPTIONS = "Session options"
+const RAISING_OPTIONS: ReadonlySet<string> = new Set([MODE_OPTION, PERMISSIONS_OPTION])
+
+type Choice = { value: string; name: string; description?: string | null }
+
+function choicesOf(option: SelectOption): Choice[] {
+  return option.options.flatMap((entry) => ("group" in entry ? entry.options : [entry]))
+}
+
+export function raisedOption(option: SelectOption, value = option.currentValue): string | undefined {
+  if (!RAISING_OPTIONS.has(option.id)) return undefined
+  const first = choicesOf(option)[0]
+  return first !== undefined && first.value !== value ? option.id : undefined
+}
 
 function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) {
   const count = omittedCount(meta)
@@ -43,8 +66,38 @@ interface PickerProps {
   ready: boolean
 }
 
+function modeIcon(value: string): LucideIcon {
+  if (value === "build") return HammerIcon
+  if (value === "plan") return ClipboardListIcon
+  return WorkflowIcon
+}
+
+function optionIcon(option: SelectOption, value: string): LucideIcon | undefined {
+  if (option.id === MODE_OPTION) return modeIcon(value)
+  if (option.id === PERMISSIONS_OPTION) return raisedOption(option, value) ? ShieldAlertIcon : ShieldCheckIcon
+  return undefined
+}
+
+export function pickerTip(option: SelectOption): string {
+  const chosen = choicesOf(option).find((choice) => choice.value === option.currentValue)
+  if (!chosen) return option.name
+  const named = `${option.name}: ${chosen.name}`
+  return chosen.description ? `${named}\n${chosen.description}` : named
+}
+
 function Picker({ sessionId, option, ready }: PickerProps) {
   const setOption = useApp((state) => state.setOption)
+  const raised = raisedOption(option)
+  const Icon = optionIcon(option, option.currentValue)
+  const item = (choice: Choice) => {
+    const ChoiceIcon = optionIcon(option, choice.value)
+    return (
+      <SelectItem key={choice.value} value={choice.value}>
+        {ChoiceIcon && <ChoiceIcon aria-hidden />}
+        {choice.name}
+      </SelectItem>
+    )
+  }
   return (
     <Select
       value={option.currentValue}
@@ -54,26 +107,22 @@ function Picker({ sessionId, option, ready }: PickerProps) {
       <SelectTrigger
         className="composer-picker"
         aria-label={option.name}
+        title={pickerTip(option)}
+        data-raised={raised}
+        data-shortens={Icon && raised !== PERMISSIONS_OPTION ? "" : undefined}
         data-testid={`picker-${option.id}`}
       >
-        <SelectValue />
+        {Icon && <Icon aria-hidden />}
+        <SelectValue>{Icon ? choiceName(option) : undefined}</SelectValue>
       </SelectTrigger>
       <SelectContent>
         {option.options.map((entry) =>
           "group" in entry ? (
             <SelectGroup key={entry.group}>
-              {entry.options.map((choice) => (
-                <SelectItem key={choice.value} value={choice.value}>
-                  {choice.name}
-                </SelectItem>
-              ))}
+              {entry.options.map(item)}
               <Omitted meta={entry._meta} />
             </SelectGroup>
-          ) : (
-            <SelectItem key={entry.value} value={entry.value}>
-              {entry.name}
-            </SelectItem>
-          )
+          ) : item(entry)
         )}
         {omittedCount(option._meta) !== null && (
           <SelectGroup>
@@ -113,6 +162,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
           className="composer-picker"
           disabled={!ready}
           aria-label="Model"
+          title={current?.name ?? option.currentValue}
           data-testid="picker-model"
         >
           <span className="truncate">{current?.name ?? option.currentValue}</span>
@@ -201,36 +251,15 @@ export function Pickers({
   omitted: number | null
   ready: boolean
 }) {
+  const note = useId()
   return (
-    <div className="min-w-0 flex-1">
-      <div className="composer-wide-settings">
-        <Options sessionId={sessionId} options={options} ready={ready} />
-      </div>
-      <Dialog>
-        <DialogTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            className="composer-compact-settings h-8 pointer-coarse:h-11"
-            aria-label="Session settings"
-          >
-            <SlidersHorizontalIcon />
-            <span className="composer-settings-label">Settings</span>
-          </Button>
-        </DialogTrigger>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Session settings</DialogTitle>
-            <DialogDescription>{SETTINGS_NOTE}</DialogDescription>
-          </DialogHeader>
-          <DialogBody className="flex flex-col gap-3">
-            <Options sessionId={sessionId} options={options} ready={ready} />
-          </DialogBody>
-        </DialogContent>
-      </Dialog>
+    <div className="composer-pickers" role="group" aria-label={SESSION_OPTIONS} aria-describedby={note}>
+      <p id={note} className="sr-only">{SETTINGS_NOTE}</p>
+      <Options sessionId={sessionId} options={options} ready={ready} />
       {omitted !== null && (
-        <span className="text-xs text-muted-foreground" data-testid="settings-omitted">
-          {omittedSettingsNote(omitted)}
+        <span className="composer-omitted" title={omittedSettingsNote(omitted)} data-testid="settings-omitted">
+          <span aria-hidden>+{omitted}</span>
+          <span className="sr-only">{omittedSettingsNote(omitted)}</span>
         </span>
       )}
     </div>

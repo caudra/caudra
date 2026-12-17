@@ -5,13 +5,14 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
 import { MESSAGING } from "#web/messaging/search"
-import { APPEARANCE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
+import { destinations, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
 import { setTheme, THEME_KEY, useAppliedTheme } from "#web/components/theme"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
+import { MANAGE, PREFERENCES } from "#web/fleet/navigation"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { until } from "#web/test/owner-agent"
 import { toastsFromNow } from "#web/test/toasts"
@@ -128,10 +129,19 @@ async function select(item: HTMLElement) {
   })
 }
 
-/** Opens the settings menu, then its Appearance submenu. */
-async function openAppearance() {
+async function openPreferences() {
   await openMenu()
-  await select(menuItem(APPEARANCE))
+  await select(menuItem(PREFERENCES))
+  await settle()
+}
+
+const choice = (name: string) => [...document.querySelectorAll<HTMLElement>('[role="radio"]')].find((item) => item.textContent === name)!
+const click = (button: HTMLElement) => act(async () => button.click())
+
+async function manage(name: string) {
+  await select(menuItem(MANAGE))
+  await settle()
+  await click([...sheet(MANAGE)!.querySelectorAll("button")].find((button) => button.textContent === name)!)
 }
 
 const sheet = (title: string) =>
@@ -168,28 +178,26 @@ test.each(["online", "unreachable"] as const)(
 
 test("picking a theme saves it and shows the page in it", async () => {
   await mount("online")
-  await openAppearance()
-  expect(menuItem("System").getAttribute("aria-checked")).toBe("true")
+  await openPreferences()
+  expect(choice("System").getAttribute("aria-checked")).toBe("true")
 
-  await select(menuItem(DARK))
+  await click(choice(DARK))
 
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
   expect(document.documentElement.classList.contains(DARK_CLASS)).toBe(true)
-  await openAppearance()
-  expect(menuItem(DARK).getAttribute("aria-checked")).toBe("true")
+  expect(choice(DARK).getAttribute("aria-checked")).toBe("true")
 })
 
 test("picking effects saves them, and Full keeps blurs and animations on a browser without a GPU", async () => {
   await mount("online")
-  await openAppearance()
-  expect(menuItem("Auto").getAttribute("aria-checked")).toBe("true")
+  await openPreferences()
+  expect(choice("Auto").getAttribute("aria-checked")).toBe("true")
 
-  await select(menuItem("Reduced"))
+  await click(choice("Reduced"))
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("reduced")
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(true)
 
-  await openAppearance()
-  await select(menuItem("Full"))
+  await click(choice("Full"))
   expect(localStorage.getItem(EFFECTS_KEY)).toBe("full")
   expect(document.documentElement.hasAttribute(REDUCED_EFFECTS)).toBe(false)
 })
@@ -204,7 +212,8 @@ test.each([
   const router = await mount("online", null, NO_TOKENS)
   await openMenu()
 
-  await select(menuItem(title))
+  if (title === APPS || title === MESSAGING) await select(menuItem(title))
+  else await manage(title)
   await settle()
 
   expect(router.latestLocation.pathname).toBe(path)
@@ -215,7 +224,8 @@ test.each([PROVIDER_ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which retu
   await mount("online", null, NO_TOKENS)
   await openMenu()
 
-  await select(menuItem(title))
+  if (title === INBOX) await select(menuItem(title))
+  else await manage(title)
   if (title === PROVIDER_ACCOUNTS) await act(async () => { await import("#web/provider-accounts/panel") })
   await settle()
 
@@ -225,7 +235,7 @@ test.each([PROVIDER_ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which retu
   await act(async () => [...opened!.querySelectorAll("button")].find((button) => button.textContent === CLOSE)!.click())
   await settle()
   expect(sheet(title)?.textContent).toBeUndefined()
-  expect(document.activeElement).toBe(trigger())
+  expect(document.activeElement === trigger()).toBe(true)
 })
 
 test.each([
@@ -235,41 +245,71 @@ test.each([
 ])("a hub that %s offers Webhooks: %p", async (_, offered, listing) => {
   await mount("online", null, listing)
   await openMenu()
+  await select(menuItem(MANAGE))
 
   expect(document.querySelector('[data-testid="open-webhooks"]') !== null).toBe(offered)
 })
 
-test("the menu leads with where to go, then Appearance, which names the current theme", async () => {
+test("the launcher separates workspace destinations, browser preferences and management", async () => {
   await mount("online", null, NO_TOKENS)
   await openMenu()
-
-  const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] > [role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 12)).toEqual([DEVICES, `${INBOX}…`, MESSAGING, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, `${PROVIDER_ACCOUNTS}…`, `${WEBHOOKS}…`, `${APPEARANCE}System`])
-  expect(document.querySelector('[role="menuitemradio"]')).toBeNull()
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.textContent)
+  expect(items.slice(0, 5)).toEqual([`${INBOX}…`, MESSAGING, APPS, `${PREFERENCES}This browser`, `${MANAGE}Hub & nodes`])
+  expect(menuItem(DEVICES)).toBeUndefined()
 })
 
-test("a server out of reach greys out Devices, Nodes and Restart server, in the menu and the palette", async () => {
+test("Manage finds hub resources by alias and opens the match from the keyboard", async () => {
+  const router = await mount("online")
+  await openMenu()
+  await select(menuItem(MANAGE))
+  const input = sheet(MANAGE)!.querySelector("input")!
+  const move = (key: string) => document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key }))
+  input.focus()
+  move("ArrowDown")
+  const first = document.activeElement
+  expect(first?.tagName).toBe("BUTTON")
+  move("ArrowDown")
+  expect(document.activeElement).not.toBe(first)
+  move("ArrowUp")
+  move("ArrowUp")
+  expect(document.activeElement).toBe(input)
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "hub environment")
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  expect(sheet(MANAGE)?.textContent).not.toContain(DEVICES)
+  await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })) })
+  expect(router.latestLocation.pathname).toBe("/hub/env")
+})
+
+test("offline disables remote actions but preferences still apply locally", async () => {
   await mount("unreachable")
   await openMenu()
-
-  expect([DEVICES, NODES, SERVER_SETTINGS, INTEGRATIONS, APPS, CONNECT_INTERFACE, NOTIFICATIONS, INBOX, MESSAGING, RESTART_SERVER].map((name) => menuItem(name).hasAttribute("data-disabled"))).toEqual([true, true, true, true, true, true, true, true, true, true])
+  for (const name of [MANAGE, APPS, INBOX, MESSAGING]) expect(menuItem(name).hasAttribute("data-disabled")).toBe(true)
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
+  await select(menuItem(PREFERENCES))
+  expect(sheet(PREFERENCES)?.textContent).toContain("immediately in this browser")
+  expect(document.querySelector<HTMLButtonElement>('[data-testid="open-push"]')!.disabled).toBe(true)
+  await click(choice(DARK))
+  expect(localStorage.getItem(THEME_KEY)).toBe("dark")
 })
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
   const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
-  const labels = (online: boolean, webhooks = false) => settingsActions(shell, online, webhooks).map((action) => action.label)
+  const actions = (online: boolean, webhooks = false) => settingsActions(shell, online, destinations(shell, webhooks, mock()), mock())
+  const labels = (online: boolean, webhooks = false) => actions(online, webhooks).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
-  const run = (label: string) => settingsActions(shell, false, false).find((action) => action.label === label)!.run()
+  const run = (label: string) => actions(false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page])
-  expect(labels(true, true)).toEqual(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, "Open Webhooks", RESTART_SERVER, ...page])
-  expect(labels(false, true)).toEqual(page)
-  settingsActions(shell, true, false).find((action) => action.label === "Open Nodes")!.run()
-  settingsActions(shell, true, false).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()
+  expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page]))
+  expect(labels(true)).not.toContain("Open Webhooks")
+  expect(labels(true, true)).toContain("Open Webhooks")
+  expect(labels(false, true)).toEqual(["Open Preferences", ...page])
+  actions(true).find((action) => action.label === "Open Nodes")!.run()
+  actions(true).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()
   expect(shell.openSettings).toHaveBeenCalledTimes(1)
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
-  settingsActions(shell, true, false).find((action) => action.label === RESTART_SERVER)!.run()
+  actions(true).find((action) => action.label === RESTART_SERVER)!.run()
   expect(shell.askRestart).toHaveBeenCalledTimes(1)
   run("Theme: Dark")
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
@@ -290,7 +330,7 @@ test.each([
   await mount("online", null, null, fetch)
   await openMenu()
 
-  await select(menuItem(RESTART_SERVER))
+  await manage(RESTART_SERVER)
   await settle()
   expect(restarts).toEqual([])
   const toasts = toastsFromNow()

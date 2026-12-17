@@ -7,7 +7,9 @@ Each machine's tabs in the web UI edit the same files as its TUI. See [Nodes](/d
 
 ## Node settings
 
-`Settings` edits the same keys in the machine's global `caudra.toml` as [`/settings`](/docs/configuration/). Choose one section at a time on the left, or from the menu on narrow screens. If the machine cannot show settings, a notice replaces the form.
+Open `Settings` > `Manage` > `Server settings` for the server, or a linked node's `Settings` tab for that machine. Both edit the same keys in the machine's global `caudra.toml` as [`/settings`](/docs/configuration/) in its TUI.
+
+Choose one section at a time on the left, or from the menu on narrow screens. If the machine cannot show settings, a notice replaces the form.
 
 | On the page | What it shows or changes |
 | --- | --- |
@@ -15,7 +17,7 @@ Each machine's tabs in the web UI edit the same files as its TUI. See [Nodes](/d
 | Key | Name, spelling in the file, default, and control for its type. The arrow resets the key to its default. |
 | Badge | Source of the current value: `Default`, `Global`, `Environment`, or `Command line`. Point at the badge for details. |
 | Icon | The change needs a new session or a restart. |
-| `Project` | Select a project to see values from its `.caudra/caudra.toml` under each key they override. `Global only` marks keys the project cannot set. |
+| `Compare project overrides` | Select a project to see read-only values from its `.caudra/caudra.toml` under each key they override. `Global only` marks keys the project cannot set. |
 | `Web search` | Backends and keys, as on the TUI `Web` tab. Secrets never reach the browser. The form shows `{env:NAME}`, `{file:PATH}`, or `Set`. `Replace` accepts a value or reference. `Clear` removes it. |
 
 Edits always change the global file, even with a project selected. Each key reports any environment variable or command-line override. If a variable has an invalid value, the running process ignores it and the form says so.

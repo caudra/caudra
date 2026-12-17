@@ -48,7 +48,7 @@ import {
   TUI_CHILD_SEARCHES,
   TUI_PARENT_REPLY,
 } from "./model"
-import { CALL_STEP, cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
+import { CALL_STEP, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import {
   BACK_TO_MAIN,
@@ -57,7 +57,6 @@ import {
   CHILD_STATES,
   CLOSE_CONVERSATION,
   DOCK_REASONS,
-  ENDINGS,
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
   OPEN_CONVERSATION,
@@ -311,9 +310,8 @@ test("two children stream into their cards and conversations, take guidance and 
   await modelReached(CHILD_B_WAIT)
   for (const card of [first, second]) {
     await expect(card).toHaveAttribute("data-state", "working")
-    const details = await cardDetails(card)
-    await expect(details.locator(CALL_STEP)).toHaveCount(1)
-    await expect(details.getByTestId("delegation-step").last()).toHaveAttribute("data-now", "true")
+    await expect(card.locator(CALL_STEP)).toHaveCount(1)
+    await expect(card.getByTestId("delegation-step").last()).toHaveAttribute("data-now", "true")
     await expect(card.getByTestId("clock")).toBeVisible()
     await expect(card).not.toHaveAttribute("data-nested")
     await expect(card).toHaveCSS("border-top-width", "1px")
@@ -329,11 +327,28 @@ test("two children stream into their cards and conversations, take guidance and 
   await expect(view).not.toContainText(CHILD_B_STARTED)
   await shoot(page, info, CHILD_SHOTS, phone ? "08-phone-sheet" : "06-split")
   if (!phone) {
+    const handle = page.getByRole("separator", { name: "Resize side conversation" })
+    const position = (await handle.boundingBox())!
+    const width = () => view.evaluate(element => element.clientWidth)
+    const before = await width()
+    const y = position.y + position.height / 2
+    await page.mouse.move(position.x + position.width / 2, y)
+    await page.mouse.down()
+    await page.mouse.move(position.x - 100, y, { steps: 6 })
+    await page.mouse.up()
+    await expect.poll(width).toBeGreaterThan(before + 60)
+    const resized = await width()
+    await closeConversation(view)
+    view = await openConversation(first)
+    await expect.poll(width).toBeCloseTo(resized, -1)
     const sessionMenu = page.getByRole("button", { name: SESSION_MENU, exact: true }).filter({ visible: true })
     await expect(view.getByRole("button", { name: SESSION_MENU, exact: true })).toHaveCount(0)
     await expect(sessionMenu).toHaveCount(1)
+    const pending = view.getByRole("textbox", { name: GUIDE_FIELD, exact: true })
+    await pending.fill(CHILD_GUIDE)
     await page.setViewportSize(IN_PLACE_VIEWPORT)
     await expect(view).toHaveAttribute("data-mode", "inplace")
+    await expect(pending).toHaveValue(CHILD_GUIDE)
     await expect(view.getByTestId("back-to-main")).toHaveText(BACK_TO_MAIN)
     await expect(sessionMenu).toHaveCount(1)
     await expect(view.getByRole("button", { name: SESSION_MENU, exact: true })).toBeInViewport({ ratio: 1 })
@@ -389,17 +404,18 @@ test("two children stream into their cards and conversations, take guidance and 
   await shoot(page, info, CHILD_SHOTS, "14-card-guidance-queued", first)
   await request.post(`${runtime.modelOrigin}/release`)
   await expect(first).toHaveAttribute("data-state", "completed")
+  await expect(first.getByRole("tabpanel", { name: "Results" })).toContainText(CHILD_GUIDED_REPLY)
   view = await openConversation(first)
   await expect(view).toContainText(CHILD_GUIDED_REPLY)
   await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.completed)
   await closeConversation(view)
   await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
   await shoot(page, info, CHILD_SHOTS, "02-finished")
-  const ending = (await cardDetails(first)).getByTestId("delegation-ending")
-  await ending.getByText(ENDINGS.result, { exact: true }).click()
-  await expect(ending).toContainText(CHILD_GUIDED_REPLY)
+  await expect(first.getByTestId("delegation-ending")).toContainText(CHILD_GUIDED_REPLY)
   await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
-  expect(await page.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
+  await first.getByRole("tab", { name: "Activity" }).click()
+  await expect(first.locator(CALL_STEP).first()).toBeVisible()
+  expect(await first.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(errors).toEqual([])
 })
@@ -509,7 +525,12 @@ test("children a batch started show inside the batch after its prompt, and its s
   const batch = page.locator('[data-testid="tool-card"][data-tool="batch"]')
   const rowKeys = () => page.locator("[data-row-key]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-row-key")!))
   const inBatch = async () => {
-    for (const label of [BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL]) await expect(batch.getByTestId("delegation-card").filter({ hasText: label })).toHaveCount(1)
+    for (const label of [BATCH_CHILD_A_LABEL, BATCH_CHILD_B_LABEL]) {
+      const child = batch.getByTestId("delegation-card").filter({ hasText: label })
+      await expect(child).toHaveAttribute("data-nested", "true")
+      await expect(child.getByRole("button", { name: OPEN_CONVERSATION, exact: true })).toHaveText(label)
+      if (label === BATCH_CHILD_B_LABEL) await expect(child.getByRole("tabpanel", { name: "Results" })).toContainText(BATCH_CHILD_B_DONE)
+    }
     await expect(page.locator('[data-row-key^="tool:"]')).toHaveCount(1)
     await expect(page.locator('[data-row-key^="subagent:"]')).toHaveCount(0)
     const keys = await rowKeys()
@@ -563,12 +584,11 @@ test("a page joining a terminal's session sees its running child's batch, decisi
     await writeFile(join(root, next.marker), "")
     await expect(tail).toContainText(next.line)
   }
-  /** What the card's Details and the child's conversation show while it runs, `shot` the name its picture is saved under. With `printed`, its command still runs and has printed that many lines after its first; without, it is replying. */
   const seesRunningChild = async (shot: string, printed?: number) => {
     const phase = printed === undefined ? "reply" : "command"
     await expect(card).toHaveAttribute("data-state", "working")
     await expect(page.getByTestId("subagent")).toHaveCount(0)
-    const steps = (await cardDetails(card)).locator(":scope .delegation-steps[data-depth='0'] > [data-testid='delegation-step']")
+    const steps = card.locator(":scope .delegation-steps[data-depth='0'] > [data-testid='delegation-step']")
     await expect(steps.and(page.locator("[data-phase='thought']"))).toContainText(PHASE_WORDS.thought.done)
     await expect(steps.locator(":scope > ol[data-calls] > [data-testid='delegation-step']")).toHaveCount(TUI_CHILD_SEARCHES)
     const replies = steps.and(page.locator("[data-phase='reply']"))
@@ -579,6 +599,18 @@ test("a page joining a terminal's session sees its running child's batch, decisi
     } else {
       await expect(replies).toHaveText([PHASE_WORDS.reply.done, PHASE_WORDS.reply.now])
       await expect(steps.last()).toHaveAttribute("data-now", "true")
+    }
+    if (printed === 0) {
+      await shoot(page, info, TUI_CHILD_SHOTS, "00-activity", card)
+      const activity = card.getByRole("tab", { name: "Activity" })
+      const brief = card.getByRole("tab", { name: "Brief" })
+      await activity.press("ArrowRight")
+      await expect(brief).toBeFocused()
+      await expect(card.getByRole("tabpanel", { name: "Brief" })).toBeVisible()
+      await expect(steps).toHaveCount(0)
+      await brief.press("Home")
+      await expect(activity).toBeFocused()
+      await expect(steps.last()).toBeVisible()
     }
     const view = await openConversation(card)
     const batch = view.locator('[data-testid="tool-card"][data-tool="batch"]')

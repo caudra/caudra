@@ -11,6 +11,7 @@ import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, Dial
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
 import { DialogHelpTitle } from "#web/docs/help-button"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { changeable, matching, switchesOf, useManageNodes, type HubOutcome, type HubSide, type ManageStep, type NodeRow, type Plan, type Sibling } from "@/headless/use-hub-assignments"
 import { useLentOffer, type LentUse } from "@/headless/use-lent-offer"
 import type { HubResource, NodeOutcome } from "@/hub-provider-accounts/api"
@@ -57,6 +58,7 @@ export const THIS_HUB = "This hub"
 export const movedNodes = (labels: readonly string[]) => `Changed since you opened this: ${labels.join(", ")}.`
 const STEPS: ManageStep[] = ["targets", "review", "results"]
 const SHEET = "sm:max-w-lg max-sm:h-[calc(100dvh-2rem)]"
+export const INLINE_MARK = "mr-1.5 inline-block align-[-0.125em]"
 
 function nodes(count: number) {
   return count === 1 ? "1 node" : `${count} nodes`
@@ -205,7 +207,7 @@ function HubTarget({ flow, hub, id }: { flow: Flow; hub: HubRow; id: string }) {
     <div className="flex items-start gap-3 border-b pb-2.5" data-testid="manage-nodes-hub">
       <Checkbox id={`${id}-hub`} checked={flow.hubChosen} disabled={!hub.changeable} onCheckedChange={(checked) => flow.chooseHub(checked === true)} aria-describedby={hub.fixed ? `${id}-hub-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
       <div className="flex min-w-0 flex-1 flex-col gap-1">
-        <Label htmlFor={`${id}-hub`} className="font-medium">{THIS_HUB}</Label>
+        <Label htmlFor={`${id}-hub`} className="font-medium"><MachineMark node={SELF_NODE} />{THIS_HUB}</Label>
         {hub.fixed && <p id={`${id}-hub-detail`} className="text-xs text-muted-foreground">{hub.fixed}</p>}
         {hub.replaces && flow.hubChosen && !hub.on && <p className="text-xs text-muted-foreground" data-testid="manage-nodes-hub-replaces">{hub.replaces}</p>}
       </div>
@@ -265,7 +267,7 @@ function Targets({ flow, resource, name, lendable, unlendable, hub, allNodes }: 
               <Checkbox id={`${id}-${row.id}`} checked={chosen} disabled={!changeable(row, lendable, toAll)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={detail ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
               <div className="flex min-w-0 flex-1 flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words">{row.label}</Label>
+                  <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words"><MachineMark node={row.id} />{row.label}</Label>
                   <StatusPill size="sm" tone={row.online ? "ok" : "muted"} label={row.online ? ONLINE : OFFLINE} />
                 </div>
                 {detail && <p id={`${id}-${row.id}-detail`} className="text-xs text-muted-foreground">{detail}</p>}
@@ -286,7 +288,7 @@ function PlannedNodes({ title, rows, testId, detail }: { title: string; rows: re
       <ul className="flex flex-col gap-1">
         {rows.map((row) => (
           <li key={row.id} className="flex flex-col">
-            <span>{row.label}</span>
+            <span><MachineMark node={row.id} className={INLINE_MARK} />{row.label}</span>
             {detail && <span className="text-xs text-muted-foreground">{detail(row)}</span>}
             {testId !== "manage-nodes-removes" && !row.online && <span className="text-xs text-muted-foreground">{WHEN_ONLINE}</span>}
           </li>
@@ -331,7 +333,7 @@ function HubOutcomeRow({ outcome, hub, testId }: { outcome: HubOutcome; hub: Hub
   return (
     <div className="flex flex-col gap-1 py-2.5" data-testid={testId} data-outcome={refused ? "refused" : outcome.on ? "on" : "off"}>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium">{THIS_HUB}</span>
+        <span className="font-medium"><MachineMark node={SELF_NODE} className={INLINE_MARK} />{THIS_HUB}</span>
         <StatusPill size="sm" tone={refused ? "error" : "ok"} label={hubOutcomeLabel(outcome, hub)} />
       </div>
       {outcome.refused && <p className="text-xs text-muted-foreground">{outcome.refused}</p>}
@@ -358,7 +360,7 @@ function LentOffer({ resource, name, results, online, label }: { resource: HubRe
     <ul className="flex flex-col gap-1" data-testid="manage-nodes-lent-uses">
       {offer.outcomes.map((outcome) => (
         <li key={outcome.node} className="flex flex-col" data-testid="manage-nodes-lent-use" data-node={outcome.node} data-state={outcome.state}>
-          <span className="font-medium break-words">{label(outcome.node)}</span>
+          <span className="font-medium break-words"><MachineMark node={outcome.node} className={INLINE_MARK} />{label(outcome.node)}</span>
           <span className="text-xs text-muted-foreground">
             {outcome.state === "refused" ? outcome.message : LENT_USE_TEXT[outcome.state]}
             {outcome.state !== "used" && (
@@ -418,7 +420,7 @@ function Results({ results, switched, siblings, hubResult, hub, label }: {
           return (
             <li key={result.node} className="flex flex-col gap-1 py-2.5" data-testid="manage-nodes-result" data-node={result.node} data-outcome={result.outcome}>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-medium break-words">{label(result.node)}</span>
+                <span className="font-medium break-words"><MachineMark node={result.node} className={INLINE_MARK} />{label(result.node)}</span>
                 <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : result.outcome === "conflict" ? "warn" : "ok"} label={OUTCOME_LABELS[result.outcome]} />
               </div>
               {reason && <p className="text-xs text-muted-foreground">{reason}</p>}

@@ -304,6 +304,9 @@ export function SendToSession({
   const [open, setOpen] = useState(false)
   const chevron = useRef<HTMLButtonElement>(null)
   const label = addToLabel(sendTo.target, what)
+  const place = useApp(useShallow((state) => sendTo.target && candidatePlace(state, sendTo.target)))
+  const destination = place && [place.project, place.machine].filter(Boolean).join(" · ")
+  const title = destination ? `${label}\n${destination}` : label
   const add = () => {
     if (sendTo.target) void sendTo.sendPrepared(build).then((sent) => sent && onSent?.())
     else setOpen(true)
@@ -321,7 +324,7 @@ export function SendToSession({
         <div role="group" aria-label={ADD_TO_SESSION} className="inline-flex min-w-0">
           {media ? (
             <>
-              <button type="button" className="media-action min-w-0 rounded-r-none" title={label} disabled={disabled} onClick={add}>
+              <button type="button" className="media-action min-w-0 rounded-r-none" title={title} aria-description={destination || undefined} disabled={disabled} onClick={add}>
                 <SendIcon aria-hidden className="size-4 shrink-0" />
                 <span className="max-w-48 truncate">{label}</span>
               </button>
@@ -333,7 +336,7 @@ export function SendToSession({
             </>
           ) : (
             <>
-              <Button type="button" size="sm" variant="outline" className="min-w-0 max-w-64 rounded-r-none border-r-0" title={label} disabled={disabled} onClick={add}>
+              <Button type="button" size="sm" variant="outline" className="min-w-0 max-w-64 rounded-r-none border-r-0" title={title} aria-description={destination || undefined} disabled={disabled} onClick={add}>
                 <SendIcon aria-hidden />
                 <span className="truncate">{label}</span>
               </Button>

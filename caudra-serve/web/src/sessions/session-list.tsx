@@ -494,7 +494,7 @@ function ArchivedSessions() {
  * not be the last, so the list is empty only once no page is left. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const group = useApp((state) => state.group?.root ?? "all")
+  const group = useApp((state) => state.group?.sessions ?? "all")
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)

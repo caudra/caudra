@@ -44,7 +44,7 @@ Pairing uses a one-time invitation from the running server. Each invitation expi
 
 ## The Nodes page
 
-`Nodes` in the `Settings` menu of the web UI's sidebar opens a [server page](/docs/serve/web-ui/#server-pages) that lists the server first, then every paired node. Each machine has one card.
+In the web UI, open `Settings` > `Manage` > `Nodes`. The [server page](/docs/serve/web-ui/#server-pages) lists one card per machine, starting with the server, then every paired node.
 
 Every card shows:
 
@@ -62,6 +62,8 @@ A paired node's card also says whether this server manages it:
 | `Managed` | This server [manages](#manage-a-node) the node. |
 | `Operational` | Another server manages the node. |
 | `Not managed` | The node lets no server manage it. |
+
+In `Manage` → `Nodes`, open a machine's `⋯` menu and choose `Icon and color…`. Pick either or both and select `Save`. This browser uses the same mark for that machine across pages. The mark stays the same when the connection changes. To restore the defaults, choose `Reset to automatic` and `Save`.
 
 ### The server's card
 
@@ -539,7 +541,7 @@ A remote write updates the managing hub's set. A local write updates the server 
 
 ## Nodes in the web UI
 
-A session of a linked node shows the node's label in its sidebar row, in its tab's tooltip, and at the end of the line above the composer, or in the `Session menu` on a phone. The `Files` and `Changes` panels and browser tabs name the node too.
+A session on a linked node shows the node's label in its sidebar row and its tab's tooltip. The label also appears at the end of the status line below the prompt, or in the `Session menu` on a phone. The `Files` and `Changes` panels and browser tabs name the node too.
 
 - A session whose process went offline reads `Offline` in the sidebar.
 - After a `4001` close, the page reconnects automatically.
@@ -591,7 +593,7 @@ With a link cap of `ask`, an ACP permission answer that would save a project or 
 
 ### Sessions a node cannot run
 
-A session on a node that is offline, has paused control, or that the server revoked says so above its chat. Its machine chip above the composer, or the `Session menu` on a phone, shows the same state. Sending, approvals, forking, and the session's menu actions stay greyed out until the node can take them again, and the prompt box keeps your draft.
+A session on a node that is offline, has paused control, or that the server revoked says so above its chat. Its machine chip below the prompt, or the `Session menu` on a phone, shows the same state. Sending, approvals, forking, and the session's menu actions stay greyed out until the node can take them again, and the prompt box keeps your draft.
 
 ### Terminals on a node
 

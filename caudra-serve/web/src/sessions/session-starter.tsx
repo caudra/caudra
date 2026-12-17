@@ -7,6 +7,7 @@ import { NEW_SESSION } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { Textarea } from "#web/components/ui/textarea"
 import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { SELF_NODE } from "@/lib/node"
 import { placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
@@ -59,12 +60,8 @@ export default function SessionStarter({
   // open until the person picks or closes it, so a place that arrives later never closes it under them.
   if (choosing === null && listed && target === null) setChoosing(true)
   const picking = choosing === true
-  const label = useApp((state) => {
-    if (target === null) return CHOOSE_PLACE
-    const where = placeLabel(target.cwd, everyProject(state))
-    const machine = machineLabel(state, target.node)
-    return machine === null ? where : `${where} · ${machine}`
-  })
+  const where = useApp((state) => (target === null ? CHOOSE_PLACE : placeLabel(target.cwd, everyProject(state))))
+  const machine = useApp((state) => (target === null ? null : machineLabel(state, target.node)))
   const refusal = useApp((state) => (target === null ? null : placeRefusal(state, target.node)))
   const [text, setText] = useState(initialText)
   const [busy, setBusy] = useState(false)
@@ -105,7 +102,13 @@ export default function SessionStarter({
           onClick={() => setChoosing(!picking)}
         >
           <FolderIcon aria-hidden />
-          <span className="truncate">{label}</span>
+          <span className="truncate">{where}</span>
+          {target !== null && machine !== null && (
+            <span className="flex min-w-0 items-center gap-1 text-muted-foreground">
+              <MachineMark node={target.node} />
+              <span className="truncate">{machine}</span>
+            </span>
+          )}
         </Button>
       </div>
       {picking && (

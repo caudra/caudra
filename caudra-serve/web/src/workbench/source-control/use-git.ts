@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { toast } from "sonner"
 
 import type { workbenchClient } from "@/workbench/client"
@@ -122,14 +122,23 @@ export function remoteActions(client: Client, run: GitRunner["run"], sync: Sync)
 export type RemoteActions = ReturnType<typeof remoteActions>
 
 /** The branches, tags and upstream, read again whenever the watch says the
- * repository moved or the panel ran an operation. */
+ * repository moved or the panel ran an operation. A view shown again reads
+ * nothing unless one of those happened meanwhile. */
 export function useRefs(client: Client, batch: Batch, generation: number) {
   const [refs, setRefs] = useState<GitRefs | null>(null)
+  const read = useRef<{ client: Client; moved: number; generation: number } | null>(null)
   const { moved } = batch
   useEffect(() => {
+    const last = read.current
+    if (last?.client === client && last.moved === moved && last.generation === generation) return
+    read.current = { client, moved, generation }
     let disposed = false
-    client.refs().then(next => { if (!disposed) setRefs(next) }, () => undefined)
-    return () => { disposed = true }
+    let done = false
+    client.refs().then(next => { done = true; if (!disposed) setRefs(next) }, () => { read.current = null })
+    return () => {
+      disposed = true
+      if (!done) read.current = null
+    }
   }, [client, moved, generation])
   return refs
 }

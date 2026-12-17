@@ -1,8 +1,9 @@
-import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon, ServerIcon } from "lucide-react"
+import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon } from "lucide-react"
 import type { ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { Badge } from "#web/components/ui/badge"
+import { MachineMark } from "#web/nodes/machine-mark"
 import type { NodeId } from "@/lib/node"
 import { machineOf, OFFLINE, ONLINE, PAUSED, REVOKED, useApp, type Machine, type Reach } from "@/store"
 
@@ -28,9 +29,13 @@ export const REACH_ICONS: Record<Reach, ReactNode> = {
   version: <OctagonXIcon aria-hidden />,
 }
 
-/** How `machine` reaches the page, the server's own by its own icon. */
 export function machineIcon(machine: Machine): ReactNode {
-  return machine.hub ? <ServerIcon aria-hidden /> : REACH_ICONS[machine.reach]
+  return (
+    <>
+      <MachineMark node={machine.node} />
+      {machine.reach !== "online" && REACH_ICONS[machine.reach]}
+    </>
+  )
 }
 
 /** `machine`'s name, and how it reaches the page unless it is online. */
@@ -69,7 +74,7 @@ export function MachineName({ node }: { node: NodeId }) {
       data-testid="panel-machine"
       data-reach={machine.reach}
     >
-      {machine.hub ? <ServerIcon aria-hidden className="size-3" /> : <MonitorIcon aria-hidden className="size-3" />}
+      <MachineMark node={machine.node} className="size-3" />
       <span className="max-w-40 truncate">On {machine.label}</span>
     </span>
   )

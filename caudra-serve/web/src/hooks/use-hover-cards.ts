@@ -3,6 +3,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   useSyncExternalStore,
   type FocusEvent,
@@ -77,10 +78,14 @@ export function useShownCard(cards: HoverCards): string | null {
 /** Keeps an open hover card only while something holds it: the pointer on
  * `trigger` or on the card, or the keyboard focus on `trigger`. A pointer
  * that moves anywhere else closes it, unless a button is held down, as while
- * selecting the card's text. A focus the pointer gave opens no card. The
- * handlers go on the card's trigger. */
-export function useHeldCard(trigger: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
-  const closed = useEffectEvent(close)
+ * selecting the card's text. A focus the pointer gave, or the window gave
+ * back, opens no card, and nothing reopens it after `dismiss` until the
+ * pointer comes back. `hold` goes on the card's trigger and `openChange` on
+ * the card. */
+export function useHeldCard(trigger: RefObject<HTMLElement | null>, open: boolean, setOpen: (open: boolean) => void) {
+  const dismissed = useRef(false)
+  const returning = useRef(false)
+  const closed = useEffectEvent(() => setOpen(false))
   useEffect(() => {
     if (!open) return
     const moved = (event: globalThis.PointerEvent) => {
@@ -91,12 +96,26 @@ export function useHeldCard(trigger: RefObject<HTMLElement | null>, open: boolea
     document.addEventListener("pointermove", moved, true)
     return () => document.removeEventListener("pointermove", moved, true)
   }, [open, trigger])
+  const undismiss = () => {
+    dismissed.current = false
+  }
   return {
-    onFocus: (event: FocusEvent<HTMLElement>) => {
-      if (!event.currentTarget.matches(":focus-visible")) event.preventDefault()
+    hold: {
+      onPointerEnter: undismiss,
+      onPointerLeave: undismiss,
+      onFocus: (event: FocusEvent<HTMLElement>) => {
+        if (returning.current || !event.currentTarget.matches(":focus-visible")) event.preventDefault()
+        returning.current = false
+      },
+      onBlur: (event: FocusEvent<HTMLElement>) => {
+        returning.current = document.activeElement === event.currentTarget || !document.hasFocus()
+        if (!inHoverCard(event.relatedTarget)) setOpen(false)
+      },
     },
-    onBlur: (event: FocusEvent<HTMLElement>) => {
-      if (!inHoverCard(event.relatedTarget)) close()
+    openChange: (next: boolean) => setOpen(next && !dismissed.current),
+    dismiss: () => {
+      dismissed.current = true
+      setOpen(false)
     },
   }
 }

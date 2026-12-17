@@ -12,7 +12,7 @@ import type { SessionStatus } from "@/events/stream"
 import type { Task } from "@/orchestration/model"
 import { NO_CONTROLS, StoreContext, type AppStore } from "@/store"
 import { ownerText } from "@/chat/shell-view"
-import { ActivityRow, ACTIVITY_TITLE, failedText, moreText, OpenHooks, runningText, WAITING_LABEL } from "#web/status/activity-chips"
+import { ActivityChips, ACTIVITY_TITLE, failedText, moreText, OpenHooks, runningText, WAITING_LABEL } from "#web/status/activity-chips"
 import { quietStore } from "#web/test/seat"
 import { runAt } from "@/test/transcript"
 
@@ -69,7 +69,7 @@ function render(store: AppStore, openHooks: () => void = () => undefined): HTMLE
     root!.render(
       <StoreContext value={store}>
         <OpenHooks value={openHooks}>
-          <ActivityRow sessionId={SESSION} />
+          <ActivityChips sessionId={SESSION} />
         </OpenHooks>
       </StoreContext>
     )
@@ -83,7 +83,7 @@ function byTestId(testId: string): HTMLElement {
   return found
 }
 
-describe("the activity row", () => {
+describe("the activity chips", () => {
   test("shows nothing while the session runs and waits on nothing", () => {
     expect(render(seeded({})).querySelector('[data-testid="activity-row"]')).toBeNull()
   })

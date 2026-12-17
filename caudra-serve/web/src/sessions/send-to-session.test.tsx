@@ -117,7 +117,10 @@ test("Add to its title adds to the open session in one click, shows its chat and
   const { store, open, focusCenterTab } = await mount(FILE, fileBuild)
   const toasts = toastsFromNow()
 
-  await act(async () => button(`Add to ${OPEN.title}`).click())
+  const add = button(`Add to ${OPEN.title}`)
+  expect(add.title).toContain(OPEN.title)
+  expect(add.getAttribute("aria-description")).toContain(APP.name)
+  await act(async () => add.click())
 
   expect(store.getState().drafts[OPEN.id]?.attachments.map((attachment) => attachment.name)).toEqual([PATH])
   expect(open.mock.calls).toEqual([[{ id: OPEN.id, title: OPEN.title, cwd: ROOT, node: SELF_NODE }, "tab"]])

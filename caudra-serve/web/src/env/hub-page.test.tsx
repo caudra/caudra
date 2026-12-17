@@ -132,6 +132,8 @@ test("entries show under their name, a literal masked with Reveal, a secret with
   expect([...groups[0]!.querySelectorAll('[data-testid="hub-env-entry-label"]')].map((label) => label.textContent)).toEqual(["prod", "staging"])
   expect(testId("hub-env-used", row(PROD.id))).not.toBeNull()
   expect(testId("hub-env-used", row(STAGING.id))).toBeNull()
+  const header = testId("hub-env-entry-label", row(PROD.id))!.parentElement!
+  expect(testId("manage-nodes", header)!.parentElement).toBe(testId("hub-env-edit", header)!.parentElement)
 
   expect(testId("hub-env-value-shown", row(PROD.id))?.textContent).toBe(MASKED)
   expect(testId("hub-env-value-shown-reveal", row("env_token"))).toBeNull()

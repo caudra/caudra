@@ -784,7 +784,22 @@ describe("a call's body", () => {
 
     expect(container.querySelector(".tool-change")).toBe(change)
     expect(change?.querySelector(".tool-patch")).toBeNull()
-    expect(change?.querySelector('[data-testid="change-diff"]')).not.toBeNull()
+    expect(change?.hasAttribute("role")).toBe(false)
+    expect(change?.querySelector(':scope > [data-testid="change-diff"]')).not.toBeNull()
+  })
+
+  test("a nested patch groups sibling changes by file without a card around each patch", () => {
+    const { Patch } = edit.output as Extract<ToolOutput, { Patch: unknown }>
+    const files = [Patch.files[0], { ...Patch.files[0], path: "src/other.ts" }]
+    const entry: BatchEntry = { ...READ_ENTRY, tool: "file_apply_patch", output: { Patch: { ...Patch, files } } }
+    const container = mount(<OutputBody output={{ Batch: { entries: [entry], text: "" } }} scope="nested-patch" />)
+
+    const changes = [...container.querySelectorAll('[data-testid="nested-call"] [data-card-kind="Patch"] > .tool-change[role="group"]')]
+    expect(changes.map((change) => change.getAttribute("aria-label"))).toEqual(files.map((file) => file.path))
+    for (const change of changes) {
+      expect(change.querySelector(":scope > .tool-change-roster a")?.textContent).toBe(change.getAttribute("aria-label")!)
+      expect(change.querySelector(":scope > .tool-patch")).not.toBeNull()
+    }
   })
 
   test("a drafted plan streams in the Markdown body its result settles into, in the same node", () => {
@@ -810,6 +825,29 @@ describe("a call's body", () => {
 
     expect(container.querySelector('.tool-output[data-card-kind="Markdown"] .markdown')).toBe(markdown)
     expect(markdown?.hasAttribute("data-streaming")).toBe(false)
+  })
+
+  test.each<["completed" | "failed", string]>([
+    ["completed", "row"],
+    ["failed", "card"],
+  ])("a batch that %s on the timeline shows its calls open, in a box only when it went wrong", (status, frame) => {
+    const BATCH_ID = "batch"
+    const batch = fixture("batch")
+    const update = (sessionUpdate: "tool_call" | "tool_call_update", meta: object): ChatEvent => ({
+      type: "update",
+      update: { sessionUpdate, toolCallId: BATCH_ID, title: "batch", status: sessionUpdate === "tool_call" ? "pending" : status, _meta: { caudra: meta } },
+    })
+    const session = reduce(emptySession("s", null), [update("tool_call", { toolName: batch.toolName, card: batch.card }), update("tool_call_update", { output: batch.output })])
+    const container = mount(
+      <TranscriptContext value={liveTranscript(session).source}>
+        <ToolRow id={`tool:${BATCH_ID}`} />
+      </TranscriptContext>
+    )
+
+    const card = container.querySelector<HTMLElement>('[data-testid="tool-card"]')
+    expect(card?.dataset.frame).toBe(frame)
+    expect(card?.dataset.open).toBe("true")
+    expect(card?.querySelectorAll('[data-testid="nested-call"]').length).toBeGreaterThan(0)
   })
 
   test.each<[string, "completed" | "failed", object]>([

@@ -17,7 +17,7 @@ import { BTW_ASK } from "@/acp/btw"
 import { NEWER_SERVER, PDF_FEATURE } from "@/acp/composer"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { ATTACH_IMAGES, ATTACH_ITEMS, ATTACH_LABEL, textAttachment } from "@/composer/draft"
-import { EDIT_GONE, EDIT_SEND } from "@/composer/lanes"
+import { EDIT_GONE, EDIT_SEND, queuedText } from "@/composer/lanes"
 import { StoreContext, type AppStore } from "@/store"
 import { listing, opened, REVISION, SESSION, until, type OwnerAgent } from "#web/test/owner-agent"
 
@@ -29,6 +29,7 @@ const CATCH_UP = "/catchup tool output"
 const ATTACHED = "attached notes"
 const STASHED = "half-written note"
 const TAKEN_OVER_ID = 9
+const SUMMARY = '[data-testid="queue-summary"]'
 const roots: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
@@ -167,6 +168,41 @@ test("a second press on Send for an edit whose prompt moved on leaves the draft 
 
   expect(agent.requests(PROMPT)).toHaveLength(1)
   expect(store.getState().drafts[SESSION]?.text).toBe(STASHED)
+})
+
+test("the control line ends in the element it hands for the chat's status, and the queue's count shows where it is told", async () => {
+  const agent = listing([QUEUE_LANES_FEATURE])
+  agent.answers[QUEUE_LIST] = listingOf(REVISION, [entry(1)])
+  const [store] = await opened(agent)
+  await store.getState().refreshQueue(SESSION)
+  const status: { current: HTMLDivElement | null } = { current: null }
+  const line = document.body.appendChild(document.createElement("div"))
+  const container = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(container)
+  roots.push(root)
+
+  act(() =>
+    root.render(
+      <StoreContext.Provider value={store}>
+        <Composer session={store.getState().sessions[SESSION]} ready statusRef={status} queueSummaryIn={line} />
+      </StoreContext.Provider>
+    )
+  )
+
+  expect(status.current?.parentElement?.lastElementChild).toBe(status.current)
+  expect(status.current?.parentElement?.classList.contains("composer-bar")).toBe(true)
+  expect([line.querySelector(SUMMARY)?.textContent, container.querySelector(SUMMARY)]).toEqual([queuedText(1), null])
+})
+
+test("the message box holds Attach before the prompt and Send after it", async () => {
+  const [container] = await composer([])
+  const inside = [...container.querySelector(".composer-editor")!.querySelectorAll("*")]
+  const order = [`[aria-label="${ATTACH_LABEL}"]`, '[data-testid="prompt"]', '[data-testid="send"]'].map((selector) =>
+    inside.findIndex((element) => element.matches(selector))
+  )
+
+  expect(order[0]).toBeGreaterThanOrEqual(0)
+  expect(order).toEqual([...order].sort((first, second) => first - second))
 })
 
 async function attachMenu(container: HTMLElement) {

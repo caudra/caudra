@@ -6,9 +6,9 @@ import { Popover, PopoverAnchor, PopoverContent } from "#web/components/ui/popov
 import { PREFILL_FACTS, PROCESSING_PROMPT, prefillText } from "@/status/prefill-words"
 import "#web/status/strip.css"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
+import { useHover } from "#web/hooks/use-hover"
 
 const PERCENT = 100
-const MOUSE = "mouse"
 /** Keeps the details clear of the screen's edges on a phone. */
 const EDGE_PX = 8
 /** The pane whose prompt field takes focus when the bar holding it goes. */
@@ -39,7 +39,7 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
   const bar = useRef<HTMLSpanElement>(null)
   const cached = useRef<HTMLSpanElement>(null)
   const read = useRef<HTMLSpanElement>(null)
-  const [hovered, setHovered] = useState(false)
+  const { hovered, cancel, events } = useHover()
   const [focused, setFocused] = useState(false)
   const details = useId()
   const cachedShare = share(Math.min(cache, processed), total)
@@ -56,13 +56,25 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
     }
   }, [])
   const open = hovered || focused
+  const [offset, setOffset] = useState(EDGE_PX)
+  useLayoutEffect(() => {
+    if (!open) return
+    const meter = bar.current!.parentElement!
+    const composer = meter.closest('[data-testid="composer"]')
+    if (!composer) return
+    const measure = () => setOffset(EDGE_PX + meter.getBoundingClientRect().top - composer.getBoundingClientRect().top)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(composer)
+    return () => observer.disconnect()
+  }, [open])
   const rate = perSecond === null ? null : rateLabel(perSecond)
   return (
     <Popover
       open={open}
       onOpenChange={(next) => {
         if (next) return
-        setHovered(false)
+        cancel()
         setFocused(false)
       }}
     >
@@ -81,8 +93,7 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
             aria-describedby={open ? details : undefined}
             className="status-prefill-bar"
             data-testid="prefill-bar"
-            onPointerEnter={(event) => event.pointerType === MOUSE && setHovered(true)}
-            onPointerLeave={(event) => event.pointerType === MOUSE && setHovered(false)}
+            {...events}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
           >
@@ -103,6 +114,7 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
         id={details}
         role="tooltip"
         side="top"
+        sideOffset={offset}
         align="start"
         collisionPadding={EDGE_PX}
         className="w-56 p-3 text-xs"

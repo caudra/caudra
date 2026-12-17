@@ -318,7 +318,7 @@ describe("a call's header in each state, from the Rust card fixtures", () => {
       insideToggle: false,
       expanded: "true",
       title: DETAILS_TITLE,
-      facts: [DETAIL_LABELS.result, "~2,134 tokens", DETAIL_LABELS.tool, "file_read", DETAIL_LABELS.call, "estimate"],
+      facts: [DETAIL_LABELS.result, "~2,134 tokens", DETAIL_LABELS.tool, "file_read"],
       notes: [RESULT_TOKENS],
     })
   })

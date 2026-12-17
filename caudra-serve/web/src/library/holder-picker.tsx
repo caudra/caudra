@@ -3,6 +3,7 @@ import { useId } from "react"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Label } from "#web/components/ui/label"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { holderRows } from "@/headless/use-library-bulk"
 import { NO_MANAGED_NODES, NOT_MANAGED_NODE, THIS_HUB } from "@/library/text"
 import { SELF_NODE } from "@/lib/node"
@@ -27,7 +28,7 @@ export function HolderPicker({ chosen, onChange, withHub, testId }: { chosen: Re
           <Checkbox id={`${id}-${row.id}`} checked={chosen.has(row.id)} disabled={!row.managed} onCheckedChange={(checked) => toggle(row.id, checked === true)} className="mt-0.5 pointer-coarse:mt-0" />
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words">{row.id === SELF_NODE ? THIS_HUB : row.label}</Label>
+              <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words"><MachineMark node={row.id} />{row.id === SELF_NODE ? THIS_HUB : row.label}</Label>
               {row.id !== SELF_NODE && <StatusPill size="sm" tone={row.online ? "ok" : "muted"} label={row.online ? ONLINE : OFFLINE} />}
             </div>
             {!row.managed && <p className="text-xs text-muted-foreground">{NOT_MANAGED_NODE}</p>}

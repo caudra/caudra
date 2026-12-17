@@ -200,7 +200,7 @@ export function HubLoginDialog({ onSigned, trigger }: { onSigned?: () => void; t
   return (
     <Dialog open={open} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        {trigger ?? <Button data-testid="hub-sign-in">
+        {trigger ?? <Button size="sm" data-testid="hub-sign-in">
           <LogInIcon />
           {SIGN_IN}
         </Button>}

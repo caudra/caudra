@@ -76,9 +76,9 @@ export function SendButton({
 }) {
   if (!defers)
     return (
-      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard aria-keyshortcuts={SEND_SHORTCUTS.next}>
+      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard title={SEND_LABEL} aria-keyshortcuts={SEND_SHORTCUTS.next}>
         <ArrowUpIcon />
-        <span>{SEND_LABEL}</span>
+        <span data-label>{SEND_LABEL}</span>
       </Button>
     )
   return (
@@ -97,7 +97,7 @@ export function SendButton({
           aria-label="Send next"
           aria-keyshortcuts={SEND_SHORTCUTS.next}
         >
-          <ArrowUpIcon />
+          <ArrowUpIcon className="hidden @[30rem]:block" />
           <span>{NEXT_LABEL}</span>
         </Button>
       }
@@ -124,18 +124,5 @@ export function GuideSendButton({ disabled, sending, replace }: { disabled: bool
       }
       items={<SendMenuItem icon={QUEUE_ACTION_ICONS.replace} label={REPLACE} action="replace" tip={REPLACE_TIP} onSelect={replace} />}
     />
-  )
-}
-
-/** The keys under the composer while a prompt sent now waits, as the TUI's hint row shows them. */
-export function SendHints({ replace }: { replace: boolean }) {
-  return (
-    <p className="composer-hints" data-testid="send-hints">
-      {(["next", ...laterActions(replace)] as const).map((action) => (
-        <span key={action} title={SEND_TIPS[action]}>
-          <kbd>{SEND_KEYS[action]}</kbd> {action}
-        </span>
-      ))}
-    </p>
   )
 }

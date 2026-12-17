@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { emptySession } from "@/chat/reducer"
@@ -12,13 +13,14 @@ const CONTEXT = { used: 50_000, size: 200_000 }
 const TOTALS = { inputTokens: 1_200, outputTokens: 300, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.42, priced: 1, reports: 1 }
 const idle = emptySession("s", null)
 const TODO_PANEL = "todos"
+const ACTIONS = "chat-actions"
 const PLAN: ChatSession["plan"] = [
   { content: "Read the parser", priority: "high", status: "completed" },
   { content: "Fix the bug", priority: "high", status: "in_progress" },
   { content: "Run the tests", priority: "medium", status: "pending" },
 ]
 
-function stripOf(session: ChatSession): string {
+function stripOf(session: ChatSession, actions?: ReactNode): string {
   const store = createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -30,7 +32,7 @@ function stripOf(session: ChatSession): string {
   })
   return renderToStaticMarkup(
     <StoreContext value={store}>
-      <StatusStrip session={session} todoPanel={TODO_PANEL} todos={todosOf(session, null)} />
+      <StatusStrip session={session} todoPanel={TODO_PANEL} todos={todosOf(session, null)} queueRef={() => undefined} actions={actions} />
     </StoreContext>
   )
 }
@@ -43,11 +45,12 @@ test("an idle session with nothing reported says only that it is ready", () => {
   expect(markup).not.toContain('data-testid="session-spend"')
 })
 
-test("the strip's content sits in the conversation's lane", () => {
+test("the strip ends in the queue's count, then the chat's actions", () => {
   const strip = document.createElement("div")
-  strip.innerHTML = stripOf(idle)
+  strip.innerHTML = stripOf({ ...idle, usage: CONTEXT, totals: TOTALS }, <button type="button" data-testid={ACTIONS} />)
+  const shown = [...strip.querySelector("[data-testid='status-strip']")!.children]
 
-  expect(strip.querySelector(".chat-lane [data-testid='status-activity']")).not.toBeNull()
+  expect(shown.slice(-2).map((child) => child.className || child.getAttribute("data-testid"))).toEqual(["contents", ACTIONS])
 })
 
 test("a session that reported usage shows its context and its spend", () => {

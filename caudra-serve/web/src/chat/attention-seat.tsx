@@ -158,23 +158,30 @@ export function AttentionSeat({
       }}
     >
       <header className="attention-head">
-        <Icon aria-hidden />
-        <span className="attention-state font-medium">{ask.kind === "permission" ? APPROVAL_NEEDED : isDeferred(ask) ? DEFERRED_QUESTION : QUESTION}</span>
-        {asker !== null && (
-          <span className="attention-asker" title={askedBy(asker)}>
-            <span className="attention-asker-by">{ASKED_BY} </span>
-            <span className="attention-asker-name">{asker}</span>
-          </span>
-        )}
+        <button
+          type="button"
+          className="attention-fold rounded-md text-left hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
+          aria-label={shut ? UNFOLD_ASK : FOLD_ASK}
+          aria-expanded={!shut}
+          aria-controls={`${cards}-${index}`}
+          onClick={() => setFolded(ask, !shut)}
+          data-testid="ask-fold"
+        >
+          <Icon aria-hidden />
+          <span className="attention-state font-medium">{ask.kind === "permission" ? APPROVAL_NEEDED : isDeferred(ask) ? DEFERRED_QUESTION : QUESTION}</span>
+          {asker !== null && (
+            <span className="attention-asker" title={askedBy(asker)}>
+              <span className="attention-asker-by">{ASKED_BY} </span>
+              <span className="attention-asker-name">{asker}</span>
+            </span>
+          )}
+          {summary !== null && <span className="attention-summary" title={summary}>{summary}</span>}
+          {shut ? <ChevronUpIcon /> : <ChevronDownIcon />}
+        </button>
         {conversation && openChild && (
           <Button type="button" variant="link" size="xs" className="attention-open pointer-coarse:min-h-11" onClick={() => openChild(child!)}>
             {OPEN_CONVERSATION}
           </Button>
-        )}
-        {summary !== null && (
-          <span className="attention-summary" title={summary}>
-            {summary}
-          </span>
         )}
         {asks.length > 1 && (
           <span className="attention-steps">
@@ -187,19 +194,6 @@ export function AttentionSeat({
             </Button>
           </span>
         )}
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          className="attention-fold pointer-coarse:size-11"
-          aria-label={shut ? UNFOLD_ASK : FOLD_ASK}
-          aria-expanded={!shut}
-          aria-controls={`${cards}-${index}`}
-          onClick={() => setFolded(ask, !shut)}
-          data-testid="ask-fold"
-        >
-          {shut ? <ChevronUpIcon /> : <ChevronDownIcon />}
-        </Button>
       </header>
       {asks.map((each, at) => (
         <div key={String(each.requestId)} id={`${cards}-${at}`} hidden={at !== index || folded(each)} data-shown={at === index}>

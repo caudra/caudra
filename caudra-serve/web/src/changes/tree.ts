@@ -5,7 +5,6 @@ export type ChangeNode<T extends { path: string } = FileChange> =
   | { kind: "file"; name: string; path: string; change: T }
 
 const REPORTED_EDITS = "Only edits that tools report are listed."
-export const ABOUT_CHANGES = "About these changes"
 export const MAY_MISS_EDITS = `${REPORTED_EDITS} Commands, subagents, or code that ran this turn may have changed other files.`
 const TOOL_LABELS: Record<string, readonly [string, string]> = {
   shell: ["shell command", "shell commands"],

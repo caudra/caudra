@@ -1,8 +1,10 @@
-import { memo, useEffect, useImperativeHandle, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from "react"
+import { memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode, type Ref } from "react"
 import type { Virtualizer } from "@tanstack/react-virtual"
 import { cn } from "cn"
 import { GitGraphIcon } from "lucide-react"
 
+import { JUMP_TO_LATEST } from "@/chat/follow"
+import { Button } from "#web/components/ui/button"
 import { ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
 import { LazyContextMenu } from "#web/components/ui/lazy-context-menu"
 import { SHORT_HASH } from "@/workbench/model"
@@ -28,6 +30,10 @@ const COPY_KEY = "c"
 
 /** Scrolls the table to a row, once it is drawn. */
 export type RowScroller = Pick<Virtualizer<HTMLDivElement, Element>, "scrollToIndex">
+/** The row at the top of the view and how far it is scrolled past, or null at the newest commit. */
+export type RowAnchor = { key: string; offset: number } | null
+
+export const newerLabel = (count: number) => `${JUMP_TO_LATEST} · ${count} new`
 
 type CommitTableProps = {
   label: string
@@ -57,17 +63,54 @@ type CommitTableProps = {
   status: string | null
   /** What follows the last row. */
   footer?: ReactNode
+  readAnchor: () => RowAnchor
+  keepAnchor: (anchor: RowAnchor) => void
 }
 
-/** The commits as rows of columns, one selected, which the arrow keys move. */
+/** The commits as rows of columns, one selected, which the arrow keys move.
+ * At the newest commit the view shows commits as they arrive; scrolled past
+ * it, the view holds its rows still and offers a jump back to the newest. */
 export function CommitTable(props: CommitTableProps) {
-  const { label, items, keys, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, compareRange, states, more, ref, rowId, status, footer } = props
+  const { label, items, keys, graphs, graphWidth, columns, setColumns, selected, select, activate, search, matches, markerLabel, actions, compareRange, states, more, ref, rowId, status, footer, readAnchor, keepAnchor } = props
   const [focused, setFocused] = useState(false)
   const [tableWidth, setTableWidth] = useState(0)
+  const [newer, setNewer] = useState(0)
+  const [opened] = useState(readAnchor)
   const table = useRef<HTMLDivElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
+  const held = useRef(opened)
+  const seen = useRef(keys)
   const { virtualizer, shown, height } = useVirtualRows(scroll, keys, ROW_HEIGHT, OVERSCAN)
   useImperativeHandle(ref, () => virtualizer, [virtualizer])
+  useLayoutEffect(() => {
+    const previous = seen.current
+    seen.current = keys
+    const at = held.current
+    const element = scroll.current
+    const index = at === null ? -1 : keys.indexOf(at.key)
+    if (at === null || element === null || index < 0) return
+    const top = index * ROW_HEIGHT + at.offset
+    if (element.scrollTop !== top) element.scrollTop = top
+    if (previous === keys || previous.length === 0) return
+    const before = new Set(previous)
+    const added = keys.slice(0, index).filter(key => !before.has(key)).length
+    if (added > 0) setNewer(count => count + added)
+  }, [keys])
+  const hold = (next: RowAnchor) => {
+    held.current = next
+    if (next === null) setNewer(0)
+    keepAnchor(next)
+  }
+  const onScroll = () => {
+    const top = scroll.current!.scrollTop
+    const index = Math.min(Math.floor(top / ROW_HEIGHT), keys.length - 1)
+    hold(top <= 0 || index < 0 ? null : { key: keys[index]!, offset: top - index * ROW_HEIGHT })
+  }
+  const toLatest = () => {
+    hold(null)
+    scroll.current!.scrollTop = 0
+    table.current!.focus()
+  }
   const last = shown.at(-1)?.index ?? -1
   useEffect(() => { if (last >= 0 && last >= keys.length - shown.length * 2) more() }, [last, keys.length, shown.length, more])
   useEffect(() => {
@@ -101,33 +144,36 @@ export function CommitTable(props: CommitTableProps) {
     else if (event.key === "Enter" && selected !== null) { event.preventDefault(); activate(selected, openIntent(event, true)) }
     else if (event.key === "Escape" && selected !== null) { event.preventDefault(); select(null) }
   }
-  return <div ref={table} role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
-    className="flex min-h-0 min-w-0 flex-1 flex-col outline-none" onKeyDown={onKeyDown} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
-    <ContextMenu>
-      <ContextMenuTrigger asChild>
-        <div role="row" aria-rowindex={1} className="grid h-6 shrink-0 items-center overflow-hidden border-b text-xs text-muted-foreground [scrollbar-gutter:stable]" style={{ gridTemplateColumns: template }}>
-          {visible.map(id => <HeaderCell key={id} id={id} side={handleSide(visible, id)} resize={width => setColumns(resizeColumn(columns, id, width))} />)}
+  return <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+    <div ref={table} role="grid" aria-label={label} aria-rowcount={items.length + 1} tabIndex={0} aria-activedescendant={selected === null ? undefined : rowId(selected)}
+      className="flex min-h-0 min-w-0 flex-1 flex-col outline-none" onKeyDown={onKeyDown} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div role="row" aria-rowindex={1} className="grid h-6 shrink-0 items-center overflow-hidden border-b text-xs text-muted-foreground [scrollbar-gutter:stable]" style={{ gridTemplateColumns: template }}>
+            {visible.map(id => <HeaderCell key={id} id={id} side={handleSide(visible, id)} resize={width => setColumns(resizeColumn(columns, id, width))} />)}
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-44">
+          {COLUMN_IDS.map(id => {
+            const shown = chosen.includes(id)
+            return <ContextMenuCheckboxItem key={id} checked={shown} disabled={shown && chosen.length === 1} onSelect={event => event.preventDefault()} onCheckedChange={() => setColumns(toggleColumn(columns, id))}>{COLUMN_LABELS[id]}</ContextMenuCheckboxItem>
+          })}
+        </ContextMenuContent>
+      </ContextMenu>
+      <div ref={scroll} role="rowgroup" onScroll={onScroll} className="relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [overflow-anchor:none] [scrollbar-gutter:stable]">
+        {status && <p className="wb-empty">{status}</p>}
+        <div className="relative" style={{ height }}>
+          {shown.map(virtual => {
+            const item = items[virtual.index]
+            if (!item) return null
+            return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused && selected === virtual.index}
+              current={selected === virtual.index} select={select} activate={activate} search={matches.has(virtual.index) ? search : null} markerLabel={markerLabel} actions={actions} compareRange={compareRange} states={states} rowId={rowId} />
+          })}
         </div>
-      </ContextMenuTrigger>
-      <ContextMenuContent className="w-44">
-        {COLUMN_IDS.map(id => {
-          const shown = chosen.includes(id)
-          return <ContextMenuCheckboxItem key={id} checked={shown} disabled={shown && chosen.length === 1} onSelect={event => event.preventDefault()} onCheckedChange={() => setColumns(toggleColumn(columns, id))}>{COLUMN_LABELS[id]}</ContextMenuCheckboxItem>
-        })}
-      </ContextMenuContent>
-    </ContextMenu>
-    <div ref={scroll} role="rowgroup" className="relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
-      {status && <p className="wb-empty">{status}</p>}
-      <div className="relative" style={{ height }}>
-        {shown.map(virtual => {
-          const item = items[virtual.index]
-          if (!item) return null
-          return <CommitTableRow key={virtual.key} index={virtual.index} item={item} graph={graphs[virtual.index]!} top={virtual.start} template={template} visible={visible} focused={focused && selected === virtual.index}
-            current={selected === virtual.index} select={select} activate={activate} search={matches.has(virtual.index) ? search : null} markerLabel={markerLabel} actions={actions} compareRange={compareRange} states={states} rowId={rowId} />
-        })}
+        {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
       </div>
-      {footer && <div role="row"><div role="gridcell">{footer}</div></div>}
     </div>
+    {newer > 0 && <Button size="sm" variant="secondary" className="absolute top-8 left-1/2 z-10 -translate-x-1/2 shadow-sm pointer-coarse:min-h-11" onClick={toLatest}>{newerLabel(newer)}</Button>}
   </div>
 }
 

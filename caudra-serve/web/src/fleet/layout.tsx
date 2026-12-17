@@ -1,48 +1,32 @@
-import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react"
+import { lazy, Suspense, useContext, useEffect, useRef, type ReactNode } from "react"
 import { Link, Outlet, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
-import { ArrowLeftIcon, BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon, XIcon, type LucideIcon } from "lucide-react"
+import { ArrowLeftIcon, SearchIcon, XIcon } from "lucide-react"
+import { useDefaultLayout } from "react-resizable-panels"
 
-import { NOTIFICATIONS } from "#web/components/settings-menu"
+import { FLEET_PAGES, HUB, MANAGE, SettingsNavigation, THIS_BROWSER, WORKSPACE } from "#web/fleet/navigation"
+import { hubName, useApp } from "@/store"
 import { Button } from "#web/components/ui/button"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
+import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
+import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
-import { ENV_TITLE } from "@/env/text"
-import { PROJECTS_TITLE } from "@/hub-projects/text"
-import { LIBRARY_TITLE } from "@/library/text"
-import { MCP_SERVERS } from "@/mcp-servers/text"
-import { MEMORY_TITLE } from "@/memory/text"
-import { CONNECT_INTERFACE } from "@/lib/pair-interface"
-import { PROVIDERS } from "@/providers/text"
-import { MESSAGING } from "#web/messaging/search"
-import { COMPUTERS_TITLE } from "@/computers/text"
+import { MachineMark } from "#web/nodes/machine-mark"
+import { SELF_NODE } from "@/lib/node"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
 
 const DocsPanel = lazy(() => import("#web/docs/panel"))
 
-export const WORKSPACE = "Workspace"
+export { FLEET_PAGES, WORKSPACE, type FleetAddress } from "#web/fleet/navigation"
 export const SERVER_PAGES = "Server"
 export const DOCS = "Docs"
 export const CLOSE_DOCS = "Close docs"
-export type FleetAddress = "/nodes" | "/usage" | "/hub/messaging" | "/hub/providers" | "/hub/mcp" | "/hub/env" | "/hub/library" | "/hub/memory" | "/hub/projects" | "/hub/devices" | "/hub/integrations" | "/hub/apps" | "/hub/computers" | "/hub/connect" | "/hub/push"
-export const FLEET_PAGES: { id: string; to: FleetAddress; label: string; icon: LucideIcon }[] = [
-  { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon },
-  { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon },
-  { id: "messaging", to: "/hub/messaging", label: MESSAGING, icon: MessagesSquareIcon },
-  { id: "providers", to: "/hub/providers", label: PROVIDERS, icon: KeyRoundIcon },
-  { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon },
-  { id: "env", to: "/hub/env", label: ENV_TITLE, icon: VariableIcon },
-  { id: "library", to: "/hub/library", label: LIBRARY_TITLE, icon: LibraryBigIcon },
-  { id: "memory", to: "/hub/memory", label: MEMORY_TITLE, icon: BrainIcon },
-  { id: "projects", to: "/hub/projects", label: PROJECTS_TITLE, icon: FolderGitIcon },
-  { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon },
-  { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon },
-  { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon },
-  { id: "computers", to: "/hub/computers", label: COMPUTERS_TITLE, icon: MonitorIcon },
-  { id: "connect", to: "/hub/connect", label: CONNECT_INTERFACE, icon: RadioTowerIcon },
-  { id: "push", to: "/hub/push", label: NOTIFICATIONS, icon: BellIcon },
-]
+const PAGE_ONLY = ["manage"]
+const WITH_DOCS = [...PAGE_ONLY, "docs"]
+const pageAt = (pathname: string) => FLEET_PAGES.find(({ to }) => pathname === to || pathname.startsWith(`${to}/`))
 const PAGE_LINK =
   "flex min-h-9 shrink-0 items-center gap-2 rounded-md px-2.5 text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:bg-accent aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 
@@ -52,7 +36,7 @@ function FleetDocs() {
   const { open } = useDocsNavigation()
   return (
     <DocsLinks.Provider value={open}>
-      <aside aria-label={DOCS} className="flex min-h-0 flex-col border-l bg-background max-sm:fixed max-sm:inset-0 max-sm:z-40 max-sm:pt-[env(safe-area-inset-top)] sm:w-[min(28rem,40vw)] sm:shrink-0" data-testid="fleet-docs">
+      <aside aria-label={DOCS} className="flex min-h-0 flex-1 flex-col bg-background" data-testid="fleet-docs">
         <div className="flex min-h-11 shrink-0 items-center border-b pl-3">
           <h2 className="flex-1 text-sm font-medium">{DOCS}</h2>
           <Button variant="ghost" size="icon-sm" className="m-1 pointer-coarse:size-11" aria-label={CLOSE_DOCS} onClick={close}>
@@ -70,8 +54,22 @@ function FleetDocs() {
 /** The server's pages, the nodes and the hub's own, in place of the workspace, which waits behind them as it was. A help
  * button opens the Docs panel beside the page, which keeps whatever it holds. */
 export function FleetLayout() {
+  const show = useContext(SettingsNavigation)!
   const leave = useLeaveFleet()
+  const hub = useApp(hubName)
+  const pathname = useRouterState({ select: (state) => state.location.pathname })
+  const current = pageAt(pathname)
+  const owner = current?.group === THIS_BROWSER ? THIS_BROWSER : `${HUB}: ${hub}`
+  const nav = useRef<HTMLElement>(null)
+  useEffect(() => {
+    nav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [pathname])
   const docs = useFleetDocs()
+  const closeDocs = useCloseFleetDocs()
+  const overlay = usePhoneLayout()
+  const returnFocus = useFocusReturn(docs && overlay)
+  const split = docs && !overlay
+  const layout = useDefaultLayout({ id: "caudra-manage-docs", panelIds: split ? WITH_DOCS : PAGE_ONLY, onlySaveAfterUserInteractions: true })
   const wide = useRouterState({ select: (state) => state.matches.some((match) => match.staticData.wide === true) })
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="fleet">
@@ -80,23 +78,50 @@ export function FleetLayout() {
           <ArrowLeftIcon />
           {WORKSPACE}
         </Button>
-        <HelpButton topic="server-pages" label={SERVER_PAGES} className="ml-auto pointer-coarse:size-11" />
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 px-2 text-sm text-muted-foreground" title={owner}>
+          {current?.group !== THIS_BROWSER && <MachineMark node={SELF_NODE} />}
+          <span className="truncate">{owner}</span>
+        </span>
+        <Button size="sm" variant="ghost" onClick={() => show("manage")} className="pointer-coarse:min-h-11">
+          <SearchIcon />{MANAGE}
+        </Button>
+        <HelpButton topic="server-pages" label={SERVER_PAGES} className="pointer-coarse:size-11" />
       </header>
-      <div className="flex min-h-0 flex-1 max-sm:flex-col">
-        <nav aria-label={SERVER_PAGES} className="flex shrink-0 gap-1 overflow-x-auto p-2 max-sm:border-b sm:w-52 sm:flex-col sm:border-r">
-          {FLEET_PAGES.map(({ id, to, label, icon: Icon }) => (
-            <Link key={id} to={to} className={PAGE_LINK} data-testid={`fleet-page-${id}`}>
-              <Icon aria-hidden className="size-4" />
-              {label}
-            </Link>
+      <div className="flex min-h-0 flex-1 max-md:flex-col">
+        <nav ref={nav} aria-label={SERVER_PAGES} className="flex shrink-0 gap-1 overflow-auto p-2 max-md:border-b md:w-52 md:flex-col md:border-r">
+          {FLEET_PAGES.map(({ id, to, label, icon: Icon, group }, index) => (
+            <div key={id} className="contents">
+              {group !== FLEET_PAGES[index - 1]?.group && <h2 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground max-md:hidden">{group}</h2>}
+              <Link to={to} className={PAGE_LINK} data-testid={`fleet-page-${id}`}>
+                <Icon aria-hidden className="size-4" />
+                {label}
+              </Link>
+            </div>
           ))}
         </nav>
-        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
-          <div className={cn("mx-auto flex flex-col gap-4 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]", wide ? "max-w-6xl" : "max-w-3xl")}>
-            <Outlet />
-          </div>
-        </main>
-        {docs && <FleetDocs />}
+        <ResizablePanelGroup orientation="horizontal" className="min-h-0 min-w-0 flex-1" defaultLayout={layout.defaultLayout} onLayoutChanged={layout.onLayoutChanged}>
+          <ResizablePanel id="manage" minSize={split ? "24rem" : 0} className="flex min-h-0 flex-col">
+            <main className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+              <div className={cn("mx-auto flex flex-col gap-4 p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]", wide ? "max-w-6xl" : "max-w-3xl")}>
+                <Outlet />
+              </div>
+            </main>
+          </ResizablePanel>
+          {split && <>
+            <ResizableHandle withHandle aria-label="Resize docs" className="hover:bg-ring focus-visible:bg-ring" />
+            <ResizablePanel id="docs" defaultSize="36%" minSize="18rem" className="flex min-h-0 flex-col">
+              <FleetDocs />
+            </ResizablePanel>
+          </>}
+        </ResizablePanelGroup>
+        {docs && overlay && (
+          <Sheet open onOpenChange={open => { if (!open) closeDocs() }}>
+            <SheetContent showCloseButton={false} aria-describedby={undefined} onCloseAutoFocus={returnFocus} className="gap-0 pt-[env(safe-area-inset-top)] data-[side=right]:w-full data-[side=right]:sm:max-w-none">
+              <SheetTitle className="sr-only">{DOCS}</SheetTitle>
+              <FleetDocs />
+            </SheetContent>
+          </Sheet>
+        )}
       </div>
     </div>
   )
@@ -107,15 +132,17 @@ export function FleetLayout() {
 export function PageHeader({ title, topic, description, actions }: { title: ReactNode; topic?: HelpTopic; description?: ReactNode; actions?: ReactNode }) {
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const heading = useRef<HTMLHeadingElement>(null)
+  const Icon = pageAt(pathname)?.icon
   useEffect(() => {
     heading.current?.focus({ preventScroll: true })
   }, [pathname])
   return (
     <header className="flex flex-col gap-1">
       <div className="flex flex-wrap items-center gap-1">
-        <h1 ref={heading} tabIndex={-1} className="text-lg font-semibold outline-none">{title}</h1>
+        {Icon && <Icon aria-hidden className="mr-1 size-5 shrink-0 text-muted-foreground" />}
+        <h1 ref={heading} tabIndex={-1} className="min-w-0 text-lg font-semibold wrap-anywhere outline-none">{title}</h1>
         {topic && typeof title === "string" && <HelpButton topic={topic} label={title} />}
-        {actions && <div className="ml-auto flex items-center gap-2">{actions}</div>}
+        {actions && <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div>}
       </div>
       {description && <p className="text-sm text-muted-foreground">{description}</p>}
     </header>

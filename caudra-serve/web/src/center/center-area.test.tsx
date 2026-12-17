@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -14,6 +14,7 @@ import { contextAttachment } from "@/composer/draft"
 import type { BrowserNews } from "@/events/stream"
 import { drawnWith } from "#web/test/drawn"
 import { ALL_TABS, TAB_SWITCHER } from "#web/lib/menu-labels"
+import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { appRouter } from "#web/router"
 import { createAppStore, StoreContext, terminalTab, type AppStore, type ServerInfo } from "@/store"
@@ -22,6 +23,7 @@ const FIRST = terminalTab(1, SELF_NODE)
 const SECOND = terminalTab(2, SELF_NODE)
 const PANE = '[data-testid="center-pane"]'
 const TAB = '[role="tab"]'
+const TAB_MENU = '[data-slot="context-menu-content"]'
 const SIGN_IN = '[data-testid="sign-in"]'
 const SERVER_SUMMARY = '[data-testid="server-summary"]'
 const INFO: ServerInfo = { version: "0.3.0", pid: 42, started_at: "2026-11-25T00:00:00Z", ephemeral: false }
@@ -47,6 +49,7 @@ const mounted: Root[] = []
 
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  jest.useRealTimers()
   document.body.replaceChildren()
 })
 
@@ -137,6 +140,21 @@ test("a split shows two panes and moves the content without remounting it", asyn
   expect(panes[1]!.getAttribute("aria-label")).toBe("Pane 2")
   expect(document.querySelector(SIGN_IN)).toBe(chat)
   expect(panes[0]!.contains(chat)).toBe(true)
+})
+
+test("chats with the same title show their working folders until renamed", async () => {
+  const store = signedOutStore()
+  const first = { ...emptySession(SESSION, DIR), title: "Review" }
+  const second = { ...emptySession(OTHER, "/checkout"), title: first.title }
+  store.setState({ sessions: { [SESSION]: first, [OTHER]: second } })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().openCenterTab(chatTab(OTHER, SELF_NODE))
+  await mount(store)
+  const label = (id: string) => document.querySelector(`[data-tab-id="${chatTabId(id)}"] ${TAB}`)!.textContent
+  expect(label(SESSION)).toContain("project")
+  expect(label(OTHER)).toContain("checkout")
+  await act(async () => store.setState({ sessions: { [SESSION]: first, [OTHER]: { ...second, title: "Ship" } } }))
+  expect(label(SESSION)).not.toContain("project")
 })
 
 test("two chats sit side by side, each showing its own session", async () => {
@@ -285,6 +303,38 @@ test("pinned tabs lead the bar, and their pin button unpins them", async () => {
 
   expect(tabNames(pinned())).toEqual(["Home"])
   expect(store.getState().center.groups.main).toMatchObject({ tabs: [HOME_TAB, tabId(SECOND), tabId(FIRST)], pinned: 1 })
+})
+
+test("starting a tab drag cancels a pending long press and blocks context menus until dragend", async () => {
+  const container = await mount(signedOutStore())
+  const tab = container.querySelector<HTMLElement>(`${TAB}[aria-selected="true"]`)!
+  jest.useFakeTimers()
+  tab.focus()
+  act(() => void tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" })))
+  const start = Object.assign(new Event("dragstart", { bubbles: true }), { dataTransfer: new DataTransfer() })
+  act(() => void tab.dispatchEvent(start))
+  try {
+    await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
+    expect(document.querySelectorAll(TAB_MENU)).toHaveLength(0)
+    const menu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true })
+    await act(async () => void tab.dispatchEvent(menu))
+    expect(menu.defaultPrevented).toBe(true)
+    expect(document.querySelectorAll(TAB_MENU)).toHaveLength(0)
+    expect(document.activeElement === tab).toBe(true)
+  } finally {
+    act(() => void tab.dispatchEvent(new DragEvent("dragend", { bubbles: true })))
+  }
+  await act(async () => void tab.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 })))
+  expect(document.querySelector(TAB_MENU)).not.toBeNull()
+})
+
+test("a stationary touch still opens the tab menu", async () => {
+  const container = await mount(signedOutStore(), true)
+  const tab = container.querySelector(`${TAB}[aria-selected="true"]`)!
+  jest.useFakeTimers()
+  act(() => void tab.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "touch" })))
+  await act(async () => jest.advanceTimersByTime(LONG_PRESS_MS))
+  expect(document.querySelector(TAB_MENU)).not.toBeNull()
 })
 
 test("Home has no close or unpin button, and does not drag", async () => {

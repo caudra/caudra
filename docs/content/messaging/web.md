@@ -107,7 +107,7 @@ The hub collects items that need attention across all linked machines in one inb
 
 ### The inbox in the web UI
 
-Open `Settings` then `Inbox`, or select `Needs review` under `Inbox` on the [Messaging page](#the-messaging-page). Both show the same items. `Inbox` tells you if hub mail is unavailable.
+Open `Settings` > `Inbox…`, or select `Needs review` under `Inbox` on the [Messaging page](#the-messaging-page). Both show the same items. `Inbox` tells you if hub mail is unavailable.
 
 Each entry shows recipient, age, sender, and reason. Labels after the sender identify webhooks, scripts, and other machines.
 

@@ -3,6 +3,7 @@ import { memo, useContext, useMemo } from "react"
 import { askAbout, attend, attendCall } from "#web/chat/attention"
 import { isOpen } from "@/chat/calls"
 import { DelegatedCall } from "#web/chat/children/delegated-call"
+import { BATCH_TOOL, isTool } from "@/chat/child-calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { toolCiteLabel } from "#web/chat/cite-source"
 import { foldsAway, standsOut, useDensity } from "#web/chat/density"
@@ -21,7 +22,7 @@ import { ToolHeader } from "#web/chat/tools/header"
 import { useHeldHeight } from "#web/chat/tools/held-height"
 import { useOutputBox } from "#web/chat/tools/output-box"
 import { boxedHeader, boxesOutput } from "@/chat/output-box"
-import { foldsWithWork, frameOf, headerOf, rowName, tierOf, toolDetails } from "@/chat/tools/model"
+import { foldsWithWork, frameOf, headerOf, isFailure, rowName, tierOf, toolDetails, type Tier } from "@/chat/tools/model"
 import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "#web/chat/tools/provenance"
@@ -35,6 +36,13 @@ import { MediaRow } from "#web/media/row"
 
 export const REVIEW_APPROVAL = "Review"
 
+/** The frame a call of `tier` draws: a batch that went as asked is a line
+ * over its calls, the way a run of calls is, since each call speaks for
+ * itself; one that failed or changed its arguments keeps its box. */
+function rowFrame(call: ToolItem["call"], tier: Tier, depth: number): Tier {
+  return tier === "card" && isTool(call, BATCH_TOOL) && !isFailure(call) && !call.revised ? "row" : frameOf(tier, depth)
+}
+
 /** A call in its tier: a line that opens on request, a card that shows its
  * body, or a window over what a running call prints. The reader's choice of
  * open or closed outlives the row. A card open only because it ran as a
@@ -42,9 +50,10 @@ export const REVIEW_APPROVAL = "Review"
  * view; one open for what it is (a write, a diff, a call that `standsOut`)
  * never does. Its line only opens and closes it; `Open full` takes its
  * file or change to the workbench. While it runs, and after that for as long
- * as it is the last row, its body never gets shorter. Under another row it
- * draws no box (`frameOf`). While a shell command's output box shows, the
- * box's status line tells its time and how it ended, and the header does not. */
+ * as it is the last row, its body never gets shorter. Under another row, or
+ * as a batch that went well, it draws no box (`rowFrame`). While a shell
+ * command's output box shows, the box's status line tells its time and how it
+ * ended, and the header does not. */
 export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const { sessionId = "" } = useContext(ServicesContext)
   const depth = useNestingDepth()
@@ -74,7 +83,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
       ref={awayRef}
       className={`tool ${STICKY_SCOPE}`}
       data-tier={tier}
-      data-frame={frameOf(tier, depth)}
+      data-frame={rowFrame(call, tier, depth)}
       data-nested={depth > 0 || undefined}
       data-open={open}
       data-testid="tool-card"

@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
 import { trayRows } from "./queue"
-import { backToLatest, cardDetails, delegationCard, openConversation, revealEarlier, shoot } from "./timeline"
+import { backToLatest, delegationCard, openConversation, revealEarlier, shoot } from "./timeline"
 import { startSession } from "./actions"
 
 const SHOTS = "p7-worst"
@@ -164,6 +164,9 @@ test("a long prompt with an unbroken token, right-to-left text with emoji, a 2,0
   await expect(diffBody).toContainText(DIFF_LINE.slice(0, DIFF_LINE_SHOWN))
   await expect(diffCard).not.toContainText(COMPUTING)
   await expect(diffCard.locator(".tool-change-roster")).toHaveText(DIFF_COUNTS)
+  const inlineDiff = diffCard.getByTestId("change-diff")
+  await expect(inlineDiff).toHaveCSS("border-width", "0px")
+  await expect(inlineDiff).toHaveCSS("border-radius", "0px")
   expect(await diffBody.evaluate((body) => body.scrollWidth > body.clientWidth || [...body.querySelectorAll("*")].some((node) => node.scrollWidth > node.clientWidth))).toBe(true)
   await fits(page, diffCard)
   await shoot(page, info, SHOTS, "03-long-diff-line")
@@ -235,11 +238,11 @@ test("a child of two hundred steps keeps its card the size it had at twenty, and
     { jsonrpc: "2.0", method: "_caudra/subagent/progress", params: { sessionId: session, subagentId: CHILD, durationMs: 90_000, turnCount: to, toolCallCount: to, tokensUsed: to * 12_000, activity: "responding" } },
   ]
   await heard(page, steps(0, CHILD_STEPS_EARLY))
-  const details = await cardDetails(card)
-  await expect(details).toContainText(`src/module-${CHILD_STEPS_EARLY - 1}.ts`)
+  const recent = card.locator('.delegation-steps[data-depth="0"]')
+  await expect(recent).toContainText(`src/module-${CHILD_STEPS_EARLY - 1}.ts`)
   const early = (await card.boundingBox())!.height
   await heard(page, steps(CHILD_STEPS_EARLY, CHILD_STEPS))
-  await expect(details).toContainText(`src/module-${CHILD_STEPS - 1}.ts`)
+  await expect(recent).toContainText(`src/module-${CHILD_STEPS - 1}.ts`)
   expect(Math.abs((await card.boundingBox())!.height - early)).toBeLessThanOrEqual(SLACK_PX)
   await fits(page, card)
   await shoot(page, info, SHOTS, "06-child-card")

@@ -19,6 +19,7 @@ import { Participants } from "#web/messaging/participants"
 import { DEFAULT_BOX, INBOX_BOXES, MESSAGING, MESSAGING_PATH, MESSAGING_VIEWS, messagingSearch, nextSearch, viewOf, type InboxBox, type MessagingView } from "#web/messaging/search"
 import { TopicEditor, Topics } from "#web/messaging/topics"
 import { Work } from "#web/messaging/work"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { relativeTime } from "@/apps/text"
 import { SELF_NODE } from "@/lib/node"
 import { useApp } from "@/store"
@@ -125,9 +126,10 @@ function ScopePicker({ data, node, go }: { data: Snapshot; node: string | undefi
       </SelectTrigger>
       <SelectContent>
         <SelectItem value={ALL}>{ALL_MACHINES}</SelectItem>
-        {hub && <SelectItem value={hub.node}>{THIS_HUB}</SelectItem>}
+        {hub && <SelectItem value={hub.node}><MachineMark node={SELF_NODE} />{THIS_HUB}</SelectItem>}
         {nodes.map((machine) => (
           <SelectItem key={machine.node} value={machine.node}>
+            <MachineMark node={machine.node} />
             {machine.machine}
           </SelectItem>
         ))}

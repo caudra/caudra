@@ -183,7 +183,7 @@ export function PairDeviceDialog() {
   return (
     <Dialog open={pairing !== null} onOpenChange={openChange}>
       <DialogTrigger asChild>
-        <Button data-testid="pair-device">
+        <Button size="sm" data-testid="pair-device">
           <QrCodeIcon />
           Pair a device
         </Button>

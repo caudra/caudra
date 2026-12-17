@@ -1,5 +1,6 @@
-import { CloudOffIcon, MonitorIcon, TerminalIcon, type LucideIcon } from "lucide-react"
+import { CloudOffIcon, TerminalIcon, type LucideIcon } from "lucide-react"
 
+import { MachineMark } from "#web/nodes/machine-mark"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { SessionStatus as Status } from "@/events/stream"
 import { isLocalNode, nodeLabel, OFFLINE, useApp, type AppState } from "@/store"
@@ -43,10 +44,9 @@ export function heldInTerminal(state: AppState, id: string): boolean {
 /** The machine a session is on, or the terminal there that holds it. */
 function Machine({ node, terminal }: { node: NodeId; terminal: boolean }) {
   const label = useApp((state) => nodeLabel(state, node))
-  const Icon = terminal ? TerminalIcon : MonitorIcon
   return (
     <span className="flex min-w-0 items-center gap-1">
-      <Icon aria-hidden className="size-3 shrink-0" />
+      {terminal ? <TerminalIcon aria-hidden className="size-3 shrink-0" /> : <MachineMark node={node} className="size-3" />}
       <span className="truncate" data-testid="status-node">
         {terminal ? terminalOn(label) : label}
       </span>

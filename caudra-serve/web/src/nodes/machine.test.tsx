@@ -130,7 +130,18 @@ test("a hub chat's chip and panel name the hub once another machine is paired", 
 
   expect(markup).toContain(`>${HUB}</span>`)
   expect(markup).toContain(`On ${HUB}`)
-  expect(markup).toContain("lucide-server")
+  expect(markup).toContain('data-machine="local"')
+})
+
+test("a process of the server's machine is marked as the server's machine, apart from its state", () => {
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={store({ listed: { kind: "local", online: false } })}>
+      <MachineChip node={NODE} sessionId={SESSION} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toContain('data-machine="local"')
+  expect(markup).toContain(REACH_TEXT.offline)
 })
 
 test("the server's own node shows no chip or panel name while no other is paired", () => {

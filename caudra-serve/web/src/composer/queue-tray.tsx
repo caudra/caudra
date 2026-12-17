@@ -2,7 +2,6 @@ import {
   ArrowDownIcon,
   ArrowUpIcon,
   ChevronDownIcon,
-  ChevronUpIcon,
   GripVerticalIcon,
   ListOrderedIcon,
   ListStartIcon,
@@ -30,6 +29,7 @@ import {
   type Ref,
   type RefObject,
 } from "react"
+import { createPortal } from "react-dom"
 import { toast } from "sonner"
 
 import {
@@ -130,16 +130,19 @@ function Notice({ text, dismiss }: { text: string; dismiss: () => void }) {
   )
 }
 
-/** The session's queue above the composer: sections in the order turns claim
- * them, rows to drag, a menu per row, and keys while it has focus. On a phone
- * one summary row opens the same tray in a sheet. */
+/** The session's queue: its count, in `summaryIn` where given, which opens the
+ * tray above the message box, or on a phone the same tray in a sheet. The
+ * tray holds sections in the order turns claim them, rows to drag, a menu per
+ * row, and keys while it has focus. A notice shows while the tray is shut. */
 export function QueueTray({
   sessionId,
   returnFocus,
+  summaryIn,
   ref,
 }: {
   sessionId: string
   returnFocus: () => void
+  summaryIn?: HTMLElement | null
   ref?: Ref<TrayHandle>
 }) {
   const queue = useApp((state) => shownQueue(controlsOf(state, sessionId)))
@@ -147,12 +150,13 @@ export function QueueTray({
   const patchControls = useApp((state) => state.patchControls)
   const phone = useSmallScreen()
   const [open, setOpen] = useState(false)
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState(true)
   const [focusWanted, setFocusWanted] = useState(false)
   const [spoken, announce] = useAnnouncer()
   const held = useRef<HeldFocus | null>(null)
   const summaryWanted = useRef(false)
   const summaryButton = useRef<HTMLButtonElement>(null)
+  const trayId = useId()
   const waiting = queue === null ? 0 : waitingCount(queue.items)
   useImperativeHandle(ref, () => ({
     focus: () => {
@@ -170,16 +174,18 @@ export function QueueTray({
 
   useLayoutEffect(() => {
     const lost = held.current !== null && !held.current.element.isConnected && focusDropped()
-    if (!summaryWanted.current && !lost) return
+    const wanted = summaryWanted.current
+    if (!wanted && !lost) return
     summaryWanted.current = false
     held.current = null
-    if (summaryButton.current) summaryButton.current.focus()
+    if (wanted && summaryButton.current) summaryButton.current.focus()
     else if (lost) returnFocus()
   })
 
   const dismiss = () => patchControls(sessionId, { queueNotice: null })
   // A modal sheet hides everything outside it from assistive technology, so while it is open the one live region moves into it.
   const sheetOpen = phone && open && waiting > 0
+  const expanded = waiting > 0 && (phone ? open : !collapsed)
   const live = (
     <p className="sr-only" role="status" aria-atomic data-testid="queue-announcement">
       {spoken}
@@ -199,31 +205,34 @@ export function QueueTray({
       leave={leave}
     />
   )
-  const summary = (
+  const summary = waiting > 0 && (
     <button
       ref={summaryButton}
       type="button"
       className="queue-summary"
-      aria-expanded={phone ? open : false}
+      aria-expanded={expanded}
+      aria-controls={expanded && !phone ? trayId : undefined}
+      title={TRAY_LABEL}
       data-keeps-keyboard
-      onClick={() => (phone ? setOpen(true) : setCollapsed(false))}
+      onClick={() => (phone ? setOpen(true) : setCollapsed(!collapsed))}
       data-testid="queue-summary"
     >
-      <ListOrderedIcon className="size-4" aria-hidden />
+      <ListOrderedIcon aria-hidden />
       <span>{queuedText(waiting)}</span>
-      <ChevronUpIcon className="ml-auto size-4" aria-hidden />
     </button>
+  )
+  const placed = summaryIn === undefined ? summary : summaryIn !== null && summary && createPortal(summary, summaryIn)
+  const noticeRow = notice !== null && (
+    <div className="queue-dock">
+      <Notice text={notice.text} dismiss={dismiss} />
+    </div>
   )
   const dock =
     queue === null || waiting === 0 ? (
-      notice !== null && (
-        <div className="queue-dock">
-          <Notice text={notice.text} dismiss={dismiss} />
-        </div>
-      )
+      noticeRow
     ) : phone ? (
-      <div className="queue-dock">
-        {summary}
+      <>
+        {!sheetOpen && noticeRow}
         <Sheet open={open} onOpenChange={setOpen}>
           <SheetContent
             side="bottom"
@@ -246,21 +255,22 @@ export function QueueTray({
             })}
           </SheetContent>
         </Sheet>
-      </div>
+      </>
+    ) : collapsed ? (
+      noticeRow
     ) : (
-      <section className="queue-dock" aria-label={TRAY_LABEL} data-testid="queue-tray">
-        {collapsed
-          ? summary
-          : body(queue, "h2", returnFocus, () => {
-              summaryWanted.current = !isTextField(document.activeElement)
-              setCollapsed(true)
-            })}
+      <section id={trayId} className="queue-dock" aria-label={TRAY_LABEL} data-testid="queue-tray">
+        {body(queue, "h2", returnFocus, () => {
+          summaryWanted.current = !isTextField(document.activeElement)
+          setCollapsed(true)
+        })}
       </section>
     )
   return (
     <>
       {!sheetOpen && live}
       {dock}
+      {placed}
     </>
   )
 }

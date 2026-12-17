@@ -55,7 +55,7 @@ Programs without `caudra`, such as CI services or home automation systems, can p
 caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 ```
 
-While hub mail is available, the [web UI](/docs/serve/web-ui/) sidebar offers `Webhooks` under `Settings`. List, create, change, or revoke tokens there. Save the secret and signing key at creation because the dialog shows them once.
+In the [web UI](/docs/serve/web-ui/), open `Settings` > `Manage` > `Webhooks` to list, create, change, or revoke tokens. `Webhooks` appears only when hub mail is available. Save the secret and signing key at creation because the dialog shows them once.
 
 Use `POST /mail/send` for one name or `POST /mail/publish` for one topic. For example:
 

@@ -327,6 +327,11 @@
 .tool:is([data-frame="card"], [data-frame="window"]) > .tool-body {
   padding: 0.5rem 0.75rem 0.75rem;
 }
+/* A card drawn as a line on the timeline hangs its calls on the rail a run
+ * of calls draws, under its state icon. */
+.tool[data-tier="card"][data-frame="row"]:not([data-nested]) > .tool-body {
+  padding: 0.125rem 0 0.25rem var(--rail-indent);
+}
 .tool-tail {
   max-height: 16rem;
   overflow: auto;
@@ -377,6 +382,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.tool-text.tool-nowrap { white-space: pre; }
 .tool-caption {
   font-size: 0.75rem;
   font-weight: 500;
@@ -450,9 +456,18 @@
   font-style: italic;
   color: var(--muted-foreground);
 }
-.tool-change-body {
-  min-width: 0;
-  overflow-x: auto;
+.tool-change + .tool-change {
+  border-top: 1px solid var(--border);
+  padding-top: 0.5rem;
+}
+.tool-change > section {
+  border: 0;
+  border-radius: 0;
+}
+.tool-change .tool-text {
+  padding: 0;
+  border-radius: 0;
+  background: none;
 }
 .tool-patch > [data-kind="added"] {
   background: color-mix(in oklab, oklch(0.7 0.15 150) 14%, transparent);
@@ -509,7 +524,7 @@
   --sticky-ground: var(--sticky-under);
 }
 @media (pointer: fine) {
-  .tool[data-nested] > .tool-header .tool-toggle {
+  .tool[data-nested] > .tool-header > :is(.tool-toggle, .row-details, .tool-action) {
     min-height: 1.5rem;
   }
 }
@@ -621,6 +636,17 @@
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
   outline-offset: 2px;
+}
+.output-box-scroll[data-wrap] {
+  overflow-x: hidden;
+  scroll-snap-type: none;
+  height: auto;
+  max-height: calc(var(--box-cap) * var(--box-line));
+}
+.output-box-scroll[data-wrap] .output-box-text {
+  width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .output-box-scroll[data-captured] {
   overflow-y: auto;

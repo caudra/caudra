@@ -13,7 +13,8 @@ import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
 import { useDocumentTitle } from "#web/components/document-title"
 import { Notice } from "#web/components/surfaces/notice"
-import { RestartServerDialog, settingsActions } from "#web/components/settings-menu"
+import { RestartServerDialog, SettingsDialog, settingsActions, useDestinations } from "#web/components/settings-menu"
+import { SettingsNavigation, type SettingsPanel } from "#web/fleet/navigation"
 import { NEW_SESSION, ShellContext, type Shell } from "#web/components/shell"
 import {
   Dialog,
@@ -51,7 +52,7 @@ import { WatchSheet } from "#web/watch/watch-sheet"
 import { useLeaveFleet, usePanel } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
-import { openChildOf, StoreContext, useApp, webhooksOn } from "@/store"
+import { openChildOf, StoreContext, useApp } from "@/store"
 import { undoHistory } from "@/lib/undo"
 import { undoFailed } from "#web/lib/toast"
 import type { PaletteAction } from "#web/palette/palette"
@@ -180,7 +181,8 @@ function ShownGroupPicker({ close }: { close: () => void }) {
  * a tab switch or a worktree change leaves the shortcuts undrawn. */
 function ShellPalette({ close, bindings, shell }: { close: () => void; bindings: Keybinding[]; shell: Shell }) {
   const online = useApp((state) => state.connection === "online")
-  const webhooks = useApp(webhooksOn)
+  const pages = useDestinations()
+  const show = useContext(SettingsNavigation)!
   const activeGroup = useApp((state) => state.center.activeGroup)
   const openUntitled = useApp((state) => state.openUntitled)
   const shownTab = useApp((state) => activeTab(state.center))
@@ -214,7 +216,7 @@ function ShellPalette({ close, bindings, shell }: { close: () => void; bindings:
           ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
           ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
         ].map(inWorkspace),
-        ...settingsActions(shell, online, webhooks),
+        ...settingsActions(shell, online, pages, show),
         ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
       ]}
     />
@@ -229,9 +231,9 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<"provider-accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
+  const [sheet, setSheet] = useState<SettingsPanel | "provider-accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
   const returnFromHelp = useFocusReturn(help)
-  const returnFromSheet = useFocusReturn(sheet !== null)
+  const returnFromSheet = useFocusReturn(palette || sheet !== null)
   const shell = useMemo<Shell>(() => {
     const show = (to: FleetAddress) => {
       setSheet(null)
@@ -461,16 +463,21 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   }, [signedIn])
   return (
     <ShellContext.Provider value={shell}>
-      {children}
+      <SettingsNavigation.Provider value={setSheet}>
+        {children}
+        {palette && (
+          <Suspense fallback={null}>
+            <ShellPalette close={() => setPalette(false)} bindings={bindings} shell={shell} />
+          </Suspense>
+        )}
+        {(sheet === "preferences" || sheet === "manage") && (
+          <SettingsDialog panel={sheet} close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} />
+        )}
+      </SettingsNavigation.Provider>
       {newTab && <ShownGroupPicker close={() => setNewTab(false)} />}
       {picker && (
         <Suspense fallback={null}>
           <WorkbenchPicker kind={picker} close={() => setPicker(null)} />
-        </Suspense>
-      )}
-      {palette && (
-        <Suspense fallback={null}>
-          <ShellPalette close={() => setPalette(false)} bindings={bindings} shell={shell} />
         </Suspense>
       )}
       <WebhooksPanel
@@ -484,7 +491,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onCloseAutoFocus={returnFromSheet}
         openMessaging={() => shell.openMessaging("inbox")}
       />
-      <RestartServerDialog open={sheet === "restart"} onOpenChange={(open) => setSheet(open ? "restart" : null)} />
+      <RestartServerDialog open={sheet === "restart"} onOpenChange={(open) => setSheet(open ? "restart" : null)} onCloseAutoFocus={returnFromSheet} />
       <WatchSheet />
       <PageTitle />
       <SeenSessions />

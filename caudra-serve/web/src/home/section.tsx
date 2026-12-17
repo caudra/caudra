@@ -1,12 +1,13 @@
-import { ChevronRightIcon, MonitorIcon, ServerIcon } from "lucide-react"
+import { ChevronRightIcon } from "lucide-react"
 import { cn } from "cn"
 import { useState, type ReactNode } from "react"
 
 import { Control } from "#web/browser/control"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { MachineMark } from "#web/nodes/machine-mark"
+import type { NodeId } from "@/lib/node"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { machineLabel, useApp } from "@/store"
 
@@ -20,7 +21,12 @@ const SECTION_OPEN = "open"
 export function MachineBadge({ node }: { node: NodeId }) {
   const label = useApp((state) => machineLabel(state, node))
   if (label === null) return null
-  return <StatusPill tone="muted" size="sm" icon={node === SELF_NODE ? ServerIcon : MonitorIcon} label={label} data-testid="machine-badge" />
+  return (
+    <Badge variant="secondary" className="gap-1" data-testid="machine-badge">
+      <MachineMark node={node} />
+      <span>{label}</span>
+    </Badge>
+  )
 }
 
 /** A row that opens what it names, with what it says below its name. While `unavailable`
@@ -69,15 +75,26 @@ function MoreLink({ more }: { more: More }) {
   )
 }
 
+export function Panel({ title, testId, aside, children }: { title: string; testId: string; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="grid min-w-0 content-start gap-2" data-testid={testId} aria-label={title}>
+      <div className="flex min-h-8 min-w-0 items-center gap-2">
+        <h2 className="min-w-0 truncate text-sm font-medium text-muted-foreground">{title}</h2>
+        {aside}
+      </div>
+      {children}
+    </section>
+  )
+}
+
 /** A titled list of at most `limit` rows until asked for all, or what it says when it has none.
  * Without `empty`, a section with no rows does not show. */
 export function Section({ title, testId, rows, limit, empty, more }: { title: string; testId: string; rows: ReactNode[] | null; limit: number; empty?: string; more?: More }) {
   if (rows?.length === 0 && empty === undefined) return null
   return (
-    <section className="grid min-w-0 content-start gap-2" data-testid={testId} aria-label={title}>
-      <h2 className="flex min-h-8 items-center text-sm font-medium text-muted-foreground">{title}</h2>
+    <Panel title={title} testId={testId}>
       <Rows rows={rows} limit={limit} empty={empty} more={more} />
-    </section>
+    </Panel>
   )
 }
 

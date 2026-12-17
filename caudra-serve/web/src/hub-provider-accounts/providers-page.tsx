@@ -1,12 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
-import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, RefreshCwIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
-import { cn } from "cn"
+import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, NetworkIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
 
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
@@ -34,7 +34,6 @@ export const HUB_MODELS_DETAIL = "Models this server defines, which it can lend 
 export const OWN_MODELS = "this server's Models tab"
 export const NO_HUB_MODELS = "This server has no decision or embedding models yet. Add one on its Models tab to lend it."
 const LOADING_HUB_MODELS = "Loading models…"
-const REFRESH = "Refresh"
 export const MANAGE_NODES = "Manage nodes…"
 const ManageNodesDialog = lazy(() => import("#web/hub-provider-accounts/manage-nodes").then((module) => ({ default: module.ManageNodesDialog })))
 const HubCustomProviders = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.HubCustomProviders })))
@@ -50,6 +49,10 @@ export function useNodeLabel() {
   return (node: string) => listed.find((shown) => shown.id === node)?.label ?? shortNodeId(node)
 }
 
+export function ResourceActions({ children }: { children: ReactNode }) {
+  return <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 empty:hidden">{children}</div>
+}
+
 /** Opens the Manage nodes dialog, loaded the first time it opens and kept so closing it returns focus here. `onOpened`
  * hears it open, so a card keeps it after a save takes the last node off a resource this server cannot lend. */
 export function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpened: () => void }) {
@@ -58,7 +61,9 @@ export function ManageNodes({ onOpened, ...managed }: ManagedResource & { onOpen
   const opener = useRef<HTMLButtonElement>(null)
   return (
     <>
-      <Button ref={opener} size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => { setLoaded(true); setOpen(true); onOpened() }} data-testid="manage-nodes">{MANAGE_NODES}</Button>
+      <Button ref={opener} size="sm" variant="outline" className="pointer-coarse:min-h-11" title={MANAGE_NODES} aria-haspopup="dialog" onClick={() => { setLoaded(true); setOpen(true); onOpened() }} data-testid="manage-nodes">
+        <NetworkIcon />{MANAGE_NODES}
+      </Button>
       {loaded && (
         <Suspense fallback={null}>
           <ManageNodesDialog {...managed} open={open} onOpenChange={setOpen} opener={opener} />
@@ -151,7 +156,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
     />
   )
   return (
-    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={pills} meta={meta} aside={manage} data-testid="hub-provider-account">
+    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-provider-account">
       {(providerAccount.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
           {providerAccount.hub_reading && <HubOwnReading reading={providerAccount.hub_reading} freshest={freshest?.reader === "hub"} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
@@ -191,7 +196,7 @@ function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: 
       onOpened={() => setManaged(true)}
     />
   )
-  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={pills} meta={meta} aside={manage} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
+  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
 }
 
 /** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */
@@ -240,10 +245,7 @@ export function HubProvidersPage() {
         description={HUB_PROVIDERS_DETAIL}
         actions={
           <>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={() => { void refresh(); reloadOwn() }} title={REFRESH} data-testid="hub-provider-accounts-refresh">
-              <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
-              <span className="max-sm:sr-only">{REFRESH}</span>
-            </Button>
+            <RefreshButton busy={busy} refresh={() => { void refresh(); reloadOwn() }} testId="hub-provider-accounts-refresh" />
             <AddProviderDialog onAdded={(slug) => { setAdded(slug); reloadBoth() }} />
             <HubLoginDialog onSigned={reloadBoth} />
           </>

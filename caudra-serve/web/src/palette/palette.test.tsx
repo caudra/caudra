@@ -113,6 +113,16 @@ function type(text: string) {
 
 const shown = () => document.body.textContent ?? ""
 
+test("an action alias finds the original command without leaving the current page", async () => {
+  const ran: string[] = []
+  await mountPalette({ actions: [{ id: "env", label: "Open Env & secrets", aliases: "Hub environment", run: () => ran.push("env") }], reveal: () => ran.push("reveal") })
+  type("> hub secrets")
+  const result = document.querySelector<HTMLElement>('[role="option"]')!
+  expect(result.textContent).toContain("Open Env & secrets")
+  await act(async () => result.click())
+  expect(ran).toEqual(["env"])
+})
+
 /** Lets the palette's timers and answers land, a turn at a time, until
  * `check` holds. */
 async function settled(check: () => boolean) {

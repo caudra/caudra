@@ -20,7 +20,8 @@ import { homeFiles, homePlaces, homeSessions, projectName, scopeName, soleChecko
 import { useOverview } from "#web/home/use-overview"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useNow } from "#web/hooks/use-now"
-import { Disclosure, MachineBadge, Row, Rows, Section, useSectionOpen } from "#web/home/section"
+import { Disclosure, MachineBadge, Panel, Row, Rows, Section, useSectionOpen } from "#web/home/section"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { nodeOf, type NodeId } from "@/lib/node"
 import { baseName } from "@/lib/paths"
 import { randomId } from "@/lib/random-id"
@@ -39,15 +40,15 @@ import { machineReachable, projectsOf, remoteMachines, useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
 const OVERVIEW_LIMIT = 20
-const NEEDS_ROWS = 3
+const ACTIVE_ROWS = 3
 const LIST_ROWS = 5
 const GRAPH_COMMITS = 10
+const START = "Start"
 const OPEN_GRAPH = "Open graph"
 const NEEDS_YOU = "Needs you"
 const WORKING = "Working"
 const RESUME = "Resume"
 const RECENT_FILES = "Recent files"
-const RECENT_SESSIONS = "Recent sessions"
 const PLACES = "Projects & worktrees"
 const BOARD_CARDS = "Board cards"
 const COMMIT_GRAPH = "Commit graph"
@@ -60,13 +61,6 @@ const INDENTS = ["", "pl-4", "pl-8", "pl-12"]
 const CREATE_BUTTON = "min-h-9 pointer-coarse:min-h-11"
 
 const count = (total: number, noun: string) => `${total} ${total === 1 ? noun : `${noun}s`}`
-
-/** How many `sessions` there are and how long ago the newest changed. */
-function recentSummary(sessions: ListedSession[], now: number): string {
-  const newest = sessions[0]?.updatedAt
-  const ago = newest === undefined ? null : age(newest, now)
-  return ago === null ? count(sessions.length, "session") : `${count(sessions.length, "session")}${PLACE_SEPARATOR}${ago}`
-}
 
 function SessionItem({ session }: { session: ListedSession }) {
   const now = useNow()
@@ -177,6 +171,7 @@ function MachineItem({ machine }: { machine: { id: NodeId; label: string; sessio
       testId="home-machine"
       data-node={machine.id}
       title={machine.label}
+      icon={<MachineMark node={machine.id} />}
       details={[reachable ? "Online" : "Offline", count(machine.sessions.total, "session")]}
       onOpen={() => void navigate({ to: "/nodes/$node/overview", params: { node: machine.id } })}
     />
@@ -189,12 +184,12 @@ function CreateButton({ item }: { item: NewTabItem }) {
   const { names, refusals } = useMachineNotes([...new Set((places ?? []).map((place) => place.node))])
   const face = <>{item.icon}{item.short}</>
   if (places === undefined) {
-    return <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.note ?? item.label} data-testid={`home-${item.id}`} onClick={item.run}>{face}</Button>
+    return <Button type="button" variant="ghost" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.note ?? item.label} data-testid={`home-${item.id}`} onClick={item.run}>{face}</Button>
   }
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.label} data-testid={`home-${item.id}`}>{face}<ChevronDownIcon /></Button>
+        <Button type="button" variant="ghost" size="sm" className={CREATE_BUTTON} disabled={item.disabled} title={item.label} data-testid={`home-${item.id}`}>{face}<ChevronDownIcon /></Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="max-h-(--radix-dropdown-menu-content-available-height) max-w-80 overflow-y-auto">
         {places.length === 0 ? <DropdownMenuItem disabled>{NO_PROJECTS}</DropdownMenuItem> : places.map((place) => {
@@ -203,6 +198,7 @@ function CreateButton({ item }: { item: NewTabItem }) {
           return (
             <DropdownMenuItem key={place.key} disabled={refusal != null} onSelect={place.open} data-testid="open-in">
               <span className="min-w-0 flex-1 truncate">{place.label}</span>
+              {names[place.node] && <MachineMark node={place.node} />}
               {note && <span className="max-w-1/2 truncate text-xs text-muted-foreground">{note}</span>}
             </DropdownMenuItem>
           )
@@ -216,12 +212,12 @@ function CreateButton({ item }: { item: NewTabItem }) {
 function CreateStrip({ group, worktree, phone }: { group: string; worktree: WorktreeRef | undefined; phone: boolean }) {
   const { open, files } = useCreateCommands(group, undefined, worktree)
   return (
-    <section className="flex flex-wrap gap-2" aria-label={CREATE} data-testid="home-create">
+    <section className="flex flex-wrap gap-1 border-t pt-3" aria-label={CREATE} data-testid="home-create">
       {open.map((item) => <CreateButton key={item.id} item={item} />)}
       {phone ? (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button type="button" variant="outline" size="sm" className={CREATE_BUTTON} data-testid="home-new-file-menu"><FilePlusIcon />{`${NEW_FILE}…`}<ChevronDownIcon /></Button>
+            <Button type="button" variant="ghost" size="sm" className={CREATE_BUTTON} data-testid="home-new-file-menu"><FilePlusIcon />{`${NEW_FILE}…`}<ChevronDownIcon /></Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start">
             {files.map((item) => <DropdownMenuItem key={item.id} onSelect={item.run} data-testid={`home-${item.id}`}>{item.icon}{item.short}</DropdownMenuItem>)}
@@ -256,15 +252,17 @@ function Header({ heading, node, branch, actions }: { heading: string; node: Nod
   )
 }
 
-/** The checkout's newest commits on their lanes, read once the section opens. */
-function GraphSection({ checkout, group }: { checkout: NonNullable<ReturnType<typeof soleCheckout>>; group: string | undefined }) {
-  const [open, setOpen] = useSectionOpen("graph")
+function GraphSection({ checkout, group, shown }: { checkout: NonNullable<ReturnType<typeof soleCheckout>>; group: string | undefined; shown: boolean }) {
   const openCenterTab = useApp((state) => state.openCenterTab)
+  const openGraph = (
+    <Button type="button" variant="link" size="sm" className="ml-auto h-auto shrink-0 px-0 pointer-coarse:min-h-11" data-testid="home-open-graph" onClick={() => openCenterTab({ kind: "graph", ...checkout.ref }, { group, focus: true })}>
+      {OPEN_GRAPH}
+    </Button>
+  )
   return (
-    <Disclosure title={COMMIT_GRAPH} summary={checkout.worktree.branch} testId="home-commits" open={open} setOpen={setOpen}>
-      <GraphRows worktree={checkout.ref} group={group} />
-      <Button type="button" variant="link" size="sm" className="mt-1 h-auto px-0" onClick={() => openCenterTab({ kind: "graph", ...checkout.ref }, { group, focus: true })}>{OPEN_GRAPH}</Button>
-    </Disclosure>
+    <Panel title={COMMIT_GRAPH} testId="home-commits" aside={openGraph}>
+      {shown && <GraphRows worktree={checkout.ref} group={group} />}
+    </Panel>
   )
 }
 
@@ -284,8 +282,6 @@ function Folded({ id, title, summary, testId, rows }: { id: string; title: strin
   )
 }
 
-/** The overview of what goes on in the picked row's scope: where new sessions start and what
- * opens there, what needs the user, what to pick up again, and the rest folded away. */
 export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   const starter = useRef<HTMLTextAreaElement>(null)
   const phone = usePhoneLayout()
@@ -323,41 +319,37 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   }, [shown, unknown, learnSessions])
   const { overview, error } = useOverview(shown, OVERVIEW_LIMIT)
   const apps = useHomeApps(shown)
-  const [workingOpen, setWorkingOpen] = useSectionOpen("working")
-  const [resume, ...older] = sessions.recent
   const terminalRoot = inputs.group?.root ?? checkout?.place.group.root ?? null
   const actions = scopeNode === null || terminalRoot === null ? [] : placeActions("home-scope", checkout?.ref ?? null, reachable, (tab) => openCenterTab(tab, { group, focus: true }), () => void openTerminal(terminalRoot, undefined, scopeNode, group))
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
   const cards = overview?.cards ?? null
   const needs = [...sessionRows(sessions.needs), ...apps.filter(needsAttention).map((app) => <AppAttentionItem key={app.name} app={app} />)]
+  const active = needs.length > 0 || sessions.working.length > 0 || sessions.recent.length > 0
+  const context = checkout !== null
+    ? <GraphSection checkout={checkout} group={group} shown={shown} />
+    : places.length > 1 && <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={LIST_ROWS} />
   return (
-    <div className="min-h-0 flex-1 overflow-auto" data-testid="home-page">
+    <div className="@container min-h-0 flex-1 overflow-auto" data-testid="home-page">
       <div className="mx-auto grid w-full max-w-6xl gap-6 p-4 md:p-6">
         <Header heading={scopeName(inputs) ?? ALL_PROJECTS} node={scopeNode} branch={checkout?.worktree.branch ?? null} actions={actions} />
         <SetupChecklist focusStarter={() => starter.current?.focus()} />
-        <SessionStarter placement="tab" promptRef={starter} />
-        {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
+        <section aria-label={START} className="grid min-w-0 gap-3 rounded-xl border bg-card p-4 text-card-foreground">
+          <SessionStarter placement="tab" promptRef={starter} />
+          {group !== undefined && <CreateStrip group={group} worktree={checkout?.ref} phone={phone} />}
+        </section>
         {error !== null && <Notice tone="danger" role="alert">{error}</Notice>}
-        {(needs.length > 0 || sessions.working.length > 0) && (
-          <div className="grid min-w-0 gap-3" data-testid="home-attention">
-            <Section title={NEEDS_YOU} testId="home-needs" rows={needs} limit={NEEDS_ROWS} />
-            {sessions.working.length > 0 && (
-              <Disclosure title={`${WORKING}${PLACE_SEPARATOR}${sessions.working.length}`} summary={null} testId="home-working" open={workingOpen} setOpen={setWorkingOpen}>
-                <Rows rows={sessionRows(sessions.working)} limit={LIST_ROWS} />
-              </Disclosure>
-            )}
-          </div>
-        )}
-        <div className={cn("grid min-w-0 gap-6", !phone && places.length > 1 && "grid-cols-2 items-start")}>
-          <div className="grid min-w-0 gap-6">
-            {resume !== undefined && <Section title={RESUME} testId="home-resume" rows={sessionRows([resume])} limit={1} />}
-            <Section title={RECENT_FILES} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} limit={LIST_ROWS} />
-          </div>
-          {places.length > 1 && <Section title={PLACES} testId="home-places" rows={places.map((place) => <PlaceItem key={place.key} place={place} group={group} />)} limit={LIST_ROWS} />}
+        <div className={cn("grid min-w-0 items-start gap-6 empty:hidden", active && context && "@4xl:grid-cols-2")}>
+          {active && (
+            <div className="grid min-w-0 gap-6">
+              <Section title={NEEDS_YOU} testId="home-needs" rows={needs} limit={ACTIVE_ROWS} />
+              <Section title={`${WORKING}${PLACE_SEPARATOR}${sessions.working.length}`} testId="home-working" rows={sessionRows(sessions.working)} limit={ACTIVE_ROWS} />
+              <Section title={RESUME} testId="home-resume" rows={sessionRows(sessions.recent)} limit={ACTIVE_ROWS} />
+            </div>
+          )}
+          {context}
         </div>
-        <div className="grid min-w-0 gap-3">
-          {older.length > 0 && <Folded id="sessions" title={RECENT_SESSIONS} summary={recentSummary(older, now)} testId="home-recent" rows={sessionRows(older)} />}
-          {checkout !== null && <GraphSection checkout={checkout} group={group} />}
+        <div className="grid min-w-0 gap-3 border-t pt-4 empty:hidden" data-testid="home-more">
+          {files.length > 0 && <Folded id="files" title={RECENT_FILES} summary={count(files.length, "file")} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} />}
           {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.repository}/${card.card}`} card={card} />)} />}
           {apps.length > 0 && <AppsSection apps={apps} summary={count(apps.length, "app")} limit={LIST_ROWS} group={group} now={now} />}
           {machines.length > 0 && <Folded id="machines" title={MACHINES} summary={`${online} online`} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} />}

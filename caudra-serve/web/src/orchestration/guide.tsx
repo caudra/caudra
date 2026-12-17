@@ -18,12 +18,15 @@ const CONFIRM_REPLACEMENT = "Confirm replacement"
  * step, Replace… behind a confirm step, the guidance it still holds, and
  * guidance it gave back. While `reason` says why it cannot guide, the field
  * stays and that one line replaces the rest. */
-export function Guide({ sessionId, taskId, reason }: { sessionId: string; taskId: string; reason: string | null }) {
+export function Guide({ sessionId, taskId, reason, draft }: { sessionId: string; taskId: string; reason: string | null; draft?: { text: string } }) {
   const guide = useApp((state) => state.guideTask)
   const returned = useApp((state) => returnedOf(state, sessionId, taskId))
   const ended = useApp((state) => controlsOf(state, sessionId).endedTasks[taskId] === true)
   const takeReturnedGuidance = useApp((state) => state.takeReturnedGuidance)
-  const [text, setText] = useState("")
+  const [text, setText] = useState(draft?.text ?? "")
+  useLayoutEffect(() => {
+    if (draft) draft.text = text
+  }, [text, draft])
   const [restored, setRestored] = useState(false)
   const [state, dispatch] = useReducer(guideTransition, { kind: "editing" })
   const submitting = useRef(false)
@@ -86,53 +89,56 @@ export function Guide({ sessionId, taskId, reason }: { sessionId: string; taskId
         </div>
       )}
       <form
-        className="p-2"
+        className="composer-form"
         onSubmit={(event) => {
           event.preventDefault()
           submit(false)
         }}
       >
-        <div className="composer-field">
-          <Textarea
-            ref={field}
-            value={text}
-            aria-label={GUIDE_FIELD}
-            disabled={unavailable || busy || confirming}
-            className="child-composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
-            placeholder={GUIDE_PLACEHOLDER}
-            enterKeyHint="send"
-            onChange={(event) => {
-              setText(event.target.value)
-              setRestored(false)
-              dispatch({ type: "edit" })
-            }}
-            onKeyDown={(event) => {
-              const action = event.nativeEvent.isComposing ? null : sendActionOf(event)
-              if (action === null) return
-              event.preventDefault()
-              submit(action === "replace")
-            }}
-          />
-        </div>
-        <div className="mt-1 flex min-w-0 items-center gap-2">
-          <div className="min-w-0 flex-1 text-xs">
-            {reason !== null ? (
-              <p className="text-muted-foreground" data-testid="child-composer-reason">
-                {reason}
-              </p>
-            ) : state.kind === "editing" && state.error ? (
-              <p role="alert" className="text-destructive">
-                {state.error}
-              </p>
-            ) : restored ? (
-              <p role="status" data-testid="guidance-returned">
-                {GUIDANCE_RETURNED_TEXT}
-              </p>
-            ) : (
-              state.kind === "sent" && <p role="status">{state.guidance === "queued" ? GUIDANCE_SENT : REPLACEMENT_ACCEPTED}</p>
-            )}
+        <div className="composer-editor">
+          <div className="composer-field">
+            <Textarea
+              ref={field}
+              value={text}
+              rows={1}
+              aria-label={GUIDE_FIELD}
+              disabled={unavailable || busy || confirming}
+              className="composer-input child-composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-0"
+              placeholder={GUIDE_PLACEHOLDER}
+              enterKeyHint="send"
+              onChange={(event) => {
+                setText(event.target.value)
+                setRestored(false)
+                dispatch({ type: "edit" })
+              }}
+              onKeyDown={(event) => {
+                const action = event.nativeEvent.isComposing ? null : sendActionOf(event)
+                if (action === null) return
+                event.preventDefault()
+                submit(action === "replace")
+              }}
+            />
           </div>
-          <GuideSendButton disabled={unavailable || busy || confirming || !text.trim()} sending={busy} replace={() => submit(true)} />
+          <div className="composer-primary @max-[30rem]:[&_button[type=submit]>span]:sr-only">
+            <GuideSendButton disabled={unavailable || busy || confirming || !text.trim()} sending={busy} replace={() => submit(true)} />
+          </div>
+        </div>
+        <div className="mt-1 text-xs [overflow-wrap:anywhere] empty:hidden">
+          {reason !== null ? (
+            <p className="text-muted-foreground" data-testid="child-composer-reason">
+              {reason}
+            </p>
+          ) : state.kind === "editing" && state.error ? (
+            <p role="alert" className="text-destructive">
+              {state.error}
+            </p>
+          ) : restored ? (
+            <p role="status" data-testid="guidance-returned">
+              {GUIDANCE_RETURNED_TEXT}
+            </p>
+          ) : (
+            state.kind === "sent" && <p role="status">{state.guidance === "queued" ? GUIDANCE_SENT : REPLACEMENT_ACCEPTED}</p>
+          )}
         </div>
       </form>
     </section>

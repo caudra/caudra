@@ -5,32 +5,42 @@ import { cn } from "cn"
 import { Tooltip as TooltipPrimitive } from "radix-ui"
 
 import { passOnEscape } from "#web/components/ui/escape"
+import { HOVER_DELAY_MS, HoverIntent, useHoverIntent } from "#web/hooks/use-hover"
 
 const CLOSED = "closed"
 
 function TooltipProvider({
-  delayDuration = 0,
+  delayDuration = HOVER_DELAY_MS,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Provider>) {
   return (
     <TooltipPrimitive.Provider
       data-slot="tooltip-provider"
       delayDuration={delayDuration}
+      skipDelayDuration={0}
       {...props}
     />
   )
 }
 
 function Tooltip({
+  open, defaultOpen, onOpenChange,
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Root>) {
-  return <TooltipPrimitive.Root data-slot="tooltip" {...props} />
+  const hover = useHoverIntent({ open, defaultOpen, onOpenChange })
+  return <HoverIntent value={hover.intent}><TooltipPrimitive.Root data-slot="tooltip" {...props} {...hover.root} /></HoverIntent>
 }
 
 function TooltipTrigger({
   ...props
 }: React.ComponentProps<typeof TooltipPrimitive.Trigger>) {
-  return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />
+  const intent = React.useContext(HoverIntent)
+  return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props}
+    onPointerMove={event => { intent?.(event.pointerType !== "touch" && !event.buttons); props.onPointerMove?.(event) }}
+    onPointerLeave={event => { intent?.(false); props.onPointerLeave?.(event) }}
+    onPointerDown={event => { intent?.(false); props.onPointerDown?.(event) }}
+    onFocus={event => { intent?.(true); props.onFocus?.(event) }}
+    onBlur={event => { intent?.(false); props.onBlur?.(event) }} />
 }
 
 function TooltipContent({

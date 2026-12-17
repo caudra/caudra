@@ -8,7 +8,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent
+  type KeyboardEvent,
+  type Ref
 } from "react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
@@ -57,7 +58,7 @@ import { Highlights, useChipField, withChips } from "#web/composer/chip-field"
 import { composing } from "#web/composer/paste-field"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
-import { SendButton, SendHints } from "#web/composer/send-button"
+import { SendButton } from "#web/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
 import { Pickers } from "#web/composer/pickers"
 import { pendingMode, pendingModeText } from "@/controls/model"
@@ -100,6 +101,7 @@ const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const UNREADABLE_FILE = "Could not read the file."
+const STOP_LABEL = "Stop"
 
 /** The files that read as attachments, each failure told in a toast. */
 async function readAttachments(files: File[], pdf: boolean): Promise<Attachment[]> {
@@ -114,7 +116,17 @@ async function readAttachments(files: File[], pdf: boolean): Promise<Attachment[
   return attachments
 }
 
-export const Composer = memo(function Composer({ session, ready }: { session: SessionFields; ready: boolean }) {
+export const Composer = memo(function Composer({
+  session,
+  ready,
+  statusRef,
+  queueSummaryIn
+}: {
+  session: SessionFields
+  ready: boolean
+  statusRef?: Ref<HTMLDivElement>
+  queueSummaryIn?: HTMLElement | null
+}) {
   const store = useContext(StoreContext)!
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
@@ -381,7 +393,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   return (
     <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
       <ForkWarning sessionId={session.id} />
-      <QueueTray sessionId={session.id} ref={tray} returnFocus={() => moveKeyboardTo(input.current)} />
+      <QueueTray sessionId={session.id} ref={tray} summaryIn={queueSummaryIn} returnFocus={() => moveKeyboardTo(input.current)} />
       <PlanChoiceDialog sessionId={session.id} input={input} />
       {trigger && (
         <SuggestionPopup {...palette.popup} kind={trigger.kind} error={filesError}
@@ -427,63 +439,13 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
         />
       )}
       <form
-        className="p-2"
+        className="composer-form"
         onSubmit={(event) => {
           event.preventDefault()
           submit()
         }}
       >
-        <div className="composer-field">
-          <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
-          <Textarea
-            ref={chipField}
-            dir="auto"
-            maxLength={MAX_TEXT_BYTES}
-            value={draft.text}
-            onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-            onSelect={(event) => {
-              chips.onSelect(event)
-              setCursor(event.currentTarget.selectionStart)
-            }}
-            onPointerDown={chips.onPointerDown}
-            onKeyDown={onKeyDown}
-            onCopy={chips.onCopy}
-            onCut={chips.onCut}
-            onScroll={chips.onScroll}
-            onCompositionStart={(event) => {
-              event.currentTarget.dataset.composing = ""
-            }}
-            onCompositionEnd={(event) => {
-              delete event.currentTarget.dataset.composing
-            }}
-            onBlur={() => {
-              setDismissed(true)
-              chips.onBlur()
-            }}
-            onFocus={() => setDismissed(false)}
-            disabled={locked !== null}
-            onPaste={(event) => {
-              const files = [...event.clipboardData.files]
-              if (files.length) {
-                event.preventDefault()
-                void readFiles(files)
-                return
-              }
-              chips.onPaste(event)
-            }}
-            placeholder={
-              locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
-            }
-            className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
-            data-testid="prompt"
-            aria-label="Message"
-            enterKeyHint="send"
-            {...palette.field}
-          />
-          {chips.nodes}
-        </div>
-        {dropParts}
-        <div className="mt-1 flex min-w-0 items-center gap-1">
+        <div className="composer-editor">
           <input
             ref={upload}
             type="file"
@@ -514,7 +476,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
                 ref={attachTrigger}
                 type="button"
                 variant="ghost"
-                className="size-8 shrink-0 pointer-coarse:size-11"
+                className="composer-attach size-8 shrink-0 text-muted-foreground pointer-coarse:size-11"
                 disabled={locked !== null}
                 aria-label={ATTACH_LABEL}
                 title={ATTACH_LABEL}
@@ -524,6 +486,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
             </DropdownMenuTrigger>
             <DropdownMenuContent
               side="top"
+              align="start"
               className="max-w-72"
               onCloseAutoFocus={(event) => {
                 const picked = attachPick.current
@@ -576,45 +539,100 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
             pick={(target) => void attachResource(target)}
             onCloseAutoFocus={returnFocus}
           />
-          <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
-          {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
-          {running && locked === null && (
-            <Button
-              type="button"
-              variant="outline"
-              className="size-8 shrink-0 pointer-coarse:size-11"
-              onClick={() => stop(session.id)}
-              disabled={!ready}
-              data-testid="stop"
-              data-keeps-keyboard
-              aria-label="Stop"
-            >
-              <SquareIcon className="size-3 fill-current" />
-            </Button>
-          )}
-          {queueEdit ? (
-            <>
-              <Button type="button" variant="ghost" className="h-8 shrink-0 pointer-coarse:h-11" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
-                {EDIT_CANCEL}
-              </Button>
-              <Button
-                type="submit"
-                className="h-8 shrink-0 pointer-coarse:h-11"
-                disabled={!ready || !hasPrompt(draft) || reading > 0}
-                data-testid="queue-edit-save"
-                data-keeps-keyboard
-              >
-                {editGone ? EDIT_SEND : EDIT_SAVE}
-              </Button>
-            </>
-          ) : (
-            <SendButton
-              defers={defers && locked === null}
-              replace={lanes}
-              disabled={!sendable || !hasPrompt(draft) || reading > 0}
-              send={submit}
+          <div className="composer-field">
+            <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
+            <Textarea
+              ref={chipField}
+              dir="auto"
+              maxLength={MAX_TEXT_BYTES}
+              value={draft.text}
+              onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
+              onSelect={(event) => {
+                chips.onSelect(event)
+                setCursor(event.currentTarget.selectionStart)
+              }}
+              onPointerDown={chips.onPointerDown}
+              onKeyDown={onKeyDown}
+              onCopy={chips.onCopy}
+              onCut={chips.onCut}
+              onScroll={chips.onScroll}
+              onCompositionStart={(event) => {
+                event.currentTarget.dataset.composing = ""
+              }}
+              onCompositionEnd={(event) => {
+                delete event.currentTarget.dataset.composing
+              }}
+              onBlur={() => {
+                setDismissed(true)
+                chips.onBlur()
+              }}
+              onFocus={() => setDismissed(false)}
+              disabled={locked !== null}
+              onPaste={(event) => {
+                const files = [...event.clipboardData.files]
+                if (files.length) {
+                  event.preventDefault()
+                  void readFiles(files)
+                  return
+                }
+                chips.onPaste(event)
+              }}
+              placeholder={
+                locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
+              }
+              className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-0"
+              data-testid="prompt"
+              aria-label="Message"
+              enterKeyHint="send"
+              {...palette.field}
             />
-          )}
+            {chips.nodes}
+          </div>
+          <div className="composer-primary">
+            {running && locked === null && (
+              <Button
+                type="button"
+                variant="outline"
+                className="size-8 shrink-0 pointer-coarse:size-11"
+                onClick={() => stop(session.id)}
+                disabled={!ready}
+                data-testid="stop"
+                data-keeps-keyboard
+                aria-label={STOP_LABEL}
+                title={STOP_LABEL}
+              >
+                <SquareIcon className="size-3 fill-current" />
+              </Button>
+            )}
+            {queueEdit ? (
+              <>
+                <Button type="button" variant="ghost" className="h-8 shrink-0 pointer-coarse:h-11" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
+                  {EDIT_CANCEL}
+                </Button>
+                <Button
+                  type="submit"
+                  className="h-8 shrink-0 pointer-coarse:h-11"
+                  disabled={!ready || !hasPrompt(draft) || reading > 0}
+                  data-testid="queue-edit-save"
+                  data-keeps-keyboard
+                >
+                  {editGone ? EDIT_SEND : EDIT_SAVE}
+                </Button>
+              </>
+            ) : (
+              <SendButton
+                defers={defers && locked === null}
+                replace={lanes}
+                disabled={!sendable || !hasPrompt(draft) || reading > 0}
+                send={submit}
+              />
+            )}
+          </div>
+        </div>
+        {dropParts}
+        <div className="composer-bar">
+          <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
+          {statusRef && <div ref={statusRef} className="composer-status" />}
         </div>
         {pending && (
           <p className="pt-1 text-xs text-muted-foreground" role="status" data-testid="mode-pending">
@@ -630,9 +648,6 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
           <p className="pt-1 text-xs text-destructive" role="status">
             {storageError}
           </p>
-        )}
-        {draft.attachments.some((item) => item.kind !== "context") && (
-          <p className="pt-1 text-xs text-muted-foreground">Attachments stay in this tab until sent.</p>
         )}
       </form>
     </div>

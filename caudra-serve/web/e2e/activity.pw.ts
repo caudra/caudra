@@ -153,7 +153,8 @@ test("running and asking subagents and the hooks show as chips that open what th
     await closeConversation(view)
     if (!phone) {
       await page.setViewportSize(NARROW)
-      await expect(running).toBeVisible()
+      await expect(summary).toBeVisible()
+      await expect(summary).toContainText(runningText(2))
       await apart(row, seat)
       await shoot(page, info, SHOTS, "05-narrow")
       await page.setViewportSize(info.project.use.viewport!)

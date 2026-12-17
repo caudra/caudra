@@ -309,8 +309,12 @@ test.each<[string, boolean, string, string | null]>([
   store.setState({ sessions: { [SESSION]: { ...store.getState().sessions[SESSION]!, childConversations: { [CHILD.id]: conversation } } } })
   await renderSheet(store)
   const footer = screen.getByTestId(testID)
-  if (said === null) expect(within(footer).queryByText(/\d/)).toBeNull()
-  else expect(within(footer).getByText(said)).toBeOnTheScreen()
+  expect(within(footer).queryByText(/\d/)).toBeNull()
+  if (said === null) expect(within(footer).queryByTestId("turn-facts")).toBeNull()
+  else {
+    await fireEvent.press(within(footer).getByTestId("turn-facts"))
+    expect(screen.getByTestId("turn-details")).toHaveTextContent(said, { exact: false })
+  }
 })
 
 test("a working child shows a bare clock that advances from its start", async () => {

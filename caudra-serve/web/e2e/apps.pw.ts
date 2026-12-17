@@ -174,9 +174,13 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await expect(count, "a remembered approval asks no more").toHaveText("Count: 3", { timeout: CHANGE_TIMEOUT_MS })
   let bumps = 3
 
-  if (info.project.name !== "phone") {
-    await expect(page.getByTestId("apps-list-item").filter({ hasText: name })).toBeVisible()
-  }
+  if (info.project.name === "phone") await page.getByTestId("drawer-toggle").filter({ visible: true }).click()
+  const launcher = page.getByTestId("apps-launcher").filter({ visible: true })
+  await launcher.click()
+  await expect(page.getByTestId("apps-list-item").filter({ hasText: name })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(launcher).toBeFocused()
+  if (info.project.name === "phone") await page.getByRole("button", { name: "Close sidebar" }).click()
 
   expect(await reach(frame, name), "the frame reads no storage of its own or of the page, and fetches nothing").toEqual({
     storage: "SecurityError",
