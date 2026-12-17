@@ -1,4 +1,5 @@
 import type { MessagingSearch } from "#web/messaging/model"
+import { itemKindSchema, type ItemKind } from "@/inbox/api"
 
 export const MESSAGING = "Messaging"
 export const MESSAGING_PATH = "/hub/messaging"
@@ -12,7 +13,7 @@ export const DEFAULT_VIEW: MessagingView = "overview"
 export const DEFAULT_BOX: InboxBox = "review"
 /** Longer than any id the hub hands out, so an address naming more is not one of them. */
 const MAX_KEY_LENGTH = 512
-const KEYS: readonly string[] = ["view", "node", "session", "participant", "topic", "seq", "box", "status", "group"]
+const KEYS: readonly string[] = ["view", "node", "session", "participant", "topic", "seq", "box", "status", "group", "kind"]
 
 /** An id as the address holds it. The router reads `?topic=42` as a number, which names the same topic. */
 function key(value: unknown): string | undefined {
@@ -40,8 +41,14 @@ export function messagingSearch(search: Record<string, unknown>): MessagingSearc
     box,
     status: key(search.status),
     group: key(search.group),
+    kind: itemKindSchema.safeParse(search.kind).data,
   }
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== undefined)) as MessagingSearch
+}
+
+/** The address of `kind`'s own queue in Inbox, where a shortcut to it leads. */
+export function reviewQueue(kind: ItemKind): MessagingSearch {
+  return { view: "inbox", kind }
 }
 
 /** The view `search` shows. */

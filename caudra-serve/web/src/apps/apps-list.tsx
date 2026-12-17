@@ -105,7 +105,7 @@ export function AppsLauncher() {
         )}
         {shown.length === 0 && error === null && <p className="px-1.5 py-1 text-xs text-muted-foreground" data-testid="apps-list-empty">{NO_UI_APPS}</p>}
         {shown.map((app) => (
-          <DropdownMenuItem key={app.name} disabled={!online} title={app.description} className="pointer-coarse:min-h-11" onSelect={leave(() => openApp(app))} data-testid="apps-list-item" data-app={app.name}>
+          <DropdownMenuItem key={app.name} disabled={!online} title={app.description} className="pointer-coarse:min-h-11" onSelect={leave(() => needsAttention(app) ? void navigate({ to: "/hub/apps/$name", params: { name: app.name } }) : openApp(app))} data-testid="apps-list-item" data-app={app.name}>
             <AppWindowIcon />
             <span className="min-w-0 flex-1 truncate">{app.name}</span>
             {needsAttention(app) && (

@@ -23,6 +23,8 @@ import { NO_SESSIONS } from "#web/sessions/session-list"
 import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag } from "#web/test/touch"
+import { AttentionContext } from "#web/attention/context"
+import { attentionIndex } from "#web/attention/model"
 
 const APP = "/work/app"
 const LISTED: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
@@ -166,6 +168,37 @@ function click(container: HTMLElement, selector: string) {
   expect(element).toBeInstanceOf(HTMLElement)
   act(() => (element as HTMLElement).click())
 }
+
+test("global attention stays outside both tabs and keeps its live count while folded", () => {
+  const store = onlineStore()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  const overview = mock(() => {})
+  const visit = mock(() => {})
+  function show(count: number) {
+    const index = attentionIndex(count ? [{ kind: "review", key: "held", review: "held", count, priority: "waiting" }] : [])
+    const view = { ...index, overview, visit, risks: [], status: null, connected: true }
+    act(() => root.render(<AttentionContext.Provider value={view}>{sidebar(store)}</AttentionContext.Provider>))
+  }
+  show(2)
+  const section = container.querySelector('[data-testid="needs-you"]')!
+  expect(section.closest('[role="tabpanel"]')).toBeNull()
+  expect(section.nextElementSibling?.querySelector(SESSIONS_TAB)).not.toBeNull()
+  click(container, '[data-testid="needs-you-group-held"]')
+  expect(visit).toHaveBeenCalledTimes(1)
+  const toggle = '[data-testid="needs-you-toggle"]'
+  click(container, toggle)
+  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
+  show(1)
+  expect(section.querySelector(toggle)?.getAttribute("aria-expanded")).toBe("false")
+  expect(section.querySelector('[data-testid="needs-you-count"]')?.textContent).toBe("1")
+  click(container, '[data-testid="needs-you-open"]')
+  expect(overview).toHaveBeenCalledTimes(1)
+  show(0)
+  expect(container.querySelector('[data-testid="needs-you"]')).toBeNull()
+})
 
 async function graphChoices(container: HTMLElement) {
   await act(async () => void container.querySelector(GRAPH)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))

@@ -5,6 +5,7 @@ import { XIcon } from "lucide-react"
 import { AppsLauncher } from "#web/apps/apps-list"
 import { Brand } from "#web/components/brand"
 import { Button } from "#web/components/ui/button"
+import { SidebarAttention } from "#web/attention/sidebar"
 import { SettingsMenu } from "#web/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "#web/components/shell"
 import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
@@ -114,6 +115,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           header.current?.querySelector<HTMLButtonElement>('[data-sidebar="trigger"]')?.focus()
         }} />
       </div>
+      <SidebarAttention rail={railed} />
       <Tabs value={browsing ? PROJECTS : SESSIONS} onValueChange={setView} className="min-h-0 flex-1 flex-col gap-1">
         {!railed && (
           <TabsList aria-label="Sidebar view" className="mx-2 w-auto shrink-0 pointer-coarse:min-h-12">

@@ -14,7 +14,7 @@ import { Activity } from "#web/messaging/activity"
 import { Compose } from "#web/messaging/compose"
 import { Messages } from "#web/messaging/messages"
 import { useMessaging, type Audience, type MessagingProps, type MessagingSearch } from "#web/messaging/model"
-import { countText, inboxCounts, Overview } from "#web/messaging/overview"
+import { actionTally, countText, inboxCounts, Overview, tallyText } from "#web/messaging/overview"
 import { Participants } from "#web/messaging/participants"
 import { DEFAULT_BOX, INBOX_BOXES, MESSAGING, MESSAGING_PATH, MESSAGING_VIEWS, messagingSearch, nextSearch, viewOf, type InboxBox, type MessagingView } from "#web/messaging/search"
 import { TopicEditor, Topics } from "#web/messaging/topics"
@@ -74,14 +74,14 @@ const scrolled = new Map<string, number>()
 /** Needs review from the inbox the quick Inbox shows, or the owner's own conversations. */
 function InboxView(props: MessagingProps) {
   const box = props.search.box ?? DEFAULT_BOX
-  const counts = inboxCounts(useApp((state) => state.inboxListing))
+  const counts = inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))
   const badges: Record<InboxBox, string | null> = {
-    review: counts && counts.decisions + counts.problems > 0 ? countText(counts.decisions + counts.problems, counts.partial) : null,
+    review: tallyText(actionTally(counts)),
     messages: props.data.unread > 0 ? countText(props.data.unread) : null,
   }
   const choose = (value: string) => {
     const chosen = INBOX_BOXES.find((known) => known === value)
-    if (chosen) props.go({ box: chosen, seq: undefined, session: undefined })
+    if (chosen) props.go({ box: chosen, seq: undefined, session: undefined, kind: undefined })
   }
   return (
     <div className="flex flex-col gap-4" data-testid="messaging-inbox" data-box={box}>
@@ -93,7 +93,7 @@ function InboxView(props: MessagingProps) {
           </ToggleGroupItem>
         ))}
       </ToggleGroup>
-      {box === DEFAULT_BOX ? <InboxReview /> : <Messages {...props} />}
+      {box === DEFAULT_BOX ? <InboxReview kind={props.search.kind ?? null} onKind={(kind) => props.go({ kind: kind ?? undefined })} /> : <Messages {...props} />}
     </div>
   )
 }
@@ -196,7 +196,7 @@ export function MessagingPage() {
   const { data, error, refresh, updated, unavailable } = useMessaging(address)
   const search = resolvedSearch(address, data)
   const view = viewOf(search)
-  const counts = inboxCounts(useApp((state) => state.inboxListing))
+  const waiting = tallyText(actionTally(inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))))
   const [composing, setComposing] = useState<{ kind: Audience; target: string } | null>(null)
   const [editingTopic, setEditingTopic] = useState(false)
   const root = useRef<HTMLDivElement>(null)
@@ -223,7 +223,6 @@ export function MessagingPage() {
       </Button>
     </>
   )
-  const waiting = (counts?.decisions ?? 0) + (counts?.problems ?? 0) + (data?.unread ?? 0)
   const Shown = SHOWN[view]
   return (
     <div ref={root} className="flex flex-col gap-4" data-testid="messaging" data-view={view}>
@@ -242,7 +241,7 @@ export function MessagingPage() {
             <ScopePicker data={props.data} node={search.node} go={go} />
             <Freshness updated={updated} error={error} refresh={refresh} />
           </div>
-          <ViewTabs badges={{ inbox: waiting > 0 ? countText(waiting, counts?.partial) : undefined }} />
+          <ViewTabs badges={{ inbox: waiting ?? undefined }} />
           {error && <Notice tone="warning" role="alert" data-testid="messaging-stale">{`${STALE} ${error}`}</Notice>}
           {search.node !== undefined && !props.data.machines.some((machine) => machine.node === search.node) && (
             <Notice tone="warning" action={<Button size="sm" variant="outline" onClick={() => go({ node: undefined })} data-testid="messaging-all-machines">{ALL_MACHINES}</Button>} data-testid="messaging-unlisted">

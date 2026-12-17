@@ -1,11 +1,11 @@
 import { useContext, useEffect, useRef, useState } from "react"
 
+import { QUOTA_POLL_MS as POLL_MS } from "@/attention/quota-store"
 import { providerAccountsSources, readProviderAccounts, settledRow, type ProviderAccountsSource, type NodeProviderAccounts } from "@/provider-accounts/fleet"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { hubName, listedNodes, StoreContext, useApp } from "@/store"
 
-const POLL_MS = 60_000
 const READING_POLL_MS = 1_000
 const OWN_LISTING: Listing = { sources: [{ node: SELF_NODE, label: "", skipped: null }], key: "" }
 
@@ -19,7 +19,7 @@ interface Listing {
 type ListSources = (fresh: boolean) => Promise<Listing>
 
 interface Loader {
-  load: (requestReading: boolean, fresh: boolean) => Promise<void>
+  load: (requestReading: boolean, fresh: boolean, invalidate?: boolean) => Promise<void>
   /** When the last load started, null before the first. */
   startedAt: () => number | null
   /** Reads again when the live list changed to `key` since the last load listed its machines. */
@@ -38,7 +38,9 @@ const IDLE: Loader = { load: async () => {}, startedAt: () => null, changed: () 
  */
 function usePolledProviderAccounts(active: boolean, list: ListSources, changed: string, refreshOnOpen = false) {
   const client = useApp(state => state.providerAccountsClient)
+  const store = useContext(StoreContext)!
   const [result, setResult] = useState({ nodes: null as NodeProviderAccounts[] | null, sources: null as ProviderAccountsSource[] | null, busy: true })
+  const cached = useApp(state => result.busy ? null : state.quotaNodes)
   const loader = useRef(IDLE)
   const listNow = useRef(list)
   listNow.current = list
@@ -50,7 +52,7 @@ function usePolledProviderAccounts(active: boolean, list: ListSources, changed: 
     let listing = false
     let listedKey: string | null = null
     let read: NodeProviderAccounts[] = []
-    async function load(requestReading: boolean, fresh: boolean) {
+    async function load(requestReading: boolean, fresh: boolean, invalidate = false) {
       if (pending) {
         again = true
         return
@@ -67,7 +69,15 @@ function usePolledProviderAccounts(active: boolean, list: ListSources, changed: 
           shown = settledRow(shown, row, sources)
           setResult({ nodes: shown, sources, busy: true })
         }
-        read = await readProviderAccounts(client, sources, read, requestReading, { signal: cancel.signal, onRow })
+        read = await readProviderAccounts({
+          refresh: client.refresh,
+          list: (node, signal) => {
+            const state = store.getState()
+            const cached = state.quotaNodes[node]
+            if (fresh && !requestReading && cached?.value && !cached.failures && cached.due > Date.now()) return Promise.resolve(cached.value)
+            return state.quotaList(node, signal, requestReading || invalidate)
+          },
+        }, sources, read, requestReading, { signal: cancel.signal, onRow })
         if (!cancel.signal.aborted) setResult({ nodes: read, sources, busy: false })
       } catch (cause) {
         if (!cancel.signal.aborted) throw cause
@@ -91,7 +101,7 @@ function usePolledProviderAccounts(active: boolean, list: ListSources, changed: 
       cancel.abort()
       loader.current = IDLE
     }
-  }, [client])
+  }, [client, store])
   useEffect(() => {
     if (!active) return
     const { load, startedAt } = loader.current
@@ -115,10 +125,16 @@ function usePolledProviderAccounts(active: boolean, list: ListSources, changed: 
   }, [active, reading, result])
   return {
     ...result,
+    nodes: result.nodes?.map(row => {
+      if (!cached) return row
+      const current = cached[row.node]
+      if (!current?.value) return { ...row, providerAccounts: null, readAt: null }
+      return current.value === row.providerAccounts ? row : { ...row, providerAccounts: current.value }
+    }) ?? null,
     busy: result.busy || reading,
     refresh: () => void loader.current.load(true, true),
     /** Reads the list again without asking for new readings, as after a change. */
-    reload: () => loader.current.load(false, false),
+    reload: () => loader.current.load(false, false, true),
   }
 }
 

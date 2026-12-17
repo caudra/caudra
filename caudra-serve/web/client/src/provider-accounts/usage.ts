@@ -25,7 +25,7 @@ export type Thresholds = Pick<ProviderAccountPool, "switch_below" | "prefer_belo
 /** A window's tier as the terminal's `/providers` colours it: spent below the provider's `switch_below` share left,
  * low below `prefer_below`. */
 export function quotaTier(usedPercent: number, { switch_below, prefer_below }: Thresholds): QuotaTier {
-  const left = Math.round(Math.min(WHOLE, Math.max(0, WHOLE - usedPercent)))
+  const left = Math.min(WHOLE, Math.max(0, WHOLE - usedPercent))
   if (left < switch_below) return "spent"
   return left < prefer_below ? "low" : "healthy"
 }

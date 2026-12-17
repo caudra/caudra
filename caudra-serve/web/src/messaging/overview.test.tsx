@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import type { MessagingSearch } from "#web/messaging/model"
 import {
   cannotWake,
+  FAILED_COMMISSIONS,
   inboxCounts,
   MACHINE_ROWS,
   MAIL_PAUSED,
@@ -18,7 +19,7 @@ import {
   showAllMachines,
   THIS_HUB_TAG,
 } from "#web/messaging/overview"
-import type { InboxItem } from "@/inbox/api"
+import type { InboxItem, InboxSummary } from "@/inbox/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { InboxListing } from "@/store/inbox"
 import type { Activity, AgentView, Machine, Participant, Snapshot } from "@/store/messaging"
@@ -79,6 +80,7 @@ const LISTING: InboxListing = {
   next: null,
   more: { commission: MORE_COMMISSIONS, commission_failed: 0, work_review: 0 },
 }
+const SUMMARY: InboxSummary = { held: 40, commission: 1, commission_failed: 2, work_review: 0, approvals: [{ node: HUB, session: "ses_1", block: "permission" }] }
 const EMPTY: InboxListing = { kind: "listed", items: [], next: null, more: { commission: 0, commission_failed: 0, work_review: 0 } }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -89,7 +91,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function hubStore(listing: InboxListing | null): AppStore {
+function hubStore(listing: InboxListing | null, summary: InboxSummary | null): AppStore {
   const store = createAppStore({
     fetch: () => new Promise<Response>(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -99,16 +101,16 @@ function hubStore(listing: InboxListing | null): AppStore {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ inboxListing: listing })
+  store.setState({ inboxListing: listing, inboxSummary: summary })
   return store
 }
 
-function mount({ data = DATA, search = {}, listing = LISTING }: { data?: Snapshot; search?: MessagingSearch; listing?: InboxListing | null } = {}) {
+function mount({ data = DATA, search = {}, listing = LISTING, summary = null }: { data?: Snapshot; search?: MessagingSearch; listing?: InboxListing | null; summary?: InboxSummary | null } = {}) {
   const went: MessagingSearch[] = []
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   act(() => root.render(
-    <StoreContext.Provider value={hubStore(listing)}>
+    <StoreContext.Provider value={hubStore(listing, summary)}>
       <Overview data={data} search={search} go={(change) => went.push(change)} compose={() => undefined} newTopic={() => undefined} refresh={() => undefined} />
     </StoreContext.Provider>,
   ))
@@ -140,9 +142,19 @@ test.each([
   expect(byTestId("overview-needs-you")!.textContent).toContain(NOTHING_WAITS)
 })
 
-test("an inbox with more pages unread counts with a plus", () => {
-  expect(inboxCounts({ ...LISTING, next: 5 })).toEqual({ decisions: 2 + MORE_COMMISSIONS, problems: 1, partial: true })
-  expect(inboxCounts({ kind: "unavailable" })).toBeNull()
+test("without the hub's summary an inbox with more pages unread counts what it read, with a plus", () => {
+  expect(inboxCounts({ ...LISTING, next: 5 }, null)).toEqual({ decisions: { count: 2 + MORE_COMMISSIONS, partial: true }, failed: { count: 0, partial: true }, problems: { count: 1, partial: true } })
+  expect(inboxCounts({ kind: "unavailable" }, null)).toEqual({ decisions: null, failed: null, problems: null })
+})
+
+test("the hub's summary counts every action exactly, apart from the delivery history the inbox read", () => {
+  const went = mount({ listing: { ...LISTING, next: 5 }, summary: SUMMARY })
+
+  expect(rowIds("overview-needs-you")).toEqual(["overview-review", "overview-failed", "overview-unread", "overview-undelivered", `overview-status-${REFUSED}`])
+  expect(["overview-review", "overview-failed", "overview-undelivered"].map(count)).toEqual([String(SUMMARY.held + SUMMARY.commission + SUMMARY.approvals.length), String(SUMMARY.commission_failed), "1+"])
+  expect(byTestId("overview-failed")!.textContent).toContain(FAILED_COMMISSIONS)
+  click(byTestId("overview-failed"))
+  expect(went).toEqual([{ view: "inbox", kind: "commission_failed" }])
 })
 
 test("paused mail says why nothing moves", () => {

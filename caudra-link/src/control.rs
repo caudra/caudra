@@ -1364,6 +1364,10 @@ pub enum LeaseOutcome {
 /// One quota window as a node read it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindowReading {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_scope: Option<String>,
     pub label: String,
     pub used_percent: f32,
     /// Unix milliseconds.

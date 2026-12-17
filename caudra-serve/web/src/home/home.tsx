@@ -4,6 +4,7 @@ import { useContext, useEffect, useMemo, useRef, type ReactNode } from "react"
 import { useNavigate } from "@tanstack/react-router"
 import { useShallow } from "zustand/react/shallow"
 
+import { useAttention, visitGroup } from "#web/attention/context"
 import { needsAttention } from "@/apps/attention"
 import { groupOf, type CenterTab, type TabId, type WorktreeRef } from "@/center/model"
 import { NEW_FILE, useCreateCommands, useMachineNotes, type NewTabItem } from "#web/center/new-tab-items"
@@ -323,7 +324,14 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   const actions = scopeNode === null || terminalRoot === null ? [] : placeActions("home-scope", checkout?.ref ?? null, reachable, (tab) => openCenterTab(tab, { group, focus: true }), () => void openTerminal(terminalRoot, undefined, scopeNode, group))
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
   const cards = overview?.cards ?? null
-  const needs = [...sessionRows(sessions.needs), ...apps.filter(needsAttention).map((app) => <AppAttentionItem key={app.name} app={app} />)]
+  const attention = useAttention()
+  const hubIssues = attention.groups.filter(group => group.items[0]?.kind === "review" || group.items[0]?.kind === "quota")
+  const needs = [
+    ...(attention.total ? [<Row key="global" title={`See all (${attention.total})`} details={["Across all projects"]} onOpen={() => attention.overview()} testId="home-all-issues" />] : []),
+    ...sessionRows(sessions.needs),
+    ...hubIssues.map(group => <Row key={group.id} title={group.label} details={["Hub"]} onOpen={() => visitGroup(attention, group)} testId="home-hub-issue" />),
+    ...apps.filter(needsAttention).map((app) => <AppAttentionItem key={app.name} app={app} />),
+  ]
   const active = needs.length > 0 || sessions.working.length > 0 || sessions.recent.length > 0
   const context = checkout !== null
     ? <GraphSection checkout={checkout} group={group} shown={shown} />

@@ -8,6 +8,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tool
 import { toggleFullscreen, useFullscreen } from "#web/hooks/use-fullscreen"
 import { APP_MENU } from "#web/lib/menu-labels"
 import type { MessagingView } from "#web/messaging/search"
+import { useAttention } from "#web/attention/context"
+import { countText } from "#web/attention/model"
 import { ActivityMark, activityLabel } from "#web/sessions/activity-mark"
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
 import { useActivityBesidesOpen } from "@/sessions/use-organized"
@@ -77,7 +79,8 @@ export function SidebarToggle({ tip }: { tip?: TipSide }) {
 export function DrawerToggle() {
   const { toggleSidebar } = useSidebar()
   const besides = useActivityBesidesOpen()
-  const said = activityLabel(besides)
+  const { total } = useAttention()
+  const said = total ? `Needs you: ${total}` : activityLabel(besides)
   const marked = said !== ""
   const described = useId()
   return (
@@ -93,7 +96,7 @@ export function DrawerToggle() {
     >
       <PanelLeftIcon />
       <span aria-hidden className="contents">
-        <ActivityMark activity={besides} />
+        {total ? <span className="text-xs font-medium tabular-nums">{countText(total)}</span> : <ActivityMark activity={besides} />}
       </span>
       <span id={described} hidden>
         {said}

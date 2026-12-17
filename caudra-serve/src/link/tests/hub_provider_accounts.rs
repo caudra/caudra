@@ -603,6 +603,10 @@ fn a_nodes_quota_reading_shows_on_the_hub_as_its_own() {
     assert_eq!(work["nodes"], json!([linked.id]));
     assert_eq!(work[READINGS_FIELD][0]["node"], linked.id.as_str());
     assert_eq!(
+        work[READINGS_FIELD][0]["windows"][0]["config_name"],
+        WindowKind::FiveHour.label()
+    );
+    assert_eq!(
         work[READINGS_FIELD][0]["windows"][0]["used_percent"],
         json!(USED_PERCENT)
     );
@@ -1240,8 +1244,8 @@ fn refresh_and_wait(rig: &Rig) {
     eventually(NEVER_READ_ITSELF, || fleet(rig)[REFRESHING_FIELD] == false);
 }
 
-#[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
-#[test_case(Ok(Some(usage(vec![five_hours_used_limit(), credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [{"label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "read_with_credits")]
+#[test_case(Ok(Some(five_hours_used())), json!({"reading": false, "state": "read", "stale": false, "windows": [{"config_name": WindowKind::FiveHour.config_name(), "label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}]}) ; "read")]
+#[test_case(Ok(Some(usage(vec![five_hours_used_limit(), credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [{"config_name": WindowKind::FiveHour.config_name(), "label": WindowKind::FiveHour.label(), "used_percent": USED_PERCENT}], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "read_with_credits")]
 #[test_case(Ok(Some(usage(vec![credits_limit()]))), json!({"reading": false, "state": "read", "stale": false, "windows": [], "notes": [{"label": CREDITS_LABEL, "detail": CREDITS_DETAIL}]}) ; "credits_alone")]
 #[test_case(Ok(Some(usage(Vec::new()))), json!({"reading": false, "state": "unsupported"}) ; "no_limits")]
 #[test_case(Ok(None), json!({"reading": false, "state": "unsupported"}) ; "unsupported")]

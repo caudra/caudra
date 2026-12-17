@@ -33,7 +33,9 @@ use caudra_providers::provider_accounts::hub::{
     LentEndpoints, LentMcp, LentMcpCredential, LentMcpRefusal, define_hub_providers,
     names_own_provider, notify_hub_providers_changed,
 };
-use caudra_providers::provider_accounts::{follow_hub_rename, invalidate, lent_slot_name};
+use caudra_providers::provider_accounts::{
+    follow_hub_rename, invalidate, lent_slot_name, quota_window,
+};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::id::{Node, canonical_id};
@@ -1922,13 +1924,24 @@ impl hub::HubLeases for HubLeases {
         let windows = reading
             .windows
             .iter()
-            .map(|window| QuotaWindowReading {
-                label: match &window.scope {
-                    Some(scope) => format!("{}{WINDOW_SCOPE_SEPARATOR}{scope}", window.kind),
-                    None => window.kind.clone(),
-                },
-                used_percent: window.used_percent,
-                resets_at_ms: window.resets_at,
+            .map(|window| {
+                let kind = quota_window(window).map(|quota| quota.kind);
+                QuotaWindowReading {
+                    config_name: kind
+                        .as_ref()
+                        .and_then(|kind| kind.config_name())
+                        .map(str::to_owned),
+                    model_scope: kind
+                        .as_ref()
+                        .and_then(|kind| kind.model_scope())
+                        .map(str::to_owned),
+                    label: match &window.scope {
+                        Some(scope) => format!("{}{WINDOW_SCOPE_SEPARATOR}{scope}", window.kind),
+                        None => window.kind.clone(),
+                    },
+                    used_percent: window.used_percent,
+                    resets_at_ms: window.resets_at,
+                }
             })
             .collect();
         let sent = control.send(Message::QuotaReading {

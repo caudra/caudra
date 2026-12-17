@@ -165,13 +165,21 @@ test("Inbox shows the review the quick Inbox holds, counts what waits on the own
 
   expect(byTestId("messaging-inbox")!.getAttribute("data-box")).toBe("review")
   expect(document.querySelector('[data-testid="inbox-section"][data-kind="held"]')).not.toBeNull()
-  expect(byTestId("messaging-view-inbox")!.textContent).toBe(`${VIEW_LABELS.inbox}${INBOX.items.length + UNREAD}`)
+  expect(byTestId("messaging-view-inbox")!.textContent).toBe(`${VIEW_LABELS.inbox}${INBOX.items.length}`)
 
   await click(byTestId("messaging-box-messages"))
   expect(search(router)).toEqual({ view: "inbox", box: "messages" })
   expect(document.querySelector('[data-testid="inbox-section"]')).toBeNull()
 
   await click(byTestId("messaging-box-review"))
+  expect(search(router)).toEqual({ view: "inbox" })
+})
+
+test("an address naming a review kind shows that kind's own queue, and All reviews leaves it", async () => {
+  const { router } = await mount("/hub/messaging?view=inbox&kind=held", { ...HUB_ANSWERS, [`${INBOX_PATH}?kinds=held`]: () => Response.json(INBOX) })
+
+  expect(document.querySelector('[data-testid="inbox-section"][data-kind="held"]')).not.toBeNull()
+  await click(byTestId("inbox-all-reviews"))
   expect(search(router)).toEqual({ view: "inbox" })
 })
 

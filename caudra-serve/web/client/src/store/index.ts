@@ -46,6 +46,7 @@ import { createNotificationsSlice, type NotificationsState } from "@/store/notif
 import { createOfflineSlice, type OfflineState } from "@/store/offline"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createRecentFilesSlice, type RecentFilesState } from "@/store/recent-files"
+import { createQuotaSlice, type QuotaState } from "@/attention/quota-store"
 import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSendTargetsSlice, type SendTargetsState } from "@/store/send-targets"
 import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
@@ -110,6 +111,7 @@ export type AppState = ShellState &
   SessionsState &
   ProjectsState &
   RecentFilesState &
+  QuotaState &
   ReviewState &
   SendTargetsState &
   SeenState &
@@ -203,6 +205,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createSessionsSlice(deps)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createRecentFilesSlice(deps.storage)(...slice),
+    ...createQuotaSlice(...slice),
     ...createReviewSlice(...slice),
     ...createSendTargetsSlice(deps.storage)(...slice),
     ...createSeenSlice(deps.fetch, deps.storage)(...slice),
@@ -217,7 +220,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createNotificationsSlice(deps.fetch, deps.storage, notify)(...slice),
     ...createOfflineSlice(deps.snapshotCache)(...slice),
     ...createWebhooksSlice(deps.fetch, deps.storage)(...slice),
-    ...createInboxSlice(deps.fetch, deps.storage)(...slice),
+    ...createInboxSlice(deps.fetch, deps.storage, deps.setTimeout)(...slice),
     ...createMessagingSlice(deps.fetch, deps.storage)(...slice),
     ...createWatchSlice(deps)(...slice),
   }), { enabled: deps.dev ?? false, name: DEVTOOLS_NAME }))
@@ -253,7 +256,8 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
-      store.setState({ chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
+      state.clearInboxSummary()
+      store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
     }
   })
   return store

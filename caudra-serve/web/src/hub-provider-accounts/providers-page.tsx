@@ -1,7 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, NetworkIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
+import { cn } from "cn"
 
+import { AttentionMark } from "#web/attention/context"
+import { FOCUSED_RING, HUB_PAGE, QuotaFocusScope, useQuotaFocusAccount, useQuotaFocusPool, type QuotaFound } from "#web/attention/quota-focus"
 import { QuotaWindowRow } from "#web/provider-accounts/quota-bar"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
@@ -88,22 +91,23 @@ function Reading({ icon: Icon, reader, age, stale, children, ...props }: { icon:
   )
 }
 
-function Windows({ providerAccount, windows, thresholds }: { providerAccount: string; windows: QuotaReading["windows"]; thresholds: Thresholds }) {
-  return windows.map((window) => <QuotaWindowRow key={window.label} providerAccount={providerAccount} label={window.label} used={window.used_percent} resetsAt={resetsAt(window)} thresholds={thresholds} />)
+function Windows({ providerAccount, windows, thresholds, limiting }: { providerAccount: string; windows: QuotaReading["windows"]; thresholds: Thresholds; limiting?: string | null }) {
+  return windows.map((window) => <QuotaWindowRow key={window.label} providerAccount={providerAccount} label={window.label} used={window.used_percent} resetsAt={resetsAt(window)} thresholds={thresholds} limiting={limiting === window.label} />)
 }
 
-/** One node's latest reading of an account's quota, under the node's `label`. */
-export function ReadingLines({ reading, label, providerAccount, thresholds }: { reading: QuotaReading; label: string; providerAccount: string; thresholds: Thresholds }) {
+/** One node's latest reading of an account's quota, under the node's `label`. `limiting` names the window that puts
+ * the account at risk. */
+export function ReadingLines({ reading, label, providerAccount, thresholds, limiting }: { reading: QuotaReading; label: string; providerAccount: string; thresholds: Thresholds; limiting?: string | null }) {
   return (
     <Reading icon={MonitorIcon} reader={label} age={readingAgeOf(reading)} data-testid="hub-provider-account-reading">
-      <Windows providerAccount={providerAccount} windows={reading.windows} thresholds={thresholds} />
+      <Windows providerAccount={providerAccount} windows={reading.windows} thresholds={thresholds} limiting={limiting} />
     </Reading>
   )
 }
 
 /** What this server read itself of a subscription it stores. Its windows show only while no node read them since, and
  * it shows nothing once a node's newer reading leaves it no status or note to add. */
-function HubOwnReading({ reading, freshest, providerAccount, thresholds }: { reading: HubReading; freshest: boolean; providerAccount: string; thresholds: Thresholds }) {
+function HubOwnReading({ reading, freshest, providerAccount, thresholds, limiting }: { reading: HubReading; freshest: boolean; providerAccount: string; thresholds: Thresholds; limiting: string | null }) {
   const read = reading.state === "read" ? reading : null
   if (read && !freshest && !reading.reading && !read.notes?.length) return null
   return (
@@ -114,7 +118,7 @@ function HubOwnReading({ reading, freshest, providerAccount, thresholds }: { rea
           {READING_NOW}
         </p>
       )}
-      {read && freshest && <Windows providerAccount={providerAccount} windows={read.windows} thresholds={thresholds} />}
+      {read && freshest && <Windows providerAccount={providerAccount} windows={read.windows} thresholds={thresholds} limiting={limiting} />}
       {read?.notes?.map((note) => <p key={note.label} className="text-xs" data-testid="hub-reading-note">{noteText(note)}</p>)}
       {reading.state === "failed" && <p className="text-xs text-destructive">{reading.reason}</p>}
       {!reading.reading && (reading.state === "not_read" || reading.state === "unsupported") && <p className="text-xs text-muted-foreground">{HUB_READING_STATES[reading.state]}</p>}
@@ -127,6 +131,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
   const refusal = providerAccount.leasable ? undefined : unlendableDetail(providerAccount.unlendable)
   const pills = (
     <>
+      <AttentionMark path={`account:${HUB_PAGE}:${providerAccount.provider}:${providerAccount.provider_account}`} />
       <StatusPill size="sm" label={KIND_LABELS[providerAccount.kind]} />
       {!providerAccount.leasable && <StatusPill size="sm" label={NEVER_LENT} />}
       {providerAccount.lend_only && <StatusPill size="sm" label={LEND_ONLY} title={LEND_ONLY_DETAIL} data-testid="hub-provider-account-lend-only" />}
@@ -142,6 +147,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
       {providerAccount.leasable && isCopilot(providerAccount.provider) && <span className="basis-full" data-testid="hub-provider-account-revoke-note">{COPILOT_REVOKE_NOTE}</span>}
     </>
   )
+  const focus = useQuotaFocusAccount(providerAccount.provider, providerAccount.provider_account)
   const [managed, setManaged] = useState(false)
   const manage = (providerAccount.leasable || providerAccount.nodes.length > 0 || managed || hubSide?.changeable) && (
     <ManageNodes
@@ -156,11 +162,12 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
     />
   )
   return (
-    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-provider-account">
+    <ListCard icon={KeyRoundIcon} title={providerAccount.provider_account} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-provider-account" className={cn(focus.focused && FOCUSED_RING)} {...focus.attributes}>
+      {focus.note && <div className="mt-2">{focus.note}</div>}
       {(providerAccount.hub_reading || nodeReadings) && (
         <div className="mt-3 flex flex-col gap-3">
-          {providerAccount.hub_reading && <HubOwnReading reading={providerAccount.hub_reading} freshest={freshest?.reader === "hub"} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
-          {freshest?.reader === "node" && <ReadingLines reading={freshest.reading} label={label(freshest.reading.node)} providerAccount={providerAccount.provider_account} thresholds={providerAccount} />}
+          {providerAccount.hub_reading && <HubOwnReading reading={providerAccount.hub_reading} freshest={freshest?.reader === "hub"} providerAccount={providerAccount.provider_account} thresholds={providerAccount} limiting={focus.window} />}
+          {freshest?.reader === "node" && <ReadingLines reading={freshest.reading} label={label(freshest.reading.node)} providerAccount={providerAccount.provider_account} thresholds={providerAccount} limiting={focus.window} />}
           {nodeReadings && freshest === null && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
         </div>
       )}
@@ -237,6 +244,11 @@ export function HubProvidersPage() {
   }, [reload, reloadOwn])
   const label = useNodeLabel()
   const providers = new Map(providerAccounts?.map((providerAccount) => [providerAccount.provider, providerAccount.provider_name]))
+  const find = (provider: string, account: string): QuotaFound | null => {
+    if (providerAccounts === null) return failure ? "unread" : null
+    if (!providers.has(provider)) return "missing"
+    return providerAccounts.some((listed) => listed.provider === provider && listed.provider_account === account) ? "account" : "provider"
+  }
   return (
     <>
       <PageHeader
@@ -251,24 +263,35 @@ export function HubProvidersPage() {
           </>
         }
       />
-      {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-refresh-failed">{refreshFailure}</Notice>}
-      {failure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-failed">{failure}</Notice>}
-      {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
-      {providerAccounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_PROVIDER_ACCOUNTS}</p>}
-      {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
-      {[...providers].map(([provider, name]) => (
-        <section key={provider} aria-label={name} className="flex flex-col gap-2">
-          <h2 className="font-medium">{name}</h2>
-          <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
-          <ul className="flex flex-col gap-2">
+      <QuotaFocusScope scope={HUB_PAGE} find={find} refresh={() => { void refresh(); reloadOwn() }}>
+        {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-refresh-failed">{refreshFailure}</Notice>}
+        {failure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-failed">{failure}</Notice>}
+        {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
+        {providerAccounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_PROVIDER_ACCOUNTS}</p>}
+        {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
+        {[...providers].map(([provider, name]) => (
+          <HubProviderGroup key={provider} provider={provider} name={name}>
             {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} />)}
-          </ul>
-        </section>
-      ))}
-      <Suspense fallback={null}>
-        <HubCustomProviders key={added} added={added} changed={() => { setAdded(null); reloadBoth() }} usage={{ providerAccounts, own: own.own }} />
-      </Suspense>
-      <FleetModels label={label} />
+          </HubProviderGroup>
+        ))}
+        <Suspense fallback={null}>
+          <HubCustomProviders key={added} added={added} changed={() => { setAdded(null); reloadBoth() }} usage={{ providerAccounts, own: own.own }} />
+        </Suspense>
+        <FleetModels label={label} />
+      </QuotaFocusScope>
     </>
+  )
+}
+
+/** One provider's accounts on the hub's Providers page. */
+function HubProviderGroup({ provider, name, children }: { provider: string; name: string; children: ReactNode }) {
+  const focus = useQuotaFocusPool(provider)
+  return (
+    <section aria-label={name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+      <h2 className="flex flex-wrap items-center gap-2 font-medium">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
+      <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
+      {focus.note}
+      <ul className="flex flex-col gap-2">{children}</ul>
+    </section>
   )
 }
