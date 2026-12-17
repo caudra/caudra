@@ -67,6 +67,10 @@ Use `Home` to check the selected server, `Workspace` to find a session, and `App
 
 ### Find sessions in Workspace
 
+In a chat or terminal, start at the short mark halfway down either edge. Swipe up, then toward the middle without lifting your finger. Release to open `Sessions` from the left edge or `Terminals` from the right. To browse worktrees, choose `Projects` beside `Sessions`.
+
+You can also tap the chat title to open the switcher. It has a `Terminals` button above the tabs.
+
 `Projects` lists projects and worktrees by machine. Search by machine, project, branch, or path. Tap a project or worktree to see its sessions, then tap `New session here` to start one there. Choose `All projects` to remove the selection.
 
 `Sessions` lets you search across projects and filter by status. When you open `Sessions` directly, it starts on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.

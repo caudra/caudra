@@ -43,7 +43,8 @@ import { SavedCopyNote } from "~/servers/saved-copy-note"
 import { ServerScreen } from "~/servers/server-screen"
 import { NextBlocked } from "~/sessions/next-blocked"
 import { FullScreenExit, fullScreenPadding, useFullScreen } from "~/ui/full-screen"
-import { HeaderTitle } from "~/ui/header-title-button"
+import { HeaderTitleButton } from "~/ui/header-title-button"
+import { EdgeNavigation } from "~/navigation/edge-navigation"
 import { icons } from "~/ui/icons"
 import { KeepAwakeButton, useKeepScreenOn } from "~/ui/keep-awake"
 import { HeaderAction } from "~/workbench/header-action"
@@ -109,10 +110,10 @@ function Conversation({
 }
 
 /** The session's title, with the route the phone reaches its server by under it. */
-function ChatTitle({ connection, title, tint }: { connection: RoutedConnection; title: string; tint: ColorValue | undefined }) {
+function ChatTitle({ connection, title, tint, open }: { connection: RoutedConnection; title: string; tint: ColorValue | undefined; open: () => void }) {
   const route = useRouteSheet(connection)
   return <>
-    <HeaderTitle title={title} tint={tint} subtitle={routeSubtitle(route)} />
+    <HeaderTitleButton title={title} tint={tint} subtitle={routeSubtitle(route)} label="Switch session" testID="switch-session" onPress={open} />
     {route.sheet}
   </>
 }
@@ -132,6 +133,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const insets = useSafeAreaInsets()
   const headerHeight = useHeaderHeight()
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
+  const [switching, setSwitching] = useState(false)
   const [finding, setFinding] = useState(false)
   const projects = useApp(state => projectsOf(state, node))
   const tree = useMemo(() => selectedWorktree(projects, sessionId, session?.cwd ?? null), [projects, sessionId, session?.cwd])
@@ -162,7 +164,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       style={[FILL, fullScreenPadding(fullScreen.full, insets)]}
     >
       {/* The header renders outside this screen's providers, and outlives them while a sign-out leaves the chat. */}
-      <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerTitle: ({ tintColor }) => <ChatTitle connection={connection} title={title} tint={tintColor} />, headerRight: ({ tintColor }) => (
+      <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerTitle: ({ tintColor }) => <ChatTitle connection={connection} title={title} tint={tintColor} open={() => setSwitching(true)} />, headerRight: ({ tintColor }) => (
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
             {tree && !tree.folder && <HeaderAction testID="chat-graph" label={GIT_GRAPH} icon={icons.changes} tint={tintColor} onPress={() => setGraph(tree)} />}
@@ -187,6 +189,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
         )
       )}
       {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
+      <EdgeNavigation connection={connection} sessionId={sessionId} visible={switching} show={setSwitching} />
       {graph && <Modal visible onRequestClose={() => { if (!graphRef.current?.back()) closeGraph() }} statusBarTranslucent navigationBarTranslucent>
         <View className="flex-1 bg-background" style={{ paddingTop: insets.top, paddingBottom: insets.bottom }}>
           <GitGraph ref={graphRef} connection={connection} tree={graph} node={node} onClose={closeGraph} />

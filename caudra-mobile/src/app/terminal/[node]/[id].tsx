@@ -18,6 +18,7 @@ import { isWebLink } from "@/terminal/selected-target"
 import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
 import { useLastScreen } from "~/navigation/remember-screen"
+import { EdgeNavigation } from "~/navigation/edge-navigation"
 import { fileHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
@@ -234,5 +235,9 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  return <ServerScreen>{(connection) => <TerminalScreen server={connection.id} storage={connection.storage} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />}</ServerScreen>
+  const [switching, setSwitching] = useState(false)
+  return <ServerScreen>{(connection) => <View className="flex-1">
+    <TerminalScreen server={connection.id} storage={connection.storage} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />
+    <EdgeNavigation connection={connection} visible={switching} show={setSwitching} />
+  </View>}</ServerScreen>
 }

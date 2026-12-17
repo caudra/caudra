@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { createContext, useContext, useState } from "react"
 import { Alert, Pressable, Text, View } from "react-native"
 import { router } from "expo-router"
 
@@ -25,6 +25,7 @@ import { icons } from "~/ui/icons"
 import { StatusPill } from "~/ui/status-pill"
 
 export const ARCHIVE = "Archive"
+export const CurrentChat = createContext<{ id: string; resume: () => void } | null>(null)
 export const PIN = "Pin"
 export const UNPIN = "Unpin"
 export const SESSION_ARCHIVED = "Session archived"
@@ -62,6 +63,7 @@ function planTodos(line: PlanLine) {
  * one that works or waits, whose steps a tap lists. A swipe archives
  * or pins it, each with an Undo. */
 export function SessionRow({ session }: { session: ListedSession }) {
+  const current = useContext(CurrentChat)
   const title = sessionLabel(session, useApp((state) => state.sessions[session.id]?.title))
   const pill = useApp((state) => sessionAttention(state, session.id))
   const mode = useApp((state) => sessionMode(state, session.id))
@@ -98,7 +100,7 @@ export function SessionRow({ session }: { session: ListedSession }) {
           ]}
           onAccessibilityAction={({ nativeEvent }) => (nativeEvent.actionName === "archive" ? archive() : pin())}
           className="min-w-0 flex-1 gap-1 py-3 pl-4 pr-2 active:bg-accent"
-          onPress={() => router.push(chatHref(nodeOf(session), session.id))}
+          onPress={current?.id === session.id ? current.resume : () => router.push(chatHref(nodeOf(session), session.id))}
         >
           <View className="flex-row items-center gap-2">
             <SessionGlyph pill={pill} pinned={session.pinned} mode={mode} />
