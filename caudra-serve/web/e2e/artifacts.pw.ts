@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
 import { startSession } from "./actions"
 import { revealEarlier } from "./timeline"
-import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage, VISUALS_PROMPT, VISUALS_REPLY, VISUAL_SVG } from "./model"
+import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage, SCROLL_VISUALS, VISUALS_PROMPT, VISUALS_REPLY, VISUAL_SVG } from "./model"
 
 const exec = promisify(execFile)
 const SAVED = "dashboard.html"
@@ -27,6 +27,36 @@ async function openSession(page: Page, name: string) {
   await startSession(page, root)
   return root
 }
+
+test("scrolling away and back keeps a recent inline table and its filter", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  await openSession(page, `scroll-${info.project.name}`)
+  await page.getByTestId("prompt").fill(SCROLL_VISUALS)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(VISUALS_REPLY, { exact: true })).toBeVisible({ timeout: EXPECT_TIMEOUT_MS })
+  await page.reload()
+  const last = page.locator('iframe[title="Measurements 12"]')
+  const search = last.contentFrame().getByRole("searchbox")
+  await search.fill("100")
+  const url = await last.getAttribute("src")
+  const list = page.getByTestId("message-list")
+  await list.dispatchEvent("wheel", { deltaY: -1 })
+  await list.evaluate(el => el.scrollTo(0, 0))
+  await expect(page.locator('iframe[title="Measurements 1"]').contentFrame().getByRole("searchbox")).toBeVisible()
+  await expect(last).not.toBeInViewport()
+  await list.evaluate(el => el.scrollTo(0, el.scrollHeight))
+  await expect(last).toBeInViewport()
+  await expect(last).toHaveAttribute("src", url!)
+  await expect(search).toHaveValue("100")
+
+  for (let run = 11; run >= 2; run--) {
+    const table = page.locator(`iframe[title="Measurements ${run}"]`)
+    await revealEarlier(page, table)
+    await table.scrollIntoViewIfNeeded()
+    await expect(table).toBeInViewport()
+  }
+  await expect(last).not.toBeAttached()
+})
 
 test("inline charts, tables and standalone SVGs survive replay without opening Artifacts", async ({ page }, info) => {
   test.setTimeout(TEST_TIMEOUT_MS)

@@ -8,7 +8,7 @@ import { useDensity } from "#web/chat/density"
 import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
 import { FollowOutput, ReleaseOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
-import { NearRoot } from "#web/chat/near"
+import { NearRoot, RecentVisuals } from "#web/chat/near"
 import { CALL_UNAVAILABLE, FINDING_CALL, lastRowOf, SHOWING_CALL } from "@/chat/reveal"
 import { ConversationRunning } from "@/chat/streaming"
 import { EARLIER_FAILED, LOAD_EARLIER, LOADING_EARLIER, TRY_AGAIN } from "@/chat/children/words"
@@ -28,6 +28,7 @@ import "#web/chat/timeline.css"
 
 const ESTIMATED_ROW_PX = 90
 const DRAW_DISTANCE_PX = 400
+const RECENT_VISUALS = 6
 const MAX_REMEMBERED_SESSIONS = 50
 /** How far a finger moves toward earlier rows before the reader has let go of the end. */
 const TOUCH_SLOP_PX = 4
@@ -227,6 +228,11 @@ export const MessageList = memo(function MessageList({
   earlier?: EarlierPage | null
 }) {
   const rows = useRows(transcript)
+  const [recent, setRecent] = useState<string[]>([])
+  const retain = useCallback((key: string) => {
+    setRecent((keys) => keys.at(-1) === key ? keys : [...keys.filter((k) => k !== key), key].slice(-RECENT_VISUALS))
+  }, [])
+  const visuals = useMemo(() => ({ keys: recent, retain }), [recent, retain])
   const density = useDensity(scope)
   const prompt = usePicked(transcript, (shown) => lastPrompt(shown.turns))
   const list = useRef<LegendListRef>(null)
@@ -450,7 +456,7 @@ export const MessageList = memo(function MessageList({
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><ReleaseOutput value={releaseOutput}><NearRoot value={scrollRoot}><RevealedRow value={revealedRow}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><ReleaseOutput value={releaseOutput}><NearRoot value={scrollRoot}><RecentVisuals value={visuals}><RevealedRow value={revealedRow}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"
@@ -590,6 +596,7 @@ export const MessageList = memo(function MessageList({
         <LegendList
           ref={list}
           data={rows}
+          alwaysRender={recent.length ? { keys: recent } : undefined}
           keyExtractor={rowKey}
           getItemType={rowSize}
           renderItem={renderRow}
@@ -632,6 +639,6 @@ export const MessageList = memo(function MessageList({
           </Button>
         )}
       </div>
-    </RevealedRow></NearRoot></ReleaseOutput></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
+    </RevealedRow></RecentVisuals></NearRoot></ReleaseOutput></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
   )
 })

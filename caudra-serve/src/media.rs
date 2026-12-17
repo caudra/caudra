@@ -235,8 +235,9 @@ pub(crate) async fn frame_ticket(
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Html).await?;
+    let scope = published(&state, &hash, Delivery::Html, media.session()).await?;
     Ok(Json(frame_ticket_reply(
         &state.auth,
         scope,
@@ -250,8 +251,9 @@ pub(crate) async fn svg_frame_ticket(
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Svg).await?;
+    let scope = published(&state, &hash, Delivery::Svg, media.session()).await?;
     Ok(Json(frame_ticket_reply(
         &state.auth,
         scope,
@@ -266,10 +268,11 @@ async fn published(
     state: &Arc<NodeState>,
     hash: &str,
     delivery: Delivery,
+    shown_in: Option<SessionId>,
 ) -> Result<String, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let scope = delivery.path(&state.frame_prefix, &hash);
-    open(Arc::clone(state), hash, delivery, None).await?;
+    open(Arc::clone(state), hash, delivery, shown_in).await?;
     Ok(scope)
 }
 
@@ -292,8 +295,9 @@ pub(crate) async fn frame(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Response, Refusal> {
-    let (body, size) = framed(state, &hash, &query, Delivery::Html).await?;
+    let (body, size) = framed(state, &hash, &query, Delivery::Html, media.session()).await?;
     Ok(document(body, size, HTML_KIND, FRAME_CSP)?)
 }
 
@@ -301,8 +305,9 @@ pub(crate) async fn svg_frame(
     State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
+    Query(media): Query<MediaQuery>,
 ) -> Result<Response, Refusal> {
-    let (body, size) = framed(state, &hash, &query, Delivery::Svg).await?;
+    let (body, size) = framed(state, &hash, &query, Delivery::Svg, media.session()).await?;
     Ok(svg_document(body, size)?)
 }
 
@@ -312,6 +317,7 @@ async fn framed(
     hash: &str,
     query: &TicketQuery,
     delivery: Delivery,
+    shown_in: Option<SessionId>,
 ) -> Result<(Body, u64), Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     state
@@ -322,7 +328,7 @@ async fn framed(
             Instant::now(),
         )
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    let MediaFile { file, size, .. } = open(state, hash, delivery, None).await?;
+    let MediaFile { file, size, .. } = open(state, hash, delivery, shown_in).await?;
     let body = Body::from_stream(ReaderStream::new(
         tokio::fs::File::from_std(file).take(size),
     ));
@@ -348,7 +354,7 @@ pub(crate) async fn play_ticket(
     Extension(holder): Extension<Principal>,
     Query(selection): Query<Selection>,
 ) -> Result<Json<PlayTicketReply>, Refusal> {
-    let scope = published(&state, &hash, Delivery::Play).await?;
+    let scope = published(&state, &hash, Delivery::Play, None).await?;
     Ok(Json(play_ticket_reply(
         &state.auth,
         scope,
@@ -1426,6 +1432,36 @@ mod tests {
         );
 
         assert_eq!(reply.status, status);
+    }
+
+    #[test_case(HTML, FRAME_TICKET; "html")]
+    #[test_case(SVG, SVG_FRAME_TICKET; "svg")]
+    fn frame_requests_can_skip_listing_all_sessions(body: &str, minting: &str) {
+        let server = TestServer::start();
+        let media = MediaStore::new(&server.state_dir)
+            .put(body.as_bytes())
+            .unwrap();
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
+        let id = save(&server, rendered(media));
+        let hint = format!("{SESSION_FIELD}={id}");
+
+        rusqlite::Connection::open(server.state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute_batch(
+                "PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO sessions (id, format_version, title, cwd, model, created_at,
+                     updated_at, token_usage, metadata)
+                 SELECT x'', format_version, title, cwd, model, created_at, updated_at,
+                     token_usage, metadata FROM sessions;",
+            )
+            .unwrap();
+
+        let minting = format!("{minting}?{hint}");
+        let url = ticket(&server, &path, &minting, &server.device_token());
+        assert!(!url.contains(&format!("{SESSION_FIELD}=")));
+        let reply = server.send(Method::GET, &format!("{url}&{hint}"), |request| request);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.body, body);
     }
 
     #[test_case("bytes=0-3", StatusCode::PARTIAL_CONTENT, "<!do"; "closed")]

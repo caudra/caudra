@@ -5,7 +5,7 @@ import { FollowOutput } from "#web/chat/follow-output"
 import { artifactFileName } from "@/media/artifacts"
 import { mediaError, mediaRequest, svgDataUrl, svgFrameTicket, UNAVAILABLE } from "./client"
 import { sourceUrl } from "@/media/source"
-import { useMediaTarget, useMediaWorktree } from "./context"
+import { useMediaSession, useMediaTarget, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "@/media/model"
 import { ZoomControls } from "./zoom-controls"
@@ -13,6 +13,7 @@ import { ZoomControls } from "./zoom-controls"
 export default function SvgPreview({ item, inlineActions }: { item: FileMedia; inlineActions?: ReactNode }) {
   const worktree = useMediaWorktree()
   const { node } = useMediaTarget()
+  const session = useMediaSession()
   const [url, setUrl] = useState("")
   const [error, setError] = useState("")
   const [reload, setReload] = useState(0)
@@ -34,7 +35,7 @@ export default function SvgPreview({ item, inlineActions }: { item: FileMedia; i
         ? mediaRequest(sourceUrl(shown, worktree(), node), { signal: controller.signal })
             .then((response) => response.blob())
             .then(svgDataUrl)
-        : svgFrameTicket(shown, controller.signal, worktree(), mediaRequest, node)
+        : svgFrameTicket(shown, controller.signal, worktree(), mediaRequest, node, session)
     void loaded.then(
       (frameUrl) => {
         if (!controller.signal.aborted) setUrl(frameUrl)
@@ -44,7 +45,7 @@ export default function SvgPreview({ item, inlineActions }: { item: FileMedia; i
       }
     )
     return () => controller.abort()
-  }, [key, worktree, reload, node])
+  }, [key, worktree, reload, node, session])
   const retryUnavailable = useEffectEvent(() => {
     if (error === UNAVAILABLE) setReload((value) => value + 1)
   })

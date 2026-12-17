@@ -259,7 +259,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
   switch (row.kind) {
     case "visual":
-      return <InlineVisual item={row.media} scope={row.id} />
+      return <InlineVisual item={row.media} scope={row.id} rowKey={row.key} />
     case "work-group":
       return <WorkGroup row={row} />
     case "notice-group":

@@ -299,6 +299,14 @@ describe("bodies", () => {
     expect(caption.querySelector("[title]")?.getAttribute("title")).toBe(`${path}\n${text}`)
   })
 
+  test("a render screenshot shows its size without linking to a scratch file", () => {
+    const path = "/tmp/scratch/renders/draft.png"
+    const output = { SavedImage: { path, text: `Saved a 800x600 screenshot of the page to ${path}` } }
+    const card = mount(<OutputBody output={output} scope="screenshot" />)
+    expect(card.textContent).toBe("800 × 600 px")
+    expect(card.querySelector("img, figure, a")).toBeNull()
+  })
+
   test("a saved image keeps the tool's text in its caption's title and shows its notes beneath", () => {
     const path = "out/art.png"
     const note = "Not honoured: size 4096x4096."

@@ -9,6 +9,7 @@ export const NEAR_MARGIN = "600px"
  * reaches content that scroller clips, so observers measure against it.
  * Null outside a timeline, where the nearest scroller stands in. */
 export const NearRoot = createContext<Element | null>(null)
+export const RecentVisuals = createContext<{ keys: string[]; retain: (key: string) => void } | null>(null)
 
 /** `folded` as the element `ref` holds may show it: a fold that comes while
  * the element is in view waits until it has left the view, so nothing the

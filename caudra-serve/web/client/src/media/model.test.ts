@@ -37,6 +37,13 @@ test("stored image, saved image, and HTML select their content hashes", () => {
   ).toMatchObject({ kind: "html", source: { sha256: HASH } })
 })
 
+test("render screenshots stay out of project files unless published as media", () => {
+  const path = "/tmp/scratch/renders/draft.png"
+  const saved = { path, text: `Saved a 800x600 screenshot of the page to ${path}` }
+  expect(outputMedia({ SavedImage: saved })).toEqual([])
+  expect(outputMedia({ SavedImage: { ...saved, media: MEDIA } })[0].source).toEqual({ type: "media", ...MEDIA })
+})
+
 test("a sheet call shows the workbook version it left, named for its file, with its cells", () => {
   const path = "/project/books/budget.xlsx"
   const preview = { sheet: "Q1", range: "A1:B1", rows: [["Item", "Cost"]] }
