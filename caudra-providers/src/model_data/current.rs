@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
-use caudra_models::{ImageModel, Provider, Snapshot};
+use caudra_models::{EmbeddingModel, ImageModel, Provider, Snapshot};
 use jiff::Timestamp;
 
 use crate::decision_pricing::DecisionModelEntry;
@@ -48,6 +48,7 @@ pub struct Current {
     pub manifests: &'static [ProviderManifest],
     pub decision_models: &'static [DecisionModelEntry],
     pub image_models: Vec<ImageModel>,
+    pub embedding_models: Vec<EmbeddingModel>,
     pub(crate) catalog: CatalogData,
     pub(crate) unsupported_providers: HashMap<String, &'static str>,
 }
@@ -71,6 +72,7 @@ impl Current {
             manifests,
             decision_models: convert::decisions(snapshot.payload.decision_models),
             image_models: snapshot.payload.image_models,
+            embedding_models: snapshot.payload.embedding_models,
             catalog: convert::catalog(snapshot.payload.catalog),
             unsupported_providers,
         }
@@ -401,7 +403,8 @@ mod tests {
                 &TokenUsage {
                     input: MILLION,
                     ..TokenUsage::default()
-                }
+                },
+                LATER.parse().unwrap()
             ),
             Some(UPDATED_PRICE)
         );

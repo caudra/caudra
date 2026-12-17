@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use caudra_models::EntryPricePeriod;
 use caudra_storage::sessions::{StoredTokenUsage, add_cost};
 use jiff::Timestamp;
 use jiff::civil::Date;
@@ -140,7 +141,7 @@ impl Period {
     }
 
     pub fn contains_day(&self, day: Date) -> bool {
-        self.from.is_none_or(|from| from <= day) && self.until.is_none_or(|until| day < until)
+        caudra_models::Period::from(*self).contains(day)
     }
 
     /// Whether an edge still lies after `at`, so what the period decides can
@@ -154,8 +155,32 @@ impl Period {
     }
 }
 
+impl From<&caudra_models::Period> for Period {
+    fn from(period: &caudra_models::Period) -> Self {
+        Self {
+            from: period.from,
+            until: period.until,
+        }
+    }
+}
+
+impl From<Period> for caudra_models::Period {
+    fn from(period: Period) -> Self {
+        Self {
+            from: period.from,
+            until: period.until,
+        }
+    }
+}
+
 fn utc_day(at: Timestamp) -> Date {
     at.to_zoned_datetime(TimeZone::UTC).date()
+}
+
+/// The price a decision, image or embedding entry bills at `at`: that of the
+/// period around it, else its own `pricing`.
+pub fn price_at<'a, P>(pricing: &'a P, periods: &'a [EntryPricePeriod<P>], at: Timestamp) -> &'a P {
+    caudra_models::price_on(pricing, periods, utc_day(at))
 }
 
 /// Rates a provider sets for a span of days: a list price that starts on a

@@ -214,7 +214,7 @@ fn dump() -> Result<String> {
             .iter()
             .map(|manifest| provider(manifest, &dates))
             .collect::<Vec<_>>(),
-        "decision_models": decision_models(),
+        "decision_models": decision_models(&dates),
         "catalog": catalog(catalog_providers, &dates),
     });
     Ok(format!("{}\n", serde_json::to_string_pretty(&document)?))
@@ -613,7 +613,7 @@ fn catalog_fallback(manifest: &ProviderManifest, dates: &[(&str, Timestamp)]) ->
     })
 }
 
-fn decision_models() -> Vec<Value> {
+fn decision_models(dates: &[(&str, Timestamp)]) -> Vec<Value> {
     decision_pricing::entries()
         .iter()
         .map(|entry| {
@@ -621,15 +621,27 @@ fn decision_models() -> Vec<Value> {
                 "protocol": entry.protocol.as_str(),
                 "prefixes": entry.prefixes,
                 "pricing": pricing(&entry.pricing),
+                "price_periods": entry.price_periods.iter().map(|row| json!({
+                    "during": period(&(&row.during).into()),
+                    "pricing": pricing(&row.pricing),
+                })).collect::<Vec<_>>(),
                 "source": entry.source,
                 "cost": entry
                     .prefixes
                     .iter()
                     .map(|prefix| {
-                        let costs = USAGES
+                        let costs = dates
                             .iter()
-                            .map(|(_, usage)| decision_cost(&entry.protocol, &[*prefix], usage))
-                            .collect::<Vec<_>>();
+                            .map(|(day, at)| {
+                                let costs = USAGES
+                                    .iter()
+                                    .map(|(_, usage)| {
+                                        decision_cost(&entry.protocol, &[*prefix], usage, *at)
+                                    })
+                                    .collect::<Vec<_>>();
+                                ((*day).to_owned(), json!(costs))
+                            })
+                            .collect::<Map<_, _>>();
                         ((*prefix).to_owned(), json!(costs))
                     })
                     .collect::<Map<_, _>>(),

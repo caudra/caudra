@@ -5,13 +5,14 @@ use caudra_config::files;
 use caudra_config::images::{IMAGE_BACKENDS, ImageCredential};
 use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, PROVIDERS_FORMAT};
 use caudra_providers::copilot_auth::ENTERPRISE_HOST_ENV;
-use caudra_providers::decision_pricing;
+use caudra_providers::decision_pricing::{self, DecisionModelEntry};
 use caudra_providers::images::ImagePricing;
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::model::{ModelEntry, ModelPricing};
 use caudra_providers::model_data;
 use caudra_providers::provider::ProviderKind;
 use caudra_providers::{EFFORT_LEVELS, ModelMarker};
+use jiff::civil::Date;
 use strum::IntoEnumIterator;
 
 use crate::gen_regions::{footer, keys_table, reference};
@@ -843,42 +844,70 @@ fn decision_prices_table() -> String {
          |----------|--------|-------|------------|-------------|--------|--------------------------|\n",
     );
     for entry in decision_pricing::entries() {
-        let pricing = &entry.pricing;
-        let models = entry
-            .prefixes
-            .iter()
-            .map(|prefix| format!("`{prefix}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tiers = pricing
-            .tiers
-            .iter()
-            .map(|tier| {
-                format!(
-                    "past {}K tokens: {} input, {} cache read, {} cache write",
-                    tier.above / 1_000,
-                    format_rate(tier.input),
-                    format_rate(tier.cache_read),
-                    format_rate(tier.cache_write)
-                )
-            })
-            .collect::<Vec<_>>();
-        let _ = writeln!(
-            out,
-            "| `{}` | {models} | {} | {} | {} | {} | {} |",
-            entry.protocol.as_str(),
-            format_rate(pricing.input),
-            format_rate(pricing.cache_read),
-            format_rate(pricing.cache_write),
-            format_rate(pricing.output),
-            if tiers.is_empty() {
-                "same rates".into()
-            } else {
-                tiers.join(", and ")
-            },
-        );
+        out.push_str(&decision_price_row(entry));
     }
     out
+}
+
+/// A rate a price period changes reads both rates in date order.
+fn decision_price_row(entry: &DecisionModelEntry) -> String {
+    let pricing = &entry.pricing;
+    let period = entry.price_periods.first();
+    let rate = |of: fn(&ModelPricing) -> f64| {
+        let table = format_rate(of(pricing));
+        match period {
+            Some(period) if of(&period.pricing) != of(pricing) => scheduled(
+                table,
+                format_rate(of(&period.pricing)),
+                period.during.from,
+                period.during.until,
+            ),
+            _ => table,
+        }
+    };
+    let models = entry
+        .prefixes
+        .iter()
+        .map(|prefix| format!("`{prefix}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tiers = match period {
+        Some(period) if period.pricing.tiers != pricing.tiers => scheduled(
+            decision_tiers(pricing),
+            decision_tiers(&period.pricing),
+            period.during.from,
+            period.during.until,
+        ),
+        _ => decision_tiers(pricing),
+    };
+    format!(
+        "| `{}` | {models} | {} | {} | {} | {} | {tiers} |\n",
+        entry.protocol.as_str(),
+        rate(|pricing| pricing.input),
+        rate(|pricing| pricing.cache_read),
+        rate(|pricing| pricing.cache_write),
+        rate(|pricing| pricing.output),
+    )
+}
+
+fn decision_tiers(pricing: &ModelPricing) -> String {
+    if pricing.tiers.is_empty() {
+        return "same rates".into();
+    }
+    pricing
+        .tiers
+        .iter()
+        .map(|tier| {
+            format!(
+                "past {}K tokens: {} input, {} cache read, {} cache write",
+                tier.above / 1_000,
+                format_rate(tier.input),
+                format_rate(tier.cache_read),
+                format_rate(tier.cache_write)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", and ")
 }
 
 fn image_backends_table() -> String {
@@ -909,12 +938,21 @@ fn image_backends_table() -> String {
 fn image_prices_table() -> String {
     let mut out = String::from("| Model | Price | Notes |\n|-------|-------|-------|\n");
     for entry in &model_data::current().image_models {
+        let table = image_price(&entry.pricing);
+        let price = match entry.price_periods.first() {
+            Some(period) => scheduled(
+                table,
+                image_price(&period.pricing),
+                period.during.from,
+                period.during.until,
+            ),
+            None => table,
+        };
         let _ = writeln!(
             out,
-            "| `{}/{}` | {} | {} |",
+            "| `{}/{}` | {price} | {} |",
             entry.backend,
             entry.id,
-            image_price(&entry.pricing),
             entry.note.as_deref().unwrap_or_default()
         );
     }
@@ -993,8 +1031,17 @@ fn format_pricing(entry: &ModelEntry, manifest: &ProviderManifest) -> String {
     let Some(period) = manifest.price_period(entry) else {
         return table;
     };
-    let dated = rates(&period.pricing);
-    match (period.during.from, period.during.until) {
+    scheduled(
+        table,
+        rates(&period.pricing),
+        period.during.from,
+        period.during.until,
+    )
+}
+
+/// An entry's own price and the one a period sets, in date order.
+fn scheduled(table: String, dated: String, from: Option<Date>, until: Option<Date>) -> String {
+    match (from, until) {
         (Some(from), None) => format!("{table}, then {dated} from {from}"),
         (None, Some(until)) => format!("{dated} until {until}, then {table}"),
         (Some(from), Some(until)) => {
@@ -1397,12 +1444,18 @@ mod tests {
     use caudra_config::migration;
     use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
     use caudra_providers::manifest::{Availability, ProviderManifest};
-    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing};
+    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing, PricingTier};
     use caudra_providers::pricing::{Period, PricePeriod};
     use jiff::civil::{Date, date};
     use test_case::test_case;
 
-    use super::{format_availability, format_pricing, providers_toml_section, write_model_table};
+    use caudra_config::decisions::DecisionProtocol;
+    use caudra_providers::decision_pricing::{DecisionModelEntry, EntryPricePeriod};
+
+    use super::{
+        decision_price_row, format_availability, format_pricing, providers_toml_section,
+        write_model_table,
+    };
     use crate::gen_regions::reference;
 
     const TOML_FENCE: &str = "```toml\n";
@@ -1475,6 +1528,71 @@ mod tests {
             ..MANIFEST
         };
         assert_eq!(format_pricing(&ENTRY, &manifest), expected);
+    }
+
+    #[test]
+    fn a_decision_price_period_reads_in_date_order() {
+        const JEV_ROW: &str = "| `typesafe` | `jev-1.16` | $0.021 until 2027-01-01, then $0.042 | free | free | free | same rates |\n";
+        let periods = Box::leak(Box::new([EntryPricePeriod {
+            during: Period::until(JANUARY).into(),
+            pricing: ModelPricing {
+                input: 0.021,
+                ..ModelPricing::ZERO
+            },
+            note: None,
+            source: None,
+        }]));
+        let entry = DecisionModelEntry {
+            protocol: DecisionProtocol::TypeSafe,
+            prefixes: &["jev-1.16"],
+            pricing: ModelPricing {
+                input: 0.042,
+                ..ModelPricing::ZERO
+            },
+            price_periods: periods,
+            source: "fixture",
+        };
+        assert_eq!(decision_price_row(&entry), JEV_ROW);
+    }
+
+    #[test_case(Some(0.06), "past 200K tokens: $0.084 input, free cache read, free cache write, then past 200K tokens: $0.06 input, free cache read, free cache write from 2027-01-01 |\n" ; "a_changed_long_context_rate")]
+    #[test_case(None, "past 200K tokens: $0.084 input, free cache read, free cache write, then same rates from 2027-01-01 |\n" ; "tiers_removed")]
+    fn a_decision_period_that_changes_only_tiers_shows_them_dated(
+        scheduled_tier: Option<f64>,
+        tiers: &str,
+    ) {
+        let tier = |input: f64| PricingTier {
+            above: 200_000,
+            input,
+            output: 0.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+            fast: None,
+        };
+        let base = ModelPricing {
+            input: 0.042,
+            tiers: vec![tier(0.084)].into(),
+            ..ModelPricing::ZERO
+        };
+        let periods = Box::leak(Box::new([EntryPricePeriod {
+            during: Period::from(JANUARY).into(),
+            pricing: ModelPricing {
+                tiers: scheduled_tier.map(tier).into_iter().collect(),
+                ..base.clone()
+            },
+            note: None,
+            source: None,
+        }]));
+        let entry = DecisionModelEntry {
+            protocol: DecisionProtocol::TypeSafe,
+            prefixes: &["jev-1.16"],
+            pricing: base,
+            price_periods: periods,
+            source: "fixture",
+        };
+        let row = decision_price_row(&entry);
+        assert!(row.contains("| $0.042 | free | free | free | "), "{row}");
+        assert!(row.ends_with(tiers), "{row}");
     }
 
     #[test_case(Period::until(DECEMBER), Some("retires 2026-12-01")                                   ; "a_shutdown")]

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use jiff::Timestamp;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -13,7 +14,7 @@ use caudra_config::images::ImageSpec;
 use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_grab::grab_scope;
-use caudra_providers::images::{ImageChoice, price_summary};
+use caudra_providers::images::{ImageChoice, image_pricing, price_summary};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{ProviderKind, provider_display_name};
 use caudra_providers::{Model, ModelPurpose, catalog_display_name, dynamic};
@@ -1476,7 +1477,7 @@ fn image_choice_entry(choice: &ImageChoice, selected: bool) -> ModelEntry {
     let price = choice
         .entry
         .as_ref()
-        .and_then(|entry| price_summary(&entry.pricing));
+        .and_then(|entry| price_summary(image_pricing(entry, Timestamp::now())));
     let detail = match &choice.login_hint {
         Some(hint) => format!(
             "{}{DETAIL_SEPARATOR}{IMAGE_NO_CREDENTIAL}{hint}",
@@ -2961,6 +2962,7 @@ mod tests {
             display_name: id.to_uppercase(),
             default: false,
             pricing,
+            price_periods: Vec::new(),
             max_references: 0,
             qualities: Vec::new(),
             seed: false,

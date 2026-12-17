@@ -316,6 +316,119 @@
         "cache_read": 0.0
       },
       "source": "https://docs.typesafe.ai/models"
+    },
+    {
+      "protocol": "typesafe",
+      "prefixes": [
+        "jev-1.16"
+      ],
+      "pricing": {
+        "input": 0.042,
+        "output": 0.0,
+        "cache_write": 0.0,
+        "cache_read": 0.0
+      },
+      "price_periods": [
+        {
+          "during": {
+            "until": "2027-01-01"
+          },
+          "pricing": {
+            "input": 0.021,
+            "output": 0.0,
+            "cache_write": 0.0,
+            "cache_read": 0.0
+          },
+          "note": "Launch price",
+          "source": "https://docs.typesafe.ai/changelog"
+        }
+      ],
+      "source": "https://docs.typesafe.ai/models"
+    }
+  ],
+  "image_models": [
+    {
+      "backend": "openai",
+      "id": "gpt-image-2.5-sunburst",
+      "display_name": "GPT Image 2.5 Sunburst",
+      "default": true,
+      "pricing": {
+        "type": "tokens",
+        "text_input": 5.0,
+        "image_input": 8.0,
+        "image_output": 30.0
+      },
+      "price_periods": [
+        {
+          "during": {
+            "from": "2027-02-01"
+          },
+          "pricing": {
+            "type": "tokens",
+            "text_input": 5.0,
+            "image_input": 8.0,
+            "image_output": 40.0
+          }
+        }
+      ],
+      "max_references": 16,
+      "source": "https://developers.openai.com/api/docs/models/gpt-image-2.5-sunburst"
+    },
+    {
+      "backend": "bfl",
+      "id": "flux-3-pro",
+      "display_name": "FLUX.3 Pro",
+      "pricing": {
+        "type": "per_megapixel",
+        "first": 0.03,
+        "extra": 0.015
+      },
+      "source": "https://bfl.ai/pricing"
+    }
+  ],
+  "embedding_models": [
+    {
+      "backend": "openai",
+      "prefixes": [
+        "text-embedding-3-small"
+      ],
+      "pricing": {
+        "input": 0.02,
+        "batch_input": 0.01
+      },
+      "dimensions": 1536,
+      "max_input_tokens": 8191,
+      "source": "https://developers.openai.com/api/docs/pricing#embeddings"
+    },
+    {
+      "backend": "gemini",
+      "prefixes": [
+        "gemini-embedding-2"
+      ],
+      "pricing": {
+        "input": 0.2
+      },
+      "price_periods": [
+        {
+          "during": {
+            "until": "2026-11-01"
+          },
+          "pricing": {
+            "input": 0.1
+          }
+        }
+      ],
+      "source": "https://ai.google.dev/gemini-api/docs/pricing#gemini-embedding"
+    },
+    {
+      "backend": "voyage",
+      "prefixes": [
+        "voyage-4"
+      ],
+      "pricing": {
+        "input": 0.06
+      },
+      "source": "https://docs.voyageai.com/docs/pricing"
     }
   ],
   "catalog": {}

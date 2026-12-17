@@ -35,6 +35,8 @@ struct SnapshotFields {
     #[serde(default)]
     image_models: Vec<ImageModel>,
     #[serde(default)]
+    embedding_models: Vec<EmbeddingModel>,
+    #[serde(default)]
     catalog: BTreeMap<String, CatalogProvider>,
 }
 
@@ -50,6 +52,7 @@ impl<'de> Deserialize<'de> for Snapshot {
                 providers: fields.providers,
                 decision_models: fields.decision_models,
                 image_models: fields.image_models,
+                embedding_models: fields.embedding_models,
                 catalog: fields.catalog,
             },
         })
@@ -65,6 +68,8 @@ pub struct Payload {
     pub decision_models: Vec<DecisionModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_models: Vec<ImageModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedding_models: Vec<EmbeddingModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalog: BTreeMap<String, CatalogProvider>,
 }
@@ -140,15 +145,26 @@ pub struct ModelEntry {
     pub source: Option<String>,
 }
 
+/// A span of UTC days.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Period {
+    /// The first day in the span. Without it, the span has no start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub from: Option<Date>,
+    /// The first day after the span. Without it, the span has no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub until: Option<Date>,
+}
+
+impl Period {
+    /// Whether `day` falls inside: `from <= day < until`, with a missing
+    /// bound open.
+    pub fn contains(&self, day: Date) -> bool {
+        self.from.is_none_or(|from| from <= day) && self.until.is_none_or(|until| day < until)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -238,7 +254,40 @@ pub struct DecisionModel {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prefixes: Vec<String>,
     pub pricing: Pricing,
+    /// A price for a span of days. At most one per entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub price_periods: Vec<EntryPricePeriod<Pricing>>,
     pub source: String,
+}
+
+/// A price an entry has for a span of UTC days. Outside `during`, the entry's
+/// own `pricing` applies.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "{P}Period"))]
+pub struct EntryPricePeriod<P> {
+    /// The days this price applies. Needs a `from` or an `until` date.
+    pub during: Period,
+    pub pricing: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The page that announces the price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// The price on `day`: that of the period around it, else `pricing`.
+pub fn price_on<'a, P>(pricing: &'a P, periods: &'a [EntryPricePeriod<P>], day: Date) -> &'a P {
+    periods
+        .iter()
+        .find(|period| period.during.contains(day))
+        .map_or(pricing, |period| &period.pricing)
+}
+
+impl DecisionModel {
+    pub fn pricing_on(&self, day: Date) -> &Pricing {
+        price_on(&self.pricing, &self.price_periods, day)
+    }
 }
 
 /// A model behind `image_generate`. Image models are their own class: they
@@ -256,6 +305,9 @@ pub struct ImageModel {
     #[serde(default, skip_serializing_if = "is_false")]
     pub default: bool,
     pub pricing: ImagePricing,
+    /// A price for a span of days. At most one per entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub price_periods: Vec<EntryPricePeriod<ImagePricing>>,
     /// How many reference images one call may carry. 0 means text only.
     #[serde(default)]
     pub max_references: u32,
@@ -303,6 +355,81 @@ pub enum ImagePricing {
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
     Unknown,
+}
+
+impl ImageModel {
+    pub fn pricing_on(&self, day: Date) -> &ImagePricing {
+        price_on(&self.pricing, &self.price_periods, day)
+    }
+}
+
+/// A model an embedding endpoint serves. Caudra uses these prices for
+/// estimates only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmbeddingModel {
+    /// The embedding preset that serves it, such as `openai`, `gemini` or
+    /// `voyage`.
+    pub backend: String,
+    /// Model ids this entry prices. The longest prefix an id starts with
+    /// wins, so a dated snapshot is priced by its model's entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub pricing: EmbeddingPricing,
+    /// The default vector width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u32>,
+    /// The most tokens one input may hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u32>,
+    /// A price for a span of days. At most one per entry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub price_periods: Vec<EntryPricePeriod<EmbeddingPricing>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The provider page that states the prices.
+    pub source: String,
+}
+
+/// What embedding input costs, in US dollars per million tokens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmbeddingPricing {
+    pub input: f64,
+    /// The rate through the provider's batch API, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_input: Option<f64>,
+}
+
+impl EmbeddingModel {
+    pub fn pricing_on(&self, day: Date) -> &EmbeddingPricing {
+        price_on(&self.pricing, &self.price_periods, day)
+    }
+}
+
+/// The embedding backends Caudra has presets for. The repository publishes
+/// entries for these alone, while a snapshot may name others for later
+/// clients.
+pub const EMBEDDING_BACKENDS: &[&str] =
+    &["openai", "gemini", "mistral", "voyage", "jina", "ollama"];
+
+/// The entry of `models` that prices `model` on `backend`: the one with the
+/// longest prefix `model` starts with, so a dated snapshot is priced by its
+/// model's entry.
+pub fn embedding_entry<'a>(
+    models: &'a [EmbeddingModel],
+    backend: &str,
+    model: &str,
+) -> Option<&'a EmbeddingModel> {
+    models
+        .iter()
+        .filter(|entry| entry.backend == backend)
+        .flat_map(|entry| entry.prefixes.iter().map(move |prefix| (prefix, entry)))
+        .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, entry)| entry)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -604,6 +731,25 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test_case("2026-12-31", 0.05, 0.04, 0.01; "before_the_edge")]
+    #[test_case("2027-01-01", 0.1, 0.05, 0.02; "on_the_edge")]
+    fn entry_periods_set_the_price_of_the_days_they_cover(
+        day: &str,
+        decision: f64,
+        image: f64,
+        embedding: f64,
+    ) {
+        let payload = fixture().payload;
+        let day = day.parse().unwrap();
+        assert_eq!(payload.decision_models[0].pricing_on(day).input, decision);
+        let ImagePricing::PerImage { image: each, .. } = payload.image_models[0].pricing_on(day)
+        else {
+            panic!("image-a is priced per image");
+        };
+        assert_eq!(*each, image);
+        assert_eq!(payload.embedding_models[0].pricing_on(day).input, embedding);
     }
 
     #[test_case(true; "provider")]
