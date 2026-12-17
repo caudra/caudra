@@ -140,6 +140,8 @@ const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
+/// The script languages a card lays out for reading as shell commands.
+const SHELL_LANGUAGES: [&str; 4] = ["bash", "sh", "zsh", "shellscript"];
 /// One level under the heading a copied tool card opens with, so a batch's
 /// children read as its sections rather than as cards of their own.
 const CHILD_HEADING_LEVEL: &str = "###";
@@ -4198,6 +4200,7 @@ impl ScrollSpan {
 
 /// A card's script, numbered, from the top of the card. Drawn plain when
 /// `highlight` is off, with the region a highlight job repaints it through.
+/// A shell command is laid out for reading, and copies as written.
 ///
 /// A card that draws its script at all draws the whole of it. The script is
 /// the record of what ran, it cannot be reconstructed from the output, and it
@@ -4212,15 +4215,16 @@ fn push_script(
     highlights: &mut Vec<HighlightRegion>,
     trace: &mut SourceTrace,
 ) {
-    let code_lines: Vec<String> = code
-        .trim_end_matches('\n')
-        .lines()
-        .map(String::from)
-        .collect();
+    let laid_out = laid_out(language, code);
+    let code_lines = script_lines(laid_out.as_deref().unwrap_or(code));
     let total = code_lines.len();
     let hl = highlight.then(|| caudra_highlight::Highlighter::for_token(language));
     let script = render_code(hl, 1, &code_lines, total, total, limits.width);
-    trace.record(lines.len(), script.source.named(language));
+    let source = match laid_out {
+        Some(_) => as_written(script.source, code),
+        None => script.source,
+    };
+    trace.record(lines.len(), source.named(language));
     lines.extend(script.lines);
     if !highlight && !lines.is_empty() {
         highlights.push(HighlightRegion::new(
@@ -4229,6 +4233,43 @@ fn push_script(
             limits,
         ));
     }
+}
+
+/// `code` laid out for reading, when it is a shell command that reads better so.
+pub(crate) fn laid_out(language: &str, code: &str) -> Option<String> {
+    SHELL_LANGUAGES
+        .iter()
+        .any(|shell| shell.eq_ignore_ascii_case(language))
+        .then(|| caudra_highlight::format_shell(code))
+        .flatten()
+}
+
+fn script_lines(code: &str) -> Vec<String> {
+    code.trim_end_matches('\n')
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// `source` with every code row standing for `written` whole, for code drawn
+/// laid out: its rows no longer line up with what was written, and a copy
+/// must give back the command as it ran.
+fn as_written(mut source: BodySource, written: &str) -> BodySource {
+    let text = script_lines(written).join("\n");
+    let whole = 0..text.len() as u32;
+    for row in source.rows.iter_mut().filter(|row| row.line.is_some()) {
+        row.line = Some(whole.clone());
+        for span in &mut row.spans {
+            if let SpanSource::Range(origin) = span {
+                *origin = Source::atomic(whole.clone());
+            }
+        }
+    }
+    for block in &mut source.code {
+        block.source = whole.clone();
+    }
+    source.text = text;
+    source
 }
 
 pub fn render_tool_content(

@@ -10,7 +10,8 @@ use std::time::Duration;
 use crate::{
     components::{
         code_view::{
-            RowTarget, WrappedRows, body_window, highlighted_body, plain_body, truncation_line,
+            RowTarget, WrappedRows, body_window, highlighted_body, laid_out, plain_body,
+            truncation_line,
         },
         command_text::{command_lines, overlay},
         escape_terminal_controls, format_compact,
@@ -72,6 +73,16 @@ pub(crate) fn literal_code(text: &str, language: &str, width: u16) -> Vec<Line<'
         highlighted_body(&body, language, width)
     };
     indented(lines)
+}
+
+/// A shell command drawn by [`literal_code`], laid out for reading.
+pub(crate) fn literal_command(command: &str, width: u16) -> Vec<Line<'static>> {
+    let laid_out = laid_out(SHELL_LANGUAGE, command);
+    literal_code(
+        laid_out.as_deref().unwrap_or(command),
+        SHELL_LANGUAGE,
+        width,
+    )
 }
 
 fn escaped(text: &str) -> String {
@@ -219,7 +230,7 @@ fn shell_delivery_body(body: &str, width: u16) -> (Vec<Line<'static>>, LinkMap) 
         return literal_body(body, width);
     };
     let (mut lines, _) = literal_body(SHELL_COMMAND_PREFIX, width);
-    lines.extend(literal_code(command, SHELL_LANGUAGE, width));
+    lines.extend(literal_command(command, width));
     if command.lines().next_back() == Some("") {
         lines.extend(indented(vec![Line::default()]));
     }
