@@ -13,7 +13,6 @@ import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
 import type { TerminalInfo } from "@/terminal/api"
 import Home from "~/app/index"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
-import { SESSIONS } from "~/sessions/session-list"
 import { OFFLINE } from "~/terminal/new-terminal"
 import { RUNNING_TERMINALS } from "~/terminal/running"
 import { ALL_TERMINALS, NEW_TERMINAL } from "~/terminal/switcher"
@@ -108,6 +107,19 @@ test("a machine with no terminal service shows its refusal instead of directorie
   expect(sheet.queryByTestId("shell-directory")).toBeNull()
 })
 
+test("Workspace opens a specific checkout and keeps its machine when starting a session", async () => {
+  const tree = { id: "feature", branch: "feature", main: false, root: "/feature", sessions: [{ id: SESSION.id, cwd: "/feature", title: "A feature", updated_at: 1 }] }
+  await setup({ projectTree: [{ id: "app", name: "App", root: ROOT, worktrees: [tree], sessions: [] }] })
+  await fireEvent.press(screen.getByTestId("nav-workspace"))
+  await fireEvent.press(screen.getByText("Projects"))
+  await fireEvent.press(screen.getByText(tree.branch))
+  expect(screen.getByText(tree.sessions[0].title)).toBeTruthy()
+  await fireEvent.press(screen.getByLabelText("New session here"))
+  expect(router.push).toHaveBeenCalledWith({ pathname: "/new", params: { node: SELF_NODE, project: "app", checkout: tree.id } })
+  await fireEvent.press(screen.getByTestId("nav-home"))
+  expect(screen.getByTestId("nav-home")).toBeSelected()
+})
+
 test("offline, the picker says so and offers no directory", async () => {
   await setup({ connection: "unreachable" })
   const sheet = await pickTerminal()
@@ -118,7 +130,7 @@ test("offline, the picker says so and offers no directory", async () => {
 test("home lists every machine's running terminals with their titles, and a tap opens one", async () => {
   await setup({ listed: [SESSION], terminals: [OWN, EXITED, REMOTE_SHELL], terminalStatus: { [terminalKey(OWN.id, SELF_NODE)]: { ...NO_STATUS, title: OSC_TITLE } } })
   const section = within(screen.getByTestId("home-terminals"))
-  expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual([RUNNING_TERMINALS, SESSIONS])
+  expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual([RUNNING_TERMINALS, "Resume"])
   expect(screen.getByTestId(`home-terminal-${terminalKey(OWN.id, SELF_NODE)}`)).toHaveTextContent(`${OSC_TITLE}Running${HUB} · Login shell · ${OWN.cwd}`)
   expect(screen.getByTestId(`home-terminal-${terminalKey(REMOTE_SHELL.id, NODE)}`)).toHaveTextContent(`${REMOTE.label} · Login shell · ${REMOTE_SHELL.cwd}`, { exact: false })
   expect(screen.queryByTestId(`home-terminal-${terminalKey(EXITED.id, SELF_NODE)}`)).toBeNull()

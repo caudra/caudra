@@ -1,7 +1,8 @@
-import { useState } from "react"
-import { View } from "react-native"
-import { Redirect, router, Stack } from "expo-router"
+import { useCallback, useState } from "react"
+import { BackHandler, Pressable, Text, View } from "react-native"
+import { Redirect, router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
+import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { useLastScreen } from "~/navigation/remember-screen"
 import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
@@ -10,7 +11,10 @@ import { ServerSwitcher } from "~/servers/server-switcher"
 import { useServers } from "~/servers/provider"
 import { serverName } from "~/servers/server-name"
 import { NEW_SESSION } from "~/sessions/new-session"
-import { SessionList } from "~/sessions/session-list"
+import { Workspace } from "~/sessions/workspace"
+import { Apps } from "~/apps/apps"
+import { Monitor } from "~/home/monitor"
+import { Icon } from "~/ui/icon"
 import { NewTerminalSheet } from "~/terminal/new-terminal"
 import { NEW_TERMINAL } from "~/terminal/switcher"
 import { icons } from "~/ui/icons"
@@ -18,12 +22,28 @@ import { HeaderAction } from "~/workbench/header-action"
 
 const INBOX = "Inbox"
 const SETTINGS = "Settings"
+const DESTINATIONS = [
+  { key: "home", label: "Home", icon: icons.home },
+  { key: "workspace", label: "Workspace", icon: icons.folder },
+  { key: "apps", label: "Apps", icon: icons.apps },
+] as const
+type Destination = typeof DESTINATIONS[number]["key"]
 
 export default function Home() {
   useLastScreen(null)
   const { registry, active } = useServers()
   const shown = useStore(registry.state, (state) => state.servers.find((server) => server.id === active?.id))
   const [choosingTerminal, setChoosingTerminal] = useState(false)
+  const [page, setPage] = useState<Destination>("home")
+  const { bottom } = useSafeAreaInsets()
+  useFocusEffect(useCallback(() => {
+    if (page === "home") return
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      setPage("home")
+      return true
+    })
+    return () => subscription.remove()
+  }, [page]))
   if (active === null) return <Redirect href={PAIR_ROUTE} />
   return (
     <View className="flex-1 bg-background">
@@ -40,7 +60,23 @@ export default function Home() {
         }}
       />
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
-      <SessionList connection={active} />
+      <View className="flex-1" key={active.id}>
+        {page === "home" && <Monitor connection={active} onWorkspace={() => setPage("workspace")} />}
+        {page === "workspace" && <Workspace connection={active} />}
+        {page === "apps" && <Apps />}
+      </View>
+      <View className="flex-row border-t border-border bg-background px-2 pt-1" style={{ paddingBottom: bottom }} accessibilityRole="tablist">
+        {DESTINATIONS.map(({ key, label, icon }) => {
+          const current = page === key
+          return <Pressable key={key} testID={`nav-${key}`} accessibilityRole="tab" accessibilityLabel={label} accessibilityState={{ selected: current }}
+            onPress={() => setPage(key)} className="min-h-16 flex-1 items-center justify-center gap-1 py-1 active:opacity-60">
+            <View className={`items-center rounded-full px-5 py-1 ${current ? "bg-secondary" : ""}`}>
+              <Icon icon={icon} className={current ? "text-foreground" : "text-muted-foreground"} />
+            </View>
+            <Text className={current ? "text-xs font-semibold text-foreground" : "text-xs text-muted-foreground"}>{label}</Text>
+          </Pressable>
+        })}
+      </View>
       {choosingTerminal && <NewTerminalSheet onClose={() => setChoosingTerminal(false)} />}
     </View>
   )

@@ -143,6 +143,7 @@ export interface NewSessionStart {
   draft: Draft
   node?: NodeId
   project?: string
+  checkout?: string
   /** A board card or an issue to start from, whose checkout is offered first. */
   handoff?: HandoffSource
   /** Opened for what another app shared: it offers the project the last share's new session
@@ -234,8 +235,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
     ? places.find((candidate) => candidate.key === handed?.id)
     : (places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0])
   const worktrees = place?.project?.worktrees ?? []
-  const [chosenWorktree, setWorktree] = useState(source?.place.worktree)
-  const onSource = source !== undefined && chosenWorktree === source.place.worktree
+  const [chosenWorktree, setWorktree] = useState(source?.place.worktree ?? opening.checkout)
+  const onSource = chosenWorktree !== undefined && chosenWorktree === (source?.place.worktree ?? opening.checkout)
   const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? (onSource ? undefined : worktrees.find((tree) => tree.main))
   const cwd = onSource ? worktree?.root : (worktree?.root ?? place?.cwd)
   const checkoutGone = onSource && worktree === undefined && projects !== undefined
