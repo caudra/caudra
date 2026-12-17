@@ -116,7 +116,7 @@ To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{
 
 A chat streams replies, reasoning, and tool calls as they run.
 
-- Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. Tap the card to list each notice.
+- Consecutive notices about the environment, mode or memory fold into a count. Tap the count to list the notices, then tap a title to read its details.
 - A clock above the message box shows the elapsed time. When the turn ends, its footer shows how long the turn took, and `Copy response` there copies the turn's replies.
 - [Permission requests](#approve-a-call) and questions open as sheets. After you answer a session, the chat offers the next one that waits.
 - If a server restart cuts off a turn, a notice says whether its tasks restarted and what your next prompt does.

@@ -94,9 +94,9 @@ function Spinner({ label }: { label: string }) {
 }
 
 export function ActivityIcon({ icon, running, parts }: { icon: LucideIcon; running?: boolean; parts?: HeaderParts }) {
-  return <View testID="activity-icon" className="relative size-6 shrink-0">
+  return <View testID="activity-icon" className="relative size-6 shrink-0 justify-end">
     <Icon icon={icon} size="sm" className="text-muted-foreground" />
-    {(running || parts) && <View testID="activity-badge" className="absolute bottom-0 right-0 size-3.5 items-center justify-center rounded-full bg-background">
+    {(running || parts) && <View testID="activity-badge" className="absolute top-0 right-0 size-3.5 items-center justify-center rounded-full bg-background">
       {parts ? <StateMark parts={parts} /> : <Spinner label={STATE_LABELS.running} />}
     </View>}
   </View>

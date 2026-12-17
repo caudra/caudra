@@ -8,7 +8,7 @@ import { runsCalls } from "@/chat/child-calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
-import { noticeStackSummary, observationParts } from "@/chat/observation"
+import { NOTICES_NOUN, observationParts } from "@/chat/observation"
 import { isSecretAsk } from "@/chat/question"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
 import { boxedHeader, boxesOutput } from "@/chat/output-box"
@@ -56,8 +56,6 @@ const BACKGROUND_TASK = "Background task"
 export const EVENT_DETAILS = "Additional event details"
 export const LOAD_DETAILS = "Load details"
 const TIME_SEPARATOR = " · "
-const STACK_SEPARATOR = "·"
-const TITLE_BREAK = "\n"
 /** How many layers peek out under a folded stack of notices at most. */
 const MAX_STACK_LAYERS = 2
 const NO_MEDIA: MediaItem[] = []
@@ -243,34 +241,27 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
  * the web's is, which opens to each. A run of one is that notice alone. */
 const NoticeStackRow = memo(function NoticeStackRow({ row }: { row: NoticeGroupRow }) {
   const [open, setOpen] = useOpen(useFoldKey(row.key), false)
-  const joined = useTranscript((transcript) =>
-    row.ids
-      .map((id) => {
-        const item = transcript.entities[id]
-        return item?.type === "notice" ? observationParts(item.text).title : ""
-      })
-      .join(TITLE_BREAK)
-  )
   if (row.ids.length === 1) return <EventRow id={row.ids[0]} />
-  const summary = noticeStackSummary(joined.split(TITLE_BREAK))
   const layers = Math.min(row.ids.length - 1, MAX_STACK_LAYERS)
   const line = (
-    <View className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-md border border-border bg-muted px-3">
-      <Icon icon={icons.notice.observation} size="sm" className="text-muted-foreground" />
-      <Text className="text-sm font-medium text-foreground">{`${summary.count} ${STACK_SEPARATOR}`}</Text>
-      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">{summary.titles}</Text>
-      {summary.more > 0 && <Text className="text-sm text-muted-foreground">{`+${summary.more}`}</Text>}
+    <View className="min-w-0 shrink flex-row items-center gap-2">
+      <Icon icon={icons.grouping} size="sm" className="text-muted-foreground" />
+      <Text className="shrink text-sm font-medium text-muted-foreground">{`${row.ids.length} ${NOTICES_NOUN}`}</Text>
     </View>
   )
   return (
-    <View testID="notice-group">
-      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
-        <View className="gap-1 pl-4">
-          {row.ids.map((id) => (
-            <EventRow key={id} id={id} />
-          ))}
-        </View>
-      </Fold>
+    <View testID="notice-group" className={open ? "min-w-0" : "max-w-full self-start"}>
+      <View className={open ? undefined : "rounded-md border border-border bg-muted px-2"}>
+        <Fold line={line} open={open} toggle={() => setOpen(!open)}>
+          <View className="gap-1">
+            {row.ids.map((id) => (
+              <View key={id} className="min-w-0 rounded-md border border-border bg-muted/30 px-2">
+                <EventRow id={id} />
+              </View>
+            ))}
+          </View>
+        </Fold>
+      </View>
       {!open && (
         <View pointerEvents="none" testID="notice-stack-layers">
           <View className="mx-2 h-1 rounded-b-md border border-t-0 border-border bg-muted" />
@@ -286,20 +277,29 @@ function NoticeRow({ item }: { item: NoticeItem }) {
   const color = NOTICE_COLORS[item.ended === "error" ? "error" : (item.tone ?? "info")]
   if (item.observation) {
     const { title, body } = observationParts(item.text)
-    const line = <Text testID="notice" className={`min-w-0 flex-1 text-sm ${color}`}>{title}</Text>
-    return body ? (
-      <Fold line={line} open={open} toggle={() => setOpen(!open)}>
-        <Text selectable className="pl-5 text-sm text-muted-foreground">{body}</Text>
-      </Fold>
-    ) : line
+    const line = (
+      <NoticeLine item={item}>
+        <Text testID="notice" numberOfLines={body && !open ? 2 : undefined} className={`text-sm ${color}`}>{title}</Text>
+      </NoticeLine>
+    )
+    return (
+      <>
+        {body ? (
+          <Fold line={<View className="min-w-0 flex-1">{line}</View>} open={open} toggle={() => setOpen(!open)}>
+            <Text selectable className="border-t border-border py-2 text-sm text-muted-foreground">{body}</Text>
+          </Fold>
+        ) : <View className="py-2">{line}</View>}
+        <DecisionChips decisions={item.decisions} />
+      </>
+    )
   }
   return (
-    <View className="gap-1">
-      <Text testID="notice" className={`text-sm ${color}`}>
-        {item.text}
-      </Text>
-      <DecisionChips decisions={item.decisions} />
-    </View>
+    <NoticeLine item={item}>
+      <View className="gap-1">
+        <Text testID="notice" className={`text-sm ${color}`}>{item.text}</Text>
+        <DecisionChips decisions={item.decisions} />
+      </View>
+    </NoticeLine>
   )
 }
 
@@ -365,7 +365,7 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
     case "decision":
       return <DecisionChips decisions={item.decisions} />
     case "notice":
-      return <NoticeLine item={item}><NoticeRow item={item} /></NoticeLine>
+      return <NoticeRow item={item} />
     case "compaction":
       return (
         <View className="items-center gap-1">

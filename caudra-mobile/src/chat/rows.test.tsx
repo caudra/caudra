@@ -11,7 +11,7 @@ import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { BRIEF, CHILD_DETAILS, CHILD_STATES, conversationLabel, earlierSteps, OUTPUT_SCHEMA, PHASE_WORDS } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { toolKey } from "@/chat/draft"
-import { NOTICES_NOUN, TITLE_SEPARATOR } from "@/chat/observation"
+import { NOTICES_NOUN } from "@/chat/observation"
 import { EMPTY_TRANSCRIPT, reduce } from "@/chat/reducer"
 import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { TimelineRow } from "@/chat/timeline"
@@ -104,9 +104,12 @@ test.each(["observation", "stopped", "autopilot", "warning", "success", "error",
   expect(screen.getByTestId(`notice-icon-${kind}`, { includeHiddenElements: true })).toBeDefined()
 })
 
-test("a run of quiet notices folds into one stack that names the first three, counts the rest, and opens to each", async () => {
+test("a quiet stack shows only its count and opens to independently expandable notices", async () => {
   const titles = ["Environment", "Model favorites", "MCP servers", "Build Mode"]
-  const notices: ChatItem[] = titles.map((title, index) => ({ type: "notice", key: `stack-${index}`, text: `# ${title}\n\nDetails`, tone: "info", observation: true }))
+  const notices: ChatItem[] = titles.map((title, index) => ({
+    type: "notice", key: `stack-${index}`, tone: "info", observation: true,
+    text: index === 0 ? title : `<system-reminder>\n# ${title}\n\nDetails ${index}\n</system-reminder>`,
+  }))
   await render(
     <StoreContext value={openStore(sessionWith([PROMPT]), [])}>
       <TranscriptContext value={fixedTranscript({ ...EMPTY_TRANSCRIPT, entities: Object.fromEntries(notices.map((item) => [item.key, item])) })}>
@@ -114,16 +117,25 @@ test("a run of quiet notices folds into one stack that names the first three, co
       </TranscriptContext>
     </StoreContext>
   )
-  const stack = screen.getByTestId("notice-group")
-  expect(within(stack).getByText(`${titles.length} ${NOTICES_NOUN} ·`)).toBeDefined()
-  expect(within(stack).getByText(titles.slice(0, 3).join(TITLE_SEPARATOR))).toBeDefined()
-  expect(within(stack).getByText("+1")).toBeDefined()
-  expect(within(stack).queryAllByTestId("notice")).toHaveLength(0)
+  const stack = within(screen.getByTestId("notice-group"))
+  const count = `${titles.length} ${NOTICES_NOUN}`
+  expect(stack.getByTestId("notice-stack-layers")).toBeVisible()
+  expect(stack.queryByText(/Environment|Details/)).toBeNull()
+  await fireEvent.press(stack.getByRole("button", { name: count, expanded: false }))
+  expect(stack.queryByTestId("notice-stack-layers")).toBeNull()
+  expect(stack.getAllByTestId("notice").map((notice) => notice.props.children)).toEqual(titles)
+  expect(stack.queryByRole("button", { name: titles[0] })).toBeNull()
+  expect(stack.queryByText(/Details/)).toBeNull()
 
-  await fireEvent.press(within(stack).getAllByRole("button")[0])
-
-  expect(within(stack).getAllByTestId("notice").map((notice) => notice.props.children)).toEqual(titles)
-  expect(within(stack).queryByTestId("notice-stack-layers")).toBeNull()
+  await fireEvent.press(stack.getByRole("button", { name: titles[1], expanded: false }))
+  expect(stack.getByText("Details 1")).toHaveProp("selectable", true)
+  expect(stack.queryByText("Details 2")).toBeNull()
+  await fireEvent.press(stack.getByRole("button", { name: titles[2] }))
+  await fireEvent.press(stack.getByRole("button", { name: titles[1], expanded: true }))
+  expect(stack.queryByText("Details 1")).toBeNull()
+  expect(stack.getByText("Details 2")).toBeVisible()
+  await fireEvent.press(stack.getByRole("button", { name: count, expanded: true }))
+  expect(stack.queryByText(/Environment|Details/)).toBeNull()
 })
 
 test("a collapsed tool header shows its live annotation and early provenance", async () => {
