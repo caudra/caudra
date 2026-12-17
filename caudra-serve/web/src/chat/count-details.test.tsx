@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CountDetails } from "#web/chat/count-details"
+import { HOVER_DELAY_MS } from "#web/hooks/use-hover"
 
 const TITLE = "Exact counts"
 const FACTS = [{ label: "Input", value: "1,200" }]
@@ -59,7 +60,14 @@ test.each(["mouse", "touch"])("a %s press opens a count, a press on the open cou
 test("a count a mouse rests on opens, a click keeps it open, and a second click closes it under the mouse", async () => {
   const count = shown()
   const seen: boolean[] = []
-  await act(async () => void count.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" })))
+  jest.useFakeTimers()
+  try {
+    await act(async () => void count.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" })))
+    expect(isOpen(count)).toBe(false)
+    await act(async () => jest.advanceTimersByTime(HOVER_DELAY_MS))
+  } finally {
+    jest.useRealTimers()
+  }
   await settle()
   seen.push(isOpen(count))
 

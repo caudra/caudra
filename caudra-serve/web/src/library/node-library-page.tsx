@@ -1,10 +1,11 @@
 import { lazy, Suspense, useId, useMemo, useState, type FormEvent, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
-import { DownloadIcon, PlusIcon, SearchIcon, UploadIcon } from "lucide-react"
+import { CopyIcon, DownloadIcon, EyeIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon, UploadIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
@@ -42,7 +43,6 @@ import {
   LIBRARY_UNSUPPORTED,
   LOADING_LIBRARY,
   nameProblem,
-  NEW,
   newEntryTitle,
   NO_BUILTIN,
   NO_HUB,
@@ -107,10 +107,12 @@ function KindSection({ kind, listing, canWrite, query, actions, onNew }: { kind:
   const builtin = listing.builtin.filter((name) => entryMatches({ name }, query))
   const empty = (shown: number, none: string) => (shown > 0 ? null : searching ? NO_MATCH : none)
   const rowActions = (entry: LibraryEntry): RowAction[] => [
-    ...(canWrite && !entry.symlink ? [{ label: EDIT, onSelect: () => actions.edit(kind, entry.name), movesFocus: true, testId: "library-edit" }] : [{ label: VIEW, onSelect: () => actions.edit(kind, entry.name, true), movesFocus: true, testId: "library-view" }]),
-    { label: COPY_TO_NODES, onSelect: () => actions.copy(kind, entry.name), movesFocus: true, testId: "library-copy-open" },
-    { label: ADD_TO_HUB, onSelect: () => actions.addToHub(kind, entry.name), movesFocus: true, testId: "library-add-to-hub" },
-    ...(canWrite && !entry.symlink ? [{ label: DELETE, onSelect: () => actions.remove(kind, entry), destructive: true, movesFocus: true, testId: "library-delete" }] : []),
+    canWrite && !entry.symlink
+      ? { label: EDIT, icon: PencilIcon, onSelect: () => actions.edit(kind, entry.name), movesFocus: true, testId: "library-edit" }
+      : { label: VIEW, icon: EyeIcon, onSelect: () => actions.edit(kind, entry.name, true), movesFocus: true, testId: "library-view" },
+    { label: COPY_TO_NODES, icon: CopyIcon, onSelect: () => actions.copy(kind, entry.name), movesFocus: true, testId: "library-copy-open" },
+    { label: ADD_TO_HUB, icon: DownloadIcon, onSelect: () => actions.addToHub(kind, entry.name), movesFocus: true, testId: "library-add-to-hub" },
+    ...(canWrite && !entry.symlink ? [{ label: DELETE, icon: Trash2Icon, onSelect: () => actions.remove(kind, entry), destructive: true, movesFocus: true, testId: "library-delete" }] : []),
   ]
   return (
     <Section
@@ -119,7 +121,7 @@ function KindSection({ kind, listing, canWrite, query, actions, onNew }: { kind:
       testId={`library-${kind}`}
       actions={canWrite && (
         <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onNew} data-testid={`library-new-${kind}`}>
-          <PlusIcon />{NEW}
+          <PlusIcon />{newEntryTitle(kind)}
         </Button>
       )}
     >
@@ -141,7 +143,7 @@ function KindSection({ kind, listing, canWrite, query, actions, onNew }: { kind:
             <li key={entry.name} className={ROW} data-testid="library-hub" data-name={entry.name}>
               <EntryText entry={entry} />
               {entry.problem && <StatusPill size="sm" tone="warn" label={PROBLEM} />}
-              <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => actions.edit(kind, entry.name, true)} data-testid="library-hub-view">{VIEW}</Button>
+              <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => actions.edit(kind, entry.name, true)} data-testid="library-hub-view"><EyeIcon />{VIEW}</Button>
               {entry.id && <Link to="/hub/library" hash={`entry-${entry.id}`} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="library-hub-link">{VIEW_ON_HUB}</Link>}
             </li>
           ))}
@@ -149,7 +151,7 @@ function KindSection({ kind, listing, canWrite, query, actions, onNew }: { kind:
       </Group>
       <Group title={BUILTIN_SECTION} empty={empty(builtin.length, NO_BUILTIN)} testId={`library-${kind}-builtin`}>
         <p className="flex flex-wrap gap-1 py-1">
-          {builtin.map((name) => <StatusPill key={name} size="sm" label={name} />)}
+          {builtin.map((name) => <StatusPill key={name} size="sm" label={name} className="h-auto max-w-full whitespace-normal wrap-anywhere" />)}
         </p>
       </Group>
     </Section>
@@ -224,19 +226,19 @@ export function NodeLibraryPage({ node }: { node: NodeId }) {
   }
   return (
     <div className="flex flex-col gap-3" data-testid="node-library">
-      <div className="flex flex-wrap items-start gap-2">
-        <p className="flex-1 text-sm text-muted-foreground">{NODE_LIBRARY_DETAIL}</p>
-        {view.state === "ready" && view.canWrite && (
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setUploading(true)} data-testid="library-upload-open">
-            <UploadIcon />{UPLOAD_ENTRIES}
-          </Button>
-        )}
-        {view.state === "ready" && node !== SELF_NODE && (
+      <ResourceHeader description={NODE_LIBRARY_DETAIL}>
+        <RefreshButton refresh={library.reread} busy={view.state === "loading"} testId="library-refresh" />
+        {view.state === "ready" && node !== SELF_NODE && LIBRARY_KINDS.some((kind) => view.reply[kind].own.length > 0) && (
           <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setImporting(true)} data-testid="library-add-all-to-hub">
             <DownloadIcon />{ADD_ALL_TO_HUB}
           </Button>
         )}
-      </div>
+        {library.canWrite && (
+          <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => setUploading(true)} data-testid="library-upload-open">
+            <UploadIcon />{UPLOAD_ENTRIES}
+          </Button>
+        )}
+      </ResourceHeader>
       {library.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="library-notice">{library.notice}</p>}
       {library.failure && <Notice tone="danger" role="alert" data-testid="library-failed">{library.failure}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_LIBRARY}</p>}

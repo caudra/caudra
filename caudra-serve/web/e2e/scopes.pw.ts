@@ -1,12 +1,14 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
-import { startSession } from "./actions"
+import { expectSessionsTab, showProjectsTab, startSession } from "./actions"
+import { expectTabCount } from "./tabs"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -36,7 +38,7 @@ async function chat(page: Page, prompt: string) {
 }
 
 test("each project keeps its own tabs, and a session found elsewhere switches to its project", async ({ page }, info) => {
-  test.skip(info.project.name !== "desktop", "the scope picker and tabs work the same on a phone")
+  test.skip(info.project.name !== "desktop", "this journey uses the desktop sidebar and tabs")
   test.setTimeout(150_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const [first, second] = ["scope-a", "scope-b"].map((name) => `${name}-${info.project.name}`)
@@ -55,18 +57,27 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   expect(await startSession(page, join(runtime.project, first!))).not.toBe(found)
   await chat(page, SMOKE_PROMPT)
 
+  const tree = page.getByTestId("scope-projects")
+  const project = (name: string) => tree.getByTestId("project").filter({ hasText: name })
+  const pickIn = async (row: Locator) => {
+    await showProjectsTab(page)
+    await row.click()
+    await expectSessionsTab(page)
+  }
   const pick = async (name: string) => {
-    await page.getByTestId("scope").filter({ visible: true }).click()
-    await page.getByTestId("project").filter({ hasText: name }).click()
-    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await pickIn(project(name))
+    await expect(project(name)).toHaveAttribute("aria-current", "true")
     await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(name)
   }
   const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
 
   await pick(first!)
-  await expect(page).toHaveURL((url) => url.pathname === "/")
+  await page.getByTestId("scope-overview").click()
+  await expect(page.getByTestId("home-tab").filter({ visible: true })).toHaveAttribute("aria-selected", "true")
   await page.goto("/?panel=files")
   await page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: FILE, exact: true }).click()
+  await expect(editor).toBeVisible()
+  await pick(first!)
   await expect(editor).toBeVisible()
   await pick(second!)
   await expect(editor).toHaveCount(0)
@@ -81,5 +92,62 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   await expect(page).toHaveURL((url) => url.pathname === found)
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(second!)
   await expect(editor).toHaveCount(0)
+  const item = tree.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: second! }) })
+  await pickIn(item.getByTestId("main-checkout").getByRole("button"))
+  await showProjectsTab(page)
+  await item.getByTestId("fold-project").click()
+  await expect(project(second!)).toHaveAttribute("aria-current", "location")
+  await expect(tree).toBeVisible()
+  await expect(page.getByTestId("scope-label")).toContainText(second!)
+  await expect(page.getByTestId("scope-new-chat")).toBeVisible()
+  await expect(page.getByTestId("scope-overview")).toBeVisible()
+  await page.getByTestId("scope-graph").click()
+  await page.getByTestId("scope-graph").click()
+  await expectTabCount(page, scope => scope.getByTestId("graph-tab"), 1)
+  await pickIn(tree.getByTestId("all-projects"))
+  await expect(tree.getByTestId("all-projects")).toHaveAttribute("aria-current", "true")
+  await pickIn(tree.getByTestId("all-projects"))
+  await page.getByTestId("scope-graph").click()
+  await page.getByTestId("graph-worktree").filter({ hasText: second! }).click()
+  await expect(tree.getByTestId("all-projects")).toHaveAttribute("aria-current", "true")
+  await expectTabCount(page, scope => scope.getByTestId("graph-tab"), 1)
+  expect(errors).toEqual([])
+})
+
+test("the sidebar opens on Sessions after every load, and arrow keys move between its Projects and Sessions tabs", async ({ page }) => {
+  const phone = page.viewportSize()!.width < PHONE_LAYOUT_PX
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  const showSidebar = async (): Promise<Page | Locator> => {
+    await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+    if (!phone) return page
+    await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    const sheet = page.getByRole("dialog", { name: "Sidebar", exact: true })
+    await expect(sheet).toBeVisible()
+    return sheet
+  }
+
+  let sidebar = await showSidebar()
+  await expectSessionsTab(sidebar)
+  const projects = sidebar.getByTestId("sidebar-projects")
+  const sessions = sidebar.getByTestId("sidebar-sessions")
+  await sessions.press("ArrowLeft")
+  await expect(projects).toBeFocused()
+  await expect(projects).toHaveAttribute("aria-selected", "true")
+  await expect(sessions).toHaveAttribute("aria-selected", "false")
+  await expect(sidebar.getByTestId("scope-projects")).toBeVisible()
+  await expect(sidebar.getByTestId("session-search")).toBeHidden()
+  await projects.press("ArrowRight")
+  await expect(sessions).toBeFocused()
+  await expectSessionsTab(sidebar)
+  await sessions.press("ArrowLeft")
+  await expect(projects).toHaveAttribute("aria-selected", "true")
+
+  await page.reload()
+  sidebar = await showSidebar()
+  await expectSessionsTab(sidebar)
   expect(errors).toEqual([])
 })

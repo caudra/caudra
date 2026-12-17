@@ -68,6 +68,24 @@ export async function openPlacePicker(chip: Locator): Promise<void> {
   if ((await chip.getAttribute("aria-expanded")) !== "true") await chip.click()
 }
 
+export async function showProjectsTab(scope: Page | Locator): Promise<Locator> {
+  const tab = scope.getByTestId("sidebar-projects")
+  await tab.click()
+  await expect(tab).toHaveAttribute("aria-selected", "true")
+  await expect(scope.getByTestId("sidebar-sessions")).toHaveAttribute("aria-selected", "false")
+  await expect(scope.getByTestId("session-search")).toBeHidden()
+  const tree = scope.getByTestId("scope-projects")
+  await expect(tree).toBeVisible()
+  return tree
+}
+
+export async function expectSessionsTab(scope: Page | Locator): Promise<void> {
+  await expect(scope.getByTestId("sidebar-sessions")).toHaveAttribute("aria-selected", "true")
+  await expect(scope.getByTestId("sidebar-projects")).toHaveAttribute("aria-selected", "false")
+  await expect(scope.getByTestId("scope-projects")).toBeHidden()
+  await expect(scope.getByTestId("session-search")).toBeVisible()
+}
+
 /** The effects of `type` the page's chat ran so far, as its action log summarized them. */
 export function loggedEffects(page: Page, type: string): Promise<Summary[]> {
   return page.evaluate(

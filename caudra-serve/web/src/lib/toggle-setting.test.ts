@@ -50,6 +50,13 @@ test("a choice is stored and every reader follows it", () => {
   expect(second.current[0]).toBe(true)
 })
 
+test("a choice another tab stores reaches this tab's readers", () => {
+  const setting = mount(toggleSetting(KEY, { ...STORED, fallback: false }))
+  localStorage.setItem(KEY, STORED.on)
+  act(() => { dispatchEvent(new StorageEvent("storage", { key: KEY, newValue: STORED.on })) })
+  expect(setting.current[0]).toBe(true)
+})
+
 test("a choice storage refuses lasts until the page reloads", () => {
   const setting = mount(toggleSetting(KEY, { ...STORED, fallback: false }))
   const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")!

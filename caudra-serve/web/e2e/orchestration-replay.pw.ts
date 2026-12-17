@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
 import { HOLD_PROMPT, HOLD_STATUS } from "./model"
-import { CALL_STEP, cardDetails, closeConversation, delegationCard, openConversation, shoot, stopFromView, textsInOrder } from "./timeline"
+import { CALL_STEP, closeConversation, delegationCard, openConversation, shoot, stopFromView, textsInOrder } from "./timeline"
 import { askedBy } from "../src/chat/attention"
 import { CHILD_STATES, DOCK_REASONS, NEEDS_ANSWER, NOT_SAVED_TEXT, OPEN_CONVERSATION, STOPPING } from "../client/src/chat/children/words"
 import { startSession } from "./actions"
@@ -135,7 +135,7 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   for (const child of [FIRST, SECOND]) await expect(card(page, child)).toHaveAttribute("data-state", "working")
 
   await heard(page, parent, recorded(...GUIDED))
-  await expect((await cardDetails(card(page, FIRST))).locator(CALL_STEP)).toHaveCount(1)
+  await expect(card(page, FIRST).locator(CALL_STEP)).toHaveCount(1)
   await heard(page, parent, recorded(ASKED))
   const seat = page.getByTestId("attention-seat")
   await expect(seat).toContainText(askedBy("Find the callers"))
@@ -169,9 +169,11 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   await expect(card(page, SECOND)).toHaveAttribute("data-standing", STOPPING)
   await shoot(page, info, CHILD_SHOTS, "15-card-stopping", card(page, SECOND))
 
-  await heard(page, parent, [notice("_caudra/subagent/finished", { sessionId: parent, subagentId: SECOND, status: "failed", durationMs: 1800, tokensUsed: 96, error: FAILURE })])
   const failed = card(page, SECOND)
+  await failed.getByRole("tab", { name: "Details" }).click()
+  await heard(page, parent, [notice("_caudra/subagent/finished", { sessionId: parent, subagentId: SECOND, status: "failed", durationMs: 1800, tokensUsed: 96, error: FAILURE })])
   await expect(failed).toHaveAttribute("data-state", "failed")
+  await expect(failed.getByRole("tabpanel", { name: "Details" })).toBeVisible()
   await expect(failed.getByTestId("delegation-error")).toHaveText(FAILURE)
   await expect(failed).toContainText(CHILD_STATES.failed)
   await failed.scrollIntoViewIfNeeded()

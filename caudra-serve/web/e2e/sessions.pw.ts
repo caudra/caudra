@@ -14,7 +14,7 @@ import {
   SMOKE_PROMPT,
   SMOKE_REPLY,
 } from "./model"
-import { openPlacePicker, sessionAfter, startSession } from "./actions"
+import { expectSessionsTab, openPlacePicker, sessionAfter, showProjectsTab, startSession } from "./actions"
 import { captureSessionSocket, closeSession } from "./session-socket"
 
 const exec = promisify(execFile)
@@ -114,8 +114,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     }
   }
   const pickProject = async () => {
-    await page.getByTestId("scope").filter({ visible: true }).click()
-    await expect(page.getByTestId("scope-projects")).toBeVisible()
+    await showProjectsTab(page)
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-scope.png`),
       animations: "disabled",
@@ -124,7 +123,8 @@ test("manage conversations, search messages, fork and finish a background turn",
       .getByTestId("project")
       .filter({ hasText: `sessions-${info.project.name}` })
       .click()
-    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await expectSessionsTab(page)
+    await expect(page.getByTestId("scope-label")).toContainText(`sessions-${info.project.name}`)
   }
   const row = (id: string) => page.locator(`[data-testid="session-row"][data-session-id="${id}"]`)
   const action = async (id: string, label: string) => {
@@ -330,9 +330,9 @@ test("manage conversations, search messages, fork and finish a background turn",
   const worktreeRow = page.getByTestId("project-item").filter({ has: projectRow }).getByTestId("worktree").filter({ hasText: branch }).locator("button").first()
   const pickRow = async (target: Locator) => {
     await sidebar()
-    await page.getByTestId("scope").filter({ visible: true }).click()
+    await showProjectsTab(page)
     await target.click()
-    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await expectSessionsTab(page)
   }
   await pickRow(projectRow)
   await expect(row(inWorktree).getByTestId("session-place")).toContainText(branch)

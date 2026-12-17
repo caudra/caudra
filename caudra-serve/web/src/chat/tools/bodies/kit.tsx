@@ -4,6 +4,7 @@ import { createContext, useContext, useState, type ReactNode } from "react"
 import type { Runner } from "@/chat/tools/nested"
 import { moreEntries, PAGE_ENTRIES } from "@/chat/tools/output"
 import { BoundedText } from "#web/chat/show-more"
+import { useWordWrap } from "#web/workbench/word-wrap-setting"
 import { keepFoldInSight, measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Nest } from "#web/chat/tools/nesting"
 import { Button } from "#web/components/ui/button"
@@ -41,7 +42,8 @@ export const Unstarted = createContext(false)
 export const ExitInHeader = createContext(true)
 
 export function Text({ text, numbered = false }: { text: string; numbered?: boolean }) {
-  return <BoundedText text={text} className={TEXT_STYLE} live={useContext(LiveOutput)} numbered={numbered} />
+  const [wrap] = useWordWrap()
+  return <BoundedText text={text} className={wrap ? TEXT_STYLE : `${TEXT_STYLE} tool-nowrap`} live={useContext(LiveOutput)} numbered={numbered} />
 }
 
 export function Caption({ children }: { children: ReactNode }) {

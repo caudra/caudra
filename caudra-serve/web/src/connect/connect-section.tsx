@@ -113,21 +113,21 @@ export function ConnectSection() {
         </>
       )}
       {status && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {status.suspended ? (
             <ForgetConnect disabled={busy !== null} onForget={() => void change("forget")} />
           ) : (
             <>
-              {!active && (
-                <Button size="sm" disabled={busy !== null} onClick={turnOn}>
-                  {busy === "enable" && <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" />}
-                  Enable
-                </Button>
-              )}
               <Button size="sm" variant="outline" onClick={() => setDetails(true)} data-testid="connect-open-details">
                 <SlidersHorizontalIcon aria-hidden />
                 {DETAILS_LABEL}
               </Button>
+              {!active && (
+                <Button size="sm" disabled={busy !== null} onClick={turnOn}>
+                  {busy === "enable" ? <LoaderCircleIcon aria-hidden className="animate-spin motion-reduce:animate-none" /> : <RadioTowerIcon aria-hidden />}
+                  Enable
+                </Button>
+              )}
             </>
           )}
         </div>

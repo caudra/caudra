@@ -8,6 +8,7 @@ const CODE_SPAN = /^`+/
  * stays text, while `$2^n$` is an equation. */
 const CURRENCY = /^\d[^\\^_{]*$/
 const PADDED = /^\s|\s$/
+const SHELL_PATH = /\$(?:[A-Z_][A-Z_0-9]+|\{[a-zA-Z_]\w*\})\/[^\s$]*(?=\s|$)/y
 
 interface MarkdownNode {
   type: string
@@ -40,7 +41,7 @@ function closing(line: string, from: number, bracket: string): number {
 
 /** `line` with each `\(…\)` outside a code span written as `$…$`. */
 function inlineDelimiters(line: string): string {
-  if (!line.includes(INLINE_OPENING)) return line
+  if (!line.includes(INLINE_OPENING) && !line.includes("$")) return line
   let written = ""
   let at = 0
   while (at < line.length) {
@@ -51,6 +52,10 @@ function inlineDelimiters(line: string): string {
       const end = close === -1 ? at + run.length : close + run.length
       written += line.slice(at, end)
       at = end
+    } else if (char === "$" && line[at - 1] !== "$") {
+      SHELL_PATH.lastIndex = at
+      written += SHELL_PATH.test(line) ? "\\$" : "$"
+      at++
     } else if (char === "\\") {
       const close = line[at + 1] === "(" ? closing(line, at + 2, ")") : -1
       const math = close === -1 ? "" : line.slice(at + 2, close).trim()
@@ -81,7 +86,7 @@ function displayEnd(indent: string, math: string, rest: string): string[] {
  * display math are left as they are, and so is an escaped delimiter.
  */
 export function mathDelimiters(text: string): string {
-  if (!text.includes("\\")) return text
+  if (!text.includes("\\") && !text.includes("$")) return text
   const lines: string[] = []
   let fence: string | null = null
   let display: string | null = null

@@ -24,14 +24,15 @@ export interface ConfirmActionProps {
   children?: ReactNode
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  onCloseAutoFocus?: (event: Event) => void
 }
 
 /** Asks before an action that cannot be taken back. */
-export function ConfirmAction({ title, detail, confirm, onConfirm, destructive = true, testId, children, open, onOpenChange }: ConfirmActionProps) {
+export function ConfirmAction({ title, detail, confirm, onConfirm, destructive = true, testId, children, open, onOpenChange, onCloseAutoFocus }: ConfirmActionProps) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       {children && <AlertDialogTrigger asChild>{children}</AlertDialogTrigger>}
-      <AlertDialogContent>
+      <AlertDialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{detail}</AlertDialogDescription>

@@ -33,6 +33,33 @@ async function signIn(page: Page) {
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
 }
 
+test("machine appearance is a browser preference and resets to automatic", async ({ page }) => {
+  await signIn(page)
+  const main = await openServerPage(page, "nodes")
+  const card = main.getByTestId("hub-card")
+  const mark = card.getByTestId("machine-mark")
+  const menu = card.getByRole("button", { name: /^Actions for/ })
+  const edit = async () => {
+    await menu.click()
+    await page.getByTestId("customize-machine").click()
+    return page.getByRole("dialog", { name: "Machine icon and color" })
+  }
+  await expect(mark).toHaveAttribute("data-shape", "home")
+  const dialog = await edit()
+  await dialog.getByTitle("diamond").click()
+  await dialog.getByTitle("Indigo").click()
+  await dialog.getByRole("button", { name: "Save" }).click()
+  await expect(menu).toBeFocused()
+  await expect(mark).toHaveAttribute("data-shape", "diamond")
+  await page.reload()
+  await expect(mark).toHaveAttribute("data-shape", "diamond")
+  await expect(mark).toHaveCSS("--machine-hue", "280")
+  await edit()
+  await dialog.getByRole("button", { name: "Reset to automatic" }).click()
+  await dialog.getByRole("button", { name: "Save" }).click()
+  await expect(mark).toHaveAttribute("data-shape", "home")
+})
+
 test("the server's pages open from Settings, follow Back, and return to the workspace", async ({ page }) => {
   await signIn(page)
   const main = await openServerPage(page, "nodes")
@@ -104,8 +131,23 @@ test("a help button on a server page opens the docs beside it, and closing them 
   await expect.poll(() => path(page)).toBe("/hub/devices")
   await expect.poll(() => new URL(page.url()).searchParams.get("section")).toBe("devices")
 
+  const handle = page.getByRole("separator", { name: "Resize docs" })
+  const width = () => docs.evaluate(node => node.clientWidth)
+  let resized: number | undefined
+  if (page.viewportSize()!.width >= PHONE_LAYOUT_PX) {
+    const initial = await width()
+    await handle.press("ArrowLeft")
+    await expect.poll(width).toBeGreaterThan(initial)
+    resized = await width()
+    await docs.getByRole("button", { name: "Close docs", exact: true }).click()
+    await main.getByRole("button", { name: "Help with Devices", exact: true }).click()
+    await expect.poll(width).toBe(resized)
+  } else {
+    await expect(handle).toHaveCount(0)
+  }
   await page.reload()
   await expect(docs.getByRole("heading", { name: "Devices", exact: true })).toBeVisible()
+  if (resized !== undefined) await expect.poll(width).toBe(resized)
   await docs.getByRole("button", { name: "Close docs", exact: true }).click()
   await expect(docs).toHaveCount(0)
   await expect(main.getByRole("heading", { level: 1, name: "Devices", exact: true })).toBeVisible()

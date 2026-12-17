@@ -6,10 +6,10 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { LIMITS_SAVED } from "../client/src/limits/form"
-import { openPlacePicker } from "./actions"
+import { openPlacePicker, showProjectsTab } from "./actions"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
-import { openSettings } from "./settings"
+import { openManage } from "./settings"
 import { expectTabCount, openNewTab } from "./tabs"
 
 const exec = promisify(execFile)
@@ -135,15 +135,12 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     if (phone && await sidebar.isVisible()) await page.keyboard.press("Escape")
     await expect(sidebar).not.toBeVisible()
   }
-  const scope = page.getByTestId("scope").filter({ visible: true })
   const showProjects = async () => {
     await showSidebar()
-    await scope.click()
-    await expect(page.getByTestId("scope-projects")).toBeVisible()
+    await showProjectsTab(page)
   }
   const hideProjects = async () => {
-    await page.keyboard.press("Escape")
-    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await expect(page.getByTestId("scope-projects")).toBeVisible()
     await hideSidebar()
   }
   const sheet = page.getByTestId("fleet")
@@ -158,7 +155,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     await signIn(page, runtime)
 
     await test.step("1. pair, link, and see the node online in Nodes", async () => {
-      await openSettings(page)
+      await openManage(page)
       await page.getByTestId("open-nodes").click()
       await expect(sheet).toBeVisible()
       node = await linkNode(runtime, machine, await invitation(page), label)
@@ -274,7 +271,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
     })
 
     await test.step("5. revoke it in Nodes, and every surface shows it revoked", async () => {
-      await openSettings(page)
+      await openManage(page)
       await page.getByTestId("open-nodes").click()
       const ours = sheet.locator(`[data-testid="node-card"][data-node-id="${id}"]`)
       const told = printed(node!, TOLD_REVOKED)
@@ -318,7 +315,7 @@ test("remove a node from its page, and a new invitation pairs it again", async (
   let node: ChildProcess | undefined
   try {
     await signIn(page, runtime)
-    await openSettings(page)
+    await openManage(page)
     await page.getByTestId("open-nodes").click()
     node = await linkNode(runtime, machine, await invitation(page), label)
     await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })

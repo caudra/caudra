@@ -1,66 +1,39 @@
-import { lazy, Suspense, useEffect, useState } from "react"
-import { InfoIcon } from "lucide-react"
+import { lazy, Suspense, useEffect } from "react"
 
-import { CHANGES_FEATURE } from "@/acp/changes"
+import { CHANGES_FEATURE, type TurnChanges as Changes } from "@/acp/changes"
 import { useNear } from "#web/chat/near"
-import { measureHeader, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
-import { ABOUT_CHANGES, changedFilesLabel, changeTotals, unreportedEditsExplanation } from "#web/changes/tree"
-import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
+import { changedFilesLabel, changeTotals, unreportedEditsExplanation } from "#web/changes/tree"
 import { sessionFeatures, useApp } from "@/store"
 
 const TurnFiles = lazy(() => import("#web/changes/turn-files"))
 
-/** What the turn its prompt `messageId` started changed, under its last row. */
-export function TurnChanges({ sessionId, messageId }: { sessionId: string; messageId: string }) {
-  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
-  const complete = useApp((state) => state.turnChanges[sessionId]?.complete ?? false)
-  const turn = useApp((state) => state.turnChanges[sessionId]?.turns[messageId])
+export function useTurnChanges(sessionId: string | undefined, messageId: string) {
+  const supported = useApp((state) => sessionId !== undefined && sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
+  const complete = useApp((state) => sessionId !== undefined && state.turnChanges[sessionId]?.complete)
+  const turn = useApp((state) => sessionId === undefined ? undefined : state.turnChanges[sessionId]?.turns[messageId])
   const loadChanges = useApp((state) => state.loadChanges)
-  const [expanded, setExpanded] = useState(false)
-  const { ref: sentinel, near } = useNear()
+  const { ref, near } = useNear<HTMLElement>()
 
   useEffect(() => {
-    if (supported && near && !complete) void loadChanges(sessionId)
+    if (sessionId !== undefined && supported && near && !complete) void loadChanges(sessionId)
   }, [supported, near, complete, sessionId, loadChanges])
 
-  if (!supported) return null
-  if (!turn || turn.files.length === 0) return <div ref={sentinel} />
+  const changes = supported && turn && (turn.files.length || turn.omittedFiles) ? turn : undefined
+  return { ref: supported && !complete ? ref : undefined, changes }
+}
+
+export function TurnChanges({ sessionId, turn }: { sessionId: string; turn: Changes }) {
   const { additions, deletions } = changeTotals(turn.files)
   const count = turn.files.length + turn.omittedFiles
   return (
-    <div ref={sentinel} className={`turn-changes ${STICKY_SCOPE}`} data-testid="turn-changes">
-      <div ref={measureHeader} className={`flex items-center ${STICKY_HEADER}`}>
-        <button
-          type="button"
-          className="-mx-1 flex min-h-6 items-center gap-2 rounded-md px-1 hover:bg-accent hover:text-accent-foreground pointer-coarse:min-h-11"
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          <span aria-hidden>{expanded ? "▾" : "▸"}</span>
-          {changedFilesLabel(count, additions, deletions)}
-        </button>
-        {turn.mayMissEdits && turn.unreportedBy?.length !== 0 && (
-          <Popover>
-            <PopoverTrigger asChild>
-              <button
-                type="button"
-                aria-label={ABOUT_CHANGES}
-                className="flex size-6 shrink-0 items-center justify-center rounded-md hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:size-11"
-              >
-                <InfoIcon aria-hidden className="size-3.5" />
-              </button>
-            </PopoverTrigger>
-            <PopoverContent side="top" align="end" className="text-xs" aria-label={ABOUT_CHANGES}>
-              <p>{unreportedEditsExplanation(turn.unreportedBy)}</p>
-            </PopoverContent>
-          </Popover>
-        )}
-      </div>
-      {expanded && (
-        <Suspense fallback={<p className="px-2">Loading files…</p>}>
-          <TurnFiles sessionId={sessionId} turn={turn} />
-        </Suspense>
+    <section className="turn-files space-y-2">
+      <p className="font-medium">{changedFilesLabel(count, additions, deletions)}</p>
+      {turn.mayMissEdits && turn.unreportedBy?.length !== 0 && (
+        <p className="text-muted-foreground">{unreportedEditsExplanation(turn.unreportedBy)}</p>
       )}
-    </div>
+      <Suspense fallback={<p className="px-2">Loading files…</p>}>
+        <TurnFiles sessionId={sessionId} turn={turn} />
+      </Suspense>
+    </section>
   )
 }

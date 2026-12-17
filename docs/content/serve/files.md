@@ -106,7 +106,7 @@ A dot on a tab marks unsaved edits, and `Save` appears in the tab bar. `Save` or
 | --- | --- |
 | `Minimap` | Editors and diffs at least 480 pixels wide show syntax colors and a box around visible lines at the right. Diff colors mark added, removed, and moved lines. Split diffs show old lines on the left and new lines on the right. Chat cards, commit details, and pull request reviews omit the minimap. |
 | Click or tap anywhere on the minimap, including inside the box | Center that line without moving the cursor. Drag or scroll anywhere on it to scroll the view. |
-| `Wrap`, `Alt+Z` (`Option+Z` on macOS) | Toggle wrapping in editors, diffs, and merge editors. By default long lines extend past the edge. The shortcut works outside text fields and terminals. |
+| `Wrap`, `Alt+Z` (`Option+Z` on macOS) | Toggle wrapping in editors, diffs, merge editors, chat code blocks and shell output. By default long lines extend past the edge. The shortcut works outside text fields and terminals. |
 | `Home`, `End` | Go to the start or end of the wrapped row. Press again for the full line. |
 
 Wrapped rows align with indentation unless it takes up half the editor width. Split diffs keep paired lines level even when one wraps more.

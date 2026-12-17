@@ -11,18 +11,16 @@ export function EmptyState({ icon: Icon, action, compact = false, children, clas
     return (
       <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 py-1 text-sm text-muted-foreground", className)} {...props}>
         {Icon && <Icon aria-hidden className="size-3.5 shrink-0" />}
-        <p className="min-w-0">{children}</p>
+        <p className="min-w-0 wrap-anywhere">{children}</p>
         {action}
       </div>
     )
   return (
-    <div className={cn("flex flex-col items-center gap-2 rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground animate-in fade-in-0 duration-200 motion-reduce:animate-none", className)} {...props}>
+    <div className={cn("flex min-w-0 flex-col items-center gap-2 px-4 py-6 text-center text-sm text-muted-foreground", className)} {...props}>
       {Icon && (
-        <span aria-hidden className="flex size-10 items-center justify-center rounded-full bg-muted">
-          <Icon className="size-5" />
-        </span>
+        <Icon aria-hidden className="size-5" />
       )}
-      <p>{children}</p>
+      <p className="max-w-full wrap-anywhere text-pretty">{children}</p>
       {action}
     </div>
   )

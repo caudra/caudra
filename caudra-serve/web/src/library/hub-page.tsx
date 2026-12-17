@@ -1,8 +1,10 @@
 import { Suspense, useId, useMemo, useState } from "react"
-import { DownloadIcon, PlusIcon, RefreshCwIcon, UploadIcon } from "lucide-react"
+import { DownloadIcon, PencilIcon, PlusIcon, Trash2Icon, UploadIcon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
@@ -10,7 +12,7 @@ import { Label } from "#web/components/ui/label"
 import { Switch } from "#web/components/ui/switch"
 import { Section } from "#web/env/env-sections"
 import { PageHeader } from "#web/fleet/layout"
-import { ManageNodes, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
+import { ManageNodes, ResourceActions, useNodeLabel } from "#web/hub-provider-accounts/providers-page"
 import { BulkDialog } from "#web/library/bulk-dialog"
 import { ImportWizard } from "#web/library/import-wizard"
 import { EntryEditor } from "#web/library/node-library-page"
@@ -20,6 +22,7 @@ import { useLibraryBulk, type LibraryBulk } from "@/headless/use-library-bulk"
 import { hubSource, type EditorSource } from "@/headless/use-library-editor"
 import { BULK_ACTIONS, HUB_KIND, LIBRARY_KINDS, type Holder, type HubLibraryEntry, type LibraryKind } from "@/library/api"
 import {
+  actionsFor,
   ALL_NODES,
   ALL_NODES_DETAIL,
   ALL_NODES_ON,
@@ -40,11 +43,9 @@ import {
   KIND_TITLES,
   LIBRARY_TITLE,
   LOADING_LIBRARY,
-  NEW,
   newEntryTitle,
   NO_HUB_ENTRIES,
   problemWords,
-  REFRESH,
   sameNameWarning,
   selectAllOf,
   selectedCount,
@@ -100,11 +101,39 @@ function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { lib
     <li id={`entry-${entry.id}`} className="flex scroll-mt-16 items-start gap-3 py-2.5" data-testid="hub-library-entry" data-entry={entry.id} data-name={entry.name} data-source={entry.source}>
       <Checkbox checked={bulk.chosen.has(entry.id)} onCheckedChange={(checked) => bulk.choose([entry.id], checked === true)} aria-label={selectEntry(entry.name)} className="mt-1 pointer-coarse:size-5" data-testid="hub-library-select" />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        <div className="flex min-w-0 flex-col">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-mono text-sm break-all" data-testid="hub-library-entry-name">{entry.name}</span>
-            <StatusPill size="sm" tone={own ? "busy" : "muted"} label={SOURCE_LABELS[entry.source]} title={SOURCE_DETAILS[entry.source]} data-testid="hub-library-source" />
-          </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-sm break-all" data-testid="hub-library-entry-name">{entry.name}</span>
+          <StatusPill size="sm" tone={own ? "busy" : "muted"} label={SOURCE_LABELS[entry.source]} title={SOURCE_DETAILS[entry.source]} data-testid="hub-library-source" />
+          <ResourceActions>
+            <div className="flex items-center gap-2">
+              <Switch
+                id={`${id}-all`}
+                checked={entry.all_nodes}
+                disabled={library.switching || (entry.problem !== undefined && !entry.all_nodes)}
+                onCheckedChange={(on) => { if (own && on) setConfirmShare(true); else void library.setAllNodes(entry, on) }}
+                aria-describedby={`${id}-all-detail`}
+                data-testid="hub-library-all-nodes"
+              />
+              <Label htmlFor={`${id}-all`} className="text-sm">{ALL_NODES}</Label>
+              <span id={`${id}-all-detail`} className="sr-only">{ALL_NODES_DETAIL}</span>
+              {confirmShare && <ConfirmAction open onOpenChange={setConfirmShare} title={shareOwnTitle(entry.name)} detail={SHARE_OWN_DETAIL} confirm={BULK_WORDS.all_nodes_on.run} destructive={false} onConfirm={() => void library.setAllNodes(entry, true)} testId="hub-library-share-confirm" />}
+            </div>
+            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onEdit} data-testid="hub-library-edit"><PencilIcon />{EDIT}</Button>
+            <ManageNodes
+              resource={{ kind: HUB_KIND[kind], id: entry.id }}
+              name={entry.name}
+              lendable={entry.problem === undefined}
+              {...(own ? {} : { hub: { on: entry.holders.some((holder) => holder.holder === SELF_NODE), changeable: true, ...hubLibraryWords(entry.name) } })}
+              {...(entry.all_nodes ? { allNodes: ALL_NODES_ON } : {})}
+              onChanged={() => void library.reload()}
+              onOpened={() => undefined}
+            />
+            <RowMenu label={actionsFor(entry.name)} testId="hub-library-menu" actions={[
+              { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: onDelete, testId: "hub-library-delete" },
+            ]} />
+          </ResourceActions>
+        </div>
+        <div className="flex min-w-0 flex-col empty:hidden">
           {entry.description && <span className="text-xs text-muted-foreground" data-testid="hub-library-entry-description">{entry.description}</span>}
           {entry.problem && (
             <p className="text-xs text-destructive" data-testid="hub-library-problem" data-kind={entry.problem.kind}>
@@ -113,36 +142,10 @@ function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { lib
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2">
-          <Switch
-            id={`${id}-all`}
-            checked={entry.all_nodes}
-            disabled={library.switching || (entry.problem !== undefined && !entry.all_nodes)}
-            onCheckedChange={(on) => { if (own && on) setConfirmShare(true); else void library.setAllNodes(entry, on) }}
-            aria-describedby={`${id}-all-detail`}
-            data-testid="hub-library-all-nodes"
-          />
-          <Label htmlFor={`${id}-all`} className="text-sm">{ALL_NODES}</Label>
-          <span id={`${id}-all-detail`} className="sr-only">{ALL_NODES_DETAIL}</span>
-          {confirmShare && <ConfirmAction open onOpenChange={setConfirmShare} title={shareOwnTitle(entry.name)} detail={SHARE_OWN_DETAIL} confirm={BULK_WORDS.all_nodes_on.run} destructive={false} onConfirm={() => void library.setAllNodes(entry, true)} testId="hub-library-share-confirm" />}
-        </div>
         <Holders entry={entry} label={label} />
         {entry.holders.filter((holder) => holder.error).map((holder) => (
           <p key={holder.holder} className="text-xs text-destructive" data-testid="hub-library-holder-error">{holderText(label(holder.holder), holder)}</p>
         ))}
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onEdit} data-testid="hub-library-edit">{EDIT}</Button>
-          <ManageNodes
-            resource={{ kind: HUB_KIND[kind], id: entry.id }}
-            name={entry.name}
-            lendable={entry.problem === undefined}
-            {...(own ? {} : { hub: { on: entry.holders.some((holder) => holder.holder === SELF_NODE), changeable: true, ...hubLibraryWords(entry.name) } })}
-            {...(entry.all_nodes ? { allNodes: ALL_NODES_ON } : {})}
-            onChanged={() => void library.reload()}
-            onOpened={() => undefined}
-          />
-          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={onDelete} data-testid="hub-library-delete">{DELETE}</Button>
-        </div>
       </div>
     </li>
   )
@@ -217,17 +220,12 @@ export function HubLibraryPage() {
         description={HUB_LIBRARY_DETAIL}
         actions={
           <>
+            <RefreshButton refresh={library.reload} busy={library.reply === null && !library.failure} testId="hub-library-refresh" />
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setImporting(true)} data-testid="hub-library-import-open">
-              <DownloadIcon />
-              <span className="max-sm:sr-only">{IMPORT_FROM_NODES}</span>
+              <DownloadIcon />{IMPORT_FROM_NODES}
             </Button>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setUploading(true)} data-testid="hub-library-upload-open">
-              <UploadIcon />
-              <span className="max-sm:sr-only">{UPLOAD_ENTRIES}</span>
-            </Button>
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => void library.reload()} title={REFRESH} data-testid="hub-library-refresh">
-              <RefreshCwIcon />
-              <span className="max-sm:sr-only">{REFRESH}</span>
+            <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => setUploading(true)} data-testid="hub-library-upload-open">
+              <UploadIcon />{UPLOAD_ENTRIES}
             </Button>
           </>
         }
@@ -252,7 +250,7 @@ export function HubLibraryPage() {
                 <>
                   <SelectKind bulk={bulk} kind={kind} entries={library.groups[kind]} />
                   <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setEditing({ kind, entry: null })} data-testid={`hub-library-new-${kind}`}>
-                    <PlusIcon />{NEW}
+                    <PlusIcon />{newEntryTitle(kind)}
                   </Button>
                 </>
               }

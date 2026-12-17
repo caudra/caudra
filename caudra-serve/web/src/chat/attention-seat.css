@@ -7,18 +7,29 @@
   gap: 0.375rem;
   margin-inline: auto;
 }
-.attention-head {
+.attention-head,
+.attention-fold {
   display: flex;
   min-height: 1.75rem;
   align-items: center;
   gap: 0.5rem;
   font-size: 0.8125rem;
 }
-.attention-head > svg {
+.attention-fold {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.attention-fold > svg {
   flex: none;
   width: 0.875rem;
   height: 0.875rem;
+}
+.attention-fold > svg:first-child {
   color: var(--tool-attention);
+}
+.attention-fold > svg:last-child {
+  margin-left: auto;
 }
 .attention-state,
 .attention-open {
@@ -44,14 +55,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted-foreground);
-}
-.attention-fold {
-  flex: none;
-  margin-left: auto;
-}
-.attention-summary ~ .attention-fold,
-.attention-steps + .attention-fold {
-  margin-left: 0;
 }
 @container (max-width: 28rem) {
   .attention-asker-by {

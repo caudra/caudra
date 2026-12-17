@@ -5,9 +5,9 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { chatAction } from "./menus"
-import { openSettings } from "./settings"
+import { openManage } from "./settings"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
-import { startSession } from "./actions"
+import { showProjectsTab, startSession } from "./actions"
 
 const SHORT_VIEWPORT_PX = 420
 const FILLER_PX = 2_000
@@ -104,8 +104,8 @@ test("the session controls keep their title and close button on screen while the
 test("the devices page keeps its way back and the server pages' navigation on screen while its list scrolls", async ({ page }, info) => {
   const { runtime, root } = await fixture(`sticky-devices-${info.project.name}`)
   await signIn(page, runtime, root)
-  await openSettings(page)
-  await page.getByRole("menuitem", { name: /^Devices/ }).click()
+  await openManage(page)
+  await page.getByTestId("open-devices").click()
   const body = page.getByRole("main")
   await expect(body.getByTestId("pair-device")).toBeVisible()
   await shorten(page)
@@ -116,21 +116,13 @@ test("the devices page keeps its way back and the server pages' navigation on sc
   ])
 })
 
-test("the project picker and the dialog that removes a project keep their chrome on screen while they scroll", async ({ page }, info) => {
-  test.skip(info.project.name !== "desktop", "the picker and the dialog are the same on a phone")
+test("the inline tree opens a project removal dialog that keeps its actions visible while scrolling", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "this test uses hover")
   const name = `sticky-project-${info.project.name}`
   const { runtime, root } = await fixture(name)
   await signIn(page, runtime, root)
   await shorten(page)
-  await page.getByTestId("scope").filter({ visible: true }).click()
-  const picker = page.getByTestId("scope-projects")
-  const pickerBody = picker.locator(BODY)
-  await pad(pickerBody)
-  await expectPinned(pickerBody, [
-    picker.locator("[data-slot='popover-header']"),
-    picker.getByRole("button", { name: "Close", exact: true }),
-  ])
-  await pickerBody.evaluate((element) => element.scrollTo(0, 0))
+  const picker = await showProjectsTab(page)
   const row = picker.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
   await row.hover()
   await row.getByTestId("project-actions").click()
@@ -150,8 +142,19 @@ test("a session row's card stays open while the pointer moves onto it, and close
   await signIn(page, runtime, root)
   const row = page.getByTestId("session-row").first()
   const box = (await row.boundingBox())!
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   const card = page.locator("[data-slot='hover-card-content']")
+  const hover = () => page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.clock.install()
+  await hover()
+  await page.mouse.move(0, 0)
+  await page.clock.runFor(1000)
+  await expect(card).toHaveCount(0)
+  await hover()
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")))
+  await page.clock.runFor(1000)
+  await expect(card).toHaveCount(0)
+  await page.mouse.move(0, 0)
+  await hover()
   await expect(card).toBeVisible()
   const inside = (await card.boundingBox())!
   await page.mouse.move(inside.x + inside.width / 2, inside.y + inside.height / 2, { steps: POINTER_STEPS })

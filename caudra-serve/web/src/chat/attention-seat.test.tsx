@@ -154,7 +154,7 @@ describe("the attention seat", () => {
     const next = () => act(() => container.querySelector<HTMLElement>(`[aria-label="${NEXT_ASK}"]`)!.click())
     type(shown().querySelector("input")!, DRAFT)
 
-    act(() => fold(container).click())
+    act(() => container.querySelector<HTMLElement>(".attention-state")!.click())
     expect({ hidden: shown().hidden, expanded: fold(container).getAttribute("aria-expanded"), label: fold(container).getAttribute("aria-label"), line: container.querySelector(".attention-summary")?.textContent }).toEqual({
       hidden: true,
       expanded: "false",
@@ -165,7 +165,7 @@ describe("the attention seat", () => {
     expect(shown().hidden).toBe(false)
     expect(container.querySelector(".attention-summary")).toBeNull()
     next()
-    act(() => fold(container).click())
+    act(() => container.querySelector<HTMLElement>(".attention-summary")!.click())
 
     expect(shown().hidden).toBe(false)
     expect(fold(container).getAttribute("aria-label")).toBe(FOLD_ASK)
@@ -343,12 +343,12 @@ describe("a question's footer", () => {
   const labels = (root: ParentNode) => [...root.querySelectorAll("button")].map((each) => each.textContent)
 
   test.each<[string, Ask, string[]]>([
-    ["the agent's question it may put off", native(1, DEFERRABLE), ["Answer", LATER, DISMISS, ADD_NOTE]],
-    ["the agent's question it waits on", native(1), ["Answer", DISMISS, ADD_NOTE]],
+    ["the agent's question it may put off", native(1, DEFERRABLE), ["Answer", ADD_NOTE, ""]],
+    ["the agent's question it waits on", native(1), ["Answer", ADD_NOTE, ""]],
     ["a question put off, alone", native(1, docked()), ["Answer", PUT_ASIDE, ADD_NOTE]],
-    ["a server's form", { ...native(1, DEFERRABLE), source: { source: "mcp", server: "shell", message: "Pick" } }, ["Answer", "Decline", DISMISS]],
+    ["a server's form", { ...native(1, DEFERRABLE), source: { source: "mcp", server: "shell", message: "Pick" } }, ["Answer", "Decline", ""]],
     ["a secret", { ...native(1), questions: [{ ...REGION, options: [], answer: { kind: "secret", name: "TOKEN" } }] }, ["Save", "Decline"]],
-    ["an MCP form", form, ["Answer", SKIP, DISMISS]],
+    ["an MCP form", form, ["Answer", SKIP, ""]],
   ])("of %s offers only its own actions", (_name, ask, offered) => {
     const { shown } = seat([ask])
 
@@ -364,7 +364,7 @@ describe("a question's footer", () => {
     const { shown, store } = seat([ask])
     act(() => store.getState().patchControls(SEAT_SESSION, { features }))
 
-    expect(moreItem(shown(), "ask-about")?.textContent).toBe(offered ? ASK_ABOUT + ASK_KEYS.about.label : undefined)
+    expect(shown().querySelector('button[data-testid="ask-about"]')?.textContent).toBe(offered ? ASK_ABOUT : undefined)
     expect(shown().querySelector('[data-testid="ask-keys"]')?.textContent?.includes(ASK_KEYS.about.label) ?? false).toBe(offered)
   })
 
@@ -379,8 +379,10 @@ describe("a question's footer", () => {
       store.setState({ activeSessionId: SEAT_SESSION })
     })
 
+    composer.focus()
     keyed(composer, "F2")
 
+    expect(document.activeElement).toBe(composer)
     expect(store.getState().btwOpen).toBe(SEAT_SESSION)
     expect(store.getState().btwAbout).toEqual({
       requestId: ask.requestId,
@@ -429,6 +431,13 @@ describe("a question's footer", () => {
       [form.requestId, { action: "cancel" }],
       [form.requestId, { action: "decline" }],
     ])
+  })
+
+  test("Later and Dismiss move to More with their shortcuts", () => {
+    const { shown, answers } = seat([native(1, DEFERRABLE)])
+    expect(moreItem(shown(), "ask-later")?.textContent).toBe(LATER + ASK_KEYS.later.label)
+    expect(moreItem(shown(), "ask-dismiss")?.textContent).toBe(DISMISS + ASK_KEYS.dismiss.label)
+    expect(answers).toEqual([])
   })
 
   test("Later puts the question off, and Dismiss sends the note with the dismissal", () => {

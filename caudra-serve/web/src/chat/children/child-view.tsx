@@ -1,4 +1,4 @@
-import { BotIcon, ChevronRightIcon } from "lucide-react"
+import { BotIcon, ChevronDownIcon, ChevronRightIcon } from "lucide-react"
 import { Fragment, useCallback, useContext, useEffect, useId, useMemo, useRef, type ReactNode } from "react"
 
 import { FIND_LANE, MessageList, type EarlierPage } from "#web/chat/message-list"
@@ -10,6 +10,7 @@ import { ShowInChat } from "#web/chat/show-in-chat"
 import { ServicesContext, type ChatServices } from "@/chat/transcript"
 import type { Subagent } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
+import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { SideView, type SideViewMode } from "#web/components/surfaces/side-view"
 import { StatusPill, stateTone, type PillTone } from "#web/components/surfaces/status-pill"
 import { Guide } from "#web/orchestration/guide"
@@ -40,6 +41,7 @@ import {
   TRY_AGAIN,
 } from "@/chat/children/words"
 
+const SUBAGENT_DETAILS = "Subagent details"
 const SHOWN_TEXT: Record<Exclude<ChildShown, "rows">, string> = {
   loading: LOADING_CONVERSATION,
   empty: NO_MESSAGES,
@@ -160,7 +162,7 @@ function ShownLine({ shown, retry }: { shown: Exclude<ChildShown, "rows">; retry
  * listed task's, or a past run's. A child the session holds no row of stands
  * on the row its listed task makes. On a phone it is a
  * dialog over the page, which keeps focus inside it. */
-export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }: { sessionId: string; subagentId: string; mode: SideViewMode; ready: boolean; seat?: ReactNode; actions?: ReactNode }) {
+export function ChildView({ sessionId, subagentId, mode, ready, seat, actions, guidance }: { sessionId: string; subagentId: string; mode: SideViewMode; ready: boolean; seat?: ReactNode; actions?: ReactNode; guidance?: { text: string } }) {
   const parent = useContext(ParentContext)!
   const row = useSubagent(subagentId)
   const task = useListedTask(sessionId, subagentId, row === undefined)
@@ -214,16 +216,31 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
   const block = useDockBlock(sessionId, subagent, past)
   const head = (
     <>
-      <StatusPill size="sm" tone={standingTone(standing)} live={standing.execution === "running"} label={standing.word} data-testid="child-state" />
-      {subagent && <ChildTime subagent={subagent} />}
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button type="button" variant="ghost" size="sm" className="gap-1 px-1 pointer-coarse:min-h-11" title={SUBAGENT_DETAILS} data-testid="child-details">
+            <span className="sr-only">{SUBAGENT_DETAILS}</span>
+            <StatusPill size="sm" tone={standingTone(standing)} live={standing.execution === "running"} label={standing.word} data-testid="child-state" />
+            {subagent && mode !== "sheet" && <ChildTime subagent={subagent} />}
+            <ChevronDownIcon aria-hidden />
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="end" aria-label={SUBAGENT_DETAILS} className="child-details max-w-[calc(100vw-1rem)] gap-1 overflow-y-auto [overflow-wrap:anywhere]">
+          <div className="flex flex-wrap items-center empty:hidden">
+            <AncestorSteps sessionId={sessionId} subagentId={subagentId} />
+          </div>
+          <p className="font-medium">{label}</p>
+          {subagent && mode === "sheet" && <ChildTime subagent={subagent} />}
+          {subagent && <ChildFacts subagent={subagent} />}
+          {subagent && <ChildUsage subagent={subagent} />}
+        </PopoverContent>
+      </Popover>
       <ShowInChat sessionId={sessionId} target={{ kind: "subagent", id: subagentId }} mode={mode} testId="child-show-in-chat" />
       {subagent && <ChildHeadMenu sessionId={sessionId} subagent={subagent} actionable={ready && working && !past} ready={ready} />}
-      {actions}
-      <div className="child-meta">
-        {subagent && <ChildFacts subagent={subagent} />}
+      <div className="child-session">
         {mode !== "split" && <ActivityTrigger sessionId={sessionId} />}
+        {actions}
       </div>
-      {subagent && <ChildUsage subagent={subagent} />}
     </>
   )
   return (
@@ -235,7 +252,6 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
       label={conversationLabel(label)}
       icon={BotIcon}
       title={label}
-      steps={<AncestorSteps sessionId={sessionId} subagentId={subagentId} />}
       head={head}
       marks={{ "data-testid": "child-view", "data-child": subagentId, [FIND_LANE]: true }}
     >
@@ -250,7 +266,7 @@ export function ChildView({ sessionId, subagentId, mode, ready, seat, actions }:
       {seat !== undefined && <div className="child-bar">{seat}</div>}
       <UnreadGuidance sessionId={sessionId} taskId={actionTaskId} />
       {(working || todos.length > 0) && <ChildStrip subagentId={subagentId} todos={<TodoChip panel={todoPanel} source={todoSource(sessionId, subagentId)} items={todos} task={label} />} />}
-      <Guide sessionId={sessionId} taskId={actionTaskId} reason={block === null ? null : DOCK_REASONS[block]} />
+      <Guide sessionId={sessionId} taskId={actionTaskId} reason={block === null ? null : DOCK_REASONS[block]} draft={guidance} />
     </SideView>
   )
 }

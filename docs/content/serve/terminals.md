@@ -149,7 +149,7 @@ Scrollback keeps rows that scroll off between updates. If they exceed two screen
 
 ## Open a session in a terminal
 
-`Open in terminal` opens a session in Caudra's TUI, in a new terminal in the session's directory. The item is in a chat tab's right-click menu and in the `Session menu` above the composer.
+`Open in terminal` opens a session in Caudra's TUI, in a new terminal in the session's directory. The item is in a chat tab's right-click menu and in the `Session menu` below the prompt.
 
 - The terminal runs the Caudra at the path the server started from, with `--session <id>`, rather than whichever `caudra` comes first on your `PATH`, so the TUI reads the server's sessions.
 - After you upgrade Caudra, restart the server so its terminals run the same version as the server. When nothing is left at that path, the terminal does not open, and the error asks you to restart the server.

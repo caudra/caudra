@@ -123,8 +123,10 @@ async function mountAt(path: string, page: ReactNode, nodes: LinkedNode[] | numb
 test("a node's pages name it and mark the section shown", async () => {
   await mountAt(`/nodes/${GPU}/providers`, <NodePage>{null}</NodePage>, [NODE], PROVIDER_ACCOUNTS, undefined, { [capabilitiesPath(GPU)]: { version: 1, operations: [LIBRARY_READ_OPERATION] } })
 
-  expect(document.querySelector("h1")?.textContent).toBe(NODE.label)
+  expect(document.querySelector("h1")?.textContent).toBe("Providers")
+  expect(document.querySelector('[data-testid="node-picker"]')?.textContent).toContain(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
+  expect(tabs.every((tab) => tab.querySelector('svg[aria-hidden="true"]') && tab.textContent)).toBe(true)
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/usage`, null],
@@ -167,7 +169,7 @@ test("the keyboard lands on a node page's heading when it appears and at each se
 test("the server's own pages carry its name", async () => {
   await mountAt("/nodes/self/overview", <NodePage>{null}</NodePage>)
 
-  expect(document.querySelector("h1")?.textContent).toBe(HUB)
+  expect(document.querySelector('[data-testid="node-picker"]')?.textContent).toContain(HUB)
 })
 
 test.each([

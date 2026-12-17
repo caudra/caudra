@@ -3,7 +3,8 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
-import { TurnChanges } from "#web/changes/turn-changes"
+import { TranscriptContext } from "@/chat/transcript"
+import { TurnFooter } from "#web/chat/turn/footer"
 import { MessageList } from "#web/chat/message-list"
 import { sourceOf } from "@/test/transcript"
 import { NEAR_MARGIN, useNear } from "#web/chat/near"
@@ -107,7 +108,9 @@ describe("near the visible timeline", () => {
     store.setState({ serverFeatures: [CHANGES_FEATURE], loadChanges })
     mount(
       <StoreContext value={store}>
-        <TurnChanges sessionId={SESSION} messageId={MESSAGE} />
+        <TranscriptContext value={sourceOf(prompts(TURNS))}>
+          <TurnFooter sessionId={SESSION} messageId={MESSAGE} />
+        </TranscriptContext>
       </StoreContext>
     )
     const [observer] = FakeObserver.live

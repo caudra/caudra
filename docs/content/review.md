@@ -45,7 +45,7 @@ Choose `Review passages` from a row's `⋮` menu to annotate prompts, replies, t
 | Edit or delete a note | Click its note marker |
 | Edit the first note on a marked line | `E`, with the cursor on that line |
 | Add the notes to the composer as one collapsed paste, without sending | `Send to composer` or `Ctrl+S` in the panel |
-| Remove pending notes | `Discard notes` |
+| Remove pending notes | `Discard notes`, then confirm |
 
 Pending notes in the web UI follow these rules:
 

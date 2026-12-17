@@ -146,7 +146,6 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   await expect(homeTab).toHaveCount(1)
 
   await homeTab.click()
-  await unfold(home, "home-commits")
   await home.getByTestId("home-commit").filter({ hasText: commit }).click()
   await expect(page.getByTestId("commit-tab")).toHaveAttribute("aria-selected", "true")
 

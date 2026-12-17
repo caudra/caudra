@@ -79,7 +79,7 @@ Right-click a session in the sidebar or use the button beside its title to open 
 | `Open in new chat tab`, `Open to the side`, and `Open in new browser tab` | Open the session in another tab, pane, or browser tab |
 | `Pin` or `Unpin` | Changes the pin. [`Needs you`](#sessions-in-the-sidebar) takes precedence |
 | `Move pin up` and `Move pin down` | Reorder a pinned row, as dragging it or pressing `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown` does |
-| `Rename` | Opens a field for the title. `Rename session` in a chat tab's right-click menu, or in the `Session menu` above the composer, opens the same field in a dialog |
+| `Rename` | Opens a field for the title. `Rename session` in a chat tab's right-click menu, or in the `Session menu` at the end of the status line, opens the same field in a dialog |
 | `Archive` or `Unarchive` | Archives the session at once or restores it to the active list |
 | `Fork` | Forks the session |
 | `Copy link` | Copies the session's link |
@@ -97,7 +97,7 @@ To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` 
 
 ### Pick a project or worktree
 
-The button under the sidebar search box names the project or worktree whose sessions are listed. It starts at `All projects` and opens the [projects](/docs/serve/projects/), with each repository's linked worktrees.
+The sidebar starts at `All projects`. In `Projects`, pick a [project or worktree](/docs/serve/projects/) to switch to its sessions. Its name stays beside `Graph` in both views. See [Layout](/docs/serve/web-ui/#layout) for the sidebar buttons.
 
 | Pick | Lists |
 |---|---|
@@ -107,7 +107,7 @@ The button under the sidebar search box names the project or worktree whose sess
 
 - Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project or worktree is gone, the list goes back to `All projects`.
 - Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one.
-- Picking the row that is already picked leaves the open session, so the `Files` and `Changes` panels show the picked project or worktree.
+- Picking the row that is already picked changes nothing and keeps the open chat. `Overview` shows the row's [Home](/docs/serve/web-ui/#home).
 - Every session keeps running, and the browser's Back button returns to the session you left.
 - The [event stream](/docs/serve/events/) keeps the list and the projects current. The list loads again when the page opens a session it does not hold.
 
@@ -162,7 +162,7 @@ Tool calls show as cards with structured results, live shell output, annotations
 
 - Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run. Other calls show it in the card's `⋮`.
 - Consecutive routine calls fold into work summaries, with failures marked.
-- Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. The card counts them and names the first three. Click it to list each notice, and click a notice to read it.
+- Consecutive notices about the environment, mode, or memory fold into a count. Select the count to see the titles, then a title to read its details. Errors and notices that need action stay visible.
 - Click anywhere on a card's or a summary's line to open or fold it.
 - File changes show the same diffs as the [workbench](/docs/serve/files/), with a `Split` toggle. Read and search cards link to the file and line, which open in a center tab.
 
@@ -175,14 +175,14 @@ Cards fold by these rules:
 
 ### Changed files
 
-A turn that edited files shows `N files changed` with the lines added and removed. Expand it for a file tree, then open a file to see the edits that turn made, in unified or split view, or open the file in a center tab.
+Select the info icon below a reply to see the file tree and the lines added and removed in that turn. Open a file to compare the edits in unified or split view, or open it in a center tab.
 
 - A turn that ran a shell command, a subagent, or a `code` snippet says that edits made by commands may be missing, because those can change files without saying which.
 - The list loads as the turn scrolls into view and refreshes when the turn ends.
 
 ### Side questions
 
-A side question asks the model about the conversation without adding to it. To ask one, select `Side question` at the end of the line above the composer, or type `/btw <question>` in the composer. The panel opens beside the conversation, or at the bottom of a phone screen.
+A side question asks the model about the conversation without adding to it. To ask one, select `Side question` at the end of the status line below the message box, or type `/btw <question>` in the composer. The panel opens beside the conversation, or at the bottom of a phone screen.
 
 - The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
 - The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
@@ -221,6 +221,8 @@ In Ask mode, a tool that needs approval shows a card with what it would do: the 
 
 Questions from the `question` tool and forms that an MCP server asks for show as a form with a field per answer: text, a number, a checkbox, or a choice of one or several. The form checks required fields and numbers before it sends.
 
+Select the title line of an approval or question card to fold or open the card.
+
 When a `question` form asks more than one question:
 
 - Its header counts the answered ones, such as `1 of 3 answered`, and each question shows whether it has an answer.
@@ -230,12 +232,12 @@ When a `question` form asks more than one question:
 | Control | Effect |
 |---|---|
 | `Skip` | Declines a form |
-| `Dismiss` | Closes it without an answer |
-| `Stop agent` in `More actions` (`⋯`) | While the agent that asked runs, stops it. On a subagent's question, it stops that subagent, and the main agent carries on. On a `question` form with a note, it moves the note to the message box |
+| `Ask about this`, or `F2` | Opens a [side question](#side-questions) with the card's questions and choices as context, so you can ask what they mean before you answer. Works on a question, a form, or a plan's choices |
 | `Add note` | On a `question` form, writes a note that the agent gets with your answer or your dismissal |
-| `Later` | Where the agent can [defer the question](/docs/sessions/background-tasks/#deferred-questions), lets it continue and keeps what you picked. The question waits aside until you press `Show` |
+| `Later` in `More actions` (`⋯`) | Where the agent can [defer the question](/docs/sessions/background-tasks/#deferred-questions), lets it continue and keeps what you picked. The question waits aside until you press `Show` |
+| `Dismiss` in `More actions` | Closes the card without an answer |
+| `Stop agent` in `More actions` | While the agent that asked runs, stops it. On a subagent's question, it stops that subagent, and the main agent carries on. On a `question` form with a note, it moves the note to the message box |
 | `Next` and `Put aside` | On a deferred question, `Next` shows the next one, and `Put aside` hides them all |
-| `Ask about this` in `More actions`, or `F2` | Opens a [side question](#side-questions) with the card's questions and choices as context, so you can ask what they mean before you answer. Works on a question, a form, or a plan's choices |
 
 - When the turn ends with every deferred question aside, the oldest one shows again, as in the TUI.
 - Once you answer, the `question` card in the timeline shows each question with the options it offered, your picks marked, and anything you typed or wrote as a note. It folds with the rest of the turn's finished work, as `Density` sets.
@@ -258,9 +260,9 @@ When the agent writes a plan in Plan mode and its turn ends, a `Plan complete` c
 
 ### Todo list
 
-When the model keeps a todo list, the line above the composer shows a checklist icon with how many items are done, such as `3/7`. A plain ACP agent's plan shows the same way.
+When the model keeps a todo list, the status line below the message box shows a checklist icon with how many items are done, such as `3/7`. A plain ACP agent's plan shows the same way.
 
-- Point at the icon to see the item in progress. Click it, or press `Alt+T`, to open the list above the composer, with the same status icons as the TUI.
+- Point at the icon to see the item in progress. Click it, or press `Alt+T`, to open the list above the message box, with the same status icons as the TUI.
 - The list shows up to eight items, and scrolls to keep the item in progress in view until you scroll it yourself.
 - This browser remembers whether the list is open, and a new list never opens it.
 - While a subagent's conversation is open, the list is that subagent's, under `Task:` and its name. When the subagent wrote its list before the messages that loaded, its conversation loads earlier messages until it finds the list.
@@ -272,15 +274,15 @@ When the model keeps a todo list, the line above the composer shows a checklist 
 Subagents appear in the timeline as compact cards.
 
 - A card's head shows the subagent's label, its status, such as `Running` or `In background`, and how long it has run.
-- One line below shows its latest activity, or its model and token use once it ends, beside `Open conversation`.
-- `Details` holds the brief, the latest steps, how it ended, its calls, and its report, when the server supplies them.
+- While the subagent runs, `Activity` shows its last 10 steps, with individual calls under each batch. Use `Open conversation` for the full history.
+- When the subagent finishes, the card switches from `Activity` to `Results` to show the reply. Select `Brief` for the instructions or `Details` for run information.
 - A background command's card shows its latest output beside `Open in Tasks`.
 - While a subagent or command runs, the card's `⋯` menu holds `Move to background`, where the server offers it, and `Cancel subagent` or `Stop task`, which ask for confirmation.
 - `Move to background` lets the turn that waits on the subagent go on without it. The subagent keeps working, and its card and `Tasks` say `In background`.
 
 A nested subagent's approval or question shows where its parent can find it:
 
-- An approval or a question from a subagent that another subagent started shows in the conversation of the subagent that started it, at its call. `Waiting for you` above the composer names the asking subagent and opens that conversation.
+- An approval or a question from a subagent that another subagent started shows in the conversation of the subagent that started it, at its call. `Waiting for you` in the status line names the asking subagent and opens that conversation.
 - When the starting subagent has already ended, the request shows at the main conversation's card for the subagent it descends from. `Waiting for you` then names the subagent still working under it and marks that subagent's card `Needs your answer`.
 - When more than one could have asked, `Waiting for you` says that a subagent of that one asked, and marks none.
 
@@ -289,9 +291,9 @@ A nested subagent's approval or question shows where its parent can find it:
 `Open conversation` shows a subagent's conversation in place of the main one, or beside it on a wide screen. Find, row menus, and following new output work as in the main chat.
 
 - `Load earlier` at the top, or scrolling there, reads the messages the subagent saved before.
-- The head names the subagents that started it after `Main`, each a way back to its own conversation, then shows its status, model, and elapsed time.
+- Select the status in the header for `Subagent details`, including the model, elapsed time and links to the conversations that started it.
+- In a split view, drag the divider to resize the conversation. This browser remembers the split.
 - Its `⋯` menu holds `Move to background`, `Stop subagent`, `Retry now`, `Model and effort`, and `Ask about this task`, which asks a side question without interrupting it.
-- Each turn ends with a footer as in the main conversation, with how long the turn took, also after a reload.
 
 The message box at the bottom guides the subagent:
 
@@ -300,9 +302,28 @@ The message box at the bottom guides the subagent:
 - Neither undoes work already done.
 - When the subagent takes no guidance, such as after it finished, the box stays and a line under it says why.
 
+### Status line
+
+Select the info icon below a reply to see that turn's [changed files](#changed-files), duration, token counts and cost when available.
+
+The status line below the message box sums up the session in these parts:
+
+| Part | Shows |
+|---|---|
+| Activity | What the turn is doing and how long it has run, or `Processing prompt` while the provider reads a long prompt, as [Tool output](#tool-output) describes |
+| [Activity chips](#activity) | Running subagents and shell commands, `Waiting for you`, and hooks |
+| [Todo count](#todo-list) | How many items of the todo list are done |
+| Context and spend | How full the context window is, as a bar and a share, the tokens used out of the window, and what the session spent. Select it for the session's input, output, cache read, and cache write tokens, its cost, and its number of turns |
+| Queue count | How many prompts wait. Select it to open the [queue tray](/docs/serve/composer/#steer-a-running-turn) |
+| Goal | The active goal or autopilot, which opens [Session controls](/docs/serve/composer/#session-controls) |
+| Machine | The [linked node](/docs/serve/nodes/#nodes-in-the-web-ui) the session runs on. On a phone, it moves into `Session menu` |
+| `Side question`, `Controls`, and `Session menu` | The [side question](#side-questions) panel, `Session controls`, and the session's menu. On a phone, the first two move into `Session menu` |
+
+As the line narrows, it hides the tokens used, then the bar.
+
 ### Activity
 
-Chips above the composer count the session's work, and show only while their count is above zero.
+Chips in the status line below the message box count the session's work, and show only while their count is above zero.
 
 | Chip | Lists |
 |---|---|
@@ -317,11 +338,12 @@ Chips above the composer count the session's work, and show only while their cou
 
 ### Model and modes
 
-The pickers below the prompt switch the model, thinking effort, Build or Plan, and permissions.
+The pickers below the message box switch the model, thinking effort, Build or Plan, and permissions.
 
 - The model picker searches the server's catalog and puts `Favorites` first. Its stars are shared with the TUI and other clients.
 - Thinking effort appears only for models that support it.
-- Narrow panes collect these pickers under `Session settings`.
+- The mode picker stands out while it holds `Plan`. The permissions picker turns the warning colour and shows a shield while it holds anything other than `Ask`.
+- In a narrow chat, the pickers take a row of their own, and the [status line](#status-line) goes below them.
 
 The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
 
@@ -336,7 +358,7 @@ The chat timeline follows new output until you scroll away. `Jump to latest` sho
 
 Prompts and replies render Markdown:
 
-- Code blocks show syntax colours, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it.
+- Code blocks show syntax colours, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it. `Wrap lines` also applies to shell output, editors and diffs. The browser remembers the setting.
 - A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out.
 - Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text.
 - [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
@@ -348,11 +370,11 @@ Click or tap inside the window to scroll. Scroll up to pause, then scroll to the
 
 Large structured tool results load their first page when you expand the card. `Load next page` fetches more. The browser limits a deferred result to 32 MiB. While you scroll through an open card, its header stays at the top of the timeline, and the headers of cards inside it stack below.
 
-A turn's footer keeps its duration, model, token usage, cost, and `Copy response`. Point at or tap its summary to see the exact input, cache read, cache write, and output counts the provider billed. The line above the composer shows the session's totals.
+The [status line](#status-line) shows the session's token and cost totals.
 
 ## Row menus
 
-Every prompt, reply, reasoning row, and tool card has a `⋮` menu. Its header shows the facts known for that row, including its creation time, model, thinking level, duration, tool name, call ID, and whether a call started early. A tool result's token estimate is not a billed count.
+Every prompt, reply, reasoning row, and tool card has a `⋮` menu. It shows details such as creation time, model, thinking level, duration, tool name, and whether a call started early. A tool result's token estimate is not a billed count.
 
 - With a mouse, the `⋮` appears on hover or focus. On a touch screen it always shows and opens a wide menu.
 - Right-click also opens the row menu, except on selected text, links, images, text fields, and code editors, where the browser menu stays available.
@@ -360,6 +382,7 @@ Every prompt, reply, reasoning row, and tool card has a `⋮` menu. Its header s
 | Row | Actions |
 |---|---|
 | Prompt | `Copy`, `Cite in composer`, `Quote in another session`, `Edit`, and `Retry` on the last prompt where the session supports it. `Fork before this prompt` opens a new session with the earlier conversation and leaves the original unchanged |
+| Reply | `Copy response` copies all replies to the prompt. If there are several, `Copy this message` copies only the selected reply |
 | Reply, reasoning, or completed tool call | `Fork here` where the session supports it |
 | Tool call | Also copies input or output and opens available files, full output, or subagents |
 | Row inside a subagent | Facts, copy, and review actions |
@@ -395,7 +418,7 @@ Other tool output details:
 - `Review passages` in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
 - What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice that a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
 - A filtered shell result says how much smaller its output got. Point at or tap that line to see the printed and read sizes in bytes and the filters that ran.
-- While the provider reads a long prompt, the line above the composer shows `Processing prompt` with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts.
+- While the provider reads a long prompt, the status line shows `Processing prompt` with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts.
 - Guiding or replacing a subagent is not available from timeline controls.
 
 ## Connection
@@ -430,7 +453,7 @@ The browser gets a shortened copy of very large output. The session keeps everyt
 
 - Long text can still appear in full. When it exceeds the browser's size limits, the page cuts it short.
 - Tool output, a diff, or a long list, such as a plan, is cut short with a note of how much is not shown. An image shows as a note in its place.
-- A model, mode, or permissions picker whose list is cut short says how many more choices it held, below the ones it offers. When whole settings are left out, a note beside the pickers says how many.
+- A model, mode, or permissions picker whose list is cut short says how many more choices it held, below the ones it offers. When whole settings are left out, `+N` after the pickers counts them. Point at it for the note.
 - A message that cannot be cut short enough shows as a note in its place.
 - A message whose session, tool call, or address alone is too long for the browser does not reach it at all. A tool call left out this way shows as one note per turn that a tool call could not be shown. When a turn or a subagent ends, any of its tool cards still running show `Interrupted`.
 - An answer that is too large, such as a page of the session list, comes back as an error.

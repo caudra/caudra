@@ -1,8 +1,8 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react"
-import { RefreshCwIcon } from "lucide-react"
-import { cn } from "cn"
+import { EyeIcon, PencilIcon, PlusIcon, TextCursorInputIcon, Trash2Icon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
@@ -25,7 +25,7 @@ import type { Provider, FormBody } from "@/providers/api"
 import { definedBy, deleteDetail, deleteTitle, fieldLabel, P, PROVIDERS } from "@/providers/text"
 
 export const PROVIDER_ACCOUNTS_NOT_READ_AGAIN = "Caudra could not read the accounts again. The page shows them as last read and keeps your unsaved changes."
-const REFRESH = "Refresh"
+const NODE_PROVIDERS_DETAIL = "Manage provider definitions and account selection on this node. Change shared accounts on the hub."
 const Editor = lazy(() => import("#web/providers/provider-editor").then((m) => ({ default: m.ProviderEditor })))
 const kinds = ["custom", "builtin", "hub_defined"] as const
 
@@ -90,11 +90,11 @@ function definitionOf(entry: Provider, manager: ProviderManager, open: (action: 
       {entry.kind === "hub_defined" && <span>{definedBy(entry.hub)}</span>}
       {summary && <span>{summary}</span>}
     </>,
-    actions: <>
-      <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{writable ? editLabel : P.view}</Button>
-      {custom && rename && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => rename(entry)} data-testid="rename-provider">{P.rename}</Button>}
-      {custom && <Button size="sm" variant="ghost" disabled={manager.busy} onClick={() => open({ type: "delete", slug: entry.slug })}>{P.delete}</Button>}
-    </>,
+    actions: <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+      <Button size="sm" variant="outline" disabled={manager.busy} onClick={() => open({ type: "edit", slug: entry.slug })}>{writable ? <><PencilIcon />{editLabel}</> : <><EyeIcon />{P.view}</>}</Button>
+      {custom && rename && <Button size="sm" variant="ghost" disabled={manager.busy || manager.stale} onClick={() => rename(entry)} data-testid="rename-provider"><TextCursorInputIcon />{P.rename}</Button>}
+      {custom && <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" disabled={manager.busy || manager.stale} onClick={() => open({ type: "delete", slug: entry.slug })}><Trash2Icon />{P.delete}</Button>}
+    </div>,
   }
 }
 
@@ -192,13 +192,11 @@ export function ProvidersPage({ node }: { node: NodeId }) {
     })}
   </>
   return <section aria-label={PROVIDERS} className="flex flex-col gap-4" data-testid="node-providers">
-    <div className="flex flex-wrap items-center justify-end gap-2">
-      <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={busy} onClick={refresh}>
-        <RefreshCwIcon className={cn(busy && "animate-spin motion-reduce:animate-none")} />
-        {REFRESH}
-      </Button>
-      {data?.writable && <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" disabled={manager.busy} onClick={() => open({ type: "add" })}>{P.add}</Button>}
-    </div>
+    <ResourceHeader description={NODE_PROVIDERS_DETAIL}>
+      <RefreshButton busy={busy} refresh={() => { void refresh(); if (!manager.busy) void manager.reload() }} testId="node-providers-refresh" />
+      {data?.writable && <Button size="sm" className="pointer-coarse:min-h-11" disabled={manager.busy || manager.stale} onClick={() => open({ type: "add" })}><PlusIcon />{P.add}</Button>}
+    </ResourceHeader>
+    {data && !data.writable && <Notice tone="info">Provider definitions are read-only on this node.</Notice>}
     {usage.error && <Notice tone="warning" role="alert">{usage.error}</Notice>}
     {pageProblem && !renaming && <Problem manager={manager} />}
     {manager.unsupported && <p className="text-sm text-muted-foreground">{P.unsupported}</p>}

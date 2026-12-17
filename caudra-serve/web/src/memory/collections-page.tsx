@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react"
 import { Link, useRouterState } from "@tanstack/react-router"
-import { BrainIcon, HistoryIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UsersIcon } from "lucide-react"
+import { BrainIcon, FolderIcon, HistoryIcon, PlusIcon, RefreshCwIcon, Trash2Icon, UsersIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { ListCard, pressedOutsideControls, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
@@ -12,7 +12,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { useNodeLabel } from "#web/hub-provider-accounts/providers-page"
 import { ActivitySection, HubActivity } from "#web/memory/activity"
 import { NewCollectionDialog } from "#web/memory/collection-fields"
-import { ACTIVITY_VIEW, MemoryLink } from "#web/memory/links"
+import { ACTIVITY_VIEW, MemoryLink, useMemoryNavigate } from "#web/memory/links"
 import { MembersDialog } from "#web/memory/members-dialog"
 import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { MemoryQuickSearch } from "#web/memory/quick-search"
@@ -61,7 +61,7 @@ function memberLabel(member: MemoryNode) {
 function Members({ members }: { members: readonly MemoryNode[] }) {
   if (members.length === 0) return null
   return (
-    <div className="flex flex-wrap gap-1" data-testid="memory-members-list">
+    <div className="flex flex-wrap gap-1 pt-1" data-testid="memory-members-list">
       {members.map((member) => (
         <StatusPill key={member.id} size="sm" tone={!member.memory_allowed ? "warn" : member.online ? "ok" : "muted"} label={memberLabel(member)} data-testid="memory-member" data-node={member.id} data-online={member.online} />
       ))}
@@ -77,28 +77,35 @@ function CollectionActions({ collection, onManage, onDelete }: { collection: Mem
   return <RowMenu label={actionsFor(collection.id)} actions={actions} />
 }
 
-/** One collection's row: its name linking to its page, its first line of description, how many notes it holds and
- * where it shows, who made it, and the nodes that sync it. */
 function CollectionRow({ memory, projects, collection, title, project, actions }: { memory: MemoryCollections; projects: MemoryProjects; collection: MemoryCollection; title: string; project?: string; actions?: ReactNode }) {
   const nodeLabel = useNodeLabel()
+  const go = useMemoryNavigate(memory.owner)
   const shared = collection.kind === "shared"
   return (
-    <li className="flex items-start gap-2 py-2.5" data-testid="memory-collection" data-collection={collection.id} data-kind={collection.kind} data-project={project}>
-      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>
+    <ListCard
+      icon={shared ? BrainIcon : FolderIcon}
+      title={<MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>}
+      pills={
+        <>
           {collection.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} data-testid="memory-sensitive" />}
           {shared && collection.used_here === false && <StatusPill size="sm" tone="muted" label={HIDDEN_HERE} />}
           {collection.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} title={SYNCED_DETAIL} data-testid="memory-mirrored" />}
-        </div>
-        {collection.description && <span className="text-xs text-muted-foreground" data-testid="memory-collection-description">{firstLine(collection.description)}</span>}
-        <span className="text-xs text-muted-foreground" data-testid="memory-collection-meta">
-          <Dotted parts={[noteCount(collection.note_count), tokenCount(collection.tokens), shared && <WhereShown collection={collection} projects={projects} />, shared && createdBy(collection, nodeLabel)]} />
-        </span>
-        <Members members={collection.members} />
-      </div>
-      {actions}
-    </li>
+        </>
+      }
+      meta={collection.description && <span data-testid="memory-collection-description">{firstLine(collection.description)}</span>}
+      menu={actions}
+      className="cursor-pointer hover:bg-accent/40"
+      onClick={(event) => { if (pressedOutsideControls(event)) go.collection(collection.id) }}
+      data-testid="memory-collection"
+      data-collection={collection.id}
+      data-kind={collection.kind}
+      data-project={project}
+    >
+      <span className="text-xs wrap-anywhere text-muted-foreground" data-testid="memory-collection-meta">
+        <Dotted parts={[noteCount(collection.note_count), tokenCount(collection.tokens), shared && <WhereShown collection={collection} projects={projects} />, shared && createdBy(collection, nodeLabel)]} />
+      </span>
+      <Members members={collection.members} />
+    </ListCard>
   )
 }
 
@@ -124,7 +131,7 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
           {!view.canWrite && <Notice tone="info" data-testid="memory-read-only">{MEMORY_READ_ONLY}</Notice>}
           <Section title={SHARED_SECTION} detail={SHARED_DETAIL} testId="memory-shared">
             {memory.shared.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_SHARED}</EmptyState> : (
-              <ul className="flex flex-col divide-y">
+              <ul className="flex flex-col gap-2">
                 {memory.shared.map((collection) => (
                   <CollectionRow
                     key={collection.id}
@@ -142,7 +149,7 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
           </Section>
           <Section title={LOCAL_SECTION} detail={LOCAL_DETAIL} testId="memory-local">
             {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : (
-              <ul className="flex flex-col divide-y">
+              <ul className="flex flex-col gap-2">
                 {memory.local.map((group) => group.collections.map((collection) => (
                   <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, memory.collections)} project={group.project} />
                 )))}
@@ -192,16 +199,16 @@ export function HubMemoryPage() {
                 <span className="max-sm:sr-only">{ACTIVITY}</span>
               </Link>
             </Button>
-            {memory.view.state === "ready" && (
-              <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCreating(true)} title={NEW_COLLECTION} data-testid="memory-new-collection-open">
-                <PlusIcon />
-                <span className="max-sm:sr-only">{NEW_COLLECTION}</span>
-              </Button>
-            )}
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={memory.reload} title={REFRESH} data-testid="memory-refresh">
               <RefreshCwIcon />
               <span className="max-sm:sr-only">{REFRESH}</span>
             </Button>
+            {memory.view.state === "ready" && (
+              <Button size="sm" className="pointer-coarse:min-h-11" onClick={() => setCreating(true)} title={NEW_COLLECTION} data-testid="memory-new-collection-open">
+                <PlusIcon />
+                <span className="max-sm:sr-only">{NEW_COLLECTION}</span>
+              </Button>
+            )}
           </>
         }
       />

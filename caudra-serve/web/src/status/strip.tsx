@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
+import { memo, useLayoutEffect, useRef, type ReactNode, type Ref } from "react"
 
 import { contextPercent } from "@/provider-accounts/usage"
 import { Clock } from "#web/chat/clock-leaf"
@@ -11,6 +11,7 @@ import { lastTurn, type UsageTotals } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { activityOf, type Activity, type ActivityKind } from "@/status/activity"
+import { ActivityChips } from "#web/status/activity-chips"
 import { PrefillMeter } from "#web/status/prefill"
 import { useApp } from "@/store"
 import "#web/chat/turn/turn.css"
@@ -72,38 +73,52 @@ function ActivityText({ sessionId, activity }: { sessionId: string; activity: Ac
   return <PrefillMeter progress={prefill.progress} perSecond={prefill.rate.perSecond} />
 }
 
-/** One line over the composer that never changes height: what the turn is
- * doing and for how long, how full the context is, and what the session
- * spent, with the counts behind those a click away, then the chat's `actions`. */
-export const StatusStrip = memo(function StatusStrip({ session, todoPanel, todos, actions }: { session: ChatSession; todoPanel: string; todos: readonly Todo[]; actions?: ReactNode }) {
+/** The chat's status at the end of the composer's control line, which never
+ * changes its height: what the turn is doing and for how long, what else runs
+ * or waits, the todo list's progress, how full the context is and what the
+ * session spent, then the queue's count in `queueRef` and the chat's
+ * `actions`. Each opens what it sums up. */
+export const StatusStrip = memo(function StatusStrip({
+  session,
+  todoPanel,
+  todos,
+  queueRef,
+  actions,
+}: {
+  session: ChatSession
+  todoPanel: string
+  todos: readonly Todo[]
+  queueRef?: Ref<HTMLSpanElement>
+  actions?: ReactNode
+}) {
   const activity = activityOf(session)
   const startedAt = session.turn === null ? null : (lastTurn(session.turns)?.startedAt ?? null)
   const { usage, totals } = session
   const reported = usage !== null || totals.reports > 0
   return (
-    <div className="status-strip" data-testid="status-strip">
-      <div className="status-lane chat-lane">
-        <span className="status-activity" data-testid="status-activity" data-activity={activity.kind}>
-          <span className="status-dot" aria-hidden />
-          <ActivityText sessionId={session.id} activity={activity} />
-          {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
-        </span>
-        <TodoChip panel={todoPanel} source={todoSource(session.id, null)} items={todos} task={null} />
-        {reported && (
-          <Popover>
-            <PopoverTrigger className="status-usage" aria-label={USAGE_DETAILS}>
-              {usage && <Gauge usage={usage} />}
-              {usage && <span className="status-context">{formatTokens(usage.used)} / {formatTokens(usage.size)}</span>}
-              {totals.priced > 0 && <span data-testid="session-spend">{formatCost(totals.costUsd)}</span>}
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-64 p-3 text-xs">
-              <UsageDetails usage={usage} totals={totals} />
-              {totals.priced < totals.reports && <p className="mt-2 text-muted-foreground">{UNPRICED_TURNS}</p>}
-            </PopoverContent>
-          </Popover>
-        )}
-        {actions}
-      </div>
+    <div className="dock-status" data-testid="status-strip">
+      <span className="status-activity" data-testid="status-activity" data-activity={activity.kind}>
+        <span className="status-dot" aria-hidden />
+        <ActivityText sessionId={session.id} activity={activity} />
+        {startedAt !== null && <Clock since={startedAt} className="status-clock" />}
+      </span>
+      <ActivityChips sessionId={session.id} />
+      <TodoChip panel={todoPanel} source={todoSource(session.id, null)} items={todos} task={null} />
+      {reported && (
+        <Popover>
+          <PopoverTrigger className="status-usage" aria-label={USAGE_DETAILS}>
+            {usage && <Gauge usage={usage} />}
+            {usage && <span className="status-context">{formatTokens(usage.used)} / {formatTokens(usage.size)}</span>}
+            {totals.priced > 0 && <span data-testid="session-spend">{formatCost(totals.costUsd)}</span>}
+          </PopoverTrigger>
+          <PopoverContent align="end" className="w-64 p-3 text-xs">
+            <UsageDetails usage={usage} totals={totals} />
+            {totals.priced < totals.reports && <p className="mt-2 text-muted-foreground">{UNPRICED_TURNS}</p>}
+          </PopoverContent>
+        </Popover>
+      )}
+      {queueRef && <span ref={queueRef} className="contents" />}
+      {actions}
     </div>
   )
 })

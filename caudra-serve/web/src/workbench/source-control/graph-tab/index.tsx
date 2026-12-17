@@ -1,8 +1,8 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react"
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react"
 import { useDefaultLayout, usePanelRef } from "react-resizable-panels"
 import { cn } from "cn"
 import {
-  CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, ListFilterIcon, LoaderCircleIcon, LocateFixedIcon, PanelRightIcon,
+  CaseSensitiveIcon, ChevronDownIcon, ChevronUpIcon, GitBranchIcon, ListFilterIcon, LoaderCircleIcon, PanelBottomIcon, PanelRightIcon,
 } from "lucide-react"
 
 import { CommitCards } from "#web/board/named-cards"
@@ -13,7 +13,8 @@ import { Input } from "#web/components/ui/input"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useSmallScreen } from "#web/hooks/use-mobile"
 import { useStableHandlers } from "#web/hooks/use-stable-handlers"
-import { useApp } from "@/store"
+import { StoreContext, useApp } from "@/store"
+import { SHORT_HASH } from "@/workbench/model"
 import { WorkbenchDialog, type ActionDialog } from "../../dialogs"
 import type { HostedWorkbench } from "../../editors"
 import { HostedTab } from "../../hosted-tab"
@@ -30,20 +31,46 @@ import { changesetOf, commitActions, fileCommands, rangeComparison } from "../gr
 import { refStates } from "../graph/format"
 import { ShallowNotice } from "../graph/row"
 import { useGraphRequests } from "../graph/requests"
-import { useBranchSessions } from "../graph/session-marks"
+import { useBranchSessions, WorktreeActivity } from "../graph/session-marks"
 import { commitSessions } from "../graph/sessions"
 import { ALL_SOURCE, useGraphSource } from "../graph/graph-source"
 import { SourceMenu, sourceLabel } from "../graph/source-menu"
-import { itemGraph, itemKey, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
+import { itemGraph, itemKey, keepLatest, mapIn, useGraph, useSeek, type GraphItem } from "../graph/use-graph"
 import { readColumns, writeColumns, type ColumnSettings } from "./columns"
 import { DetailPane, useChangesetFiles } from "./detail"
 import { matchPosition, searchMatches, stepMatch, type Search } from "./search"
-import { CommitTable, type RowScroller } from "./table"
+import { CommitTable, type RowAnchor, type RowScroller } from "./table"
 
 /** The storage id of the split between the commits and the details, which every graph tab shares. */
 export const GRAPH_SPLIT = "caudra-graph-tab-split"
+export const GO_TO_HEAD = "Go to Current History Item"
+const DETACHED = "Detached at"
+export const STACK_BELOW_PX = 640
+const KEPT_VIEWS = 8
 
 type GraphTabProps = { id: TabId; tab: WorktreeTab }
+type KeptView = { selected: string | null; search: Search; anchor: RowAnchor; revealed: number }
+
+const NEW_VIEW: KeptView = { selected: null, search: { query: "", caseSensitive: false }, anchor: null, revealed: 0 }
+const views = new WeakMap<object, Map<TabId, KeptView>>()
+
+function remember(store: object, id: TabId, change: Partial<KeptView>) {
+  const kept = mapIn(views, store)
+  keepLatest(kept, id, { ...kept.get(id) ?? NEW_VIEW, ...change }, KEPT_VIEWS)
+}
+
+function useNarrow(element: RefObject<HTMLElement | null>): boolean | null {
+  const [narrow, setNarrow] = useState<boolean | null>(null)
+  useLayoutEffect(() => {
+    const measured = element.current!
+    const measure = (width: number) => { if (width > 0) setNarrow(width < STACK_BELOW_PX) }
+    measure(measured.getBoundingClientRect().width)
+    const observer = new ResizeObserver(([entry]) => measure(entry!.contentRect.width))
+    observer.observe(measured)
+    return () => observer.disconnect()
+  }, [element])
+  return narrow
+}
 
 /** The worktree's commit graph in a tab: a table of commits beside the selected one's details. */
 export default function GraphTab({ id, tab }: GraphTabProps) {
@@ -55,6 +82,10 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const openInTab = useOpenInTab(id)
   const worktreeRef = worktreeRefOf(worktree)
   const smallScreen = useSmallScreen()
+  const root = useRef<HTMLDivElement>(null)
+  const narrow = useNarrow(root)
+  const store = useContext(StoreContext)!
+  const [kept] = useState(() => views.get(store)?.get(id) ?? NEW_VIEW)
   const git = useGitRunner(hosted)
   const refs = useRefs(client, workbench.batch, git.generation)
   const requests = useGraphRequests(worktree, workbench.batch.moved)
@@ -64,13 +95,13 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const [seeking, setSeeking] = useState(false)
   const source = seeking ? ALL_SOURCE : chosen
   const setSource = (next: GraphSource) => { setSeeking(false); choose(next) }
-  const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`)
+  const graph = useGraph(client, source, `${workbench.batch.moved}:${git.generation}`, { scope: store, name: id })
   const graphs = useMemo(() => graph.items.map(itemGraph), [graph.items])
   const graphWidth = useMemo(() => graphs.reduce((widest, row) => Math.max(widest, row.width), 0), [graphs])
   const keys = useMemo(() => graph.items.map(itemKey), [graph.items])
   const [columns, setColumnsState] = useState(() => readColumns(localStorage))
   const setColumns = (next: ColumnSettings) => { writeColumns(localStorage, next); setColumnsState(next) }
-  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [selectedKey, setSelectedKey] = useState(kept.selected)
   const found = selectedKey === null ? -1 : keys.indexOf(selectedKey)
   const selected = found < 0 ? null : found
   const item = selected === null ? null : graph.items[selected]!
@@ -80,19 +111,23 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
   const paths = useMemo(() => detail?.kind === "ready" ? detail.detail.files.map(file => file.path) : [], [detail])
   const present = useInWorktree(workbench, paths)
   const commands = changeset && fileCommands(openInTab, worktreeRef, changeset, present)
-  const [search, setSearch] = useState<Search>({ query: "", caseSensitive: false })
+  const [search, setSearch] = useState(kept.search)
   const [jump, setJump] = useState(false)
   const matches = useMemo(() => searchMatches(graph.items, search), [graph.items, search])
   const matchSet = useMemo(() => new Set(matches), [matches])
   const [pending, setPending] = useState<string | null>(null)
   const reveal = useApp(state => state.revealCommit[id])
-  const [revealed, setRevealed] = useState(0)
+  const [revealed, setRevealed] = useState(kept.revealed)
   if (reveal && reveal.nonce !== revealed) { setRevealed(reveal.nonce); setPending(reveal.commit) }
+  useEffect(() => remember(store, id, { selected: selectedKey, search, revealed }), [store, id, selectedKey, search, revealed])
+  const readAnchor = useCallback(() => views.get(store)?.get(id)?.anchor ?? null, [store, id])
+  const keepAnchor = useCallback((anchor: RowAnchor) => remember(store, id, { anchor }), [store, id])
   const [dialog, setDialog] = useState<ActionDialog | null>(null)
   const scroller = useRef<RowScroller>(null)
   const searchBox = useRef<HTMLInputElement>(null)
   const details = usePanelRef()
-  const orientation = smallScreen ? "vertical" : "horizontal"
+  const stacked = narrow ?? smallScreen
+  const orientation = stacked ? "vertical" : "horizontal"
   const split = useDefaultLayout({ id: `${GRAPH_SPLIT}-${orientation}` })
   const rowPrefix = useId()
   const actions = remoteActions(client, git.run, syncState(refs))
@@ -135,14 +170,17 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
     const sides = rangeComparison(marker, graph.upstream?.name, states.current)
     return sides && (() => openInTab.compare(worktreeRef, sides.base, sides.head))
   }
+  const branch = refs?.current ?? (graph.head && `${DETACHED} ${graph.head.slice(0, SHORT_HASH)}`)
   const position = matchPosition(matches, selected)
   const noMatch = !!search.query && matches.length === 0 && !graph.loading
   const status = graph.error ?? (graph.loading && graph.items.length === 0 ? "Loading history…" : !graph.loading && graph.items.length === 0 ? "No commits yet." : null)
 
-  return <div className="flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={event => {
+  return <div ref={root} className="@container flex min-h-0 min-w-0 flex-1 flex-col" onKeyDown={event => {
     if ((event.metaKey || event.ctrlKey) && event.key === "f") { event.preventDefault(); searchBox.current?.select() }
   }}>
     <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1 border-b px-2 py-1">
+      <Button variant="ghost" size="xs" className="max-w-40 rounded-sm font-medium" title={GO_TO_HEAD} aria-label={branch ? `${GO_TO_HEAD}: ${branch}` : GO_TO_HEAD}
+        disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><GitBranchIcon /><span className="truncate">{branch}</span></Button>
       <SourceMenu source={source} setSource={setSource} refs={refs}>
         <Button variant="ghost" size="xs" className="max-w-48 rounded-sm" aria-label={`Graph source: ${sourceLabel(source)}`}><ListFilterIcon /><span className="truncate">{sourceLabel(source)}</span></Button>
       </SourceMenu>
@@ -165,23 +203,23 @@ function GraphView({ id, hosted }: { id: TabId; hosted: HostedWorkbench }) {
         <Action label="Next Match (Enter)" disabled={matches.length === 0} onClick={() => step(1)}><ChevronDownIcon /></Action>
       </>}
       <span className="flex-1" />
+      <WorktreeActivity worktree={worktree} />
       {git.running ? <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={`${git.running}…`} role="status" className="max-w-48 truncate" />
-        : <FetchedNote fetchedAt={refs?.fetched_at ?? null} />}
-      <Action label="Go to Current History Item" disabled={!graph.head} onClick={() => { if (graph.head) setPending(graph.head) }}><LocateFixedIcon /></Action>
+        : <FetchedNote fetchedAt={refs?.fetched_at ?? null} className="hidden @2xl:inline" />}
       <SyncMenu actions={actions} remotes={refs?.remote_names ?? []} busy={busy} fetchedAt={refs?.fetched_at ?? null} refresh={() => { void git.run("Refresh", async () => undefined) }} />
-      <Action label="Toggle Details" onClick={toggleDetails}><PanelRightIcon /></Action>
+      <Action label="Toggle Details" onClick={toggleDetails}>{stacked ? <PanelBottomIcon /> : <PanelRightIcon />}</Action>
     </div>
     <GitOutputPanel git={git} />
-    <ResizablePanelGroup orientation={orientation} className="min-h-0 flex-1" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
+    <ResizablePanelGroup key={orientation} orientation={orientation} className="min-h-0 flex-1" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
       <ResizablePanel id="commits" minSize="160px" className="flex min-h-0 min-w-0 flex-col">
         <CommitTable label="Commits" items={graph.items} keys={keys} graphs={graphs} graphWidth={graphWidth} columns={columns} setColumns={setColumns}
           selected={selected} select={rows.select} activate={rows.activate} search={search} matches={matchSet}
           markerLabel={markerLabel} actions={commit => commitActions(commit, client, git, setDialog, { worktree: worktreeRef, view: intent => view(commit.id, intent) }, { remotes: refs?.remote_names ?? [], states })} compareRange={compareRange} states={states} more={graph.more} ref={scroller}
-          rowId={index => `${rowPrefix}-${index}`} status={status}
+          rowId={index => `${rowPrefix}-${index}`} status={status} readAnchor={readAnchor} keepAnchor={keepAnchor}
           footer={graph.shallow && graph.next === null && <ShallowNotice actions={actions} busy={busy} />} />
       </ResizablePanel>
       <ResizableHandle aria-label="Resize commit details" />
-      <ResizablePanel id="details" panelRef={details} defaultSize={smallScreen ? "55%" : "35%"} minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
+      <ResizablePanel id="details" panelRef={details} defaultSize={stacked ? "40%" : "35%"} minSize="200px" collapsible collapsedSize="0px" className="flex min-h-0 min-w-0 flex-col">
         <DetailPane item={item} detail={detail} upstream={graph.upstream?.name ?? null} close={() => select(null)}
           select={commit => setPending(commit)} commands={commands} view={view} sessions={item?.commit ? commitSessions(item.commit.refs, sessions) : []}
           webUrl={selectedCommit?.kind === "ready" ? selectedCommit.value.web_url : null} compare={item && compareRange(item)}

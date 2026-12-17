@@ -315,20 +315,20 @@ function Summary({ sessionId, activity }: { sessionId: string; activity: Activit
   )
 }
 
-/** The session's activity over its status strip: a chip for each kind that
- * has any where the lane is wide, else one chip for them all. */
-export function ActivityRow({ sessionId }: { sessionId: string }) {
+/** The session's activity in the chat's status line: a chip for each kind
+ * that has any where the line has room, else one chip for them all. */
+export function ActivityChips({ sessionId }: { sessionId: string }) {
   const activity = useActivity(sessionId)
   if (!showsActivity(activity)) return null
   return (
-    <div className="chat-lane w-full px-4 pt-1" role="group" aria-label={ACTIVITY_LABEL} data-testid="activity-row">
-      <div className="hidden flex-wrap items-center gap-1.5 @[32rem]:flex">
+    <span className="dock-activity" role="group" aria-label={ACTIVITY_LABEL} data-testid="activity-row">
+      <span className="dock-activity-chips">
         <Chips sessionId={sessionId} activity={activity} />
-      </div>
-      <div className="flex @[32rem]:hidden">
+      </span>
+      <span className="dock-activity-summary">
         <Summary sessionId={sessionId} activity={activity} />
-      </div>
-    </div>
+      </span>
+    </span>
   )
 }
 

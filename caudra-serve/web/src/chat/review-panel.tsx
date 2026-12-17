@@ -1,8 +1,9 @@
 import { memo, useCallback, useId, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
-import { MessageSquareTextIcon } from "lucide-react"
+import { ArrowDownToLineIcon, MessageSquarePlusIcon, MessageSquareTextIcon, PencilIcon, Trash2Icon } from "lucide-react"
 
 import { NO_REVIEW_NOTES, REVIEW_PASSAGES, REVIEW_DISPLAY_NAMES, SEND_REVIEW, noteCount, sourceLines, trimReviewText, type ReviewNote, type ReviewSource } from "@/chat/review"
 import { Button } from "#web/components/ui/button"
+import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "#web/components/ui/dialog"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "#web/components/ui/sheet"
 import { Textarea } from "#web/components/ui/textarea"
@@ -12,11 +13,15 @@ import { randomId } from "@/lib/random-id"
 import { useApp } from "@/store"
 import "#web/chat/review.css"
 
-const SELECTION_HINT = "Select source lines by dragging, Shift-clicking, or using Shift with the arrow keys. Enter adds a note."
-const TOUCH_HINT = "Tap a line to select it. Turn on Extend selection, then tap the last line to select a passage. Add note opens the editor."
+const SELECTION_HINT = "Drag or use Shift + arrows to select lines. Press Enter to add a note."
+const TOUCH_HINT = "Tap a line, then use Extend selection to include more lines."
 const LOADED_OUTPUT = "Only output loaded in this row is available here."
 const NO_SOURCE = "No text is loaded for this passage."
 const NO_SOURCES: ReviewSource[] = []
+
+function rangeLabel(first: number, last: number) {
+  return first === last ? `Line ${first + 1}` : `Lines ${first + 1}–${last + 1}`
+}
 
 const ReviewLine = memo(function ReviewLine({ id, index, text, selected, cursor, marked, disabled, point, edit }: {
   id: string; index: number; text: string; selected: boolean; cursor: boolean; marked: readonly ReviewNote[]; disabled: boolean
@@ -80,8 +85,13 @@ export function ReviewPanel({ sessionId, sources = NO_SOURCES, close }: { sessio
   const Title = phone ? SheetTitle : DialogTitle
   const Description = phone ? SheetDescription : DialogDescription
 
-  const cancel = () => { setEditing(null); selection.current?.focus() }
+  const cancel = () => {
+    setEditing(null)
+    if (!sources.length && !notes.length) close()
+    else selection.current?.focus()
+  }
   const edit = useCallback((note: ReviewNote) => {
+    setExtending(false)
     setSource(note.source)
     setAnchor(note.range[0])
     setCursor(note.range[1])
@@ -122,34 +132,66 @@ export function ReviewPanel({ sessionId, sources = NO_SOURCES, close }: { sessio
     if (next !== null) { event.preventDefault(); move(next, event.shiftKey) }
   }
   const content = <>
-    <header className="pr-8"><Title>{REVIEW_PASSAGES}</Title><Description>{touch ? TOUCH_HINT : SELECTION_HINT}</Description></header>
-    <div className="review-scroll">
-      {sources.length > 1 && <div className="review-buttons" role="group" aria-label="Review source">{sources.map((entry) => <Button key={entry.key} variant={entry.key === source?.key ? "secondary" : "ghost"} disabled={editing !== null} aria-pressed={entry.key === source?.key} onClick={() => { setSource(entry); setAnchor(0); setCursor(0) }}>{REVIEW_DISPLAY_NAMES[entry.label]}</Button>)}</div>}
-      {source && <>
-        <p className="text-xs text-muted-foreground">{REVIEW_DISPLAY_NAMES[source.label]}{source.limited && ` · ${LOADED_OUTPUT}`}</p>
-        {touch && <Button variant={extending ? "secondary" : "ghost"} aria-pressed={extending} disabled={!!editing} onClick={() => setExtending(!extending)}>Extend selection</Button>}
+    <header className="space-y-1 pr-9"><Title>{REVIEW_PASSAGES}</Title>
+      <Description>{editing ? "Comment on the selected passage." : !source ? "Select a note to edit it." : touch ? TOUCH_HINT : SELECTION_HINT}</Description>
+    </header>
+    <div className="review-scroll" data-split={!!source && (!!editing || notes.length > 0)} data-editing={!!editing}>
+      {source && <section className="review-reader">
+        <div className="review-toolbar">
+          {sources.length > 1 ? <div className="review-switch" role="group" aria-label="Review source">
+            {sources.map(entry => <Button key={entry.key} size="sm" variant="ghost" disabled={!!editing} aria-pressed={entry.key === source.key} onClick={() => {
+              setSource(entry); setAnchor(0); setCursor(0); setExtending(false)
+              if (selection.current) selection.current.scrollTop = 0
+            }}>{REVIEW_DISPLAY_NAMES[entry.label]}</Button>)}
+          </div> : <strong>{REVIEW_DISPLAY_NAMES[source.label]}</strong>}
+          {lines.length > 0 && <span className="text-xs text-muted-foreground tabular-nums" aria-live="polite">{rangeLabel(first, last)}</span>}
+        </div>
+        {source.limited && <p className="text-xs text-muted-foreground">{LOADED_OUTPUT}</p>}
         {!lines.length && <p>{NO_SOURCE}</p>}
         <div ref={selection} className="review-source" role="listbox" aria-multiselectable aria-activedescendant={lines.length ? `${lineId}-${cursor}` : undefined} aria-label="Source lines" tabIndex={0} onKeyDown={selectKey}
           onPointerUp={() => { dragging.current = false }} onPointerCancel={() => { dragging.current = false }}>
           {lines.map((line, index) => <ReviewLine key={index} id={`${lineId}-${index}`} index={index} text={line} selected={index >= first && index <= last} cursor={cursor === index} marked={markers.get(index) ?? NO_REVIEW_NOTES} disabled={!!editing} point={point} edit={edit} />)}
         </div>
-        {editing && <div className="review-editor">
-          <label htmlFor={noteId}>Note</label>
-          <Textarea id={noteId} autoFocus value={comment} onChange={(event) => setComment(event.target.value)} onKeyDown={(event) => {
+        {!editing && <div className="review-buttons">
+          {touch && <Button variant={extending ? "secondary" : "ghost"} aria-pressed={extending} onClick={() => setExtending(!extending)}>Extend selection</Button>}
+          <Button variant={notes.length ? "outline" : "default"} disabled={!lines.length} onClick={add}><MessageSquarePlusIcon />Add note</Button>
+        </div>}
+      </section>}
+      {editing ? <div className="review-editor">
+          <div className="review-toolbar"><label className="font-medium" htmlFor={noteId}>Note</label>
+            <span className="text-muted-foreground text-xs">{REVIEW_DISPLAY_NAMES[editing.label]} · {rangeLabel(first, last)}</span>
+          </div>
+          <blockquote>{editing.quote}</blockquote>
+          <Textarea id={noteId} autoFocus placeholder="What should change?" value={comment} onChange={(event) => setComment(event.target.value)} onKeyDown={(event) => {
             if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); save() }
           }} />
-          <div className="review-buttons"><Button disabled={!trimReviewText(comment)} onClick={save}>Save</Button><Button variant="ghost" onClick={cancel}>Cancel</Button>
-            {notes.some((note) => note.id === editing.id) && <Button variant="ghost" onClick={() => { deleteNote(sessionId, editing.id); cancel() }}>Delete note</Button>}
+          <div className="review-buttons">
+            {notes.some(note => note.id === editing.id) && <Button className="mr-auto" aria-label="Delete note" title="Delete note" variant="ghost" size="icon" onClick={() => {
+              deleteNote(sessionId, editing.id)
+              if (notes.length === 1 && !sources.length) close()
+              else cancel()
+            }}><Trash2Icon /></Button>}
+            <Button variant="ghost" onClick={cancel}>Cancel</Button>
+            <Button disabled={!trimReviewText(comment)} onClick={save}>Save</Button>
           </div>
-        </div>}
-        <Button variant="outline" disabled={!!editing || !lines.length} onClick={add}>Add note</Button>
-      </>}
-      {notes.length > 0 && <section aria-label="Pending notes" className="review-pending"><h3>{noteCount(notes.length, true)}</h3>{notes.map((note) => <button type="button" disabled={!!editing} key={note.id} onClick={() => edit(note)} className="review-note"><span className="text-xs text-muted-foreground">{REVIEW_DISPLAY_NAMES[note.label]}</span><blockquote>{note.quote}</blockquote><span>{note.comment}</span></button>)}</section>}
+        </div> : notes.length > 0 && <section aria-label="Pending notes" className="review-pending">
+          <h3 className="font-medium">{noteCount(notes.length, true)}</h3>
+          {notes.map(note => <button type="button" key={note.id} onClick={() => edit(note)} className="review-note">
+            <span className="review-toolbar text-xs text-muted-foreground">{REVIEW_DISPLAY_NAMES[note.label]} · {rangeLabel(note.range[0], note.range[1])}<PencilIcon className="size-3.5" /></span>
+            <blockquote>{note.quote}</blockquote><span>{note.comment}</span>
+          </button>)}
+        </section>}
     </div>
-    <footer className="review-buttons"><Button disabled={!notes.length || !!editing} onClick={send}>{SEND_REVIEW}</Button><Button variant="ghost" disabled={!notes.length || !!editing} onClick={() => { discard(sessionId); close() }}>Discard notes</Button></footer>
+    {!editing && notes.length > 0 && <footer className="review-toolbar">
+      <ConfirmAction title="Discard all notes?" detail="This removes all pending notes from this session. You cannot undo it." confirm="Discard notes" onConfirm={() => { discard(sessionId); close() }}>
+        <Button variant="ghost" className="text-muted-foreground">Discard notes</Button>
+      </ConfirmAction>
+      <span className="ml-auto text-xs text-muted-foreground max-lg:hidden">Adds a draft without sending.</span>
+      <Button onClick={send}><ArrowDownToLineIcon />{SEND_REVIEW}</Button>
+    </footer>}
   </>
   const props = {
-    className: "review-panel",
+    className: `review-panel ${source && (notes.length || editing) ? "review-wide" : ""}`,
     onCloseAutoFocus: returnFocus,
     onEscapeKeyDown: (event: Event) => { if (editing) { event.preventDefault(); cancel() } },
     onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {

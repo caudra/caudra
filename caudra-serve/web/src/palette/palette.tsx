@@ -12,6 +12,7 @@ import { Input } from "#web/components/ui/input"
 import { docsApi, hitPlace, hitTitle, PALETTE_HITS, type DocsHit } from "@/docs/api"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { SELF_NODE } from "@/lib/node"
+import { matchesAction } from "#web/palette/match"
 import { rankSessions } from "#web/palette/ranking"
 import { readVisits } from "@/sessions/visits"
 import { checkouts } from "@/projects/api"
@@ -42,6 +43,7 @@ export const PICK_TO_SEARCH = "Pick a project to search its files."
 export interface PaletteAction {
   id: string
   label: string
+  aliases?: string
   run: () => void
 }
 type Result = { id: string; label: string; detail?: string; snippet?: Segment[]; run: () => void }
@@ -176,13 +178,14 @@ export default function Palette({
       detail: row.cwd,
       run: () => open(row),
     }))
+  const command = query.trimStart().slice(1).trim().toLowerCase()
   const groups: { label: string; results: Result[] }[] = actionQuery
     ? [
         {
           label: "Actions",
-          results: [...actions, ...compareActions].filter((action) =>
-            action.label.toLowerCase().includes(query.trimStart().slice(1).trim().toLowerCase())
-          ),
+          results: [...actions, ...compareActions]
+            .filter((action) => matchesAction(action, command))
+            .sort((a, b) => Number(b.label.toLowerCase().includes(command)) - Number(a.label.toLowerCase().includes(command))),
         },
       ]
     : symbolQuery(query) ? [{ label: symbolQuery(query)?.scope === "document" ? "Document symbols" : "Workspace symbols", results: symbols.map((symbol, index) => ({

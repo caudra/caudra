@@ -272,7 +272,7 @@ A drawing attaches as a PNG in light colors, at most 1,568 pixels on its longest
 
 ### Open new artifacts automatically
 
-A new artifact from a tool call during a turn opens `Artifacts` beside chat. Clear `Open new artifacts beside the chat` in `Settings` to disable this in the current browser.
+A new artifact from a tool call during a turn opens `Artifacts` beside chat. To disable this in the current browser, open `Settings` > `Preferences` and turn off `Open new artifacts beside the chat`.
 
 - The panel stays closed on phones, while another panel is open, and for the rest of a turn after you close it. Loading or replaying a session opens nothing.
 - The displayed artifact stays put while the panel has keyboard focus, a dialog is open, or you have selected a version.

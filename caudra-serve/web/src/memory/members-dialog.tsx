@@ -7,8 +7,10 @@ import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Label } from "#web/components/ui/label"
+import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { BusyIcon } from "#web/memory/busy-icon"
 import { SHEET } from "#web/memory/move-dialog"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { DEFAULT_COLLECTION, type MemoryCollection } from "@/memory/api"
 import { changeable, showMemberResults, useMemoryAssignments, type MemberRow, type MemoryAssignmentsFlow } from "@/headless/use-memory-assignments"
 import { SELF_NODE } from "@/lib/node"
@@ -55,7 +57,7 @@ function Targets({ flow }: { flow: MemoryAssignmentsFlow }) {
             <Checkbox id={`${id}-${row.id}`} checked={chosen} disabled={!changeable(row) || flow.saving} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={detail ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words">{row.label}</Label>
+                <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words"><MachineMark node={row.id} />{row.label}</Label>
                 <StatusPill size="sm" tone={row.online ? "ok" : "muted"} label={row.online ? ONLINE : OFFLINE} />
                 {!row.memory_allowed && <StatusPill size="sm" tone="warn" label={NO_MEMORY_GRANT} />}
               </div>
@@ -91,7 +93,7 @@ function Results({ flow }: { flow: MemoryAssignmentsFlow }) {
         return (
           <li key={result.node} className="flex flex-col gap-1 py-2.5" data-testid="memory-members-result" data-node={result.node} data-outcome={result.outcome}>
             <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium break-words">{result.node === SELF_NODE ? THIS_HUB : flow.label(result.node)}</span>
+              <span className="font-medium break-words"><MachineMark node={result.node} className={INLINE_MARK} />{result.node === SELF_NODE ? THIS_HUB : flow.label(result.node)}</span>
               <StatusPill size="sm" tone={result.outcome === "refused" ? "error" : "ok"} label={MEMBER_OUTCOMES[result.outcome]} />
             </div>
             {reason && <p className="text-xs text-muted-foreground">{reason}</p>}
@@ -129,7 +131,7 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
             <>
               <div className="flex items-center gap-3 border-b pb-3">
                 <Checkbox id={hubId} checked={flow.hubChosen} disabled={flow.saving} onCheckedChange={(on) => flow.chooseHub(on === true)} data-testid="memory-members-hub" />
-                <Label htmlFor={hubId}>{THIS_HUB}</Label>
+                <Label htmlFor={hubId}><MachineMark node={SELF_NODE} />{THIS_HUB}</Label>
               </div>
               <Targets flow={flow} />
               <Plan flow={flow} notes={collection.note_count} name={collection.id} />

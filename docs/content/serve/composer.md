@@ -7,7 +7,7 @@ Use the composer below the [chat](/docs/serve/chat/) to send prompts or steer a 
 
 ## Composer
 
-The composer grows as you type and stays above the phone keyboard. To start a session with an editable draft, open `/new?prompt=Review%20the%20tests` on the server.
+The composer grows as you type and stays above the phone keyboard. `Attach` sits at the left edge of the message box and `Send` at the right edge. The [model and mode pickers](/docs/serve/chat/#model-and-modes) and the [status line](/docs/serve/chat/#status-line) sit below the box. To start a session with an editable draft, open `/new?prompt=Review%20the%20tests` on the server.
 
 | Key | Action |
 | --- | --- |
@@ -32,7 +32,7 @@ The composer highlights available commands at the start of a prompt and recogniz
 | `@` | A suggested file in the session directory | Adds a file chip. When the server accepts the prompt, it reads the linked file as context or attaches the PDF. File suggestions need a listed project and server support for quick open. |
 | `@` or `@server:` | An MCP resource grouped by server or limited to one server | Reads the resource immediately without approval, like an `@server:uri` mention in the TUI. |
 
-To search resources, open `Attach` (the paperclip beside the session pickers) and choose `MCP resource`. The list tells you when servers are still starting and more resources can appear.
+To search resources, open `Attach` (the paperclip at the left edge of the message box) and choose `MCP resource`. The list tells you when servers are still starting and more resources can appear.
 
 - Text appears as a quote chip, marked `(truncated)` if the server shortened it.
 - Images become attachments. For other binary data, a chip says the content was not attached.
@@ -73,7 +73,7 @@ Click a chip above the prompt to see what the model receives, or use its remove 
 
 ### Steer a running turn
 
-`Send` becomes `Next` while prompts wait or a turn runs, including a turn started in a shared TUI. Open the arrow beside `Next` for the other actions. Except on touch screens, shortcuts appear below the composer.
+`Send` becomes `Next` while prompts wait or a turn runs, including a turn started in a shared TUI. Open the arrow beside `Next` for the other actions and their keys.
 
 | Action | Key | When the prompt runs |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ Click a chip above the prompt to see what the model receives, or use its remove 
 | `Guide` | `Ctrl+Enter` or `Cmd+Enter` | During the turn. Guidance waits under `Guide` until the turn accepts it, then appears in chat. |
 | `Replace` | `Ctrl+Shift+Enter` or `Cmd+Shift+Enter` | In place of the running turn |
 
-The queue survives closing or reloading a tab. All attached tabs and the shared TUI see changes. The tray above the composer (a sheet on phones) groups prompts by section with sender, mode, and attachments.
+The queue survives closing or reloading a tab. All attached tabs and the shared TUI see changes. The queue count in the [status line](/docs/serve/chat/#status-line) opens the tray above the message box, or a sheet on a phone. The tray groups prompts by section with sender, mode, and attachments.
 
 - Drag a row, open `⋯`, or use the [queue keys](/docs/queue/#in-the-web-ui) to move, edit, send, or delete prompts. Unsaved edits do not delay a prompt. A prompt open in the TUI editor stays unchanged.
 - `Together` lets compatible waiting prompts share the next turn, then turns itself off.
@@ -184,7 +184,7 @@ Each picker row explains the match and shows project, machine, and waiting attac
 
 ## Session controls
 
-Open `Controls` at the end of the line above the composer to see `Session controls` beside chat or at the bottom of a phone screen.
+Open `Controls` at the end of the [status line](/docs/serve/chat/#status-line), or in `Session menu` on a phone, to see `Session controls` beside chat or at the bottom of a phone screen.
 
 Every session offers `Density` last to set how much finished work stays open in the timeline. Each section shows the response or refusal reason.
 
@@ -199,7 +199,7 @@ Of the [experimental native controls](/docs/acp/session-controls/#native-session
 | `Retry now` | End the wait shown at the top after a failed request. |
 | `Undo the last revert` | Reverse a revert. |
 
-The line above the composer names an active goal or autopilot. Click it to open the controls. Both update live from the TUI, autopilot, and other tabs. If the owner does not report goals, use `Set goal`, `Clear goal`, `Engage autopilot`, or `Stop autopilot` instead.
+The status line names an active goal or autopilot. Click it to open the controls. Both update live from the TUI, autopilot, and other tabs. If the owner does not report goals, use `Set goal`, `Clear goal`, `Engage autopilot`, or `Stop autopilot` instead.
 
 In shared conversations:
 

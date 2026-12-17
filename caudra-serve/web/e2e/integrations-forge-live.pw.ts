@@ -6,7 +6,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { request as httpsRequest } from "node:https"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { hideSidebarSheet, openSettings } from "./settings"
+import { hideSidebarSheet, openManage } from "./settings"
 import { appAction } from "./menus"
 import { startSession } from "./actions"
 
@@ -171,7 +171,7 @@ async function write(page: Page, path: string | RegExp, method: string, status: 
 }
 
 async function connect(page: Page) {
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: SERVICES[KIND], exact: true }) })

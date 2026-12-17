@@ -1,29 +1,128 @@
-import { AppWindowIcon } from "lucide-react"
+import { useNavigate } from "@tanstack/react-router"
+import { cn } from "cn"
+import { AppWindowIcon, BlocksIcon, RefreshCwIcon, SlidersHorizontalIcon } from "lucide-react"
+import { useMemo, useRef } from "react"
 
-import { SidebarGroup, SidebarGroupLabel, SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "#web/components/ui/sidebar"
+import type { AppHealth, AppSummary } from "@/apps/api"
+import { byHealth, needsAttention } from "@/apps/attention"
+import { HEALTH } from "@/apps/text"
+import type { PillTone } from "@/lib/state-tone"
 import { useApp } from "@/store"
+import { Button } from "#web/components/ui/button"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { useSidebar } from "#web/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 
 export const APPS = "Apps"
+export const MANAGE_APPS = "Manage apps"
+export const NO_UI_APPS = "No app has a UI yet"
+export const RETRY = "Retry"
+const OFFLINE = "Offline"
+const LISTING_FAILED = "could not list them"
+const DOT_TONES: Record<PillTone, string> = {
+  muted: "bg-muted-foreground",
+  busy: "bg-primary",
+  ok: "bg-emerald-500",
+  warn: "bg-amber-500",
+  error: "bg-destructive",
+}
 
-/** The apps with a UI, each opening it in a tab; nothing while the server runs none. */
-export function AppsList() {
+export function HealthDot({ health, className, testId = "app-health" }: { health: AppHealth; className?: string; testId?: string }) {
+  const { label, tone } = HEALTH[health]
+  return <span aria-hidden title={label} className={cn("size-2 shrink-0 rounded-full", DOT_TONES[tone], className)} data-testid={testId} data-health={health} />
+}
+
+/** Opens an app's UI in a tab, focused, beside `group` when given, or its page when it has none. */
+export function useOpenApp(): (app: AppSummary, group?: string) => void {
+  const navigate = useNavigate()
+  const openCenterTab = useApp((state) => state.openCenterTab)
+  return (app, group) => {
+    if (app.ui) openCenterTab({ kind: "app", app: app.name }, { group, focus: true })
+    else void navigate({ to: "/hub/apps/$name", params: { name: app.name } })
+  }
+}
+
+function launcherLabel(attention: number, failed: boolean): string {
+  if (failed) return `${APPS}, ${LISTING_FAILED}`
+  return attention === 0 ? APPS : `${APPS}, ${attention} ${attention === 1 ? "needs" : "need"} attention`
+}
+
+/** The apps with a UI and those that need the user, behind one icon that takes no height of its own.
+ * Nothing while the server runs no app and listing them did not fail. */
+export function AppsLauncher() {
   const listing = useApp((state) => state.appsListing)
-  const open = useApp((state) => state.openCenterTab)
-  const apps = listing?.filter((app) => app.ui) ?? []
-  if (apps.length === 0) return null
+  const error = useApp((state) => state.appsError)
+  const online = useApp((state) => state.connection === "online")
+  const refresh = useApp((state) => state.refreshApps)
+  const navigate = useNavigate()
+  const openApp = useOpenApp()
+  const { isMobile, setOpenMobile } = useSidebar()
+  const moving = useRef(false)
+  const apps = useMemo(() => byHealth(listing ?? []), [listing])
+  const shown = apps.filter((app) => app.ui || needsAttention(app))
+  const attention = apps.filter(needsAttention)
+  const alarm = error !== null ? "failing" : attention[0]?.health
+  if (apps.length === 0 && error === null) return null
+  const leave = (go: () => void) => () => {
+    moving.current = true
+    go()
+    if (isMobile) setOpenMobile(false)
+  }
   return (
-    <SidebarGroup className="max-h-48 overflow-y-auto" data-testid="apps-list">
-      <SidebarGroupLabel>{APPS}</SidebarGroupLabel>
-      <SidebarMenu>
-        {apps.map((app) => (
-          <SidebarMenuItem key={app.name}>
-            <SidebarMenuButton size="sm" title={app.description} onClick={() => open({ kind: "app", app: app.name }, { focus: true })} data-testid="apps-list-item">
-              <AppWindowIcon />
-              <span>{app.name}</span>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="relative size-10 shrink-0 rounded-none" aria-label={launcherLabel(attention.length, error !== null)} data-testid="apps-launcher">
+              <BlocksIcon />
+              {alarm !== undefined && <HealthDot health={alarm} className="absolute top-2 right-2" testId="apps-launcher-health" />}
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top">{APPS}</TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent
+        side="top"
+        align="end"
+        className="max-h-(--radix-dropdown-menu-content-available-height) w-64 overflow-y-auto"
+        data-testid="apps-list"
+        onCloseAutoFocus={(event) => {
+          if (moving.current) event.preventDefault()
+          moving.current = false
+        }}
+      >
+        <DropdownMenuLabel>{APPS}</DropdownMenuLabel>
+        {error !== null && (
+          <>
+            <p role="alert" className="px-1.5 py-1 text-xs text-destructive" data-testid="apps-list-error">{error}</p>
+            <DropdownMenuItem disabled={!online} onSelect={(event) => {
+              event.preventDefault()
+              void refresh()
+            }} data-testid="apps-list-retry">
+              <RefreshCwIcon />{RETRY}
+            </DropdownMenuItem>
+          </>
+        )}
+        {shown.length === 0 && error === null && <p className="px-1.5 py-1 text-xs text-muted-foreground" data-testid="apps-list-empty">{NO_UI_APPS}</p>}
+        {shown.map((app) => (
+          <DropdownMenuItem key={app.name} disabled={!online} title={app.description} className="pointer-coarse:min-h-11" onSelect={leave(() => openApp(app))} data-testid="apps-list-item" data-app={app.name}>
+            <AppWindowIcon />
+            <span className="min-w-0 flex-1 truncate">{app.name}</span>
+            {needsAttention(app) && (
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                <HealthDot health={app.health} />
+                {HEALTH[app.health].label}
+              </span>
+            )}
+          </DropdownMenuItem>
         ))}
-      </SidebarMenu>
-    </SidebarGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled={!online} className="pointer-coarse:min-h-11" onSelect={leave(() => void navigate({ to: "/hub/apps" }))} data-testid="apps-list-manage">
+          <SlidersHorizontalIcon />
+          <span className="flex-1">{MANAGE_APPS}</span>
+          {!online && <span className="text-xs text-muted-foreground">{OFFLINE}</span>}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }

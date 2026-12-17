@@ -270,6 +270,23 @@ describe("a shell's output box once the command ends", () => {
     expect(drawn[0]!.textContent).toBe(`line ${roomLines + 1}`)
   })
 
+  test("wrapping a live command reflows completed output without losing lines", () => {
+    const text = lines(WINDOWED_FROM_LINES * 2).trimEnd()
+    const container = mount(<>
+      <OutputBox text={text} cap={BOX_LINES} status={{ running: true, label: null }} />
+      <OutputBox text={text} cap={BOX_LINES} status={{ running: false, label: ENDED }} />
+    </>)
+    const toggle = container.querySelector<HTMLButtonElement>('.output-box-status button[aria-pressed]')!
+    act(() => toggle.click())
+    try {
+      const wrapped = [...container.querySelectorAll('.output-box-scroll[data-wrap] pre')]
+      expect(wrapped.map(node => node.textContent)).toEqual([text, text])
+    } finally {
+      act(() => toggle.click())
+    }
+    expect(container.querySelector('.output-box-room')).not.toBeNull()
+  })
+
   test("keeps a long result as wide as its widest line, though that line is not drawn", () => {
     const widest = "x".repeat(WIDE_LINE)
     const container = mount(<OutputBox text={`${widest}\n${lines(WINDOWED_FROM_LINES * 2)}`} cap={BOX_LINES} status={{ running: false, label: ENDED }} />)

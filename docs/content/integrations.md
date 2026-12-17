@@ -18,7 +18,7 @@ This page uses *pull request* for both kinds. On GitLab, the controls say *merge
 
 The [Integrations page](/docs/serve/web-ui/#server-pages) at `/hub/integrations` lists connections by service.
 
-1. Open `Settings` > `Integrations` or run `Integrations` from the command palette.
+1. Open `Settings` > `Manage` > `Integrations` or run `Open Integrations` from the command palette.
 2. Select `Add connection` on the service card.
 3. Enter the host and credentials. `Create a token` opens the service's token page.
 

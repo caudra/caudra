@@ -16,6 +16,7 @@ import { COPY_LINE, COPY_SKIP } from "#web/chat/selection-markdown"
 import { cn } from "#web/lib/utils"
 import { numberedLines } from "#web/chat/numbered-lines"
 import { COMMAND_LANGUAGE, PLAIN } from "@/chat/tools/output"
+import { useWordWrap } from "#web/workbench/word-wrap-setting"
 
 export const WRAP_LINES = "Wrap lines"
 export const COPY_CODE = "Copy code"
@@ -75,7 +76,7 @@ export const CodeBlock = memo(function CodeBlock({
   numbered?: boolean
 }) {
   const [pages, setPages] = useState(1)
-  const [wrap, setWrap] = useState(false)
+  const [wrap, setWrap] = useWordWrap()
   const copied = useCopied()
   const streaming = useContext(Streaming)
   const follow = useContext(FollowOutput)

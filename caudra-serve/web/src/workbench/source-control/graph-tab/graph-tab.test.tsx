@@ -19,7 +19,9 @@ import { COMMIT_ACTIONS, NOT_CLONED } from "../commit-facts"
 import { SYNC } from "../toolbar"
 import * as detail from "./detail"
 import * as table from "./table"
-import GraphTab, { GRAPH_SPLIT } from "."
+import { newerLabel } from "./table"
+import { ROW_HEIGHT } from "../graph/lanes"
+import GraphTab, { GO_TO_HEAD, GRAPH_SPLIT } from "."
 import { Listings } from "../../listings"
 
 const WORKTREE = { node: SELF_NODE, worktree: "w1" }
@@ -119,19 +121,30 @@ async function mount(commit?: string, graph: GitGraph | ((query: GraphQuery) => 
     range: mock(async (_base: string, _head: string) => ({ files: detailOf(C1).files, truncated: false, total: 2 })),
   }
   const workbench = { status: null, listings: new Listings({ "": { entries: [{ path: "a.ts", kind: "file", symlink: false, bytes: 0, ignored: false }], truncated: false } }), loadChildren: async () => undefined, documents: {}, batch: { sequence: 0, moved: 0, paths: new Set(), git: false, all: false }, settle: async () => undefined }
-  publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench } as unknown as HostedWorkbench)
+  const publish = (moved: number) => publishWorkbench(KEY, { worktree: { id: "w1", root: "/repo" }, client, workbench: { ...workbench, batch: { ...workbench.batch, moved } } } as unknown as HostedWorkbench)
+  publish(0)
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
   document.body.append(container)
-  const root = createRoot(container)
+  let root = createRoot(container)
   mounted.push(root)
-  await act(async () => root.render(
+  const render = () => act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}><TooltipProvider><GraphTab id={ID} tab={TAB} /></TooltipProvider></StoreContext.Provider>
     </RouterContextProvider>
   ))
-  return { store, client }
+  await render()
+  let moved = 0
+  const move = () => act(async () => publish(++moved))
+  const reopen = async () => {
+    act(() => root.unmount())
+    mounted.splice(mounted.indexOf(root), 1)
+    root = createRoot(container)
+    mounted.push(root)
+    await render()
+  }
+  return { store, client, move, reopen }
 }
 
 const grid = () => document.querySelector<HTMLElement>('[role="grid"][aria-label="Commits"]')!
@@ -539,4 +552,76 @@ test.each<[string, GraphQuery]>([
   expect(client.graph.mock.calls.at(-1)![0]).toMatchObject({ source: "all" })
   expect(selectedRow()).toBe("Remote work")
   expect(localStorage.getItem(GRAPH_SOURCE_KEY)).toBe(stored)
+})
+
+const chain = (ids: string[]): GitGraph => ({
+  ...GRAPH,
+  commits: ids.map((id, index) => ({ ...COMMIT, id, summary: `Change ${id}`, author: "Ada", parents: index + 1 < ids.length ? [ids[index + 1]!] : [] })),
+  head: ids[0]!,
+  layout: { rows: ids.map((id, index) => ({ id, kind: "node", column: 0, color: "current", input: [{ id, color: "current" }], output: index + 1 < ids.length ? [{ id: ids[index + 1]!, color: "current" }] : [] })), max_lanes: 1 },
+})
+const OLDER = Array.from({ length: MANY_COMMITS }, (_, index) => `c${index}`)
+const ARRIVED = ["n1", "n0"]
+const FOUND = 150
+const rowgroup = () => grid().querySelector<HTMLElement>('[role="rowgroup"]')!
+const jump = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === newerLabel(ARRIVED.length))
+
+async function arriving() {
+  let ids = OLDER
+  const mounted = await mount(undefined, () => chain(ids))
+  return { ...mounted, arrive: () => { ids = [...ARRIVED, ...OLDER] } }
+}
+
+test("scrolled into older commits, new ones hold the rows in view still and offer a jump back to the newest", async () => {
+  const { move, arrive } = await arriving()
+  await act(async () => { rowgroup().scrollTop = SCROLLED_PX; rowgroup().dispatchEvent(new Event("scroll")) })
+
+  arrive()
+  await move()
+
+  expect(rowgroup().scrollTop).toBe(SCROLLED_PX + ARRIVED.length * ROW_HEIGHT)
+  await act(async () => jump()!.click())
+  expect(rowgroup().scrollTop).toBe(0)
+  expect(jump()).toBeUndefined()
+  expect(document.activeElement).toBe(grid())
+})
+
+test("at the newest commit, new ones show at the top without a jump", async () => {
+  const { move, arrive } = await arriving()
+
+  arrive()
+  await move()
+
+  expect(rowgroup().scrollTop).toBe(0)
+  expect(grid().querySelector('[role="row"][aria-rowindex="2"]')!.getAttribute("aria-label")).toBe(`Change ${ARRIVED[0]}`)
+  expect(jump()).toBeUndefined()
+})
+
+test("a graph tab opened again in the same page keeps its selection, search and place, and reads its rows again", async () => {
+  const { client, reopen } = await mount(undefined, chain(OLDER))
+  const box = () => document.querySelector<HTMLInputElement>('input[aria-label="Search commits"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(box(), `Change c${FOUND}`)
+    box().dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  const place = FOUND * ROW_HEIGHT - ROW_HEIGHT / 2
+  await act(async () => { rowgroup().scrollTop = place; rowgroup().dispatchEvent(new Event("scroll")) })
+  client.graph.mockClear()
+
+  await reopen()
+  await act(async () => { rowgroup().dispatchEvent(new Event("scroll")) })
+
+  expect(box().value).toBe(`Change c${FOUND}`)
+  expect(selectedRow()).toBe(`Change c${FOUND}`)
+  expect(rowgroup().scrollTop).toBe(place)
+  expect(client.graph).toHaveBeenCalledTimes(1)
+})
+
+test("the branch checked out names the way to its commit", async () => {
+  await mount()
+  const head = document.querySelector<HTMLButtonElement>(`button[aria-label="${GO_TO_HEAD}: main"]`)!
+  await act(async () => head.click())
+
+  expect(head.textContent).toBe("main")
+  expect(selectedRow()).toBe("Fix login")
 })

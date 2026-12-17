@@ -1,7 +1,9 @@
 import { useContext, useEffect, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { cn } from "cn"
 
 import { Button } from "#web/components/ui/button"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { AddProjectPicker } from "#web/projects/add-project-picker"
 import { Input } from "#web/components/ui/input"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
@@ -129,17 +131,20 @@ export default function PlacePicker({
         {remotes.length > 0 && (
           <label className="grid min-w-0 gap-1.5 text-sm">
             Machine
-            <select aria-label="Machine" className={SELECT} value={node} onChange={(event) => chooseNode(event.target.value as NodeId)}>
-              <option value={SELF_NODE}>{hub}</option>
-              {remotes.map((remote) => {
-                const why = newSessionRefusal(remote)
-                return (
-                  <option key={remote.id} value={remote.id} disabled={why !== null}>
-                    {why === null ? remote.label : `${remote.label} · ${why}`}
-                  </option>
-                )
-              })}
-            </select>
+            <span className="relative grid min-w-0">
+              <MachineMark node={node} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2" />
+              <select aria-label="Machine" className={cn(SELECT, "pl-8")} value={node} onChange={(event) => chooseNode(event.target.value as NodeId)}>
+                <option value={SELF_NODE}>{hub}</option>
+                {remotes.map((remote) => {
+                  const why = newSessionRefusal(remote)
+                  return (
+                    <option key={remote.id} value={remote.id} disabled={why !== null}>
+                      {why === null ? remote.label : `${remote.label} · ${why}`}
+                    </option>
+                  )
+                })}
+              </select>
+            </span>
           </label>
         )}
         <label className="grid min-w-0 gap-1.5 text-sm">

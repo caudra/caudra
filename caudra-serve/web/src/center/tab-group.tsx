@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
 import { cn } from "cn"
 import {
   AppWindowIcon,
@@ -31,6 +31,7 @@ import { PanelToggle } from "#web/center/panel-toggle"
 import { placeTab } from "#web/center/place-tab"
 import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "#web/center/tab-menu"
 import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
 import {
   activeTab,
@@ -398,6 +399,7 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
               return (
                 <DropdownMenuItem key={place.key} disabled={refusal != null} onSelect={place.open} data-testid="open-in">
                   <span className="min-w-0 flex-1 truncate">{place.label}</span>
+                  {names[place.node] && <MachineMark node={place.node} />}
                   {note && <span className="max-w-1/2 truncate text-xs text-muted-foreground">{note}</span>}
                 </DropdownMenuItem>
               )
@@ -479,7 +481,7 @@ type TabLayout = "strip" | "fill" | "row"
 /** A tab with its close or unpin button. `strip` sits among others in a tab
  * bar, `fill` takes a phone's bar alone, and `row` is a line of the phone's
  * list of every tab. Choosing it runs `chosen`. */
-function TabButton({ id, group, shown, insertBefore = false, layout = "strip", chosen }: { id: TabId; group: GroupId; shown: boolean; insertBefore?: boolean; layout?: TabLayout; chosen?: () => void }) {
+function TabButton({ id, group, shown, distinguish, insertBefore = false, layout = "strip", chosen }: { id: TabId; group: GroupId; shown: boolean; distinguish?: boolean; insertBefore?: boolean; layout?: TabLayout; chosen?: () => void }) {
   const { flat } = useCenter()
   const tab = useApp((state) => state.center.tabs[id])!
   const face = useTabFace(tab)
@@ -493,9 +495,10 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
   const unpin = useApp((state) => state.unpinCenterTab)
   const close = useCloseTabs()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
+  const dragging = useDragged() !== null
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild>
+      <ContextMenuTrigger asChild disabled={dragging} onContextMenu={dragging ? (event) => event.preventDefault() : undefined}>
         <div
           data-tab-id={id}
           className={cn(
@@ -541,6 +544,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
           >
             {face.icon}
             {!iconOnly && <span className={cn("truncate", preview && "italic")}>{face.label}</span>}
+            {distinguish && face.place?.[0] && <span className="max-w-1/3 shrink-0 truncate text-muted-foreground">{face.place[0]}</span>}
             {face.extra}
             {waiting > 0 && (
               <span className="rounded-full bg-primary px-1.5 text-[0.65rem] text-primary-foreground tabular-nums" data-testid="chat-waiting">
@@ -582,7 +586,7 @@ function TabButton({ id, group, shown, insertBefore = false, layout = "strip", c
 }
 
 /** A phone's list of every tab, which opens from the count of tabs in its tab bar, with New tab above the list. */
-function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinnedCount: number; shown: TabId | undefined; group: GroupId }) {
+function TabSwitcher({ tabs, pinnedCount, shown, group, duplicates }: { tabs: TabId[]; pinnedCount: number; shown: TabId | undefined; group: GroupId; duplicates: Set<TabId> }) {
   const [open, setOpen] = useState(false)
   const chose = useRef(false)
   const choose = () => {
@@ -623,7 +627,7 @@ function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinne
           <div role="tablist" aria-label={ALL_TABS} aria-orientation="vertical" onKeyDown={moveTabFocus} className="min-h-0 flex-1 overflow-y-auto border-t">
             {tabs.map((id, position) => (
               <div key={id} className={cn(position === pinnedCount - 1 && pinnedCount < tabs.length && "border-b-2")}>
-                <TabButton id={id} group={group} shown={id === shown} layout="row" chosen={choose} />
+                <TabButton id={id} group={group} shown={id === shown} distinguish={duplicates.has(id)} layout="row" chosen={choose} />
               </div>
             ))}
           </div>
@@ -638,6 +642,23 @@ function TabSwitcher({ tabs, pinnedCount, shown, group }: { tabs: TabId[]; pinne
 export function TabGroupView({ group }: { group: GroupId | null }) {
   const { host, edges, flat } = useCenter()
   const tabs = useApp(useShallow((state) => (group === null ? flatTabs(state.center) : (state.center.groups[group]?.tabs ?? []))))
+  const titles = useApp(useShallow((state) => tabs.map((id) => {
+    const tab = state.center.tabs[id]
+    if (tab?.kind !== "chat") return null
+    return sessionTitle({ title: state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null })
+  })))
+  const duplicates = useMemo(() => {
+    const first = new Map<string, TabId>()
+    const repeated = new Set<TabId>()
+    titles.forEach((title, index) => {
+      if (title === null) return
+      const id = tabs[index]!
+      const match = first.get(title)
+      if (match === undefined) first.set(title, id)
+      else repeated.add(match).add(id)
+    })
+    return repeated
+  }, [titles, tabs])
   const pinnedCount = useApp((state) => state.center.groups[group ?? groupOrder(state.center.root)[0]!]?.pinned ?? 0)
   const shown = useApp((state) => (group === null ? activeTab(state.center) : state.center.groups[group]?.active))
   const ownGroup = useApp((state) => group ?? state.center.activeGroup)
@@ -692,7 +713,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
     return pinnedBox !== undefined && x < pinnedBox.right ? insertionIndex(boxes(pinnedList.current), x) : pinnedCount + insertionIndex(boxes(list.current), x)
   }
   const tabButton = (id: TabId, position: number) => (
-    <TabButton key={id} id={id} group={ownGroup} shown={id === shown} insertBefore={insertAt === position} />
+    <TabButton key={id} id={id} group={ownGroup} shown={id === shown} distinguish={duplicates.has(id)} insertBefore={insertAt === position} />
   )
   const index = panes.indexOf(ownGroup)
   return (
@@ -728,7 +749,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
           {flat ? (
             <>
               {shown !== HOME_TAB && homeGroup !== undefined && <TabButton id={HOME_TAB} group={homeGroup} shown={false} />}
-              {shown !== undefined && <TabButton id={shown} group={ownGroup} shown layout="fill" />}
+              {shown !== undefined && <TabButton id={shown} group={ownGroup} shown distinguish={duplicates.has(shown)} layout="fill" />}
             </>
           ) : (
             <>
@@ -747,7 +768,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
             </>
           )}
         </div>
-        {flat && <TabSwitcher tabs={tabs} pinnedCount={pinnedCount} shown={shown} group={ownGroup} />}
+        {flat && <TabSwitcher tabs={tabs} pinnedCount={pinnedCount} shown={shown} group={ownGroup} duplicates={duplicates} />}
         {shown !== undefined && <div className="no-scrollbar flex min-w-0 overflow-x-auto"><FileTabTools id={shown} /></div>}
         {!flat && <NewTabMenu group={ownGroup} />}
         {!flat && shown !== undefined && (

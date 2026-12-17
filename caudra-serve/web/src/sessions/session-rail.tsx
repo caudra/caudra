@@ -50,12 +50,12 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode)
   const [card, setCard] = useHoverCard(session.id)
   const marker = useRef<HTMLButtonElement>(null)
-  const cardHold = useHeldCard(marker, card, () => setCard(false))
+  const { hold, openChange, dismiss } = useHeldCard(marker, card, setCard)
   useRevealedWhileActive(marker, active)
   return (
     <SidebarMenuItem>
-      <HoverCard open={card} onOpenChange={setCard} openDelay={CARD_DELAY_MS} closeDelay={0}>
-        <HoverCardTrigger asChild {...cardHold}>
+      <HoverCard open={card} onOpenChange={openChange} openDelay={CARD_DELAY_MS} closeDelay={0}>
+        <HoverCardTrigger asChild {...hold}>
           <SidebarMenuButton
             ref={marker}
             isActive={active}
@@ -63,7 +63,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
             className="justify-center"
             {...middleClickOpens(open, session)}
             onClick={() => {
-              setCard(false)
+              dismiss()
               open(session)
             }}
             data-testid="rail-session"
@@ -98,7 +98,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
           </SidebarMenuButton>
         </HoverCardTrigger>
         <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">
-          <RailCard session={session} pill={pill} onReveal={() => setCard(false)} />
+          <RailCard session={session} pill={pill} onReveal={dismiss} />
         </HoverCardContent>
       </HoverCard>
     </SidebarMenuItem>

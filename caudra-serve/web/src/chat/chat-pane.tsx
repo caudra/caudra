@@ -1,7 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
+import { createPortal } from "react-dom"
+import { useDefaultLayout } from "react-resizable-panels"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 
 import type { EditRequest } from "@/acp/changes"
-import { TurnChanges } from "#web/changes/turn-changes"
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 
 import { Composer } from "#web/composer/composer"
@@ -33,7 +35,7 @@ import { closedNotice, REOPEN } from "@/headless/composer"
 import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
-import { ActivityRow, OpenHooks } from "#web/status/activity-chips"
+import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
 import {
   chatConnectionOf,
@@ -50,6 +52,10 @@ import {
 export { omittedNote, omittedSettingsNote } from "#web/composer/pickers"
 const BtwPanel = lazy(() => import("#web/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
+const MAIN_PANEL = "main-chat"
+const SIDE_PANEL = "side-chat"
+const CHAT_PANELS = [MAIN_PANEL, SIDE_PANEL]
+const MAIN_ONLY = [MAIN_PANEL]
 export const LOADING_SESSION = "Loading the session…"
 export const UNTITLED_SESSION = "New session"
 const CONNECT_AGAIN = "Connect again"
@@ -192,8 +198,7 @@ function Session({ session }: { session: ChatSession }) {
   const turnFooter = useCallback(
     (messageId: string) => (
       <div className="turn-end">
-        <TurnChanges sessionId={session.id} messageId={messageId} />
-        <TurnFooter messageId={messageId} />
+        <TurnFooter sessionId={session.id} messageId={messageId} />
       </div>
     ),
     [session.id]
@@ -220,6 +225,7 @@ function Session({ session }: { session: ChatSession }) {
   const parent = useParentSource(session.id)
   const openChild = useApp((state) => state.openChild)
   const child = useApp((state) => openChildOf(state, session.id))
+  const guidance = useMemo(() => ({ text: "" }), [session.id, child])
   const shell = useApp((state) => openShellOf(state, session.id))
   const [pane, setPane] = useState<HTMLDivElement | null>(null)
   const mode = useSideViewMode(pane)
@@ -230,7 +236,11 @@ function Session({ session }: { session: ChatSession }) {
   // view closes. Hiding it instead would leave its buttons unfocusable for
   // a frame after, while their visibility transitions back.
   const covered = side && mode === "inplace"
+  const split = side && mode === "split"
+  const layout = useDefaultLayout({ id: "caudra-chat-split", panelIds: split ? CHAT_PANELS : MAIN_ONLY })
   const todoPanel = useId()
+  const [statusSlot, setStatusSlot] = useState<HTMLDivElement | null>(null)
+  const [queueSlot, setQueueSlot] = useState<HTMLSpanElement | null>(null)
   const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
     <fieldset disabled={!writable} className="contents">
@@ -243,7 +253,7 @@ function Session({ session }: { session: ChatSession }) {
   const childView = side && (
     <OpenHooks value={openHooks}>
       {child !== null ? (
-        <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
+        <ChildView key={child} sessionId={session.id} subagentId={child} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} guidance={guidance} />
       ) : (
         shell !== null && <ShellView key={`${shell.lane ?? ""}:${shell.callId}`} sessionId={session.id} shell={shell} mode={mode} ready={ready} seat={sideSeat} actions={sideActions} />
       )}
@@ -257,8 +267,8 @@ function Session({ session }: { session: ChatSession }) {
         <RenameSessionDialog
           session={{ id: session.id, cwd: session.cwd ?? "", title: session.title, name: session.title || UNTITLED_SESSION, node: session.node }}
         />
-        <div className="relative flex min-h-0 flex-1">
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col" inert={covered} data-testid="parent-lane">
+        <ResizablePanelGroup orientation="horizontal" className="relative min-h-0 flex-1" defaultLayout={layout.defaultLayout} onLayoutChanged={split ? layout.onLayoutChanged : undefined}>
+          <ResizablePanel id={MAIN_PANEL} minSize={split ? "420px" : 0} className="flex min-h-0 flex-col" inert={covered} data-testid="parent-lane">
             <ServicesContext value={services}>
               <MessageList transcript={transcript} sessionId={session.id} earlier={earlier} running={running} turnFooter={turnFooter} reveal={reveal?.keys} expand={reveal?.expand} onRevealed={revealed} />
             </ServicesContext>
@@ -278,14 +288,23 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
             </div>
-            <OpenHooks value={openHooks}>
-              <ActivityRow sessionId={session.id} />
-            </OpenHooks>
-            <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
-            <Composer session={fields} ready={ready} />
-          </div>
-          {mode !== "sheet" && childView}
-        </div>
+            <Composer session={fields} ready={ready} statusRef={setStatusSlot} queueSummaryIn={queueSlot} />
+            {statusSlot &&
+              createPortal(
+                <OpenHooks value={openHooks}>
+                  <StatusStrip session={session} todoPanel={todoPanel} todos={todos} queueRef={setQueueSlot} actions={covered ? undefined : actions} />
+                </OpenHooks>,
+                statusSlot
+              )}
+          </ResizablePanel>
+          {split && <ResizableHandle withHandle aria-label="Resize side conversation" />}
+          {split && (
+            <ResizablePanel id={SIDE_PANEL} minSize="360px" defaultSize="45%" className="flex min-h-0 flex-col">
+              {childView}
+            </ResizablePanel>
+          )}
+          {covered && childView}
+        </ResizablePanelGroup>
         <TurnAnnouncer session={session} />
         {mode === "sheet" && childView}
         <CiteSelection sessionId={session.id} />

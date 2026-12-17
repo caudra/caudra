@@ -22,7 +22,7 @@ export function DevicesPage() {
   }, [refresh])
   return (
     <>
-      <PageHeader title="Devices" topic="devices" description={DEVICES_DETAIL} actions={<><PairDeviceDialog /><ManageDevices /></>} />
+      <PageHeader title="Devices" topic="devices" description={DEVICES_DETAIL} actions={<><ManageDevices /><PairDeviceDialog /></>} />
       <DeviceList />
     </>
   )

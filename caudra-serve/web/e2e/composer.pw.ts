@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -23,8 +23,9 @@ import {
 import { dragRow, insideBox, overlapDown, rowNeighbours, shownOnTop, slotNeighbours, trayRows, type Neighbours } from "./queue"
 import { lastTurnMenu, revealEarlier } from "./timeline"
 import { ATTACH_IMAGES, ATTACH_ITEMS, ATTACH_LABEL, UNSUPPORTED_IMAGE } from "../client/src/composer/draft"
-import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, sectionHeading, type QueueAction, type Section } from "../client/src/composer/lanes"
-import { MENU_LABELS, NEXT_LABEL, hintText } from "../client/src/composer/send-keys"
+import { ACTION_LABELS, ROW_MENU_LABEL, SECTION_NAMES, attachmentText, positionLabel, queuedText, sectionHeading, type QueueAction, type Section } from "../client/src/composer/lanes"
+import { MENU_LABELS, NEXT_LABEL } from "../client/src/composer/send-keys"
+import { SESSION_OPTIONS } from "../src/composer/pickers"
 import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../client/src/acp/composer"
 import { QUEUE_CHANGED, QUEUE_REFUSAL_TEXTS } from "../client/src/acp/controls"
 import { startSession } from "./actions"
@@ -54,6 +55,15 @@ async function paste(input: Locator, png: string, name: string) {
     },
     [png, name] as const
   )
+}
+
+/** Checks that each of `parts` sits inside the message box, left to right, none covering the next. */
+async function inMessageBox(page: Page, parts: Locator[]) {
+  const box = page.getByTestId("composer").locator(".composer-editor")
+  for (const part of parts) expect(await insideBox(part, box)).toBe(true)
+  const bounds = await Promise.all(parts.map(async (part) => (await part.boundingBox())!))
+  for (const [index, next] of bounds.slice(1).entries())
+    expect(bounds[index].x + bounds[index].width).toBeLessThanOrEqual(next.x + EDGE_SLACK_PX)
 }
 
 test("composer shares its server queue, favourites, file context and rewind across tabs", async ({
@@ -101,10 +111,17 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await page.reload()
   await expect(input).toHaveValue(UNSENT)
   await expect(page.getByTestId("send")).toBeEnabled()
+  const attach = page.getByRole("button", { name: ATTACH_LABEL, exact: true })
+  await inMessageBox(page, [attach, input, page.getByTestId("send")])
 
   const phone = info.project.name === "phone"
-  if (phone) await page.getByRole("button", { name: "Session settings", exact: true }).click()
-  await page.getByRole("button", { name: "Model", exact: true }).click()
+  const statusLine = page.getByTestId("composer").getByTestId("status-strip")
+  await expect(statusLine).toBeVisible()
+  if (!phone) {
+    const [options, status] = [(await page.getByRole("group", { name: SESSION_OPTIONS, exact: true }).boundingBox())!, (await statusLine.boundingBox())!]
+    expect(Math.abs(options.y + options.height / 2 - (status.y + status.height / 2))).toBeLessThanOrEqual(EDGE_SLACK_PX)
+  }
+  await page.getByRole("group", { name: SESSION_OPTIONS, exact: true }).getByRole("button", { name: "Model", exact: true }).click()
   await page.getByRole("textbox", { name: "Search models" }).fill("scripted")
   const star = page.getByRole("button", { name: /^Star / })
   if (await star.count()) await star.click()
@@ -115,12 +132,6 @@ test("composer shares its server queue, favourites, file context and rewind acro
   })
   await page.getByRole("list", { name: "Models" }).getByRole("button").first().click()
   await expect(page.getByRole("dialog", { name: "Choose a model" })).not.toBeVisible()
-  if (phone)
-    await page
-      .getByRole("dialog", { name: "Session settings", exact: true })
-      .getByRole("button", { name: "Close", exact: true })
-      .click()
-  await expect(page.getByRole("dialog", { name: "Session settings", exact: true })).not.toBeVisible()
   await page.getByRole("button", { name: ATTACH_LABEL, exact: true }).click()
   const attachMenu = page.getByRole("menu")
   await expect(attachMenu.getByRole("menuitem", { name: ATTACH_ITEMS.images, exact: true })).toBeEnabled()
@@ -281,8 +292,8 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await input.press("Enter")
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
   await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
-  if (!phone) await expect(page.getByTestId("send-hints")).toContainText(hintText("guide"))
   await input.fill(QUEUED_EDIT)
+  await inMessageBox(page, [attach, input, page.getByTestId("stop"), page.getByTestId("send"), page.getByTestId("send-menu")])
   await page.getByTestId("send-menu").click()
   await expect(page.getByRole("menuitem")).toHaveText([new RegExp(`^${MENU_LABELS.guide}`), new RegExp(`^${MENU_LABELS.replace}`)])
   await shot("send-menu")
@@ -295,10 +306,12 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await input.press("Enter")
   await input.fill(REMOVED_PROMPT)
   await input.press("Enter")
+  await expect(statusLine.getByTestId("queue-summary")).toHaveText(queuedText(3))
+  await expect(page.getByTestId("queue-tray")).toHaveCount(0)
   await expect(await trayRows(page, phone)).toHaveCount(3)
   await expect((await trayRows(page, phone)).first()).toContainText(ONE_IMAGE)
   if (!phone) {
-    const [tray, box] = [(await page.locator(".queue-tray").boundingBox())!, (await input.boundingBox())!]
+    const [tray, box] = [(await page.locator(".queue-tray").boundingBox())!, (await page.locator(".composer-editor").boundingBox())!]
     expect(Math.abs(tray.x - box.x)).toBeLessThanOrEqual(EDGE_SLACK_PX)
     expect(Math.abs(tray.x + tray.width - (box.x + box.width))).toBeLessThanOrEqual(EDGE_SLACK_PX)
   }

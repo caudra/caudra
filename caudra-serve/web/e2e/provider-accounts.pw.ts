@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { NODE_INCOMPATIBLE, NODE_OFFLINE, NOT_MANAGED } from "../client/src/provider-accounts/fleet"
 import { NODE_NO_PROVIDER_ACCOUNTS } from "../client/src/provider-accounts/usage"
 import { testNodeId } from "../client/src/test/ids"
-import { openSettings } from "./settings"
+import { openManage } from "./settings"
 
 const exec = promisify(execFile)
 const NODES = "/api/nodes"
@@ -52,7 +52,7 @@ test("Provider accounts lists the server's own accounts and each managed node's 
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
 
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-provider-accounts").click()
   const dialog = page.getByRole("dialog", { name: "Provider accounts", exact: true })
   await expect(dialog.getByTestId("machine-provider-accounts")).toHaveCount(5)

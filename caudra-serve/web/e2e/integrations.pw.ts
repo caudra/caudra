@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { hideSidebarSheet, openSettings } from "./settings"
+import { hideSidebarSheet, openManage } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
 import { CHANGE_REQUEST_COMPOSED } from "./model"
@@ -73,7 +73,7 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
   page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await signIn(page, runtime, root)
-    await openSettings(page)
+    await openManage(page)
     await page.getByTestId("open-integrations").click()
     const settings = page.getByRole("main")
     await expect(settings).toBeVisible()
@@ -217,7 +217,7 @@ test("deletes a closed request's branch and opens a revert for a merged request"
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`branch-actions-${info.project.name}`)
   const session = await signIn(page, runtime, root)
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
@@ -267,7 +267,7 @@ test("the palette opens repository search, filters by label, loads more and open
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`request-search-${info.project.name}`)
   const session = await signIn(page, runtime, root)
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
@@ -304,7 +304,7 @@ test("connects an issue tracker, attaches an issue and switches to repository is
   page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await signIn(page, runtime, root)
-    await openSettings(page)
+    await openManage(page)
     await page.getByTestId("open-integrations").click()
     const settings = page.getByRole("main")
     const tracker = settings.locator("section").filter({ has: page.getByRole("heading", { name: "Jira", exact: true }) })
@@ -379,7 +379,7 @@ test("creates a pull request from a published branch with commit prefills and ge
   page.on("request", request => { if (new URL(request.url()).pathname.endsWith("/git/push")) pushes.push(request.url()) })
   try {
     const session = await signIn(page, runtime, root)
-    await openSettings(page)
+    await openManage(page)
     await page.getByTestId("open-integrations").click()
     const settings = page.getByRole("main")
     const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })

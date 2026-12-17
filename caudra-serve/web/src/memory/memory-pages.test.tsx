@@ -485,6 +485,20 @@ test("the hub's memory lists shared collections, then each project's own once, w
   expect([local.dataset.project, testId("memory-collection-link", local)!.textContent, local.querySelector("button")]).toEqual(["caudra", "caudra", null])
 })
 
+test("a press anywhere on a collection's card outside its controls opens it, and its link stays the keyboard stop", async () => {
+  const { router } = await mount(<HubMemoryPage />)
+  const work = () => testId("memory-shared")!.querySelector<HTMLElement>('[data-collection="work"]')!
+  const link = testId("memory-collection-link", work())!
+  expect(link.getAttribute("href")).toBe("/hub/memory/work")
+  act(() => link.focus())
+  expect(document.activeElement).toBe(link)
+  await openMenu(actionsFor("work"))
+  await click(testId("memory-manage-nodes"))
+  expect(router.state.location.pathname).toBe("/hub/memory")
+  await click(testId("memory-collection-meta", work()))
+  expect(router.state.location.pathname).toBe("/hub/memory/work")
+})
+
 test("a new collection posts its draft with If-None-Match: *, and a refused field shows under it", async () => {
   const { sent } = await mount(<HubMemoryPage />, {
     write: () => Response.json({ error: TARGET_PROBLEM, kind: "invalid", field: "targets" }, { status: INVALID_STATUS }),

@@ -1,19 +1,25 @@
 import * as React from "react"
 import { cn } from "cn"
+import { HoverIntent, useHoverIntent } from "#web/hooks/use-hover"
 import { HoverCard as HoverCardPrimitive } from "radix-ui"
 
 function HoverCard({
+  open, defaultOpen, onOpenChange,
   ...props
 }: React.ComponentProps<typeof HoverCardPrimitive.Root>) {
-  return <HoverCardPrimitive.Root data-slot="hover-card" {...props} />
+  const hover = useHoverIntent({ open, defaultOpen, onOpenChange })
+  return <HoverIntent value={hover.intent}><HoverCardPrimitive.Root data-slot="hover-card" {...props} {...hover.root} /></HoverIntent>
 }
 
 function HoverCardTrigger({
   ...props
 }: React.ComponentProps<typeof HoverCardPrimitive.Trigger>) {
-  return (
-    <HoverCardPrimitive.Trigger data-slot="hover-card-trigger" {...props} />
-  )
+  const intent = React.useContext(HoverIntent)
+  return <HoverCardPrimitive.Trigger data-slot="hover-card-trigger" {...props}
+    onPointerEnter={event => { intent?.(event.pointerType !== "touch" && !event.buttons); props.onPointerEnter?.(event) }}
+    onPointerLeave={event => { intent?.(false); props.onPointerLeave?.(event) }}
+    onFocus={event => { intent?.(true); props.onFocus?.(event) }}
+    onBlur={event => { intent?.(false); props.onBlur?.(event) }} />
 }
 
 function HoverCardContent({

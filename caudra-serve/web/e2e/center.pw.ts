@@ -8,6 +8,7 @@ import { chooseTab, closeTabList, expectTabCount, openNewTab, openTabActions, ta
 import { startSession } from "./actions"
 
 const DRAG_STEPS = 8
+const SLOW_DRAG_MS = 1200
 const EDGE_INSET = 12
 const SIZE_TOLERANCE = 2
 const DRAFT = "// kept across a reload"
@@ -35,17 +36,24 @@ async function repository(name: string, files: string[]): Promise<string> {
   return root
 }
 
-async function dragToRightEdge(page: Page, tab: Locator, pane: Locator) {
+async function dragToRightEdge(page: Page, tab: Locator, pane: Locator, holdMs = 0) {
   const box = (await pane.boundingBox())!
   await tab.hover()
   await page.mouse.down()
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: DRAG_STEPS })
   await expect(page.getByTestId("pane-drop-target")).toBeVisible()
+  if (holdMs) {
+    const focus = await page.evaluateHandle(() => document.activeElement)
+    await page.waitForTimeout(holdMs)
+    await tab.dispatchEvent("contextmenu")
+    await expect(page.getByRole("menu")).toHaveCount(0)
+    expect(await page.evaluate((before) => document.activeElement === before, focus)).toBe(true)
+  }
   await page.mouse.move(box.x + box.width - EDGE_INSET, box.y + box.height / 2, { steps: DRAG_STEPS })
   await page.mouse.up()
 }
 
-test("a tab dragged to a pane's edge splits it, the split resizes and survives a reload, and the menu joins it back", async ({ page }, info) => {
+test("a slow tab drag splits a pane without opening its menu, the split resizes and survives a reload, and the menu joins it back", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "dragging tabs needs a fine pointer")
   const errors: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
@@ -57,7 +65,7 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(terminalTab).toHaveAttribute("aria-selected", "true")
   await expect(page.locator(".xterm-helper-textarea")).toBeFocused()
 
-  await dragToRightEdge(page, terminalTab, panes)
+  await dragToRightEdge(page, terminalTab, panes, SLOW_DRAG_MS)
   await expect(panes).toHaveCount(2)
   const first = page.getByRole("region", { name: "Pane 1", exact: true })
   const second = page.getByRole("region", { name: "Pane 2", exact: true })
@@ -88,6 +96,26 @@ test("a tab dragged to a pane's edge splits it, the split resizes and survives a
   await expect(terminalTab).toHaveCount(0)
   await expect(page.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
   expect(errors).toEqual([])
+})
+
+test("file actions wait for a sustained hover in the focused window", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a phone has no hover")
+  await signIn(page, await repository("center-hover", ["a.ts", "b.ts"]))
+  await page.goto(`${new URL(page.url()).pathname}?panel=files`)
+  const action = (name: string) => page.getByRole("button", { name: `Actions for ${name}`, exact: true })
+  const tip = page.getByRole("tooltip", { name: /Actions for/ })
+  await action("a.ts").hover()
+  await expect(tip).toHaveCount(0)
+  await expect(tip).toBeVisible()
+  await page.mouse.move(0, 0)
+  await expect(tip).toHaveCount(0)
+  await page.clock.install()
+  await action("b.ts").hover()
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")))
+  await page.clock.runFor(1000)
+  await expect(tip).toHaveCount(0)
+  await action("b.ts").click()
+  await expect(page.getByRole("menuitem", { name: "Rename…" })).toBeVisible()
 })
 
 test("files and diffs open as preview tabs that edits keep, split beside the chat, and stay through a reload and a session switch", async ({ page }, info) => {

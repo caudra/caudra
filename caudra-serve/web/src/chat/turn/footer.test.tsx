@@ -88,20 +88,20 @@ function mount(events: readonly ChatEvent[]): HTMLElement {
   return container
 }
 
-test("a finished turn says only how long it ran, on a button whose click opens who answered and the exact billed counts", async () => {
+test("the turn details action reveals duration, model and exact billed counts", async () => {
   const container = mount([...STARTED, USED, ENDED])
   const summary = container.querySelector<HTMLButtonElement>('[data-testid="turn-facts"]')!
 
   expect(summary.tagName).toBe("BUTTON")
-  expect(summary.getAttribute("aria-label")).toBe(`<0.1s · ${TURN_DETAILS}`)
+  expect(summary.getAttribute("aria-label")).toBe(`${TURN_DETAILS} · <0.1s`)
   expect(summary.getAttribute("aria-haspopup")).toBe("dialog")
   expect(summary.getAttribute("aria-expanded")).toBe("false")
-  expect(container.querySelector(".turn-facts")?.textContent).toBe("<0.1s")
+  expect(container.textContent).toBe("")
   await act(async () => summary.click())
   const details = document.querySelector('[data-testid="turn-facts-details"]')
 
   expect(summary.getAttribute("aria-expanded")).toBe("true")
-  expect(details?.querySelector("p")?.textContent).toBe(TURN_DETAILS)
+  expect(details?.querySelector("p")?.textContent).toBe(`${TURN_DETAILS} · <0.1s`)
   expect([...details!.querySelectorAll("dt, dd")].map((cell) => cell.textContent)).toEqual([
     TURN_LABELS.model, "test/model", TURN_LABELS.input, "12,400", TURN_LABELS.cacheRead, "9,000", TURN_LABELS.cacheWrite, "300", TURN_LABELS.output, "820", TURN_LABELS.cost, "$0.04",
   ])
@@ -133,15 +133,15 @@ test.each([
 
   const context = selectedContext()
 
-  expect(range.toString()).toContain(document.querySelector(".turn-facts")!.textContent!)
+  expect(range.intersectsNode(document.querySelector('[data-testid="turn-facts"]')!)).toBe(true)
   expect(context?.label).toBe(label)
   expect(context?.text).toContain(QUOTE)
 })
 
-test("the footer offers only Copy response once there is an answer", () => {
+test("the footer leaves copying to the message menu", () => {
   expect(footerOf([...STARTED, ENDED])).not.toContain(COPY_RESPONSE)
   const markup = footerOf([...STARTED, REPLIED, ENDED])
-  expect(markup).toContain(COPY_RESPONSE)
+  expect(markup).not.toContain(COPY_RESPONSE)
   expect(markup).not.toContain(COPY_PROMPT)
   expect(markup).not.toContain('aria-haspopup="menu"')
 })

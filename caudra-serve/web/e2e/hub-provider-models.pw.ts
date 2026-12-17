@@ -71,7 +71,6 @@ test("a model of a provider the hub lends a running node shows in the model sear
     await flow.getByTestId("new-session").click()
     await expect(page.getByTestId("prompt")).toBeVisible()
 
-    if (phone) await page.getByRole("button", { name: "Session settings", exact: true }).click()
     await page.getByRole("button", { name: "Model", exact: true }).click()
     const picker = page.getByRole("dialog", { name: "Choose a model" })
     await picker.getByRole("textbox", { name: "Search models" }).fill(model)

@@ -131,7 +131,7 @@ To reach the server from outside your networks without a VPN or an open port, us
 
 ## Devices
 
-`Devices` in the sidebar's `Settings` menu opens a [server page](/docs/serve/web-ui/#server-pages) listing signed-in browsers. The list updates on sign-in, sign-out, and expiry. The server keeps it in `serve/devices.json` in the [state directory](/docs/configuration/#directory-layout) across restarts. The file contains no usable sign-in tokens.
+`Settings` > `Manage` > `Devices` opens a [server page](/docs/serve/web-ui/#server-pages) listing signed-in browsers. The list updates on sign-in, sign-out, and expiry. The server keeps it in `serve/devices.json` in the [state directory](/docs/configuration/#directory-layout) across restarts. The file contains no usable sign-in tokens.
 
 | Each browser shows | Details |
 |---|---|
@@ -147,7 +147,7 @@ To reach the server from outside your networks without a VPN or an open port, us
 | `Sign out` in a browser's `⋯` menu | Signs that browser out |
 | `Sign out every device` in the `⋯` menu at the top of the page | Signs every browser out, including this one, and spends every sign-in link not yet opened. Use it when a link reached someone it should not have |
 
-The `caudra connect` page beside `Devices` shows the status, setup steps, and address of [Caudra Connect](/docs/connect/#set-up).
+Under `Manage`, `caudra connect` shows the status, setup steps, and address of [Caudra Connect](/docs/connect/#set-up).
 
 What a sign-out does:
 
@@ -170,14 +170,14 @@ When the server cannot write `serve/devices.json`:
 
 ## Webhooks
 
-`Webhooks` in the sidebar's `Settings` menu manages the tokens that let programs post [agent messages](/docs/messaging/) to the server, as [Webhooks and machine senders](/docs/messaging/programs/#webhooks-and-machine-senders) describes. A new token's secret shows once, in the dialog that creates it. `Inbox` in the same menu lists the messages that wait at the server and reviews held ones, as [The inbox in the web UI](/docs/messaging/web/#the-inbox-in-the-web-ui) describes.
+Open `Settings` > `Manage` > `Webhooks` to [manage tokens](/docs/messaging/programs/#webhooks-and-machine-senders) that let programs post [agent messages](/docs/messaging/) to the server. The dialog shows a new token's secret only once. Open `Settings` > `Inbox…` to see pending messages and [review held messages](/docs/messaging/web/#the-inbox-in-the-web-ui).
 
 ## Browser notifications
 
 A browser can show alerts from the server, even after you close the tab. To turn them on:
 
 1. Open the web UI over HTTPS, such as its [Caudra Connect](/docs/connect/) address, or on localhost.
-2. In `Settings`, select `Notifications`, then `Turn on browser notifications`.
+2. Open `Settings` > `Preferences` > `Notifications` and select `Turn on browser notifications`.
 3. Allow notifications when the browser asks. If you blocked them before, change the permission in the browser's settings for this site.
 
 | Alert | Selecting it opens |

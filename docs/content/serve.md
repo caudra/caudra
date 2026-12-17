@@ -277,7 +277,7 @@ A restart stops the server as [Stopping](#stopping) describes, prints `Caudra se
 |---|---|
 | `r` | The server's terminal, on Linux and macOS |
 | `caudra serve restart` | Any terminal |
-| `Restart server…` | The web UI's Settings menu or command palette. It asks first, then calls [`POST /api/restart`](/docs/serve/api/) |
+| `Restart server…` | In the web UI, under `Settings` > `Manage` or in the command palette. It asks first, then calls [`POST /api/restart`](/docs/serve/api/) |
 
 - The restart runs the binary at the path `caudra serve` started from, or the first `caudra` on `PATH` when you started it by name. A binary that you rebuilt or updated there takes over.
 - The new server takes the [terminals](/docs/serve/terminals/) back, and pages reconnect once it answers.

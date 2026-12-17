@@ -144,14 +144,19 @@ async function box(locator: Locator) {
 
 /** Where the clock stands: its end and its line. Its own text grows as time passes. */
 async function anchor(clock: Locator) {
-  const { x, y, width } = await box(clock)
+  const bounds = await clock.boundingBox()
+  if (!bounds) return null
+  const { x, y, width } = bounds
   return { end: x + width, y }
 }
 
 /** Asserts nothing the meter shows runs into the clock. */
 async function clearOfClock(meter: Locator, clock: Locator) {
-  const [shown, at] = await Promise.all([meter.evaluate((node) => Math.min(node.getBoundingClientRect().right, Math.max(...[...node.children].filter((child) => child.checkVisibility()).map((child) => child.getBoundingClientRect().right)))), box(clock)])
-  expect(shown).toBeLessThanOrEqual(at.x + SUBPIXEL)
+  const [edge, at] = await Promise.all([meter.evaluate(node => node.parentElement!.getBoundingClientRect().right), clock.boundingBox()])
+  const track = await box(meter.getByRole("progressbar"))
+  const bounds = await box(meter)
+  expect(track.x + track.width).toBeLessThanOrEqual(bounds.x + bounds.width + SUBPIXEL)
+  expect(bounds.x + bounds.width).toBeLessThanOrEqual((at?.x ?? edge) + SUBPIXEL)
 }
 
 test("a request's prefill shows in the strip with its cached share, its rate after a second sample, and is gone at the reply's first text and at Stop", async ({ page }, info) => {
@@ -170,12 +175,14 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   await page.clock.setFixedTime(startedAt)
   await main.nextRequest()
   await expect(strip.locator(".status-usage")).toBeVisible()
+  const compact = info.project.use.isMobile === true
+  await expect(clock).toBeVisible()
   const resting = { strip: await box(strip), clock: await anchor(clock) }
   await main.progress(CACHED)
   await expect(bar).toHaveAttribute("aria-valuenow", String(percentOf(CACHED, TOTAL)))
   await expect(bar).toHaveAttribute("aria-valuetext", prefillText({ processed: CACHED, total: TOTAL, cache: CACHED }))
   const caption = meter.getByText(PROCESSING_PROMPT, { exact: true })
-  await (info.project.use.isMobile === true ? expect(caption).toBeHidden() : expect(caption).toBeVisible())
+  await (compact ? expect(caption).toBeHidden() : expect(caption).toBeVisible())
   expect((await box(meter.getByTestId("prefill-cached"))).width).toBeGreaterThan(0)
   await expect(rate).toHaveCount(0)
   expect(await box(strip)).toEqual(resting.strip)
@@ -187,7 +194,8 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   await expect(bar).toHaveAttribute("aria-valuenow", String(percentOf(READ, TOTAL)))
   const label = rateLabel(((READ - CACHED) * MS_PER_SECOND) / SAMPLE_MS)
   await expect(rate).toHaveText(label)
-  await expect(meter.getByTestId("prefill-counts")).toBeVisible()
+  const counts = meter.getByTestId("prefill-counts")
+  await expect(counts).toBeVisible()
   expect((await box(meter.getByTestId("prefill-read"))).width).toBeGreaterThan(0)
   await clearOfClock(meter, clock)
   expect(await box(strip)).toEqual(resting.strip)
@@ -215,6 +223,8 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   const details = page.getByTestId("prefill-details")
   await expect(details).toContainText(PREFILL_FACTS.cached)
   await expect(details).toContainText(CACHED.toLocaleString())
+  await expect(details).toContainText(READ.toLocaleString())
+  await expect(details).toContainText(TOTAL.toLocaleString())
   await expect(details).toContainText(label)
   const [above, field, viewport] = [await box(details), await box(prompt), page.viewportSize()!]
   expect(above.y + above.height).toBeLessThanOrEqual((await box(bar)).y + SUBPIXEL)
