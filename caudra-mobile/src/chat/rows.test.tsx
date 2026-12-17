@@ -4,7 +4,7 @@ import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
 import { compileReview } from "@/chat/review"
-import { PROVENANCE_LABELS } from "@/chat/tools/model"
+import { PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
@@ -277,6 +277,8 @@ test.each<[string, RowScope, string | null]>([
 ])("a running command in %s rows opens its output beside its line", async (_rows, scope, lane) => {
   const shell: ToolItem = { ...DELEGATION, key: toolKey("call-shell"), id: "call-shell", call: { ...DELEGATION.call, title: "make", toolName: "shell", kind: "execute", rawInput: { command: "make" } } }
   const open = await renderRow(row("tool", shell.key), scope, shell)
+  const badge = within(screen.getByTestId("activity-icon")).getByTestId("activity-badge")
+  expect(within(badge).getByLabelText(STATE_LABELS.running)).toBeOnTheScreen()
   await fireEvent.press(screen.getByRole("button", { name: OPEN_OUTPUT }))
   expect(open).toHaveBeenCalledWith({ kind: "shell", shell: { callId: shell.id, lane } })
 })

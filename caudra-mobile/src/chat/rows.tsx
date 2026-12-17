@@ -1,6 +1,6 @@
 import type { LucideIcon } from "lucide-react-native"
 import { createContext, memo, useContext, useRef, useState } from "react"
-import { ActivityIndicator, Pressable, Text, View } from "react-native"
+import { Pressable, Text, View } from "react-native"
 
 import { ABOUT_FORM, aboutTask, askedFrom, NEW_THREAD } from "@/btw/words"
 import { brief } from "@/chat/budget"
@@ -34,7 +34,7 @@ import { ToolBody } from "~/chat/tools/body"
 import { DeferredBody } from "~/chat/tools/deferred"
 import { Delegated } from "~/chat/tools/delegated"
 import { BodyButton } from "~/chat/tools/kit"
-import { Fold, ToolLine } from "~/chat/tools/line"
+import { ActivityIcon, Fold, ToolLine } from "~/chat/tools/line"
 import { useOutputBox } from "~/chat/tools/output-box"
 import { Icon } from "~/ui/icon"
 import { icons, toolIcons } from "~/ui/icons"
@@ -76,10 +76,12 @@ const MessageText = memo(function MessageText({ id }: { id: string }) {
 
 function ReplyHeading({ id }: { id: string }) {
   const scope = useContext(RowScopeContext)
+  const live = useStreaming(id)
   const model = useTranscript((transcript) => messageOf(transcript.entities[id])?.model)
   if (!scope) return null
   return (
     <View className="flex-row items-center gap-2">
+      <ActivityIcon icon={icons.chats} running={live} />
       <Text accessibilityRole="header" className="text-sm font-semibold text-foreground">{scope.nested ? CHILD_NAME : AGENT_NAME}</Text>
       {model && <Text numberOfLines={1} ellipsizeMode="middle" className="shrink text-xs text-muted-foreground">{model}</Text>}
     </View>
@@ -142,7 +144,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
   const header = thoughtHeader(title, live)
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
-      {live ? <ActivityIndicator size="small" /> : <Icon icon={icons.thinking} size="sm" className="text-muted-foreground" />}
+      <ActivityIcon icon={icons.thinking} running={live} />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">
         {header}
       </Text>
@@ -216,7 +218,7 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   const single = ids.length === 1
   const line = (
     <View className="min-w-0 flex-1 flex-row items-center gap-2">
-      {summary.open > 0 && <ActivityIndicator size="small" />}
+      <ActivityIcon icon={icons.grouping} running={summary.open > 0} />
       <Text numberOfLines={2} className="min-w-0 flex-1 text-sm font-medium text-muted-foreground">
         {summary.text}
       </Text>

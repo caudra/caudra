@@ -12,8 +12,8 @@ import { MAX_NESTING, TOO_DEEP } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
 import type { ToolItem } from "@/chat/types"
 import { useApp } from "@/store"
-import { ToolLine } from "~/chat/tools/line"
-import { toolIcons } from "~/ui/icons"
+import { ActivityIcon, ToolLine } from "~/chat/tools/line"
+import { icons, toolIcons } from "~/ui/icons"
 
 const SHOWN_STEPS = 10
 const NESTED_DEPTH = 2
@@ -75,7 +75,10 @@ export function ChildSteps({ sessionId, childId, depth = 0 }: { sessionId: strin
       const item = shown.entities[key]
       if (item?.type === "tool") return <CallStep key={key} item={item} current={key === current} sessionId={sessionId} childId={childId} depth={depth} />
       const phase = phaseOf(shown, key, key === current)
-      return phase && <Text key={key} numberOfLines={1} className="text-sm text-muted-foreground">{phase.verb} {phase.target}</Text>
+      return phase && <View key={key} className="flex-row items-center gap-1.5">
+        <ActivityIcon icon={phase.kind === "thought" ? icons.thinking : phase.kind === "reply" ? icons.chats : icons.grouping} running={phase.now} />
+        <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-muted-foreground">{phase.verb} {phase.target}</Text>
+      </View>
     })}
   </View>
 }
