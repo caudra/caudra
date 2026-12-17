@@ -39,6 +39,8 @@ const MAX_SITES_PER_ROW: usize = 16;
 const OWNER_SEPARATOR: &str = "::";
 /// `Owner.name`, the member spelling of languages other than Rust.
 const MEMBER_SEPARATOR: char = '.';
+/// Files an external answer names before it counts the rest.
+const MAX_EXTERNAL_SAMPLE: usize = 3;
 
 /// A calibrated token estimate for a byte count.
 #[must_use]
@@ -296,11 +298,39 @@ impl SourceCodeGraph {
                 return Ok(owned);
             }
         }
+        if candidates.is_empty() {
+            let using = self.files_using(name);
+            if !using.is_empty() {
+                let sample: Vec<&str> = using.iter().take(MAX_EXTERNAL_SAMPLE).copied().collect();
+                return Err(SelectorRefusal::external(
+                    selector.to_owned(),
+                    using.len(),
+                    &sample,
+                    self.facts.definitions.len(),
+                ));
+            }
+        }
         Err(SelectorRefusal::new(
             selector.to_owned(),
             self.suggest(name, limits.max_suggestions),
             self.facts.definitions.len(),
         ))
+    }
+
+    /// Paths of the files that reference or mention `name`, sorted.
+    fn files_using(&self, name: &str) -> Vec<&str> {
+        let referencing = self
+            .facts
+            .references
+            .iter()
+            .filter(|reference| reference.name == name)
+            .filter_map(|reference| self.facts.file(reference.file));
+        let mentioning = self.facts.files.iter().filter(|file| file.mentions(name));
+        let paths: BTreeSet<&str> = referencing
+            .chain(mentioning)
+            .map(|file| file.path.as_str())
+            .collect();
+        paths.into_iter().collect()
     }
 
     /// Known names nearest `name` by edit distance, deduplicated and ordered.

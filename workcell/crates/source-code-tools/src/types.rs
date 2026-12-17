@@ -327,4 +327,33 @@ impl SelectorRefusal {
             symbols_known,
         }
     }
+
+    /// A name no definition carries but files of the tree use: an import or a call into code that
+    /// lives outside it.
+    #[must_use]
+    pub fn external(
+        selector: String,
+        using_files: usize,
+        sample: &[&str],
+        symbols_known: usize,
+    ) -> Self {
+        let more = using_files.saturating_sub(sample.len());
+        let listed = if more > 0 {
+            format!("{} and {more} more", sample.join(", "))
+        } else {
+            sample.join(", ")
+        };
+        let reason = format!(
+            "`{selector}` is external: no definition in the indexed tree carries the name, but \
+             {using_files} files use it ({listed}), so it is defined outside the tree (a \
+             dependency, the standard library, generated code) or bound locally"
+        );
+        Self {
+            refused: true,
+            selector,
+            reason,
+            did_you_mean: Vec::new(),
+            symbols_known,
+        }
+    }
 }

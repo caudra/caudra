@@ -388,6 +388,25 @@ async fn an_unknown_symbol_is_refused_with_candidates_not_answered_with_zero() {
 }
 
 #[tokio::test]
+async fn a_name_the_tree_uses_but_never_defines_is_answered_as_external() {
+    let directory = TempDir::new().expect("temp dir");
+    std::fs::write(
+        directory.path().join("lib.rs"),
+        "use serde::Serialize;\npub fn save() { serde_json::to_string(&1); }\n",
+    )
+    .expect("write");
+    let group = SourceCodeGraphToolGroup::new(directory.path(), None)
+        .await
+        .expect("group");
+    let refusal = refs(&group, refs_input("to_string", Direction::Callers, None))
+        .await
+        .expect_err("nothing in the tree defines to_string");
+    assert!(refusal.reason.contains("is external"), "{}", refusal.reason);
+    assert!(refusal.reason.contains("lib.rs"), "{}", refusal.reason);
+    assert!(refusal.did_you_mean.is_empty());
+}
+
+#[tokio::test]
 async fn a_symbol_that_exists_with_no_callers_is_a_zero_not_a_refusal() {
     // The distinction the refusal type exists to preserve.
     let (_directory, group) = group().await;
@@ -625,7 +644,7 @@ async fn a_limit_narrows_the_result_and_the_truncation_is_disclosed() {
     assert_eq!(output.references.len(), 2);
     assert!(output.truncated);
     assert_eq!(output.total, 3);
-    assert!(output.model_text().contains("[truncated: showing 2 of 3]"));
+    assert!(output.model_text().contains("[truncated: showing 2 of 3;"));
 }
 
 #[tokio::test]
