@@ -360,6 +360,7 @@ Prompts and replies render Markdown:
 
 - Code blocks show syntax colours, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it. `Wrap lines` also applies to shell output, editors and diffs. The browser remembers the setting.
 - A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out.
+- A shell command shows one statement to a line, and long `&&` chains and pipelines break after each operator. A `code` snippet is laid out the way Prettier lays out TypeScript. `Format code` on a command or snippet switches every one back to how the model wrote it, and the browser remembers the choice. Copying gives the text as written.
 - Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text.
 - [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
 - No renderer loads scripts or fonts from another server.

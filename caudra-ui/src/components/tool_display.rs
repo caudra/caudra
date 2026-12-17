@@ -9949,6 +9949,77 @@ mod tests {
         );
     }
 
+    const SHELL_LANGUAGE: &str = "bash";
+    const CHAINED_COMMAND: &str = "cd src && make && make install";
+    const LAID_OUT_COMMAND: [&str; 3] = ["cd src &&", "  make &&", "  make install"];
+
+    fn chained_shell_card(status: ToolStatus, drafting: bool) -> ToolLines {
+        let input = ToolInput::Code {
+            language: SHELL_LANGUAGE.into(),
+            code: CHAINED_COMMAND.into(),
+        };
+        let mut msg = bash_msg(CHAINED_COMMAND, status, Some(input), None);
+        msg.live_body = drafting.then(|| CHAINED_COMMAND.into());
+        build_tool_lines(&msg, status, &test_rctx(80), Some(Disclosure::default()))
+    }
+
+    /// The numbered rows of the card's body, past their numbers.
+    fn script_rows(tl: &ToolLines) -> Vec<String> {
+        tl.lines[1..]
+            .iter()
+            .filter_map(|line| {
+                let row = line_text(line);
+                let (number, code) = row.trim_start().split_once(' ')?;
+                number.parse::<usize>().ok().map(|_| code.to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_open_shell_card_lays_out_its_command_and_copies_it_as_written() {
+        let tl = chained_shell_card(ToolStatus::Success, false);
+
+        assert_eq!(script_rows(&tl), LAID_OUT_COMMAND);
+        assert!(
+            !line_text(&tl.lines[0]).contains(CHAINED_COMMAND),
+            "the body carries the command"
+        );
+        let source = tl.source.as_ref().expect("the card records its source");
+        assert!(source.text.contains(CHAINED_COMMAND), "{:?}", source.text);
+        assert!(
+            !source.text.contains(&LAID_OUT_COMMAND.join("\n")),
+            "{:?}",
+            source.text
+        );
+    }
+
+    #[test]
+    fn a_laid_out_command_is_highlighted_as_it_is_drawn() {
+        let tl = chained_shell_card(ToolStatus::Success, false);
+
+        let request = tl
+            .highlight
+            .iter()
+            .find(|request| request.region.role == CodeRole::Input)
+            .expect("the command asks to be highlighted");
+        let (input, output) = request.sources();
+        let painted = request.region.render(input, output);
+        assert_eq!(
+            painted.lines.iter().map(line_text).collect::<Vec<_>>(),
+            tl.lines[request.region.range.clone()]
+                .iter()
+                .map(line_text)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_command_still_being_written_shows_as_written() {
+        let tl = chained_shell_card(ToolStatus::InProgress, true);
+
+        assert_eq!(script_rows(&tl), [CHAINED_COMMAND]);
+    }
+
     const MCP_TITLE: &str = "Run code";
     const MCP_RESULT: &str = "42 issues";
     const MCP_COMPLETED: &str = "completed";

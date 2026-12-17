@@ -20,6 +20,7 @@ workspace = true
 ### BEGIN HAKARI SECTION
 [dependencies]
 aho-corasick = { version = "1" }
+allocator-api2 = { version = "0.2" }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 bit-set = { version = "0.11" }
@@ -65,6 +66,7 @@ icu_locale_core = { version = "2", default-features = false, features = ["alloc"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter", "utf8_iter"] }
 icu_properties = { version = "2", features = ["serde"] }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked", "deserialize_postcard_1", "sync"] }
+icu_segmenter = { version = "2", features = ["serde"] }
 idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["rayon", "serde"] }
@@ -83,10 +85,13 @@ num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
+oxc_data_structures = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56", features = ["branch_hints", "brands", "buffered_vec", "code_buffer", "fieldless_enum", "inline_string", "stack"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
-phf = { version = "0.13", features = ["macros"] }
-phf_shared = { version = "0.13", default-features = false, features = ["std"] }
+phf-582f2526e08bb6a0 = { package = "phf", version = "0.14", features = ["macros"] }
+phf-594e8ee84c453af0 = { package = "phf", version = "0.13", features = ["macros"] }
+phf_shared-582f2526e08bb6a0 = { package = "phf_shared", version = "0.14" }
+phf_shared-594e8ee84c453af0 = { package = "phf_shared", version = "0.13", default-features = false, features = ["std"] }
 pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
@@ -146,6 +151,7 @@ zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
 aho-corasick = { version = "1" }
+allocator-api2 = { version = "0.2" }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 bit-set = { version = "0.11" }
@@ -194,6 +200,7 @@ icu_locale_core = { version = "2", default-features = false, features = ["alloc"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter", "utf8_iter"] }
 icu_properties = { version = "2", features = ["serde"] }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked", "deserialize_postcard_1", "sync"] }
+icu_segmenter = { version = "2", features = ["serde"] }
 idna = { version = "1" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "webp"] }
 indexmap = { version = "2", features = ["rayon", "serde"] }
@@ -212,10 +219,13 @@ num-bigint = { version = "0.4" }
 num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
+oxc_data_structures = { git = "https://github.com/oxc-project/oxc", rev = "63228730a6f9ce14b871cd6cc2c70e90c5aa0c56", features = ["branch_hints", "brands", "buffered_vec", "code_buffer", "fieldless_enum", "inline_string", "stack"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
-phf = { version = "0.13", features = ["macros"] }
-phf_shared = { version = "0.13", default-features = false, features = ["std"] }
+phf-582f2526e08bb6a0 = { package = "phf", version = "0.14", features = ["macros"] }
+phf-594e8ee84c453af0 = { package = "phf", version = "0.13", features = ["macros"] }
+phf_shared-582f2526e08bb6a0 = { package = "phf_shared", version = "0.14" }
+phf_shared-594e8ee84c453af0 = { package = "phf_shared", version = "0.13", default-features = false, features = ["std"] }
 pic-scale = { version = "0.7", default-features = false, features = ["avx", "rdm", "sse"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "serde", "zerovec"] }
@@ -290,6 +300,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -308,6 +319,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
@@ -327,6 +339,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -345,6 +358,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
@@ -364,6 +378,7 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = { version = "1" }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
@@ -382,6 +397,7 @@ mio = { version = "1", features = ["net", "os-ext"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "pty", "stdio", "system", "termios", "time"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 toml_edit = { version = "0.25" }
@@ -400,6 +416,7 @@ objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -415,6 +432,7 @@ objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -430,6 +448,7 @@ objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -445,12 +464,14 @@ objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
@@ -460,6 +481,7 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "native-tokio", "ring", "rustls-platform-verifier", "tls12"] }
+simdutf8 = { version = "0.1", features = ["aarch64_neon", "public_imp"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }

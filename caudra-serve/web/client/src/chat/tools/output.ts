@@ -13,10 +13,16 @@ const RUNNING = { status: "running" } as const
 const KIB = 1024
 const MIB = KIB * KIB
 export const COMMAND_LANGUAGE = "shellscript"
+/** What a call's script names the shell, the shell tool's own `bash` among them. */
+const SHELL_LANGUAGES = new Set([COMMAND_LANGUAGE, "bash", "sh", "zsh"])
 /** The language a drafted script or result is written in, by tool. Anything else, an image prompt, is text. */
 export const SCRIPT_LANGUAGES: Readonly<Record<string, string>> = { python_execution: "python", structured_output: "json" }
 /** The language of text that is no code. */
 export const PLAIN = "text"
+
+export function isShellLanguage(language: string): boolean {
+  return SHELL_LANGUAGES.has(language.toLowerCase())
+}
 
 export function kindOf(output: ToolOutput): OutputKind {
   return Object.keys(output)[0] as OutputKind

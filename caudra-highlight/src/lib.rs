@@ -10,8 +10,10 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 use heredoc::Embedding;
+pub use shell_format::format_shell;
 
 mod heredoc;
+mod shell_format;
 
 const TOKEN_ALIASES: &[(&str, &str)] = &[("jsx", "js")];
 /// two-face's syntaxes with the bundled Rhai, TLA+, PlusCal, and TLC config

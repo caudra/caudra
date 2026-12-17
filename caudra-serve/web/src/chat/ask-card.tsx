@@ -11,6 +11,9 @@ import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { commandOf, inputDiff } from "@/chat/tools/model"
+import { toolEntry } from "@/chat/tools/registry"
+import { caudraMeta } from "@/acp/meta"
+import { useLaidOut } from "#web/chat/command-block"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -45,6 +48,15 @@ function RawInput({ input, open }: { input: unknown; open: boolean }) {
   )
 }
 
+function BoundedCommand({ command }: { command: string }) {
+  return <BoundedText text={command} className="max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap" />
+}
+
+/** A shell command to allow, laid out as the chat lays out the commands calls run. */
+function ShellCommand({ command }: { command: string }) {
+  return <BoundedCommand command={useLaidOut(command).text} />
+}
+
 /** The call to allow as the agent asked about it: what it runs or writes,
  * the scopes and cautions the agent sent, its whole input, and the options
  * by the agent's own names. One that stands in for a call too long to show
@@ -54,15 +66,14 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
   const options = shownOptions(ask)
   const command = commandOf(toolCall.rawInput)
   const diff = inputDiff(toolCall.rawInput)
+  const shell = toolEntry(null, caudraMeta(toolCall._meta).toolName).drafts === "command"
   return (
     <Card size="sm" className="attention-card" data-tone="approval" data-testid="permission-card">
       <CardHeader>
         <CardTitle>{brief(toolCall.title || UNTITLED_ASK)}</CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-2">
-        {command !== null && (
-          <BoundedText text={command} className="max-h-64 overflow-auto rounded-md bg-muted p-2 font-mono text-xs whitespace-pre-wrap" />
-        )}
+        {command !== null && (shell ? <ShellCommand command={command} /> : <BoundedCommand command={command} />)}
         {diff !== null && <Diff path={diff.path} oldText={diff.oldText} newText={diff.newText} />}
         {(toolCall.content ?? []).map((content, index) => (
           <ToolContent key={index} content={content} />

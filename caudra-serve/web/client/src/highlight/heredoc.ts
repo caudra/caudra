@@ -99,7 +99,7 @@ function opening(command: string, rest: string): Heredoc | null {
 
 /** The delimiter word with its quotes and escapes removed, which is the line
  * that ends the body. */
-function delimiterOf(rest: string) {
+export function delimiterOf(rest: string) {
   let delimiter = ""
   let quote: string | null = null
   for (const character of rest.replace(LEADING_BLANKS, "")) {

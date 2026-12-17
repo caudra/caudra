@@ -32,6 +32,7 @@ use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
     memory_card, peer_card, task_card,
 };
+use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::CodeOutput;
 use caudra_agent::tools::native::html_render;
 use caudra_agent::tools::timeout_annotation;
@@ -140,6 +141,8 @@ const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
+/// The script languages a card lays out for reading as shell commands.
+const SHELL_LANGUAGES: [&str; 4] = ["bash", "sh", "zsh", "shellscript"];
 /// One level under the heading a copied tool card opens with, so a batch's
 /// children read as its sections rather than as cards of their own.
 const CHILD_HEADING_LEVEL: &str = "###";
@@ -4233,6 +4236,7 @@ impl ScrollSpan {
 
 /// A card's script, numbered, from the top of the card. Drawn plain when
 /// `highlight` is off, with the region a highlight job repaints it through.
+/// A shell command is laid out for reading, and copies as written.
 ///
 /// A card that draws its script at all draws the whole of it. The script is
 /// the record of what ran, it cannot be reconstructed from the output, and it
@@ -4247,15 +4251,16 @@ fn push_script(
     highlights: &mut Vec<HighlightRegion>,
     trace: &mut SourceTrace,
 ) {
-    let code_lines: Vec<String> = code
-        .trim_end_matches('\n')
-        .lines()
-        .map(String::from)
-        .collect();
+    let laid_out = laid_out(language, code);
+    let code_lines = script_lines(laid_out.as_deref().unwrap_or(code));
     let total = code_lines.len();
     let hl = highlight.then(|| caudra_highlight::Highlighter::for_token(language));
     let script = render_code(hl, 1, &code_lines, total, total, limits.width);
-    trace.record(lines.len(), script.source.named(language));
+    let source = match laid_out {
+        Some(_) => as_written(script.source, code),
+        None => script.source,
+    };
+    trace.record(lines.len(), source.named(language));
     lines.extend(script.lines);
     if !highlight && !lines.is_empty() {
         highlights.push(HighlightRegion::new(
@@ -4264,6 +4269,47 @@ fn push_script(
             limits,
         ));
     }
+}
+
+/// `code` laid out for reading, when it is a shell command or a snippet that
+/// reads better so.
+pub(crate) fn laid_out(language: &str, code: &str) -> Option<String> {
+    if language == CODE_LANGUAGE {
+        return caudra_format::format_snippet(code);
+    }
+    SHELL_LANGUAGES
+        .iter()
+        .any(|shell| shell.eq_ignore_ascii_case(language))
+        .then(|| caudra_highlight::format_shell(code))
+        .flatten()
+}
+
+fn script_lines(code: &str) -> Vec<String> {
+    code.trim_end_matches('\n')
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// `source` with every code row standing for `written` whole, for code drawn
+/// laid out: its rows no longer line up with what was written, and a copy
+/// must give back the command as it ran.
+fn as_written(mut source: BodySource, written: &str) -> BodySource {
+    let text = script_lines(written).join("\n");
+    let whole = 0..text.len() as u32;
+    for row in source.rows.iter_mut().filter(|row| row.line.is_some()) {
+        row.line = Some(whole.clone());
+        for span in &mut row.spans {
+            if let SpanSource::Range(origin) = span {
+                *origin = Source::atomic(whole.clone());
+            }
+        }
+    }
+    for block in &mut source.code {
+        block.source = whole.clone();
+    }
+    source.text = text;
+    source
 }
 
 pub fn render_tool_content(
@@ -4822,7 +4868,6 @@ mod tests {
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
-    use caudra_agent::code::CODE_LANGUAGE;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -4895,6 +4940,27 @@ mod tests {
         diffs.request(LANDING_CARD, &requests);
         diffs.finish_next();
         diffs.landed();
+    }
+
+    const CRAMMED_SNIPPET: &str = "const n = await count({ open: true }); return n";
+    const LAID_OUT_SNIPPET: [&str; 2] = ["const n = await count({ open: true });", "return n;"];
+
+    #[test]
+    fn a_snippet_is_laid_out_and_copied_as_written() {
+        let input = ToolInput::Code {
+            language: CODE_LANGUAGE.into(),
+            code: CRAMMED_SNIPPET.into(),
+        };
+        let content = render_tool_content(Some(&input), None, false, RenderLimits::default());
+        let rows: Vec<_> = content.lines.iter().map(line_text).collect();
+        assert!(
+            rows.iter()
+                .zip(LAID_OUT_SNIPPET)
+                .all(|(row, line)| row.ends_with(line)),
+            "{rows:?}"
+        );
+        assert_eq!(rows.len(), LAID_OUT_SNIPPET.len(), "{rows:?}");
+        assert_eq!(content.source.unwrap().text, CRAMMED_SNIPPET);
     }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {

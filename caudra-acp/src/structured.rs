@@ -29,6 +29,7 @@ use tracing::warn;
 use workcell_output_filter::{incomplete_escape_start, strip_escape_sequences};
 
 use crate::errors::{internal, invalid_params};
+use crate::laid_out::{LAID_OUT, laid_out};
 use crate::notices::{LiveNotices, ReplayedNotice};
 use crate::outbound::Outbound;
 use crate::translate::{self, META_COMMISSION, META_NAMESPACE};
@@ -51,9 +52,10 @@ pub(crate) const TAIL_LINES: usize = 300;
 const TAIL_WINDOW_BYTES: usize = 2 * PAGE_BYTES;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 12] = [
+const STRUCTURED_FIELDS: [&str; 13] = [
     OUTPUT,
     CARD,
+    LAID_OUT,
     "preview",
     ANNOTATION,
     RESULT_TOKENS,
@@ -498,10 +500,10 @@ pub(crate) fn replay(
                 let Some((name, effect, title)) = calls.get(&id) else {
                     continue;
                 };
-                let Some(output) = outputs.get(&id) else {
+                let Some(stored) = outputs.get(&id) else {
                     continue;
                 };
-                let Ok((output, _)) = bounded_output(output) else {
+                let Ok((output, _)) = bounded_output(stored) else {
                     continue;
                 };
                 let record = records.get(&id);
@@ -515,6 +517,9 @@ pub(crate) fn replay(
                 };
                 let mut fields = json!({ OUTPUT: Value::Null, ANNOTATION: Value::Null, CARD: policy.hints(name, *effect, title, tense, false) });
                 fields[OUTPUT] = output;
+                if let Some(snippets) = laid_out(None, Some(stored)) {
+                    fields[LAID_OUT] = snippets;
+                }
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
@@ -1070,6 +1075,9 @@ impl Stream {
                         self.payload(&start.id, bounded_output(output), outbound),
                     );
                 }
+                if let Some(snippets) = laid_out(start.input.as_ref(), start.output.as_ref()) {
+                    fields.insert(LAID_OUT.into(), snippets);
+                }
                 fields.insert(ANNOTATION.into(), json!(start.annotation));
                 fields.insert(
                     CARD.into(),
@@ -1094,6 +1102,9 @@ impl Stream {
                     OUTPUT.into(),
                     self.payload(&done.id, bounded_output(&done.output), outbound),
                 );
+                if let Some(snippets) = laid_out(None, Some(&done.output)) {
+                    fields.insert(LAID_OUT.into(), snippets);
+                }
                 fields.insert(ANNOTATION.into(), json!(done.annotation));
                 fields.insert(STAGE.into(), Value::Null);
                 fields.insert(
