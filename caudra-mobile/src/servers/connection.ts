@@ -14,6 +14,8 @@ import { toBase64 } from "@/lib/base64"
 import { errorMessage } from "@/lib/error-message"
 import { frameScheduler } from "@/lib/frame"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
+import type { SessionGroup } from "@/projects/api"
+import { sessionsApi, type SessionPage } from "@/sessions/api"
 import type { Notifier } from "@/lib/notifier"
 import { randomId } from "@/lib/random-id"
 import type { SocketTarget } from "@/nodes/routing"
@@ -86,6 +88,7 @@ export interface ServerConnection {
   readonly nearbyHost: StoreApi<string | null>
   /** Signed, address-aware requests without opening sockets, held while the app is in the background. */
   request: Send
+  groupedSessions: (group: SessionGroup, cursor?: string) => Promise<SessionPage>
   /** Opens `sessionId`'s chat on `node`, as the web does when its address names the session. */
   show: (sessionId: string, node: NodeId) => void
   /** Leaves `sessionId`'s chat, unless another one showed since. */
@@ -680,6 +683,7 @@ export function createConnection(server: ServerRecord, { storage, notify, change
     route: chosenRoute,
     direct,
     nearbyHost,
+    groupedSessions: (group, cursor) => sessionsApi(serverFetch, storage, nodeOf(group)).grouped(group.sessions, cursor),
     request: async (path, init) => {
       const send = signedIn(serverFetch, storage)
       try {

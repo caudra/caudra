@@ -7,7 +7,6 @@ import { HEALTH, lastRunText, nextTriggerText } from "@/apps/text"
 import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { APP_ICON, AppSheet, RETRY } from "~/apps/app-sheet"
-import { useBottomInset } from "~/ui/bottom-inset"
 import { Button } from "~/ui/button"
 import { EmptyState } from "~/ui/empty-state"
 import { Icon } from "~/ui/icon"
@@ -61,7 +60,6 @@ function AppRow({ app, onPress }: { app: AppSummary; onPress: () => void }) {
 
 /** The apps the shown server runs, the least healthy first, searchable, each opening its details. */
 export function Apps() {
-  const bottomInset = useBottomInset()
   const { listing, error } = useAppsListing(useVisible())
   const refresh = useApp((state) => state.refreshApps)
   const [words, setWords] = useState("")
@@ -100,7 +98,7 @@ export function Apps() {
         renderItem={({ item }) => <AppRow app={item} onPress={() => setOpen(item.name)} />}
         ListEmptyComponent={empty || undefined}
         keyboardShouldPersistTaps="handled"
-        contentContainerStyle={bottomInset}
+        contentContainerClassName="pb-4"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}
       />
       {open !== null && <AppSheet name={open} onClose={() => setOpen(null)} />}

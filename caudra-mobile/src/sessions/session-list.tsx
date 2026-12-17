@@ -102,7 +102,7 @@ function SearchResults({ matches, indexing, error }: { matches: SessionMatch[] |
 /** The home's triage: what needs the user, what works, what finished since
  * anyone looked, and every session, searchable and grouped by project or
  * machine. Until the server lists its sessions, the ones the app saved of it. */
-export function SessionList({ connection }: { connection: Pick<ServerConnection, "reconnect"> }) {
+export function SessionList({ connection, initialFilter = null }: { connection: Pick<ServerConnection, "reconnect">; initialFilter?: TriageFilter | null }) {
   const store = useContext(StoreContext)
   const serverName = useServerName()
   const online = useApp((state) => state.connection === "online")
@@ -123,7 +123,7 @@ export function SessionList({ connection }: { connection: Pick<ServerConnection,
   const anyTerminal = useAnyRunningTerminal()
   const triaged = useTriage(useOrganized())
   const savedRows = useMemo(() => (saved === null ? null : shownOrder(organize(saved.listed, () => null))), [saved])
-  const [picked, setPicked] = useState<TriageFilter | null>(null)
+  const [picked, setPicked] = useState<TriageFilter | null>(initialFilter)
   const [grouping, setGrouping] = useState<Grouping>("none")
   const [words, setWords] = useState(search?.words ?? "")
   const [refreshing, setRefreshing] = useState(false)

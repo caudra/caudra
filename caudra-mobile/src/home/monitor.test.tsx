@@ -20,7 +20,7 @@ jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" })
 async function show(state: Partial<AppState>) {
   const store = quietStore()
   const reconnect = jest.fn(async () => undefined)
-  const onWorkspace = jest.fn<() => void>()
+  const onWorkspace = jest.fn<(filter: string) => void>()
   store.setState(state)
   await render(
     <StoreContext value={store}>
@@ -78,7 +78,7 @@ test("a long queue leaves room for Resume and Show all opens Workspace", async (
   expect(screen.queryByTestId("session-d")).toBeNull()
   expect(screen.getByTestId("session-reply")).toBeOnTheScreen()
   await fireEvent.press(screen.getByText("Show all"))
-  expect(onWorkspace).toHaveBeenCalledTimes(1)
+  expect(onWorkspace).toHaveBeenCalledWith("finished")
 })
 
 test("a cold start keeps saved sessions available until the live list replaces them", async () => {

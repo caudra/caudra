@@ -1,9 +1,10 @@
-import { useCallback, useState } from "react"
+import { Activity, useCallback, useState } from "react"
 import { BackHandler, Pressable, Text, View } from "react-native"
 import { Redirect, router, Stack, useFocusEffect } from "expo-router"
 import { useStore } from "zustand"
 import { useSafeAreaInsets } from "react-native-safe-area-context"
 
+import type { TriageFilter } from "@/sessions/triage"
 import { useLastScreen } from "~/navigation/remember-screen"
 import { INBOX_ROUTE, NEW_SESSION_ROUTE, PAIR_ROUTE, SETTINGS_ROUTE } from "~/navigation/routes"
 import { ConnectionNote } from "~/servers/connection-note"
@@ -35,6 +36,7 @@ export default function Home() {
   const shown = useStore(registry.state, (state) => state.servers.find((server) => server.id === active?.id))
   const [choosingTerminal, setChoosingTerminal] = useState(false)
   const [page, setPage] = useState<Destination>("home")
+  const [target, setTarget] = useState<{ server: string; filter: TriageFilter; key: number }>()
   const { bottom } = useSafeAreaInsets()
   useFocusEffect(useCallback(() => {
     if (page === "home") return
@@ -61,9 +63,14 @@ export default function Home() {
       />
       <ConnectionNote connection={active} kind={shown?.addresses.find((address) => address.url === shown.lastWorking)?.kind} />
       <View className="flex-1" key={active.id}>
-        {page === "home" && <Monitor connection={active} onWorkspace={() => setPage("workspace")} />}
-        {page === "workspace" && <Workspace connection={active} />}
-        {page === "apps" && <Apps />}
+        {page === "home" && <Monitor connection={active} onWorkspace={filter => {
+          setTarget(previous => ({ server: active.id, filter, key: (previous?.key ?? 0) + 1 }))
+          setPage("workspace")
+        }} />}
+        <Activity mode={page === "workspace" ? "visible" : "hidden"}>
+          <Workspace key={target?.key} connection={active} initialFilter={target?.server === active.id ? target.filter : undefined} />
+        </Activity>
+        <Activity mode={page === "apps" ? "visible" : "hidden"}><Apps /></Activity>
       </View>
       <View className="flex-row border-t border-border bg-background px-2 pt-1" style={{ paddingBottom: bottom }} accessibilityRole="tablist">
         {DESTINATIONS.map(({ key, label, icon }) => {

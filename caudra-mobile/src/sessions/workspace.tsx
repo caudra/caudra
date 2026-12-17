@@ -1,18 +1,21 @@
-import { useEffect, useState } from "react"
-import { ActivityIndicator, Pressable, SectionList, Text, TextInput, View } from "react-native"
+import { useEffect, useRef, useState } from "react"
+import { ActivityIndicator, FlatList, Pressable, SectionList, Text, TextInput, View } from "react-native"
 import { router } from "expo-router"
 import { useShallow } from "zustand/react/shallow"
 
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import type { Project, ProjectSession } from "@/projects/api"
+import type { SessionPage } from "@/sessions/api"
+import type { TriageFilter } from "@/sessions/triage"
+import { projectGroup, worktreeGroup, type Project, type SessionGroup } from "@/projects/api"
 import { remoteMachines, useApp } from "@/store"
-import { chatHref, NEW_SESSION_ROUTE } from "~/navigation/routes"
+import { NEW_SESSION_ROUTE } from "~/navigation/routes"
 import type { ServerConnection } from "~/servers/connection"
 import { useServerName } from "~/servers/use-server-name"
 import { Icon } from "~/ui/icon"
 import { icons } from "~/ui/icons"
 import { IconButton } from "~/ui/icon-button"
 import { SessionList } from "~/sessions/session-list"
+import { SessionRow } from "~/sessions/session-row"
 
 type Scope = { node: NodeId; projectId: string; checkout?: string }
 type Machine = { id: NodeId; label: string; projects?: Project[] | null }
@@ -56,7 +59,48 @@ function Projects({ machines, pick }: { machines: Machine[]; pick: (scope?: Scop
   </>
 }
 
-export function Workspace({ connection }: { connection: Pick<ServerConnection, "reconnect"> }) {
+type WorkspaceConnection = Pick<ServerConnection, "reconnect" | "groupedSessions">
+
+function ScopedSessions({ group, connection }: { group: SessionGroup; connection: WorkspaceConnection }) {
+  const online = useApp(state => state.connection === "online")
+  const listed = useApp(state => state.listed)
+  const [page, setPage] = useState<SessionPage>()
+  const [error, setError] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const generation = useRef(0)
+  async function load(cursor?: string) {
+    if (!online) return
+    const request = ++generation.current
+    setError(false)
+    setLoading(true)
+    try {
+      const next = await connection.groupedSessions(group, cursor)
+      if (generation.current !== request) return
+      setPage(previous => {
+        if (!cursor || !previous) return next
+        const sessions = new Map(previous.sessions.map(row => [row.id, row]))
+        for (const row of next.sessions) sessions.set(row.id, row)
+        return { ...next, sessions: [...sessions.values()] }
+      })
+    } catch {
+      if (generation.current === request) setError(true)
+    } finally {
+      if (generation.current === request) setLoading(false)
+    }
+  }
+  useEffect(() => {
+    void load()
+    return () => { generation.current++ }
+  }, [online, listed, group.sessions])
+  return <FlatList testID="sessions" data={page?.sessions ?? []} keyExtractor={row => row.id}
+    renderItem={({ item }) => <SessionRow session={item} />}
+    refreshing={loading && !page?.nextCursor} onRefresh={() => void load()}
+    onEndReached={() => { if (!loading && !error && page?.nextCursor) void load(page.nextCursor) }}
+    ListEmptyComponent={!online || (!loading && !error && page) ? <Text className="p-4 text-muted-foreground">{online ? "No sessions here" : "Connect to load sessions"}</Text> : undefined}
+    ListFooterComponent={error ? <Pressable accessibilityRole="button" className="p-4" onPress={() => void load(page?.nextCursor ?? undefined)}><Text className="text-destructive">Could not load sessions · Retry</Text></Pressable> : loading && page?.nextCursor ? <ActivityIndicator /> : undefined} />
+}
+
+export function Workspace({ connection, initialFilter }: { connection: WorkspaceConnection; initialFilter?: TriageFilter }) {
   const [projects, showProjects] = useState(false)
   const [scope, setScope] = useState<Scope>()
   const serverName = useServerName()
@@ -68,14 +112,15 @@ export function Workspace({ connection }: { connection: Pick<ServerConnection, "
   const refreshNodes = useApp(state => state.refreshNodes)
   const refreshProjects = useApp(state => state.refreshProjects)
   useEffect(() => {
-    if (online && projects) void refreshNodes().then(() => refreshProjects())
-  }, [online, projects, refreshNodes, refreshProjects])
+    if (online && (projects || scope)) void refreshNodes().then(() => refreshProjects())
+  }, [online, projects, scope, refreshNodes, refreshProjects])
   const machines: Machine[] = [{ id: SELF_NODE, label: serverName, projects: local }, ...nodes.map(node => ({ ...node, projects: remote[node.id] }))]
   const machine = machines.find(item => item.id === scope?.node)
   const project = machine?.projects?.find(item => item.id === scope?.projectId)
   const checkout = project?.worktrees?.find(tree => tree.id === scope?.checkout)
   const pick = (next?: Scope) => { setScope(next); showProjects(false) }
-  const sessions: ProjectSession[] = checkout ? checkout.sessions : scope?.checkout || !project ? [] : [...project.sessions, ...(project.worktrees ?? []).flatMap(tree => tree.sessions)]
+  const group = !scope || !project ? null : checkout ? worktreeGroup({ ...checkout, node: scope.node })
+    : scope.checkout ? null : projectGroup({ ...project, node: scope.node })
   return <View className="flex-1">
     <View accessibilityRole="tablist" className="mx-4 my-3 flex-row rounded-2xl bg-muted p-1">
       {VIEWS.map(label => {
@@ -87,7 +132,7 @@ export function Workspace({ connection }: { connection: Pick<ServerConnection, "
       })}
     </View>
     {projects && error && <Pressable onPress={() => void refreshProjects()} accessibilityRole="button" className="p-4"><Text className="text-destructive">{error} · Retry</Text></Pressable>}
-    {projects ? online && !local && !error ? <ActivityIndicator /> : <Projects machines={machines} pick={pick} /> : !scope ? <SessionList connection={connection} /> : <>
+    {projects ? online && !local && !error ? <ActivityIndicator /> : <Projects machines={machines} pick={pick} /> : !scope ? <SessionList connection={connection} initialFilter={initialFilter} /> : <>
       <View className="mx-4 flex-row items-center gap-2 border-b border-border pb-2">
         <Pressable accessibilityRole="button" className="min-h-12 flex-1 justify-center" onPress={() => showProjects(true)}>
           <Text className="text-xs text-muted-foreground">{machine?.label}</Text>
@@ -96,11 +141,7 @@ export function Workspace({ connection }: { connection: Pick<ServerConnection, "
         {project && (!scope.checkout || checkout) && online && <IconButton icon={icons.newSession} label="New session here" onPress={() => router.push({ pathname: NEW_SESSION_ROUTE, params: scope })} />}
         <IconButton icon={icons.deny} label="All projects" onPress={() => pick()} />
       </View>
-      <SectionList sections={[{ data: [...sessions].sort((a, b) => b.updated_at - a.updated_at) }]} testID="sessions" keyExtractor={row => row.id}
-        ListEmptyComponent={<Text className="p-4 text-muted-foreground">No sessions here</Text>}
-        renderItem={({ item }) => <Pressable accessibilityRole="button" onPress={() => router.push(chatHref(scope.node, item.id))} className="gap-1 px-4 py-3 active:bg-muted">
-          <Text className="text-base text-foreground" numberOfLines={2}>{item.title || item.id}</Text><Text className="text-xs text-muted-foreground" numberOfLines={1} ellipsizeMode="head">{item.cwd}</Text>
-        </Pressable>} />
+      {group && <ScopedSessions key={group.sessions} group={group} connection={connection} />}
     </>}
   </View>
 }
