@@ -888,12 +888,13 @@ const NESTING: Project = {
 const rowOf = (container: HTMLElement, root: string) => container.querySelector(`${WORKTREE_ROW} button[title="${root}"]`)!.closest("li")!
 /** Each row of `list` and the rows under it, by branch. */
 const nested = (list: Element | null): unknown[] =>
-  [...(list?.children ?? [])].map((row) => [row.querySelector("button")!.textContent, nested(row.querySelector(`:scope > ${UNDER}`))])
+  [...(list?.children ?? [])].map((row) => [row.querySelector('[data-sidebar="menu-sub-button"]')!.textContent, nested(row.querySelector(`:scope > ${UNDER}`))])
 
 test("a worktree a session added sits under the linked worktree the session works in, or at the top from the main checkout, and names the session", async () => {
   const { container } = await shown([NESTING])
 
   expect(nested(container.querySelector('[data-testid="worktrees"]'))).toEqual([
+    ["main", []],
     [BRANCH, [[NESTED_BRANCH, []]]],
     [FROM_MAIN_BRANCH, []],
   ])
@@ -902,6 +903,27 @@ test("a worktree a session added sits under the linked worktree the session work
     `${MADE_BY} ${MAKER_TITLE}`,
     `${MADE_BY} ${MAKER_TITLE}`,
   ])
+})
+
+test("folding either ancestor and reselecting a worktree keep its chat, list and layout intact", async () => {
+  const router = routerAt(HOME)
+  const { store, container } = await shown([NESTING], undefined, router)
+  const target = `${WORKTREE_ROW} button[title="${NESTED}"]`
+  click(container, target)
+  act(() => store.getState().placeChat(chatTab(OPEN_SESSION, SELF_NODE), "retarget"))
+  await act(() => router.navigate({ to: "/sessions/$sessionId", params: { sessionId: OPEN_SESSION } }))
+  const before = store.getState().center
+  const pickProject = mock(store.getState().pickProject)
+  act(() => store.setState({ pickProject }))
+  click(container, target)
+  click(container, FOLD)
+  expect(rowOf(container, LINKED).querySelector('[aria-current="location"]')).not.toBeNull()
+  click(container, '[data-testid="fold-project"]')
+  expect(container.querySelector(PROJECT_ROW)?.getAttribute("aria-current")).toBe("location")
+  await settle()
+  expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
+  expect(store.getState().center).toBe(before)
+  expect(pickProject).not.toHaveBeenCalled()
 })
 
 test("a worktree's maker chip says what the session does now and opens it", async () => {

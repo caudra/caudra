@@ -479,11 +479,10 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
 
   const openBoardFromSidebar = async () => {
     if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
-    await page.getByTestId("scope").filter({ visible: true }).click()
-    const project = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
+    const project = page.getByTestId("scope-projects").getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
     await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
     await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
-    await expect(page.getByTestId("scope-projects")).toBeHidden()
+    await expect(page.getByTestId("scope-projects")).toBeVisible({ visible: !phone })
   }
   const repository = page.getByRole("button", { name: /^Repository: / }).filter({ visible: true })
   const switchTo = async (name: string) => {

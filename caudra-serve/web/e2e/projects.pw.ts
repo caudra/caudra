@@ -58,8 +58,7 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
   await expect(editor).toBeVisible()
 
-  await page.getByTestId("scope").filter({ visible: true }).click()
-  const row = page.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
+  const row = page.getByTestId("scope-projects").getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
   const worktree = row.getByTestId("worktree").filter({ hasText: BRANCH })
   await expect(worktree).toBeVisible()
   await worktree.getByRole("button").first().click({ button: "right" })
@@ -69,7 +68,6 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await row.getByTestId("refusal-blockers").getByRole("button", { name: CHANGED, exact: true }).click()
   await expect(page.getByRole("tab", { name: new RegExp(CHANGED), selected: true })).toBeVisible()
 
-  await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
@@ -79,7 +77,6 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await expect(dialog).toHaveCount(0)
   await expect(page.locator('[data-testid="terminal-tab"][aria-selected="true"]')).toBeVisible()
 
-  await page.getByTestId("scope").filter({ visible: true }).click()
   await row.hover()
   await row.getByTestId("project-actions").click()
   await page.getByTestId("remove-project").click()
@@ -93,7 +90,6 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await expect(page).toHaveURL((url) => url.pathname === "/")
   await expect(editor).toHaveCount(0)
   await expect(page.locator(".xterm")).toHaveCount(0)
-  await page.keyboard.press("Escape")
   await page.getByText("Archived", { exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)).toBeVisible()
   expect(errors).toEqual([])
@@ -111,8 +107,7 @@ test("the folder browser adds the folder it shows as a project and picks it, and
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await page.getByTestId("scope").filter({ visible: true }).click()
-  await page.getByTestId("add-project").first().click()
+  await page.getByTestId("scope-projects").getByTestId("add-project").first().click()
   const picker = page.getByTestId("folder-picker")
   const path = picker.getByTestId("folder-path")
   await path.fill(parent)
@@ -142,8 +137,7 @@ test("the folder browser creates a typed path or a new folder, makes it a reposi
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await page.getByTestId("scope").filter({ visible: true }).click()
-  await page.getByTestId("add-project").first().click()
+  await page.getByTestId("scope-projects").getByTestId("add-project").first().click()
   const picker = page.getByTestId("folder-picker")
   const path = picker.getByTestId("folder-path")
   const typed = join(parent, NESTED, INNER)

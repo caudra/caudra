@@ -33,7 +33,7 @@ export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
 export const MESSAGING_ON_NODE = "Show in Messaging"
 const SECTION_LINK =
-  "flex min-h-9 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+  "flex min-h-9 shrink-0 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
 const McpServersPage = lazy(() => import("#web/mcp-servers/servers-page").then((module) => ({ default: module.McpServersPage })))
 const EnvPage = lazy(() => import("#web/env/node-env-page").then((module) => ({ default: module.NodeEnvPage })))
@@ -155,8 +155,9 @@ function NodePicker({ current, section }: { current: NodeId; section: NodeSectio
   }
   return (
     <Select value={current} onValueChange={pick}>
-      <SelectTrigger aria-label={NODE_PICKER} size="sm" className="min-w-40 pointer-coarse:min-h-11" data-testid="node-picker">
-        <SelectValue />
+      <SelectTrigger aria-label={NODE_PICKER} size="sm" className="min-w-0 max-w-full pointer-coarse:min-h-11" data-testid="node-picker">
+        <span className="text-muted-foreground">{current === SELF_NODE ? "Server node" : "Remote node"}</span>
+        <SelectValue className="min-w-0 truncate" />
       </SelectTrigger>
       <SelectContent>
         <SelectItem value={SELF_NODE}>{hub}</SelectItem>
@@ -173,9 +174,12 @@ function NodePicker({ current, section }: { current: NodeId; section: NodeSectio
 /** A machine's pages: its name, a picker of the others, and a tab for each section over `children`, the section's route by default. */
 export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
   const { id, node } = useRoutedNode()
-  const hub = useApp(hubName)
   const listed = useApp((state) => state.nodeListing?.kind === "listed")
   const section = useNodeSection()
+  const nav = useRef<HTMLElement>(null)
+  useEffect(() => {
+    nav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [section, node?.id])
   useListedNodes()
   const operations = useNodeOperations(id)
   const shownSections = NODE_SECTIONS.filter((shown) => {
@@ -194,8 +198,11 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
       data-testid="node-header"
       header={
         <>
-          <PageHeader title={id === SELF_NODE || node === undefined ? hub : node.label} topic={SECTION_HELP[section]} actions={<NodePicker current={id} section={section} />} />
-          <nav aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
+          <PageHeader title={NODE_SECTION_LABELS[section]} topic={SECTION_HELP[section]} actions={<>
+            {node?.kind === "remote" && !node.online && <span className="text-sm text-muted-foreground">Offline</span>}
+            <NodePicker current={id} section={section} />
+          </>} />
+          <nav ref={nav} aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
             {shownSections.map((shown) => (
               <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
                 {NODE_SECTION_LABELS[shown]}

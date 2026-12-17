@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { hideSidebarSheet, openSettings } from "./settings"
+import { hideSidebarSheet, openManage } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { appAction } from "./menus"
 import { addedToast, addToSession, startSession } from "./actions"
@@ -62,7 +62,7 @@ test("connects GitLab, reviews and merges !7, and finds repository issue #3", as
   test.setTimeout(120_000)
   const { runtime, root } = await fixture()
   const session = await signIn(page, runtime, root)
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitLab", exact: true }) })

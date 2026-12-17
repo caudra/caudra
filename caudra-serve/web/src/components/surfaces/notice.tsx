@@ -16,10 +16,10 @@ export type NoticeTone = keyof typeof NOTICE_TONES
 export function Notice({ tone, action, children, ...props }: { tone: NoticeTone; action?: ReactNode; children: ReactNode } & ComponentProps<"div">) {
   const { icon: Icon, box, text } = NOTICE_TONES[tone]
   return (
-    <div className={cn("flex gap-2 rounded-lg border px-2.5 py-2 text-xs animate-in fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none", action && "flex-wrap gap-y-1.5", box, text)}>
+    <div className={cn("flex min-w-0 gap-2 rounded-lg border px-2.5 py-2 text-xs", action && "flex-wrap gap-y-1.5", box, text)}>
       <Icon aria-hidden className="mt-px size-3.5 shrink-0" />
       <div className={cn("flex min-w-0 flex-1 flex-col gap-1 break-words", action && "basis-40")} {...props}>{children}</div>
-      {action && <div className="ml-auto flex shrink-0 items-center gap-1 self-center">{action}</div>}
+      {action && <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1 self-center">{action}</div>}
     </div>
   )
 }

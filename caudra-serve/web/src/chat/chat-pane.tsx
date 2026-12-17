@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react"
+import { createPortal } from "react-dom"
 
 import type { EditRequest } from "@/acp/changes"
 import { TurnChanges } from "#web/changes/turn-changes"
@@ -33,7 +34,7 @@ import { closedNotice, REOPEN } from "@/headless/composer"
 import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
-import { ActivityRow, OpenHooks } from "#web/status/activity-chips"
+import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
 import {
   chatConnectionOf,
@@ -230,6 +231,8 @@ function Session({ session }: { session: ChatSession }) {
   // a frame after, while their visibility transitions back.
   const covered = side && mode === "inplace"
   const todoPanel = useId()
+  const [statusSlot, setStatusSlot] = useState<HTMLDivElement | null>(null)
+  const [queueSlot, setQueueSlot] = useState<HTMLSpanElement | null>(null)
   const todos = child === null ? todosOf(session, null) : NO_TODOS
   const seat = (
     <fieldset disabled={!writable} className="contents">
@@ -277,11 +280,14 @@ function Session({ session }: { session: ChatSession }) {
               {!seatInChild && seat}
               <HeldPrompts sessionId={session.id} />
             </div>
-            <OpenHooks value={openHooks}>
-              <ActivityRow sessionId={session.id} />
-            </OpenHooks>
-            <StatusStrip session={session} todoPanel={todoPanel} todos={todos} actions={covered ? undefined : actions} />
-            <Composer session={fields} ready={ready} />
+            <Composer session={fields} ready={ready} statusRef={setStatusSlot} queueSummaryIn={queueSlot} />
+            {statusSlot &&
+              createPortal(
+                <OpenHooks value={openHooks}>
+                  <StatusStrip session={session} todoPanel={todoPanel} todos={todos} queueRef={setQueueSlot} actions={covered ? undefined : actions} />
+                </OpenHooks>,
+                statusSlot
+              )}
           </div>
           {mode !== "sheet" && childView}
         </div>

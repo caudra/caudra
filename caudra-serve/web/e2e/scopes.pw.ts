@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
 import { startSession } from "./actions"
+import { expectTabCount } from "./tabs"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
@@ -36,7 +37,7 @@ async function chat(page: Page, prompt: string) {
 }
 
 test("each project keeps its own tabs, and a session found elsewhere switches to its project", async ({ page }, info) => {
-  test.skip(info.project.name !== "desktop", "the scope picker and tabs work the same on a phone")
+  test.skip(info.project.name !== "desktop", "this journey uses the desktop sidebar and tabs")
   test.setTimeout(150_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const [first, second] = ["scope-a", "scope-b"].map((name) => `${name}-${info.project.name}`)
@@ -55,18 +56,22 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   expect(await startSession(page, join(runtime.project, first!))).not.toBe(found)
   await chat(page, SMOKE_PROMPT)
 
+  const tree = page.getByTestId("scope-projects")
+  const project = (name: string) => tree.getByTestId("project").filter({ hasText: name })
   const pick = async (name: string) => {
-    await page.getByTestId("scope").filter({ visible: true }).click()
-    await page.getByTestId("project").filter({ hasText: name }).click()
-    await expect(page.getByTestId("scope-projects")).not.toBeVisible()
+    await project(name).click()
+    await expect(project(name)).toHaveAttribute("aria-current", "true")
     await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(name)
   }
   const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
 
   await pick(first!)
-  await expect(page).toHaveURL((url) => url.pathname === "/")
+  await page.getByTestId("scope-overview").click()
+  await expect(page.getByTestId("home-tab").filter({ visible: true })).toHaveAttribute("aria-selected", "true")
   await page.goto("/?panel=files")
   await page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: FILE, exact: true }).click()
+  await expect(editor).toBeVisible()
+  await pick(first!)
   await expect(editor).toBeVisible()
   await pick(second!)
   await expect(editor).toHaveCount(0)
@@ -81,5 +86,13 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   await expect(page).toHaveURL((url) => url.pathname === found)
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toContainText(second!)
   await expect(editor).toHaveCount(0)
+  const item = tree.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: second! }) })
+  await item.getByTestId("main-checkout").getByRole("button").click()
+  await item.getByTestId("fold-project").click()
+  await expect(project(second!)).toHaveAttribute("aria-current", "location")
+  await expect(page.getByTestId("scope-new-chat")).toBeVisible()
+  await page.getByTestId("scope-graph").click()
+  await page.getByTestId("scope-graph").click()
+  await expectTabCount(page, scope => scope.getByTestId("graph-tab"), 1)
   expect(errors).toEqual([])
 })

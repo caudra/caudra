@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { chatAction } from "./menus"
-import { openSettings } from "./settings"
+import { openManage } from "./settings"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { startSession } from "./actions"
 
@@ -104,8 +104,8 @@ test("the session controls keep their title and close button on screen while the
 test("the devices page keeps its way back and the server pages' navigation on screen while its list scrolls", async ({ page }, info) => {
   const { runtime, root } = await fixture(`sticky-devices-${info.project.name}`)
   await signIn(page, runtime, root)
-  await openSettings(page)
-  await page.getByRole("menuitem", { name: /^Devices/ }).click()
+  await openManage(page)
+  await page.getByTestId("open-devices").click()
   const body = page.getByRole("main")
   await expect(body.getByTestId("pair-device")).toBeVisible()
   await shorten(page)
@@ -116,21 +116,14 @@ test("the devices page keeps its way back and the server pages' navigation on sc
   ])
 })
 
-test("the project picker and the dialog that removes a project keep their chrome on screen while they scroll", async ({ page }, info) => {
-  test.skip(info.project.name !== "desktop", "the picker and the dialog are the same on a phone")
+test("the inline tree opens a project removal dialog that keeps its actions visible while scrolling", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "this test uses hover")
   const name = `sticky-project-${info.project.name}`
   const { runtime, root } = await fixture(name)
   await signIn(page, runtime, root)
   await shorten(page)
-  await page.getByTestId("scope").filter({ visible: true }).click()
   const picker = page.getByTestId("scope-projects")
-  const pickerBody = picker.locator(BODY)
-  await pad(pickerBody)
-  await expectPinned(pickerBody, [
-    picker.locator("[data-slot='popover-header']"),
-    picker.getByRole("button", { name: "Close", exact: true }),
-  ])
-  await pickerBody.evaluate((element) => element.scrollTo(0, 0))
+  await expect(picker).toBeVisible()
   const row = picker.getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: name }) })
   await row.hover()
   await row.getByTestId("project-actions").click()

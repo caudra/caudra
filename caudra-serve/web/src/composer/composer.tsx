@@ -8,7 +8,8 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent
+  type KeyboardEvent,
+  type Ref
 } from "react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
@@ -57,7 +58,7 @@ import { Highlights, useChipField, withChips } from "#web/composer/chip-field"
 import { composing } from "#web/composer/paste-field"
 import { PlanChoiceDialog } from "#web/composer/plan-choice"
 import { QueueTray, type TrayHandle } from "#web/composer/queue-tray"
-import { SendButton, SendHints } from "#web/composer/send-button"
+import { SendButton } from "#web/composer/send-button"
 import { SEND_DELIVERY, sendActionOf, type SendAction } from "@/composer/send-keys"
 import { Pickers } from "#web/composer/pickers"
 import { pendingMode, pendingModeText } from "@/controls/model"
@@ -114,7 +115,17 @@ async function readAttachments(files: File[], pdf: boolean): Promise<Attachment[
   return attachments
 }
 
-export const Composer = memo(function Composer({ session, ready }: { session: SessionFields; ready: boolean }) {
+export const Composer = memo(function Composer({
+  session,
+  ready,
+  statusRef,
+  queueSummaryIn
+}: {
+  session: SessionFields
+  ready: boolean
+  statusRef?: Ref<HTMLDivElement>
+  queueSummaryIn?: HTMLElement | null
+}) {
   const store = useContext(StoreContext)!
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
@@ -381,7 +392,7 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
   return (
     <div ref={root} className="composer" data-testid="composer" data-keyboard-surface>
       <ForkWarning sessionId={session.id} />
-      <QueueTray sessionId={session.id} ref={tray} returnFocus={() => moveKeyboardTo(input.current)} />
+      <QueueTray sessionId={session.id} ref={tray} summaryIn={queueSummaryIn} returnFocus={() => moveKeyboardTo(input.current)} />
       <PlanChoiceDialog sessionId={session.id} input={input} />
       {trigger && (
         <SuggestionPopup {...palette.popup} kind={trigger.kind} error={filesError}
@@ -427,194 +438,200 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
         />
       )}
       <form
-        className="p-2"
+        className="composer-form"
         onSubmit={(event) => {
           event.preventDefault()
           submit()
         }}
       >
-        <div className="composer-field">
-          <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
-          <Textarea
-            ref={chipField}
-            dir="auto"
-            maxLength={MAX_TEXT_BYTES}
-            value={draft.text}
-            onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-            onSelect={(event) => {
-              chips.onSelect(event)
-              setCursor(event.currentTarget.selectionStart)
-            }}
-            onPointerDown={chips.onPointerDown}
-            onKeyDown={onKeyDown}
-            onCopy={chips.onCopy}
-            onCut={chips.onCut}
-            onScroll={chips.onScroll}
-            onCompositionStart={(event) => {
-              event.currentTarget.dataset.composing = ""
-            }}
-            onCompositionEnd={(event) => {
-              delete event.currentTarget.dataset.composing
-            }}
-            onBlur={() => {
-              setDismissed(true)
-              chips.onBlur()
-            }}
-            onFocus={() => setDismissed(false)}
-            disabled={locked !== null}
-            onPaste={(event) => {
-              const files = [...event.clipboardData.files]
-              if (files.length) {
-                event.preventDefault()
-                void readFiles(files)
-                return
+        <div className="composer-editor">
+          <div className="composer-field">
+            <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
+            <Textarea
+              ref={chipField}
+              dir="auto"
+              maxLength={MAX_TEXT_BYTES}
+              value={draft.text}
+              onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
+              onSelect={(event) => {
+                chips.onSelect(event)
+                setCursor(event.currentTarget.selectionStart)
+              }}
+              onPointerDown={chips.onPointerDown}
+              onKeyDown={onKeyDown}
+              onCopy={chips.onCopy}
+              onCut={chips.onCut}
+              onScroll={chips.onScroll}
+              onCompositionStart={(event) => {
+                event.currentTarget.dataset.composing = ""
+              }}
+              onCompositionEnd={(event) => {
+                delete event.currentTarget.dataset.composing
+              }}
+              onBlur={() => {
+                setDismissed(true)
+                chips.onBlur()
+              }}
+              onFocus={() => setDismissed(false)}
+              disabled={locked !== null}
+              onPaste={(event) => {
+                const files = [...event.clipboardData.files]
+                if (files.length) {
+                  event.preventDefault()
+                  void readFiles(files)
+                  return
+                }
+                chips.onPaste(event)
+              }}
+              placeholder={
+                locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
               }
-              chips.onPaste(event)
-            }}
-            placeholder={
-              locked ?? (queueEdit ? EDIT_PLACEHOLDER : defers ? DEFER_PLACEHOLDER : PROMPT_PLACEHOLDER)
-            }
-            className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
-            data-testid="prompt"
-            aria-label="Message"
-            enterKeyHint="send"
-            {...palette.field}
-          />
-          {chips.nodes}
+              className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-0"
+              data-testid="prompt"
+              aria-label="Message"
+              enterKeyHint="send"
+              {...palette.field}
+            />
+            {chips.nodes}
+          </div>
+          <div className="composer-primary">
+            {running && locked === null && (
+              <Button
+                type="button"
+                variant="outline"
+                className="size-8 shrink-0 pointer-coarse:size-11"
+                onClick={() => stop(session.id)}
+                disabled={!ready}
+                data-testid="stop"
+                data-keeps-keyboard
+                aria-label="Stop"
+              >
+                <SquareIcon className="size-3 fill-current" />
+              </Button>
+            )}
+            {queueEdit ? (
+              <>
+                <Button type="button" variant="ghost" className="h-8 shrink-0 pointer-coarse:h-11" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
+                  {EDIT_CANCEL}
+                </Button>
+                <Button
+                  type="submit"
+                  className="h-8 shrink-0 pointer-coarse:h-11"
+                  disabled={!ready || !hasPrompt(draft) || reading > 0}
+                  data-testid="queue-edit-save"
+                  data-keeps-keyboard
+                >
+                  {editGone ? EDIT_SEND : EDIT_SAVE}
+                </Button>
+              </>
+            ) : (
+              <SendButton
+                defers={defers && locked === null}
+                replace={lanes}
+                disabled={!sendable || !hasPrompt(draft) || reading > 0}
+                send={submit}
+              />
+            )}
+          </div>
         </div>
         {dropParts}
-        <div className="mt-1 flex min-w-0 items-center gap-1">
-          <input
-            ref={upload}
-            type="file"
-            accept={IMAGE_TYPES.join(",")}
-            multiple
-            className="hidden"
-            aria-label={ATTACH_IMAGES}
-            onChange={(event) => {
-              void readFiles([...(event.target.files ?? [])])
-              event.target.value = ""
-            }}
-          />
-          <input
-            ref={uploadPdf}
-            type="file"
-            accept="application/pdf"
-            multiple
-            hidden
-            disabled={!pdf}
-            onChange={(event) => {
-              void readFiles([...(event.target.files ?? [])])
-              event.target.value = ""
-            }}
-          />
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                ref={attachTrigger}
-                type="button"
-                variant="ghost"
-                className="size-8 shrink-0 pointer-coarse:size-11"
-                disabled={locked !== null}
-                aria-label={ATTACH_LABEL}
-                title={ATTACH_LABEL}
-              >
-                <PaperclipIcon />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              side="top"
-              className="max-w-72"
-              onCloseAutoFocus={(event) => {
-                const picked = attachPick.current
-                attachPick.current = null
-                if (picked === "files") returnFocus(event)
-                else if (picked === "mcp") event.preventDefault()
+        <div className="composer-bar">
+          <div className="composer-settings">
+            <input
+              ref={upload}
+              type="file"
+              accept={IMAGE_TYPES.join(",")}
+              multiple
+              className="hidden"
+              aria-label={ATTACH_IMAGES}
+              onChange={(event) => {
+                void readFiles([...(event.target.files ?? [])])
+                event.target.value = ""
               }}
-            >
-              <DropdownMenuItem
-                onSelect={() => {
-                  attachPick.current = "files"
-                  upload.current?.click()
+            />
+            <input
+              ref={uploadPdf}
+              type="file"
+              accept="application/pdf"
+              multiple
+              hidden
+              disabled={!pdf}
+              onChange={(event) => {
+                void readFiles([...(event.target.files ?? [])])
+                event.target.value = ""
+              }}
+            />
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  ref={attachTrigger}
+                  type="button"
+                  variant="ghost"
+                  className="size-7 shrink-0 pointer-coarse:size-11"
+                  disabled={locked !== null}
+                  aria-label={ATTACH_LABEL}
+                  title={ATTACH_LABEL}
+                >
+                  <PaperclipIcon />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                side="top"
+                className="max-w-72"
+                onCloseAutoFocus={(event) => {
+                  const picked = attachPick.current
+                  attachPick.current = null
+                  if (picked === "files") returnFocus(event)
+                  else if (picked === "mcp") event.preventDefault()
                 }}
               >
-                <ImageIcon />
-                {ATTACH_ITEMS.images}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                disabled={!pdf}
-                onSelect={() => {
-                  attachPick.current = "files"
-                  uploadPdf.current?.click()
-                }}
-              >
-                <FileTextIcon />
-                {pdf ? ATTACH_ITEMS.pdf : (
-                  <span className="flex flex-col">
-                    {ATTACH_ITEMS.pdf}
-                    <span className="text-xs text-muted-foreground">{NEWER_SERVER}</span>
-                  </span>
-                )}
-              </DropdownMenuItem>
-              {mcp && (
                 <DropdownMenuItem
                   onSelect={() => {
-                    attachPick.current = "mcp"
-                    setMcpOpen(true)
+                    attachPick.current = "files"
+                    upload.current?.click()
                   }}
                 >
-                  <PlugIcon />
-                  {ATTACH_ITEMS.mcp}
+                  <ImageIcon />
+                  {ATTACH_ITEMS.images}
                 </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <McpPicker
-            open={mcpOpen}
-            onOpenChange={setMcpOpen}
-            listing={resources}
-            pick={(target) => void attachResource(target)}
-            onCloseAutoFocus={returnFocus}
-          />
-          <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
-          {defers && locked === null && !queueEdit && <SendHints replace={lanes} />}
-          {running && locked === null && (
-            <Button
-              type="button"
-              variant="outline"
-              className="size-8 shrink-0 pointer-coarse:size-11"
-              onClick={() => stop(session.id)}
-              disabled={!ready}
-              data-testid="stop"
-              data-keeps-keyboard
-              aria-label="Stop"
-            >
-              <SquareIcon className="size-3 fill-current" />
-            </Button>
-          )}
-          {queueEdit ? (
-            <>
-              <Button type="button" variant="ghost" className="h-8 shrink-0 pointer-coarse:h-11" data-keeps-keyboard onClick={() => cancelQueueEdit(session.id)}>
-                {EDIT_CANCEL}
-              </Button>
-              <Button
-                type="submit"
-                className="h-8 shrink-0 pointer-coarse:h-11"
-                disabled={!ready || !hasPrompt(draft) || reading > 0}
-                data-testid="queue-edit-save"
-                data-keeps-keyboard
-              >
-                {editGone ? EDIT_SEND : EDIT_SAVE}
-              </Button>
-            </>
-          ) : (
-            <SendButton
-              defers={defers && locked === null}
-              replace={lanes}
-              disabled={!sendable || !hasPrompt(draft) || reading > 0}
-              send={submit}
+                <DropdownMenuItem
+                  disabled={!pdf}
+                  onSelect={() => {
+                    attachPick.current = "files"
+                    uploadPdf.current?.click()
+                  }}
+                >
+                  <FileTextIcon />
+                  {pdf ? ATTACH_ITEMS.pdf : (
+                    <span className="flex flex-col">
+                      {ATTACH_ITEMS.pdf}
+                      <span className="text-xs text-muted-foreground">{NEWER_SERVER}</span>
+                    </span>
+                  )}
+                </DropdownMenuItem>
+                {mcp && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      attachPick.current = "mcp"
+                      setMcpOpen(true)
+                    }}
+                  >
+                    <PlugIcon />
+                    {ATTACH_ITEMS.mcp}
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <McpPicker
+              open={mcpOpen}
+              onOpenChange={setMcpOpen}
+              listing={resources}
+              pick={(target) => void attachResource(target)}
+              onCloseAutoFocus={returnFocus}
             />
-          )}
+            <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
+          </div>
+          {statusRef && <div ref={statusRef} className="composer-status" />}
         </div>
         {pending && (
           <p className="pt-1 text-xs text-muted-foreground" role="status" data-testid="mode-pending">
@@ -630,9 +647,6 @@ export const Composer = memo(function Composer({ session, ready }: { session: Se
           <p className="pt-1 text-xs text-destructive" role="status">
             {storageError}
           </p>
-        )}
-        {draft.attachments.some((item) => item.kind !== "context") && (
-          <p className="pt-1 text-xs text-muted-foreground">Attachments stay in this tab until sent.</p>
         )}
       </form>
     </div>

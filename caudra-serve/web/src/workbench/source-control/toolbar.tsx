@@ -41,9 +41,9 @@ export function useFetched(fetchedAt: number | null): { text: string; time: stri
 }
 
 /** When the repository last fetched, as a note that alone draws again as the minutes pass. */
-export function FetchedNote({ fetchedAt }: { fetchedAt: number | null }) {
+export function FetchedNote({ fetchedAt, className }: { fetchedAt: number | null; className?: string }) {
   const fetched = useFetched(fetchedAt)
-  return fetched && <span className="truncate text-xs text-muted-foreground" title={fetched.time}>{fetched.text}</span>
+  return fetched && <span className={cn("truncate text-xs text-muted-foreground", className)} title={fetched.time}>{fetched.text}</span>
 }
 
 /** Fetch, pull, push and refresh in one menu, with a fetch of each remote where there is more than one. Its icon spins while `busy`. */

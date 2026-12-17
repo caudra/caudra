@@ -13,8 +13,10 @@ import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
 import { ALL_PROJECTS } from "#web/projects/project-tree"
-import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope-picker"
-import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
+import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
+import { PLACE_SEPARATOR, projectGroup, worktreeGroup, type Project } from "@/projects/api"
+import { activeTab, HOME_TAB, tabId } from "@/center/model"
+import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { appRouter } from "#web/router"
 import { NO_SESSIONS } from "#web/sessions/session-list"
 import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
@@ -107,9 +109,9 @@ const run = (prefix: string, from: number, to: number) =>
 const ids = (sessions: ListedSession[]) => sessions.map((session) => session.id)
 
 /** A store whose server is reachable, its chat as `chatConnection` says. */
-function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore {
+function onlineStore(chatConnection: "open" | "reconnecting" = "open", respond?: (path: string) => Promise<Response>): AppStore {
   const store = createAppStore({
-    fetch: (async (path: string) => (path === EVENTS_PATH ? new Promise(() => undefined) : Response.json([]))) as unknown as typeof globalThis.fetch,
+    fetch: (async (path: string) => (path === EVENTS_PATH ? new Promise(() => undefined) : respond ? respond(path) : Response.json([]))) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -163,10 +165,10 @@ const rowIds = (container: HTMLElement) =>
   [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
 
 /** `sessions`, newest first, served a page at a time as the server serves them. */
-function paged(sessions: ListedSession[]) {
+function paged(sessions: ListedSession[], size = PAGE) {
   return mock((cursor?: string) => {
     const start = Number(cursor ?? 0)
-    const end = start + PAGE
+    const end = start + size
     return Promise.resolve({
       sessions: sessions.slice(start, end),
       nextCursor: end < sessions.length ? String(end) : null,
@@ -471,21 +473,77 @@ test.each([
   expect(markerLabel("fix", pill, subagents, shells, mode)).toBe(label)
 })
 
-test("the scope names whose sessions list, shows the projects only when opened, and closes on a pick", async () => {
+test("folding a busy project keeps the open graph and pages only the selected worktree", async () => {
+  const worktrees = Array.from({ length: 20 }, (_, index) => ({
+    id: `tree-${index}`, root: `${APP}-${index}`, main: false, branch: `topic/${index}`, sessions: [],
+  }))
+  const selected = worktrees.at(-1)!
+  const group = worktreeGroup(selected)
+  const sessions = run("many", 0, 501).map(session => ({ ...session, cwd: selected.root }))
+  const size = 10
+  const page = paged(sessions, size)
+  const requests: string[] = []
+  const store = onlineStore("open", async path => {
+    const [route, query] = path.split("?")
+    if (!route!.endsWith("/sessions")) return Response.json([])
+    requests.push(path)
+    return Response.json(await page(new URLSearchParams(query).get("cursor") ?? undefined))
+  })
+  const listSessions = paged([])
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_OPEN)
+  store.setState({ projectTree: [{ ...PROJECT, worktrees }], group, listSessions })
+  const container = mountSidebar(store)
+  await settle()
+  const first = container.querySelector(SESSION_ROW)
+  expect(container.querySelectorAll('[data-testid="worktree"]')).toHaveLength(worktrees.length)
+  expect(requests).toEqual([group.sessions])
+  expect(rowIds(container)).toEqual(ids(sessions.slice(0, size)))
+  click(container, SHOW_MORE_BUTTON)
+  await settle()
+  click(container, '[data-testid="scope-graph"]')
+  const layout = store.getState().center
+  expect(activeTab(layout)).toBe(tabId({ kind: "graph", ...worktreeRefOf(selected) }))
+  click(container, '[data-testid="fold-project"]')
+  expect(container.querySelector('[data-testid="worktree"]')).toBeNull()
+  expect(store.getState().center).toBe(layout)
+  click(container, '[data-testid="fold-project"]')
+  await settle()
+  expect(store.getState().group).toEqual(group)
+  expect(store.getState().center).toBe(layout)
+  expect(container.querySelector(SESSION_ROW)).toBe(first)
+  expect(rowIds(container)).toEqual(ids(sessions.slice(0, size * 2)))
+  expect(listSessions).not.toHaveBeenCalled()
+  expect(requests).toEqual([group.sessions, `${group.sessions}?cursor=${size}`])
+})
+
+test("the inline navigator keeps one scoped list, and Graph and Overview reuse the selected worktree's tabs", async () => {
   const store = onlineStore()
-  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], pickProject: (group) => store.setState({ group }) })
+  const linked = { id: "linked", root: DOCS, main: false, branch: "docs", sessions: [] }
+  const project = { ...PROJECT, worktrees: [...PROJECT.worktrees!, linked] }
+  const chatIn = mock(async (_group: ReturnType<typeof worktreeGroup>) => {})
+  store.setState({ listSessions: paged([LISTED]), projectTree: [project], chatIn, pickProject: group => store.setState({ group }) })
   const container = mountSidebar(store)
   await settle()
   expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(ALL_PROJECTS)
-  expect(document.querySelector(SCOPE_PROJECTS)).toBeNull()
-
-  click(container, SCOPE)
-  click(document.body, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  const graph = '[data-testid="scope-graph"]'
+  expect(container.querySelector(graph)).toBeNull()
+  click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
   await settle()
-
   expect(store.getState().group).toEqual(projectGroup(PROJECT))
-  expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${MAIN}`)
-  expect(document.querySelector(SCOPE_PROJECTS)).toBeNull()
+  expect(container.querySelector(graph)).toBeNull()
+  click(container, `${SCOPE_PROJECTS} [data-testid="worktree"] button[title="${DOCS}"]`)
+  await settle()
+  expect(container.querySelectorAll(SIDEBAR_CONTENT)).toHaveLength(1)
+  expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${linked.branch}`)
+  click(container, '[data-testid="scope-new-chat"]')
+  expect(chatIn).toHaveBeenCalledWith(worktreeGroup(linked))
+  click(container, graph)
+  const graphId = tabId({ kind: "graph", ...worktreeRefOf(linked) })
+  expect(activeTab(store.getState().center)).toBe(graphId)
+  click(container, '[data-testid="scope-overview"]')
+  expect(activeTab(store.getState().center)).toBe(HOME_TAB)
+  click(container, graph)
+  expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, graphId].sort())
 })
 
 test.each([
@@ -503,14 +561,13 @@ test.each([
   })
   const container = mountSidebar(store, open)
   await settle()
-  const scope = () => container.querySelector(SCOPE)!
-  expect(scope().getAttribute("aria-label")).toBe(`${SCOPE_WORDS} ${ALL_PROJECTS}`)
+  const scope = () => container.querySelector(open ? '[data-testid="active-scope"]' : SCOPE)!
+  expect(scope().getAttribute("aria-label")).toContain(`${SCOPE_WORDS} ${ALL_PROJECTS}`)
 
-  click(container, SCOPE)
-  click(document.body, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  act(() => store.getState().pickProject(projectGroup(PROJECT)))
   await settle()
 
-  expect(scope().getAttribute("aria-label")).toBe(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
+  expect(scope().getAttribute("aria-label")).toContain(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
   expect(scope().querySelector(open ? ACTIVITY : SCOPE_ELSEWHERE)?.getAttribute("data-attention")).toBe("working")
 })
 

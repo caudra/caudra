@@ -36,6 +36,13 @@ const EDIT_SUFFIX = " + 100"
 const MERGED_TIP = "Validate login input"
 const MERGED_INTO_MAIN = "Merged into origin/main"
 const UPSTREAM_WORK = "Upstream work"
+/** More commits than a reload of the graph reads in one page. */
+const DEEP_STEPS = 260
+const OLDEST_STEP = "Step 1"
+const WHILE_AWAY = "Committed while away"
+const WHILE_READING = "Committed while reading"
+const AT_THE_TOP = "Committed at the top"
+const JUMP_TO_LATEST = "Jump to latest"
 const exec = promisify(execFile)
 
 async function fixture(name: string) {
@@ -466,5 +473,48 @@ test("a merged branch and its upstream share one muted label, and Local + Upstre
   await choose("Local Branches", "Local + Upstreams")
   await expect(row(UPSTREAM_WORK)).toBeVisible()
   await expect(row(PICKED).getByText("↓1", { exact: true })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test("deep in a history longer than a page, the graph keeps its place across a chat round trip and new commits, and jumps back to the newest", async ({ page }, info) => {
+  test.setTimeout(180_000)
+  const { runtime, root, git } = await fixture(`scm-deep-${info.project.name}`)
+  await exec("sh", ["-c", `for step in $(seq 1 ${DEEP_STEPS}); do git commit -q --allow-empty -m "Step $step"; done`], { cwd: root, env: runtime.env })
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  const session = await signIn(page, runtime, root)
+
+  const commits = await openGraph(page, session)
+  const rows = commits.getByRole("rowgroup")
+  const row = (name: string) => commits.getByRole("row", { name, exact: true })
+  const oldest = row(OLDEST_STEP)
+  await expect.poll(async () => {
+    await rows.evaluate(element => { element.scrollTop = element.scrollHeight })
+    return oldest.count()
+  }, { timeout: GIT_TIMEOUT }).toBe(1)
+  await oldest.click()
+  await expect(oldest).toHaveAttribute("aria-selected", "true")
+  const top = async () => (await oldest.boundingBox())!.y
+  const before = await top()
+  const jump = (count: number) => page.getByRole("button", { name: `${JUMP_TO_LATEST} · ${count} new`, exact: true })
+
+  await chooseTab(page, scope => scope.getByTestId("chat-tab").first())
+  await git("commit", "-q", "--allow-empty", "-m", WHILE_AWAY)
+  await chooseTab(page, scope => scope.getByTestId("graph-tab"))
+  await expect(jump(1)).toBeVisible({ timeout: GIT_TIMEOUT })
+  await expect(oldest).toHaveAttribute("aria-selected", "true")
+  expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1)
+
+  await git("commit", "-q", "--allow-empty", "-m", WHILE_READING)
+  await expect(jump(2)).toBeVisible({ timeout: GIT_TIMEOUT })
+  expect(Math.abs(await top() - before)).toBeLessThanOrEqual(1)
+
+  await jump(2).click()
+  await expect(row(WHILE_READING)).toBeInViewport()
+  expect(await rows.evaluate(element => element.scrollTop)).toBe(0)
+  await expect(commits).toBeFocused()
+  await git("commit", "-q", "--allow-empty", "-m", AT_THE_TOP)
+  await expect(row(AT_THE_TOP)).toBeInViewport({ timeout: GIT_TIMEOUT })
+  await expect(page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) })).toHaveCount(0)
   expect(errors).toEqual([])
 })

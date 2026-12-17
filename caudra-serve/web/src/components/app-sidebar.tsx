@@ -1,4 +1,4 @@
-import { useEffect, type ComponentProps } from "react"
+import { useEffect, useRef, type ComponentProps } from "react"
 import { cn } from "cn"
 import { XIcon } from "lucide-react"
 
@@ -15,10 +15,14 @@ import {
   SidebarHeader,
   useSidebar,
 } from "#web/components/ui/sidebar"
-import { ScopePicker } from "#web/projects/scope-picker"
+import { PickedContext } from "#web/projects/jump"
+import { ProjectTree } from "#web/projects/project-tree"
+import { Scope } from "#web/projects/scope"
 import { SearchBox, SessionList } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
-import { useApp } from "@/store"
+import { revealRow } from "#web/sessions/session-row"
+import { nodeOf } from "@/lib/node"
+import { projectsOf, useApp } from "@/store"
 
 /** Lists the nodes once the server is reachable, which the event stream
  * then keeps current, as it does the sessions and every machine's
@@ -48,12 +52,28 @@ function useListedSessions() {
   }, [activeSessionId])
 }
 
-/** The sessions, under the page's own buttons on a wide screen, where a phone has its top bar.
- * Collapsed there, it is a rail of those buttons, which stay where they were, the project picker
- * as a folder, and under them a mark for each session that needs the user, is pinned, works or
- * finished unseen. The list stays mounted behind the rail, so it comes back as it was. */
+function Projects({ rail }: { rail: boolean }) {
+  const { setOpenMobile } = useSidebar()
+  const nav = useRef<HTMLElement>(null)
+  const group = useApp(state => state.group)
+  const listed = useApp(state => projectsOf(state, nodeOf(state.group)) !== null)
+  useEffect(() => {
+    if (rail) return
+    const current = nav.current?.querySelector('[aria-current="true"], [aria-current="location"]')
+    if (current) revealRow(current)
+  }, [group, listed, rail])
+  return (
+    <nav ref={nav} aria-label="Projects and worktrees" className={cn("project-nav max-h-[clamp(4rem,50%_-_6.5rem,40%)] min-h-0 overflow-x-hidden overflow-y-auto", rail && "hidden")} data-testid="scope-projects">
+      <PickedContext.Provider value={() => setOpenMobile(false)}>
+        <ProjectTree />
+      </PickedContext.Provider>
+    </nav>
+  )
+}
+
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
-  const { open, isMobile, setOpenMobile } = useSidebar()
+  const { open, setOpen, isMobile, setOpenMobile } = useSidebar()
+  const header = useRef<HTMLDivElement>(null)
   const railed = !open && !isMobile
   const tip = railed ? "right" : "bottom"
   const hover = useHoverCards()
@@ -68,23 +88,24 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           </div>
         )}
         {!isMobile && (
-          <div className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
+          <div ref={header} className={cn("flex items-center gap-1", railed ? "flex-col pt-1" : "h-9 px-2.5")} data-testid="sidebar-buttons">
             <SidebarToggle tip={tip} />
             <Brand className={railed ? "sr-only" : "mr-auto"} />
             <SearchEverythingButton tip={tip} />
             <NewSessionButton tip={tip} />
           </div>
         )}
-        <div className={cn("flex-col gap-2 px-3 pb-3", isMobile ? "pt-3" : "pt-1", railed ? "hidden" : "flex")}>
-          <SearchBox />
-          {!railed && <ScopePicker />}
-        </div>
-        {railed && (
-          <div className="mx-2 flex justify-center border-t pt-1">
-            <ScopePicker iconOnly />
-          </div>
-        )}
       </SidebarHeader>
+      <Projects rail={railed} />
+      <div className={railed ? "mx-2 flex justify-center border-t pt-1" : "shrink-0"}>
+        <Scope rail={railed} expand={() => {
+          setOpen(true)
+          header.current?.querySelector<HTMLButtonElement>('[data-sidebar="trigger"]')?.focus()
+        }} />
+      </div>
+      <div className={cn("shrink-0 px-3 py-1", railed && "hidden")}>
+        <SearchBox />
+      </div>
       <HoverCardsContext.Provider value={hover.cards}>
         <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
           <SidebarContent className={cn(railed && "invisible")}>

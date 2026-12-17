@@ -1,130 +1,221 @@
-import { useRef, useState } from "react"
-import { BellIcon, BlocksIcon, ChevronLeftIcon, ChevronRightIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PaletteIcon, PlugIcon, RadioTowerIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon } from "lucide-react"
+import { useContext, useRef, useState } from "react"
+import { useRouter } from "@tanstack/react-router"
+import { BellIcon, BlocksIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, PaletteIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { EFFECTS, setEffects, useEffects, type Effects } from "#web/components/effects"
+import { EFFECTS, setEffects, useEffects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { setTheme, THEMES, useTheme, type Theme } from "#web/components/theme"
+import { setTheme, THEMES, useTheme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
-  DropdownMenuTrigger,
-} from "#web/components/ui/dropdown-menu"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
+import { Input } from "#web/components/ui/input"
 import { useSidebar } from "#web/components/ui/sidebar"
+import { Switch } from "#web/components/ui/switch"
+import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { releaseNotesPlace } from "@/docs/address"
 import { useDocsNavigation } from "#web/docs/navigation"
+import { FLEET, FLEET_PAGES, HUB, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
 import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
-import type { PaletteAction } from "#web/palette/palette"
 import { useArtifactsAutoOpen } from "#web/media/auto-open-setting"
 import { MESSAGING } from "#web/messaging/search"
-import { CONNECT_INTERFACE } from "@/lib/pair-interface"
-import { useApp, webhooksOn } from "@/store"
+import { matchesAction } from "#web/palette/match"
+import type { PaletteAction } from "#web/palette/palette"
+import { SELF_NODE } from "@/lib/node"
+import { hubName, useApp, webhooksOn } from "@/store"
 
+export { NOTIFICATIONS }
 export const SETTINGS = "Settings"
-export const APPEARANCE = "Appearance"
-export const NOTIFICATIONS = "Notifications"
-/** The server's own settings, the global caudra.toml its terminal UI's /settings edits. */
 export const SERVER_SETTINGS = "Server settings"
 export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
 export const RESTART_SERVER = "Restart server…"
 export const RESTARTING = "Restarting the server. This page reconnects once it is back."
 const RESTART_DETAIL = "Sessions stop and resume when it is back. Terminals keep running."
 const RELEASE_NOTES = "Release notes"
+const SEARCH = "Search settings"
+const SERVER = "Server node"
 
-function choiceLabel<Value extends string>(choices: readonly (readonly [Value, string])[], value: Value): string {
-  return choices.find(([choice]) => choice === value)?.[1] ?? value
+type Destination = PaletteAction & { group: string; icon: LucideIcon }
+type DestinationPath = FleetAddress | "/nodes/$node/models"
+
+export function destinations(shell: Shell, webhooks: boolean, navigate: (to: DestinationPath) => void): Destination[] {
+  const open: Partial<Record<typeof FLEET_PAGES[number]["id"], () => void>> = {
+    nodes: shell.openNodes, devices: shell.openDevices, integrations: shell.openIntegrations,
+    apps: shell.openApps, messaging: () => shell.openMessaging(), connect: shell.openConnect, push: shell.openPush,
+  }
+  return [
+    { id: "server-settings", label: SERVER_SETTINGS, group: SERVER, icon: SlidersHorizontalIcon, aliases: "global caudra.toml config node settings", run: shell.openSettings },
+    { id: "models", label: "Models", group: SERVER, icon: GaugeIcon, aliases: "node models", run: () => navigate("/nodes/$node/models") },
+    ...FLEET_PAGES.map(({ id, to, label, icon, group, aliases }) => ({
+      id, label, icon, group, aliases, run: open[id] ?? (() => navigate(to)),
+    })),
+    { id: "provider-accounts", label: "Provider accounts", group: FLEET, icon: GaugeIcon, aliases: "quotas limits", run: shell.openProviderAccounts },
+    ...(webhooks ? [{ id: "webhooks", label: "Webhooks", group: HUB, icon: WebhookIcon, aliases: "tokens", run: shell.openWebhooks }] : []),
+    { id: "restart-server", label: RESTART_SERVER, group: HUB, icon: RotateCwIcon, run: shell.askRestart },
+  ]
 }
 
-/** The theme and effects to pick from, in the Appearance submenu, or in place of the menu on a phone. */
-function AppearanceChoices() {
-  const theme = useTheme()
-  const effects = useEffects()
+export function useDestinations() {
+  const shell = useShell()
+  const webhooks = useApp(webhooksOn)
+  const router = useRouter()
+  return destinations(shell, webhooks, (to) => {
+    if (to === "/nodes/$node/models") void router.navigate({ to, params: { node: SELF_NODE } })
+    else void router.navigate({ to })
+  })
+}
+
+export function settingsActions(shell: Shell, online: boolean, pages: Destination[], show: (panel: SettingsPanel) => void): PaletteAction[] {
+  return [
+    { id: "preferences", label: `Open ${PREFERENCES}`, aliases: "settings browser appearance theme effects artifacts", run: () => show("preferences") },
+    ...(online ? [
+      { id: "manage", label: MANAGE, aliases: "settings hub nodes administration", run: () => show("manage") },
+      { id: "inbox", label: "Open Inbox", aliases: WORKSPACE, run: shell.openInbox },
+      ...pages.map(({ id, label, group, aliases, run }) => ({
+        id, label: id === "restart-server" ? label : `Open ${label}`, aliases: `${group} ${aliases ?? ""}`, run,
+      })),
+    ] : []),
+    ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, aliases: "appearance", run: () => setTheme(theme) })),
+    ...EFFECTS.map(([effects, label]) => ({ id: `effects-${effects}`, label: `Effects: ${label}`, aliases: "appearance motion", run: () => setEffects(effects) })),
+  ]
+}
+
+function Choices<T extends string>({ title, choices, value, set }: { title: string; choices: readonly (readonly [T, string])[]; value: T; set: (choice: T) => void }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 py-3">
+      <span>{title}</span>
+      <ToggleGroup aria-label={title} type="single" variant="outline" value={value} onValueChange={(next) => {
+        const selected = choices.find(([key]) => key === next)
+        if (selected) set(selected[0])
+      }}>
+        {choices.map(([key, label]) => <ToggleGroupItem key={key} value={key} className="data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11">{label}</ToggleGroupItem>)}
+      </ToggleGroup>
+    </div>
+  )
+}
+
+function Preferences({ close }: { close: () => void }) {
+  const [artifactsOpen, setArtifactsOpen] = useArtifactsAutoOpen()
+  const online = useApp((state) => state.connection === "online")
+  const shell = useShell()
+  return (
+    <DialogBody className="divide-y">
+      <Choices title="Theme" choices={THEMES} value={useTheme()} set={setTheme} />
+      <Choices title="Effects" choices={EFFECTS} value={useEffects()} set={setEffects} />
+      <label className="flex items-center justify-between gap-3 py-4">
+        {OPEN_ARTIFACTS}
+        <Switch checked={artifactsOpen} onCheckedChange={setArtifactsOpen} />
+      </label>
+      <div className="pt-3">
+        <Button variant="outline" disabled={!online} onClick={() => { close(); shell.openPush() }} data-testid="open-push">
+          <BellIcon />{NOTIFICATIONS}
+        </Button>
+      </div>
+    </DialogBody>
+  )
+}
+
+function Manage({ close }: { close: () => void }) {
+  const show = useContext(SettingsNavigation)!
+  const [query, setQuery] = useState("")
+  const online = useApp((state) => state.connection === "online")
+  const groups = [SERVER, FLEET, HUB, THIS_BROWSER, WORKSPACE]
+  const pages = [
+    ...useDestinations(),
+    { id: "preferences", label: PREFERENCES, group: THIS_BROWSER, icon: PaletteIcon, aliases: "appearance theme effects artifacts", run: () => show("preferences") },
+  ].filter((page) => matchesAction({ label: page.label, aliases: `${page.group} ${page.aliases ?? ""}` }, query))
+  const results = useRef<HTMLDivElement>(null)
+  const search = useRef<HTMLInputElement>(null)
   return (
     <>
-      <DropdownMenuLabel>Theme</DropdownMenuLabel>
-      <DropdownMenuRadioGroup aria-label="Theme" value={theme} onValueChange={(value) => setTheme(value as Theme)}>
-        {THEMES.map(([value, label]) => (
-          <DropdownMenuRadioItem key={value} value={value}>
-            {label}
-          </DropdownMenuRadioItem>
-        ))}
-      </DropdownMenuRadioGroup>
-      <DropdownMenuSeparator />
-      <DropdownMenuLabel>Effects</DropdownMenuLabel>
-      <DropdownMenuRadioGroup aria-label="Effects" value={effects} onValueChange={(value) => setEffects(value as Effects)}>
-        {EFFECTS.map(([value, label]) => (
-          <DropdownMenuRadioItem key={value} value={value}>
-            {label}
-          </DropdownMenuRadioItem>
-        ))}
-      </DropdownMenuRadioGroup>
+      <Input ref={search} type="search" aria-label={SEARCH} placeholder={SEARCH} value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return
+        const first = results.current?.querySelector<HTMLButtonElement>("button:not([disabled])")
+        if (event.key === "ArrowDown" && first) {
+          event.preventDefault()
+          first.focus()
+        }
+        if (event.key === "Enter" && pages.length === 1) first?.click()
+      }} />
+      <DialogBody>
+        <div ref={results} className="flex flex-col gap-3" onKeyDown={(event) => {
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+          const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])")]
+          const current = buttons.findIndex((button) => button === event.target)
+          if (current < 0) return
+          event.preventDefault()
+          const next = buttons[current + (event.key === "ArrowDown" ? 1 : -1)] ?? search.current
+          next?.focus()
+        }}>
+          {!online && <p role="status">Server offline</p>}
+          {pages.length === 0 && <p role="status">No matching settings.</p>}
+          {groups.map((group) => {
+            const matches = pages.filter((page) => page.group === group)
+            if (!matches.length) return null
+            return (
+              <section key={group}>
+                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group}</h3>
+                <div className="mt-1 grid grid-cols-1 sm:grid-cols-2">
+                  {matches.map(({ id, label, icon: Icon, run }) => (
+                    <Button key={id} variant="ghost" disabled={!online && id !== "preferences"} className="justify-start font-normal pointer-coarse:min-h-11" data-testid={id === "restart-server" ? id : `open-${id}`} onClick={() => {
+                      if (id !== "preferences") close()
+                      run()
+                    }}>
+                      <Icon />{label}
+                    </Button>
+                  ))}
+                </div>
+              </section>
+            )
+          })}
+        </div>
+      </DialogBody>
     </>
   )
 }
 
-/** What the settings menu does, for the palette. A server out of reach lists no devices or nodes,
- * and one without messaging no webhooks. */
-export function settingsActions(shell: Shell, online: boolean, webhooks: boolean): PaletteAction[] {
-  return [
-    ...(online
-      ? [
-          { id: "devices", label: "Open Devices", run: shell.openDevices },
-          { id: "provider-accounts", label: "Open Provider accounts", run: shell.openProviderAccounts },
-          { id: "nodes", label: "Open Nodes", run: shell.openNodes },
-          { id: "server-settings", label: `Open ${SERVER_SETTINGS}`, run: shell.openSettings },
-          { id: "integrations", label: "Open Integrations", run: shell.openIntegrations },
-          { id: "apps", label: "Open Apps", run: shell.openApps },
-          { id: "connect", label: `Open ${CONNECT_INTERFACE}`, run: shell.openConnect },
-          { id: "push", label: `Open ${NOTIFICATIONS}`, run: shell.openPush },
-          { id: "inbox", label: "Open Inbox", run: shell.openInbox },
-          { id: "messaging", label: `Open ${MESSAGING}`, run: () => shell.openMessaging() },
-          ...(webhooks ? [{ id: "webhooks", label: "Open Webhooks", run: shell.openWebhooks }] : []),
-          { id: "restart-server", label: RESTART_SERVER, run: shell.askRestart },
-        ]
-      : []),
-    ...THEMES.map(([theme, label]) => ({ id: `theme-${theme}`, label: `Theme: ${label}`, run: () => setTheme(theme) })),
-    ...EFFECTS.map(([effects, label]) => ({ id: `effects-${effects}`, label: `Effects: ${label}`, run: () => setEffects(effects) })),
-  ]
+export function SettingsDialog({ panel, close, onCloseAutoFocus }: { panel: SettingsPanel; close: () => void; onCloseAutoFocus: (event: Event) => void }) {
+  const hub = useApp(hubName)
+  const local = panel === "preferences"
+  const navigating = useRef(false)
+  const leave = () => {
+    navigating.current = true
+    close()
+  }
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) close() }}>
+      <DialogContent className="sm:max-w-lg" onCloseAutoFocus={(event) => {
+        if (navigating.current) event.preventDefault()
+        else onCloseAutoFocus(event)
+      }}>
+        <DialogHeader>
+          <DialogTitle>{local ? PREFERENCES : MANAGE}</DialogTitle>
+          <DialogDescription className="break-words">{local ? "Changes apply immediately in this browser only." : `Hub: ${hub}`}</DialogDescription>
+        </DialogHeader>
+        {local ? <Preferences close={leave} /> : <Manage close={leave} />}
+      </DialogContent>
+    </Dialog>
+  )
 }
 
-/** The page's settings and the server's administration, behind one button. `iconOnly` is the
- * button of the collapsed sidebar. */
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openDevices, openProviderAccounts, openNodes, openSettings, openIntegrations, openApps, openConnect, openPush, openMessaging, openWebhooks, openInbox, askRestart } = useShell()
+  const { openHelp, openApps, openMessaging, openInbox } = useShell()
+  const show = useContext(SettingsNavigation)!
   const online = useApp((state) => state.connection === "online")
-  const webhooks = useApp(webhooksOn)
   const version = useApp(serverVersion)
   const versionNumber = useApp((state) => state.info?.version ?? null)
   const docs = useDocsNavigation()
   const { isMobile, setOpenMobile } = useSidebar()
-  const openReleaseNotes = () => {
-    docs.open(releaseNotesPlace(versionNumber))
-    if (isMobile) setOpenMobile(false)
-  }
-  const themeHint = <span className="flex-1 pl-3 text-right text-xs text-muted-foreground">{choiceLabel(THEMES, useTheme())}</span>
   const opening = useRef(false)
-  const [appearance, setAppearance] = useState(false)
-  const [artifactsOpen, setArtifactsOpen] = useArtifactsAutoOpen()
   const opens = (dialog: () => void) => () => {
     opening.current = true
     dialog()
   }
   return (
-    <DropdownMenu onOpenChange={(open) => { if (!open) setAppearance(false) }}>
+    <DropdownMenu>
       {iconOnly ? (
         <Tooltip>
           <TooltipTrigger asChild>
@@ -159,114 +250,40 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           opening.current = false
         }}
       >
-        {appearance ? (
-          <>
-            <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setAppearance(false) }} data-testid="appearance-back">
-              <ChevronLeftIcon />
-              {APPEARANCE}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <AppearanceChoices />
-          </>
-        ) : (
-          <>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openDevices)} data-testid="open-devices">
-              <MonitorSmartphoneIcon />
-              Devices
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
-              <InboxIcon />
-              Inbox…
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
-              <MessagesSquareIcon />
-              {MESSAGING}
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openNodes)} data-testid="open-nodes">
-              <NetworkIcon />
-              Nodes
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openSettings)} data-testid="open-server-settings">
-              <SlidersHorizontalIcon />
-              {SERVER_SETTINGS}
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openIntegrations)} data-testid="open-integrations">
-              <PlugIcon />
-              Integrations
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
-              <BlocksIcon />
-              Apps
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openConnect)} data-testid="open-connect">
-              <RadioTowerIcon />
-              {CONNECT_INTERFACE}
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openPush)} data-testid="open-push">
-              <BellIcon />
-              {NOTIFICATIONS}
-            </DropdownMenuItem>
-            <DropdownMenuItem disabled={!online} onSelect={opens(openProviderAccounts)} data-testid="open-provider-accounts">
-              <GaugeIcon />
-              Provider accounts…
-            </DropdownMenuItem>
-            {webhooks && (
-              <DropdownMenuItem disabled={!online} onSelect={opens(openWebhooks)} data-testid="open-webhooks">
-                <WebhookIcon />
-                Webhooks…
-              </DropdownMenuItem>
-            )}
-            <DropdownMenuSeparator />
-            {isMobile ? (
-              <DropdownMenuItem onSelect={(event) => { event.preventDefault(); setAppearance(true) }} data-testid="appearance">
-                <PaletteIcon />
-                {APPEARANCE}
-                {themeHint}
-                <ChevronRightIcon />
-              </DropdownMenuItem>
-            ) : (
-              <DropdownMenuSub>
-                <DropdownMenuSubTrigger data-testid="appearance">
-                  <PaletteIcon />
-                  {APPEARANCE}
-                  {themeHint}
-                </DropdownMenuSubTrigger>
-                <DropdownMenuSubContent className="min-w-44">
-                  <AppearanceChoices />
-                </DropdownMenuSubContent>
-              </DropdownMenuSub>
-            )}
-            <DropdownMenuCheckboxItem checked={artifactsOpen} onCheckedChange={setArtifactsOpen} onSelect={(event) => event.preventDefault()}>
-              {OPEN_ARTIFACTS}
-            </DropdownMenuCheckboxItem>
-            <DropdownMenuItem onSelect={opens(openHelp)}>
-              <KeyboardIcon />
-              Keyboard shortcuts
-              <DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem disabled={!online} onSelect={opens(askRestart)} data-testid="restart-server">
-              <RotateCwIcon />
-              {RESTART_SERVER}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              className="text-xs text-muted-foreground"
-              title={RELEASE_NOTES}
-              onSelect={openReleaseNotes}
-              data-testid="server-version"
-            >
-              <ScrollTextIcon />
-              {version}
-            </DropdownMenuItem>
-          </>
-        )}
+        <DropdownMenuLabel>{WORKSPACE}</DropdownMenuLabel>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
+          <InboxIcon />Inbox…
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
+          <MessagesSquareIcon />{MESSAGING}
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
+          <BlocksIcon />Apps
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={opens(() => show("preferences"))} data-testid="open-preferences">
+          <PaletteIcon />{PREFERENCES}<DropdownMenuShortcut>{THIS_BROWSER}</DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuItem disabled={!online} onSelect={opens(() => show("manage"))} data-testid="open-manage">
+          <SlidersHorizontalIcon />{MANAGE}<DropdownMenuShortcut>{online ? "Hub & nodes" : "Offline"}</DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={opens(openHelp)}>
+          <KeyboardIcon />Keyboard shortcuts<DropdownMenuShortcut>{SHELL_KEYS.help}</DropdownMenuShortcut>
+        </DropdownMenuItem>
+        <DropdownMenuItem className="text-xs text-muted-foreground" title={RELEASE_NOTES} onSelect={() => {
+          docs.open(releaseNotesPlace(versionNumber))
+          if (isMobile) setOpenMobile(false)
+        }} data-testid="server-version">
+          <ScrollTextIcon />{version}
+        </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
   )
 }
 
 /** Asks before the server restarts, and says what it answered. */
-export function RestartServerDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function RestartServerDialog({ open, onOpenChange, onCloseAutoFocus }: { open: boolean; onOpenChange: (open: boolean) => void; onCloseAutoFocus?: (event: Event) => void }) {
   const restartServer = useApp((state) => state.restartServer)
   const restart = async () => {
     try {
@@ -280,6 +297,7 @@ export function RestartServerDialog({ open, onOpenChange }: { open: boolean; onO
     <ConfirmAction
       open={open}
       onOpenChange={onOpenChange}
+      onCloseAutoFocus={onCloseAutoFocus}
       title="Restart the server?"
       detail={RESTART_DETAIL}
       confirm="Restart"

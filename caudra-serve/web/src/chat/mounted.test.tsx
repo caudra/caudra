@@ -6,6 +6,7 @@ import * as reactMarkdown from "react-markdown"
 import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotocol/sdk"
 
 import { FormCard, PermissionCard } from "#web/chat/ask-card"
+import { SESSION_OPTIONS } from "#web/composer/pickers"
 import { SHOWN_LINES } from "@/chat/budget"
 import { MODEL_OPTION } from "@/acp/wire"
 import {
@@ -394,6 +395,21 @@ describe("a session's composer", () => {
 
     act(() => store.setState({ nodeListing: { kind: "listed", nodes: [linkedNode([instance])] } }))
     expect(card.closest("fieldset")!.disabled).toBe(false)
+  })
+
+  test("puts the session's options and the chat's status on the one line under the box, and Send at its edge", () => {
+    const store = sessionStore("ready", () => true)
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane sessionId={SESSION} />
+      </StoreContext.Provider>
+    )
+    const bar = container.querySelector(".composer-bar")!
+
+    expect(bar.querySelector(`[role="group"][aria-label="${SESSION_OPTIONS}"]`)).not.toBeNull()
+    expect(bar.querySelector('.composer-status > [data-testid="status-strip"] [data-testid="status-activity"]')).not.toBeNull()
+    expect(container.querySelector(`.composer-editor ${SEND}`)).not.toBeNull()
+    expect(container.querySelectorAll('[data-testid="status-strip"]')).toHaveLength(1)
   })
 
   test("sends nothing and keeps the draft while the session loads, then sends it once", () => {
@@ -837,7 +853,7 @@ describe("a picker whose list the host cut short", () => {
       </StoreContext.Provider>
     )
 
-    expect(container.querySelector('[data-testid="settings-omitted"]')?.textContent).toBe(
+    expect(container.querySelector('[data-testid="settings-omitted"]')?.getAttribute("title")).toBe(
       omittedSettingsNote(OMITTED_COUNT)
     )
   })

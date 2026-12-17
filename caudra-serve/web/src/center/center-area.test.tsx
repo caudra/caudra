@@ -139,6 +139,21 @@ test("a split shows two panes and moves the content without remounting it", asyn
   expect(panes[0]!.contains(chat)).toBe(true)
 })
 
+test("chats with the same title show their working folders until renamed", async () => {
+  const store = signedOutStore()
+  const first = { ...emptySession(SESSION, DIR), title: "Review" }
+  const second = { ...emptySession(OTHER, "/checkout"), title: first.title }
+  store.setState({ sessions: { [SESSION]: first, [OTHER]: second } })
+  store.getState().openCenterTab(chatTab(SESSION, SELF_NODE))
+  store.getState().openCenterTab(chatTab(OTHER, SELF_NODE))
+  await mount(store)
+  const label = (id: string) => document.querySelector(`[data-tab-id="${chatTabId(id)}"] ${TAB}`)!.textContent
+  expect(label(SESSION)).toContain("project")
+  expect(label(OTHER)).toContain("checkout")
+  await act(async () => store.setState({ sessions: { [SESSION]: first, [OTHER]: { ...second, title: "Ship" } } }))
+  expect(label(SESSION)).not.toContain("project")
+})
+
 test("two chats sit side by side, each showing its own session", async () => {
   const store = signedOutStore()
   store.setState({

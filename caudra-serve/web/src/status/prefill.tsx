@@ -56,6 +56,18 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
     }
   }, [])
   const open = hovered || focused
+  const [offset, setOffset] = useState(EDGE_PX)
+  useLayoutEffect(() => {
+    if (!open) return
+    const meter = bar.current!.parentElement!
+    const composer = meter.closest('[data-testid="composer"]')
+    if (!composer) return
+    const measure = () => setOffset(EDGE_PX + meter.getBoundingClientRect().top - composer.getBoundingClientRect().top)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(composer)
+    return () => observer.disconnect()
+  }, [open])
   const rate = perSecond === null ? null : rateLabel(perSecond)
   return (
     <Popover
@@ -103,6 +115,7 @@ export function PrefillMeter({ progress, perSecond }: { progress: PrefillProgres
         id={details}
         role="tooltip"
         side="top"
+        sideOffset={offset}
         align="start"
         collisionPadding={EDGE_PX}
         className="w-56 p-3 text-xs"

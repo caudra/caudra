@@ -1,5 +1,6 @@
 import { expect, type Page } from "@playwright/test"
 
+import { SESSION_OPTIONS } from "../src/composer/pickers"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 
 const SETTINGS = "Settings"
@@ -14,10 +15,19 @@ export async function openSettings(page: Page) {
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).toBeVisible()
 }
 
+export async function openManage(page: Page) {
+  await openSettings(page)
+  await page.getByTestId("open-manage").click()
+  await expect(page.getByRole("dialog", { name: "Manage", exact: true })).toBeVisible()
+}
+
 /** Opens a server page from the settings menu, then `next` from the server pages' navigation, and
  * answers the page's main landmark. */
 export async function openServerPage(page: Page, item: "apps" | "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings", next?: "connect" | "devices") {
-  await openSettings(page)
+  if (item === "apps" || item === "push") {
+    await openSettings(page)
+    if (item === "push") await page.getByTestId("open-preferences").click()
+  } else await openManage(page)
   await page.getByTestId(`open-${item}`).click()
   if (next) await page.getByTestId(`fleet-page-${next}`).click()
   return page.getByRole("main")
@@ -31,23 +41,21 @@ export async function hideSidebarSheet(page: Page) {
 
 export async function chooseTheme(page: Page, theme: "Light" | "Dark" | "System") {
   await openSettings(page)
-  await page.getByRole("menuitem", { name: /^Appearance/ }).click()
-  await page.getByRole("menuitemradio", { name: theme, exact: true }).click()
+  await page.getByTestId("open-preferences").click()
+  const preferences = page.getByRole("dialog", { name: "Preferences", exact: true })
+  await preferences.getByRole("radio", { name: theme, exact: true }).click()
+  await page.keyboard.press("Escape")
+  await expect(preferences).not.toBeVisible()
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).not.toBeVisible()
   await hideSidebarSheet(page)
 }
 
-/** Switches the session to `mode` with the composer's Mode picker, which a
- * narrow pane keeps in the Session settings dialog. An Escape with no
- * dialog open would stop the session's work. */
+/** Switches the session to `mode` with the Mode picker in the composer's
+ * Session options. An Escape with no list open would stop the session's work. */
 export async function switchMode(page: Page, mode: string) {
-  const settings = page.getByRole("button", { name: "Session settings", exact: true })
-  const dialog = page.getByRole("dialog", { name: "Session settings", exact: true })
-  if (await settings.isVisible()) await settings.click()
-  const picker = page.getByRole("combobox", { name: "Mode", exact: true }).filter({ visible: true })
+  const picker = page.getByRole("group", { name: SESSION_OPTIONS, exact: true }).getByRole("combobox", { name: "Mode", exact: true })
   await picker.click()
   await page.getByRole("option", { name: mode, exact: true }).click()
   await expect(picker).toHaveText(mode)
-  if (await dialog.isVisible()) await page.keyboard.press("Escape")
-  await expect(dialog).toHaveCount(0)
+  await expect(page.getByRole("listbox")).toHaveCount(0)
 }

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Link, useNavigate } from "@tanstack/react-router"
+import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
 import { LockIcon, MessageSquarePlusIcon, PlusIcon, RotateCcwIcon, RotateCwIcon, SettingsIcon, Share2Icon, XIcon, type LucideIcon } from "lucide-react"
 
 import type { SettingSeed } from "#web/bulk/apply-dialog"
@@ -39,7 +39,6 @@ import {
   lockedBy,
   NO_PROJECT,
   overrideNote,
-  PROJECT_ONLY_ANNOTATES,
   secretState,
   segmented,
   shownDefault,
@@ -63,7 +62,7 @@ export const REPLACE = "Replace"
 export const CLEAR = "Clear"
 export const UNDO = "Undo"
 export const RESETS_ON_SAVE = "Resets to the default when you save."
-export const SETTINGS_DETAIL = "The global caudra.toml on this node, the file /settings edits in its terminal UI."
+export const SETTINGS_DETAIL = "Save writes changes from all sections to this node's global caudra.toml."
 export const READING_PROJECT = "Reading the project's settings…"
 export const SECTIONS = "Settings sections"
 export const PROJECT = "Project"
@@ -83,6 +82,13 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
   const form = useNodeSettings(node, instances)
   const navigate = useNavigate()
   const { view } = form
+  useBlocker({
+    disabled: !form.saving && Object.keys(form.drafts).length === 0,
+    shouldBlockFn: ({ next }) => {
+      if (next.pathname.startsWith(`/nodes/${node}/settings/`)) return false
+      return form.saving || !window.confirm("Discard unsaved changes to this node's caudra.toml?")
+    },
+  })
   const others = useApp((state) => node !== SELF_NODE || listedNodes(state).some((listed) => listed.kind === "remote" && listed.revoked_at === null))
   const [seed, setSeed] = useState<SettingSeed | null>(null)
   const [applying, setApplying] = useState(false)
@@ -126,9 +132,9 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
               <Sticky className="-mx-1 -my-2 flex flex-wrap items-center gap-2 px-1 py-2" data-testid="settings-section-bar">
                 <SectionPicker node={node} sections={sections} current={shown?.id} />
                 <h2 className="text-base font-semibold @max-2xl:sr-only">{shown?.title}</h2>
-                <ProjectPicker node={node} form={form} />
               </Sticky>
-              <p className="text-sm text-muted-foreground">{form.project ? PROJECT_ONLY_ANNOTATES : SETTINGS_DETAIL}</p>
+              <p className="text-sm text-muted-foreground" data-testid="settings-target">{SETTINGS_DETAIL}</p>
+              <ProjectPicker node={node} form={form} />
               {form.project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{form.project.message}</Notice>}
               {shown ? (
                 <SectionForm key={shown.id} section={shown} form={form} settings={view.reply.settings} project={project} apply={apply} />
@@ -166,11 +172,11 @@ function ProjectPicker({ node, form }: { node: NodeId; form: SettingsForm }) {
   const { project } = form
   const labelId = useId()
   return (
-    <div className="ml-auto flex items-center gap-2">
-      {project?.state === "loading" && <span role="status" className="text-xs text-muted-foreground">{READING_PROJECT}</span>}
-      <span className="text-sm text-muted-foreground" id={labelId}>{PROJECT}</span>
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-sm" id={labelId}>Compare project overrides</span>
+      <span className="text-xs text-muted-foreground">Read-only</span>
       <Select value={project?.root ?? NO_PROJECT_VALUE} onValueChange={(root) => form.chooseProject(root === NO_PROJECT_VALUE ? null : root)}>
-        <SelectTrigger size="sm" aria-labelledby={labelId} className="min-w-36 pointer-coarse:min-h-11" data-testid="settings-project">
+        <SelectTrigger size="sm" aria-labelledby={labelId} className="min-w-36 max-w-full pointer-coarse:min-h-11" data-testid="settings-project">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -178,6 +184,7 @@ function ProjectPicker({ node, form }: { node: NodeId; form: SettingsForm }) {
           {projects.map((listed) => <SelectItem key={listed.id} value={listed.root}>{listed.name}</SelectItem>)}
         </SelectContent>
       </Select>
+      {project?.state === "loading" && <span role="status" className="text-xs text-muted-foreground">{READING_PROJECT}</span>}
     </div>
   )
 }
@@ -198,8 +205,8 @@ function SaveBar({ form }: { form: SettingsForm }) {
         ))}
       {form.notice && <Notice tone="info" data-testid="settings-saved">{form.notice}</Notice>}
       {changed > 0 && (
-        <div className="flex items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
-          <span className="text-sm font-medium" role="status">{unsaved(changed)}</span>
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+          <span className="text-sm font-medium" role="status">{form.saving ? "Saving caudra.toml…" : `${unsaved(changed)} in caudra.toml`}</span>
           <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11" data-testid="settings-discard">
             {DISCARD}
           </Button>

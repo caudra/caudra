@@ -1,6 +1,6 @@
 {
   "files": "serve/files",
-  "changes": "serve/files",
+  "changes": "serve/changes",
   "preview": "serve/previews",
   "tasks": "serve/composer#background-work",
   "nodes": "serve/nodes#nodes-in-the-web-ui",

@@ -126,16 +126,3 @@ export function GuideSendButton({ disabled, sending, replace }: { disabled: bool
     />
   )
 }
-
-/** The keys under the composer while a prompt sent now waits, as the TUI's hint row shows them. */
-export function SendHints({ replace }: { replace: boolean }) {
-  return (
-    <p className="composer-hints" data-testid="send-hints">
-      {(["next", ...laterActions(replace)] as const).map((action) => (
-        <span key={action} title={SEND_TIPS[action]}>
-          <kbd>{SEND_KEYS[action]}</kbd> {action}
-        </span>
-      ))}
-    </p>
-  )
-}

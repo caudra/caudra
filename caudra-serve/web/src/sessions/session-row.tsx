@@ -211,16 +211,18 @@ function RowCount({
 
 /** Scrolls the list holding `element` as little as it takes to show it, once it shows the open
  * session. Only that list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
+export function revealRow(row: Element) {
+  const list = scrollerOf(row)
+  if (!list) return
+  const shown = list.getBoundingClientRect()
+  const box = row.getBoundingClientRect()
+  if (box.top < shown.top) list.scrollTop -= shown.top - box.top
+  else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
+}
+
 export function useRevealedWhileActive(element: RefObject<HTMLElement | null>, active: boolean) {
   useEffect(() => {
-    const row = element.current
-    if (!active || !row) return
-    const list = scrollerOf(row)
-    if (!list) return
-    const shown = list.getBoundingClientRect()
-    const box = row.getBoundingClientRect()
-    if (box.top < shown.top) list.scrollTop -= shown.top - box.top
-    else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
+    if (active && element.current) revealRow(element.current)
   }, [active, element])
 }
 

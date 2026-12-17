@@ -35,6 +35,16 @@ body { overflow: hidden; }
 :root { --close-reserve: 2rem; }
 .app-shell { height: 100dvh; padding-top: env(safe-area-inset-top); }
 .bottom-bar { padding-bottom: env(safe-area-inset-bottom); }
+.project-nav button:is([aria-current="location"], [aria-current="true"]) {
+  background-color: color-mix(in oklab, var(--sidebar-foreground) 10%, var(--sidebar));
+  box-shadow: inset 2px 0 var(--sidebar-foreground);
+}
+@media (pointer: fine) and (min-width: 768px) {
+  .project-nav :not(:hover, :focus-within) > .row-new-chat {
+    margin-inline-start: -1.5rem;
+    pointer-events: none;
+  }
+}
 button, [role="button"] { touch-action: manipulation; }
 .terminal-prediction {
   display: flex;

@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
-import { openSettings } from "./settings"
+import { openManage } from "./settings"
 
 const exec = promisify(execFile)
 const SEND_PATH = "/mail/send"
@@ -32,7 +32,7 @@ test("the Webhooks sheet creates a token whose secret shows once and posts, then
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-webhooks").click()
   const sheet = page.getByRole("dialog", { name: "Webhooks", exact: true })
   await expect(sheet).toBeVisible()

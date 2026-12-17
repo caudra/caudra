@@ -7,14 +7,14 @@ import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 export function PanelHeader({ title, topic, description, actions }: { title: string; topic?: HelpTopic; description: ReactNode; actions?: ReactNode }) {
   return (
     <SheetHeader>
-      <div className="flex items-center gap-1">
-        <SheetTitle>{title}</SheetTitle>
+      <div className="flex flex-wrap items-center gap-1">
+        <SheetTitle className="min-w-0 wrap-anywhere">{title}</SheetTitle>
         {topic && (
           <SheetClose asChild>
             <HelpButton topic={topic} label={title} />
           </SheetClose>
         )}
-        {actions && <div className="ml-auto flex items-center gap-1">{actions}</div>}
+        {actions && <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1">{actions}</div>}
       </div>
       <SheetDescription>{description}</SheetDescription>
     </SheetHeader>

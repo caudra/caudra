@@ -62,9 +62,16 @@ export function rowNeighbours(row: Locator): Promise<Neighbours> {
   })
 }
 
-/** The queue's rows, opening the queue sheet first on a phone once any sheet
- * still closing has gone. */
+/** The queue's rows, opening the tray from its count in the status line where
+ * it is shut, or the queue sheet on a phone once any sheet still closing has gone. */
 export async function trayRows(page: Page, phone: boolean): Promise<Locator> {
+  if (!phone) {
+    const summary = page.getByTestId("queue-summary")
+    await expect(summary).toBeVisible()
+    if ((await summary.getAttribute("aria-expanded")) !== "true") await summary.click()
+    await expect(page.getByTestId("queue-tray")).toBeVisible()
+    return page.getByTestId("owner-queued-prompt")
+  }
   const sheet = page.getByRole("dialog", { name: /^Queue/ })
   const state = await sheet.evaluateAll((sheets) => sheets[0]?.getAttribute("data-state") ?? null)
   if (phone && state !== "open") {

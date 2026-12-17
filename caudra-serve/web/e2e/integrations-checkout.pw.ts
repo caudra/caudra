@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
-import { hideSidebarSheet, openSettings } from "./settings"
+import { hideSidebarSheet, openManage } from "./settings"
 import { LIVE_SERVICE } from "./live"
 import { startSession } from "./actions"
 
@@ -60,7 +60,7 @@ async function openRequest(page: Page, runtime: Runtime, root: string, number: n
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   const settings = page.getByRole("main")
   const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })

@@ -74,9 +74,9 @@ export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOp
     onOpen()
   } : undefined
   return (
-    <Root className={cn("flex items-start gap-3 rounded-xl border bg-card p-3 text-card-foreground shadow-xs animate-in fade-in-0 duration-200 motion-reduce:animate-none", openCard && "cursor-pointer transition-colors hover:bg-accent/40", className)} onClick={openCard} {...props}>
+    <Root className={cn("flex min-w-0 items-start gap-2 rounded-lg border bg-card p-2.5 text-card-foreground focus-within:border-ring", openCard && "cursor-pointer hover:bg-accent/40", className)} onClick={openCard} {...props}>
       {leading}
-      <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+      <span aria-hidden className="flex h-8 w-6 shrink-0 items-center justify-center text-muted-foreground">
         <Icon className="size-4" />
       </span>
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -88,7 +88,7 @@ export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOp
           )}
           {pills}
         </div>
-        {meta && <div className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">{meta}</div>}
+        {meta && <div className="flex flex-wrap items-center gap-x-1.5 text-xs wrap-anywhere text-muted-foreground">{meta}</div>}
         {children}
       </div>
       {(aside || menu) && (

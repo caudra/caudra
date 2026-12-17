@@ -57,6 +57,7 @@ test("Server settings opens this node's first section, and a saved change surviv
   await openServerPage(page, "server-settings")
   await expect.poll(() => path(page)).toBe(FIRST_SECTION)
   await expect(page.getByTestId("settings-section-web")).toHaveAttribute("aria-current", "page")
+  await expect(page.getByTestId("settings-target")).toContainText("global caudra.toml")
 
   await saveUserAgent(page, "caudra-e2e/1")
   const row = field(page, USER_AGENT)
@@ -74,6 +75,13 @@ test("a switch turned back leaves nothing to save, and a group of choices is nam
 
   const toggle = page.getByRole("main").getByRole("switch", { name: RENDER_FALLBACK })
   await toggle.click()
+  await expect(page.getByTestId("settings-save")).toBeVisible()
+  const prompt = page.waitForEvent("dialog")
+  const leaving = page.getByTestId("leave-fleet").click()
+  const dialog = await prompt
+  expect(dialog.message()).toContain("caudra.toml")
+  await dialog.dismiss()
+  await leaving
   await expect(page.getByTestId("settings-save")).toBeVisible()
   await toggle.click()
   await expect(page.getByTestId("settings-save-bar")).toHaveCount(0)
@@ -184,6 +192,8 @@ test("a chosen project shows the values its file sets beside the global ones it 
 
   const row = field(page, THEME)
   const projectValue = row.getByTestId("settings-project-value")
+  await expect(page.getByTestId("settings-project")).toHaveAccessibleName("Compare project overrides")
+  await expect(page.getByTestId("node-settings")).toContainText("Read-only")
   await expect(projectValue).toHaveCount(0)
   await page.getByTestId("settings-project").click()
   await page.getByRole("option", { name, exact: true }).click()

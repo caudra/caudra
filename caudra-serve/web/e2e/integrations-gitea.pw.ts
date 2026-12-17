@@ -3,7 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { hideSidebarSheet, openSettings } from "./settings"
+import { hideSidebarSheet, openManage } from "./settings"
 import { appAction } from "./menus"
 import { LIVE_SERVICE } from "./live"
 import { startSession } from "./actions"
@@ -63,7 +63,7 @@ async function write(page: Page, path: string, status: number, action: () => Pro
 }
 
 async function openIntegrations(page: Page) {
-  await openSettings(page)
+  await openManage(page)
   await page.getByTestId("open-integrations").click()
   return page.getByRole("main")
 }
