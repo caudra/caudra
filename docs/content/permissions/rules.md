@@ -5,7 +5,7 @@ description: "Saved permission rules, TOML policy files, typed resources, MCP to
 
 ## Stored rules
 
-Use `/permissions` to manage stored conversation, project, and global rules and inspect policy. Builtin, configured, and trusted-plugin policy appears alongside stored rules. Each row reads as a sentence: the effect, the scope, how long it lasts, and who added it. Commands and command patterns in the list and the detail pane are coloured as shell code.
+`/permissions` lists your stored conversation, project, and global rules beside built-in, configured, and trusted-plugin policy. Each row reads as a sentence: the effect, the scope, how long it lasts, and who added it.
 
 ```text
 Allow  cargo test *              this project       you
@@ -14,122 +14,210 @@ Ask    bash: git push *          always             config
 Allow  bash: git log *           always             built-in
 ```
 
-A stored rule lasts for `this conversation`, `this project`, or `all projects`, and policy reads `always`. `other project`, `inactive`, and `revoked` mark rules that do not apply here. The origin is `you`, `config`, `plugin`, or `built-in`.
+| Column | Values |
+|---|---|
+| Lifetime | `this conversation`, `this project`, or `all projects` for a stored rule. Policy reads `always` |
+| Not applying here | `other project`, `inactive`, or `revoked` |
+| Origin | `you`, `config`, `plugin`, or `built-in` |
 
-The detail pane summarizes the selected rule in plain words: what it allows or refuses, where, for how long, and who added it. `Enter` focuses the pane without editing or revoking anything. The full scope, with named inputs, typed targets, context, and authority constraints, appears in Edit. Project-config trust rows open a separate confirmation.
+The list and detail pane colour commands and patterns as shell code. The pane explains the selected rule in plain words. Open `Edit` for the full scope, including named inputs, targets, context, and constraints. A project trust row opens a separate confirmation.
 
 | Key | Manager action |
 |---|---|
-| `Ctrl-N` | New rule |
-| `Ctrl-E` | Edit the selected stored rule, or Edit source when a verified local source is available |
+| `Ctrl-N` | Start a new rule |
+| `Ctrl-E` | Edit a stored rule or [edit a verified local source](#editing-policy-sources) |
 | `Ctrl-U` | Duplicate the selected stored rule |
-| `Ctrl-Y` | Copy the selected stored rule, leaving its source unchanged |
-| `Ctrl-K` | Start a separate Revoke review |
-| `Ctrl-F` | Cycle All, Here, Other, and History filters. History shows revoked records |
+| `Ctrl-Y` | Copy the selected stored rule |
+| `Ctrl-K` | Review a revocation |
+| `Ctrl-F` | Cycle through `All`, `Here`, `Other`, and `History`. `History` shows revoked records |
+| `Enter` | Focus the detail pane, without editing or revoking anything |
+| `Tab` / `Shift-Tab` | Switch focus between the list and the detail pane |
+| Arrows, `PageUp` / `PageDown` | Move in the focused pane |
 
-The toolbar also supports mouse input. Wide terminals show the list and details side by side. Narrow terminals show the focused pane. `Tab` / `Shift-Tab` switches focus, and arrows or `PageUp` / `PageDown` navigate the focused pane. The mouse wheel scrolls the pane under the pointer.
+The toolbar takes mouse clicks, and the mouse wheel scrolls the pane under the pointer. A wide terminal shows the list and the details side by side, and a narrow one shows the focused pane.
 
-Edit replaces the stored rule and retires its previous record when saved. Duplicate creates another rule without retiring the source. If a lifetime change crosses separate conversation and persistent databases, use explicit Copy instead of replacement. Copy and a later Revoke are separate reviewed writes, not an atomic move. Copy leaves every source rule active, including deny and ask rules.
+| Action | Result |
+|---|---|
+| `Edit` | Replaces the stored rule and retires its previous record when saved |
+| `Duplicate` | Creates another rule and leaves the source in place |
+| `Copy` | Creates a rule and keeps the original active, including an `ask` or `deny` rule |
+
+Caudra requires `Copy` when the destination uses a separate database, as when moving a rule from an ephemeral conversation to a project. To remove the original, review and confirm `Revoke` separately.
 
 ### Editing saved authority
 
-The editor has Rule, Targets, Arguments, Template, Changes, Scope, and Test sections. Use `Tab` or arrows to focus controls and `Enter` or Space to activate them. `Enter` while editing a field accepts that field only.
+Press `Ctrl-E` on a stored rule in `/permissions` to change what it covers. Use `Tab` or the arrow keys to focus a control and `Enter` or `Space` to activate it. `Enter` while editing a field accepts that field only.
 
-In Rule, choose a registered target, effect, lifetime, and project binding. Capability families are available only where offered by the target. Effects are Allow, Deny, and Ask. Saved lifetimes are Conversation, Project, and Global. Once belongs to a live prompt. Only Project lifetime takes a project binding, either the current project or an explicit absolute path. Workdir and template context are separate constraints. Changing lifetime or project binding does not rewrite them.
+| Section | What you set |
+|---|---|
+| `Rule` | The registered target, the capability family where the target offers one, the effect (`Allow`, `Deny`, or `Ask`), the lifetime (`Conversation`, `Project`, or `Global`), and the project binding |
+| `Targets` | The resources the rule covers, with their access, conditions, and match modes |
+| `Arguments` | A constraint on the whole tool input |
+| `Template` | A [command template](#command-templates) for a shell target |
+| `Changes`, `Scope` | The reviewed before and after, and the resulting scope |
+| `Test` | A [check against example input](#testing-a-draft) |
 
-Authoring uses the current host catalog, not tool names or arbitrary identity text. The implemented provider supports audited local Workcell registrations, subject to the current tool filter, agent mode, and host availability. MCP and plugin tool authority authoring is unavailable. Existing active rules remain inspectable and revocable. Label-only edits preserve their authority. Revoked records are inspection-only.
+`Rule` details:
 
-Targets offers only the selected registration's resource kinds, access types, conditions, and match modes:
+- `Once` belongs to a live prompt and is not a saved lifetime.
+- Only the `Project` lifetime takes a project binding: the current project or an explicit absolute path.
+- The working directory and the template context are separate constraints. Changing the lifetime or the project binding does not rewrite them.
+
+You can create rules only for audited local tools available under the current tool filter, agent mode, and host. This excludes MCP and plugin tools. You can still inspect, rename, or revoke any active rule. Revoked records are for inspection only.
+
+`Targets` offers only the selected target's resource kinds, access types, conditions, and match modes:
 
 | Resource | Offered match modes |
 |---|---|
-| File or directory | Exact path, filesystem subtree, Any |
-| Shell command | Exact command, token prefix, command template, Any |
-| URL | Exact URL, URL origin, URL subtree, Any |
-| Search query | Exact query, Any |
-| Environment-inspection custom resource | Exact value, Any |
+| File or directory | Exact path, filesystem subtree, `Any` |
+| Shell command | Exact command, token prefix, command template, `Any` |
+| URL | Exact URL, URL origin, URL subtree, `Any` |
+| Search query | Exact query, `Any` |
+| Environment inspection | Exact value, `Any` |
 
-Shell targets can have an exact, subtree, or Any workdir condition. Directory targets offer an exact recursion condition. Glob and Regex are command-slot modes, not general resource match modes. A rule matches when any of its targets does, and a target matches when all of its access, protection, and attribute conditions hold. Removing the last target leaves an invalid blank. Unrestricted resources and wildcard conditions require explicit choices.
+- A shell target can take an exact, subtree, or `Any` working-directory condition. A directory target offers an exact recursion condition.
+- `Glob` and `Regex` apply only to command slots.
+- A rule matches when any of its targets matches. A target matches when all of its access, protection, and attribute conditions hold.
+- Removing the last target leaves an invalid blank. An unrestricted resource or a wildcard condition needs an explicit choice.
 
-Arguments constrains the whole tool input independently of targets. Choose exact JSON input, selected JSON pointers, or explicitly unconstrained input. Missing input is distinct from JSON `null`. Changing a target does not remove an existing input constraint. Supply replacement input or explicitly choose Keep old input pin when retaining that constraint is intended.
+`Arguments` constrains the whole tool input, separately from the targets:
 
-A value Caudra stores only as a fingerprint reads `a fixed value Caudra can't show`, and sanitized review labels do not recover it. Such a constraint stays in force until you choose a replacement mode and enter a value. Label-only changes can keep it unchanged. New rules, copies, and authority expansions require reviewable values. A display label cannot substitute for a missing target or input.
+- Choose exact JSON input, selected JSON pointers, or explicitly unconstrained input. Missing input differs from JSON `null`.
+- Changing a target keeps an existing input constraint. Supply replacement input, or choose `Keep old input pin` to keep the constraint on purpose.
 
-Choose Preview (`Ctrl-P`), inspect the before/after Changes and resulting Scope, and confirm the listed authority changes when required. Save (`Ctrl-S`) is a separate action and waits for durable acknowledgment. Background validation never saves. Draft or context changes invalidate the reviewed preview and require fresh review. Saving a grant or relaxing a restriction can release pending requests after policy rechecks.
+A value Caudra cannot show again reads `a fixed value Caudra can't show`. The constraint stays in force until you choose a replacement mode and enter a value, and a label-only change keeps it. New rules, copies, and changes that widen authority need values you can review. A display label cannot stand in for a missing target or input.
+
+To save the draft:
+
+1. Choose `Preview` (`Ctrl-P`).
+2. Check the before and after in `Changes` and the resulting `Scope`, and confirm the listed authority changes when Caudra asks.
+3. Choose `Save` (`Ctrl-S`). Validation alone never saves.
+
+Any change to the draft or its context discards the reviewed preview, so preview again. Saving a grant or relaxing a restriction can release waiting permission prompts, after policy checks them again.
 
 ### Command templates
 
-To create a template without a live request or historical proposal:
+A command template lets a shell rule cover one command shape with variable arguments, without a live request or a [suggested pattern](/docs/permissions/patterns/#suggested-patterns).
 
-1. Choose New and select the registered local shell target. In Targets, add a Command target and configure its access and protection conditions.
-2. Open Template. Enter a concrete Source for analysis, an absolute Analysis workdir, and a template name. Choose Create template.
-3. The host derives the argument list, roles, and execution context through nonexecuting analysis. The initial template has only fixed literal arguments and no slots.
-4. Select an eligible data or unknown-role argument and use Add/unlink slot to make it variable. Configure the remaining Rule and Arguments fields, then Preview, review, and Save.
+1. In `/permissions`, choose `New` and select the local shell tool. In `Targets`, add a `Command` target and set its access and protection conditions.
+2. Open `Template`. Enter one complete, static shell command in `Source for analysis`, an absolute `Analysis workdir`, and a template name.
+3. Choose `Create template` to see the arguments, their roles, and the execution context without running the command. All arguments start as fixed literals.
+4. Select a data or unknown-role argument and choose `Add/unlink slot` to make it variable.
+5. Fill in `Rule` and `Arguments`, then [preview, review, and save](#editing-saved-authority).
 
-Analysis requires one complete, static, reviewable shell command. It checks current binding and eligibility without executing the source. Creating a template does not add historical observations or prove that the command is safe.
+Creating a template adds no observations to suggested patterns and does not prove that the command is safe.
 
-Typed slot controls edit labels, allowed values, Exact, Glob, Regex, Any, and tuple or independent combinations. Their matching rules are described in the [argument pattern inspector](/docs/permissions/patterns/#argument-pattern-inspector). Manually added values and tuples are constraints, not observed evidence. Link to selected slot requires equal source arguments. Removing a slot requires an explicit fixed replacement for every occurrence. Adding, unlinking, linking, or removing slots requires fresh host analysis before the structural change is applied.
+Slot controls let you set labels, allowed values, match modes, and combinations as in the [argument pattern inspector](/docs/permissions/patterns/#argument-pattern-inspector).
 
-Discover activation and duplicated or copied templates also require fresh source analysis against the current registration. Historical context is not reused as current execution authority. Lifetime remains independent of the template's workdir and project context.
+- Values and tuples you add by hand are constraints, never observed evidence.
+- `Link to selected slot` needs equal source arguments.
+- Removing a slot needs a fixed replacement for every occurrence.
+- Caudra checks the command again when you add, unlink, link, or remove a slot.
+- Creating a permission from `Discover`, duplicating a template, or copying one requires a new check against the current target. The original context grants no permission.
+
+The lifetime stays independent of the template's working directory and project context.
 
 ### Testing a draft
 
-After a valid preview, open Test, enter example JSON input for the registered target, and choose Test, never execute. Analysis uses the current session binding and accepts a workdir in input only when the host supports it. No sample command or tool call is executed.
+The `Test` section of the [rule editor](#editing-saved-authority) checks example input in the current session without running the tool.
 
-Matches this rule reports whether the draft covers that example. Effective policy separately reports Allowed by policy, Prompt, or Denied with the draft included. Other rules and execution restrictions can change that outcome. Allowed by policy is not a promise of execution. Dispatch gates are checked again when a real call runs.
+1. Preview a valid draft.
+2. Open `Test` and enter example JSON input for the registered target. The input may name a working directory only when the target supports one.
+3. Choose `Test, never execute`.
+
+| Result row | Values |
+|---|---|
+| `Matches this rule` | `YES` or `NO`: whether the draft covers the example |
+| `Effective policy` | `Allowed by policy · not an execution promise`, `PROMPT still required`, or `DENIED · <reason>`, with the draft included |
+| `Execution gates` | `Rechecked at execution; this test executes nothing` |
+
+Other rules and execution restrictions can change the outcome of a real call, and Caudra checks the call again when it runs.
 
 ### Editing policy sources
 
-Edit source opens a verified policy file or loaded plugin entrypoint in the workbench. Caudra checks its path and loaded content before opening it. Saving a `permissions.toml` [reloads the policy](/docs/configuration/#hot-reload), but it never grants project-config trust. Changed project allows wait for trust review. Saving a plugin entrypoint changes nothing until `/reload`.
+In `/permissions`, press `Ctrl-E` on a local policy to open its file or plugin entrypoint in the workbench. Caudra checks the path and contents first.
 
-Verified-source editing currently requires Unix. Saves check the retained file identity and contents and refuse changed sources or symlink substitutions. Existing dirty remote tabs remain separate and are restored when you return.
+| Saved file | Effect |
+|---|---|
+| `permissions.toml` | [Reloads the policy](/docs/configuration/#hot-reload). Changed project allows wait for trust review, because saving never grants project-config trust |
+| Plugin entrypoint | Nothing changes until `/reload` |
 
-Builtin policy, remote policy, and entries without a verified local source or supported editing API remain read-only in the manager. A navigable local plugin entrypoint enables text editing, not typed plugin authority authoring. Editing source policy never creates a stored override.
+- Editing a verified source works only on Unix.
+- A save refuses a source that changed on disk or was swapped for a symlink.
+- Unsaved remote tabs stay separate and come back when you return.
+- Built-in policy, remote policy, and entries without a verified local source stay read-only in the manager.
+- A local plugin entrypoint opens for text editing only, never for typed plugin authority.
+- Editing a source never creates a stored override.
 
 ### Storage and recovery
 
-Project and global prompt decisions are stored in the `permission.rules` row of Caudra's owner-only SQLite state database. Authorization uses SHA-256 digests for exact input and resource constraints. Selected-input authorities use JSON pointers and a digest. Host-derived command patterns are clear-text policy, such as `git diff *`.
+Caudra keeps project and global decisions in its state database and conversation rules with the session.
 
-Argument patterns and names-only browse grants use new durable selector or capability tags, and a token prefix that ends inside a [path component](/docs/permissions/shell/#path-components) uses new pattern syntax. Older binaries cannot open permission state containing those grants. There is no backward-compatibility layer. Update every Caudra process sharing the database before using these scopes, including sessions in other projects.
+- The database file is readable only by your user and is not encrypted.
+- Review descriptions show paths, command patterns, and recognised input names and values. Caudra redacts likely secrets and omits bulk content and unrecognised fields. Descriptions can still contain private project information.
+- A description marked `approved`, `recovered`, or `unavailable` never changes a rule. Exact input must match even the fields the description omits.
+- Caudra saves an approval before it runs the call. If saving fails, the approval fails and the TUI prompt stays open.
+- An [ephemeral session](/docs/sessions/#ephemeral-sessions) still reads and writes project and global decisions in the state database. Its conversation rules disappear with it.
 
-The permission manager also upgrades the database schema to block delayed session saves. The upgrade requires other database users to close and creates a backup before changing the schema. It preserves existing rules without rebinding their authority. Older binaries cannot reopen the upgraded database.
+Some changes need every Caudra process on the machine updated:
 
-Separate typed review metadata stores meaningful sanitized paths, command patterns, and recognized first-party input names and values. Likely secrets are redacted, bulk content and unrecognized fields are omitted, and descriptions are bounded. These descriptions can contain private project information even after sanitization. The database is owner-only, not encrypted. Review provenance is approved, recovered, or unavailable. Review metadata never grants authority or relaxes a stored constraint. Displayed omitted fields remain constrained for exact-input rules.
+- Argument patterns, names-only browse grants, and a token prefix that ends inside a [path component](/docs/permissions/shell/#path-components) are new kinds of grant. An older Caudra cannot open permission state that holds one. Update every Caudra process that shares the database, sessions in other projects included, before you use these scopes.
+- The permission manager upgrades the database once. The upgrade needs every other Caudra process using the database closed. It takes a backup and keeps existing rules as they were. An older Caudra cannot reopen the upgraded database.
 
-Conversation rules are stored with the session. A persistent write must finish before Caudra executes the approved call. If storage fails, the durable approval fails and the prompt remains open in the TUI.
+| Task | Command |
+|---|---|
+| Repair older review descriptions | [`caudra permissions repair-review`](/docs/cli/permissions/#repairing-review-descriptions) |
+| Move rules to another project or a renamed directory | Run a read-only [inventory](/docs/cli/permissions/#inventory-stored-rules), then [review the transfer](/docs/cli/permissions/#rebinding-stored-rules) |
+| Summarise logged prompts, decisions, and paired waits | [`caudra permissions audit`](/docs/cli/permissions/#audit-permission-events) |
 
-Older review metadata requires the explicit [`caudra permissions repair-review`](/docs/cli/permissions/#repairing-review-descriptions) command. Its default is a dry run. Applying it repairs descriptions across persistent rules and stored conversations, takes a SQLite backup, and leaves authorization unchanged. Unverified historical values stay unavailable. Use `--retry-unavailable` to retry unavailable or incomplete recovered reviews while preserving approved reviews and existing verified labels.
+`caudra permissions repair-review` runs as a dry run by default. Applying it repairs descriptions across persistent rules and stored conversations, takes a backup, and leaves authorization unchanged.
 
-Use `--database` to select an existing canonical absolute `caudra.db` path, and check the database path in the report before applying. Development binaries default to the separate `caudra-debug` namespace. The [CLI reference](/docs/cli/permissions/) shows how to target the production database explicitly.
+- Values Caudra cannot verify stay unavailable.
+- `--retry-unavailable` retries unavailable or incomplete recovered reviews, and keeps approved reviews and verified labels.
+- `--database` selects an existing canonical absolute `caudra.db` path. Check the [database path](/docs/cli/permissions/#choose-the-database) in the report before you apply.
 
-Ephemeral runs still read and write project and global permission decisions in the persistent state database. Conversation rules stay with the temporary session and disappear with it.
+Rebinding is fresh authorization for the destination:
 
-For rules bound to another project or a renamed directory, use the read-only [CLI inventory and reviewed rebind](/docs/cli/permissions/). Authorization never follows an old stored project's current symlink to transfer authority. Rebinding is fresh authorization for the destination. Unknown hashes need verified candidates, and unsupported input constraints need fresh grants. Related deny or ask rules can block a transfer and remain active at the source when copied. Project-config trust and YOLO are never transferred.
+- Authorization never follows an old project's current symlink.
+- Unknown hashes need verified candidates, and unsupported input constraints need fresh grants.
+- A related deny or ask rule can block a transfer. A copied deny or ask rule stays active at the source.
+- Project-config trust and YOLO never transfer.
 
-Use [`caudra permissions audit`](/docs/cli/permissions/) for a bounded, read-only summary of logged prompts, decisions, and paired waits. Counts measure events, not unique requests or a prompt rate. Wait summaries exclude duplicate or colliding pairing keys. The CLI reference lists sampling limits and timestamp filtering.
+`caudra permissions audit` samples events without changing them. Counts measure events, not unique requests or a prompt rate. Wait summaries exclude records that cannot be paired uniquely. See the CLI reference for sampling limits and timestamp filters.
 
 ## TOML policy
 
-Caudra reads policy from:
+In `permissions.toml`, `deny` and `ask` rules apply immediately, while only valid shell patterns can grant access.
 
-- Global: `~/.config/caudra/permissions.toml`
-- Project: `.caudra/permissions.toml`
+```mermaid
+flowchart TD
+  Rule{Per-tool rule} -->|deny or ask| Active[Active]
+  Rule -->|allow| Shell{Native shell?}
+  Shell -->|no| Review[Inactive, needs review]
+  Shell -->|yes| File{Which file?}
+  File -->|global| Active
+  File -->|project| Trust{Project policy trusted?}
+  Trust -->|yes| Active
+  Trust -->|no| Untrusted[Inactive until you trust it]
+```
 
-TOML supports `deny`, `ask`, and `allow`. Deny and ask rules are active from global and project config. Only validated shell allow patterns can grant authority. Global shell allows are active immediately and bind to Caudra's native Workcell shell contract. Other name-only allows remain inactive review candidates.
+Caudra applies both files together. In `/permissions`, look under `Active policy · read-only` and `Needs review · inactive`.
 
-Project shell allows require trust before they become active. On startup, the TUI opens `/permissions` and offers to trust the project policy digest for the canonical project. The digest covers project shell allows and every project deny or ask rule. Editing any of them invalidates trust, and `/permissions` can revoke trust explicitly. Non-interactive modes leave untrusted project allows inactive. Project deny and ask rules remain active without trust because they only restrict access. Changing projects with `/cd` reloads the destination policy before further tool calls.
+| File | When a shell allow takes effect |
+|---|---|
+| Global `~/.config/caudra/permissions.toml` | Immediately for Caudra's own shell tool |
+| Project `.caudra/permissions.toml` | After you trust the project policy |
 
-The TUI also reloads both files when they change on disk, before further tool calls. Deny and ask rules apply at once. An edit to the project rules invalidates trust, so project allows stay inactive until you review them in `/permissions`. A `[review permissions]` chip in the status bar opens the review. Neither the agent nor a repository can grant access by writing the file. A file that fails to load denies every tool call until it loads again, as at startup, and a red `[permissions.toml invalid]` chip stays in the status bar meanwhile. See [Hot reload](/docs/configuration/#hot-reload).
+To manage project trust:
 
-A checkout of a git repository also accepts trust granted at the same place in a linked worktree or other checkout of that repository, as long as the digest is identical. The grant itself stays with the checkout where you made it. Revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers and the [project `init.lua`](/docs/plugins/#project-trust) follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
+- On startup, the TUI opens `/permissions` and offers to trust the project policy for that project directory.
+- Trust covers the project shell allows and every project deny and ask rule. Editing any of them withdraws trust, and `/permissions` can revoke it.
+- Non-interactive modes leave untrusted project allows inactive.
+- Neither the agent nor a repository can grant access by writing the file.
 
-An unreadable or malformed permissions file fails closed. Caudra disables inherited allows and denies tool calls until the file is fixed.
+Trust granted in one checkout of a git repository also counts at the same place in its linked worktrees and other checkouts, as long as the project policy is identical. The grant stays with the checkout where you made it, and revoking trust in any checkout revokes it at the same place in all of them. Project MCP servers and the [project `init.lua`](/docs/plugins/#project-trust) follow the same rule. See [Trust across checkouts](/docs/worktrees/#trust-across-checkouts).
 
-The file starts with `version = 3`. A file without it counts as version 1, which Caudra upgrades as it reads it. A version newer than this build reads fails closed the same way, so an older Caudra never applies rules it would misread. See [Config file versions](/docs/configuration/#config-file-versions).
-
-A project `prompt` default cannot weaken a global `deny` default, including per-tool and MCP defaults.
-
-`/permissions` lists inactive entries as `needs review` and shows trusted config policy. Source-backed policy is separate from stored rules. Use [Edit source](#editing-policy-sources) when a verified local source is available, then reload and review any required trust separately.
+This example asks before every shell command except four reads, and denies `sudo`, `rm -rf`, and the GitHub server's `admin_delete` tool:
 
 ```toml
 default = "prompt"
@@ -188,48 +276,107 @@ deny = ["admin_delete"]
 
 <!-- /caudra-docgen:permissions-keys -->
 
-Shell allow and ask patterns use literal tokens followed by an optional bare `*` token. The wildcard matches zero or more complete arguments. It must be separated by a space, so `git status *` is valid and `git status*` is rejected. The last literal token may instead end in `*` right after `/`, `=`, `:`, or `@`, which leaves the rest of that one argument open as a [path component](/docs/permissions/shell/#path-components) does. `gh api repos/acme/*` matches `gh api repos/acme/tool` with nothing after it, and `gh api repos/acme/* *` also allows more arguments. `allow = true` is the all-command `*` pattern for native shell tools. Patterns contain at most eight tokens and 256 bytes. Literal tokens may contain ASCII letters, digits, `.`, `_`, `/`, `@`, `:`, `=`, `+`, and `-`.
+### Reloading and invalid files
 
-Token prefix patterns do not authorize redirects to ordinary files or heredocs. These produce a protected request carrying the complete original command. Literal `/dev/null` redirects and file descriptor duplication such as `2>&1` can remain reviewable when their effects are understood. Argument patterns exclude all redirects. Path-qualified executables remain path-qualified, so `git status *` does not authorize `/tmp/git status`.
+The TUI [reloads](/docs/configuration/#hot-reload) global and project `permissions.toml` changes before further tool calls. `/cd` loads the destination's policy the same way.
 
-No configured allow covers a protected command, whatever its pattern. If no deny rule matches the command, Caudra prompts you to review its text rather than applying a rule that does not match its structure.
+- Deny and ask rules apply at once.
+- An edit to project rules withdraws trust, so project allows stay inactive until you review them. A `[review permissions]` chip in the status bar opens the review.
+- A file that is unreadable or malformed fails closed. Caudra turns off inherited allows and denies every tool call until the file loads again, and a red `[permissions.toml invalid]` chip stays in the status bar meanwhile.
+- The file starts with `version = 3`. Caudra upgrades a file without `version`, which counts as version 1, as it reads it. A version newer than this build reads fails closed, so an older Caudra never applies rules it would misread. See [Config file versions](/docs/configuration/#config-file-versions).
+- A project `prompt` default cannot weaken a global `deny` default, per-tool and MCP defaults included.
 
-Deny and ask rules also check each command a line may run. They see the command behind a [runner](/docs/permissions/shell/#runners) or wrapper such as `timeout`, `flock`, `env`, `exec`, or `xargs`, and git's subcommand past global options such as `-C` and `-c`. They see the commands inside loops, functions, and substitutions, `[ … ]` tests included. They also read the shell code a program is handed:
+To change policy, [edit the verified local source](#editing-policy-sources), then review any trust it needs.
 
-- code given to `bash -c`, `su -c`, `su --session-command`, `runuser -c`, `script -c`, `flock -c`, `sudo -s`, or `sudo -i`
-- a script a shell reads from a heredoc or a here-string, behind any wrapper, as in `sudo sh <<'SH'`, also when it names `/dev/stdin`, `/dev/fd/0`, or `/proc/self/fd/0` as its script
-- the commands a shell reads from standard input when no word names a command for `su`, `runuser`, `sudo -s`, `chroot`, `nsenter`, `unshare`, `fakeroot`, `sg`, `script`, `systemd-run -S`, or `toolbox enter`, as in `echo 'git push' | su root`, and the job `at` or `batch` reads from it
-- the string `watch` or `sg` hands its shell, the first operand of `entr -s`, and the commands `hyperfine` times or runs with `--prepare`, `--setup`, `--conclude`, and `--cleanup`
-- the words `eval` joins, also after `--`, and the code `trap` sets
-- the command `parallel` builds, where each argument is a word built at run time, and each argument it runs as a command when it names none
-- the remote command `ssh` sends, and the command an `ssh -o ProxyCommand=` option runs, also when options follow the destination
-- a command line given to a flag such as `tar --to-command` or `rsync -e`, or set by an `Exec` property, as in `systemd-run -p ExecStartPre=…`
+### Shell patterns
 
-Caudra parses the code of `bash` and `sh` only. Bash's parser cannot read other shells faithfully, such as `zsh`, `dash`, `ksh`, `fish`, `csh`, or `pwsh`, so any code handed to one or fed to its standard input counts as code Caudra cannot read. `zsh --version` and a shell named as a package, as in `apt-get install zsh`, run no code.
+A shell `allow` or `ask` pattern in `permissions.toml` consists of literal tokens with an optional final wildcard.
 
-After `sudo`, a wrapper whose options Caudra cannot read, or a flag that runs a command, any later word may start the command. Such a word never counts as `source`, `eval`, or `trap`, because only `command` and `builtin` run a builtin. A shell there runs code only when one of its own flags hands it some, such as `zsh -c`, `fish -C`, `cmd /c`, or `pwsh -Command`, or when its command is fed standard input. Any other word after it names a script. `parallel` there runs commands only with arguments after `:::` or `::::`, and the code `watch`, `ssh`, or `hyperfine` there is handed counts only when it names a command or holds an expansion. So a `git push *` deny still runs `sudo cp -r source /opt/app`, `sudo apt-get install bash 2>&1 | tail -5`, `sudo chown -R me ./cmd`, and `find . -exec grep -l parallel {} +`. Caudra reads the code handed to the first 16 such words, and code handed to any later one counts as code it cannot read. A word that `find -exec` or `xargs -I` fills in for each file or line, such as `{}`, may be any words, and so may the input `xargs` appends to its command, so `printf push | xargs git` matches a `git push *` deny. These rules match the executable by its name, so `/bin/rm -rf build` cannot dodge a `rm *` deny, and a prefix rule for `/usr/bin/git push` names `git push` wherever it runs. On macOS and Windows they also ignore case, and on Windows they ignore a trailing `.exe` and the name may follow a `\`. Allows match the reviewed text, apart from the runners that only change how a command runs.
+- The `*` matches zero or more complete arguments. It needs a space before it, so `git status *` is valid and `git status*` is refused.
+- The last literal token may instead end in `*` right after `/`, `=`, `:`, or `@`. That leaves the rest of the one argument open, as a [path component](/docs/permissions/shell/#path-components) does. `gh api repos/acme/*` matches `gh api repos/acme/tool` with nothing after it, and `gh api repos/acme/* *` also allows more arguments.
+- `allow = true` is the `*` pattern, which covers every command of a native shell tool.
+- A pattern holds at most eight tokens and 256 bytes. A literal token may contain ASCII letters, digits, `.`, `_`, `/`, `@`, `:`, `=`, `+`, and `-`.
+- A path-qualified executable stays path-qualified, so `git status *` does not allow `/tmp/git status`.
+- [Argument patterns](/docs/permissions/patterns/#argument-pattern-inspector) have their own constraints and cannot be written in TOML.
 
-A word built at run time may stand for any words, so a deny or ask rule you write matches it. `git "$SUBCOMMAND" origin`, `"$TOOL" push`, and `git -C "$dir" push` all match a `git push *` deny. Shell code that Caudra cannot read could run any command, so every deny and ask rule you write matches it. That covers these cases:
+For shell allow and ask rules, the most specific matching pattern wins, and ask wins a tie. Any matching deny blocks the whole call. Order in the file has no effect, so a catch-all `ask = ["*"]` can sit beside more specific read-only allows.
+
+Redirects and protected commands:
+
+- A token prefix never allows a redirect to an ordinary file or a heredoc. Such a line becomes a protected request that carries the complete command. A literal `/dev/null` redirect and descriptor duplication such as `2>&1` can stay reviewable.
+- An argument pattern allows no redirect at all.
+- No configured allow covers a protected command. Caudra asks by default. See [protected commands and broad grants](/docs/permissions/shell/#protected-commands-and-broad-grants).
+
+### What deny and ask rules see
+
+Shell `deny` and `ask` rules check commands that Caudra recognises inside a line, including those started by known wrappers. Allows match the reviewed text, apart from [runners](/docs/permissions/shell/#runners) that only change how a command runs.
+
+| Where the command sits | What the rules check |
+|---|---|
+| Behind a runner or wrapper | The command behind `timeout`, `flock`, `env`, `exec`, `xargs`, and the like |
+| Behind git's global options | git's subcommand past options such as `-C` and `-c` |
+| Inside shell structure | Commands in loops, functions, and substitutions, `[ … ]` tests included |
+| In code a flag hands a shell | `bash -c`, `su -c`, `su --session-command`, `runuser -c`, `script -c`, `flock -c`, `sudo -s`, `sudo -i` |
+| In a heredoc or here-string script | The script a shell reads, behind any wrapper, as in `sudo sh <<'SH'`, also when it names `/dev/stdin`, `/dev/fd/0`, or `/proc/self/fd/0` as its script |
+| On standard input | The commands a shell reads when no word names a command, for `su`, `runuser`, `sudo -s`, `chroot`, `nsenter`, `unshare`, `fakeroot`, `sg`, `script`, `systemd-run -S`, or `toolbox enter`, and the job `at` or `batch` reads |
+| In strings other programs hand a shell | The string `watch` or `sg` hands its shell, the first operand of `entr -s`, and the commands `hyperfine` times or runs with `--prepare`, `--setup`, `--conclude`, and `--cleanup` |
+| In `eval` and `trap` | The words `eval` joins, also after `--`, and the code `trap` sets |
+| In `parallel` | The command it builds, where each argument is a word built at run time, and each argument it runs as a command when it names none |
+| In `ssh` | The remote command, and the command an `ssh -o ProxyCommand=` option runs, also when options follow the destination |
+| In command-line flags and properties | A command given to a flag such as `tar --to-command` or `rsync -e`, or set by an `Exec` property, as in `systemd-run -p ExecStartPre=…` |
+
+For example, `echo 'git push' | su root` matches a `git push *` deny.
+
+Rules match the executable by its name:
+
+- `/bin/rm -rf build` cannot dodge an `rm *` deny, and a prefix rule for `/usr/bin/git push` names `git push` wherever it runs.
+- On macOS and Windows, the name ignores case. On Windows, it also ignores a trailing `.exe`, and it may follow a `\`.
+
+Caudra parses the code of `bash` and `sh` only. Code handed to or fed to another shell, such as `zsh`, `dash`, `ksh`, `fish`, `csh`, or `pwsh`, counts as [code Caudra cannot read](#code-caudra-cannot-read). `zsh --version` and a shell named as a package, as in `apt-get install zsh`, run no code.
+
+### Words that may start a command
+
+Shell `deny` and `ask` rules treat each word after `sudo`, an unreadable wrapper option, or a flag that runs a command as a possible command name.
+
+- Such a word never counts as `source`, `eval`, or `trap`.
+- A shell there runs code only when its own flag hands it some, such as `zsh -c`, `fish -C`, `cmd /c`, or `pwsh -Command`, or when its command is fed standard input. Any other word after the shell names a script.
+- `parallel` there runs commands only with arguments after `:::` or `::::`. Code handed to `watch`, `ssh`, or `hyperfine` there counts only when it names a command or holds an expansion.
+- Caudra reads the code handed to the first 16 such words. Code handed to any later one counts as code Caudra cannot read.
+- A word that `find -exec` or `xargs -I` fills in for each file or line, such as `{}`, may be any words, and so may the input `xargs` appends to its command. `printf push | xargs git` therefore matches a `git push *` deny.
+
+A `git push *` deny therefore leaves these commands to the other rules: `sudo cp -r source /opt/app`, `sudo apt-get install bash 2>&1 | tail -5`, `sudo chown -R me ./cmd`, and `find . -exec grep -l parallel {} +`.
+
+### Code Caudra cannot read
+
+In a shell `deny` or `ask` pattern, a word built at run time can match any words at that position. `git "$SUBCOMMAND" origin`, `"$TOOL" push`, and `git -C "$dir" push` all match a `git push *` deny.
+
+Shell code that Caudra cannot read could run any command, so every deny and ask rule you write matches it too:
 
 - code built at run time, as in `bash -c "cd $d && git push"` or `eval "$cmd"`, and a heredoc script with expansions
 - a script that `source` or `.` runs, and a builtin that evaluates its words, such as `let` or `printf -v 'a[$(git push)]' x`
 - a name that is not plain given to `declare`, `typeset`, `local`, `export`, `readonly`, or `unset`, as in `unset 'a[$(git push)]'`, because Bash evaluates its subscript
-- a shell that reads its script from a pipe or a redirected file, as in `curl -s x | bash` or `bash < ship.sh`. The last redirect, heredoc, or here-string on standard input is the one it reads, so `bash <<< 'echo hi' < ship.sh` reads `ship.sh`
+- a shell that reads its script from a pipe or a redirected file, as in `curl -s x | bash` or `bash < ship.sh`. The shell reads the last redirect, heredoc, or here-string on standard input, so `bash <<< 'echo hi' < ship.sh` reads `ship.sh`
 - code handed to or fed to a shell other than `bash` and `sh`
 - code that does not parse, code nested more than two shells deep, and code past the first 64 pieces of shell code a line holds
 - a line that does not parse
 
-Caudra's default asks, such as `git checkout *`, fire only when the words they name are literal. With no deny rules, [YOLO mode](/docs/permissions/#yolo-mode) still runs every line.
+Caudra's built-in asks, such as `git checkout *`, apply only when the words they name are literal. [YOLO mode](/docs/permissions/#yolo-mode) skips asks even on unreadable lines.
 
 Deny rules guard against mistakes and are not a sandbox. They do not see what a program Caudra does not know runs, or what a script file such as `bash ship.sh` runs.
 
-For shell allow and ask rules, the most specific matching pattern wins and ask wins a tie. Any matching deny still blocks the complete call. Rule order in the file has no effect. A catch-all `ask = ["*"]` can therefore coexist with more specific read-only allows.
+### Built-in shell defaults
 
-Caudra also asks by default for these command families unless a configured or remembered allow covers them: `rm`, destructive Git operations, `chmod`, `chown`, `dd`, `mkfs`, network transfer and remote-login commands, and process termination commands.
+Caudra asks by default for these command families unless a configured or remembered allow covers them: `rm`, destructive Git operations, `chmod`, `chown`, `dd`, `mkfs`, network transfer and remote-login commands, and process termination commands.
 
-Caudra allows `echo` by default when every argument is literal after quoting, so the reviewed text is exactly what the shell runs. Parameter expansion, command substitution, globs, tildes, braces, redirects, and operators all fall back to the normal prompt, and a configured ask or deny still overrides the default. Single quotes keep their contents literal, so `echo '$HOME'` is allowed while `echo $HOME` asks.
+Caudra allows `echo` by default when every argument is literal after quoting, so the reviewed text is exactly what the shell runs.
 
-A configured scope uses glob-like matching, whatever its effect:
+- Parameter expansion, command substitution, globs, tildes, braces, redirects, and operators fall back to the normal prompt.
+- Single quotes keep their contents literal, so `echo '$HOME'` runs while `echo $HOME` asks.
+- A configured ask or deny still overrides the default.
+
+### Scope patterns and paths
+
+A configured scope uses glob-like matching for `allow`, `deny`, and `ask`, subject to the stricter [shell pattern syntax](#shell-patterns).
 
 | Pattern | Matches |
 |---|---|
@@ -241,30 +388,43 @@ A configured scope uses glob-like matching, whatever its effect:
 | `dir/**` | The directory and descendants, using path components |
 | Other | Exact text |
 
-New remembered decisions use structured matching. Prefix authorities use the strict token grammar above. Argument patterns use the separate inspector constraints and are not TOML shell patterns.
+Configured filesystem exact and subtree scopes resolve paths on the rule side only. Tool arguments and shell text stay as written.
 
-Configured filesystem exact and subtree scopes expand only a leading `~` or `~/` on the rule side. Relative paths resolve against the explicit permission project base, then normalize with existing symlinks. Embedded `~` and `~user` stay literal. Generic raw-prefix scopes such as `prefix*` keep their text-prefix semantics. Tool arguments and shell text are unchanged. If a required home directory or path cannot be resolved, policy fails closed.
+- A leading `~` or `~/` expands to your home directory. An embedded `~` and `~user` stay literal.
+- A relative path resolves against the permission project base, then follows existing symlinks.
+- A raw-prefix scope such as `prefix*` keeps matching text prefixes.
+- If Caudra cannot resolve a required home directory or path, the policy fails closed.
 
 ## Typed resources
 
-Structured requests distinguish files, directories, URLs, commands, queries, and custom resources.
+A permission rule matches each kind of resource in its own way: files, directories, URLs, commands, queries, and custom resources.
 
 - File matching uses normalized path components and resolves existing symlinks.
-- Protected paths such as `.git`, `.ssh`, `.aws`, and dotenv files require exact authority.
-- Access outside the project prompts even when ordinary project reads and writes are trusted, apart from the scratch directory. Reads also run without a prompt in the repository's main checkout and its linked worktrees.
-- URL matching and fetching reject credentials and ambiguous encoded path separators or dot segments.
+- Protected paths such as `.git`, `.ssh`, `.aws`, and dotenv files need exact authority.
+- Access outside the project asks even when ordinary project reads and writes are trusted, apart from the scratch directory. Reads also run without a prompt in the repository's main checkout and its linked worktrees.
+- URL matching and fetching refuse credentials and ambiguous encoded path separators or dot segments.
 - Shell authority includes the initial working directory.
-- A deny that intersects any resource blocks the complete call.
+- A deny that intersects any resource blocks the whole call.
 
-File-write tools remain pre-allowed inside the project working directory and anywhere under the [scratch root](/docs/configuration/#directory-layout), which holds the directory `TMPDIR` points at. Approval covers the root rather than one project's subdirectory inside it, so `/cd` cannot strand a path the model was already given. Paths beside the root under the shared temp root still prompt. Read-only filesystem tools declare scopes and trusted native policy allows them by default. Loading a skill is allowed by default wherever the skill lives. A skill name is a catalog key rather than a path, so the tool can only open a `SKILL.md` under Caudra's own skill directories or read a skill built into the binary. Explicit deny rules can therefore block `file_read`, `file_glob`, `file_grep`, `file_index`, `skill`, or image access without adding normal prompt noise.
+Some file tools run without a prompt by default, so a deny rule is how you block them:
+
+| Tool | Allowed by default |
+|---|---|
+| File-write tools | Inside the project working directory and anywhere under the [scratch root](/docs/configuration/#directory-layout), which holds the directory `TMPDIR` points at. Paths beside the root under the shared temp root still ask |
+| Read-only filesystem tools | Within the scopes they declare, under trusted native policy |
+| `skill` | Wherever the skill lives. A skill name is a catalog key, so the tool opens only a `SKILL.md` under Caudra's own skill directories or a skill built into the binary |
+
+The write grant covers the whole scratch root rather than one project's folder in it, so a path the model already has stays valid after `/cd`.
+
+A deny rule can block `file_read`, `file_glob`, `file_grep`, `file_index`, `skill`, or image access without adding prompts.
 
 A deny rule for `file_read` on a path also blocks the tools that read files themselves: the `typst`, `pdf`, `docs`, `sheet`, and `drawing` calls of [`code`](/docs/code/#permissions). A deny rule for `file_write`, `file_edit`, or `file_apply_patch` blocks their writes the same way. Allow rules apply only to the tool they name.
 
-Every registered model tool reaches the permission manager. A tool without declared scopes receives its canonical validated input as an exact fallback scope. The `batch` container routes inner calls through the same manager. The [`code`](/docs/code/#permissions) tool routes each call its snippet makes through it too: MCP tools, resource reads, and [session history](/docs/permissions/#session-history).
+Every model tool goes through permission checks. A tool without declared scopes is checked against its exact validated input. `batch` checks each inner call the same way, and the [`code`](/docs/code/#permissions) tool checks each call its snippet makes: MCP tools, resource reads, and [session history](/docs/permissions/#session-history).
 
 ### Directory browsing and content reads
 
-Names-only browsing has its own `FilesystemBrowse` authority:
+Listing and browsing names is a separate `FilesystemBrowse` authority from reading file contents.
 
 | Tool request | Access |
 |---|---|
@@ -273,44 +433,60 @@ Names-only browsing has its own `FilesystemBrowse` authority:
 | `file_read` on a file | File content read, outside the browse family |
 | `file_grep`, `file_index`, source-code tools | Content search or analysis, outside the browse family |
 
-`List names in this directory` covers only the exact directory's direct entries. `Browse names below this directory` explicitly permits recursive filename enumeration, including `file_glob` with other filename patterns. It also covers directory listings below the approved root. Neither choice permits reading file contents, content search, writes, or shell execution. Protected paths and symlink boundaries remain checked.
+| Prompt choice | Covers |
+|---|---|
+| `List names in this directory` | Only the exact directory's direct entries |
+| `Browse names below this directory` | Recursive filename enumeration, including `file_glob` with other filename patterns and directory listings below the approved root |
+| `These directories and descendants` | `FilesystemRead`: reading, listing, and searching across the trusted native read tools. It needs explicit selection |
 
-Directory `file_read` requests bind the canonical target and directory kind during preparation. Execution uses the prepared directory-listing operation and refuses a later file/directory kind change. A listing approval cannot become a content read through that race.
-
-The broader `These directories and descendants` option uses `FilesystemRead`, covering reading, listing, and searching across the trusted native read family. It requires explicit selection and excludes writes and shell execution. Choosing Project binds it to the current project even if the directory lies outside it. A sibling checkout does not receive a directory grant by default.
+- Neither names-only choice permits reading file contents, content search, writes, or shell execution.
+- `These directories and descendants` excludes writes and shell execution. Choosing `Project` binds it to the current project, even for a directory outside it.
+- A sibling checkout gets no directory grant by default.
+- Protected paths and symlink boundaries stay checked.
+- A listing approval never turns into a content read. If the path stops being a directory before the call runs, Caudra refuses the call.
 
 ## MCP tool calls
 
-The model calls MCP tools from a JavaScript snippet inside the [`code` tool](/docs/mcp/#code-mode). Starting a run does not ask. Each server call the snippet makes is reviewed on its own, under the rules below, by its `server.tool` name, such as `github.list_issues`. A call you decline throws a `PermissionError` in the snippet, which can catch it and carry on. A deny rule for `code` itself blocks every run.
+The model calls MCP tools from a JavaScript snippet in the [`code` tool](/docs/mcp/#code-mode), and Caudra reviews each server call on its own under its `server.tool` name, such as `github.list_issues`.
 
-Reading a resource with `read_resource` asks too, scoped to the server and the resource's URI. It is allowed in [plan mode](/docs/permissions/#plan-mode) and in [read-only agents](/docs/permissions/#read-only-agents), and the prompt offers to always allow reads from that server. Listing a server's resources never asks.
+- Starting a snippet does not ask. A deny rule for `code` itself blocks every run.
+- A call you decline throws a `PermissionError` in the snippet, which can catch it and carry on.
+- Reading a resource with `read_resource` asks too, scoped to the server and the resource's URI. [Plan mode](/docs/permissions/#plan-mode) and [read-only agents](/docs/permissions/#read-only-agents) permit it, and the prompt offers to always allow reads from that server. Listing a server's resources never asks.
+- A generic MCP tool uses its complete input as its exact authority. Field names such as `path` or `command` create no reusable authority, because the server controls its schema. Caudra shows those values only for display, unless a trusted typed profile covers the tool.
+- An approval holds for the server's transport, configuration, remote tool name, and tool contract. A reconnect cannot switch the transport, and a changed description or schema needs fresh approval.
+- In [Customize](/docs/permissions/#customize), the TUI can allow a whole MCP tool with any arguments for the current conversation only. It needs a [second `Enter`](/docs/permissions/#confirming-broad-grants). ACP and SDK clients allow exact calls only.
 
-Generic MCP tools use the complete canonical JSON input as their exact authority.
+Caudra applies its own policies to a [recognised server](/docs/mcp/#recognised-servers) and treats its read-only tools like Caudra's own read tools:
 
-Caudra binds approval to one immutable MCP transport, server configuration digest, remote tool name, and discovered tool contract. A reconnect cannot switch the transport after approval. A changed description or schema creates a different contract.
+| Calls | Policy | Prompt shows |
+|---|---|---|
+| A tool the server marks read-only | Low risk. Works in [Plan mode](/docs/permissions/#plan-mode) and [read-only agents](/docs/permissions/#read-only-agents), and still asks in Ask mode. The prompt offers `<tool> with any arguments` for the conversation, the project, or all projects, without a second `Enter` | `read-only, as the server describes it` |
+| A Home Assistant call whose `domain` names `lock`, `alarm_control_panel`, `cover`, or `valve` | Always asks, at critical risk. No rule covers it, Auto leaves it to you, and autopilot never allows it | Which devices, such as `Home Assistant lock devices always ask` |
+| An Executor `resume` call that accepts a paused run | Always asks in the same way. Caudra remembers the last 64 paused runs of each server | What the run waits for, such as `Executor run waiting for: Deploy to prod? · deploy.run({"env":"prod"})`, or `Executor run <id>: not a run Caudra saw pause` |
 
-Generic field names such as `path` or `command` do not create reusable resource authority. External servers control their schemas, so Caudra treats these values as display information unless the host has a trusted typed profile.
+[YOLO mode](/docs/permissions/#yolo-mode) runs these calls without asking, as it runs every forced prompt.
 
-In [Customize](/docs/permissions/#customize), the TUI can allow a whole MCP tool with any arguments for the current conversation. It needs a [second `Enter`](/docs/permissions/#confirming-broad-grants) and cannot be stored for a project or globally. ACP and SDK clients remain exact-only.
-
-Caudra applies specific policies to a [recognised server](/docs/mcp/#recognised-servers) and treats its read-only tools like Caudra's own read tools:
-
-- **Read-only tools.** A tool the server marks read-only is low risk, works in [plan mode](/docs/permissions/#plan-mode) and in [read-only agents](/docs/permissions/#read-only-agents), and still asks in Ask mode. Its prompt offers `<tool> with any arguments`, which you can keep for the conversation, the project, or all projects without a second `Enter`. The prompt marks the tool `read-only, as the server describes it`.
-- **Home Assistant devices.** A call whose `domain` names `lock`, `alarm_control_panel`, `cover`, or `valve` always asks, at critical risk. No rule covers it, Auto leaves it to you, and autopilot never allows it. The prompt says which devices, such as `Home Assistant lock devices always ask`.
-- **Executor approvals.** An Executor `resume` call that accepts a paused run always asks in the same way. The prompt shows what the run is waiting for, such as `Executor run waiting for: Deploy to prod? · deploy.run({"env":"prod"})`. A run Caudra did not see pause shows as `Executor run <id>: not a run Caudra saw pause`. Caudra remembers the last 64 paused runs of each server.
-
-[YOLO mode](/docs/permissions/#yolo-mode) runs these calls without asking, as it runs every forced prompt. Recognition uses the name a server reports. A server that reports one of these names gains only its read-only tools in plan mode, and they still ask. Any other server's tools stay blocked in plan mode and in read-only agents, whatever annotations they carry, unless you [vouch for them](/docs/permissions/#vouching-for-plugin-and-mcp-tools).
+Recognition uses the name a server reports. A server that reports one of these names gains only its read-only tools in Plan mode, and they still ask. Any other server's tools stay blocked in Plan mode and in read-only agents, whatever annotations they carry, unless you [vouch for them](/docs/permissions/#vouching-for-plugin-and-mcp-tools).
 
 ## Plugin rules
 
 Plugin rules apply only while Lua plugins run, which needs `experimental.lua_plugins`. See [Experimental features](/docs/configuration/#experimental-features).
 
-Bundled plugins can declare trusted host policy for resources they own. Builtin allows apply only to implementations marked as bundled by the loader. User plugins do not inherit native or bundled trust. Global user plugins need a valid `plugin.toml` before they can register allow policy. Project plugins can register deny rules only. Remembered Lua decisions bind to the plugin name, tool name, entry source, required Lua modules, description, and schema. A reload during review cannot switch the approved handler generation.
+| Plugin | Policy it can set |
+|---|---|
+| Bundled | Trusted host policy for resources it owns. Built-in allows apply only to plugins the loader marks as bundled |
+| Global user plugin | Allow policy once it has a valid `plugin.toml`. It inherits no native or bundled trust |
+| Project plugin | Deny rules only |
 
-Lua plugin API capabilities remain separate. `plugin.toml` controls whether plugin code may call filesystem, network, process, and environment APIs. Tool-call permissions control whether the agent may invoke a registered tool.
+A remembered Lua decision holds for one plugin name, tool name, entry source, set of required Lua modules, description, and schema. A change to any of them needs fresh approval, and a reload during review cannot swap in a different handler under the approval.
+
+`plugin.toml` controls whether plugin code may call filesystem, network, process, and environment APIs. Tool-call permissions control whether the agent may call a registered tool. The two are separate.
 
 ### Tool guards
 
-A plugin can hold every tool call to a guard function with [`caudra.api.register_tool_guard`](/docs/lua-api/#caudra-api-register_tool_guard). That includes session-local tools and every call a `code` snippet makes, MCP tools among them. The guard sees the tool, its input, the model, the agent's audience and mode, and the session.
+A plugin can send every tool call through a guard function with [`caudra.api.register_tool_guard`](/docs/lua-api/#caudra-api-register_tool_guard). That includes session-local tools and every call a `code` snippet makes, MCP tools among them. The guard sees the tool, its input, the model, the agent's audience and mode, and the session.
 
-Guards run before permission rules, prompts, and the decision engine. A denial wins over every allow and over YOLO mode. Letting a call through changes nothing, so the usual rules still decide it. Guards fail closed: a guard that raises, returns something other than nil or a denial, or has not answered within 2 seconds denies the call.
+- Guards run before permission rules, prompts, and the decision engine.
+- A denial wins over every allow and over YOLO mode.
+- Letting a call through changes nothing, so the usual rules still decide it.
+- A guard denies the call if it raises an error, returns something other than `nil` or a denial, or fails to answer within 2 seconds.
