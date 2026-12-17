@@ -1,36 +1,69 @@
 ---
 title: "Sessions, forks, and revert"
-description: "Fork conversation points and revert chat or file changes."
+description: "Resume, fork, search, move, and clean up sessions, and revert chat or file changes."
 ---
 
-Caudra stores conversation history as parent-linked items. User prompts, assistant text, reasoning, tool calls, and tool results are separate items. A session head selects the active path through those items. Moving the head keeps the abandoned path available for unrevert and later forks.
+A session is one conversation with Caudra. Caudra saves it in the session database, `caudra.db`, so you can resume, fork, search, move, or revert it later.
 
-A session that ran under [autopilot](/docs/autopilot/#resume) resumes engaged, with the budget it has used, and so does one that [moved](#moving-sessions-to-another-directory) to another directory.
+## Session lifecycle
+
+Caudra saves a session once it holds something worth keeping. One Caudra runtime owns the session while it is open, and retention can trim or forget it once it is closed.
+
+```mermaid
+stateDiagram-v2
+  state "Open, not saved" as unsaved
+  state "Open" as open
+  state "Closed" as closed
+  state "Interrupted" as interrupted
+  state "Trimmed to transcript" as trimmed
+  [*] --> unsaved : start Caudra
+  unsaved --> [*] : quit
+  unsaved --> open : prompt, draft, or queued message
+  open --> closed : exit
+  open --> interrupted : crash, kill, or quit mid-turn
+  interrupted --> open : reopen
+  closed --> open : reopen
+  closed --> trimmed : trim
+  trimmed --> open : reopen
+  closed --> [*] : forget
+  trimmed --> [*] : forget
+```
+
+These sections cover the states in detail:
+
+- [Active sessions](#active-sessions) covers when Caudra saves a session and which process owns it.
+- [Resuming after a restart](#resuming-after-a-restart) covers work that a crash, a kill, or a quit cut off.
+- [Retention](#retention) covers trimming and forgetting.
+
+## Session history and the head
+
+Caudra stores a conversation as parent-linked items, and the session head selects the active path through them. User prompts, assistant text, reasoning, tool calls, and tool results are separate items.
+
+```mermaid
+stateDiagram-v2
+  state "Head on the newest item" as newest
+  state "Head moved back" as reverted
+  [*] --> newest
+  newest --> newest : new item
+  newest --> reverted : revert
+  reverted --> reverted : revert again
+  reverted --> newest : unrevert or new prompt
+```
+
+Moving the head deletes nothing. The abandoned path stays stored for `Unrevert` and for later forks. A new prompt after a revert starts a new branch from the head, as [Conversation revert](/docs/sessions/revert/#conversation-revert) describes. Forking leaves the head where it is and gives the child session a path of its own, as [Fork boundaries](#fork-boundaries) describes.
 
 ## Active sessions
 
-One Caudra runtime can own a session ID at a time. Opening that session from
-another Caudra process fails before the agent starts or executes tools. Sessions
-with different IDs can run together, including background tabs in one TUI.
+An active session is a session that a Caudra runtime has open. One runtime can own a session ID at a time.
 
-Caudra releases ownership on normal exit, process termination, or a crash. A
-running process that has stopped responding still owns its session. You can
-still fork an active session, because the child gets a new ID.
+- Opening a session that another Caudra process owns fails before the agent starts or executes tools.
+- Sessions with different IDs can run together, including background tabs in one TUI.
+- Caudra releases ownership on normal exit, process termination, or a crash. A running process that has stopped responding still owns its session.
+- You can still fork an active session, because the child gets a new ID.
+- Caudra records a session once it holds something worth keeping, such as a prompt, a typed draft, or a queued message. Starting Caudra and quitting leaves no session behind, so the picker and `caudra --continue` skip it.
+- A session that ran under [autopilot](/docs/autopilot/#resume) resumes engaged, with the budget it has used. So does a session that [moved](#moving-sessions-to-another-directory) to another directory.
 
-On Linux and macOS, while the
-[web server](/docs/serve/composer/#take-over-a-session) runs, a browser signed in to it
-can move a session that a TUI holds to the server. The TUI saves the session,
-closes its tab with a notice, and stops the session there. The server then opens
-it at once, so `caudra --session <id>`
-then reports the session in use. When no browser opens the session within a
-minute, the server closes it again, and the TUI can open it. Unsaved workbench
-edits, and a workspace change under way, keep the session in
-the TUI, even when they start while the TUI saves the session. Other programs
-that hold a session, such as `caudra acp`, cannot be asked to let go of it.
-
-A session is recorded once it holds something worth keeping, such as a prompt, a
-typed draft, or a queued message. Starting Caudra and quitting leaves no session
-behind, so the picker and `caudra --continue` skip it.
+On Linux and macOS, a browser signed in to the web server can move a session that a TUI holds to the server, as [Move a session to the server](/docs/serve/composer/#take-over-a-session) describes. While the server holds the session, `caudra --session <id>` reports the session in use. Other programs that hold a session, such as `caudra acp`, cannot be asked to let go of it.
 
 ## Agent messaging {#cross-session-messaging}
 
@@ -42,22 +75,37 @@ Tasks and shell commands can return an admission receipt while work continues, a
 
 ## Resuming after a restart
 
-When Caudra stops while a session is working, the next open picks the work back up. A crash, a kill, and quitting mid-turn all count. Reopen the session with `caudra -c`, `caudra --session <id>`, or the session picker.
+When Caudra stops while a session is working, the next open of that session picks the work back up. A crash, a kill, and quitting mid-turn all count. Reopen the session with `caudra -c`, `caudra --session <id>`, or the session picker.
 
-What resumes:
+Caudra resumes this work:
 
 - The main turn, when one was running. It continues from its saved transcript.
-- Every agent task the main chat started, foreground or background. Each task keeps its task ID and continues from the transcript it saved while it ran, at most one second old. A task that ran in the foreground resumes in the background, and its result arrives as a report.
+- Every agent task the main chat started, foreground or background. Each task keeps its task ID and continues from the transcript it saved while it ran. A task that ran in the foreground resumes in the background, and its result arrives as a report.
 
-A task that had finished, but whose result was lost to a busy database before this release, is delivered once from its saved transcript. Automatic wakes stopped by that failure are turned back on. Wakes you stopped yourself stay stopped.
+Caudra does not rerun shell commands or repeat questions. A shell command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes the command detached may still be running.
 
-Caudra does not rerun shell commands or repeat questions. A command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes it detached may still be running.
+Edge cases:
 
-Each resumed agent first reads a reminder titled "Resumed after interruption". It lists what was cut off and asks the agent to check what the interrupted work changed, such as files, git status, and detached processes, before it carries on. A task's reminder lists its own interrupted jobs, which the task continues itself. When the main chat had already ended its turn and was waiting on tasks, it reads the reminder with the first report a resumed task sends.
+- A task that had finished, but whose result an earlier version lost to a busy database, is delivered once from its saved transcript.
+- Automatic wakes that the lost result stopped are turned back on. Wakes you stopped yourself stay stopped.
 
-The main chat's reminder shows as one row naming what resumed, for example `Resumed after interruption: main turn, 2 tasks`. Click it to read the full reminder the agent got. The row shows even when `[ui] show_reminders` is off. With that setting on, the default, an `[Interrupted: Caudra shut down]` row above it marks where the shutdown cut the turn off. Both rows stay after you reopen the session. Press `Esc` to stop the resumed turn like any other turn.
+### The resume reminder
 
-`[agent] resume_interrupted` in `caudra.toml` sets the behavior:
+Each resumed agent first reads a reminder titled "Resumed after interruption". The reminder lists what was cut off and asks the agent to check what the interrupted work changed, such as files, git status, and detached processes, before it carries on.
+
+- A task's reminder lists its own interrupted jobs, which the task continues itself.
+- When the main chat had already ended its turn and was waiting on tasks, the main chat reads its reminder with the first report a resumed task sends.
+
+In the TUI, the main chat's reminder shows as one row that names what resumed, for example `Resumed after interruption: main turn, 2 tasks`. Click the row to read the full reminder the agent got.
+
+- The row shows even when `[ui] show_reminders` is off.
+- With `[ui] show_reminders` on, the default, an `[Interrupted: Caudra shut down]` row above it marks where the shutdown cut the turn off.
+- Both rows stay after you reopen the session.
+- Press `Esc` to stop the resumed turn like any other turn.
+
+### `[agent] resume_interrupted`
+
+`[agent] resume_interrupted` in `caudra.toml` sets what reopening a session does with interrupted work.
 
 | Value | Behavior |
 | --- | --- |
@@ -65,150 +113,364 @@ The main chat's reminder shows as one row naming what resumed, for example `Resu
 | `ask` | Show what was interrupted. `/continue` resumes it, and a new prompt leaves it. |
 | `off` | Show what was interrupted. The main chat reads the reminder with its next turn. |
 
-`auto` asks instead in three cases:
+`auto` asks instead of resuming when a check finds a reason to wait.
 
-- A resume of the same work already crashed once. This stops a crash loop.
-- The work stopped more than `resume_max_age_hours` ago (default `24`).
-- Automatic wakes are suppressed in the session.
+```mermaid
+flowchart TD
+  A[Session reopens with interrupted work] --> B{Anything to resume?}
+  B -->|no| T[Show what was interrupted]
+  B -->|yes| C{resume_interrupted}
+  C -->|off| T
+  C -->|ask| K[Show it and offer /continue]
+  C -->|auto| D{Same resume crashed before?}
+  D -->|yes| K
+  D -->|no| E{Stopped more than resume_max_age_hours ago?}
+  E -->|yes| K
+  E -->|no| F{Automatic wakes suppressed?}
+  F -->|yes| K
+  F -->|no| R[Resume at once]
+```
 
-ACP clients get the same task resume when they load a session. The main turn waits for the next prompt, which carries the reminder. The `session/load` response lists what was cut off in `_meta.caudra.interrupted`: `main` (a turn was running), `tasks` (their task IDs), and `resumed`. Headless `caudra -p -c` shows the reminder to the model with the prompt and resumes nothing.
+- There is something to resume when a main turn or an agent task was running, or when the main chat was waiting on background work. Otherwise Caudra only shows what was interrupted, whatever the setting.
+- The crash check stops a crash loop. When a resume of the same work already crashed once, Caudra asks before it tries again.
+- `resume_max_age_hours` defaults to `24`.
 
-## Moving sessions to another directory
+### Resume in ACP and headless runs
 
-Use `/sessions migrate [dir]` to move every saved local session with one exact stored working directory. The source directory may already be gone. Choose a destination directory and review the confirmation before applying the move.
+ACP clients get the same task resume when they load a session. The main turn waits for the next prompt, which carries the reminder. The `session/load` response lists what was cut off in `_meta.caudra.interrupted`:
 
-The bulk confirmation checks **Include historical project usage** by default. Toggle it off to leave lifetime project attribution unchanged. When included, the move reattributes all usage recorded for that exact source directory, including deleted sessions and ephemeral runs. It covers every model, purpose, and payer category, but excludes child directories with a different recorded cwd. Overlapping destination buckets are added together without replacing existing destination spend. The completion message reports usage buckets moved and merged, or an empty source ledger, separately from sessions moved.
+| Field | Holds |
+| --- | --- |
+| `main` | Whether a turn was running |
+| `tasks` | The task IDs of the agent tasks the main chat started |
+| `resumed` | Whether those tasks restarted and the next run resumes the turn |
 
-A single-session move retains that session's own counters but leaves the shared lifetime usage ledger attributed to its recorded project. The ledger cannot identify one session's contribution, so single-session moves do not offer the historical usage option.
-
-Before a whole-project rename, stop other Caudra processes using the source directory, including ephemeral runs. Caudra drains the invoking runtime's usage writes before committing the move and aborts if that drain fails. Only ledger rows present at the relocation transaction are reattributed. There is no permanent redirect, so new work started at the old directory records usage there again.
-
-The move keeps session IDs and conversations, and detaches active source plans and approvals. A running [hook](/docs/hooks/#storage) firing blocks the move. So does a pending revert of a moving session, or a pending [file revert](/docs/sessions/revert/#file-revert) of another session in the source directory. Another session's conversation revert does not block it, and pending reverts of sessions already in the destination never do. The move interrupts the session's waiting hook firings, and its hooks stay armed. Files are not moved, and file changes made before the move can no longer be reverted. If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
-
-### Other checkouts of a repository
-
-Checkouts of one git repository share memory notes and plans. `/sessions` lists the sessions of the repository's other checkouts below those of the current directory, one section per checkout, and opening one takes you to its checkout. A session left in a worktree that was removed moves back to a remaining checkout the next time Caudra starts in the repository or `/sessions` opens. A session moved by `/worktree`, or moved back from a removed worktree, keeps its plan. See [Worktrees](/docs/worktrees/) for `/worktree` and the rules for moving back.
-
-## Ephemeral sessions
-
-Run `caudra --ephemeral` for a session that leaves no session record behind. Set `storage.ephemeral = true` to make this the default.
-
-Caudra creates a private temporary state root under `XDG_RUNTIME_DIR` or the [scratch directory](/docs/configuration/#directory-layout). Session rows, tool outputs, file change records, input history, and stashed prompts use that root. Caudra removes it when it exits, whether the run succeeded or ended with an error. A forced process kill can leave the temporary root for the operating system to clean up.
-
-Credentials, configuration, trust, model preferences, plans, memory notes, and logs keep their normal persistent locations. Project and global permission decisions remain durable. Ephemeral mode starts with an empty session store, so saved sessions and the persisted tab layout are unavailable during that run.
-
-What the run spends is still recorded in the persistent [usage ledger](/docs/token-economy/#lifetime-spend), labelled as ephemeral, so an ephemeral run stays visible in your spending totals.
+Headless `caudra -p -c` shows the reminder to the model with the prompt and resumes nothing.
 
 ## Titles
 
-A new session is named from its first prompt right away, trimmed to 100 characters at a word boundary, so it is findable in the session picker before the first reply arrives.
+Caudra names a new session from its first prompt at once, then asks the Title job for a better name.
 
-While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. When Title has no binding of its own, it follows the Fast job. That request runs apart from the turn. It never delays a reply, and a failure or timeout leaves the trimmed title in place. It happens once per session, on the first prompt only.
+1. Caudra trims the first prompt to 100 characters at a word boundary and uses it as the title, so the session picker can find the session before the first reply arrives.
+2. While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place.
 
-Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/api/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
+Rules:
 
-Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
+- The title request runs apart from the turn and never delays a reply. A failure or timeout leaves the trimmed title in place.
+- Caudra generates a title once per session, on the first prompt only.
+- When the Title job has no binding of its own, it follows the Fast job. Choose its assignment from the `Title` row in `/model`, as [Model jobs](/docs/providers/#model-jobs) describes.
+- Caudra never overwrites a title you set yourself. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/api/#pin-archive-and-rename) marks the title as yours, and Caudra drops a generated name that arrives afterwards.
+- Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
 ### Tab names
 
-Caudra sets the terminal window title to the title of the focused session. It updates the window title when the session gets a new title or you switch to another session. Most terminals, and [Orca](/docs/worktrees/#orca-integration), show the window title on the tab until you name the tab yourself. A session without a title yet leaves the previous window title in place. On exit, a terminal with a title stack gets back the title it had before Caudra started. Once a plugin sets the window title with `caudra.ui.set_window_title`, Caudra stops setting it for the rest of the run.
+Caudra sets the terminal window title to the title of the focused session. Most terminals, and [Orca](/docs/worktrees/#orca-integration), show the window title on the tab until you name the tab yourself.
 
-[Herdr](/docs/worktrees/#herdr-integration) labels a tab with its number rather than with the window title of the program in it, so Caudra leaves the window title alone there. Inside a Herdr pane, Caudra renames the tab to the session title while the tab still shows its number. When the session title changes, Caudra renames the tab again if it still shows the title Caudra gave it. A name you gave the tab stays. Herdr cannot give a tab its number back, so the tab keeps the last title after Caudra exits. A later Caudra in that tab treats a tab named after its own session as its own, as after Herdr restores the pane.
+- Caudra updates the window title when the session gets a new title or you switch to another session.
+- A session without a title yet leaves the previous window title in place.
+- On exit, a terminal with a title stack gets back the title it had before Caudra started.
+- Once a plugin sets the window title with `caudra.ui.set_window_title`, Caudra stops setting it for the rest of the run.
+
+[Herdr](/docs/worktrees/#herdr-integration) labels a tab with its number rather than with the window title of the program in it. Inside a Herdr pane, Caudra leaves the window title alone and names the Herdr tab instead:
+
+- Caudra renames the tab to the session title while the tab still shows its number.
+- When the session title changes, Caudra renames the tab again if the tab still shows the title Caudra gave it. A name you gave the tab stays.
+- Herdr cannot give a tab its number back, so the tab keeps the last title after Caudra exits.
+- A later Caudra in that tab treats a tab named after its own session as its own, as happens after Herdr restores the pane.
 
 ## Pinned and archived sessions
 
-The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/subcommands/#caudra-storage), which places it after the other pinned sessions. The [web server](/docs/serve/api/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
+Pinned sessions stay at the top of the session picker, and archived sessions stay in it with a mark.
+
+- The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`.
+- The picker marks archived sessions `archived`.
+- [`caudra storage pin <ID>`](/docs/cli/subcommands/#caudra-storage) pins a session and places it after the other pinned sessions.
+- The [web server](/docs/serve/api/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens.
+- [Retention](#retention) always keeps a pinned session.
+
+## Search past sessions
+
+The search modal finds text in the open chat, in this project's saved sessions, or in every saved session on this machine. One modal holds the three tabs.
+
+| Tab | Searches | Matching |
+| --- | --- | --- |
+| `This chat` | The open transcript as it is drawn | Fuzzy, live. The transcript scrolls behind the modal to the selected match, and `Esc` puts it back |
+| `Project` | Saved sessions of this checkout and its linked worktrees | Whole words, ranked by relevance |
+| `All projects` | Every saved session on this machine | Whole words, ranked by relevance |
+
+| Key or command | Action |
+| --- | --- |
+| `Ctrl+F` | Open the search on `This chat` |
+| `/search [words]` | Open the search on `Project`, with the words already typed |
+| `/search chat`, `/search all` | Open the search on `This chat` or `All projects` |
+| `Tab`, `Shift+Tab` | Move between tabs and keep the query |
+| `Alt+1` to `Alt+3` | Jump to a tab |
+| `Shift+↑`, `Shift+↓` | Scroll the preview |
+| `Ctrl+S` | Switch between best and newest first |
+| `Ctrl+R` | Turn reranking off for keyword order, and on again |
+| `Enter` | Go to the selected match |
+
+The `Project` and `All projects` tabs list each match with its session, project, and age. A preview pane shows the selected item in full with its neighbours.
+
+- The modal drops the preview when the terminal is too narrow for both panes.
+- The wheel or the scrollbar scrolls the pane under the pointer without moving the selection.
+- Dragging over text selects and copies it within the pane where the drag started.
+- On every tab, the end of the query row shows the selected match and how many are listed, with `+` while another page can still load.
+
+Words can carry filters: `kind:user`, `kind:tool_result`, `tool:shell`, `since:7d`, `since:12h`, `until:2026-10-01`. A filter that does not parse stays a search word. A quoted phrase matches as a phrase.
+
+With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `history_search` feature set to `enforce`, Caudra reranks a query once you stop typing for a moment, as [Decisions and reranking](/docs/code/#decisions-and-reranking) describes for the `code` tool. Keyword results show first, and the reranked list replaces them with the selection kept on the same match. Matches the engine judged unrelated are hidden and counted on the status line.
+
+`Enter` goes to the match:
+
+- In this session, the transcript scrolls to the item and marks it until the next key. An item the transcript does not draw, such as a compacted one, lands on the nearest message before it. A match inside a task opens that task's transcript.
+- In another session, Caudra opens that session, moving to its directory as [`/cd`](#moving-sessions-to-another-directory) would when it works elsewhere, and then scrolls to the item. Inside Herdr or Orca, a session in another checkout resumes in its own pane, without the scroll.
+
+An [ephemeral session](#ephemeral-sessions) can still search its own chat, and its history tabs say why they are empty.
+
+## Search index
+
+The search index is what the [history search](#search-past-sessions) and the `code` tool's [`history` module](/docs/code/#search-past-conversations) use to find stored conversations.
+
+- A saved session becomes searchable shortly after it is saved, in the TUI, headless, and ACP sessions alike.
+- Forgetting a session removes it from the index.
+- A trimmed session keeps its conversation, so it stays searchable.
+- An ephemeral session is never indexed.
 
 ## Message actions
 
-Click `⋮` in the gutter beside a prompt, a reply, reasoning, or a tool call to open Message Actions. Right-clicking the message also works when the terminal forwards it. Clicks in the message body still select text, expand reasoning, and interact with tool output.
+Message Actions is the menu for one message in the transcript. Click `⋮` in the gutter beside a prompt, a reply, reasoning, or a tool call to open it. Right-clicking the message also works when the terminal forwards the click. Clicks in the message body still select text, expand reasoning, and interact with tool output.
 
-The first line of the menu says when the message was sent, or when the tool call started, with its date when that was not today. A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Card headers do not show either. In a restored session, the time comes from the message's saved ID. Usage shows only for requests made since the session was opened.
+The top of the menu shows details of the message:
 
-For a reply, reasoning, or tool call, the next line names the model that wrote it and the thinking level its request carried, such as `anthropic/claude-opus-5-5 · thinking high`. A model without thinking levels shows only its name. Messages saved before Caudra recorded the model have no model line. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs) for the rows that mark a change.
+- The first line says when the message was sent, or when the tool call started, with its date when that was not today.
+- A tool call that ended a model request also shows the request's tokens and cost, such as `136k↑ 872↓ $0.055`. Usage shows only for requests made since the session was opened. Card headers show neither the time nor the usage.
+- For a reply, reasoning, or tool call, the next line names the model that wrote it and the thinking level its request carried, such as `anthropic/claude-opus-5-5 · thinking high`. A model without thinking levels shows only its name. Messages saved before Caudra recorded the model have no model line. See [Switch models while work runs](/docs/commands/#switch-models-while-work-runs) for the rows that mark a change.
 
-In the main chat, the menu offers:
+In the main chat, the menu offers these actions:
 
-- **Fork here** creates and focuses a new session. Inside Herdr or Orca it opens in a new tab there. See [Forks in Herdr and Orca](#forks-in-herdr-and-orca).
-- **Revert both** moves the conversation head and reverts the file changes recorded after the message.
-- **Revert conversation** moves only the conversation head.
-- **Revert files** reverts only the recorded file changes.
-- **Unrevert** puts back the head and the files from before the revert.
+| Action | Effect |
+| --- | --- |
+| `Fork here` | Creates and focuses a new session. Inside Herdr or Orca it opens in a new tab there, as [Forks in Herdr and Orca](#forks-in-herdr-and-orca) describes |
+| `Revert both` | Moves the conversation head and reverts the file changes recorded after the message |
+| `Revert conversation` | Moves only the conversation head |
+| `Revert files` | Reverts only the recorded file changes |
+| `Unrevert` | Puts back the head and the files from before the revert |
 
-**Revert both** and **Revert files** appear only when a [file revert](/docs/sessions/revert/#file-revert) can run from that message. Otherwise the menu title says why. Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them. Forking never starts a model request.
+Rules:
 
-`/fork` forks without the menu. When the session is idle, it forks at the latest message, so the child gets the whole conversation. While a turn is running, it forks at the prompt that started the turn. The child stops before that prompt and gets it in its composer, and the running turn carries on in the parent. A prompt you send to steer the turn counts as a new prompt, so the fork stops before it. With no message to fork at, `/fork` says `Nothing to fork yet`.
+- `Revert both` and `Revert files` appear only when a [file revert](/docs/sessions/revert/#file-revert) can run from that message. Otherwise the menu title says why.
+- Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them.
+- Forking never starts a model request.
+- A message from the turn that is still running shows its details at once, and its actions once the turn is saved.
+- A subagent's transcript has the same `⋮` on its messages, with the details and no actions, because fork and revert work from the main chat.
 
-A message from the turn that is still running shows its details now, and the actions once the turn is saved. A subagent's transcript has the same `⋮` on its messages, with the details and no actions, because fork and revert work from the main chat.
+### Fork without the menu
+
+`/fork` forks the current session without Message Actions.
+
+- When the session is idle, `/fork` forks at the latest message, so the child gets the whole conversation.
+- While a turn is running, `/fork` forks at the prompt that started the turn. The child stops before that prompt and gets it in its composer, and the running turn carries on in the parent.
+- A prompt you send to steer the turn counts as a new prompt, so the fork stops before it.
+- With no message to fork at, `/fork` says `Nothing to fork yet`.
 
 ## Fork boundaries
 
+The item you fork at decides where the child session's history ends and what its composer holds.
+
 | Selected item | New session history | Composer |
-|---|---|---|
+| --- | --- | --- |
 | User prompt | Stops before the prompt | Prompt text and images restored for editing |
 | Assistant text | Includes the selected text item | Empty |
 | Reasoning | Includes the selected reasoning item | Empty |
 | Completed tool | Includes the call and result | Empty |
 | Incomplete tool call | Includes the call, and history repair supplies an unavailable result | Empty |
 
-The child receives a new session ID and a title such as `Original title (fork #1)`. It copies the selected ancestor path, reachable tool outputs and subagent histories, and model and execution settings, including the current permission mode (Ask, Auto, or YOLO). That mode stays with the child when it opens in another tab or moves to another worktree. It also holds the parent's [file change records](/docs/sessions/revert/#file-revert), so the child can revert files too, and it copies no file data. It gets its own copy of the parent's [plan](/docs/tools/#plan), ready to implement if the parent's was. If that copy fails, the child starts without a plan and Caudra shows a warning. Usage totals, goals, queues, pending revert state, and conversation permission rules start clean. So do [hooks](/docs/hooks/#storage). The child copies none of their registrations, args, state, or firings. [Autopilot](/docs/autopilot/) starts disengaged in the child, with an empty decision log.
+The child copies some of the parent's state and starts the rest clean:
 
-Subtasks are different from user-created forks. They share the root conversation's permission rules. Resuming that root restores its rules, while `/new` starts a clean root.
+| Part | In the child |
+| --- | --- |
+| Session ID | New |
+| Title | Such as `Original title (fork #1)` |
+| Conversation | The selected ancestor path |
+| Tool outputs and subagent histories | Those the selected path reaches, copied |
+| Model and execution settings | Copied, including the permission mode (Ask, Auto, or YOLO). The mode stays with the child when it opens in another tab or moves to another worktree |
+| [File change records](/docs/sessions/revert/#file-revert) | The parent's records, without copies of file data, so the child can revert files too |
+| [Plan](/docs/tools/#plan) | A copy of its own, ready to implement if the parent's was. If the copy fails, the child starts without a plan and Caudra shows a warning |
+| Usage totals, goals, queues, pending revert state, and conversation permission rules | Start clean |
+| [Hooks](/docs/hooks/#storage) | Start clean. The child copies none of their registrations, args, state, or firings |
+| [Autopilot](/docs/autopilot/) | Disengaged, with an empty decision log |
 
-Forking does not restore files. The child uses the same working directory and sees its current contents. Use a revert action first when the workspace must match an older conversation point.
+Subtasks differ from forks you create. Subtasks share the root conversation's permission rules. Resuming that root restores its rules, and `/new` starts a clean root.
+
+Forking does not restore files. The child uses the same working directory and sees its current contents. To make the workspace match an older conversation point, use a revert action first.
 
 ### Forks in Herdr and Orca
 
-Inside a [Herdr](/docs/worktrees/#herdr-integration) pane or an [Orca](/docs/worktrees/#orca-integration) terminal, the child opens in a new tab of that host, which takes focus. Caudra saves the child and starts `caudra --session <id>` in the tab, so the child runs in a Caudra of its own. Herdr labels the tab with the child's title, and Orca titles the terminal with it. The parent stays open in the pane it was in.
+Inside a [Herdr](/docs/worktrees/#herdr-integration) pane or an [Orca](/docs/worktrees/#orca-integration) terminal, a fork opens in a new tab of that host, which takes focus. Outside them, the child opens as a tab of the current Caudra.
 
-Sessions in an [ephemeral](#ephemeral-sessions) store still open the child as a tab of the current Caudra, because a separate Caudra cannot load them. So does every fork outside Herdr and Orca. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
+```mermaid
+flowchart TD
+  A[Fork] --> B{Inside Herdr or Orca?}
+  B -->|no| C[Tab of the current Caudra]
+  B -->|yes| D{Ephemeral store?}
+  D -->|yes| C
+  D -->|no| E{Host opens the tab and starts Caudra?}
+  E -->|yes| F[New host tab running its own Caudra]
+  E -->|no| G[Tab of the current Caudra, with a warning]
+```
 
-The new Caudra starts with only `--session` and the environment of the host's shell. Command-line options of the current process, such as `--model` or `--no-plugins`, do not carry over. Neither does a `CAUDRA_NAMESPACE` set for the current process alone, and the new Caudra then looks for the child in another store.
+A separate Caudra cannot load a session from an [ephemeral](#ephemeral-sessions) store, so those forks stay in the current Caudra. When the host cannot open the tab or start Caudra in it, the child opens in the current Caudra and a warning names the host's error.
+
+In a new host tab, Caudra saves the child and starts `caudra --session <id>` there. Herdr labels the tab with the child's title, and Orca titles the terminal with it. The parent stays open in its pane.
+
+Limits of the new Caudra:
+
+- It starts with only `--session` and the environment of the host's shell.
+- Command-line options of the current process, such as `--model` or `--no-plugins`, do not carry over.
+- A `CAUDRA_NAMESPACE` set for the current process alone does not carry over either, and the new Caudra then looks for the child in another store.
+
+## Conversation revert
+
+A conversation revert moves the active [session head](#session-history-and-the-head) back to an earlier message without deleting anything. See [Conversation and file revert](/docs/sessions/revert/).
+
+## File revert
+
+File revert undoes the file changes that this session's tool calls made after the chosen message. See [Conversation and file revert](/docs/sessions/revert/#file-revert).
+
+## Moving sessions to another directory
+
+`/sessions migrate [dir]` moves every saved local session whose stored working directory is exactly one source directory to the destination `dir`. The source directory may already be gone. `/sessions move [dir]` moves only the current session.
+
+1. Run `/sessions migrate [dir]`. Leave out `dir` to pick the destination in step 3.
+2. Choose the source directory. The picker starts on the current session's directory.
+3. Choose a destination directory, unless `dir` named one.
+4. Review the confirmation, then apply the move.
+
+The move does this:
+
+- Keeps session IDs and conversations.
+- Detaches active source plans and approvals.
+- Interrupts the session's waiting [hook](/docs/hooks/#storage) firings. Its hooks stay armed.
+- Leaves files where they are. File changes made before the move can no longer be reverted.
+- If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
+
+These block a move:
+
+- A running hook firing.
+- A pending revert of a moving session.
+- A pending [file revert](/docs/sessions/revert/#file-revert) of another session in the source directory.
+
+Another session's conversation revert does not block a move, and pending reverts of sessions already in the destination never do.
+
+### Historical project usage
+
+The bulk confirmation has an `Include historical project usage` option, checked by default, that moves the source directory's spending records to the destination.
+
+- Turn it off to leave lifetime project attribution unchanged.
+- When it is on, the move reattributes all usage recorded for that exact source directory, including deleted sessions and ephemeral runs. It covers every model, purpose, and payer category, but leaves out child directories with a different recorded working directory.
+- Usage buckets that overlap with the destination are added together, and existing destination spend stays.
+- The completion message reports usage buckets moved and merged, or an empty source ledger, separately from sessions moved.
+
+A single-session move with `/sessions move` keeps that session's own counters and leaves the shared lifetime usage ledger attributed to its recorded project. The ledger cannot identify one session's contribution, so a single-session move does not offer the option.
+
+Before you rename a whole project:
+
+1. Stop other Caudra processes that use the source directory, including ephemeral runs.
+2. Run the move. Caudra drains the usage writes of the runtime you run it from before it commits the move, and aborts if that drain fails.
+
+Only ledger rows present when the move commits are reattributed. There is no permanent redirect, so new work started at the old directory records usage there again.
+
+### Other checkouts of a repository
+
+Checkouts of one git repository share memory notes and plans, and `/sessions` lists the sessions of every checkout.
+
+- `/sessions` lists the sessions of the repository's other checkouts below those of the current directory, one section per checkout. Opening one takes you to its checkout.
+- A session left in a worktree that was removed moves back to a remaining checkout the next time Caudra starts in the repository or `/sessions` opens.
+- A session moved by `/worktree`, or moved back from a removed worktree, keeps its plan.
+
+See [Worktrees](/docs/worktrees/) for `/worktree` and the rules for moving back.
+
+## Ephemeral sessions
+
+An ephemeral session leaves no session record behind. Run `caudra --ephemeral` for one, or set `storage.ephemeral = true` to make it the default.
+
+Caudra creates a private temporary state root under `XDG_RUNTIME_DIR` or the [scratch directory](/docs/configuration/#directory-layout), and removes it when it exits, whether the run succeeded or ended with an error. A forced process kill can leave the temporary root for the operating system to clean up.
+
+| Location | Holds |
+| --- | --- |
+| Temporary state root | Session rows, tool outputs, file change records, input history, and stashed prompts |
+| Normal persistent locations | Credentials, configuration, trust, model preferences, plans, memory notes, logs, and project and global permission decisions |
+| Persistent [usage ledger](/docs/token-economy/#lifetime-spend) | What the run spends, labelled as ephemeral, so an ephemeral run stays visible in your spending totals |
+
+Ephemeral mode starts with an empty session store, so saved sessions and the persisted tab layout are unavailable during that run.
 
 ## Managed tool outputs
 
-Retained tool output belongs to one session and is stored compressed in the session database, `caudra.db`. An output ID can be read or searched only from its owning session. Retained outputs expire only through [retention](#retention).
+A retained tool output belongs to one session and is stored in the session database, `caudra.db`. An output ID can be read or searched only from its owning session.
 
-Each retained output is capped at 32 MiB. Deleting or trimming a session deletes its retained outputs in the same transaction. A fork copies the outputs referenced by its selected ancestor path and reachable subagent histories into the child session as part of the child's first save, and keeps their opaque IDs there. If an output cannot be copied, the fork is not saved.
-
-An output that nothing in its session's conversation, subagent transcripts, or rewind archives refers to, such as one saved by a turn that was cancelled before it recorded the call, is deleted by the [sweep](#retention) seven days after it was saved.
-
-Earlier versions kept outputs as files under `tool-output/` in the state directory. The upgrade to schema 41 imports them into the database and removes the directory afterwards. Files it cannot import, such as symbolic links, files over the cap, text that is not UTF-8, or outputs of sessions that no longer exist or were trimmed, are skipped and deleted with the directory.
+- Each retained output is capped at 32 MiB.
+- Retained outputs expire only through [retention](#retention).
+- Deleting or trimming a session deletes its retained outputs.
+- A fork copies the outputs that its conversation and subagent histories refer to, so `tool_output` works in the child. If an output cannot be copied, the fork is not saved.
 
 ## Fetched PDFs
 
-A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs goes into the media store under `media/` in the state directory, as an image does. The saved session keeps its URL, file name, page count, and a reference to the stored file, so a resumed or forked session attaches it again. A PDF saved before the media store existed, or one whose file is gone, reaches the model as a note with those details, and the model can fetch the PDF again to read it.
+A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs is saved under `media/` in the state directory, as an image is. A resumed or forked session attaches the PDF again.
+
+When the saved file is gone, the model gets a note with the PDF's URL, file name, and page count instead, and can fetch the PDF again to read it.
 
 ## Size ceiling
 
-Opening a session hydrates all of it at once: the conversation, every rich tool output record, and every subagent transcript. A rich record this build cannot read, such as the card of a tool that no longer exists, is skipped, and that call shows the text the model received. The next save drops the skipped records. `storage.max_eager_load_mb` caps what Caudra will hydrate that way, at 1024 MB by default. A session above the cap refuses to open and names both ways out of it.
+Opening a session loads all of it at once: the conversation, every tool card, and every subagent transcript. `storage.max_eager_load_mb` caps how much Caudra loads, at 1024 MB by default.
 
-The figure measured is the sum of uncompressed payload sizes, which is a proxy for the work of loading rather than for disk or memory. Compression usually puts the file itself at a fraction of that number.
+- A session above the cap refuses to open. The error names both ways out: raise `storage.max_eager_load_mb`, or run `caudra storage trim <ID>` to drop the session's large tool outputs and rewind archives.
+- `CAUDRA_MAX_EAGER_LOAD_MB` raises the cap for a single run, which is the quickest way to reach a session that already refuses to open.
+- A tool card this version cannot show, such as the card of a tool that no longer exists, shows the text the model received instead.
+- The cap counts the session's uncompressed size, which is usually several times its size on disk.
 
-Saving carries no such cap, so a long session can grow past one that is set too low. The storage writer warns once when a session reaches 80 percent of the ceiling, while there is still room to act. Trim that session, fork it to carry the useful part forward, or raise the ceiling. `CAUDRA_MAX_EAGER_LOAD_MB` raises it for a single run, which is the quickest way to reach a session that already refuses to open.
-
-Payloads are stored with zstd compression. A save that only adds to a session writes just the new rows, and a load spreads decompression and parsing across CPU cores. The transcript re-lays out only the messages near the viewport, so scrolling stays responsive in a long session.
+Saving has no cap, so a long session can grow past a ceiling that is set too low. Caudra warns once when a session reaches 80 percent of the ceiling. Then trim the session, fork it to carry the useful part forward, or raise the ceiling.
 
 ## Retention
 
-Sessions have two tiers. A **full** session keeps everything: the conversation, rich tool output records, retained tool outputs, rewind archives, and its file change records. A **transcript** session keeps the conversation, subagent transcripts, usage, model, mode, drafts, queue, and permission rules, and can still be resumed. It cannot revert files to its earlier messages, has no `tool_output` access to old outputs, and renders old tool calls from their model-facing text. Small structured records such as todo lists stay.
+Retention decides which sessions keep everything, which keep only their transcript, and which Caudra deletes. Trimming moves a session from the full tier to the transcript tier, and forgetting deletes it.
 
-Trimming moves a session from full to transcript. Forgetting deletes it. A trimmed session that runs again becomes full for its new work and is trimmed again later.
+```mermaid
+stateDiagram-v2
+  state "Full" as full
+  state "Transcript" as transcript
+  [*] --> full
+  full --> transcript : trim
+  transcript --> full : runs again
+  full --> [*] : forget
+  transcript --> [*] : forget
+```
 
-Policies use the vocabulary of `restic forget`. A session is kept when any rule matches:
+| Tier | Keeps | Loses |
+| --- | --- | --- |
+| Full | Everything: the conversation, rich tool output records, retained tool outputs, rewind archives, and its file change records | Nothing |
+| Transcript | The conversation, subagent transcripts, usage, model, mode, drafts, queue, permission rules, and small structured records such as todo lists. The session can still be resumed | File revert to its earlier messages, and `tool_output` access to old outputs. Old tool calls render from their model-facing text |
+
+A trimmed session that runs again becomes full for its new work and is trimmed again later.
+
+### Retention rules
+
+Retention policies use the vocabulary of `restic forget`. A session is kept when any rule matches.
 
 | Rule | Keeps |
-|------|-------|
-| `keep_last = N` | the N most recently active sessions |
-| `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly = N` | for the last N periods that contain sessions, the newest session of each |
-| `keep_within = "90d"` | every session active within the duration |
-| `keep_within_hourly` ... `keep_within_yearly = "7d"` | one session per period within the duration |
+| --- | --- |
+| `keep_last = N` | The N most recently active sessions |
+| `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly = N` | For the last N periods that contain sessions, the newest session of each |
+| `keep_within = "90d"` | Every session active within the duration |
+| `keep_within_hourly` ... `keep_within_yearly = "7d"` | One session per period within the duration |
 
-Activity is the later of the last write and the last open. Calendar rules use natural boundaries in the local time zone: hours on the hour, days at midnight, ISO weeks from Monday. Durations are a sequence of `y`, `m`, `d`, and `h` parts, for example `2y5m7d3h`. `w` is not accepted, so write `7d`.
+- Activity is the later of the last write and the last open.
+- Calendar rules use natural boundaries in the local time zone: hours on the hour, days at midnight, ISO weeks from Monday.
+- Durations are a sequence of `y`, `m`, `d`, and `h` parts, for example `2y5m7d3h`. `w` is not accepted, so write `7d`.
+- Caudra evaluates the policy per working directory by default, so one busy project cannot starve another project of its kept sessions.
+- Caudra always keeps pinned sessions, sessions open in any Caudra process, sessions with a pending revert, and sessions with activity in the future.
 
-The policy is evaluated per working directory by default, so one busy project cannot starve another project of its kept sessions. Pinned sessions, sessions open in any Caudra process, sessions with a pending revert, and sessions with activity in the future are always kept.
-
-Both policies start empty, so Caudra keeps every session until you ask it to do otherwise:
+Both policies start empty, so Caudra keeps every session until you set a policy:
 
 ```toml
 [storage.retention]
@@ -218,61 +480,61 @@ trim = {}
 forget = {}
 ```
 
-To keep the twenty most recently active sessions of every directory in full and strip the artifacts of anything older than ninety days, set `trim = { keep_last = 20, keep_within = "90d" }`. To delete sessions after two years, set `forget = { keep_within = "2y" }`. Set `sweep_interval_hours = 0` to run retention only through the CLI.
+Examples:
 
-The sweep runs on a background thread once per interval while the TUI is open. It trims, forgets, and then prunes. Pruning runs due cleanup jobs and removes orphaned artifact directories, unreferenced tool outputs, and image and PDF files that no saved session, archive, or backup refers to, once they are seven days old. It also releases the file change records of deleted sessions older than seven days, trims each change store to its size budget, checkpoints the write-ahead log, and returns free pages to the filesystem. With the policies left empty the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
+- To keep the twenty most recently active sessions of every directory in full and strip the artifacts of anything older than ninety days, set `trim = { keep_last = 20, keep_within = "90d" }`.
+- To delete sessions after two years, set `forget = { keep_within = "2y" }`.
+- To run retention only through the CLI, set `sweep_interval_hours = 0`.
 
-A schema migration prunes as its last step. Rewriting rows puts the pages they occupied on the free list, so an upgrade that skipped this could leave the file larger than the data it holds until the next sweep came due.
+### Retention sweep
 
-`caudra storage trim --dry-run` and `caudra storage forget --dry-run` print the plan with the reason each session is kept. `caudra storage sessions` lists sessions with their tier. `caudra storage pin <ID>` keeps a session regardless of policy. See [CLI](/docs/cli/subcommands/#caudra-storage) for every flag.
+The sweep applies the retention policies once per interval while the TUI is open. It runs these steps in order:
 
-Images and PDFs are stored once in the media store, however many sessions refer to them. The Rows and Artifacts sizes that `caudra storage sessions` and the plans show leave them out, and `caudra storage stats` counts them as `media_files` and `media_bytes`. Trimming keeps the files the conversation refers to. After a trim or a forget, prune removes each file the session no longer refers to once no other session, archive, or database [backup](/docs/configuration/#backups) refers to it and the file is seven days old. Caudra never deletes backups, so `caudra storage prune` reports the media that only backups keep.
+1. Trim.
+2. Forget.
+3. Prune. Pruning deletes tool outputs, images, PDFs, and file change records that no session, archive, or backup uses any more, once they are seven days old, and returns the free space to the disk.
+
+With the policies left empty, the sweep only prunes, which reclaims space and leaves session data alone. A sweep that is cut off leaves your sessions intact, and the next sweep finishes the work.
+
+### Retention commands
+
+| Command | Does |
+| --- | --- |
+| `caudra storage trim --dry-run` | Prints the trim plan with the reason each session is kept |
+| `caudra storage forget --dry-run` | Prints the forget plan with the reason each session is kept |
+| `caudra storage sessions` | Lists sessions with their tier |
+| `caudra storage pin <ID>` | Keeps a session regardless of policy |
+
+See [CLI](/docs/cli/subcommands/#caudra-storage) for every flag.
+
+### Media and spending under retention
+
+Images and PDFs are stored once in the media store, however many sessions refer to them.
+
+- The Rows and Artifacts sizes that `caudra storage sessions` and the plans show leave media out. `caudra storage stats` counts it as `media_files` and `media_bytes`.
+- Trimming keeps the files the conversation refers to.
+- After a trim or a forget, prune removes each file the session no longer refers to, once no other session, archive, or database [backup](/docs/configuration/#backups) refers to it and the file is seven days old.
+- Caudra never deletes backups, so `caudra storage prune` reports the media that only backups keep.
 
 Retention never removes spending records. What a session cost is written to a separate ledger that no session owns, so `caudra storage usage` still answers after the sessions are gone. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
 
-## Search past sessions
-
-`Ctrl+F` opens the search on the current chat. `/search [words]` opens it on this project's past sessions with the words already typed, and `/search chat` or `/search all` opens it on This chat or All projects instead. One modal holds three tabs, and `Tab` or `Shift+Tab` moves between them while keeping what you typed. `Alt+1` to `Alt+3` jump straight to a tab.
-
-| Tab | Searches | Matching |
-|-----|----------|----------|
-| This chat | The open transcript as it is drawn | Fuzzy, live. The transcript scrolls behind the modal to the selected match, and `Esc` puts it back |
-| Project | Saved sessions of this checkout and its linked worktrees | Whole words, ranked by relevance |
-| All projects | Every saved session on this machine | Whole words, ranked by relevance |
-
-The two history tabs list each match with its session, project, and age, and a preview pane shows the selected item in full with its neighbours. The preview is dropped when the terminal is too narrow for both panes. `Shift+↑` and `Shift+↓` scroll the preview, and the wheel or the scrollbar scrolls whichever pane the pointer is over without moving the selection. Dragging over text selects and copies it within the pane the drag started in. On every tab, the end of the query row shows the selected match and how many are listed, with `+` while another page can still load.
-
-Words can carry filters: `kind:user`, `kind:tool_result`, `tool:shell`, `since:7d`, `since:12h`, `until:2026-10-01`. A filter that does not parse stays a search word, and a quoted phrase is matched as a phrase. `Ctrl+S` switches between best and newest first.
-
-With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `history_search` feature set to `enforce`, a query you stop typing for a moment is reranked, as [Decisions and reranking](/docs/code/#decisions-and-reranking) describes for the `code` tool. Keyword results show first, and the reranked list replaces them with the selection kept on the same match. Matches the engine judged unrelated are hidden and counted on the status line. `Ctrl+R` turns reranking off for keyword order and on again.
-
-`Enter` goes to the match:
-
-- In this session, the transcript scrolls to the item and marks it until the next key. An item the transcript does not draw, such as a compacted one, lands on the nearest message before it. A match inside a task opens that task's transcript.
-- In another session, Caudra opens it, moving to its directory as [`/cd`](#moving-sessions-to-another-directory) would when it works elsewhere, and then scrolls to the item. Inside Herdr or Orca a session in another checkout resumes in its own pane, without the scroll.
-
-An [ephemeral session](#ephemeral-sessions) can still search its own chat, and its history tabs say why they are empty.
-
-## Search index
-
-The `code` tool's [`history` module](/docs/code/#search-past-conversations) and the [history search](#search-past-sessions) find stored conversations through a full-text index in `caudra.db`. The index holds which words each item contains, without a copy of the text. Forgetting a session removes its index rows with it. Trimming leaves the conversation, so a trimmed session stays searchable.
-
-The index fills lazily. While the TUI is open, a background thread indexes saved sessions, newest first, in short transactions that never hold a session save back for long, and then checks for new history every 30 seconds. Each search also indexes what changed in its own scope for up to 1.5 seconds before it runs, which is how headless and ACP sessions keep up. An ephemeral session is never indexed.
-
 ## What the state directory holds
 
-`/storage` shows what uses the disk space. A proportional bar splits the state directory between the session database, file change records, archives, and the images and PDFs in the media store, and a legend gives each part its exact size. The session database also holds retained tool outputs. Below it, the database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
+`/storage` shows what uses disk space in the state directory. The modal opens at once and fills in the sizes when measuring finishes.
 
-The change record section lists the stores largest first, one per workspace directory, with their size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead. A store that no existing session holds is marked as orphaned rather than hidden. `/storage all` lists every store instead of the largest few, and the footer command toggles between them. When file revert is unavailable for the current session, the modal says why.
+- A proportional bar splits the state directory between the session database, file change records, archives, and the images and PDFs in the media store. A legend gives each part its exact size. The session database also holds retained tool outputs.
+- The database section shows the database size, the space a prune would reclaim, and the session and item counts behind them.
+- The change record section lists the stores largest first, one per workspace directory, with their size, object count, records, holding sessions, open records, and pending reverts.
+- A store whose directory is gone, or that no session works in any more, shows its key instead.
+- A store that no existing session holds is marked as orphaned rather than hidden.
+- `/storage all` lists every store instead of the largest few, and the footer command toggles between them.
+- When file revert is unavailable for the current session, the modal says why.
 
-Measuring walks the stores on disk, so the modal opens immediately and fills in when the walk finishes. The same figures are available without the TUI from `caudra storage stats` and `caudra storage snapshots`.
+`caudra storage stats` and `caudra storage snapshots` give the same figures without the TUI.
 
-Recording keeps each store near its [size budget](/docs/sessions/revert/#limits) on its own. To reclaim more, trim the sessions that use a store: `caudra storage trim <ID>`. Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, and the firings and actions of its [hooks](/docs/hooks/#storage). The conversation stays and can still be resumed. The hooks keep their registrations and state. Records that another session still holds, such as a fork, stay in the store, and the rest are deleted. Pinned sessions are refused and a session open in another process is skipped, so the command is safe to run while Caudra is running. Add `--dry-run` to see the session and its artifact size first.
+Recording keeps each store near its [size budget](/docs/sessions/revert/#limits) on its own. To reclaim more, trim the sessions that use a store with `caudra storage trim <ID>`. Add `--dry-run` to see the session and its artifact size first.
 
-## Conversation revert
-
-A conversation revert moves the active head back to an earlier message without deleting anything. See [Conversation and file revert](/docs/sessions/revert/).
-
-## File revert
-
-File revert undoes the file changes that this session's tool calls made after the chosen message. See [Conversation and file revert](/docs/sessions/revert/#file-revert).
+- Trimming releases the session's local file change records and drops its retained tool outputs, rewind archives, and the firings and actions of its [hooks](/docs/hooks/#storage).
+- The conversation stays and can still be resumed. The hooks keep their registrations and state.
+- Records that another session still holds, such as a fork, stay in the store, and the rest are deleted.
+- Pinned sessions are refused, and a session open in another process is skipped, so the command is safe to run while Caudra is running.

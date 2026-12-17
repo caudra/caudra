@@ -3,59 +3,143 @@ title: "Hub library"
 description: "Skills, system prompt profiles, and custom commands that Caudra Serve keeps for its nodes."
 ---
 
-The hub can keep [skills](/docs/skills/), [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) for the nodes it [manages](/docs/serve/nodes/#manage-a-node) and for itself. [Hub library](/docs/skills/#hub-library) says how a machine loads them. **Skills & prompts** among the server pages, at `/hub/library`, lists the entries by kind. Each entry shows where it comes from, **Library** or **Hub's own**, its holders, and where each one stands: **Current**, **Pending**, **Failed** with the reason, **Offline**, or **Withheld**.
+`Skills & prompts` at `/hub/library` lists [skills](/docs/skills/), [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) for the hub and its [managed nodes](/docs/serve/nodes/#manage-a-node). Each entry shows its source and holders by kind. Holder status is `Current`, `Pending`, `Failed` with a reason, `Offline`, or `Withheld`.
 
-**New** writes an entry in the editor of the [node tab](/docs/serve/node-settings/#node-skills-and-prompts), with the same limits. **Edit** changes an entry, and every holder gets the change. **Delete** takes the entry off every holder, after a prompt that names them. The library keeps one entry per kind and name, and up to 1024 entries. [Import and upload](#import-and-upload) brings in entries from nodes or from files, and [Bulk actions](#bulk-actions) change many entries at once.
+The library holds up to 1024 entries, one per kind and name. `New` uses the [node editor and limits](/docs/serve/node-settings/#node-skills-and-prompts). You can also [import or upload](#import-and-upload) entries and [change several at once](#bulk-actions).
 
-The hub's own personal skills, profiles, and commands are in the list too, marked **Hub's own**, with no import needed. These are the entries that the hub's own **Skills & prompts** tab on **Nodes** lists as **This node's own**. The hub reads them from its files each time, so an edit made anywhere, such as in its TUI, reaches every node that holds the entry. **Edit** on the library page changes the hub's file, **Delete** deletes it, and a rename moves the entry's assignments to the new name. Such an entry has no **This hub** row in **Manage nodes…**, because the hub already uses its own copy. Its **All managed nodes** starts off, so it reaches no node until you assign it or turn the switch on. An entry saved while the hub runs keeps its holders, also when the editor writes a new file in place of the old one. When the hub starts and finds an entry deleted, or replaced by another file or folder of its name, while it was not running, it takes that entry off every holder and turns its switch off, so assign it again. A folder of entries that the hub cannot list takes nothing off any holder.
+| Source | Where edits apply | `All managed nodes` default in the web UI |
+| --- | --- | --- |
+| `Library` | `Edit` updates every holder. `Delete` names holders before removing their copies. | On for new entries, imports, and uploads |
+| `Hub's own` | Personal entries appear without import, as `This node's own` under `Nodes`. `Edit` changes the hub file. `Delete` names holders and deletes the file and their copies. Renames keep assignments. | Off, so the entry reaches no node until you assign it or turn the switch on |
 
-**All managed nodes** on an entry sends it to every node this hub manages, and to each node that links later. It starts on for an entry you create, import, or upload into the library, and off for the hub's own. While it is on, **Manage nodes…** shows each managed node checked and locked, and the entry lists the nodes it reaches this way after **Through All managed nodes:**. Turned off, the entry goes only to the nodes you gave it. The switch never covers **This hub**. A node holds at most 1024 entries from the hub library, those through **All managed nodes** included, so a switch or an assignment that would give a node one more is refused.
+After this version saves the library, an older Caudra on the hub cannot read it.
 
-One of the hub's own entries with a problem goes to no node. The page lists it with the reason, and each of its holders reads **Withheld** until you fix it. That happens when the entry is or holds a symbolic link, is over the limits of its kind, or does not load. It also happens when its name clashes. If the library keeps an entry of the same kind and name, the library's entry keeps going to its holders, and the hub's own waits until you rename one of them. A skill and a command cannot share a name either, because a session would offer the skill in place of the command. **Show the other entry** jumps to the entry that holds the name.
+## Assign library entries
 
-**Manage nodes…** on an entry sets which nodes get it, as [Managing nodes in bulk](/docs/serve/hub/#managing-nodes-in-bulk) describes. Its **This hub** row gives the entry to the hub itself. When a holder already has its own entry of that kind and name, the results say so. Both stay: the holder's own keeps the bare name, and the hub's copy loads as `hub:<name>`.
+[Manage nodes…](/docs/serve/hub/#managing-nodes-in-bulk) on an entry chooses its holders. `All managed nodes` on an entry sends it to every node the hub manages and to each node that links later. With the switch off, the entry goes only to the nodes you assigned.
 
-A managed node keeps its copies in `hub-managed/` in its state directory and fetches only the files that changed. For **This hub**, the server writes its own `hub-managed/` directly, so every Caudra process that shares its state directory loads the entries. A copy changed on a node goes back to the hub's version at the next sync.
+- With the switch on, `Manage nodes…` shows managed nodes checked and locked. `Through All managed nodes:` lists recipients. A switch or assignment that would exceed 1024 hub entries on any node fails.
+- The switch never covers the hub. Check `This hub` to give an entry to the hub, which covers all Caudra processes sharing the server's state directory. Personal entries omit that row because the hub already uses them.
+- If a holder has a local entry of the same kind and name, the results flag it. The local entry keeps its name and the [hub copy loads](/docs/skills/#hub-library) as `hub:<name>`.
 
-Even on Windows, the hub library keeps the executable bit for Unix nodes. For skill scripts, a `.zip` upload preserves that bit and a folder upload does not. Copies on Windows have no executable bit, and neither do the hub's own entries in its Windows config directories.
+### Changes to the hub's own entries
 
-The node empties its `hub-managed/` when the hub stops managing it, after a hand-over to another hub, `caudra link manage --none`, a removal, or a revocation. `caudra link manage --none` empties it even when no node process runs. A node whose link only dropped keeps its copies. The hub refuses to sync with a node on a build older than this version, so that node gets no changes to its copies until it is updated.
+Edits to the hub's personal files, including TUI edits, reach all holders. A save while the hub runs keeps assignments even if the editor replaces the file.
 
-The hub keeps the entries and the **All managed nodes** choices in `serve/library.json`, the files of its stored entries under `serve/library/<id>/` in its state directory, and which node holds which entry in `serve/hub-provider-accounts.json`. This version writes `serve/library.json` in a format that older builds refuse to read. `GET /api/hub-library` answers `{"revision", "entries": [{"id", "kind", "name", "description", "revision", "source", "all_nodes", "problem", "holders": [{"holder", "status", "error", "via"}]}]}` with the library's revision in `ETag`. The revision changes with every change to the entries, the hub's own files among them, and to who holds them. `kind` is `skill`, `profile`, or `command`. `source` is `library`, or `own` for one of the hub's own entries, whose id is `own:<kind>:<name>`. `problem` is `{"kind", "message", "id"}` while the entry is withheld, where `kind` is `symlink`, `too_large`, `invalid`, `name_clash`, or `skill_command_clash`, and `id` names the entry that holds the name. `holder` is a node id or `self` for the hub, `status` adds `withheld`, and `via` is `assigned` or `all_nodes`. `GET /api/hub-library/entries/<id>` adds the entry's `files`. `POST /api/hub-library/entries` takes `{"kind", "name", "files", "all_nodes"}` with `If-None-Match: *`, where `all_nodes` defaults to `false`, and `PUT` and `DELETE` on an entry replace, rename, or delete it at the revision of its read in `If-Match`. A create, a replace, and an import answer the entry with `library_revision`, the library's revision after the change. A delete answers `{"withdrawn": [...], "library_revision"}` with the holders it took the entry off. `PUT /api/hub-library/entries/<id>/all-nodes` takes `{"on"}` with the library's `ETag` in `If-Match`, and answers the entry with `library_revision`. A switch that would give a node more than 1024 entries gets `409` with `kind: "too_many_entries"`, and an assignment that would answers `refused` with `code: "too_many_entries"`. `POST /api/hub-library/import` takes `{"node", "kind", "name", "rename", "all_nodes", "into"}`, where `all_nodes` defaults to `false` too. `into` is `{"id", "revision"}` of an entry the import replaces, which keeps its id, holders, and switch, and takes no `all_nodes`. A `rename` also rewrites a frontmatter `name` that still holds the old name. A name another entry of the kind uses gets `409` with `kind: "name_conflict"`. A skill and a command cannot share a name, because a session would offer the skill in place of the command, so that write gets `409` with `kind: "skill_command_clash"`. A `name` in the frontmatter must match the entry's name, as on a node. Assign entries through `/api/hub-assignments` with `{"kind": "skill", "id"}`, `"profile"`, or `"command"`, where the node `self` is the hub. Giving `self` one of the hub's own entries answers `refused` with `code: "own_entry"`. The assignments answer lists each node's entries in `library` and the hub's own in `hub_library`. After a change, `same_name_on_node` lists each entry it gave and the holders that keep their own entry of that kind and name.
+- If an entry was deleted, or replaced by another file or folder of the same name, while the hub was not running, the hub withdraws it at start and turns off `All managed nodes`. Assign it again. An unreadable directory listing leaves assignments intact.
+- `Withheld` means no node receives the entry until you fix the listed problem: a symbolic link in or at the entry, a size or file limit, a load failure, or a name conflict.
+- For a matching library entry of the same kind, the library copy continues to reach its holders, and the hub's own entry waits until you rename one of them. Skills and commands cannot share a name because sessions would offer the skill instead. `Show the other entry` opens the conflicting entry.
+
+### Copies on managed nodes
+
+A node keeps library copies under `hub-managed/` in its state directory. The next sync replaces local edits with the hub version.
+
+| Event | Effect |
+| --- | --- |
+| Link drops | Copies stay on the node. |
+| Management transfers or ends, including removal or revocation | The node empties `hub-managed/`. `caudra link manage --none` does so even without a running node process. |
+| Node runs an older build than this version | The hub refuses sync. Update the node to receive changes. |
+
+Even on Windows, the hub library preserves the executable bit for Unix nodes. Windows copies and personal entries in Windows config directories have no executable bit.
 
 ## Import and upload
 
-**Import from nodes…** on the library page copies entries from the nodes' own into the library, and each node keeps its own. The wizard has five steps:
+`Import from nodes…` copies local entries into the hub library and leaves originals on the nodes. `Add all to hub library…` on a [node's tab](/docs/serve/node-settings/#node-skills-and-prompts) preselects that node and all its own entries.
 
-1. On **Nodes**, choose the nodes to read. A node the hub cannot read now, such as an offline node or one whose Caudra cannot list its skills and prompts from the hub, says why and cannot be chosen.
-2. **Entries** holds the own entries of every chosen node in one table, grouped by node and kind, with one search. A box checks every entry of a node, or of one kind on a node. An entry whose name the library already uses is marked **In the library**.
-3. **Clashes** lists each chosen entry that has the name of a library entry, of one of the hub's own, or of another chosen entry, with **Skip**, **Replace**, and **Rename**. **Replace** writes over the entry that holds the name, which needs one of the same kind, and that entry keeps its holders and its **All managed nodes** switch. **Rename** suggests a name that adds the node's label. A renamed import also rewrites a frontmatter `name` that still holds the old name. **For every clash** sets one choice for all of them.
-4. **Options** holds **All managed nodes**, on by default, and **Also assign to**, which gives each imported entry to the nodes you check, and to **This hub** if you check it.
-5. **Results** lists each entry as **Added**, **Replaced**, **Skipped**, or **Failed** with the reason, then what each assignment did. The wizard stays open until every entry is done.
+1. In `Nodes`, choose source nodes. Offline or incompatible nodes that cannot list entries show why selection is unavailable.
+2. In `Entries`, search one table grouped by node and kind. Check entries, a whole node, or one kind on a node. `In the library` marks names already in use.
+3. In `Clashes`, resolve names shared with library entries, personal hub entries, or other selections. Choose `Skip`, `Replace`, or `Rename` individually or use `For every clash`. Replacement requires the same kind and preserves holders and `All managed nodes`. Rename suggests adding the node label and updates a front matter `name` matching the old name.
+4. In `Options`, `All managed nodes` starts on. `Also assign to` adds explicit assignments for each import, including `This hub` if checked.
+5. `Results` stays open until all entries finish. Each shows `Added`, `Replaced`, `Skipped`, or `Failed` with the reason, then assignment outcomes.
 
-**Add all to hub library…** on a node's [Skills & prompts tab](/docs/serve/node-settings/#node-skills-and-prompts) opens the same wizard with that node and all its own entries chosen.
+### Upload files
 
-**Upload…** reads files, a folder, or a `.zip` that you choose or drop, and saves nothing until you review what it found. The library page saves into the hub library. A node's tab lets you choose between the node's own entries and the hub library under **Save to**. The hub sorts the files into entries this way:
+`Upload…` previews files, a folder, or a `.zip` you choose or drop before saving anything. The library page saves to the hub. On a node, `Save to` offers the node's own entries or the hub library. For skill scripts, `.zip` preserves the executable bit and folder uploads lose it.
 
-- A folder that holds a `SKILL.md` is a skill.
-- A `.md` file under a `system-prompts/` folder is a profile, and one under a `commands/` folder is a command.
-- Any other `.md` file is guessed and marked **Kind guessed**, with the reason. Frontmatter with `layout`, `tools`, `subagent_model`, or `subagent_thinking` makes it a profile. An `argument-hint` key or a `$ARGUMENTS` placeholder makes it a command, and a file with neither sign is taken for a command too.
+| Upload | Kind |
+| --- | --- |
+| Folder containing `SKILL.md` | Skill |
+| `.md` under `system-prompts/` | Profile |
+| `.md` under `commands/` | Command |
+| Other `.md` | `Kind guessed` with the reason. Front matter with `layout`, `tools`, `subagent_model`, or `subagent_thinking` means profile. Otherwise `argument-hint` or `$ARGUMENTS` indicates a command. Command is also the fallback. |
 
-The hub skips hidden files and folders, except tool folders such as `.claude` and `.agents`, and the files macOS and Windows add, such as `__MACOSX` and `.DS_Store`. The review lists each file it did not use, and why. There you can leave an entry out, change its name, and switch a single file between profile and command. An entry whose name the target already uses offers **Replace it**. A save into the hub library takes **All managed nodes**, on by default, and **Assign to**, as an import does. The results list each entry as the import does.
+Review lists skipped files and reasons. The hub skips hidden files and directories except tool directories such as `.claude` and `.agents`. It also skips macOS and Windows extras such as `__MACOSX` and `.DS_Store`.
 
-An upload holds at most 1024 files and 64 MiB once unpacked, and no file over 8 MiB. The hub refuses a whole upload that holds an absolute path, a path that climbs out with `..`, a path longer than 4096 bytes or more than 64 folders deep, a symbolic link, or an encrypted file. The hub unpacks two uploads at a time.
+- Exclude or rename entries, switch a single file between profile and command, or choose `Replace it` for an existing name.
+- Hub saves offer `All managed nodes` on by default and `Assign to`. Results match the [import wizard](#import-and-upload).
 
-`POST /api/library/unpack` reads an upload and saves nothing. It takes a zip as `application/zip`, or `{"files": [{"path", "content"}]}` with each file's content in base64, up to 72 MiB. It answers `{"entries": [{"kind", "name", "source", "files", "guess", "reason", "problems"}], "skipped": [{"path", "reason"}]}`, where `guess` is `certain` or `guessed`. An upload over its limits gets `413` with `kind: "too_large"`, and one that does not read or holds an unsafe or overlong path, a link, or an encrypted file gets `422` with `kind: "invalid_archive"`. An upload sent while two others are unpacking gets `429` with `kind: "busy"`, so send it again. Save each entry through the library or node routes.
+The hub rejects the whole upload for any of these violations:
+
+| Check | Limit |
+| --- | --- |
+| Unpacked contents | 1024 files, 64 MiB total, 8 MiB per file |
+| Paths | 4096 bytes and 64 folders deep. No absolute paths or `..` escaping the upload. |
+| Files | No symbolic links or encrypted files |
+
+### Upload API
+
+`POST /api/library/unpack` previews an upload without saving it. Send up to 72 MiB as `application/zip` or `{"files": [{"path", "content"}]}` with base64 content.
+
+The response is `{"entries": [{"kind", "name", "source", "files", "guess", "reason", "problems"}], "skipped": [{"path", "reason"}]}`. `guess` is `certain` or `guessed`. Save entries through the [library](#hub-library-api) or [node](/docs/serve/node-settings/#node-library-api) routes.
+
+| Status | `kind` | Cause |
+| --- | --- | --- |
+| `413` | `"too_large"` | Upload exceeds file count or size limits. |
+| `422` | `"invalid_archive"` | Unreadable upload, unsafe or overlong path, symbolic link, or encrypted file. |
+| `429` | `"busy"` | Two uploads are already unpacking. Retry the request. |
 
 ## Bulk actions
 
-On the library page, the box on each entry selects it, and the box beside each kind's title selects all of that kind. A bar at the bottom counts the selected entries and offers:
+Select library entries individually or use the checkbox beside a kind to select all of that kind. The bottom bar counts selections and offers these actions:
 
-- **Assign…** gives each entry to the nodes you choose. **This hub** is offered while a library entry is selected.
-- **Unassign…** takes each entry off the nodes you choose.
-- **All nodes on** and **All nodes off** switch **All managed nodes** for each entry as soon as you choose them, with nothing to confirm.
-- **Delete…** lists what each entry's holders lose, and marks each of the hub's own entries whose file it deletes.
+| Action | Effect |
+| --- | --- |
+| `Assign…` | Gives each entry to selected nodes. `This hub` appears when a `Library` entry is selected. |
+| `Unassign…` | Removes each entry from selected nodes. |
+| `All nodes on`, `All nodes off` | Changes `All managed nodes` immediately without confirmation. |
+| `Delete…` | Lists what each holder loses and marks personal hub files for deletion. |
 
-The results list each entry as **Done** or **Failed** with the reason, and an assignment adds what it did for each node. When the library changed since the page read it, nothing changes and the page reads it again.
+Results show `Done` or `Failed` with a reason per entry and assignment outcomes per node. If the library changed since the page loaded, the page rereads it without saving.
 
-`POST /api/hub-library/bulk` takes `{"action", "ids", "holders", "revisions"}` with the library's `ETag` in `If-Match`. `action` is `assign`, `unassign`, `all_nodes_on`, `all_nodes_off`, or `delete`. `ids` names 1 to 1024 entries. `holders` names node ids, or `self`, and only an assign or unassign takes it, at most 16384 entries and holders multiplied. `revisions` maps an id to the revision it was read at. A delete takes one for each id, and any other action refuses alone an id that reads at another revision now, with `kind: "stale_revision"`. When the library's revision moved since the read, nothing changes and the action gets `412` with `kind: "stale_revision"`. It answers `{"results": [{"id", "ok", "kind", "error", "holders", "withdrawn", "file_deleted"}], "same_name_on_node", "library_revision"}`. `holders` lists each `{"holder", "outcome", "code"}` of an assign or unassign, `withdrawn` the holders a delete took the entry off, and `file_deleted` is `true` when a delete removed one of the hub's own files.
+### Bulk library API
+
+`POST /api/hub-library/bulk` takes `{"action", "ids", "holders", "revisions"}` with the library's `ETag` in `If-Match`. A changed library returns `412` with `kind: "stale_revision"` and saves nothing.
+
+| Field | Rules |
+| --- | --- |
+| `action` | `assign`, `unassign`, `all_nodes_on`, `all_nodes_off`, or `delete` |
+| `ids` | 1 to 1024 entries |
+| `holders` | Node IDs or `self`, only for `assign` and `unassign`. Entry count times holder count cannot exceed 16384. |
+| `revisions` | Maps IDs to read revisions. Delete requires every ID's revision. Other actions reject only the stale IDs with `kind: "stale_revision"`. |
+
+The response is `{"results": [{"id", "ok", "kind", "error", "holders", "withdrawn", "file_deleted"}], "same_name_on_node", "library_revision"}`. `holders` lists `{"holder", "outcome", "code"}` for assignments and removals. For deletes, `withdrawn` lists former holders and `file_deleted` is `true` for a deleted personal hub file.
+
+## Hub library API
+
+`GET /api/hub-library` returns `{"revision", "entries": [{"id", "kind", "name", "description", "revision", "source", "all_nodes", "problem", "holders": [{"holder", "status", "error", "via"}]}]}`. The library revision in `ETag` changes with entries, including personal files, and assignments.
+
+| Field | Values |
+| --- | --- |
+| `kind`, `source` | `skill`, `profile`, or `command`. Source is `library` or `own`. Personal IDs use `own:<kind>:<name>`. |
+| `problem` | Withheld entries give `{"kind", "message", "id"}`. `kind` is `symlink`, `too_large`, `invalid`, `name_clash`, or `skill_command_clash`. `id` identifies the conflicting entry. |
+| `holders` | `holder` is a node ID or `self` for the hub. `status` includes `withheld`. `via` is `assigned` or `all_nodes`. |
+
+Create, replace, import, and switch requests return the entry with the new `library_revision`. A front matter `name` must match the entry name.
+
+| Route under `/api/hub-library` | Request or result |
+| --- | --- |
+| `GET /entries/<id>` | Adds `files` to the entry. |
+| `POST /entries` | Takes `{"kind", "name", "files", "all_nodes"}` with `If-None-Match: *`. Unlike the web UI, the API defaults `all_nodes` to `false` for creates and imports. |
+| `PUT /entries/<id>` | Replaces or renames at the entry's read revision in `If-Match`. |
+| `DELETE /entries/<id>` | Takes the entry revision in `If-Match`. Returns `{"withdrawn": [...], "library_revision"}` with former holders. |
+| `PUT /entries/<id>/all-nodes` | Takes `{"on"}` with the library's `ETag` in `If-Match`. |
+| `POST /import` | Takes `{"node", "kind", "name", "rename", "all_nodes", "into"}`. `rename` updates a matching front matter name. For replacement, send `into` as `{"id", "revision"}` without `all_nodes`. The target keeps its ID, holders, and switch. |
+
+[Assignments](/docs/serve/hub/#bulk-assignment-api) use `/api/hub-assignments` with `{"kind": "skill", "id"}` or kind `"profile"` or `"command"`. The response lists node entries in `library` and hub entries in `hub_library`. After changes, `same_name_on_node` identifies assigned entries and holders with local entries of the same kind and name.
+
+| Condition | Result |
+| --- | --- |
+| Name taken within the kind | `409` with `kind: "name_conflict"` |
+| Skill and command share a name | `409` with `kind: "skill_command_clash"` |
+| Node would exceed 1024 entries | Switch returns `409` with `kind: "too_many_entries"`. Assignment returns `refused` with `code: "too_many_entries"`. |
+| Personal hub entry assigned to `self` | `refused` with `code: "own_entry"` |

@@ -3,11 +3,11 @@ title: "Presentations"
 description: "Build slide decks as Excalidraw drawings with the agent, present them with steps, speaker notes, a presenter view and ink, and export them to PDF or PNG."
 ---
 
-A Caudra slide deck is an Excalidraw `.excalidraw` drawing, and each frame in it is a slide. The agent builds and checks decks with the `drawing` calls of the [`code` tool](/docs/code/#tools-reached-from-code). You present and export them in the web UI of [`caudra serve`](/docs/serve/).
-
-The deck stays an ordinary drawing, which excalidraw.com and Obsidian open.
+A Caudra deck is an Excalidraw `.excalidraw` drawing. Each frame is a slide. The agent builds and checks decks through `drawing` in the [`code` tool](/docs/code/#tools-reached-from-code). Present and export them in the [`caudra serve` web UI](/docs/serve/), or open the drawing in excalidraw.com or Obsidian.
 
 ## Coming from Slidev
+
+Caudra uses frames and elements for the slide settings you write in Slidev Markdown.
 
 | Slidev | Caudra |
 |---|---|
@@ -18,27 +18,36 @@ The deck stays an ordinary drawing, which excalidraw.com and Obsidian open.
 | `[click]` in the notes | `[step]` in the notes |
 | `hide: true` | `hidden: true` on the frame |
 | `transition:` | `transition` on the frame: `fade`, `slide`, `zoom` or `none` |
-| Presenter mode | **Presenter** in Present, with an audience window |
-| Drawing mode | Ink, with **Keep on slide** to save it |
-| `slidev export` | The **Export** menu, or `drawing.export` |
+| Presenter mode | `Presenter` in Present, with an audience window |
+| Drawing mode | Ink, with `Keep on slide` to save it |
+| `slidev export` | The `Export` menu, or `drawing.export` |
 
 ## Decks
 
-Each frame is a slide, 1920 by 1080 pixels unless the agent gives it another size. Present letterboxes a slide that is not 16:9.
+Frames default to 1920 by 1080 pixels unless the agent sets another size. `Present` clips content at the frame edge and letterboxes slides outside 16:9.
 
-A frame's name sets its place in the deck. Frames whose names start with a number, such as `1 Intro` or `2. Goals`, come first, in that number's order. The other frames follow from top to bottom, then left to right. A slide shows only its frame, cut at the frame's edge.
+| Frame name | Order |
+| --- | --- |
+| Starts with a number, such as `1 Intro` or `2. Goals` | First, by number |
+| Other names | Next, top to bottom then left to right |
 
 ## Ask the agent for a deck
 
-Ask for slides, a deck, a presentation, a pitch deck or a keynote, such as "make a ten minute talk about our caching work from docs/caching.md". The agent then loads the builtin [`slide-decks` skill](/docs/skills/#slide-decks), which holds the layouts, the type sizes and the workflow. It outlines the talk, creates every slide in one call, runs `drawing.slides` and fixes what it reports. With `caudra serve` running, it also renders each slide with `drawing.render` and looks at the pictures before it answers.
+Ask for slides, a deck, a presentation, a pitch deck, or a keynote. For example:
 
-The agent builds Typst slides only when you ask for Typst. To bring in an existing PowerPoint deck, ask the agent to read it. The `docs` calls [read `.pptx` files](/docs/documents/) with their speaker notes.
+```text
+Make a ten-minute talk about our caching work from docs/caching.md.
+```
 
-The skill is on by default. To turn it off, set `slide_decks = false` under `[plugins.skill]` in `caudra.toml`. The `drawing` calls keep working without it.
+The built-in [`slide-decks` skill](/docs/skills/#slide-decks) supplies layouts, type sizes, and the workflow. The agent outlines the talk, creates the slides, and fixes issues from `drawing.slides`. With `caudra serve` running, it also reviews images of each slide from `drawing.render` before answering.
+
+- For Typst slides, ask for Typst explicitly.
+- To reuse a PowerPoint deck, ask the agent to [read the `.pptx`](/docs/documents/#read-word-powerpoint-and-excel-files) with `docs`, including speaker notes.
+- The skill defaults to on. Set `slide_decks = false` under `[plugins.skill]` in `caudra.toml` to disable it. `drawing` calls remain available.
 
 ## Slide settings
 
-Caudra keeps a deck's settings in `customData.slide` on each frame or element. Excalidraw keeps that field when it saves, but shows no control for it. Ask the agent to change them, or edit the notes in the [presenter view](#presenter-view).
+Caudra keeps a deck's settings in `customData.slide` on each frame or element. Excalidraw keeps that field when it saves but has no controls for it, so ask the agent to change the settings or edit the notes in [presenter view](#presenter-view).
 
 | Setting | On | Value |
 |---|---|---|
@@ -47,9 +56,8 @@ Caudra keeps a deck's settings in `customData.slide` on each frame or element. E
 | `transition` | a frame | `fade`, `slide`, `zoom` or `none`. A slide without one fades |
 | `step` | any element on a slide | A whole number from 1 to 99, the step on which the element first shows |
 
-Elements without a step show with the slide. A label shows with its shape, and an arrow without a step shows with the latest of the elements it connects.
-
-Put `[step]` in the notes where each step starts. The text before the first marker goes with the slide as it first shows, and the text after the second marker goes with step 2:
+- Elements without `step` appear with the slide. Labels appear with their shapes. An arrow without `step` appears with the last element it connects.
+- Put `[step]` where each step starts in the notes. Text before the first marker accompanies the initial slide. The second marker starts step 2.
 
 ```text
 A page load has two parts. [step] The app itself takes 120 ms. [step] The database takes the rest.
@@ -57,99 +65,127 @@ A page load has two parts. [step] The app itself takes 120 ms. [step] The databa
 
 ## Check a deck
 
-`drawing.slides` lists the slides in Present's order with their titles, steps and notes, and names what makes each one hard to present:
+`drawing.slides` lists titles, steps, and notes in presentation order. Ask the agent to check manual edits, for example:
 
-- Elements past the frame's edge, or elements in no frame that show on two slides.
-- Text under 24 pixels on a 1920-wide slide, and labels that overflow their shapes.
-- Empty slides, and slides with more than 80 words.
-- Skipped step numbers, and more `[step]` markers than the slide has steps.
-- Shared or skipped slide numbers, frames without a number, and sizes that are not 16:9 or differ from the first slide.
+```text
+Check talks/kickoff.excalidraw with drawing.slides and fix what it finds.
+```
 
-Ask the agent to check a deck you edited by hand, such as "check talks/kickoff.excalidraw with drawing.slides and fix what it finds".
+| Check | Problems reported |
+| --- | --- |
+| Placement | Elements outside frame edges or unframed elements visible on two slides |
+| Text | Below 24 pixels on a 1920-pixel-wide slide, or labels overflowing shapes |
+| Content | Empty slides or more than 80 words |
+| Steps | Missing step numbers or more `[step]` markers than steps |
+| Frames | Duplicate, skipped, or absent numbers. Sizes outside 16:9 or different from the first slide |
 
 ## Present
 
-**Present** in the toolbar of a drawing with at least one frame shows the deck over the whole page. It works in the editor, in a picture of a drawing, in a stored version in **Artifacts**, and on a phone. It skips hidden slides. When the file changes during the talk, Present stays on the slide you were on.
+Choose `Present` in the toolbar of a drawing with at least one frame to fill the page. You can present from the editor, a drawing image, or a saved version in `Artifacts`, including on a phone.
 
-The address of a deck opened from **Files** names the slide and the step, such as `?panel=files&file=talks/kickoff.excalidraw&present=1&slide=3&step=1`. `slide` counts from 1 and `step` from 0. Reload or share the address to open Present at the same place. Opening Present again in the same browser resumes where you left the deck. A deck opened from another worktree than the session's leaves the address as it is.
+- `Present` skips hidden slides, stays on the current slide when the file changes, and resumes in the same browser where you left off.
+- From `Files` in the session's worktree, reload or share the address to return to a slide and step. For example, `?panel=files&file=talks/kickoff.excalidraw&present=1&slide=3&step=1` counts slides from 1 and steps from 0. Another worktree leaves the address unchanged.
 
 | Keys | Action |
-|---|---|
-| `→`, Space, Page Down | Next step |
-| `←`, Shift+Space, Page Up | Previous step |
-| `↓`, Shift+`→` | Next slide, skipping its steps |
-| `↑`, Shift+`←` | Previous slide |
-| Home, End | First or last slide |
-| A number, then Enter | Go to that slide |
+| --- | --- |
+| `→`, `Space`, `Page Down` | Next step |
+| `←`, `Shift+Space`, `Page Up` | Previous step |
+| `↓`, `Shift+→` | Next slide without stepping |
+| `↑`, `Shift+←` | Previous slide |
+| `Home`, `End` | First or last slide |
+| Number, then `Enter` | Go to that slide |
 | `g` | Find a slide by number or title |
-| `o` | Overview of every slide. Move with the arrows, and Enter opens the selected one |
+| `o` | Open the overview. Move with arrows and press `Enter` to open a slide |
 | `f` | Full screen |
-| `b` or `.` | Black screen |
-| `w` | White screen |
-| `p` | [Presenter view](#presenter-view) and an audience window |
-| `d`, `e`, `z`, Shift+`z`, `c` | [Ink](#ink) |
+| `b` or `.`, `w` | Black or white screen. Any key restores the slide |
+| `p` | [Presenter view](#presenter-view) and audience window |
+| `d` | [Ink](#ink) |
 | `?` | Key help |
-| Esc | Close what is open, stop drawing, then leave Present |
+| `Esc` | Close open controls, stop drawing, then leave `Present` |
 
-On a black or white screen, any key shows the slide again. On a touch screen, swipe sideways to step and up or down to change slides, or tap near the left or right edge to step. Hold the mouse button or a finger on the slide to point with a laser, whose trail fades and never reaches the file.
+| Gesture or control | Action |
+| --- | --- |
+| Swipe sideways or tap near the left or right edge | Change steps |
+| Swipe up or down | Change slides |
+| Hold the mouse button or a finger on the slide | Point with a laser. The trail fades without changing the file |
+| `Slides` | Show all slides in a strip |
+| `Add slide` | Add a picture and a note identifying the frame and shapes by ID to a [session](/docs/serve/composer/#add-to-a-session) |
 
-The slide's number and title show for a moment after each change, and **Slides** shows every slide in a strip. **Add slide** adds a picture of the slide and a note that names the frame and its shapes by id to a [session](/docs/serve/composer/#add-to-a-session). While Present runs, the screen stays on where the browser allows it, and the mouse pointer hides after 2 seconds without moving.
+After each slide change, the slide's number and title show for a moment. The screen stays on where the browser allows it. The pointer hides after 2 seconds of inactivity.
 
-Transitions run when a slide comes in, and steps crossfade. With [**Effects**](/docs/serve/web-ui/) set to **Reduced** under **Appearance**, or with the system asking for reduced motion, every change is instant.
+Slides transition on entry and steps crossfade. For instant changes, choose `Reduced` for [Effects](/docs/serve/web-ui/) under `Appearance` or enable reduced motion on your system.
 
 ## Presenter view
 
-**Presenter** in Present's top bar, or `p`, turns the page into the presenter view and opens a window for the audience. It works for a drawing opened from **Files** in the session's worktree. When the browser lets the page see your screens, the audience window opens on the other screen. Press `f` in that window to fill the screen. When the browser blocks the window, Present says so, and **Open audience window** tries again. When the audience window is already open, **Open audience window** and `p` bring it to the front.
+`Presenter` gives you notes and timing controls while the audience follows the talk in another window of the same browser on the same machine.
 
-The presenter view shows:
+1. Open a drawing from `Files` in the session's worktree and start [Present](#present).
+2. Choose `Presenter` in the top bar or press `p`. The audience window opens on the other screen if the browser can see your screens.
+3. If the browser blocks the window, `Present` reports it. Choose `Open audience window` to retry. That button or `p` brings an open window forward.
+4. Press `f` in the audience window for full screen.
 
-- The current slide at its step, and **Up next**, the next step or the next slide.
-- The notes, with the part for the current step highlighted, past parts dimmed, and the current part scrolled into view. Double-click a part or select its **Step** chip to go to that step. The font buttons change the notes' size, and the browser remembers it.
-- The timer, which counts up. Set **Minutes** to count down instead, and a bar shows whether you are **On pace**, **Behind pace** or **Over time** for the slides reached.
-- The time of day, the slide's place such as `3 / 12`, and a slider over the slide's steps.
+| Presenter control | What you see or change |
+| --- | --- |
+| `Up next` | Next step or slide beside the current step |
+| Notes | The current part scrolls into view and highlights. Past parts dim. Double-click a part or choose its `Step` chip to jump |
+| Font buttons | Change note size for this browser |
+| Timer | Counts up by default. Set `Minutes` for a countdown and a progress bar showing `On pace`, `Behind pace`, or `Over time` for the slides reached |
+| Position | Time of day, slide count such as `3 / 12`, and a step slider |
 
-**Edit** above the notes turns them into text. **Save** writes them into the frame's `customData.slide.notes`, and **Cancel** or Esc leaves them as they were. Notes hold at most 64 KiB. When the notes changed in the file while you edited them, Present asks before saving: **Use theirs** drops your draft, and **Save mine** overwrites them. Editing is offered only when the drawing can be edited. Leaving Present while a draft is not saved asks first, since leaving drops it.
+The audience follows your slide, step, blank screen, laser, and ink. Navigation keys in either window move both. `Esc` in the audience window only exits full screen. Leaving `Present` in presenter view closes the audience window or shows an end notice.
 
-The audience window follows the presenter's slide, step, blank screen, laser and ink. Keys that move the talk in the audience window move it in the presenter view too. Esc in the audience window only leaves full screen. When you leave Present in the presenter view, the audience window shows that the talk ended, or closes.
+### Edit speaker notes
 
-The two windows talk through the browser's `BroadcastChannel`, so both must run in the same browser on the same machine.
+For editable drawings, `Edit` above the notes opens a text draft of up to 64 KiB.
+
+- `Save` writes the notes to the frame. `Cancel` or `Esc` leaves them unchanged.
+- If the file's notes changed during editing, `Use theirs` discards your draft and `Save mine` overwrites the file's notes.
+- Leaving `Present` asks first because unsaved drafts disappear.
 
 ## Ink
 
-`d` or **Draw** turns on ink mode, in which a drag draws over the slide. The ink bar holds:
+Press `d` or choose `Draw` to draw over a slide by dragging. The audience sees each stroke from the step where you drew it. Stepping back hides it.
 
-- **Pen**, **Highlighter** and **Eraser**, which erases whole strokes.
-- Five colours: black on light slides or white on dark ones, red, blue, green and yellow.
-- **Undo**, **Redo** and **Clear slide**.
-- **Stylus draws**, on by default, which lets a stylus draw while ink mode is off. Fingers and the mouse still move the talk.
-- **Keep on slide**.
+| Ink bar | Keys and behaviour |
+| --- | --- |
+| `Pen`, `Highlighter` | Draw or highlight in black on light slides or white on dark ones, red, blue, green, or yellow |
+| `Eraser` | `e` selects the eraser for whole strokes |
+| `Undo`, `Redo` | `z`, `Shift+z`. In ink mode, `Ctrl+z` and `Ctrl+y` also work |
+| `Clear slide` | `c` |
+| `Stylus draws` | On by default. A stylus draws outside ink mode while fingers and mouse navigate |
+| `Keep on slide` | Save this slide's ink as freehand strokes in the frame |
 
-`e` switches to the eraser, `z` undoes, Shift+`z` redoes, and `c` clears the slide. In ink mode, Ctrl+`z` and Ctrl+`y` also undo and redo, and Esc stops drawing. A slide holds up to 300 strokes, and a talk up to 500,000 ink points. Undo and redo stop at the talk's limit too.
-
-Ink stays on its slide until you leave Present, and the audience window shows it too. A stroke shows from the step it was drawn at, so stepping back hides it. Ink never touches the file unless you select **Keep on slide**, which saves the slide's ink into its frame as freehand strokes. Keeping refuses, and says why, when the drawing is read-only or when the strokes would take it past the limits on a drawing's size.
+- `Esc` stops drawing. Ink stays on its slide until you leave `Present`, and never changes the file unless you choose `Keep on slide`.
+- Each slide holds up to 300 strokes. A talk holds up to 500,000 ink points, and undo and redo stop at that limit too.
+- `Keep on slide` refuses and says why when the drawing is read-only or the strokes would take it past the limits on a drawing's size.
 
 ## Export
 
-**Export** beside **Present**, and in Present's top bar, downloads the deck:
+Choose `Export` beside `Present` or in its top bar to download the deck without hidden slides.
 
 | Item | Result |
 |---|---|
-| **PDF** | One page per slide at its last step, each page the size of its frame |
-| **PDF with steps** | One page per step |
-| **Handout with notes** | Each slide on a page with its notes below it, without the `[step]` markers. Notes too long for the page are cut short |
-| **Slides as PNG (zip)** | One PNG per slide, named by number and title, such as `02-goals.png` |
-| **This slide as PNG** | The slide on screen at the step shown, in Present only. A slide with steps adds the step to the name, such as `02-goals-1.png` |
+| `PDF` | One page per slide at its last step, each page the size of its frame |
+| `PDF with steps` | One page per step |
+| `Handout with notes` | Each slide on a page with its notes below it, without the `[step]` markers. Notes too long for the page are cut short |
+| `Slides as PNG (zip)` | One PNG per slide, named by number and title, such as `02-goals.png` |
+| `This slide as PNG` | The slide on screen at the step shown, in `Present` only. A slide with steps adds the step to the name, such as `02-goals-1.png` |
 
-The server prints the deck in a hidden tab of the project's [built-in browser](/docs/serve/browser/). The PDF's outline names each slide where that Chromium supports outlines. When the server has no browser to print in, the PDF items open your browser's print dialog instead, where **Save as PDF** saves the deck. A project exports one deck at a time and the server two, and an export started while those run fails at once.
+- The server prints the deck in the project's [built-in browser](/docs/serve/browser/). The PDF outline names each slide where that Chromium supports outlines. Without a server browser, PDF options open your browser's print dialog. Choose `Save as PDF`.
+- One project can export one deck at a time and the server can export two. Extra requests fail immediately.
 
-The agent has two calls of its own:
+The agent renders and exports decks with two calls. Both draw in the built-in browser of a running `caudra serve` built with the web UI. Without one, the agent says so and still checks the deck with `drawing.slides`.
 
-- `drawing.render(path, { slides, step, theme })` saves PNGs of up to 20 slides in the scratch directory, and the agent looks at them with `view_image`.
-- `drawing.export(path, { to, slides, steps, notes, theme })` writes a PDF, one PNG, or a folder of PNGs into the project. It asks to write `to` as the file tools do, and holds at most 200 pages.
+| Call | Output |
+| --- | --- |
+| `drawing.render(path, { slides, step, theme })` | PNGs of up to 20 slides in the scratch directory for review with `view_image` |
+| `drawing.export(path, { to, slides, steps, notes, theme })` | A PDF, PNG, or folder of PNGs in the project, up to 200 pages. Writes to `to` need the same permission as file tools |
 
-`slides` names slides by their place in Present, counting from 1 and skipping hidden slides, which `drawing.slides` gives as each slide's `position`. Both calls draw in the built-in browser of a running `caudra serve` built with the web UI. Without one, the agent says so and still checks the deck with `drawing.slides`. Exports skip hidden slides.
+Both calls take `slides` by `position` from `drawing.slides`, counting visible slides from 1 in presentation order.
 
 ## Not supported yet
+
+These presentation features are not available yet:
 
 - A phone as a remote for a talk on another device.
 - Presenter and audience windows on different machines or browsers.

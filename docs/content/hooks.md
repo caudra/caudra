@@ -3,19 +3,21 @@ title: "Hooks"
 description: "Prompts and short TypeScript handlers a session arms to act on its own events and schedules."
 ---
 
-A hook belongs to one session and acts only while that session is open. An app runs with no session open, or has a UI or webhook.
-
-A hook is a prompt or a short TypeScript handler that one session registers, together with the events that fire it, such as the session going idle, a goal finishing, or a schedule coming due. When an event fires the hook, Caudra either sends its prompt to the session or runs its handler once with the event in scope. That run is a firing. A handler decides with plain `if` statements whether to act, and acts through a few host functions: it can queue a message for the model, set a goal, or notify you.
+A hook sends a prompt or runs a short TypeScript handler when an event occurs in one open session. Each run is a firing. A handler can use `if` to decide whether to queue a model message, set a goal, or notify you.
 
 ## Hook or app
 
-Use a hook when this session should act later on its own: post a reminder every morning, check the branch each time a turn ends, or continue a chain of goals. A hook stops acting when its session closes and picks up again when you resume it.
+Choose a hook for work that can wait while its session is closed.
 
-Use an [app](/docs/apps/) when the work must run with no session open, keep a UI, or answer a webhook. For a single objective, a [completion goal](/docs/commands/#completion-goals) is enough.
+| Use | When |
+| --- | --- |
+| Hook | You want morning reminders, branch checks after turns, or a chain of goals. Hooks resume with the session |
+| [App](/docs/apps/) | Work must run without an open session, provide a UI, or answer a webhook |
+| [Completion goal](/docs/commands/#completion-goals) | You have one objective |
 
 ## Arm a hook
 
-The agent arms hooks with the `hooks` module of the [`code`](/docs/code/#tools-reached-from-code) tool. Ask for what you want, such as "remind me to write the standup notes at 9 on weekdays", and the agent writes the spec:
+Ask the agent to arm a hook with the `hooks` module of [`code`](/docs/code/#tools-reached-from-code). For example, ask for a reminder to write standup notes at 9 on weekdays.
 
 ```js
 await hooks.arm({
@@ -27,7 +29,7 @@ await hooks.arm({
 });
 ```
 
-The builtin `caudra-hooks` [skill](/docs/skills/#the-builtins) gives the agent the full reference. A spec has these fields:
+The built-in `caudra-hooks` [skill](/docs/skills/#the-builtins) gives the agent the full reference.
 
 | Field | Meaning |
 |-------|---------|
@@ -40,35 +42,56 @@ The builtin `caudra-hooks` [skill](/docs/skills/#the-builtins) gives the agent t
 | `expires` | How long the hook stays armed, such as `"8h"`, at most `"30d"`. The time keeps running while the session is closed |
 | `timezone` | An IANA zone for schedules and `now()`. It defaults to the machine's |
 
-A prompt hook's `delivery` is `"settled"` by default, which starts a turn once the session settles. `"guide"` joins a running turn.
+For prompt hooks, `delivery` defaults to `"settled"` to start a turn once the session settles. `"guide"` joins a running turn.
 
-Caudra stores the hook in the session, with a digest over the spec and its args. `hooks.list()` shows every hook the session registered, `hooks.history(id)` its newest firings, and `hooks.disarm(id)` disarms it and drops its queued firings and messages. `hooks.arm("standup")` arms a registered hook again as it was.
-
-A hook survives closing the session. Resuming the session arms again each hook that was armed when it closed, as long as its approval still holds, and fires `armed`. A [fork](/docs/sessions/#fork-boundaries) starts with no hooks, and deleting the session deletes them.
+| Call | Action |
+| --- | --- |
+| `hooks.list()` | List all hooks registered in this session |
+| `hooks.history(id)` | Show the newest firings |
+| `hooks.disarm(id)` | Disarm and drop queued firings and messages |
+| `hooks.arm("standup")` | Arm the saved registration again without changes |
 
 ### Permissions
 
-Arming a hook follows the session's [permissions](/docs/permissions/) like any other write. It asks as the `code` tool with the scope `hook:<name>`, and the prompt shows the whole registration: the prompt or handler, the events, the args, the limits, and the lifetime.
+Arming a hook requires [write permission](/docs/permissions/) for `code` with scope `hook:<name>`. The prompt shows the action, events, args, limits, and lifetime. A hook that permissions armed without a prompt needs your approval once they would ask again.
 
-- YOLO, Auto, and autopilot arm a hook without asking, and so does an allow rule that names the hook or `hook:*`. A rule that allows every `code` call, such as `allow = ["*"]`, does not count, so arming still asks.
-- A deny rule refuses the arming. Plan mode and read-only agents can list hooks but not arm them.
-- An approval covers one registration. A change to any field of the spec or to an arg makes a new digest, and arming it asks again.
-- `hooks.list()`, `hooks.history()`, and `hooks.disarm()` never ask.
+```mermaid
+stateDiagram-v2
+  state "Armed without a prompt" as automatic
+  state "Needs approval" as pending
+  state "Armed by your approval" as approved
+  [*] --> automatic : permissions skip the prompt
+  [*] --> approved : you approve the prompt
+  automatic --> pending : permissions would now ask
+  pending --> approved : you approve arming again
+```
+
+| Condition | Result |
+| --- | --- |
+| YOLO, Auto, autopilot, or an allow rule for this hook or `hook:*` | Arm without asking |
+| General `code` allow such as `allow = ["*"]` | Still ask |
+| Deny rule | Refuse arming |
+| Plan mode or read-only agent | Can list hooks, cannot arm them |
+| Any changed field or arg | Requires fresh approval |
+| `hooks.list()`, `hooks.history()`, `hooks.disarm()` | No prompt |
+
+To allow one hook:
 
 ```toml
 [code]
 allow = ["hook:standup"]
 ```
 
-Caudra checks the mode, deny rules, and the pause again before a firing acts and before its message reaches the model. Plan mode or a deny rule added later stops a hook armed earlier from acting.
+Caudra checks mode, deny rules, and [pause](#pause) before actions and model delivery. Switching to Plan or adding a deny stops an existing hook from acting.
 
-A hook that permissions armed without asking you, such as under YOLO, keeps acting only while arming it again would also skip the prompt. When the session leaves YOLO or Auto, autopilot disengages, an ask rule now covers it, or the rule that allowed it goes away, Caudra disarms the hook at once and tells the model why. Returning to YOLO does not arm it again. It stays listed as **needs approval** in `/hooks`, the status chip, the `# Hooks` reminder, and `hooks.list()`, until you approve arming it again. Arming it from `/hooks`, the web UI, the mobile app, or the agent's `hooks.arm()` shows a permission prompt with the whole registration. A hook you approved yourself keeps acting in the default mode.
-
-Because a hook can be armed without a prompt, Caudra always shows what is armed. Before the next model request, a `# Hooks` reminder lists the armed hooks with their events, the hooks that need approval, and what changed since the last reminder, such as a pause, an expiry, or a hook that disarmed itself.
+- A hook armed without a prompt keeps acting only while arming it again would also skip the prompt. When the session leaves YOLO or Auto, autopilot disengages, an ask rule now covers the hook, or the rule that allowed it goes away, Caudra disarms the hook at once and tells the model why.
+- Such a hook stays listed as `needs approval` in `/hooks`, the status chip, `hooks.list()`, and the `# Hooks` reminder. Returning to YOLO does not arm it again. Arming it from `/hooks`, the web UI, the mobile app, or `hooks.arm()` shows a permission prompt with the whole registration.
+- A hook you approved yourself keeps acting in the default mode.
+- Before the next model request, the `# Hooks` reminder lists armed hooks and their events, hooks that need approval, and changes such as a pause, an expiry, or a hook that disarmed itself.
 
 ## Events
 
-Each entry of `on` has a `kind`:
+Each `on` entry selects an event by `kind`.
 
 | Kind | Fires when | Options |
 |------|------------|---------|
@@ -81,36 +104,37 @@ Each entry of `on` has a `kind`:
 | `work_finished` | group work this session published completes, fails, is cancelled, or pauses | `groups`, `states` |
 | `commission_finished` | a commission this session requested ends | `assignees`, `states` |
 
-`after` is at most 24 hours. Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it. An [app's schedule](/docs/apps/triggers/#schedules) has no `catch_up` key: `trigger_catch_up` under `[apps]` sets how many missed occurrences every app runs.
-
-`message_received` only reads the message, so the model still receives it. It ignores messages that other sessions' hooks sent, so two hooks cannot keep each other going. `from_hooks: true` lifts that.
+- `after` allows at most 24 hours.
+- Missed schedule occurrences, such as those while the session was closed, collapse into the latest one. `catch_up: "once"`, the default, fires it late, and `catch_up: "skip"` drops it.
+- An [app's schedule](/docs/apps/triggers/#schedules) has no `catch_up` key. `trigger_catch_up` under `[apps]` sets how many missed occurrences every app runs.
+- `message_received` leaves messages for the model. To prevent loops, it ignores other sessions' hook messages unless you set `from_hooks: true`.
 
 ## Handlers
 
-A handler is a TypeScript body with top-level `await`. Caudra type-checks it when it is armed and runs it in a fresh JavaScript isolate on each firing, with these names in scope:
+A handler is TypeScript with top-level `await`. Caudra checks types when you arm it.
 
-- `event`, the firing's event. `event.trigger` names its kind, and `event.session` describes the session: its status, goal, cost, and title.
-- `args`, the hook's args.
-- `state`, a JSON object the hook keeps between firings. A completed or skipped firing saves the changes, and any other end discards them.
-
-A handler acts through these functions:
+| Name | Value |
+| --- | --- |
+| `event` | `event.trigger` names the event kind. `event.session` describes status, goal, cost, and title |
+| `args` | Values supplied when arming |
+| `state` | JSON object kept between firings. Completed and skipped firings save changes. Other outcomes discard them |
 
 | Function | What it does |
 |----------|--------------|
-| `message(text, { delivery?, expires? })` | Queues trusted text for the model. `"settled"`, the default, starts a turn once the session settles, and `"guide"` joins a running turn. `attach` shows untrusted data in a framed block |
+| `message(text, { delivery?, expires?, attach? })` | Queues trusted text for the model. `"settled"`, the default, starts a turn once the session settles, and `"guide"` joins a running turn. `attach` shows untrusted data in a framed block |
 | `set_goal(condition, { replace?, continuation_limit?, expires? })` | Sets the session goal and queues its first turn |
 | `notify(text)` | Flashes the text in the status bar and sends a [terminal notification](/docs/notifications/) |
 | `log(...parts)` | Adds a line to the firing's log |
 | `now()` | Returns the time in the hook's time zone |
-| `git_compare(base)` | Compares HEAD with a local branch, read-only |
+| `git_compare(base)` | Compares `HEAD` with a local branch, read-only |
 | `decide(input, questions, { model?, timeout_ms? })` | Asks the [decision engine](#ask-the-decision-engine) questions about `input` |
 | `rerank(query, candidates, { threshold?, top_k?, model?, timeout_ms? })` | Ranks up to 256 candidates against `query` with the decision engine |
 | `skip(reason)` | Ends the firing without acting and saves `state` |
 | `done(reason)` | Ends the firing, saves `state`, and disarms the hook. Its queued messages still go |
 
-A handler cannot run shell commands, call MCP servers, send HTTP requests, read secrets, or message other sessions. When a firing needs more, it asks the session for a turn with `message()`, and that turn uses the normal tools under the session's current permissions.
+Handlers cannot run shell commands, call MCP servers, send HTTP requests, read secrets, or message other sessions. Use `message()` to request a turn with normal session tools and current permissions.
 
-A hook that tells the session when its branch falls behind `main`, once for each new commit there:
+This handler warns once per new commit on `main` when the current branch falls behind:
 
 ```ts
 const compare = await git_compare(args.base);
@@ -121,28 +145,29 @@ state.warned_at = compare.base_head;
 await message(`This branch is ${compare.behind} commits behind ${args.base}. Rebase it before you push.`);
 ```
 
-A failure of a call the handler may not make, untrusted text in `message()` or `set_goal()`, or a per-firing limit stops the firing at once. The handler can catch other errors, such as an active goal, with `try` and `catch`.
+A forbidden call, untrusted instruction text, or a per-firing limit stops the firing immediately. Use `try` and `catch` for other errors, such as an active goal.
 
 ### Untrusted text
 
-Text from outside the hook arrives as an `Untrusted` value: the session title, the model's last response, goal reasons, error messages, and messages from other sessions. Joining it to other text keeps the mark.
+`message()` and `set_goal()` refuse `Untrusted` instructions so another session cannot steer the model through a hook. Session titles, last model replies, goal reasons, error messages, and other sessions' messages stay untrusted even when joined to trusted text. Args supplied when arming are trusted.
 
-`message()` and `set_goal()` refuse untrusted text, because their text becomes the session's instructions. Without the mark, another session's message could steer your model through the hook. A handler can still act on what the text says:
-
-- Methods such as `equals`, `contains`, `startsWith`, `matches`, and `length` return plain values, so `if (event.last_response.contains("BLOCKED"))` works.
-- `value.oneOf(["done", "blocked"])` returns the matching string from the handler's own list.
-- `parseInt`, `parseFloat`, `number`, and `bool` return plain numbers and booleans.
-- The `attach` option of `message()` shows an untrusted value to the model as a framed JSON block after the trusted text.
-
-The args you give when arming are trusted.
+| Method | Safe use |
+| --- | --- |
+| `equals`, `contains`, `startsWith`, `matches`, `length` | Test plain values, as in `if (event.last_response.contains("BLOCKED"))` |
+| `value.oneOf(["done", "blocked"])` | Return the matching string from the handler's own list |
+| `parseInt`, `parseFloat`, `number`, `bool` | Return plain numbers or booleans |
+| `message()` with `attach` | Show untrusted data in a framed JSON block after trusted text |
 
 ### Compare local Git branches
 
-`git_compare("main")` finds the repository from the session's working directory and compares HEAD with `refs/heads/main`. It returns `null` outside a repository or when that branch is missing, and it never fetches or changes files.
+`git_compare("main")` compares `HEAD` with `refs/heads/main` in the session's working directory without fetching or changing files. A missing repository or branch returns `null`. Each query times out after five seconds.
 
-The result is `{ branch, head, base_head, ahead, behind, operation }`. `head` and `base_head` are full SHAs. `ahead` and `behind` count the commits unique to each side, at most 10000 each. `operation` is `"merge"`, `"rebase"`, `"cherry_pick"`, `"revert"`, `"bisect"`, or `null`. `branch` is untrusted text, or `null` on a detached HEAD.
-
-Each query has a five-second timeout, and a firing may make four.
+| Field | Value |
+| --- | --- |
+| `branch` | Untrusted branch name or `null` for detached `HEAD` |
+| `head`, `base_head` | Full commit SHAs |
+| `ahead`, `behind` | Unique commits on each side, up to 10,000 each |
+| `operation` | `"merge"`, `"rebase"`, `"cherry_pick"`, `"revert"`, `"bisect"`, or `null` |
 
 ### Ask the decision engine
 
@@ -156,9 +181,11 @@ if (by_name.blocked.probability < 0.85) skip("not blocked");
 await message("The last reply says the work is blocked. Ask me how to proceed.");
 ```
 
-`input`, `query`, and `candidates` may hold untrusted values, which the engine reads as their text. The answers are trusted, so a probability or an index can steer the hook. The questions and the options must be trusted text, because an answer repeats a question's name and labels, and untrusted text in them stops the firing. `decide()` answers `{ answers, by_name }` without the `model` field the `code` tool returns. `rerank()` answers `[{ index, score }]`, best first.
+- `input`, `query`, and `candidates` accept untrusted values as text. Questions and options must be trusted because answers repeat names and labels. Violations stop the firing.
+- Trusted results can guide the hook. `decide()` returns `{ answers, by_name }` without the `code` tool's `model` field. `rerank()` returns `[{ index, score }]`, best first.
+- Calls need no permission and do not count as actions. A firing makes at most 8 `decide` and `rerank` calls together, and a ninth stops it. Pause, disarm, or shutdown ends a pending call.
 
-The calls ask no permission and do not count as actions. A firing makes at most 8 of them together, and a ninth stops it. A failed call throws an error the handler can catch, with one of these kinds:
+Handlers can catch these errors:
 
 | Kind | When |
 |---|---|
@@ -166,59 +193,86 @@ The calls ask no permission and do not count as actions. A firing makes at most 
 | `rate_limited` | The engine's rate limit or quota is spent |
 | `invalid_argument` | A question or argument is malformed |
 
-A pause, a disarm, or Caudra shutting down ends the call the firing waits on.
-
 ## Limits and safety
 
-Hooks start turns while nobody watches, so limits apply to each firing, each hook, and each session.
+Hooks start turns in the session's current mode and permission mode. Limits keep unattended work bounded.
 
-**Each firing** runs for at most 2 minutes with 64 MiB of memory, and makes at most 32 actions, 4 of them `message` or `set_goal` calls, 64 log lines, 4 `git_compare` queries, and 8 `decide` or `rerank` calls. Reaching one stops it.
+| Scope | Limit |
+| --- | --- |
+| Firing | 2 minutes, 64 MiB memory, 32 actions including at most 4 `message` or `set_goal` calls, 64 log lines, 4 `git_compare` queries, 8 `decide` or `rerank` calls. Exceeding a limit stops the firing |
+| Hook size | 64 KiB each for handler and `state`, 16 values in `args` |
+| `max_per_hour` | 12 firings per rolling hour by default, capped by `[hooks] max_per_hour` |
+| `cooldown` | Minimum time between firings, such as `"5m"`. Failures delay retries by 1 minute, doubling up to 30 minutes |
+| `max_turns_per_hour` | Caps turns started by one hook's messages and goals |
+| Session | 4 simultaneous firings, 16 queued events |
 
-**Each hook** fires at most `max_per_hour` times in a rolling hour, 12 by default, and never more than `[hooks] max_per_hour`. `cooldown`, such as `"5m"`, sets the least time between two firings. `max_turns_per_hour` caps the turns its messages and goals start. After a failed firing, the next one waits 1 minute, doubling up to 30 minutes. A handler holds at most 64 KiB, `state` at most 64 KiB, and `args` at most 16 values.
+Only global [`[hooks]`](/docs/configuration/#hooks) settings control these session turn limits:
 
-**Each session** has limits that only the global [`[hooks]`](/docs/configuration/#hooks) table can set. Its hooks start at most `turns_per_hour` turns in a rolling hour, 6 by default, counting the turn each `set_goal` starts. `max_unattended_turns`, 3 by default, caps the turns that hook messages start in a row. Past it, the next message waits until you send one. A prompt hook sends a message, so each of its turns counts. A goal a hook sets does not count, and neither do the turns that continue it. The goal's continuation limit stops those, and so do [autopilot's budgets](/docs/autopilot/#budgets) while autopilot is engaged. When that goal ends met, the count goes back to 0, as it does when you send a message, but a pause stays.
-
-A session runs at most 4 firings at once and queues at most 16 events. Turns a hook starts run in the session's current mode and permission mode.
+- `turns_per_hour` allows 6 hook turns per rolling hour by default, including each `set_goal` kickoff.
+- `max_unattended_turns` defaults to 3 consecutive turns from hook messages, including prompt hooks. Further messages wait for your input.
+- Hook goals and continuations do not count toward that streak. Goal continuation limits and engaged [autopilot budgets](/docs/autopilot/#budgets) bound them. Meeting a hook goal resets the streak without lifting a pause. Your own message resets it too.
 
 ### Pause
 
-Esc Esc, Ctrl+C while a reply streams, cancelling a question form, and an SDK or ACP interrupt pause every hook of the session. So does `p` in `/hooks`. While the pause holds, running firings are cancelled, new events end as `paused` firings, and queued messages wait. Your next message lifts the pause, and so does `p`. The pause is saved with the session.
+Pausing affects every hook in the session and survives a restart.
+
+| Action | Effect |
+| --- | --- |
+| `Esc Esc`, `Ctrl+C` during a reply, cancel a question form, send an SDK or ACP interrupt, or press `p` in `/hooks` | Cancel running firings. New events end as `paused` firings. Queued messages wait |
+| Send a message or press `p` while paused | Resume hooks |
 
 ## The hooks modal
 
-`/hooks` opens the hooks modal, and so does a click on the status bar chip. It lists the session's hooks, each with its events, its status, its next firing, and how its last firing ended. A hook that needs approval or expired says so. The first line shows whether the session's hooks run or are paused and why, and the turns they used this hour.
+Run `/hooks` or click the status chip to inspect the session's hooks. The first line shows running or paused status, the reason, and turns used this hour. Each row lists events, status including expiry or pending approval, next firing, and last outcome.
 
 | Key | Action |
 |-----|--------|
 | `↑` `↓` | Select a hook |
-| Enter | Show its newest firings |
+| `Enter` | Show its newest firings |
 | `d` | Disarm the hook, or arm it again. Arming one that needs approval shows a permission prompt first |
 | `p` | Pause or resume every hook of the session |
-| Esc | Close |
+| `Esc` | Close |
 
-`/hooks arm NAME` arms a registered hook again, with the args as a JSON object after the name, and `/hooks disarm NAME` disarms it.
-
-The status bar shows `[hooks · N]` while N hooks are armed. It turns amber while they are paused or one needs approval, and red with a failure count after a failed firing until you open `/hooks`. A message a hook delivered has its own row in the transcript, and clicking it opens `/hooks` on that hook.
+- `/hooks arm NAME` reuses a registration. Supply args as a JSON object after the name. `/hooks disarm NAME` disarms it.
+- `[hooks · N]` counts armed hooks. Amber signals pause or pending approval. Red shows a failure count until you open `/hooks`.
+- Click a delivered hook message in its transcript row to open `/hooks` on that hook.
 
 ## Storage
 
-Hooks keep their data in `caudra.db` in the [state directory](/docs/configuration/#directory-layout), per session: each registration with its args and state, and each firing with its event, its actions, and its state change. Each hook keeps its newest 100 finished firings.
+Each session keeps hook registrations, args, state, and the newest 100 finished firings per hook in the [state directory](/docs/configuration/#directory-layout). Firing history includes events, actions, and state changes.
 
-Resuming a session restores its hooks, their state, their waiting events, and their queued messages. Firings that were running when Caudra stopped end as `interrupted`. Caudra delivers each queued message and goal once, across restarts. A notification shows when the handler calls `notify`, so one sent just before a crash can be lost. Schedules and limit windows keep their marks, so a restart repeats no schedule occurrence. [Moving a session](/docs/sessions/#moving-sessions-to-another-directory) to another directory is refused while a firing runs.
+- On resume, previously armed hooks with valid approvals arm again and fire `armed`. State, queued messages, and waiting one-shot events return. Pending `armed`, `idle`, `needs_input`, and `schedule` events do not replay. [Schedule catch-up](#events) still applies.
+- Running firings end as `interrupted`. Queued messages and goals arrive once across restarts. A `notify` alert sent just before a crash can disappear.
+- Limit windows continue and schedule occurrences never repeat on restart. A running firing blocks [session moves](/docs/sessions/#moving-sessions-to-another-directory).
+- A [fork](/docs/sessions/#fork-boundaries) starts without hooks. Deleting a session deletes its hooks.
 
 ## Autopilot
 
-Hooks can see [autopilot](/docs/autopilot/), but they cannot engage it.
+Hooks can inspect [autopilot](/docs/autopilot/) but cannot engage it.
 
-- `event.session.autopilot` is `null` while autopilot is off. While it is engaged, `owns_goal` says whether the active goal is the one autopilot set, and `waiting` whether an item autopilot left to you waits.
-- `needs_input` fires with the kind `autopilot` when autopilot leaves a permission prompt, a question, or a plan to you.
-- `set_goal()` fails with `goal_owned_by_autopilot` while autopilot owns the goal.
-- Autopilot's answers and turns are not your input. They do not lift the pause or reset the `max_unattended_turns` count. Only a goal a hook set that ends met resets it.
+| Signal | Meaning |
+| --- | --- |
+| `event.session.autopilot` | `null` when off. Otherwise `owns_goal` identifies an autopilot goal and `waiting` signals an item left to you |
+| `needs_input` with kind `autopilot` | A permission prompt, question, or plan awaits you |
+| `goal_owned_by_autopilot` | `set_goal()` failed because autopilot owns the goal |
+
+Autopilot answers and turns count as neither user input nor a reset of `max_unattended_turns`. They leave hooks paused. Without your input, only meeting a hook goal resets the count.
 
 ## Other frontends
 
-[SDK sessions](/docs/headless/sdk/#hooks) and sessions that [`caudra acp`](/docs/acp/session-controls/#native-session-controls-experimental) starts run hooks too, and their clients list, arm, disarm, pause, and resume them through controls. The web UI and the [mobile app](/docs/mobile/) show the same controls. These sessions show no prompt to wait on and take no agent messages, so they refuse a hook with a `needs_input`, `message_received`, `work_finished`, or `commission_finished` event. An ACP client that arms a hook needing approval gets a `session/request_permission` for it. Caudra refuses an SDK client's arming of such a hook, because SDK sessions show no permission prompt for it. Ask the agent to arm it with `hooks.arm()` instead. One-shot `--print` runs no hooks.
+[SDK sessions](/docs/headless/sdk/#hooks), [`caudra acp` sessions](/docs/acp/session-controls/#native-session-controls-experimental), the web UI, and the [mobile app](/docs/mobile/) offer controls to list, arm, disarm, pause, and resume hooks.
+
+| Client | Restrictions |
+| --- | --- |
+| SDK and ACP | No prompt to wait on or incoming agent messages. Hooks cannot use `needs_input`, `message_received`, `work_finished`, or `commission_finished` |
+| ACP | Experimental native controls request approval through `session/request_permission` |
+| SDK | Client arming fails if approval requires a prompt. Ask the agent to use `hooks.arm()` instead |
+| One-shot `--print` | No hooks run |
 
 ## Coming from automations
 
-Hooks replace automations. Caudra no longer reads scripts from `.caudra/automations/` or `~/.config/caudra/automations/`, and the `/automations` command, the `--automation` flag, the `automations:` list in system prompt profiles, and the `[automations]` table are gone. Armed automations are not carried over. Ask the agent to arm each one again as a hook. A handler keeps the event, `state`, `args`, and the untrusted-text rules, but loses `http()`, secrets, and the messaging functions.
+Hooks replace automations without migrating armed registrations. Ask the agent to arm each one again.
+
+- Caudra ignores `.caudra/automations/` and `~/.config/caudra/automations/`.
+- The `/automations` command, the `--automation` flag, the `automations:` list in prompt profiles, and the `[automations]` table are gone.
+- Handlers keep the event, `state`, `args`, and [untrusted text rules](#untrusted-text), but lose `http()`, secrets, and the messaging functions.

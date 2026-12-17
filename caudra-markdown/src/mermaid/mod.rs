@@ -38,15 +38,104 @@ mod tests {
     const DECLARATION: &str = "state \"";
     const TRANSITION: &str = " --> ";
     const TRANSITION_LABEL: &str = " : ";
+    const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/content");
+    const DOCS_EXTENSION: &str = "md";
+    const FENCE: char = '`';
+    const MIN_FENCE: usize = 3;
+    const MERMAID_INFO: &str = "mermaid";
+    const COMMENT: &str = "%%";
+    const FRONT_MATTER: &str = "---";
+    const DRAWN_FAMILIES: [&str; 3] = ["flowchart", "graph", "stateDiagram"];
 
-    fn charts(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).expect("statechart fixtures are readable") {
+    struct Fence {
+        width: usize,
+        line: usize,
+        mermaid: Option<String>,
+    }
+
+    /// The top-level mermaid blocks of a page with the line each opens on. A block shown as an
+    /// example inside a longer fence is code, not a diagram.
+    fn diagrams(page: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        let mut open: Option<Fence> = None;
+        for (index, line) in page.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let ticks = trimmed.chars().take_while(|&ch| ch == FENCE).count();
+            let info = trimmed[ticks..].trim();
+            if let Some(fence) = &mut open {
+                if ticks >= fence.width && info.is_empty() {
+                    if let Some(Fence {
+                        line,
+                        mermaid: Some(body),
+                        ..
+                    }) = open.take()
+                    {
+                        found.push((line, body));
+                    }
+                } else if let Some(body) = &mut fence.mermaid {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            } else if ticks >= MIN_FENCE {
+                open = Some(Fence {
+                    width: ticks,
+                    line: index + 1,
+                    mermaid: (info == MERMAID_INFO).then(String::new),
+                });
+            }
+        }
+        found
+    }
+
+    fn family(body: &str) -> Option<&str> {
+        let mut lines = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with(COMMENT));
+        let mut first = lines.next()?;
+        if first == FRONT_MATTER {
+            lines.by_ref().find(|line| *line == FRONT_MATTER);
+            first = lines.next()?;
+        }
+        first.split_whitespace().next()
+    }
+
+    #[test]
+    fn every_docs_flowchart_and_state_diagram_draws_in_the_terminal() {
+        let mut found = Vec::new();
+        files(Path::new(DOCS), DOCS_EXTENSION, &mut found);
+        found.sort();
+        let mut drawn = 0;
+        let mut refused = Vec::new();
+        for path in found {
+            let page = fs::read_to_string(&path).expect("docs page is readable");
+            for (line, body) in diagrams(&page) {
+                let Some(keyword) = family(&body) else {
+                    continue;
+                };
+                if !DRAWN_FAMILIES.iter().any(|name| keyword.starts_with(name)) {
+                    continue;
+                }
+                match render(&body) {
+                    Ok(_) => drawn += 1,
+                    Err(error) => refused.push(format!("{}:{line}: {error}", path.display())),
+                }
+            }
+        }
+        assert!(drawn > 0, "no flowchart or state diagram under {DOCS}");
+        assert!(
+            refused.is_empty(),
+            "the TUI shows these as code:\n{}",
+            refused.join("\n")
+        );
+    }
+
+    fn files(dir: &Path, extension: &str, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("fixture directory is readable") {
             let path = entry.expect("directory entry").path();
             match path.is_dir() {
-                true => charts(&path, found),
-                false if path.extension().is_some_and(|ext| ext == CHART_EXTENSION) => {
-                    found.push(path)
-                }
+                true => files(&path, extension, found),
+                false if path.extension().is_some_and(|ext| ext == extension) => found.push(path),
                 false => {}
             }
         }
@@ -71,7 +160,7 @@ mod tests {
     #[test]
     fn every_pstack_statechart_draws_its_states_and_transitions() {
         let mut found = Vec::new();
-        charts(Path::new(STATECHARTS), &mut found);
+        files(Path::new(STATECHARTS), CHART_EXTENSION, &mut found);
         found.sort();
         assert!(!found.is_empty(), "no charts under {STATECHARTS}");
         for path in found {

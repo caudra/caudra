@@ -3,25 +3,80 @@ title: "Built-in browser"
 description: "The Chromium browser that Caudra Serve runs for its projects, shared by you and the agent."
 ---
 
-The server runs Chromium for its projects, shared by you and the agent. One browser runs per [profile](#browser-profiles), and each project uses one profile. The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, saves screenshots, and can hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, even when the TUI is linked to a hub, and otherwise the module says to start `caudra serve`.
+Caudra Serve runs Chromium for its projects, and you and the agent share it. One browser runs per [profile](#browser-profiles), and each project uses one profile.
 
-Each page of the project's browser has a [center tab](/docs/serve/web-ui/#center-tabs). A page that no layout shows gets a tab while the project, one of its worktrees, or **All projects** is picked. **New browser tab** in the **New tab** menu opens a page in the browser of the session's project, and first adds the session's directory as a project when it is not one. With no session open and no project picked, **New browser tab in…** lists every machine's projects to open it in.
+The `browser` module of the `code` tool opens tabs, lists a page's controls, clicks and types, reads a page as Markdown, runs JavaScript, and saves screenshots. It can also hand a goal to the [decision engine](#browser-runs), which drives the page step by step while you watch.
 
-A blank page lists the HTTP servers that you run on the machine running the project's browser. Servers started in the project or one of its worktrees come first, then other dev servers. Other ports that answer HTTP are folded under **Other HTTP ports**. The list refreshes every 5 seconds while it is shown, and **Refresh** asks at once. **Recent pages** below it shows the last 8 pages this web browser showed for the project. Choose a row to load it, or enter a URL. **Local ports** in the browser menu (⋮) lists the same servers while another page shows. Caudra finds servers on Linux and macOS. On other systems the list is empty. **Grab** and **Screenshot** wait until a page loads.
+- A session in the server reaches the browser directly.
+- A TUI session reaches the browser while a server runs for the same state directory, even when the TUI is linked to a hub. Otherwise the module says to start `caudra serve`.
 
-A tab shows its page's title, whether it is loading, and **Agent** while the agent controls it. Back, forward, reload, and stop work on the shown page. A reload reattaches each tab to its page while the server still has it.
+## Browser tabs
 
-The toolbar keeps the address, **Grab**, **Screenshot**, and **Console** in one row, or two when the panel is narrow. The browser menu holds **Add to session**, the view, **Local ports**, **DevTools**, and **Take over** or **Hand back to agent**. On a panel 480 pixels wide or less, the **Screenshot** choices and **Console** move into the browser menu too.
+Each page in a project's browser has a [center tab](/docs/serve/web-ui/#center-tabs) with its title, loading state, and an `Agent` label while the agent controls it.
 
-The toolbar shows whether a tab is **Agent**, **You**, or **Free**. Press it to switch. On an **Agent** or **Free** tab it makes the tab yours, and the session that used it [waits for you to hand it back](#take-over-and-hand-back). On a tab you control it hands the tab back, as **Hand back to agent** in the browser menu does, and the tab is free again when no session waits for it. While you control a tab, the agent cannot read or act on it. Title changes appear live while a page shows. A page the agent opens gets its tab at once while another page of the project shows, and within five seconds otherwise. Hiding a page's tab or the browser window disconnects its viewer and leaves the project's browser running. When you return, the viewer reattaches without replaying earlier clicks or keystrokes.
+| To open | Choose |
+| --- | --- |
+| A page in the session's project | `New tab` then `New browser tab`. Caudra adds the session directory as a project if needed. |
+| A page with no session or project selected | `New browser tab in…` lists projects on every machine. |
+| A local server | Pick a row on a blank page or under `Local ports` in the browser menu (`⋮`), or enter a URL. |
+| A recent page | `Recent pages` below the server list shows the last 8 pages you viewed in this web browser for the project. |
 
-Click the page to send it mouse and keyboard input. The mouse pointer changes as the page sets it, such as a hand over a link or a text cursor over a field. Drag across text to select it. Double-click selects a word, and triple-click selects a paragraph. `Mod+C` copies the selection. Press Escape twice to release the keyboard. On a touch screen, touch input reaches the page, and **Keyboard** in the corner of the screencast types into its focused field. Text paste and IME composition work through the viewer. Page alerts, confirmations, prompts, and select menus appear as controls above the viewer. File upload is not available in the viewer yet.
+On Linux and macOS, the list shows HTTP servers you run on the project's browser machine. Project and worktree servers come first, then other dev servers, then `Other HTTP ports`. The list refreshes automatically or when you choose `Refresh`. On other systems it stays empty.
 
-A page saves its downloads on the server, not on your device. The downloads button in the toolbar shows how many the project has and lists them. For a finished download, **Open** opens the file from the project's **Downloads** folder in the viewer for its type. **Copy path** copies where the file is on the server. **Download** saves it to your device. **Save to project** copies it into a worktree at a path you pick, up to 8 MiB. **Add to** and a session's title adds an image or a text file to the session the tab adds to. When a download finishes while you watch, a notice above the page offers the same actions. The list holds the downloads since the server started.
+- Selecting a project, its worktree, or `All projects` adds tabs for pages missing from all layouts.
+- Tabs the agent opens appear immediately if you are viewing another page in the project. Otherwise they appear after a short delay.
+- Titles update live. Back, forward, reload, and stop affect the visible page.
+- Reloading the web UI reattaches tabs to pages still on the server. Hiding a tab or window leaves the browser running. Returning reconnects the viewer without replaying clicks or keystrokes.
 
-The server keeps each download in Caudra's state directory, in `browser/files/<profile>/downloads/`, or in `browser/files/<profile>/incognito/<context>/` for an incognito tab. A page chooses the file name it suggests, so the server names each file by the download's id instead. A finished download also appears in `browser/project-downloads/<project>/` as a hard link named by its id and the extension of the suggested name, such as `5c1d….pdf`. That folder is the **Downloads** folder under **Caudra** in **Files**, and **Copy path** copies the file's path there. Caudra deletes an incognito tab's downloads and their links when the tab's context closes.
+### Toolbar and browser menu
 
-Choose **Grab**, then click or tap an element in the page to add it as a chip to the session the tab adds to. The page highlights the element under the pointer, and Escape cancels. Shift-click adds the element and keeps Grab on, so you can pick several in a row. The chip gives the model the element's selector, tag, size and position, visible text, the styles that differ from browser defaults, and up to 2,000 characters of its HTML. It also says where the element comes from in the page's source, on any page:
+The toolbar spans one row, or two in a narrow panel.
+
+| Location | Controls |
+| --- | --- |
+| Toolbar | Address, `Grab`, `Screenshot`, `Console`, and the [tab owner](#take-over-and-hand-back) |
+| Browser menu | `Add to session`, `View`, `Local ports`, `DevTools`, and `Take over` or `Hand back to agent` |
+| Menu on panels up to 480 pixels wide | Also the `Screenshot` choices and `Console` |
+
+`Grab` and `Screenshot` wait for the page to load. Hover over a dimmed control or press it to see why it is unavailable.
+
+## Use a page in the viewer
+
+Click the page to send it mouse and keyboard input. The pointer follows the page, for example a hand over a link.
+
+| Task | Action |
+| --- | --- |
+| Select text | Drag, double-click a word, or triple-click a paragraph. |
+| Copy | Press `Mod+C`. Over plain `http` from another device, only the page's own copy and paste events work. |
+| Type | Paste text or use the keyboard, including IME composition. Touch reaches the page. In the screencast, `Keyboard` types into the focused field. |
+| Release the keyboard | Press `Escape` twice. |
+| Answer a dialog | Use the controls above the viewer for alerts, confirmations, prompts, and select menus. |
+| Enter dates or colors | Type in the screencast, which omits browser pickers, or use the [DOM view](#dom-view). |
+
+The viewer does not support file uploads.
+
+## Downloads
+
+Pages save downloads on the server. The toolbar button counts and lists the project's downloads since the server started. A notice above the page offers the same actions when a download finishes while you watch.
+
+| Action | What it does |
+| --- | --- |
+| `Open` | Opens a finished download from the project's `Downloads` folder in the viewer for its type. |
+| `Copy path` | Copies the server path of the file in `Files` under `Caudra` and `Downloads`. |
+| `Download` | Saves the file to your device. |
+| `Save to project` | Copies the file into a worktree at a path you pick, up to 8 MiB. |
+| `Add to` followed by a session title | Attaches an image or text file to [that session](#add-to-session). |
+
+Files appear under their download id with the suggested extension, such as `5c1d….pdf`. [Incognito downloads](#incognito-tabs) disappear from this folder when the context closes.
+
+## Grab an element
+
+`Grab` attaches a page element as a chip to the [selected session](#add-to-session).
+
+1. Choose `Grab`. The page highlights the element under the pointer.
+2. Click or tap the element. `Shift`-click keeps `Grab` active for more picks. `Escape` cancels.
+
+The chip includes the selector, tag, size, position, visible text, nondefault styles, and up to 2,000 characters of HTML. It gives the model these source details when available:
 
 - the code that created the element, with up to two of its callers
 - up to five event listeners on the element, and the code each one runs
@@ -30,39 +85,124 @@ Choose **Grab**, then click or tap an element in the page to add it as a chip to
 - the component stack and source file from React, Vue, Svelte, Angular, or Astro in development, or from a `data-insp-path` or `data-v-inspector` attribute
 - the seven lines of source around the most specific of these locations
 
-The server reads each location through the page's source maps, so the chip names the file you edit, such as `src/components/card.tsx` or `src/styles.scss`, rather than the bundle. Neither the page nor your app needs anything installed. The server records the code that creates elements only for pages on a development address: a `file:` URL, a one-word host name such as `localhost` or `box`, a `.localhost`, `.local` or Tailscale `.ts.net` name, or a loopback, private or Tailscale IP address. It has no record for elements a page created before the server attached to its tab, so reload the page to get one. In the screencast, Grab needs control of the tab. In the DOM view, picking sends the page no input, so Grab also works while the agent controls the tab.
+The server reads each location through the page's source maps, so the chip names the file you edit, such as `src/components/card.tsx` or `src/styles.scss`, rather than the bundle. Neither the page nor your app needs anything installed.
 
-**Screenshot** captures the page and opens it in the [image editor](/docs/serve/composer/#image-editor). Choose **Select area** and drag a rectangle over the page, or choose **Visible page** or **Full page**. Escape cancels an area selection. In the editor, **Add** puts the screenshot in that session's message box as an image, with any marks you drew, and **Cancel** or Escape discards it. Each screenshot also adds a **Screenshot elements** chip, which lists up to 20 elements in the image with their selector, tag, role, text, and size and position in image pixels, plus the component and the source file and line of each element when the page has them. For a selected area, the chip also describes the element that best matches the area the way Grab does, so a box drawn around a card gives the model that card. The list of marks the model receives names the page element each mark points at or surrounds. Remove the chip like any other to send the image alone. Screenshot works in both views and does not take control of the tab, so it also works while the agent controls it. Images are at most 2 pixels per CSS pixel and 4,096 pixels on their longest side. **Full page** captures up to 4,096 CSS pixels of the page's height, and a page that sizes itself to the window height may redraw during the capture. The server sends a JPEG when the PNG is over 4 MiB, and refuses the screenshot when the JPEG is over 4 MiB too.
+- The code that creates elements is recorded only for pages on a development address: a `file:` URL, a one-word host name such as `localhost` or `box`, a `.localhost`, `.local`, or Tailscale `.ts.net` name, or a loopback, private, or Tailscale IP address.
+- There is no record for elements a page created before the server attached to its tab. Reload the page to get one.
+- In the screencast, `Grab` needs control of the tab. In the DOM view, picking sends the page no input, so `Grab` also works while the agent controls the tab.
+- In the DOM view, right-click an element to add it or the selected text to the session, or to copy its text or the address of the link it is in.
 
-In the DOM view, right-click an element to add it or the selected text to that session, or to copy its text or the address of the link it is in.
+## Take a screenshot
 
-**Console** in the toolbar counts the tab's errors and warnings. It opens a list below the page, or a sheet on a phone, of the tab's console messages and uncaught exceptions. Drag the sheet's header down to close it. Filter it by level, clear it, or choose **Cite** to add a message to that session. It keeps the newest 300 messages logged while the page's tab shows. Drag the edge above the console or DevTools to resize it, and the page remembers the size on this device.
+`Screenshot` opens a capture in the [image editor](/docs/serve/composer/#image-editor) without taking control from the agent in either view.
 
-**Add to session** in the browser menu names the session that Grab, Screenshot, Cite, and the DOM view's menu add to. Each browser tab keeps its own choice. Without one, the tab adds to the open chat when that session works in the tab's project, and otherwise to a session that waits for the tab, asks to act in it, or works in the project, as the [picker](/docs/serve/composer/#add-to-a-session) ranks them. The submenu lists the suggested sessions with the number of attachments in each draft. Choosing one there, or in **Choose session…**, adds nothing and makes the tab add to it from then on. **New session in** the project starts a session for the tab to add to. Adding keeps the page in front, and every confirmation names the session and offers **Open chat**, which opens that session's chat. While another tab shows, the **Chat** tab counts the attachments waiting in the open chat's draft.
+1. Choose `Visible page`, `Full page`, or `Select area`. For an area, drag a rectangle or press `Escape` to cancel.
+2. Mark the image in the editor. Choose `Add` to attach it to the session's message box, or `Cancel` or `Escape` to discard it.
 
-A control that cannot act right now is dimmed. Its tooltip says why, and pressing it shows the reason again.
+Each screenshot also adds a `Screenshot elements` chip. The chip lists up to 20 elements in the image with their selector, tag, role, text, and size and position in image pixels, plus the component and the source file and line of each element when the page has them.
 
-The server looks for a browser in this order: `[browser] executable` in the global `caudra.toml`, the `CAUDRA_BROWSER`, `CHROME_PATH`, and `BROWSER_EXECUTABLE` variables, Chrome, Chromium, Edge, or Brave on `PATH` or in their usual install directories, then a Chrome for Testing or Playwright download. A project `caudra.toml` cannot set `[browser]`. The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/n/self/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
+- For a selected area, the chip also describes the element that best matches the area the way `Grab` does, so a box drawn around a card gives the model that card.
+- The list of marks the model receives names the page element each mark points at or surrounds.
+- Remove the chip like any other to send the image alone.
 
-When the server finds no browser, opening a browser tab starts a download of full Chrome for Testing, which has DevTools. If the download fails, **Download browser** tries again, and **Download options** picks the smaller headless shell instead. **Download options** also says why the server found no browser. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
+| Capture limit | What happens |
+| --- | --- |
+| Resolution | At most 2 pixels per CSS pixel and 4,096 pixels on the longest side. |
+| `Full page` | Captures up to 4,096 CSS pixels of height. Pages sized to the window height may redraw. |
+| File size | Above 4 MiB, the server sends JPEG instead of PNG. It refuses a JPEG over 4 MiB. |
 
-A profile's browser starts with the first agent call or viewer of a project that uses it. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer makes a tab the user's. The agent's calls on a tab the user controls fail until the user hands it back, and a call under way when the user takes the tab over returns nothing from the page. The agent's `status` lists such a tab without its address, title, or icon, and the agent never sees a download that started in it. Page text, titles, and console lines reach the model marked as untrusted.
+## Console
 
-Tab ids read like `tab_github-pulls`. `browser.open(url, { name: "docs login" })` opens `tab_docs-login`. Without a name, the id comes from the page's site and path, and a [run](#browser-runs) names its new tab after its goal. Tabs you open and popups get three random words, such as `tab_brave-quiet-otter`. A second tab with the same name gets `-2`, and no id repeats while the server runs, even after its tab closes. A tab reopened after a crash keeps its id.
+`Console` in the toolbar counts the tab's errors and warnings. It opens a list below the page, or a sheet on a phone, of the tab's console messages and uncaught exceptions.
 
-The browser runs inside Chromium's sandbox. On Linux, the sandbox cannot run when Caudra runs as root, or when the system forbids unprivileged user namespaces, as AppArmor does on Ubuntu 23.10 and later and many containers do. The browser then does not start. Agent calls, `render.screenshot`, and browser tabs give the cause and the fix. To run the browser without the sandbox, set `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml`. A page that exploits a Chromium bug then runs with the rights of the user who runs the server. While the setting is in effect, browser tabs show a warning with the cause.
+- Filter the list by level, clear it, or choose `Cite` to add a message to the session.
+- The console keeps the newest 300 messages logged while the page's tab shows.
+- Drag the sheet's header down to close it.
+- Drag the edge above the console or DevTools to resize it, and the page remembers the size on this device.
 
-Many sites refuse a headless browser. The browser therefore sends its own user agent and client hints with `HeadlessChrome` changed to `Chrome`, from its tabs, their workers, and the pages `webfetch` loads in it. To send another user agent, set `user_agent` under `[browser]` in the global `caudra.toml`. Caudra sends it as written, without client hints.
+## Add to session
 
-A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. `status`, `observe`, `read`, `console`, `network`, and `wait_for` ask for approval like other reads. `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot ask like edits. An [upload](#browser-uploads) asks to read each file it sends.
+`Add to session` in the browser menu sets the destination for `Grab`, `Screenshot`, `Cite`, and the DOM view's menu for this tab.
 
-**DevTools** in the browser menu opens the shown page's tools inside its tab, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The viewer draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
+| Choice | Destination |
+| --- | --- |
+| Default | The open chat if it belongs to the project. Otherwise the [picker](/docs/serve/composer/#add-to-a-session) ranks sessions waiting for the tab, asking to act in it, or working in the project. |
+| Suggested session or `Choose session…` | The session you select. Suggestions show the attachment count in each draft. Selecting a session adds nothing. |
+| `New session in` followed by the project | A new session in that project. |
+
+Adding an attachment leaves the page in front. The confirmation names the session and offers `Open chat`. While you view another tab, `Chat` counts attachments in the open draft.
+
+## DevTools
+
+`DevTools` in the browser menu opens the shown page's tools inside its tab. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend.
+
+## Find or download a browser
+
+The server checks for a browser in this order and uses the first match.
+
+1. `[browser] executable` in the global `caudra.toml`
+2. the `CAUDRA_BROWSER`, `CHROME_PATH`, and `BROWSER_EXECUTABLE` variables
+3. Chrome, Chromium, Edge, or Brave on `PATH` or in their usual install directories
+4. a Chrome for Testing or Playwright download
+
+A project `caudra.toml` cannot set `[browser]`.
+
+When the server finds no browser, opening a browser tab starts a download of full Chrome for Testing, which has DevTools. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
+
+- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead.
+- `Download options` also says why the server found no browser.
+- The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/n/self/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
+
+### Chromium sandbox
+
+The browser runs inside Chromium's sandbox. On Linux, Chromium refuses to start in either case:
+
+- Caudra runs as root.
+- The system forbids unprivileged user namespaces, as AppArmor does on Ubuntu 23.10 and later and many containers do.
+
+Agent calls, `render.screenshot`, and browser tabs report the cause and fix. Setting `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml` disables the sandbox. A page that exploits Chromium then has the server user's rights. Browser tabs show a warning with the cause.
+
+### User agent
+
+The global `[browser] user_agent` setting in `caudra.toml` applies to tabs, their workers, and pages `webfetch` loads in the browser.
+
+| Setting | What sites receive |
+| --- | --- |
+| Default | The browser's user agent and client hints with `HeadlessChrome` changed to `Chrome`, since many sites refuse headless browsers. |
+| Custom | Your exact value without client hints. |
+
+## Agent access to the browser
+
+A profile's browser starts when a project first opens a viewer or makes a browser call. It stops after 5 minutes without a viewer or agent call.
+
+- The agent may open `http`, `https`, `data:`, and `about:blank` URLs only.
+- Page text, titles, and console lines reach the model marked as untrusted.
+- `browser.screenshot` needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size.
+
+Browser calls ask for [approval](/docs/permissions/) by kind:
+
+| Asks like | Calls |
+| --- | --- |
+| a read | `status`, `observe`, `read`, `console`, `network`, `wait_for` |
+| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot |
+| a read of each file it sends | an [upload](#browser-uploads) |
+
+### Tab ids
+
+Tab ids read like `tab_github-pulls`. `browser.open(url, { name: "docs login" })` opens `tab_docs-login`.
+
+- Without a name, the id comes from the page's site and path, and a [run](#browser-runs) names its new tab after its goal.
+- Tabs you open and popups get three random words, such as `tab_brave-quiet-otter`.
+- A second tab with the same name gets `-2`. No id repeats while the server runs, even after its tab closes.
+- A tab reopened after a crash keeps its id.
 
 ## Browser profiles
 
-A profile keeps cookies, logins, history, and downloads. Each project starts with a profile of its own, named `project-<id>`. A named profile can serve several projects, which then share its logins while each project keeps its own tabs. Name a profile with 1 to 64 lowercase letters, digits, `-`, and `_`, starting with a letter or digit.
+A profile keeps cookies, logins, history, and downloads. Each project starts with a profile of its own, named `project-<id>`. A named profile can serve several projects, which then share its logins while each project keeps its own tabs.
 
-The **Browser profile** picker in the toolbar lists the profiles, makes one, and switches the project to it. Switching closes the project's tabs and stops the old profile's browser, which keeps its cookies. The same works from a terminal while a server runs:
+Name a profile with 1 to 64 lowercase letters, digits, `-`, and `_`, starting with a letter or digit.
+
+Use `Browser profile` in the toolbar to list, create, or switch profiles. Switching closes the project's tabs and stops the old browser without deleting its cookies. With a server running, you can also use the CLI:
 
 ```sh
 caudra browser profile list
@@ -72,35 +212,92 @@ caudra browser profile use            # back to the project's own profile
 caudra browser profile delete work    # deletes its cookies, history, and downloads
 ```
 
-The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones. A lock file under the state directory keeps a second Caudra process from running or deleting a profile that one process uses. The state directory must sit on a file system with file locks, so the browser refuses to start on one without them.
+The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones.
+
+- A second Caudra process cannot run or delete a profile that one process uses.
+- The state directory must sit on a file system with file locks. On one without them, the browser refuses to start.
 
 ## Incognito tabs
 
-**New incognito tab** in the browser menu, or `browser.open(url, { incognito: true })`, opens a tab in a throwaway browser context. It sees none of the profile's cookies or storage, and what it stores goes when its last page closes. A popup keeps the context open after its opener closes. Downloads of an incognito tab land in a directory of their own, which the server deletes with the context. Filter lists apply to incognito tabs, and extensions never run in them. After a browser crash, the server reopens only the tabs of the profile itself.
+`New incognito tab` in the browser menu, or `browser.open(url, { incognito: true })`, opens a tab in a throwaway browser context. The tab sees none of the profile's cookies or storage, and what it stores goes when its last page closes.
+
+- A popup keeps the context open after its opener closes.
+- Closing the last page deletes the context's downloads.
+- [Filter lists](#filter-lists) apply to incognito tabs, and [extensions](#extensions) never run in them.
+- After a browser crash, the server reopens only the tabs of the profile itself.
 
 ## Observe, act, and read {#browser-observe-act-and-read}
 
-`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes. `observe` also returns the text in view, within a budget, and says what it left out. Password and one-time code fields carry no value. With `marks: true`, it saves a screenshot with a numbered box on each element in view, and `crops` saves images of chosen elements.
+The agent works on a page in three steps: `observe` lists what it can act on, `perform` acts, and `read` returns what the page says.
 
-`browser.perform(op, { element, guard })` runs one op as your input would: `click`, `type`, `select`, `press`, `scroll_up`, `scroll_down`, or `wait`. It refuses when the element changed or left the page since the observation, or the page reloaded, and a click refuses when another element covers its target and names that element. `{ label, role }` in place of `element` and `guard` names the element by its label: an exact match first, then a label that starts with it. When no element or several match, the op does not run and the answer lists the candidates. Elements that the observation leaves out count too, and on a page too large to scan whole, a label is refused. `type` replaces what the field holds, rich text editors included. `press` takes a key or a combination such as `Control+A` or `ControlOrMeta+A`, where `ControlOrMeta` is Command on macOS. After the op, it waits for the page to settle and reports any navigation, dialog, new tab, or download, and lists up to 20 elements the op changed, added, or removed.
+### Observe a page
 
-`browser.navigate` and `browser.open` take `wait_for: { text, selector, url, timeout_ms }` and wait after the load until the page shows it. `waited.met` says whether it did. `browser.wait_for` answers `met: false` when its time runs out. A wait takes one of `text`, `selector`, and `url`, a selector the page cannot parse fails the call, and a dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
+`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes.
 
-`browser.read()` returns what a page says as Markdown or text. It runs the same extraction as `webfetch` on the HTML that the page's scripts left, so it works on pages that render in the browser and on pages behind a login. `selector` reads only the first element that matches. `low_signal: true` means it found little readable text, and `observe` suits such a page better. `browser.read({ download })` returns the text of a finished PDF download, within the PDF limits of `webfetch`, and a CSV, JSON, text, or Markdown download as it is, up to 6 MiB. It picks by the file name the page gave.
+- `observe` also returns the text in view, within a budget, and says what it left out.
+- Password and one-time code fields carry no value.
+- With `marks: true`, `observe` saves a screenshot with a numbered box on each element in view, and `crops` saves images of chosen elements.
 
-The browser keeps downloads outside the project, and the agent never learns where. `browser.save(download, path)` copies a finished download into the project, and asks to write the file as `screenshot` does. When `status` or `perform` lists downloads, the answer reminds the agent of `save` and `read`.
+### Perform an op
+
+`browser.perform(op, { element, guard })` acts on a target from the latest [observation](#observe-a-page).
+
+| Op | Behavior |
+| --- | --- |
+| `click` | If another element covers the target, the click fails and names that element. |
+| `type` | Replaces the field's contents, including in rich text editors. |
+| `press` | Sends a key or combination such as `Control+A` or `ControlOrMeta+A`. `ControlOrMeta` means `Command` on macOS. |
+| `select`, `scroll_up`, `scroll_down`, `wait` | Selects an option, scrolls the page, or waits. |
+
+- A changed or missing element or a page reload invalidates the target. Observe again.
+- Instead of `element` and `guard`, pass `{ label, role }`. An exact label takes precedence over a prefix. Matches include elements omitted from the observation.
+- Zero or multiple matches return candidates without acting. Labels cannot target a page too large to scan in full.
+
+Once the page settles, `perform` reports navigation, dialogs, new tabs, downloads, and up to 20 changed, added, or removed elements.
+
+### Wait for a page
+
+`browser.navigate` and `browser.open` take `wait_for: { text, selector, url, timeout_ms }` and wait after the load until the page shows it. `waited.met` says whether it did, and `browser.wait_for` answers `met: false` when its time runs out.
+
+- A wait takes one of `text`, `selector`, and `url`.
+- A selector the page cannot parse fails the call.
+- A dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
+
+### Read a page or a download
+
+`browser.read()` returns the rendered page as Markdown or text, including pages behind a login and pages rendered by JavaScript.
+
+| Argument or result | Meaning |
+| --- | --- |
+| `selector` | Read only the first matching element. |
+| `low_signal: true` | Little readable text. Use `observe` instead. |
+| `browser.read({ download })` | Read a finished download by suggested file type. PDFs return text within `webfetch` limits. CSV, JSON, text, and Markdown return unchanged up to 6 MiB. |
+| `browser.save(download, path)` | Copy a finished download into the project with the same write approval as a screenshot. |
+
+The agent never sees the original server path outside the project. Download lists from `status` and `perform` mention `save` and `read`.
 
 ## Browser uploads
 
-`browser.upload(files, { selector })` attaches files from this machine to a file input, as if you picked them. Chromium reads them from disk, and the page gets the same events as a real pick. Nothing leaves the machine until the page sends its form. Name the input with `element` and `guard`, with `label`, or with a CSS `selector`, which also finds an input that the page hides. When a button opens a file dialog, the agent clicks it with `perform`, then calls `upload` without naming an input to answer the dialog. An input without `multiple` takes one file, and one upload takes at most 16 MiB. The answer lists the name and size of each file the input holds.
+`browser.upload(files, { selector })` attaches local files to an input and triggers the same events as a manual selection. Attaching files alone does not send them, but the page can upload them anywhere.
 
-The page can send an attached file anywhere, so an upload asks to read each file even inside the project, and file read deny rules apply to it. When the agent can reach no input or dialog, it hands the tab to you with `handoff` so you pick the file.
+- Name the input with `element` and `guard`, with `label`, or with a CSS `selector`, which also finds an input that the page hides.
+- When a button opens a file dialog, the agent clicks it with `perform`, then calls `upload` without naming an input to answer the dialog.
+- An input without `multiple` takes one file, and one upload takes at most 16 MiB.
+- The answer lists the name and size of each file the input holds.
+- Each file needs read approval even inside the project. File read deny rules apply.
+- If the agent cannot reach an input or dialog, it uses `handoff` to ask you to pick the file.
 
 ## Browser runs
 
-`browser.run(goal, { url, inputs })` drives a tab toward a goal in one call. The decision engine picks each action and its target from the page, and the driver checks each answer before it acts. An action needs a confidence of 0.7. Between 0.6 and 0.7, the driver compares the likeliest actions in a second request, and below that it stops for guidance. When the engine judges the goal met, a fresh look at the page must confirm it. A run takes at most 60 actions and 120 decisions per call unless `max_steps` and `max_decisions` say otherwise, and `allowed_origins` stops it on a page outside them before any of that page reaches the engine. A screenshot taken while the page navigated is left out. `browser.step` makes one decision and takes at most one action, so the agent can check the page between steps.
+`browser.run(goal, { url, inputs })` lets the decision engine drive a tab toward a goal. To check the page between actions, use `browser.step` for one decision and at most one action.
 
-A result has a `status`:
+| Option | Effect |
+| --- | --- |
+| `max_steps` | Limits actions per call, 60 by default. |
+| `max_decisions` | Limits decisions per call, 120 by default. |
+| `allowed_origins` | Stops the run before the engine sees a page outside these origins. |
+
+The result reports `status`. A run that lacks confidence stops for guidance.
 
 | Status | Meaning |
 |--------|---------|
@@ -111,9 +308,18 @@ A result has a `status`:
 | `limit` | The call used its steps or decisions. |
 | `agent` | No engine drives the run, and `observation` holds the page for the agent to drive with `observe` and `perform`. |
 
-A run's id comes from its goal: a run toward "Sign in to staging" is `brn_sign-in-staging`, and another run toward the same goal gets `-2`. No two runs share an id until the process that ran them restarts. A run that did not finish waits for `browser.run({ resume: run, text, guidance, inputs })`. Only the session that started it can resume it. The process that ran it keeps up to 32 waiting runs in memory, 8 per session, and drops the one used longest ago first. A restart forgets them, and a run started outside a session is never kept. A cancelled call ends the run's drive of its tab and keeps the run for resuming. `steps` lists the call's actions with the engine's confidence and where typed text came from, never the text itself.
+### Resume a run
 
-`[browser] driver` in the global `caudra.toml` picks who drives a run that names no `driver`:
+Only the starting session can resume an unfinished run with `browser.run({ resume: run, text, guidance, inputs })`.
+
+- A goal such as "Sign in to staging" gives the run an id like `brn_sign-in-staging`. Duplicates get `-2`. Ids stay unique until restart.
+- Cancelling a call stops the run on its tab without losing the run.
+- Up to 32 runs can wait, 8 per session. The least recently used expire first. Restarting the process loses them. Runs outside sessions cannot resume.
+- `steps` lists actions, confidence, and the source of typed text without the text itself.
+
+### Choose the driver
+
+The global `[browser] driver` in `caudra.toml` sets the default for runs that omit `driver`.
 
 | Driver | Who picks each step |
 |--------|---------------------|
@@ -121,54 +327,157 @@ A run's id comes from its goal: a run toward "Sign in to staging" is `brn_sign-i
 | `decisions` | The decision engine. A run fails when no endpoint is active or its `browser` feature is off. |
 | `agent` | The calling agent. The run returns `status: "agent"` at once. |
 
-Each decision request carries the goal, your guidance, the run's latest steps, the page's URL and title, and a table of its elements under opaque ids. Caudra redacts secrets from that text before sending it. The names of `inputs` reach the engine, and their values do not. Once the run types a value into a field, the next look at the page shows it in that field's row and in the screenshot, except in a password or one-time code field. When the endpoint takes images and the run does not set `images: "off"`, the request also carries a screenshot of the viewport with a numbered box on each element. Caudra sends screenshots unredacted, because it cannot redact what an image shows. See [Decision engine advice](/docs/permissions/auto-mode/#decision-engine-advice) for the endpoints that receive them and how to turn them off.
+### What the decision engine receives
 
-A field gets its text from the first of these:
+The decision engine receives page details with each request.
 
-1. The `inputs` value that the engine picks for the field.
-2. The Browser [model job](/docs/providers/#model-jobs), Fast unless you bind it. It writes the text from the goal, your guidance, and the field's label and nearby text, which reach that model's provider. It never writes into a password or one-time code field.
-3. The calling agent: the run stops with `needs: "text"` and names the field.
+| Data | What the engine sees |
+| --- | --- |
+| Text | Goal, guidance, recent steps, page URL and title, and a table of elements. Caudra redacts secrets. |
+| `inputs` | Names only. Once typed, values can appear in the field row and screenshot on the next step, except in password or one-time code fields. |
+| Screenshot | The unredacted viewport with numbered boxes around elements if the endpoint accepts images. Set `images: "off"` to omit it. |
 
-A password or one-time code takes only text that the caller passed in `inputs` or with `resume`. An input typed into one goes into no other field. Text passed with `resume` goes once into the field the run stopped on, and only while the same page shows it. A run takes at most 32 `inputs`, each named in at most 64 characters.
+See [Decision engine advice](/docs/permissions/auto-mode/#decision-engine-advice) for the endpoints that receive these requests and how to turn them off.
+
+### Text for a field
+
+A browser run uses the first available source for each field.
+
+1. The `inputs` value the engine selects.
+2. The `Browser` [model job](/docs/providers/#model-jobs), which defaults to `Fast`. Its provider receives the goal, guidance, field label, and nearby text to write the value.
+3. The calling agent. The run stops with `needs: "text"` and names the field.
+
+- A password or one-time code field takes only text that the caller passed in `inputs` or with `resume`.
+- An input typed into one field goes into no other field.
+- Text passed with `resume` goes once into the field the run stopped on, and only while the same page shows it.
+- A run takes at most 32 `inputs`, each named in at most 64 characters.
 
 ## Co-drive a run
 
-A tab that a run drives shows **Agent is driving. Take over to use the page.** above the page. [Taking the tab over](#take-over-and-hand-back) ends the run's call with `status: "waiting"`. To guide the run and leave the tab to it, use the controls instead. **Pause** stops the run before its next action, **Step** lets one action through, and **Resume** lets it go on. The steer box sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities. One run drives a tab at a time: another run cannot start on it until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
+A tab that a run drives shows `Agent is driving. Take over to use the page.` above the page. To guide the run and leave the tab to it, use the controls. [Taking the tab over](#take-over-and-hand-back) instead ends the run's call with `status: "waiting"`.
 
-A paused run waits up to 30 seconds per call for you to resume it. It then returns `needs: "user"`. When a run stops for you, the tab shows why with **Resume** until the agent resumes it, and with [push notifications](/docs/mobile/push/) on, your devices get **Waits for you in the browser**. The server keeps this state in memory, so a restart forgets why a tab waits.
+| Control | Effect |
+| --- | --- |
+| `Pause` | Stops the run before its next action. |
+| `Step` | Lets one action through. |
+| `Resume` | Lets the run go on. |
+| Steer box | Sends the run up to 500 characters that join its goal as guidance. When the engine cannot act on what you said, the run stops for guidance and quotes your words. |
+
+- Over the page, a box marks the element that the run acts on next, and a list shows the five likeliest actions with their probabilities.
+- One run drives a tab at a time. Another run cannot start on the tab until the first ends or waits for you, and only the run that drives the tab reads what you steer it with.
+- A paused run waits up to 30 seconds per call for you to resume it. It then returns `needs: "user"`.
+- When a run stops for you, the tab shows why with `Resume` until the agent resumes it. With [push notifications](/docs/mobile/push/) on, your devices get `Waits for you in the browser`.
 
 ## Take over and hand back
 
-Watching never takes a tab from the agent. A click, tap, typed key, or paste on a tab that the agent uses never reaches the page. A bar above the page says **The agent is driving this tab, so the page ignored that. Take over to use it yourself.** and offers **Take over** and **Keep watching**. Scrolling, swiping, arrow and page keys, shortcuts, and resizing the panel ask nothing and leave the agent's page as it is. To take the tab, choose **Take over** in that bar or in the browser menu, press the **Agent** chip, or navigate from the toolbar. Input on a tab no one controls makes it yours. When the agent is in the middle of an action, your first input after you take over waits until the action finishes. After about 10 seconds the panel says **The agent's action is still running. Try again in a moment.** and drops that input, and the tab stays yours. Input that is still waiting when you answer a page dialog, or when the page moves to another document, is dropped too, and the panel says **The page changed before your input reached it. Try again**. Nothing hands the tab back by itself, however long you leave it.
+The toolbar chip shows who controls a tab. While you control it, the agent cannot read it or act on it.
 
-The session that last used the tab then waits for it. Its next call on the tab fails and tells it to end its turn, and Caudra wakes the session when you are done. While it waits, the session cannot open another tab for the same work. Other sessions are told to use another tab, and a caller outside any session to ask you for it. A subagent's wait wakes the main agent.
+```mermaid
+stateDiagram-v2
+  state "Agent" as agent
+  state "You" as you
+  state "Free" as free
+  [*] --> agent : agent opens a tab
+  agent --> you : take over or handoff
+  free --> you : your input or the chip
+  free --> agent : agent claims the tab
+  you --> agent : Hand back, a session waits
+  you --> free : Hand back, no session waits
+```
 
-The agent asks for a tab itself with `browser.handoff(reason, { tab })` when a step needs you, such as a login, a 2FA code, or a captcha. A run that meets such a check does the same. The tab becomes yours, and with push notifications on, your devices get **Waits for you in the browser**.
+Press `Agent` or `Free` to take control. Press `You` or choose `Hand back to agent` in the browser menu to return control. The tab stays yours until you release it.
 
-While a session waits, a banner above the page says **You're driving. The agent is waiting for this tab.** When the agent asked, the banner says **The agent asks:** and its reason. The banner names the session by its title when it has one. Choose one of its controls when you are done:
+### Take a tab from the agent
 
-- **Hand back** gives the tab to the waiting session and starts a new turn in it. Type up to 500 characters in the note field first to tell the agent what you did. The agent learns whether the page changed and which origin and title it shows now, never what you typed in the page. It observes the page again before it acts, and resumes a waiting run with `browser.run({ resume })`.
-- **Stop the agent here** keeps the tab yours and tells the session to stop using it.
+Watching leaves the agent in control. A click, tap, keystroke, or paste on an agent-controlled tab stops at a bar above the page:
 
-When the tab closes or the browser stops, the session hears that the tab closed. When you cancel the wait in the session, or the session closes while it waits, the session tells the server. The tab stays yours, the banner names no waiting session, the session may open tabs again, and **Hand back** only frees the tab. The server keeps who waits for a tab in memory, so a server restart ends every wait. A session in a terminal that cannot reach the server for about 30 seconds stops waiting and hears why.
+`The agent is driving this tab, so the page ignored that. Take over to use it yourself.`
+
+- Choose `Take over` or `Keep watching`. You can also take over from the browser menu or by navigating from the toolbar.
+- Scrolling, swiping, arrow and page keys, shortcuts, and panel resizing leave the page unchanged without prompting.
+- Input on a `Free` tab makes it yours.
+
+Your first input waits for an agent action in progress. If Caudra drops that input, the tab stays yours.
+
+| Cause | Message |
+| --- | --- |
+| The action still runs after about 10 seconds | `The agent's action is still running. Try again in a moment.` |
+| You answered a dialog or the document changed while input waited | `The page changed before your input reached it. Try again` |
+
+Until you hand back the tab, new agent calls on it fail and calls in progress return no page data. `status` hides its address, title, and icon. The agent never sees downloads started under your control.
+
+### The session waits for the tab
+
+When you take over an agent-controlled tab, the last session to use it waits for you. Its next call on the tab fails and tells it to end its turn. Caudra wakes the session when you finish.
+
+- While it waits, the session cannot open another tab for the same work.
+- Other sessions are told to use another tab, and a caller outside any session is told to ask you for it.
+- A subagent's wait wakes the main agent.
+
+For a login, 2FA code, or captcha, the agent can give you control with `browser.handoff(reason, { tab })`. Runs also hand over tabs at human checks. With push notifications on, your devices get `Waits for you in the browser`.
+
+### Hand the tab back
+
+The banner above the page identifies the waiting session. It says `You're driving. The agent is waiting for this tab.` or, for a handoff, `The agent asks:` followed by the reason. The session title replaces `The agent` when available.
+
+| Control | Result |
+| --- | --- |
+| `Hand back` | Starts a new turn in the waiting session and returns control to the agent. To explain what you did, enter a note of up to 500 characters first. |
+| `Stop the agent here` | Keeps the tab yours and tells the session to stop using it. |
+
+The agent learns whether the page changed and sees the current origin and title, without a record of what you typed. It observes the page before acting again and resumes a waiting run with `browser.run({ resume })`.
+
+A wait can also end without `Hand back`:
+
+- When the tab closes or the browser stops, the session hears that the tab closed.
+- When you cancel the wait in the session, or the session closes while it waits, the tab stays yours and the banner names no waiting session. The session may open tabs again, and `Hand back` only frees the tab.
+- A session in a terminal that cannot reach the server for about 30 seconds stops waiting and hears why.
 
 ## Approve an action
 
-When you ask the agent to check with you before a step such as sending, buying, posting, or deleting, it can ask you to approve that action in the page. A banner above the page names the session and its reason, and shows the action, such as **Click "Send"**. Long text ends in **…** where the banner cuts it short. It never shows what the agent types into a password field, or a key that types a character there. An outline marks the element where it was when the agent asked. The agent cannot read or act on the tab until you answer:
+You can ask the agent to seek approval before sending, buying, posting, or deleting. A banner above the page names the session, reason, and action, such as `Click "Send"`. The agent cannot read or act on the tab until you answer.
 
-- **Approve** runs the action as the agent's. When the element changed or left the page since the agent asked, or the page reloaded, the action does not run, and the agent hears why.
-- **Reject** tells the agent no. Type up to 500 characters in the note field first to say why.
-- **I'll do it** makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back).
+- Long text ends in `…` where the banner cuts it short.
+- The banner never shows what the agent types into a password field, or a key that types a character there.
+- An outline marks the element where it was when the agent asked.
 
-Taking the tab over also ends the approval without running the action. When you answer after the agent's call has ended, your answer starts a new turn in the session. Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval, and an action you approved that has not started never runs. Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action. With [push notifications](/docs/mobile/push/) on, your devices get **Waits for you in the browser**.
+| Answer | Effect |
+| --- | --- |
+| `Approve` | Runs the action as the agent's. When the element changed or left the page since the agent asked, or the page reloaded, the action does not run, and the agent hears why. |
+| `Reject` | Tells the agent no. Type up to 500 characters in the note field first to say why. |
+| `I'll do it` | Makes the tab yours, and the agent waits for you to [hand it back](#take-over-and-hand-back). |
+
+- Taking the tab over also ends the approval without running the action.
+- When you answer after the agent's call has ended, your answer starts a new turn in the session.
+- Closing the tab, cancelling the call or the wait in the session, or closing the session ends the approval. An action you approved that has not started never runs.
+- Other sessions' `browser.status()` lists the tab as `awaiting_approval`, without its page or the action.
+- With [push notifications](/docs/mobile/push/) on, your devices get `Waits for you in the browser`.
 
 ## Inspect network and performance
 
 The agent can debug its tabs the way you would in Chrome's DevTools. Answers come back as short summaries, with functions and elements named in the project's source files when the page ships source maps.
 
-`browser.network()` lists the requests of a tab's page, its dedicated workers, and its frames from other sites, one row per redirect hop, with status, timing, size, and cache use. A summary names failures, the slowest requests, repeated requests, and the ones that block rendering. `browser.request(id, { body: true })` adds the headers, the timing breakdown, the script that started the request, and the response body. `browser.har()` writes the requests as a HAR file. The answers mask tokens, cookies, authorization headers, and sign-in bodies as `<redacted, N chars>`. When the task needs a secret itself, the agent passes `reveal` with its reason, and the browser panel asks you to approve, as for [an action](#approve-an-action). The agent never sees requests made while you held the tab.
+### Network requests
 
-`browser.emulate()` slows a tab's network or takes it offline, slows its CPU, or turns its cache off. The emulation ends when you take the tab over, when the agent hands it to you, and when the tab closes. CPU throttling slows the tab's whole renderer process, which other tabs may share. `browser.route({ url })` blocks, answers, or delays the tab's requests to `url`, to test how a page handles an error or a slow API. A request that the profile's [filter lists](#filter-lists) block stays blocked whatever a route says. Routes stay when you take the tab over. They end when the agent or you remove them, when they have answered the number of requests the agent set, or when the tab closes. The toolbar shows a badge while a tab emulates or has routes, and its popover clears them without taking the tab from the agent.
+`browser.network()` lists the requests of a tab's page, its dedicated workers, and its frames from other sites, one row per redirect hop, with status, timing, size, and cache use. A summary names failures, the slowest requests, repeated requests, and the ones that block rendering.
+
+- `browser.request(id, { body: true })` adds the headers, the timing breakdown, the script that started the request, and the response body.
+- `browser.har()` writes the requests as a HAR file.
+- The answers mask tokens, cookies, authorization headers, and sign-in bodies as `<redacted, N chars>`. When the task needs a secret itself, the agent passes `reveal` with its reason, and the browser panel asks you to approve, as for [an action](#approve-an-action).
+- The agent never sees requests made while you held the tab.
+
+### Emulation and routes
+
+The agent can simulate slow or failing services on a browser tab.
+
+| Call | Effect | When it ends |
+| --- | --- | --- |
+| `browser.emulate()` | Slow the network or CPU, go offline, or disable caching. CPU throttling can affect other tabs too. | You take over, the agent hands you the tab, or the tab closes. |
+| `browser.route({ url })` | Block, answer, or delay requests to `url`. [Filter lists](#filter-lists) still block matching requests. | You or the agent remove the route, it answers the specified number of requests, or the tab closes. Routes survive takeover. |
+
+Open the toolbar badge to clear emulation or routes without taking control.
+
+### Captures
 
 `browser.measure({ reload: true })` records a reload and returns web vitals, the work the load cost, and its requests. For longer work, the agent starts a capture with `capture_start` and stops it with `capture_stop`:
 
@@ -179,41 +488,62 @@ The agent can debug its tabs the way you would in Chrome's DevTools. Answers com
 | `heap_sampling` | Allocations | The functions that allocated the most memory still alive |
 | `coverage` | JavaScript and CSS use | Used and unused bytes per script and stylesheet |
 
-A `cpu` capture also profiles the tab's dedicated workers and frames from other sites, while `heap_sampling` and `coverage` record the page alone. Service workers and shared workers, which every tab of a site can share, stay out of the tab's requests and captures.
+- A `cpu` capture also profiles the tab's dedicated workers and frames from other sites. `heap_sampling` and `coverage` record the page alone.
+- Service workers and shared workers, which every tab of a site can share, stay out of the tab's requests and captures.
+- `browser.heap_snapshot()` takes a heap snapshot, and `heap_diff` compares two, including DOM nodes that no document holds. The page freezes while the browser takes a snapshot.
+- `browser.inspect(capture, query)` reads more of a capture, such as the callers of a function, what one long task did, or what keeps an object alive.
+- Summaries name functions, constructors, and properties, and never quote text from the page. The files themselves hold everything the browser recorded, page text and memory included.
 
-`browser.heap_snapshot()` takes a heap snapshot, and `heap_diff` compares two, including DOM nodes that no document holds. The page freezes while the browser takes a snapshot. `browser.inspect(capture, query)` reads more of a capture, such as the callers of a function, what one long task did, or what keeps an object alive. Summaries name functions, constructors, and properties, and never quote text from the page. The files themselves hold everything the browser recorded, page text and memory included.
+Trace limits apply across projects:
 
-Chromium traces a whole browser at once. A profile records one trace at a time and refuses a second one, from any project, and one while you record in the DevTools **Performance** panel. A trace file can hold the work of the profile's other tabs, tabs you hold included, but never of another profile, and `browser.save()` copies it whole.
+- Each profile allows one trace at a time, including recordings in the DevTools `Performance` panel.
+- A trace can include other tabs in the same profile, even those you control. `browser.save()` copies the entire trace.
 
-The browser keeps captures outside the project, readable only by you, up to 2 GiB per browser. It deletes each one a day after it started, and all of them when it restarts. Taking a tab over cancels its captures. `browser.save(capture, path)` copies one into the project, as for a download. **Captures** in the browser toolbar lists the project's captures with a download button, and **Open in DevTools** shows a trace in the DevTools panel.
+The browser keeps captures outside the project, readable only by you, up to 2 GiB per browser.
+
+- The browser deletes each capture a day after it started, and all of them when the browser restarts.
+- Taking a tab over cancels its captures.
+- `browser.save(capture, path)` copies a capture into the project, as for a download.
+- `Captures` in the browser toolbar lists the project's captures with a download button, and `Open in DevTools` shows a trace in the DevTools panel.
 
 ## Filter lists
 
-Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine. The server downloads lists through the [network proxy](/docs/cli/#network-proxies) and refreshes them every 24 hours. A local list applies again once its file changes. Filters block what a page loads and hide the elements a list names, but never the page a tab navigates to. They apply to every tab of the profile, incognito ones too. Renders, such as `render.screenshot` and pages that `webfetch` renders, run outside them.
+Filter lists block ads and trackers in Adblock Plus syntax. An entry is `easylist`, `easyprivacy`, the `http` or `https` URL of a list, or the absolute path of a list on the server's machine.
 
-The shield next to the address bar counts the requests blocked on the page. Click it to list the latest 100, newest first. Each entry shows the address, the resource type, and the rule that blocked it, plus a copy button for the address. The entry also names the rule's list when the profile has one list, or when the filter engine kept the rule apart from others. The list clears when the tab loads another page.
+- Remote lists refresh automatically through the [network proxy](/docs/cli/#network-proxies). Local lists update when their files change.
+- Filters block page resources and hide matching elements. They never block navigation itself.
+- Filters cover all profile tabs, including incognito tabs. They exclude `render.screenshot` and pages rendered by `webfetch`.
 
-A project's own profile uses `[browser] filter_lists` from the global `caudra.toml`, which is EasyList and EasyPrivacy unless you set it. `filter_lists = []` blocks nothing. A named profile starts with that list and keeps its own afterwards. Change it in the **Browser profile** picker or from a terminal:
+The shield beside the address counts blocked requests. Click it for the latest 100, newest first. Each row shows the address, a copy button, resource type, blocking rule, and source list when known. Navigation clears the list.
+
+| Profile | Filter settings |
+| --- | --- |
+| Project default | Global `[browser] filter_lists` in `caudra.toml`, initially EasyList and EasyPrivacy. `filter_lists = []` disables blocking. |
+| Named | Starts with the global lists. Change its own lists in `Browser profile` or with the CLI. |
 
 ```sh
 caudra browser profile filters work --add easyprivacy --remove easylist
 ```
 
-Changes apply to the next request. A hub held to the roots of [link limits](/docs/serve/nodes/#link-limits) takes only presets and URLs, because a list file can be any file on its machine.
+Changes apply to the next request. A hub restricted to roots by [link limits](/docs/serve/nodes/#link-limits) accepts only presets and URLs.
 
 ## Extensions
 
-A profile can load unpacked Manifest V3 extensions, each a directory on the server's machine that holds `manifest.json`. An extension can read and change every page that its profile opens, logged-in sites included, so load only extensions whose code you trust. Extensions never run in incognito tabs.
+A profile can load unpacked Manifest V3 extensions from directories containing `manifest.json` on the server. Load only trusted extensions. They can read and change logged-in pages, but never run in incognito tabs.
 
-A project's own profile loads `[browser] extensions` from the global `caudra.toml`, and a project `caudra.toml` cannot set `[browser]`. A named profile starts with that list and keeps its own afterwards. Change it in the **Browser profile** picker or from a terminal:
+- Project profiles use `[browser] extensions` in the global `caudra.toml`.
+- Named profiles inherit the initial list. Edit their lists in `Browser profile` or with the CLI:
 
 ```sh
 caudra browser profile extensions work --add ~/src/my-extension/dist
 ```
 
-A change restarts the profile's browser and reopens its tabs. A directory that no longer holds a usable manifest stays in the list with its error, and the browser starts without it.
-
-Extensions need a full Chrome or Chromium build. `chrome-headless-shell` runs none. On Linux and macOS, the server loads each extension over its private DevTools pipe at every launch. On Windows, it passes `--load-extension`, which branded Chrome, Edge, and Brave ignore, so use Chromium or Chrome for Testing there. A path with a comma cannot load on Windows. Windows and macOS loading is untested. A hub held to the roots of link limits loads no extensions.
+- A change restarts the profile's browser and reopens its tabs.
+- A directory that no longer holds a usable manifest stays in the list with its error, and the browser starts without it.
+- Extensions need a full Chrome or Chromium build. `chrome-headless-shell` runs none.
+- On Windows, branded Chrome, Edge, and Brave ignore extensions that Caudra loads, so use Chromium or Chrome for Testing there. A path with a comma cannot load on Windows.
+- Loading on Windows and macOS is untested.
+- A hub held to the roots of link limits loads no extensions.
 
 ## Import cookies
 
@@ -223,35 +553,55 @@ To reuse a login from another browser, import its cookies into a profile while a
 caudra browser profile cookies import work --from ~/.config/google-chrome/Default --domain github.com
 ```
 
-`--from` takes a Chrome, Chromium, Edge, or Brave profile directory or its `Cookies` file, a Netscape `cookies.txt`, or a JSON export. Caudra reads a copy and never changes the source. Each `--domain` includes its subdomains, and only those domains import. The command shows how many cookies each domain has and asks before it imports each one, unless you pass `--yes`. A cookie counts toward the most specific domain you named, so if you name `example.com` and `app.example.com` and decline `app.example.com`, its cookies stay out. Without a profile name, the cookies go to the profile of the project in the current directory, or in `--project`. **Import cookies** in the **Browser profile** picker does the same from the web UI, where you pick the domains to import and the path is on the server's machine.
+`--from` takes a Chrome, Chromium, Edge, or Brave profile directory or its `Cookies` file, a Netscape `cookies.txt`, or a JSON export. Caudra reads a copy and never changes the source.
 
-Chrome encrypts cookie values. On Linux, Caudra decrypts `v10` values with Chrome's fixed key and `v11` values with the key in the Secret Service. On macOS, it asks the Keychain for the browser's key, and macOS may ask you to allow that. The preview and the import each read the source, so macOS may ask twice. On Windows, it decrypts `v10` values with the key that Windows keeps for your account in the browser's `Local State` file. Chrome 127 and later encrypt cookies as app-bound `v20` values, which only the browser's elevated service can read. Caudra skips and counts those, so export them from the browser as `cookies.txt` or JSON and import that file. Close the browser first, because on Windows a running browser keeps its `Cookies` file locked. Expired cookies and values that cannot be decrypted are skipped and counted. A partitioned cookie keeps its partition. The copy Caudra reads is readable only by you, and the source must be a regular file or a link to one. Caudra never logs or reports a cookie value.
+- Each `--domain` includes its subdomains, and only those domains import.
+- The command shows how many cookies each domain has and asks before it imports each one, unless you pass `--yes`.
+- A cookie counts toward the most specific domain you named. If you name `example.com` and `app.example.com` and decline `app.example.com`, its cookies stay out.
+- Without a profile name, the cookies go to the profile of the project in the current directory, or in `--project`.
+- `Import cookies` in the `Browser profile` picker does the same from the web UI, where you pick the domains to import and the path is on the server's machine.
 
 Imported cookies are live sessions. Every project that uses the profile, and the agent in it, acts as you on those sites.
 
+### Encrypted cookies
+
+Caudra can import encrypted Chrome cookies when it has access to the browser's key.
+
+| Platform | Requirements |
+| --- | --- |
+| Linux | Some cookies require access to the Secret Service. Others need no key from you. |
+| macOS | Allow Keychain access if prompted. You may see separate prompts for preview and import. |
+| Windows | Use your Windows account and close the browser to unlock `Cookies`. For app-bound cookies in Chrome 127 and later, export `cookies.txt` or JSON and import that file instead. |
+
+- Expired cookies and values that cannot be decrypted are skipped and counted.
+- A partitioned cookie keeps its partition.
+- The source must be a regular file or a link to one. The copy Caudra reads is readable only by you.
+- Caudra never logs or reports a cookie value.
+
 ## Browser limits
+
+The built-in browser has these limits:
 
 - Agent navigation opens any `http` or `https` URL, private and loopback addresses included. The `[web]` private-network settings apply only to [pages that `webfetch` renders](/docs/web-search/#pages-that-need-javascript).
 - `observe` lists frames from other sites in `left_out.frames` and does not reach into them.
 - A guard covers an element's value and nearby text, so on a page that updates often, `perform` may refuse as stale and ask for a fresh observation.
-- Chromium does not slow the timers of hidden tabs, so a page in a tab nobody watches uses as much CPU as a shown one.
-- Waiting runs, the reason a tab waits, and the session that waits for a tab live in memory and do not survive a restart.
+- Hidden tabs can use as much CPU as visible tabs.
+- Restarting the server ends all waits for tabs and clears their reasons and [waiting runs](#resume-a-run).
+- The built-in browser is untested on Windows.
 
 ## DOM view
 
-The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. Browser tabs open in the DOM view, and the screencast is always available.
+Browser tabs open in `DOM view`, an interactive copy of the page. Under `View` in the browser menu, choose `Screencast` for video or `DOM view` to switch back. Caudra remembers the choice on this device.
 
-Choose **Screencast** under **View** in the browser menu to show tabs as video instead. **DOM view** switches back, and the page remembers the choice on this device. When the DOM view cannot show a tab, a notice says why, and that tab shows the screencast until you choose **DOM view** again.
+- Clicks, typing, scrolling, and touch reach the original page. Scrolling moves the copy immediately.
+- Date, color, and select controls use your browser's pickers.
+- On a phone, tap a text field for the keyboard. Paste and IME composition work too.
+- Page scripts never run in the copy. Images, fonts, and stylesheets load with the tab's cookies.
 
-The DOM view has these limits:
-
-- Page scripts do not run in the copy. A menu that JavaScript opens on hover appears after a round trip to the browser.
-- Canvas, WebGL, and embedded frames show as images that refresh 5 times a second. Clicks on them still reach the page.
-- The first view of a page and each navigation take about half a second longer than in the screencast on a LAN.
-- A page whose snapshot is larger than 8 MiB, a page that sends no snapshot within 5 seconds, and a document that is not HTML, such as a PDF, show in the screencast instead.
-- A resource larger than 32 MiB does not load in the copy.
-- A closed shadow root that a page created before the DOM view opened shows after the next reload. A closed declarative shadow root, `<template shadowrootmode="closed">`, never shows.
-
-Scrolling the copy moves it at once, and the viewer then sends the new position to the page. Date, color, and select controls open your browser's own pickers, and the chosen value goes to the page. On a phone, tap a text field in the copy to open the keyboard. Typing, paste, and IME composition reach the page.
-
-The frame and its resources are under `/f/<node>/` and need no device token. The frame URL holds a ticket that works once, within 30 seconds. Each resource URL holds the viewer's capability and the number of a URL that the copy uses. The capability is a random 128-bit ID that stops working when the viewer closes.
+| DOM view limit | What you see |
+| --- | --- |
+| Navigation and scripted hover menus | Pages and menus can appear later than in the screencast. |
+| Canvas, WebGL, and embedded frames | Periodically updated images that still accept clicks. |
+| Non-HTML documents such as PDFs, or a page copy over 8 MiB or unavailable within 5 seconds | A notice explains the switch to `Screencast`. The tab stays there until you choose `DOM view` again. |
+| Resources over 32 MiB | Missing from the copy. |
+| Closed shadow roots created before you opened the view | Visible after reload. Closed declarative roots (`<template shadowrootmode="closed">`) never appear. |

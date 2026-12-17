@@ -8,7 +8,7 @@ pub fn generate() -> String {
         "{}{}",
         page_header(
             "Lua API",
-            "The plugin surface, mirrored from Neovim (experimental)."
+            "Caudra's experimental Lua plugin API mirrors Neovim's API."
         ),
         with_lua_notice(&docs_render::site_page())
     )

@@ -1,9 +1,14 @@
 ---
 title: "Lua API"
-description: "The plugin surface, mirrored from Neovim (experimental)."
+description: "Caudra's experimental Lua plugin API mirrors Neovim's API."
 ---
 
-Lua plugins are experimental and off by default. Turn them on with `lua_plugins = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. `--no-plugins` turns Lua off again for one run. See [Experimental features](/docs/configuration/#experimental-features).
+[Experimental Lua plugins](/docs/configuration/#experimental-features) are off by default.
+
+1. Set `lua_plugins = true` under `[experimental]` in the global `caudra.toml`.
+2. Restart Caudra.
+
+`--no-plugins` disables Lua for one run.
 
 Caudra plugins are plain Lua files. Everything a plugin can touch lives under
 one global table: `caudra`. This reference documents every module, function,

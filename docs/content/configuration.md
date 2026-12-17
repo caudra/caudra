@@ -3,16 +3,16 @@ title: "Configuration"
 description: "caudra.toml settings, experimental features, separate profile files, and directory layout."
 ---
 
-Settings go in `caudra.toml`. It has two places, and both are optional:
+Caudra reads two optional settings files, with project values overriding global ones field by field.
 
-- **Global**: `~/.config/caudra/caudra.toml`
-- **Project**: `.caudra/caudra.toml` (relative to your working directory)
+- `~/.config/caudra/caudra.toml` applies globally. Some settings allow only this scope.
+- `.caudra/caudra.toml` applies to the project in your working directory.
 
-When both exist, project settings override global ones field by field. A few settings are global-only, and their descriptions say so. Caudra notices when either file changes while it runs, see [Hot reload](#hot-reload). `/reload` reads both files again, except for the [experimental Lua setting](#experimental-features), which applies at startup.
+[Hot reload](#hot-reload) detects edits to either file. `/reload` rereads both except for the [experimental Lua setting](#experimental-features), which requires a restart.
 
-In the terminal UI, `/settings` edits most tables of the global `caudra.toml` for you and keeps your comments. Each key shows its description, its allowed values and default, and when an edit applies. Its `[?]` opens the key's section of this page, and `/` filters every tab by key or table name. The web UI's [node settings](/docs/serve/node-settings/#node-settings) edit the same file, and a save from either refuses to overwrite a change the other made after it read the file.
+The terminal's `/settings` edits most global tables and preserves comments. Each key shows its description, allowed values, default, and when changes apply. `[?]` opens the key's reference and `/` filters all tabs by key or table. The web UI's [node settings](/docs/serve/node-settings/#node-settings) edit the same file, and neither editor overwrites changes made since it opened the file.
 
-Settings apply in this order, and each layer overrides the ones before it:
+Later settings override earlier ones in this order:
 
 1. Built-in defaults
 2. Global `caudra.toml`
@@ -23,7 +23,9 @@ Settings apply in this order, and each layer overrides the ones before it:
 
 ## Config files
 
-`caudra.toml` holds the settings that only you write. A file stays separate from it when Caudra also writes the file, when the file decides where credentials or processes go, or when it has its own rules for trust, errors, or privacy.
+`caudra.toml` holds your settings.
+
+Separate files cover settings Caudra writes, destinations for credentials or processes, and settings with distinct trust, error, or privacy rules.
 
 | File | Scope | Holds | Kept separate because | Reference |
 |------|-------|-------|-----------------------|-----------|
@@ -35,9 +37,11 @@ Settings apply in this order, and each layer overrides the ones before it:
 | [`.env`](/docs/configuration/#environment-variables) | global, project | environment variables, such as API keys, for any the environment does not set | It holds secrets | - |
 | [`commands/`](/docs/commands/#custom-commands) | global, project | custom slash commands, one Markdown file each | Each command is a file of its own | - |
 
-`caudra config files` lists where each file lives on your machine and whether it is there. `caudra config example FILE` prints the reference of a TOML file, such as `caudra config example mcp`. See [`caudra config`](/docs/cli/subcommands/#caudra-config).
+[`caudra config files`](/docs/cli/subcommands/#caudra-config) lists paths and which files exist. `caudra config example FILE` prints a TOML reference, for example `caudra config example mcp`.
 
 ## Example
+
+All `caudra.toml` fields are optional, including the initial `version = 14`.
 
 ```toml
 [ui]
@@ -67,15 +71,17 @@ timeout_secs = 180
 max_file_size_mb = 4
 ```
 
-All fields are optional. A file starts with `version = 14`, and Caudra upgrades one without it, see [Config file versions](#config-file-versions). Typos in field names and values of the wrong type cause an error right away, with the file and line.
+Caudra [upgrades files without a version](#config-file-versions). Unknown fields and wrong types cause an immediate error with the file and line. [Reference configs](/docs/reference-configs/#caudra-toml) and [`caudra config example`](/docs/cli/subcommands/#caudra-config) list every setting with its type, default, and description.
 
-For every setting in one file, with its type, default, and description, see [Reference configs](/docs/reference-configs/#caudra-toml) or run [`caudra config example`](/docs/cli/subcommands/#caudra-config).
+Model filters apply to selectors, CLI and API model changes, delegation, and `caudra models`.
 
-`provider.allowed_models` is a list of glob patterns for qualified `provider/model-id` specs. `*` also matches `/`, so `opencode/*` includes nested model IDs. When the list is empty or omitted, every model is allowed. `provider.excluded_models` removes matching models after that, so exclusions always win. A project list replaces the matching global list. Omit it to inherit, or use `[]` to clear it. The policy applies to selectors, CLI and API model changes, delegation, and `caudra models`.
+- `provider.allowed_models` matches `provider/model-id` glob patterns. `*` matches `/`, so `opencode/*` includes nested IDs. An omitted or empty list allows all models by default.
+- `provider.excluded_models` removes matches even if the allowed list includes them.
+- Each project list replaces its global counterpart. Omit a list to inherit it or use `[]` to clear it.
 
 ## Environment variables
 
-A string value in a global config file can read an environment variable. Write `{env:NAME}` where the value goes, and Caudra puts the value of `NAME` there when it reads the file. This keeps a secret or a machine-specific value out of the file:
+`{env:NAME}` reads an environment variable when Caudra loads a global config string, keeping secrets and machine-specific values out of the file.
 
 ```toml
 [telemetry]
@@ -83,39 +89,48 @@ endpoint = "https://{env:OTEL_HOST}"
 headers = { authorization = "Bearer {env:OTEL_TOKEN}" }
 ```
 
-- It works in the global `caudra.toml`, `permissions.toml`, `mcp.toml`, and `providers.toml`.
-- A reference can be the whole value or part of it, and one value can hold several. Only string values expand, so keys, numbers, and booleans cannot come from the environment.
-- Caudra looks in the process environment first, then in the global `.env`. A project `.env` never supplies a value.
-- An unset variable is an error that names the file, the line, and the variable. At startup, a bad `caudra.toml` stops startup and a bad `providers.toml` exits. A bad `permissions.toml` fails closed and denies every tool call. A bad `mcp.toml` loads none of its servers, and `/mcp` shows the error. An edit that breaks a file while Caudra runs follows the [hot reload](#hot-reload) rules instead.
-- A project file under `.caudra/` cannot hold a reference, and Caudra refuses to load it. A project MCP server on a public HTTPS URL connects without review, so a reference there could send your secret to a server the repository chose.
-- `${env:NAME}`, the PowerShell form, stays as written, so shell commands and permission patterns can use it.
-- When Caudra writes a file, such as `/mcp` turning a server off or `caudra auth login` adding a provider, the reference stays in the file rather than its value.
+- Global `caudra.toml`, `permissions.toml`, `mcp.toml`, and `providers.toml` accept references. A string can contain one or more references. Keys, numbers, and booleans stay literal.
+- Caudra checks the process environment, then the global `.env`. Project `.env` values never apply.
+- Caudra rejects references in project `.caudra/` files. Otherwise a repository could send secrets to a public HTTPS MCP server that connects without review.
+- PowerShell's `${env:NAME}` stays literal in commands and permission patterns. Saves through `/mcp` or `caudra auth login` preserve references.
+
+An unset variable produces an error with the file, line, and variable. Running sessions follow [hot reload](#hot-reload) rules.
+
+| File | Startup result |
+| --- | --- |
+| `caudra.toml`, `providers.toml` | Caudra exits. |
+| `permissions.toml` | Caudra denies every tool call. |
+| `mcp.toml` | No server from the file starts. `/mcp` shows the error. |
 
 ## Values from files
 
-A string value in a global config file can also hold the contents of a file. Write `{file:PATH}` where the value goes, and Caudra puts the file's text there, with spaces and line breaks trimmed from both ends. This suits a secret that a password manager or a deployment tool keeps in a file:
+`{file:PATH}` inserts a file's text into a global config string and trims spaces and line breaks at both ends.
+
+For example, a password manager or deployment tool can supply a token file:
 
 ```toml
 [telemetry]
 headers = { authorization = "Bearer {file:~/.secrets/otel-token}" }
 ```
 
-- The same files accept it, and the rules for [environment variables](#environment-variables) apply to it too. Only string values expand, a project file under `.caudra/` cannot hold one, `${file:PATH}` stays as written, and Caudra writes the reference back rather than the contents.
-- A relative path starts at the directory of the config file that holds it. `~` followed by `/` stands for your home directory, and so does `~\` on Windows.
-- Caudra removes `.` and `..` from the path as written before it reads the file. After a symlinked directory, `..` goes back to the directory that holds the link, as on Windows, rather than to the parent of its target. A symlinked file is followed.
-- A path can hold `{env:NAME}`, such as `{file:{env:CREDENTIALS_DIRECTORY}/otel-token}`. Caudra uses the variable's value as written, so a `~` in it is a plain name.
-- On Windows, write a path with backslashes in a single-quoted TOML string, such as `'{file:C:\Users\me\otel-token}'`, or use forward slashes. A double-quoted string needs every backslash doubled. A path such as `\secrets\otel-token` starts at the root of the config file's drive, and UNC paths such as `\\server\share\otel-token` work.
-- The file must be a regular file in UTF-8, at most 1 MiB. A path cannot contain `}`, or start or end with a space.
-- A missing or unreadable file is an error that names the config file, the line, and the path Caudra tried, never the contents. The config file then fails to load, with the same effect as an unset variable.
-- Caudra does not watch the file. It reads it again when it reloads the config file that names it, such as after you edit that file or run `/reload`.
+The [environment variable rules](#environment-variables) apply to the same global files. Only strings expand. Project files reject references, `${file:PATH}` stays literal, and saves preserve the reference.
+
+- Use a regular UTF-8 file up to 1 MiB. Paths cannot contain `}` or begin or end with a space.
+- Relative paths start beside the config file. `~/` means home, as does `~\` on Windows.
+- Caudra resolves `.` and `..` before following symlinks. After a directory link, `..` returns to the link's directory. File links work too.
+- Paths accept variables, as in `{file:{env:CREDENTIALS_DIRECTORY}/otel-token}`. A `~` in the variable stays literal.
+- On Windows, use forward slashes or single quotes as in `'{file:C:\Users\me\otel-token}'`. Double each backslash inside double quotes. `\secrets\otel-token` starts at the config drive's root. UNC paths such as `\\server\share\otel-token` work.
+- Missing or unreadable files prevent loading just like unset variables. The error names the config file, line, and attempted path without revealing contents.
+- Changes to the referenced file take effect only when the config reloads, for example after a config edit or `/reload`.
 
 ## Hot reload
 
-While the terminal UI runs, Caudra watches its config files, skill and command directories, and [system prompt profiles](/docs/system-prompts/). It applies an edit shortly after you save it. One line in the footer then says what reloaded, what still needs `/reload` or a restart, and which file failed to load. For `caudra.toml` it names the tables whose values changed. It names files and keys and never shows a value from them. A save that changed nothing says nothing, and so do Caudra's own writes, such as turning a server off in `/mcp`.
+The terminal UI applies edits to config files, skills, commands, and [system prompt profiles](/docs/system-prompts/) shortly after you save them.
 
-`caudra serve`, `caudra node`, `caudra acp`, and headless runs watch only skills, system prompt profiles, and custom commands. They watch your personal directories, such as `~/.config/caudra/skills/`, and the copies a [hub library](/docs/skills/#hub-library) gave the machine, which the terminal UI watches too. An edit there applies as the table below says, and an ACP client gets a new `available_commands_update`. These processes read other config files once, at startup, except for changes made from the web UI's [node pages](/docs/serve/nodes/#manage-a-node).
-
-A tab that works in another directory, such as one a linked hub opened, has its own project files watched too. An edit to that directory's `permissions.toml`, `mcp.toml`, or command directories applies to the tabs there and leaves the others alone. Its `caudra.toml` does not apply to those tabs: settings come from the global file and the project the TUI runs in.
+- The footer reports reloads, failures, pending restarts, and changes that need `/reload`. It names files, keys, and changed `caudra.toml` tables without showing values. Unchanged saves and Caudra's own edits, such as `/mcp` switches, produce no notice.
+- Tabs in another directory, including tabs a hub opens, follow that directory's `permissions.toml`, `mcp.toml`, and commands independently. All tabs use global settings and the terminal UI's project `caudra.toml`.
+- The terminal UI, `caudra serve`, `caudra node`, `caudra acp`, and headless runs watch personal skills, profiles, and custom commands, including `~/.config/caudra/skills/` and [hub library](/docs/skills/#hub-library) copies. ACP clients receive `available_commands_update`.
+- Outside the terminal UI, other config files apply at startup except for edits from [node pages](/docs/serve/nodes/#manage-a-node).
 
 | What changed | When it applies |
 |--------------|-----------------|
@@ -134,15 +149,19 @@ A tab that works in another directory, such as one a linked hub opened, has its 
 
 ### The prompt cache
 
-Every request starts with the tool definitions, then the system prompt, then the conversation. Providers cache that prefix, so a turn pays full price only for what is new since the previous request. A change to the tool definitions or the system prompt breaks the match at that point, and the provider reads the whole conversation again at full price. With Claude, a cached token costs a tenth of a fresh one and writing the cache costs a quarter more than a fresh one, so the prompt of that request costs about twelve times what a hit would. `/usage` shows it as a drop in the [cache hit rate](/docs/token-economy/#cache-hit-rate).
+Providers cache tool definitions, the system prompt, and the conversation in that order.
 
-So Caudra fixes the tool definitions and the system prompt when a conversation sends its first request, and keeps both byte for byte until it rebuilds them. What Caudra enforces follows your edits at once, whatever the model was told. Permissions, MCP servers, and which tools can run follow the files. The model learns of a change from a [reminder](#what-the-model-is-told) appended to the conversation, which costs only its own tokens.
+Normally you pay full price only for new input. Changing the definitions or prompt costs a full read of the conversation. Claude charges 10% of the fresh token rate for cache reads and 125% for writes, so that prompt costs about 12 times a cache hit. `/usage` shows a lower [cache hit rate](/docs/token-economy/#cache-hit-rate).
+
+Caudra keeps the first request's definitions and system prompt until a rebuild. Current permissions, MCP settings, and tool restrictions still apply. The model learns about edits through a [reminder](#what-the-model-is-told) that costs only its own tokens.
 
 ### When Caudra rebuilds
 
-A rebuild takes the configuration as it is at that moment. With nothing pending, that gives the same bytes, and the cache holds. With something pending, that one request reads the whole conversation at full price, however many edits are pending. Edits to [instruction files](/docs/context/#instruction-files) and notes that other sessions add to [memory](/docs/memory/#when-the-view-changes) count as pending too.
+A rebuild updates tool definitions and the system prompt to match the current configuration.
 
-Caudra rebuilds at these moments, where the request changes or the cache is gone anyway:
+Without pending changes, the cache remains valid. Any number of pending edits costs one full read, including [instruction file](/docs/context/#instruction-files) edits and [memory notes](/docs/memory/#when-the-view-changes) from other sessions.
+
+These events already change the request or lose the cache:
 
 | Moment | Why then |
 |--------|----------|
@@ -153,42 +172,58 @@ Caudra rebuilds at these moments, where the request changes or the cache is gone
 | Switching mode | The first switch to plan adds the `plan` tool. Later switches rebuild the same definitions, so the cache holds unless an edit is pending. |
 | The cache expires | Claude keeps a cache for five minutes after the last request that used it. Caudra counts from the end of the turn, so it rebuilds a little late rather than too early. Other APIs give no fixed lifetime, so Caudra never rebuilds on a timer for them. Nor does it while the conversation holds Claude thinking, which is signed over the system prompt, so a rebuild would make Claude drop it. |
 
-It also rebuilds at moments you choose, where the cached conversation can still be warm:
+You can also trigger a rebuild while the conversation is cached.
 
-- a [conversation revert](/docs/sessions/revert/#conversation-revert), which moves the conversation back to an earlier message
-- `/cd`, which loads the instruction files and memory of the new directory
-- `/reload`, which applies everything at once
+- [Revert the conversation](/docs/sessions/revert/#conversation-revert) to an earlier message.
+- Use `/cd` to load the new directory's instructions and memory.
+- Run `/reload` to apply all pending changes.
 
-MCP servers never change the definitions. The `code` tool is always there, and the servers and their tools reach the model in a [`# MCP servers` reminder](/docs/mcp/#code-mode) instead. A server that connects, fails, or changes its tools changes only that reminder.
+MCP connections, failures, and tool changes update only the [`# MCP servers` reminder](/docs/mcp/#code-mode). The `code` tool stays available.
 
-To keep the cache through a long task, save your edits and let the next rebuild take them in. When the model needs a change right away, such as a tool you turned back on, run `/reload` and pay for one full read.
+To preserve the cache during a long task, save edits and wait for the next rebuild. To use a reenabled tool immediately, run `/reload`.
 
 ### What the model is told
 
-Until the next rebuild, a `# Configuration changed` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) tells the model how the configuration differs from what it was given. It arrives with your next message and lists:
+With your next message, the model gets a [`# Configuration changed` reminder](/docs/context/#what-caudra-writes-on-your-behalf) covering all changes since the last rebuild.
 
-- tools that are gone. A call to one fails.
-- tools that are new, with the first sentence of their description. They become callable at the next rebuild.
-- tools whose definition changed, such as the `skill` tool when a skill appears. A call follows the current definition.
-- the system prompt, as a diff that the model applies to what it reads.
+| Change | Effect |
+| --- | --- |
+| Removed tool | Calls fail. |
+| New tool | The model sees the first sentence of its description and can call it after the next rebuild. |
+| Changed definition, such as `skill` after adding a skill | Calls use the current definition. |
+| System prompt | The model applies a diff to the original text. |
 
-Each reminder states the whole difference, so the newest one replaces the others. When the configuration matches what the model was given again, because you put a file back or a rebuild took the change in, a short reminder tells the model to disregard the earlier notice. Instruction files and memory have reminders of their own, `# Instructions changed` and `# Memory updated`, which follow the same rules.
+Each reminder replaces earlier ones. After a rebuild or a return to the original settings, a short reminder cancels the previous notice. `# Instructions changed` and `# Memory updated` follow the same rules for instruction files and memory.
 
 ### When a file breaks
 
-An edit that fails to load keeps the last valid version in force, and the footer names the file and the error. A red chip such as `[caudra.toml invalid]` stays in the status bar until the file loads again. Click it to see the error and what Caudra does meanwhile. A system prompt profile that fails to load shows as `[system prompts invalid]`, and a session that uses it keeps the version it loaded. `permissions.toml` is the exception. Caudra denies every tool call until the file loads again, so a broken edit never leaves an older, looser policy in force.
+If a reload fails, Caudra keeps the last valid settings except for `permissions.toml`.
+
+- The footer names the file and error. Click the red status item, such as `[caudra.toml invalid]`, for the error and its effects. It stays until the file loads.
+- `[system prompts invalid]` means sessions keep their loaded profiles.
+- An invalid `permissions.toml` blocks all tool calls until it loads again.
 
 ### Project files that grant access
 
-The agent and the repository can both write `.caudra/`, so a project change that grants access waits for you. An edit to the project rules in `permissions.toml` invalidates [project trust](/docs/permissions/rules/#toml-policy), and its allows stay off until you review them in `/permissions`. A [project MCP server that needs review](/docs/mcp/#project-server-trust) waits in `/mcp` until you approve the changed definition. A changed [project `init.lua`](/docs/plugins/#project-trust) does not run until you trust it again with `/init-lua trust`. No dialog opens by itself while you work. A `[review permissions]`, `[review MCP]`, or `[review init.lua]` chip in the status bar opens the review when you are ready. For `init.lua`, it says which files to read and how to trust them. A change that only removes access applies at once.
+Changes under `.caudra/` that grant access need review because both the agent and the repository can edit those files.
+
+| Status bar | Review |
+| --- | --- |
+| `[review permissions]` | Changed rules in `permissions.toml` invalidate [project trust](/docs/permissions/rules/#toml-policy). Allow rules stay off until review in `/permissions`. |
+| `[review MCP]` | Approve the changed [project server](/docs/mcp/#project-server-trust) in `/mcp` if it requires review. |
+| `[review init.lua]` | Read the files the notice names. A [changed project script](/docs/plugins/#project-trust) waits for `/init-lua trust` before it runs. |
+
+Select the status item to open the review. No dialog opens automatically. Changes that only remove access apply immediately.
 
 ### Examples
 
-Each one starts in the middle of a session, with the cache warm.
+These edits start with a cached conversation in an open session.
 
 #### Add an MCP server
 
-You add the `analytics` server of the [HTTP example](/docs/mcp/#http) to `~/.config/caudra/mcp.toml` while a `github` server runs. The footer shows `Reloaded mcp.toml`, and the server starts at once. The tool definitions stay as they were, so the next request reads the conversation from the cache. With your next message the model gets the server list again, now with `analytics` in it:
+Adding [`analytics`](/docs/mcp/#http) to `~/.config/caudra/mcp.toml` starts it alongside `github` at once.
+
+The footer shows `Reloaded mcp.toml`. The next request reuses the cached conversation and includes the updated server list with your message:
 
 ```text
 <system-reminder>
@@ -207,26 +242,32 @@ The model can call the new tool through `code` at once.
 
 #### Turn off an MCP server
 
-You turn a server off in `/mcp`. Caudra writes `mcp.toml` itself, so the footer stays quiet. The server stops at once, and the next server list leaves it out. The definitions stay as they were, so the cache holds. When it was the last enabled server, a short reminder tells the model to disregard the list.
+Disabling a server in `/mcp` stops it immediately without a footer notice.
+
+Caudra saves `mcp.toml` and keeps the cache. The next list omits the server. If none remain enabled, a reminder tells the model to ignore the old list.
 
 #### Switch to plan mode
 
-You press `Tab` to plan while MCP servers run. Plan mode keeps the `code` tool and refuses each server call it does not allow, so MCP servers do not change the definitions. Only the first switch to plan changes them, by adding the `plan` tool, and that request reads the whole conversation at full price.
+Pressing `Tab` to enter Plan mode keeps `code` available and blocks disallowed MCP calls.
+
+Running MCP servers leave tool definitions unchanged. Only the first switch adds `plan` and costs a full read of the conversation.
 
 #### Disable a tool
 
-You add to `caudra.toml`:
+This `caudra.toml` edit blocks `websearch` and all `analytics` tools from the next turn:
 
 ```toml
 [agent]
 disabled_tools = ["websearch", "analytics.*"]
 ```
 
-The footer shows `Reloaded caudra.toml · [agent] from the next turn`. From the next turn Caudra refuses calls to `websearch` and to every tool of the `analytics` server. The definitions keep them until the next rebuild, and the reminder lists them as gone. The cache holds.
+The footer shows `Reloaded caudra.toml · [agent] from the next turn`. The reminder lists the tools as removed. Their definitions stay cached until the next rebuild.
 
 #### Edit a system prompt profile
 
-You change a line in `~/.config/caudra/system-prompts/review.md` while a session uses the `review` profile. The footer shows `Reloaded system prompts`. The system prompt the model was given stays as it was, and the reminder carries the change as a diff:
+Editing `~/.config/caudra/system-prompts/review.md` while a session uses `review` shows `Reloaded system prompts` in the footer.
+
+The model keeps its original prompt and receives a diff:
 
 ```text
 The system prompt changed. The diff below is authoritative: apply it to what the system prompt says, and follow the result.
@@ -240,29 +281,35 @@ The system prompt changed. The diff below is authoritative: apply it to what the
 + Do not edit files. Report each finding with its file and line.
 ```
 
-Each later edit sends a new reminder with the whole difference so far. After a large rewrite, every small edit that follows repeats the long diff, so run `/reload` once to fold the rewrite into the system prompt.
+Each edit sends the full diff since the last rebuild. After a large rewrite, `/reload` updates the system prompt so later edits send smaller diffs.
 
-`/system-prompt` shows the prompt as the provider received it, so it keeps the old text until the next rebuild. A notice above it says that the profile changed since.
+`/system-prompt` shows the text the provider received until the next rebuild. A notice above it marks the changed profile.
 
 #### Add a skill
 
-You create `~/.config/caudra/skills/git-release/SKILL.md`. The footer shows `Reloaded skills`. The list of skills is part of the `skill` tool's description, so the reminder shows that description as a diff with the new skill in it. The `skill` tool reads the skill directories each time it runs, so the model can load the new skill right away. The cache holds.
+Creating `~/.config/caudra/skills/git-release/SKILL.md` makes the skill available immediately.
+
+The footer shows `Reloaded skills`. The reminder shows the new skill in a diff of the `skill` tool description. The cache remains valid.
 
 #### Edit an instruction file
 
-You add a rule to `AGENTS.md`. The model gets an `# Instructions changed` reminder with the change as a diff, and the system prompt keeps the text it was built with until the next rebuild. The cache holds. See [Instruction files](/docs/context/#instruction-files).
+Adding a rule to [`AGENTS.md`](/docs/context/#instruction-files) sends the model a diff in `# Instructions changed`. The cached system prompt retains the original until the next rebuild.
 
 #### Break the permissions file
 
-A typo in `permissions.toml` leaves the definitions and the system prompt as they were, since neither carries your permission rules. Every tool call is denied until the file loads again, the footer names the error, and a red `[permissions.toml invalid]` chip stays in the status bar. The cache holds.
+A typo in `permissions.toml` blocks every tool call until the file loads again.
+
+The footer gives the error and the status bar shows a red `[permissions.toml invalid]`. Permission rules stay outside the tool definitions and system prompt, so the cache remains valid.
 
 #### Put a file back
 
-You save a change and put the file back before your next message. The model hears of neither. When a turn ran in between, the model got the reminder, and the next turn adds a short one telling it to disregard the earlier notice.
+Restoring the original file before your next message sends no reminder. If a turn ran between saves, the next turn tells the model to disregard the first reminder.
 
 ## Experimental features
 
-Lua plugins are experimental and off by default. To turn them on, add this to the global `caudra.toml` and restart Caudra:
+Lua plugins are experimental and off by default.
+
+To enable them, add this setting to the global `caudra.toml` and restart Caudra:
 
 ```toml
 [experimental]
@@ -273,15 +320,17 @@ lua_plugins = true
 |-----|---------|----------|
 | `lua_plugins` | `false` | Every use of Lua: [plugins](/docs/plugins/), the [Lua API](/docs/lua-api/), global and project `init.lua`, and the `caudra-plugin-dev` skill. `--no-plugins` still turns Lua off for one run. |
 
-Caudra rejects a project `.caudra/caudra.toml` that contains `[experimental]`, even an empty table, so a repository cannot turn on Lua.
-
-Caudra reads `lua_plugins` once at startup. `/reload` and session changes keep the startup value. While Lua is off, Caudra hides `/init-lua`. Typing it shows which setting turns Lua on.
+- Even an empty `[experimental]` invalidates `.caudra/caudra.toml`, so repositories cannot enable Lua.
+- `/reload` and session changes keep the startup value.
+- With Lua off, Caudra hides `/init-lua`. Typing it shows how to enable Lua.
 
 ## Migrating from Lua settings
 
-Earlier releases read settings from `init.lua` through `caudra.setup()`. Caudra now runs `init.lua` only when `lua_plugins` is on. With Lua off, Caudra shows one notice that names each `init.lua` it skipped. It does not read, run, or change those files.
+Settings previously passed to `caudra.setup()` in `init.lua` now belong in the same scope's `caudra.toml`.
 
-To migrate, move the table you passed to `caudra.setup()` into the `caudra.toml` of the same scope. Keys and values stay the same. Top-level values come first, and each nested table becomes a TOML table:
+Without `lua_plugins`, one notice lists skipped scripts. Caudra leaves them unread and unchanged.
+
+Keep the keys and values. Put top-level settings first and convert nested tables to TOML tables:
 
 ```lua
 caudra.setup({
@@ -301,13 +350,19 @@ theme = "tokyonight"
 disabled_tools = ["websearch"]
 ```
 
-Lists become arrays, and deeper tables become dotted headers such as `[agent.steering.rules.repetition]`. Quote a key that holds other characters, as in `[agent.steering.models."openai/gpt-5"]`. Leave out any key you set to `nil`.
+- Convert lists to arrays and deeper tables to dotted headers such as `[agent.steering.rules.repetition]`.
+- Quote keys with special characters, as in `[agent.steering.models."openai/gpt-5"]`.
+- Omit keys set to `nil`.
 
-To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `caudra.setup()` values then apply on top of the `caudra.toml` of the same scope, in the order shown [above](#configuration).
+To keep `init.lua`, enable [experimental Lua plugins](#experimental-features). `caudra.setup()` then [overrides](#configuration) settings in the same scope's `caudra.toml`.
 
 ## Full Reference
 
+`caudra.toml` groups settings by table.
+
 ### Top-level
+
+Session defaults go before the first table header.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -317,6 +372,8 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 | `always_thinking` | bool \| string | unset | Start every session with extended thinking (true/"adaptive", "off", an effort level ("minimal" to "max"), or a token budget) |
 
 ### `ui`
+
+`[ui]` controls the terminal display and input.
 
 | Field | Type | Default | Env | Min | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -350,19 +407,24 @@ To keep using `init.lua`, set `lua_plugins = true` under `[experimental]`. Its `
 
 ### `ui.theme`
 
-Name of the color theme to load at startup, overriding the theme you last picked interactively. If unset, Caudra keeps your last selection, which starts out as `caudra-dark`. An unknown name is ignored with a warning.
+`ui.theme` overrides your last `/theme` choice at startup.
+
+Without it, Caudra keeps your selection, initially `caudra-dark`. Unknown names produce a warning and are ignored.
 
 Available themes: `ayu_dark`, `ayu_light`, `ayu_mirage`, `carbonfox`, `catppuccin_frappe`, `catppuccin_latte`, `catppuccin_macchiato`, `catppuccin_mocha`, `caudra-dark`, `caudra-light`, `dark_daltonized`, `dracula`, `everforest_dark`, `fleet_dark`, `github_dark`, `gruvbox`, `gruvbox_light`, `kanagawa`, `kanagawa_ink`, `kanagawa_plum`, `material_darker`, `monokai_pro`, `night_owl`, `nightfox`, `nord`, `onedark`, `rose_pine`, `rose_pine_dawn`, `rose_pine_midnight`, `rose_pine_moon`, `solarized_dark`, `solarized_light`, `tokyonight`, `vscode_dark_plus`, `zenburn`.
 
-You can add your own themes too. Drop a `<name>.toml` file into `themes/` inside your Caudra config directory, for example `~/.config/caudra/themes/`. If it reuses a built-in name, yours wins.
+Custom `themes/<name>.toml` files in your config directory, such as `~/.config/caudra/themes/`, override matching built-in names.
 
-Themes use 24-bit colors, but not every terminal can show them. Caudra checks the environment, terminfo, and the terminal itself, and when truecolor is missing it falls back to the closest of the 256 classic terminal colors. If detection gets it wrong, set `CAUDRA_TRUECOLOR=1` to force truecolor or `CAUDRA_TRUECOLOR=0` to force the fallback.
+Themes use 24-bit color. On a terminal without truecolor, Caudra uses the nearest of 256 colors. If it detects the terminal wrongly, set `CAUDRA_TRUECOLOR=1` for truecolor or `CAUDRA_TRUECOLOR=0` for 256 colors.
 
-Some themes ship as a light and dark pair: `ayu_dark` and `ayu_light`, `catppuccin_mocha` and `catppuccin_latte`, `caudra-dark` and `caudra-light`, `gruvbox` and `gruvbox_light`, `rose_pine` and `rose_pine_dawn`, `solarized_dark` and `solarized_light`. Choosing either half makes Caudra ask the terminal whether it is in light or dark mode and show the half that matches. Caudra changes halves as soon as the terminal reports a new mode, for example when your desktop switches to dark mode. A terminal that cannot report its mode is asked for its background color instead. Themes outside these pairs stay as you left them.
+Selecting either theme in a pair follows the terminal's light or dark mode.
 
-Caudra asks again every ten minutes, and also when the terminal regains focus or changes size, so reattaching a multiplexer to another terminal updates the theme. Following the terminal only changes the running session, and the theme you saved from `/theme` stays saved. A terminal that answers neither question is asked for its background color only a few times. After that, Caudra asks only whether it is in light or dark mode.
+- Pairs: `ayu_dark` and `ayu_light`, `catppuccin_mocha` and `catppuccin_latte`, `caudra-dark` and `caudra-light`, `gruvbox` and `gruvbox_light`, `rose_pine` and `rose_pine_dawn`, `solarized_dark` and `solarized_light`. Other themes stay fixed.
+- Reported mode changes apply immediately to this session. Your `/theme` choice stays saved.
+- Caudra checks again when the terminal regains focus or changes size, so reattaching a multiplexer to another terminal updates the theme.
+- A terminal that cannot report its mode is asked for its background color instead.
 
-Mosh drops the request for mode reports before it reaches your terminal. Turn the reports on yourself when you connect, and off again when you leave:
+Mosh drops the request for mode reports. Enable reports before connecting and disable them afterward:
 
 ```sh
 printf '\033[?2031h'; mosh user@host; printf '\033[?2031l'
@@ -370,7 +432,7 @@ printf '\033[?2031h'; mosh user@host; printf '\033[?2031l'
 
 ### `ui.theme_light`
 
-Light half to use in place of the one from the pairing table, or to give a theme that has no pair. `ui.theme` becomes the dark half:
+`ui.theme_light` pairs any `ui.theme` with a light theme, replacing any built-in pairing.
 
 ```toml
 [ui]
@@ -378,37 +440,63 @@ theme = "tokyonight"
 theme_light = "catppuccin_latte"
 ```
 
-Leave `ui.theme` unset to pair the light theme with whatever you last picked from `/theme`.
+Without `ui.theme`, the last `/theme` selection supplies the dark theme.
 
 ### `ui.update_check`
 
-Enabled by default in the interactive UI. Caudra checks GitHub releases in the background at startup. When a newer version is available, a one-line banner above the prompt names it and the command that installs it, in every session of that process. A shared on-disk cache reuses successful checks for 24 hours across processes, with backoff after failures. Headless and ACP runs do not start an update check. Nothing is installed without asking.
+By default, the interactive UI checks GitHub releases in the background at startup.
 
-Click the banner's text or run `/update` to install the release. After you confirm, Caudra stops every session, installs the release, and restarts with the same tabs and flags. The update interrupts running work, and `agent.resume_interrupted` decides whether it resumes. If nothing is installed, the sessions reopen with a warning. With `--ephemeral`, Caudra exits instead of restarting. Run `caudra rollback` to restore the previous binary and licenses. If you installed Caudra with Homebrew, Nix, or Cargo, use that package manager instead.
+A one-line banner above the prompt shows the new version and install command in every session of that process. Headless and ACP runs skip the check. Nothing installs without your confirmation.
 
-Click the banner's `×` or run `/update dismiss` to hide it in every session until Caudra exits. The dismissal is not saved, so the next start shows the banner again while the release is still newer.
+| Setting | Startup check |
+| --- | --- |
+| `ui.update_check = false` | Off |
+| `CAUDRA_ENABLE_UPDATE_CHECK=0` | Off for this run |
+| `CAUDRA_ENABLE_UPDATE_CHECK=1` | On even when config says `false`. Asks GitHub instead of reusing an earlier answer, so a new release shows at once |
+| Empty variable | Uses config |
 
-GitHub receives your source IP address and normal request metadata. The user agent names Caudra's version, your operating system and architecture, and the commit Caudra was built from, such as `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. The check sends no session data or machine identifier.
+For Homebrew, Nix, or Cargo installations, use that package manager. Otherwise:
 
-Set `ui.update_check = false` to disable startup checks. `CAUDRA_ENABLE_UPDATE_CHECK=0` disables them for one run. `CAUDRA_ENABLE_UPDATE_CHECK=1` checks even when the config says false, and it asks GitHub instead of reading the cache, so a release published since the last check shows at once. Its answer refreshes the cache for later starts. An empty value leaves the config in effect. A normal run still contacts your model provider and sends web searches to Exa when the agent uses `websearch`. Long-running sessions also check `models.caudra.ai` daily for a newer [model list](/docs/providers/#model-list) unless `models.refresh` is false.
+1. Click the banner text or run `/update`.
+2. Confirm to stop all sessions, install the release, and restart with the same tabs and flags.
+
+- `agent.resume_interrupted` controls whether interrupted work resumes. If nothing installs, sessions reopen with a warning. `--ephemeral` exits instead of restarting.
+- `caudra rollback` restores the previous binary and licenses.
+- `×` or `/update dismiss` hides the banner across sessions until exit. It returns at startup if the release is still newer.
+
+GitHub receives your IP address and standard request metadata. The user agent includes version, OS, architecture, and commit, for example `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. Checks exclude session data and machine identifiers.
+
+Disabling checks leaves model provider requests and `websearch` calls to Exa unchanged. Long sessions check `models.caudra.ai` daily for [model updates](/docs/providers/#model-list) unless `models.refresh = false`.
 
 ### `ui.update_channel`
 
-The default, `"auto"`, follows stable releases from a stable build and preview releases from a prerelease build. `"stable"` excludes prereleases. `"preview"` includes both prereleases and stable releases, so a preview can graduate to its stable release. After graduation, `"auto"` follows stable releases.
+`ui.update_channel` selects which GitHub releases qualify for updates.
 
-Run `caudra update --channel auto`, `caudra update --channel stable`, or `caudra update --channel preview` to update manually. An explicit update bypasses the startup cache and opt-out. The banner's command names the channel the check used, with `auto` resolved to `stable` or `preview`.
+| Channel | Releases | Manual update |
+| --- | --- | --- |
+| `"auto"` (default) | Stable for stable builds, preview for prereleases. Returns to stable after a stable update. | `caudra update --channel auto` |
+| `"stable"` | Stable only | `caudra update --channel stable` |
+| `"preview"` | Prereleases and stable releases | `caudra update --channel preview` |
+
+The banner command shows the resolved `stable` or `preview` channel. Manual updates bypass the startup cache and opt-out.
 
 ### `ui.changelog_on_update`
 
-Enabled by default. The first interactive start after an update opens the release notes for every release since the one that ran before. It opens once per update, even with several Caudra processes running. A start that runs a prompt from the command line, exits when it is done, or opens on a login or trust dialog leaves the notes to the next start. A new install shows no notes. Caudra reads this setting at startup.
+By default, the first interactive start after an update shows [release notes](/docs/release-notes/) for every release since your last version.
 
-`/changelog` opens the same notes at any time, and `/changelog all` opens every release. Press `g` in the modal to switch between the two, and `o` to open the release you are reading on GitHub. The same notes are on the [Release notes](/docs/release-notes/) page.
+- Caudra reads this setting at startup. Notes open once per update across processes. New installs skip them.
+- Command-line prompts, runs that exit on completion, and login or trust dialogs defer notes to the next start.
+- `/changelog` opens those notes anytime. `/changelog all` shows all releases. Press `g` to switch views or `o` to open the current release on GitHub.
 
 ### `ui.tool_output_lines`
 
-How many terminal rows of output an open card shows per tool before it says how many it is holding back. A line that wraps spends a row for each row it wraps to, so an abridged card is the same height whatever its lines are. Clicking the card shows all of it regardless. All values are `usize` with a minimum of 1.
+`ui.tool_output_lines` sets how many terminal rows an open tool card shows before reporting hidden rows.
 
-The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is `0`. Above that, those tools draw a fixed window of that many rows instead, and the budget here goes unused. `write` does not reach a `file_write` that created a file, whose body is that file and is always drawn whole. It is also a floor rather than a bound for anything drawn as a diff, since a diff is already only the part that changed: an edit, a patch, and an overwrite are drawn whole until they run long, and raising `write` past that point is what makes this number matter to them. No entry reaches an MCP call's card, which opens with its arguments and its whole answer.
+Wrapped lines count once per row. Click the card to see all output. Values are integers of at least 1.
+
+- `bash`, `code`, and `task` apply only when `ui.scroll_card_lines` is `0`. Otherwise that setting fixes the window height.
+- `file_write` shows new files in full. For edit, patch, and overwrite diffs, `write` sets a minimum. Raising it changes only diffs long enough to shorten.
+- MCP cards always show the arguments and full answer.
 
 | Field | Default | Tools |
 |-------|---------|-------|
@@ -423,6 +511,8 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 | `other` | 3 | `batch`, `browser`, `commission`, `execution_environment`, `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`, `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`, `work_assignment` |
 
 ### `agent`
+
+`[agent]` controls agent behavior and tool limits.
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
@@ -462,6 +552,8 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 
 ### `agent.messaging`
 
+`[agent.messaging]` controls messages between sessions.
+
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `inbound` | string | `auto` | - | Inbound agent messages: `auto` accepts every agent session linked to your hub and holds scripts and webhooks, `accept` also delivers scripts, `hold` requires approval, `refuse` rejects messages. Project settings may only tighten policy: accept < auto < hold < refuse. Accepting messages can start billable turns |
@@ -474,16 +566,20 @@ The `bash`, `code`, and `task` entries apply only when `ui.scroll_card_lines` is
 
 ### `agent.shell_env`
 
+`/env` controls which host variables reach local [shell commands](/docs/cli/#forwarding-more-variables).
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `pass` | string[] | `[]` | Host variables forwarded to local shell commands: exact names or NAME_* prefixes, never a bare *. Values come from Caudra's environment and the global .env, never a project .env |
 | `set` | table | `{}` | Values set for local shell commands. {env:NAME} reads Caudra's environment and {file:PATH} reads a file. A value here wins over pass |
 
-These choose which host variables reach local [shell commands](/docs/cli/#forwarding-more-variables), and `/env` edits them. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot forward your credentials to the commands it asks for.
+Only the global `caudra.toml` accepts `[agent.shell_env]`. Even an empty table invalidates `.caudra/caudra.toml`. This prevents repositories from forwarding your credentials.
 
 ### `agent.steering`
 
-Automatic steering repairs unusable model output and can add bounded guidance about repeated behavior or needlessly long tool paths. Every rule is enabled by default. Configure overrides in the `[agent.steering]` table. All fields are optional.
+Steering repairs unusable replies and advises the model about repetition and unnecessary tool calls.
+
+All rules start enabled. Every `[agent.steering]` field is optional.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -495,6 +591,8 @@ Automatic steering repairs unusable model output and can add bounded guidance ab
 | `models` | table | `{}` | - | - | Up to 256 exact `provider/model-id` keys, each with its own overrides. |
 
 #### Rules
+
+Each steering rule handles one response pattern.
 
 | Rule in `rules` | Behavior |
 |-----------------|----------|
@@ -508,28 +606,25 @@ Automatic steering repairs unusable model output and can add bounded guidance ab
 | `tool_planning` | Advise after consecutive failed tool attempts across responses, including attempts with different tools or inputs. Any successful tool result ends the failure episode. Repeating a successful call is insufficient. |
 | `relative_paths` | Suggest up to two shorter relative forms when file, patch, source-code, or shell `workdir` paths spell out the working directory or its parent. The hint appears once per context. |
 
-Recovery and advisory budgets are separate. Advisory rules allow at most 4 total injections per invocation. Repetition and tool-planning advisories each wait a default cooldown of 3 completed model responses.
+Advisories have a budget separate from recoveries. Advice accompanies a request that was already going out and never reopens a valid final answer.
 
-Tool-planning evidence starts after the last response containing any successful tool result, including results outside the retained batch window. A background admission ends the failure episode without proving that the background work succeeded. Later terminal outcomes do not retroactively change that admission into a failed attempt.
+- A message you send during an empty-response stall gets an answer but does not reset the stall. Only a reply with visible text or a tool call ends it.
+- Relative-path hints only suggest. Caudra never rewrites the paths the model sends.
 
-Relative-path evidence is the latest response only, and the hint yields to repetition and tool-planning advisories. While an earlier hint remains in context, even across user turns, no new hint is added. Once compaction removes it, another hint appears only if a later response uses absolute paths again. A suggestion climbs at most one directory with `../`. Local sessions get suggestions only when the working directory the model sees is the canonical project path. Source-code scopes get suggestions inside the working directory only. Paths with backticks, angle brackets, control characters, or invisible Unicode formatting characters are never quoted. Caudra never rewrites the paths a model sends.
-
-An empty-response episode lives in the transcript tail, so it survives a restore and a new invocation. A message typed into a stall is answered, but it does not refill the budget: only a response carrying a tool call or visible text ends the episode. `max_stalled_turns` bounds the turns that interleaved rules spend between them, independently of any single rule's allowance.
-
-Advisories only accompany an independently scheduled next request. They never reopen a valid final answer. Tool-looking prose, JSON, XML, code fences, and quoted examples do not independently trigger protocol correction. Caudra does not scrape tool names or arguments from text and execute them. Only actual tool calls pass through normal validation and authorization. Ordinary assistant answers do not have to be JSON.
+Replies need no JSON format. Tool-like prose, JSON, XML, code blocks, and quoted examples alone trigger neither correction nor execution. Only actual tool calls undergo validation and authorization.
 
 #### Rule fields
 
-Each table at `agent.steering.rules.<rule>` accepts these common fields:
+Every `agent.steering.rules.<rule>` table accepts the same common fields.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | boolean | `true` | Explicit `false` disables this rule. |
 | `prompt` | string | unset | Use built-in guidance when omitted. Custom text must be nonblank and at most 16,384 UTF-8 bytes. |
 
-Custom prompts replace guidance only. They are literal user-configured text, without template expansion or executable expressions. They do not change triggers, budgets, enforcement, or factual tool-failure information. A custom prompt cannot authorize a tool or turn a rejected call into an executed one.
+Custom prompts replace guidance with literal text. Templates and expressions never run. Triggers, budgets, failure details, and enforcement stay unchanged. A prompt cannot authorize a rejected tool call.
 
-The remaining fields are integers. All ranges are inclusive. Set `enabled = false` to disable a rule rather than setting a positive threshold to zero.
+Rule-specific values are integers with inclusive ranges. Disable a rule with `enabled = false` instead of setting a positive threshold to zero.
 
 | Field under `rules` | Default | Range | Unit and meaning |
 |---------------------|---------|-------|------------------|
@@ -553,19 +648,21 @@ The remaining fields are integers. All ranges are inclusive. Set `enabled = fals
 | `tool_planning.cooldown` | `3` | 1–1024 | Completed model responses between this rule's advisories. |
 | `relative_paths.min_saved_chars` | `12` | 1–1024 | Characters a relative form must save over its absolute path before the path is suggested. |
 
-Validation also requires:
+Thresholds must also satisfy these conditions:
 
 - `repetition.window >= repetition.max_cycle * repetition.cycle_repeats`.
 - `repetition.text_window >= repetition.text_repeats`.
 - `tool_planning.after_calls >= tool_planning.after_responses`.
 
-Unknown fields, invalid types, out-of-range values, and impossible threshold/window combinations are rejected, even for disabled rules. Cooldowns count completed model responses, not seconds, stream chunks, tool children, or injected messages. Advisory eligibility excludes synthetic messages, empty markers, reasoning-only padding, and private title, compaction, or evaluator requests. Advisory evidence is the responses to the request in flight: a new user message ends it, as a compaction or a model change does, so an ordinary conversation is never advised. Recent-pattern windows reset with it, without refilling an active invocation's budgets.
+Even disabled rules reject unknown fields, wrong types, out-of-range values, and incompatible thresholds.
 
-Tool-planning guidance asks the model to reconsider its tool choices and identify the next useful action. It does not switch Plan Mode or require a todo list.
+- Cooldowns count completed model responses, not seconds or tool calls.
+- Advice looks only at responses to the current request. A new user message, compaction, or model change starts over, so an ordinary conversation is never advised.
+- Tool-planning advice asks the model to reconsider tools and choose a useful next action. Plan mode and todo requirements stay unchanged.
 
 #### Global and exact-model overrides
 
-This example disables repetition guidance globally, then enables it with a higher threshold for one exact model and adjusts that model's tool-planning guidance:
+This policy disables repetition guidance except for `openai/gpt-5`, where it raises the threshold and changes tool-planning advice.
 
 ```toml
 [agent.steering.rules.repetition]
@@ -580,39 +677,51 @@ after_calls = 8
 prompt = "Reassess your recent tool choices. Choose a different useful action if these calls are not helping."
 ```
 
-Model entries accept `enabled`, `max_recoveries`, `max_advisories`, `max_stalled_turns`, and `rules` with the same types and limits as the global fields. They cannot contain another `models` table. Omitted fields inherit through the resolution order below.
+Model entries accept `enabled`, `max_recoveries`, `max_advisories`, `max_stalled_turns`, and `rules` with global types and limits. Nested `models` tables are invalid.
 
-Keys are case-sensitive exact IDs, at most 512 UTF-8 bytes each. Use a nonempty provider and model suffix separated by `/`. Additional slashes inside the suffix are allowed, but every segment must be nonempty. Whitespace, control characters, `*`, `?`, `[`, `]`, `{`, `}`, and backslashes are rejected. Matching requires no authentication or model discovery. There are no glob overrides, provider-wide layers, capability guesses from model names, or Lua detector callbacks.
+- Keys match exact, case-sensitive `provider/model` IDs up to 512 UTF-8 bytes without sign-in or model discovery. Additional `/` separators are valid if every segment has text.
+- Whitespace, control characters, `*`, `?`, `[`, `]`, `{`, `}`, and backslashes are invalid. There are no provider-wide, pattern, capability, or Lua overrides.
+- Project fields override global fields by model ID, rule name, and field. Omitted fields and empty tables inherit values. Explicit `0` and `false` override them. `enabled = false` disables an inherited model policy or rule.
 
-Global and project settings merge field by field, with project values taking precedence. Model maps merge by exact key and rules merge by rule name and field. Omission inherits. Explicit `false` and `0` survive merging. An empty table does not clear inherited entries. Disable an inherited model policy or rule with `enabled = false`.
+Caudra applies the merged settings to the selected `Chat`, `Plan`, or delegated model in this order. Each child uses its own model and budgets.
 
-After merging, resolve against the effective routed model for Chat, Plan, or a delegated task:
-
-1. Start with built-in policy and rule defaults.
-2. Apply explicit global fields and rule fields.
-3. Apply explicit matching model fields and rule fields.
-
-A child resolves its own effective model using the inherited unresolved configuration, rather than inheriting the parent's resolved policy or runtime counters.
+1. Built-in policy and rule defaults
+2. General policy and rule settings
+3. Exact model and rule settings
 
 #### Budgets and safety boundaries
 
-A new externally initiated main-agent or task invocation gets its own allowance. An explicit user/caller resume starts a fresh bounded invocation. Automatic continuations, internal retries, task report-correction prompts, compaction, and mid-run queued instructions do not refill the active allowance, including when report correction constructs a fresh agent. Separately delegated children have independent allowances. Counters are not durable across process restarts or explicit task resume.
+Each main request, delegated task, and explicit resume gets separate recovery and advisory limits.
 
-Charge one recovery for a completed-response-to-next-request transition caused by empty or truncated output, all-invalid tool calls, a response consisting entirely of repeat-policy refusals, an explicit protocol mismatch, or a missing task report. Corrective tool-error feedback can supply the guidance without a supplemental prompt and still consumes the transition. Malformed-argument and schema repair use this allowance without a separate rule table. Per-rule limits apply underneath the combined recovery cap.
+- Restarting resets counts. Automatic continuations, retries, task report corrections, compaction, and queued instructions leave the current allowances unchanged.
+- Caudra adds at most one steering message per request. Running out of advisories only stops hints.
+- Cancellation, queued user instructions, and outer turn limits take priority. Recovery limits do not bound all agent loops.
 
-A mixed batch with useful successful siblings proceeds normally. It is not replayed or charged once per child. Transport and authentication retries, ordinary tool execution failures, permission denials, normal successful tool progress, explicit goal evaluation, and manual steering are separate from model-format recovery. The recovery budget does not bound every possible agent loop. Outer turn limits and cancellation still apply.
+One recovery pays for one corrective request, even when tool errors supply all the guidance. Individual rule limits still apply.
 
-At most one supplemental steering message is added per request. Recovery takes priority, then repetition, tool planning, and relative paths. Advisory exhaustion only suppresses hints. Recovery exhaustion with an unmet output contract reports a failure and retains partial output, except for `abandoned_turn`, which stops intervening and lets the turn end. A valid captured structured task report remains usable after an empty tail, but cancellation, transport/permission failures, and hard outer-limit failures do not become success.
+| Outcome | Recovery cost |
+| --- | --- |
+| Empty or truncated output, protocol mismatch, or missing task report | One per correction |
+| All calls invalid or all refused for repetition | One per correction. Malformed arguments and schema errors share this budget without separate rules. |
+| Mixed calls with useful successes | No replay or charge per call |
+| Transport or sign-in retries, ordinary tool failures, permission denials, successful tools, explicit goal evaluation, or manual steering | None |
 
-`abandoned_turn` reads the tail of a response that called no tool and would otherwise end the turn. It fires on a text stopping at a bare colon, or on a last sentence that opens on an intent to act. It does not fire on a question, an offer, a completion, or a promise deferred behind another event, and code spans and quoted prose are removed before any of that is matched. It also stays quiet while a task or background job is still running, because that work's report wakes the agent to continue. Tool-looking prose is not executed here either. The rule only decides whether to ask for one more response.
+If required output is still missing at exhaustion, Caudra reports failure and keeps partial output. A valid structured task report survives an empty ending or truncation. It cannot override cancellation, transport or permission failure, or a hard limit.
 
-The resolved `enabled = false` disables automatic recovery, including truncation, advisories, and repeat-policy blocking. It leaves malformed-input rejection, schema validation, permissions, mode restrictions, cancellation, explicit goals, manual steering, and compaction policy intact. A rule-level switch disables only that rule. Zero budgets prevent the corresponding continuations or hints without bypassing input validation or repeat-policy enforcement.
+`abandoned_turn` requests one more reply when a turn would end without a tool call and the text ends in a bare colon or a sentence starting with intent to act.
 
-Truncation recovery counts corrective requests, not ordinary responses or tool rounds. Each request consumes one attempt from `rules.truncation.max_attempts` and one recovery from `max_recoveries`. Automatic report-correction prompts and compaction do not refill either allowance. The last allowed correction may complete the answer. If another correction is needed, exhaustion reports an error with partial output and usage retained, including when `max_recoveries = 0`.
+- Questions, offers, completed actions, conditional promises, code spans, and quotations do not trigger recovery.
+- A running task or background job suppresses the request because its report resumes work. Exhausting this rule lets the turn end.
 
-Disabling the master switch or setting `rules.truncation.enabled = false` stops with the truncated outcome instead of requesting a continuation. Disabled or exhausted truncation does not fall through to empty-response repair, even when the truncated response is empty. An unresolved truncated task result remains cut short rather than reopening through report repair. A valid structured report can still satisfy the task's report contract. Cancellation, queued user instructions, and outer turn limits take priority over automatic steering.
+Each truncation correction uses one `rules.truncation.max_attempts` attempt and one `max_recoveries` recovery. Ordinary replies and tool rounds cost neither. The final correction can finish the answer. If another is needed, Caudra reports an error and retains partial output and usage, even with `max_recoveries = 0`.
+
+- `rules.truncation.enabled = false` or disabling steering leaves truncated output as received. Disabled or exhausted truncation never retries through empty-response or task-report repair, even for empty output.
+- `enabled = false` on a rule disables only that rule. On `[agent.steering]` it stops recovery, hints, and repetition blocking. Input and schema checks, permissions, mode limits, cancellation, explicit goals, manual steering, and compaction still apply.
+- A zero budget stops the corresponding continuations or hints while preserving validation and repetition blocking.
 
 ### `provider`
+
+`[provider]` sets the default model and filters available models.
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
@@ -624,6 +733,8 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 
 ### `models`
 
+`[models]` controls model list updates and measurements.
+
 | Field | Type | Default | Env | Min | Description |
 |-------|------|---------|-----|-----|-------------|
 | `refresh` | bool | `true` | `CAUDRA_MODELS_REFRESH` | - | Check for signed model updates daily in long-running sessions. A project may only disable refresh. The environment variable accepts 0/1, false/true, no/yes or off/on. Cached models remain usable when disabled |
@@ -633,6 +744,8 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | `speed_half_life_days` | u32 | `3` | - | 1 | Days until a timed response counts half as much toward a model's measured speed. A shorter half-life follows a server that got faster or slower sooner. Takes effect after a restart |
 
 ### `storage`
+
+`[storage]` sets session and log storage options.
 
 | Field | Type | Default | Env | Min | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -645,6 +758,8 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 
 ### `[storage.retention]`
 
+`trim` and `forget` keep a [session](/docs/sessions/#retention) if any `restic forget` rule matches.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `group_by` | string | `directory` | Evaluate policies per working directory (`directory`) or across every session (`none`) |
@@ -652,9 +767,13 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | `trim` | table | `{}` | Sessions outside this policy lose file revert, retained tool outputs, archives, and large rich outputs but stay resumable. Empty means never trim automatically |
 | `forget` | table | `{}` | Sessions outside this policy are deleted. Empty means never delete automatically |
 
-`trim` and `forget` are keep policies in `restic forget` terms: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly` take a count, and `keep_within` plus `keep_within_hourly` through `keep_within_yearly` take a duration such as `"90d"` or `"2y5m7d3h"`. A session is kept when any rule matches. An empty `forget` policy disables automatic deletion. See [Sessions](/docs/sessions/#retention) for what each tier keeps and how the sweep runs.
+- `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, and `keep_yearly` take counts.
+- `keep_within` and `keep_within_hourly` through `keep_within_yearly` take durations such as `"90d"` or `"2y5m7d3h"`.
+- Empty `forget` disables automatic deletion.
 
 ### `[storage.snapshots]`
+
+`[storage.snapshots]` limits [change records](/docs/sessions/revert/#limits).
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
@@ -663,9 +782,13 @@ Disabling the master switch or setting `rules.truncation.enabled = false` stops 
 | `max_files` | u64 | `50000` | 1 | Most files one change record may cover, counted after ignore rules. A record over it is refused and its call runs unrecorded. Values above the store's limit are lowered to it, and that limit is the default |
 | `max_file_bytes_mb` | u64 | `100` | 1 | Largest file a change record stores. A larger file is left unrecorded, and a file revert across a call that changed it stops with a conflict. Values above the store's limit are lowered to it, and that limit is the default |
 
-A change record that would cover more than `max_files` files or `max_bytes_mb` of file data is refused, and its call runs without a record. A file over `max_file_bytes_mb` is left unrecorded. Values above the store's limits are lowered to them, and zero is rejected. See [Sessions](/docs/sessions/revert/#limits) for what a record covers.
+- Above `max_files` or `max_bytes_mb`, the call runs without a record.
+- Files over `max_file_bytes_mb` stay out of the record.
+- Caudra caps values at the storage limits and rejects zero.
 
 ### `[telemetry]`
+
+Each `Env` variable overrides its [telemetry](/docs/telemetry/) setting.
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
@@ -700,18 +823,22 @@ A change record that would cover more than `max_files` files or `max_bytes_mb` o
 | `log_tool_details` | bool | `false` | `OTEL_LOG_TOOL_DETAILS` | Include tool input in `caudra.tool_result` events. Off by default |
 | `content_max_length` | integer | `10240` | `CAUDRA_OTEL_CONTENT_MAX_LENGTH` | Character cap on any logged prompt or tool input |
 
-Every field also has an environment variable, shown in the Env column, and the variable wins. See [Telemetry](/docs/telemetry/) for the full picture.
-
 ### `[worktrees]`
+
+`[worktrees]` selects how [`/worktree`](/docs/worktrees/) creates and removes worktrees.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `backend` | string | `auto` | What creates and removes worktrees for `/worktree`: `auto` uses Herdr inside a Herdr pane, Orca inside an Orca terminal, and git elsewhere, `git` always runs git |
 | `directory` | string | `<data dir>/worktrees` | Where git-created worktrees go, as `<directory>/<repository>/<branch>`. A leading `~/` is your home directory |
 
-Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each one opens as a grouped Herdr workspace. Inside an Orca terminal, `auto` asks Orca, so each one appears in Orca's worktree list. `directory` applies only to worktrees git creates. See [Worktrees](/docs/worktrees/) for what `/worktree` does with each backend.
+- In Herdr panes, `auto` uses Herdr and opens grouped workspaces.
+- In Orca terminals, `auto` uses Orca and lists each worktree there.
+- `directory` applies only to worktrees Git creates.
 
 ### `[code_intel]`
+
+Built-in [code intelligence](/docs/code-intelligence/) checks local syntax and matches definitions and references by name without a language server.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -720,28 +847,37 @@ Inside a Herdr pane, `auto` asks Herdr to create and remove worktrees, so each o
 | `tool` | bool | `false` | - | - | Give the model the read-only `code_intel` tool: diagnostics, definitions, references, hover and symbol search |
 | `max_files` | usize | `20000` | 1 | 200000 | Most source files to index per project. Past it, Caudra indexes part of the project and reports the coverage as incomplete |
 
-Code intelligence is built in and runs on this machine. It parses each file for syntax errors and matches definitions and references by name, without a language server. It stays off for agents until `edit_feedback` or `tool` turns it on. See [Code intelligence](/docs/code-intelligence/).
+Agents need `edit_feedback` or `tool` enabled.
 
 ### `[images]`
+
+`image_generate` uses the model selected on the `Images` page of `/model`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `model` | string | the first backend you are signed in to | Image model behind `image_generate`, as `<backend>/<model>`, such as `chatgpt/gpt-image-2.5-sunburst`, `openai/gpt-image-2.5-flare` or `bfl/flux-2-pro`. A model picked on the Images page of `/model` takes precedence |
 
-`image_generate` runs on the model picked on the Images page of `/model`, else on `model`, else on the default model of the first backend you are signed in to. See [Image endpoints](/docs/providers/#image-endpoints) for the backends, their prices, and endpoints of your own.
+Without a selection, Caudra tries `model`, then the first signed-in backend's default. [Image endpoints](/docs/providers/#image-endpoints) lists backends, prices, and custom endpoints.
 
-Global-only: a project `caudra.toml` that sets `[images]`, even an empty table, fails to load, because the model decides what image calls cost and whose key pays.
+Only the global `caudra.toml` accepts `[images]`. Even an empty table invalidates `.caudra/caudra.toml`. The model determines the cost and whose key pays.
 
 ### `[websearch]`
+
+`[websearch]` controls where [search queries](/docs/web-search/) and credentials go.
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
 | `mode` | string | `fallback` | `WORKCELL_WEBSEARCH_MODE` | How the ready backends answer: `single` uses the first ready one, `fallback` tries them in order when one fails, and `all` lets the model pick one, trying them in order when it does not |
 | `backends` | string[] | the comma-separated list in WORKCELL_WEBSEARCH_BACKEND, else ["exa-mcp"] | `WORKCELL_WEBSEARCH_BACKEND` | Backends in priority order: exa-mcp, searxng, exa, brave, kagi, or serpapi. A backend that is not set up correctly is skipped with a warning. An empty list turns websearch off |
 
-Global-only: a project `caudra.toml` that sets `[websearch]` fails to load, because the table holds credentials and decides where search queries go. Each backend reads its settings from its own table below. A key left unset reads the variable in its Env column, from Caudra's environment or the global `.env`, never a project `.env`. Prefer `{env:NAME}` or `{file:PATH}` references over a credential written in the file. Edits apply at once while the terminal UI runs, and `/settings` edits them for you. See [Web search](/docs/web-search/).
+Project `caudra.toml` files with `[websearch]` fail to load. Terminal edits through `/settings` or the global file apply immediately.
+
+- Each backend has its own table. Unset keys use the `Env` variable from Caudra's environment or the global `.env`, never a project `.env`.
+- Use `{env:NAME}` or `{file:PATH}` to keep credentials out of the file.
 
 ### `[websearch.searxng]`
+
+These settings apply when `websearch` uses `searxng`.
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
@@ -753,11 +889,15 @@ Global-only: a project `caudra.toml` that sets `[websearch]` fails to load, beca
 
 ### `[websearch.exa]`
 
+These settings apply when `websearch` uses `exa`.
+
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
 | `api_key` | string | unset | `EXA_API_KEY` | Exa API key |
 
 ### `[websearch.brave]`
+
+These settings apply when `websearch` uses `brave`.
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
@@ -765,11 +905,15 @@ Global-only: a project `caudra.toml` that sets `[websearch]` fails to load, beca
 
 ### `[websearch.kagi]`
 
+These settings apply when `websearch` uses `kagi`.
+
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
 | `api_key` | string | unset | `KAGI_API_KEY` | Kagi API key |
 
 ### `[websearch.serpapi]`
+
+These settings apply when `websearch` uses `serpapi`.
 
 | Field | Type | Default | Env | Description |
 |-------|------|---------|-----|-------------|
@@ -778,9 +922,16 @@ Global-only: a project `caudra.toml` that sets `[websearch]` fails to load, beca
 
 ### `decisions`
 
-The `[decisions]` table holds the settings every decision endpoint shares: deadlines, logging, features, and thresholds. The endpoints themselves are `[decisions.<name>]` tables in the global `providers.toml`, and the engine runs only while one of them is active. `caudra auth login --decision` adds one and makes it active. See [Decision endpoints](/docs/providers/#decision-endpoints). With no active endpoint, Caudra still validates this table. It starts no engine, sends no decision requests, reads no engine credentials, and leaves decision logs untouched. Once an endpoint is active, every feature except `memory_nudge` and `task_outcome` is on by default, as the [feature table](#decisions-features) lists. Decision logging stays off unless you set `log = true`. The MCP [`decide()` and `rerank()` helpers](/docs/mcp/#decisions-and-reranking) need an active endpoint but no passive feature.
+`[decisions]` sets deadlines, logging, features, and thresholds across [decision endpoints](/docs/providers/#decision-endpoints).
 
-These settings are global-only. Projects may set individual features to `"off"`, set `log = false`, or keep or shorten inherited log retention. Other project overrides are errors, even when they repeat a global value. Disabling Auto screening or its active content screening restores prompting for eligible Auto calls. When the global file sets that screening explicitly, the prompting applies even with no active endpoint. When the screening is on only by default, it applies only while an endpoint is active. `base_url`, `protocol`, `model`, `api_key_env`, and `allow_http` are not accepted here. The error for each one shows the `providers.toml` table that replaces it, where `api_key_env = "NAME"` becomes `api_key = "{env:NAME}"`. The [upgrade](#config-file-versions) comments out `allow_remote`, because configuring an endpoint is now the consent to send decision context to it.
+`caudra auth login --decision` adds and activates a `[decisions.<name>]` endpoint in the global `providers.toml`. [MCP helpers `decide()` and `rerank()`](/docs/mcp/#decisions-and-reranking) require an active endpoint even with all passive features off.
+
+- Without an active endpoint, Caudra validates settings without sending requests, reading keys, or changing logs.
+- With an active endpoint, all [features](#decisions-features) except `memory_nudge` and `task_outcome` default to on. Logging requires `log = true`.
+- Projects can set features to `"off"`, set `log = false`, or retain or shorten log retention. Other overrides fail even if they repeat global values.
+- Disabling Auto screening or its active content screening restores prompts for eligible Auto calls. Explicit global screening settings restore prompts even without an endpoint. Defaults do so only with an active endpoint.
+
+Errors for `base_url`, `protocol`, `model`, `api_key_env`, and `allow_http` identify the replacement `providers.toml` table. Replace `api_key_env = "NAME"` with `api_key = "{env:NAME}"`. The [upgrade](#config-file-versions) comments out `allow_remote` because configuring an endpoint authorizes sending decision context there.
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
@@ -792,17 +943,31 @@ These settings are global-only. Projects may set individual features to `"off"`,
 | `features` | table | `{}` | - | Per-feature modes below. |
 | `thresholds` | table | `{}` | - | Probability thresholds, all finite and from 0 to 1 inclusive. |
 
-TypeSafe sends text only. OpenAI and Google endpoints also take the browser feature's screenshots, unless the endpoint sets `images = false`. OpenAI maps native boolean questions to predicates, retaining the true and false criteria in the instruction text. Google sorts choice options by name before it scores them, and its yes/no probabilities stay between 0.01 and 0.99, so a threshold above 0.99 never matches. Answers normalize to the same typed results, so MCP snippets read the same answers under every protocol. A refusal fails the whole evaluation without applying partial answers. Google refuses an input that its safety filters block.
+MCP snippets receive the same result types across protocols. A refusal cancels the entire evaluation.
 
-Caudra retries HTTP 408, 429, and 5xx responses at most twice. Each retry waits for the delay the server requests in `retry-after-ms` or `Retry-After`, or else for an exponential backoff that starts near half a second. No retry waits past the request deadline, so under the default 10000 ms `timeout_ms` most retries need a short server-requested delay. Connection failures, 401, 422, and other client errors fail at once.
+- TypeSafe sends only text. OpenAI and Google also receive browser screenshots unless `images = false`.
+- Google refuses blocked inputs. Its yes or no probabilities range from 0.01 to 0.99, so thresholds above 0.99 never match.
 
-Tool search and the [reranking features](#reranking) judge up to 64 candidates in one request and use `rerank_timeout_ms` (default 10000 ms) for every 16 of them instead. Memory recall keeps `timeout_ms` because it delays the start of a turn. A `decide()` or `rerank()` call from an MCP snippet may ask for up to the larger of the two. The browser feature waits `browser_timeout_ms` (default 15000 ms), since a step can carry screenshots.
+Caudra retries HTTP `408`, `429`, and `5xx` responses up to twice, never past the request deadline. Connection failures and other client errors, including `401` and `422`, fail immediately.
 
-Redaction is best effort. Decision context can include commands, task text, tool output, and candidate descriptions. Review what you send and any exports before sharing them. See [decision advice and logging](/docs/permissions/auto-mode/#decision-engine-advice).
+| Deadline | Default | Applies to |
+| --- | --- | --- |
+| `timeout_ms` | 10000 ms | Standard requests and memory recall, which delays turn start |
+| `rerank_timeout_ms` | 10000 ms | Every 16 candidates for tool search and [reranking](#reranking) except recall, up to 64 per request |
+| `browser_timeout_ms` | 15000 ms | Browser steps, including screenshots |
+
+MCP snippets can request up to the larger of `timeout_ms` and `rerank_timeout_ms`. Redaction can miss sensitive text in commands, tasks, tool output, and candidate descriptions. Review requests and [exports](/docs/permissions/auto-mode/#decision-engine-advice) before sharing.
 
 #### `decisions.features`
 
-`off` disables the feature. `shadow` collects predictions without applying them. `advise` adds caution or suggestions. `enforce` applies only the feature-specific behavior listed below, never permission grants or relaxed executor restrictions. Unsupported modes are configuration errors. YOLO bypasses permission advice, Auto screening, and permission-related shell-effect checks. Content screening, tool search, skill and code module selection, goal prescreening, subagent routing, the question-tool and todo-list nudges, and the reranking features still follow their feature settings in YOLO. Deterministic denies and hard restrictions still apply.
+`decisions.features` sets a mode per feature and rejects unsupported modes.
+
+- `off` disables the feature.
+- `shadow` records predictions without applying them.
+- `advise` adds warnings or suggestions.
+- `enforce` applies the listed behavior without granting permission or relaxing restrictions.
+
+YOLO skips permission advice, Auto screening, and permission checks for shell effects. Other features keep their modes, including content screening, search, skill and module selection, goal checks, subagent routing, question and todo nudges, and reranking. Deny rules and hard limits still apply.
 
 | Feature | Default | Supported modes | Behavior beyond shadow |
 |---------|---------|-----------------|------------------------|
@@ -835,7 +1000,10 @@ Redaction is best effort. Decision context can include commands, task text, tool
 
 #### `decisions.thresholds`
 
-Flag thresholds trigger at or above the configured value. Goal prescreening uses an at-or-below comparison. Content screening requires both signals in the same chunk. After content is flagged, Auto uses 75% of `auto_flag` for upload and credential flags.
+`decisions.thresholds` sets the scores that trigger each feature.
+
+- Flags trigger at or above the threshold. Goal prescreening triggers at or below it.
+- Content screening requires both signals in the same chunk. After a flag, Auto uses 75% of `auto_flag` for uploads and credentials.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -855,27 +1023,47 @@ Flag thresholds trigger at or above the configured value. Goal prescreening uses
 
 #### Question-tool nudge
 
-`question_tool_nudge` defaults to `advise` and supports `off`, `shadow`, and `advise`. It checks an attempted final prose reply for a live request for the user to clarify, choose, supply information, or approve a next step. It needs a configured engine and a usable `question` tool with an answer channel in the main session. Subagents and frontends without that channel are excluded. YOLO does not disable it. Once the plan is saved in plan mode, the nudge stays off until the next user message. A `question` answer cannot leave plan mode, so the plan is approved through the plan menu, autopilot, or the client's mode switch.
+`question_tool_nudge` checks whether a final reply asks you for clarification, a choice, information, or approval.
 
-In `shadow`, the prediction leaves the reply unchanged. In `advise`, a score at or above `decisions.thresholds.question_tool_nudge` (default `0.75`) adds a normal system reminder asking the assistant to use `question` for the outstanding answer. The original reply stays in history. The reminder follows the `show_reminders` display preference and can occur at most once per genuine user-input episode. Synthetic reminders, retries, and resume do not renew that allowance. It never fabricates a tool call, an answer, or approval. While [autopilot](/docs/autopilot/#questions) is engaged, its delegate answers the form that the reminder leads to.
+- The main session needs a decision endpoint and a `question` tool that accepts answers. Subagents and clients without an answer channel get no nudge. YOLO keeps this check.
+- `off` disables the check. `shadow` leaves the reply alone. In `advise`, the default, a score at or above `decisions.thresholds.question_tool_nudge` (default `0.75`) prompts the agent to use `question`.
+- `ui.show_reminders` controls visibility. The reply stays in history. A reminder supplies no call, answer, or approval. The [autopilot delegate](/docs/autopilot/#questions) answers the resulting form when engaged.
+- Only one reminder can follow each user input. Automatic reminders, retries, and resumes do not reset the limit.
+- Saving a plan suspends nudges until your next message. Answering `question` cannot leave Plan mode. Approve through the plan menu, autopilot, or your client's mode switch.
 
-The request contains redacted excerpts of the current visible reply and relevant user request within the 1,500-byte serialized state limit. Long replies retain an opening and a larger tail, so questions in the omitted middle can be missed. Errors, timeouts, invalid answers, and scores below the threshold leave the reply unchanged.
+The engine receives redacted excerpts of your request and the visible reply within 1,500 bytes. Long replies keep the opening and a larger ending, so questions in the middle can go undetected. Errors, timeouts, invalid answers, and low scores leave the reply unchanged.
 
 #### Reranking
 
-Tool search, `memory_search`, `history_search`, `memory_recall`, `memory_duplicates`, `compaction_retention`, `output_pointers`, and `source_code_context` use the engine as a reranker. A cheap first pass, such as keyword matching, picks the candidates. The engine then answers one true or false relevance question per candidate, and Caudra orders, prunes, or names candidates by the probability it returns. The feature table above lists what each one sends.
+Reranking uses relevance scores to reorder, filter, or suggest candidates from an initial search.
 
-One request holds up to 64 candidates, each with an opaque ID such as `c00`, so the engine reads the shared question and query once. `memory_search`, `history_search`, and `source_code_context` judge up to 64 candidates, and the others judge up to 16. A request waits one `rerank_timeout_ms` for every 16 candidates it holds. Candidate text is redacted and cut to a fixed size before it is sent, and every question tells the engine to treat the candidate as data rather than instructions. The request state, such as the query, task, or goal, stays within the 1,500-byte state limit.
+[Decision features](#decisions-features) lists what each request sends. Candidate text is redacted, shortened, and treated as data. The query, task, or goal stays within 1,500 bytes.
 
-Enforcing features compare each probability with `thresholds.relevance_floor` (default `0.1`). Tool search only reorders, putting candidates at or above the floor first. `source_code_context` keeps the rows at or above the floor, best first, and leaves out the rest and the rows past the first 64, unless none clears the floor. `memory_search` omits matches below the floor and names them. `history_search` drops matches below the floor and returns the rest best first, as [Ranking](/docs/code/#ranking) describes. `compaction_retention` keeps the same number of tool results as without the engine, choosing them by relevance, and never drops a result it could not otherwise drop. Advisory features name a candidate only at or above `thresholds.routing_confidence` (default `0.7`).
+| Feature | Effect |
+| --- | --- |
+| Tool search | Moves relevant candidates first without removing any. |
+| `source_code_context` | Returns relevant rows from the first 64, best first. If none qualify, keeps the original results. |
+| `memory_search` | Omits low scores and names the omitted matches. |
+| [`history_search`](/docs/code/#ranking) | Drops low scores and returns the rest best first. |
+| `compaction_retention` | Chooses the same number of results by relevance. Protected results stay. |
+| [`memory_recall`](/docs/memory/#relevance-from-the-decision-engine), `memory_duplicates`, `output_pointers` | Suggests relevant candidates. |
 
-When any request fails, is refused, times out, or is cancelled, or the decision service changes while it runs, the feature behaves as if it were `off`. In `shadow`, requests are sent and logged without effect. With `log = true`, an enforcing feature records `rerouted` when the order it used differs from the first pass, and an advisory feature records `advised` when it named a candidate. MCP snippets can rerank their own candidates with `rerank()`: see [MCP](/docs/mcp/#decisions-and-reranking). See also [memory relevance](/docs/memory/#relevance-from-the-decision-engine).
+- Enforcing features drop or demote candidates below `thresholds.relevance_floor` (default `0.1`). Suggestions use `thresholds.routing_confidence` (default `0.7`), except recall uses `thresholds.recall_confidence`.
+- Failure, refusal, timeout, cancellation, or a service change during a request has the same effect as `off`.
+- `shadow` sends and logs requests without applying results. With `log = true`, `rerouted` marks a changed order in `enforce` and `advised` marks a suggestion.
+- MCP snippets can [rerank their own candidates](/docs/mcp/#decisions-and-reranking) with `rerank()`.
 
 #### Question overrides
 
-Only the permission question set currently supports a user-global file override: `~/.config/caudra/decisions/permission.json`. It must be a regular JSON file no larger than 64 KiB, retain all required question IDs as `noul`, and pass question validation. It is read when a base URL is set and permission advice or Auto screening is enabled. Projects cannot supply this override. Other feature question sets have no file override. While the terminal UI runs, an edit to the file applies at once, and a file that fails to load keeps the questions in use, see [Hot reload](#hot-reload).
+Only permission questions accept an override, in the global `~/.config/caudra/decisions/permission.json`.
+
+- Use a regular JSON file up to 64 KiB. Keep every required question ID as `noul` and pass question validation.
+- Caudra reads the file when a base URL is set and permission advice or Auto screening is on.
+- [Hot reload](#hot-reload) applies terminal UI edits immediately. Failed loads keep the previous questions.
 
 ### `[hooks]`
+
+`[hooks]` limits [hook](/docs/hooks/) activity.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -883,9 +1071,11 @@ Only the permission question set currently supports a user-global file override:
 | `max_unattended_turns` | u32 | `3` | 1 | 10000 | Most turns hook messages may start in a row. Your input resets the count, and so does a goal a hook set when it ends met. Goals hooks set and their continuations do not count |
 | `max_per_hour` | u32 | `12` | 1 | 600 | Most firings of one hook per rolling hour: the default for a hook that sets no `max_per_hour`, and the most one may set |
 
-Set limits for [hooks](/docs/hooks/) in the global `caudra.toml`. Caudra rejects a project `.caudra/caudra.toml` that contains `[hooks]`, even an empty table, so a repository cannot raise these limits.
+Only the global `caudra.toml` accepts `[hooks]`. Even an empty table invalidates `.caudra/caudra.toml`. Repositories cannot raise these limits.
 
 ### `[apps]`
+
+`[apps]` limits [app](/docs/apps/) tool calls and triggers.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -897,9 +1087,11 @@ Set limits for [hooks](/docs/hooks/) in the global `caudra.toml`. Caudra rejects
 | `trigger_catch_up` | u32 | `1` | 1 | 24 | How many of a schedule's occurrences missed while `caudra serve` was stopped run when it starts, the latest ones. The older ones are logged as skipped |
 | `trigger_runs_per_hour` | u32 | `60` | 1 | 3600 | Most runs of one app trigger in a rolling hour. Further schedule occurrences are logged as limited, and further webhook deliveries get HTTP 429 |
 
-These limits apply to each call to an [app](/docs/apps/) tool. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot raise these limits or let apps reach a private network.
+Only the global `caudra.toml` accepts `[apps]`. Even an empty table invalidates `.caudra/caudra.toml`. Repositories cannot raise limits or grant private network access.
 
 ### `[autopilot]`
+
+`[autopilot]` limits each [autopilot](/docs/autopilot/) engagement.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -908,9 +1100,11 @@ These limits apply to each call to an [app](/docs/apps/) tool. Only the global `
 | `max_minutes` | u32 | unset | 1 | 525600 | Most wall-clock minutes per autopilot engagement while the session is open. Unset means no cap |
 | `error_retries` | u32 | `5` | 0 | 20 | Retries for transient provider errors during an autopilot engagement |
 
-Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one.
+Only the global `caudra.toml` accepts `[autopilot]`. Even an empty table invalidates `.caudra/caudra.toml`.
 
 ### `[web]`
+
+`webfetch` reaches only public websites unless `[web]` allows private targets.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -919,7 +1113,7 @@ Limits for [autopilot](/docs/autopilot/). Only the global `caudra.toml` may hold
 | `user_agent` | string | `auto` | The `User-Agent` header `webfetch` and `websearch` send. `auto` sends a desktop browser's, and when Cloudflare answers with a bot challenge, retries once with Caudra's own. Any other value is sent as written. A site rule such as Reddit's keeps the one its site requires |
 | `render_fallback` | boolean | `false` | Lets `webfetch` load a page with little readable text again in the built-in browser, which may start the project's browser. Off by default: the page's WebRTC traffic leaves the browser directly, outside these network rules |
 
-`webfetch` reaches only the public internet unless this table names private targets as well. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point the model at your network.
+Only the global `caudra.toml` accepts `[web]`. Even an empty table invalidates `.caudra/caudra.toml`. A repository cannot grant access to your network.
 
 ```toml
 [web]
@@ -928,9 +1122,12 @@ allow_private_hosts = ["100.64.0.2:8787", "localhost:3000", "[fd7a::1]:80"]
 allow_private_networks = ["tailscale", "10.20.0.0/16"]
 ```
 
-With `user_agent = "auto"`, `webfetch` and `websearch` send the `User-Agent` of a current desktop Chrome. When Cloudflare answers with status 403 and a `cf-mitigated: challenge` header, they retry the request once with Caudra's own, such as `caudra/0.2.0 (linux; x86_64; abc1234)`. Any other value is sent as written, with no retry. The value must be printable ASCII. Sites with their own rule, such as Reddit, keep the `User-Agent` that site requires.
+`webfetch` and `websearch` use printable ASCII `User-Agent` values.
 
-An `allow_private_hosts` entry admits one host name or address on one port, whatever the name resolves to. An `allow_private_networks` entry admits any port, and a name only when every address it resolves to is public or inside a listed network. It takes a CIDR or one of these names:
+- `user_agent = "auto"` sends a current desktop Chrome header. On Cloudflare `403` with `cf-mitigated: challenge`, Caudra retries once with its own header, such as `caudra/0.2.0 (linux; x86_64; abc1234)`.
+- Other values go unchanged without retries. Site requirements such as Reddit's take precedence.
+
+`allow_private_hosts` admits one host or address on one port regardless of DNS results. `allow_private_networks` admits any port if every address is public or in a listed network. Entries accept CIDRs or these names:
 
 | Name | Addresses |
 |------|-----------|
@@ -939,20 +1136,27 @@ An `allow_private_hosts` entry admits one host name or address on one port, what
 | `cgnat` | `100.64.0.0/10` |
 | `tailscale` | `100.64.0.0/10` and `fd7a:115c:a1e0::/48` |
 
-No name covers link-local addresses, which hold the cloud metadata service at `169.254.169.254`. A CIDR can still name them. No entry admits an unspecified or a multicast address.
+Named networks exclude link-local addresses such as the cloud metadata address `169.254.169.254`. A CIDR can include them. Unspecified and multicast addresses always fail.
 
-An `http` URL to a listed target stays `http`, because a local server often has no certificate. Other `http` URLs are still upgraded to `https`. A redirect may lead to a listed target only from a URL the list admitted too, so a public page cannot send `webfetch` into your network. When a local `webfetch` refuses a private target, its error names the `HOST:PORT` to add to `allow_private_hosts` and links to this section, so the model can tell you what to change. The hint is the same whether or not this table exists.
-
-With a proxy set in `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, a request to a listed target goes through the proxy unless `NO_PROXY` names its host. The proxy then resolves the name, so a special-use name such as `localhost` passes only through an `allow_private_hosts` entry. Each fetch reads the list once, when it starts, and an edit applies to the next fetch in every open session. See [Hot reload](#hot-reload).
+- Listed targets keep `http` for local servers without certificates. Other URLs upgrade to `https`.
+- Only another listed URL can redirect to a listed target.
+- Local refusals link here and name the `HOST:PORT` to add to `allow_private_hosts`, even without `[web]`.
+- `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` apply unless `NO_PROXY` names the host. The proxy resolves names, so special-use names such as `localhost` require `allow_private_hosts` there.
+- [Edits](#hot-reload) apply to the next fetch in every session. Running fetches keep their original list.
 
 ### `[serve]`
+
+The [web server](/docs/serve/) reads `[serve]` at startup to restrict browser access.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `allowed_hosts` | string[] | `[]` | More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `"box.tailnet.ts.net"`. Any other name gets 421 |
 | `allowed_origins` | string[] | `[]` | Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `"https://box.tailnet.ts.net"`. Any other origin gets 403 |
 
-`caudra serve`, the [web server](/docs/serve/), answers to `localhost`, to loopback addresses, and to the addresses it listens on. A browser that reaches it under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on another site cannot point a DNS name at your machine and read the server. A request that changes something, and every socket, must come from a page the server served, or from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it starts.
+Only the global `caudra.toml` accepts `[serve]`. Even an empty table invalidates `.caudra/caudra.toml`.
+
+- `caudra serve` accepts `localhost`, loopback addresses, and addresses it listens on. Other names, including Tailscale MagicDNS names, return `421` unless `allowed_hosts` lists them. This prevents another site from pointing its name at your server.
+- Changes and socket connections require the server's own origin or one in `allowed_origins`, such as a TLS proxy.
 
 ```toml
 [serve]
@@ -962,13 +1166,15 @@ allowed_origins = ["https://box.tailnet.ts.net"]
 
 ### `[link]`
 
+`[link]` selects hubs for [linked processes](/docs/serve/nodes/).
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `hubs` | string[] | `[]` | The hubs paired with `caudra link` that `caudra node` links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked. A process that only sends mail, such as `caudra --print`, chooses among the same hubs, and a TUI reaches them through its node |
 | `auto_local` | bool | `true` | Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket |
 | `mail_hub` | string | the local server while `auto_local` is on and it runs, otherwise the only selected paired hub | The paired hub that holds this machine's agent messages, by id or label. With several paired hubs selected and no local server running, set this to choose one |
 
-This table chooses the hubs a [linked](/docs/serve/nodes/) process links to. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The machine's [link limits](/docs/serve/nodes/#link-limits) set what a hub may do here, and the hub that manages the machine changes them.
+Only the global `caudra.toml` accepts `[link]`. Even an empty table invalidates `.caudra/caudra.toml`. The managing hub sets this machine's [limits on hub access](/docs/serve/nodes/#link-limits).
 
 ```toml
 [link]
@@ -977,6 +1183,8 @@ auto_local = false
 ```
 
 ### `[connect]`
+
+`caudra connect` makes a running `caudra serve` reachable over the internet through an encrypted relay connection.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -987,7 +1195,9 @@ auto_local = false
 | `location` | string | `auto` | The hosted relay location. Auto measures latency from this server at registration and keeps the fastest location. Changing location gives the device a new address |
 | `relay` | string | unset | A self-hosted relay URL. Leave unset to use the hosted locations. When set, location must be auto or unset. The relay sees host names, addresses, timing, and volume, never content |
 
-`caudra connect` makes a running `caudra serve` reachable from anywhere through a relay that sees only encrypted traffic. `caudra connect` sets `enabled` and `caudra connect disable` clears it. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot put your server on the internet. The server reads it when it starts.
+Only the global `caudra.toml` accepts `[connect]`. Even an empty table invalidates `.caudra/caudra.toml`, so repositories cannot enable remote access.
+
+The server reads `[connect]` at startup. `caudra connect` sets `enabled` and `caudra connect disable` clears it.
 
 ```toml
 [connect]
@@ -997,11 +1207,13 @@ relay = "https://relay.example.net"
 
 ### `[push]`
 
+`caudra serve` sends mobile notifications through the service each phone registers, such as ntfy or Firebase Cloud Messaging.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `allow_private_endpoints` | bool | `false` | Lets the server push to endpoints on LAN and tailnet addresses, such as a self-hosted ntfy. Loopback and link-local addresses stay refused |
 
-`caudra serve` sends push notifications to the mobile apps through the push service each phone registered, such as ntfy or Firebase Cloud Messaging. By default the server pushes only to public addresses. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot point pushes at your network. The server reads it when it starts.
+Only the global `caudra.toml` accepts `[push]`. Even an empty table invalidates `.caudra/caudra.toml`. The server reads settings at startup and defaults to public destinations. Repositories cannot redirect notifications to your network.
 
 ```toml
 [push]
@@ -1010,11 +1222,13 @@ allow_private_endpoints = true
 
 ### `[memory]`
 
+Every project sees the `default` [shared memory collection](/docs/memory/global/).
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `index` | bool | `false` | Keeps a topic index at the head of the memory view once a project's notes no longer fit a line each. Dreams write its rows, each naming a kind of task and up to 4 notes it needs, at most 40 rows and 4 KiB, and recall reads them for candidates. A row whose note changed stays out until the next dream rewrites the index |
 
-Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. Every project sees the `default` [shared memory collection](/docs/memory/global/).
+Only the global `caudra.toml` accepts `[memory]`. Even an empty table invalidates `.caudra/caudra.toml`.
 
 ```toml
 [memory]
@@ -1023,11 +1237,13 @@ index = true
 
 ### `[projects]`
 
+Caudra matches checkouts across machines by remotes and root commits.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `auto_bind` | bool | `true` | Binds a folder to a project on its own when its remotes and root commits match exactly one project you know. When off, such a match is only suggested, and you bind the folder yourself |
 
-Caudra ties each folder to a project that holds across checkouts and machines, from the folder's remotes and root commits. A second clone of a repository joins the project of the first. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one.
+Only the global `caudra.toml` accepts `[projects]`. Even an empty table invalidates `.caudra/caudra.toml`. By default, a second clone joins the same project when exactly one project matches.
 
 ```toml
 [projects]
@@ -1036,13 +1252,12 @@ auto_bind = false
 
 ## Plugins
 
-The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.
+`[plugins]` configures built-in tools without Lua.
 
-Each feature checks its own options at startup. A typo, a wrong type, or an unknown plugin name is an error at startup.
-
-`enabled = false` turns off the tools that key produced, under the names they are registered with today, so `plugins.bash` turns off `shell` and `plugins.edit` turns off `file_edit` and `file_apply_patch`. To name a tool directly, use `agent.disabled_tools`, described in [Disabling tools](/docs/tools/#disabling-tools).
-
-This table is for built-in tools only, and it works without Lua. Your own plugins go in `~/.config/caudra/lua/` and need `lua_plugins` turned on. See [Plugins](/docs/plugins/).
+- All bundled features start enabled. `enabled = false` disables the tools for that key. `plugins.bash` controls `shell` and `plugins.edit` controls `file_edit` and `file_apply_patch`.
+- To [disable individual tools](/docs/tools/#disabling-tools), use `agent.disabled_tools`.
+- Typos, wrong types, and unknown plugin names cause startup errors.
+- Your own [experimental Lua plugins](/docs/plugins/) go in `~/.config/caudra/lua/` and require `experimental.lua_plugins`.
 
 ```toml
 [plugins.bash]
@@ -1054,7 +1269,7 @@ enabled = false
 
 ### `plugins.index`
 
-`file_index` executes as a native Workcell tool, and this table keeps the `plugins.index` key it was configured under. The file-size limit accepts 1 through 16 MiB to bound parser memory and work.
+`plugins.index` sets the `file_index` size limit from 1 to 16 MiB.
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
@@ -1062,7 +1277,7 @@ enabled = false
 
 ### `plugins.skill`
 
-`skill` executes as a native Caudra tool. This table keeps its existing configuration key.
+`plugins.skill` configures the built-in `skill` tool.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -1079,7 +1294,7 @@ enabled = false
 
 ### `plugins.task`
 
-`task` executes as a native Caudra tool. This table keeps its existing configuration key.
+`plugins.task` configures the built-in `task` tool.
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
@@ -1087,11 +1302,11 @@ enabled = false
 
 ## Validation
 
-If a value is below its minimum or above its maximum, Caudra shows a `ConfigError` with the field name, the value, and the bound it crossed.
+For an out-of-range value, `ConfigError` names the field, its value, and the limit it crossed.
 
 ## Directory layout
 
-Caudra follows platform directory conventions. On Linux and macOS that is XDG. On Windows, config, data, state, and logs all live under Roaming AppData (Windows has no separate state dir in this layout).
+Caudra uses XDG directories on Linux and macOS and Roaming AppData for config, data, state, and logs on Windows.
 
 | Purpose | Linux / macOS | Windows |
 |---------|---------------|---------|
@@ -1102,21 +1317,27 @@ Caudra follows platform directory conventions. On Linux and macOS that is XDG. O
 | Cache | `~/.cache/caudra/` | `%LOCALAPPDATA%\caudra\` |
 | Scratch | `$TMPDIR/caudra/` | `%TEMP%\caudra\` |
 
-Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `init.lua`, `.env` and `commands/`. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\caudra` on Windows, separate from these runtime directories.
+- Config holds `caudra.toml`, `permissions.toml`, `mcp.toml`, `providers.toml`, `init.lua`, `.env` and `commands/`.
+- State holds sessions, their images and PDFs in `media/`, auth tokens, memories, plans, model jobs, and [backups](#backups). Removing `…/state/caudra/projects/<project-id>/` clears that project's state, including notes and plan documents. The ID combines the directory name and a hash of its path.
+- On Windows, the installer puts the binary in `%LOCALAPPDATA%\caudra`.
 
-Scratch holds work that belongs outside your project, such as a file the model writes while thinking or a temporary a command leaves behind. Each project gets its own subdirectory, named by the project directory plus a three-word phrase derived from its path, as in `caudra-heroic-easy-grouse`. Two checkouts sharing a name get different phrases, so they cannot overwrite each other. The phrase is derived rather than drawn at random, so a project returns to the same directory on every run. Caudra creates it at startup and points `TMPDIR`, `TMP`, and `TEMP` at it, so every command Caudra runs puts its own temporary files there instead of the shared temp root. The model is told the path, and writing anywhere under the scratch root needs no approval. Paths beside the root still ask.
+Scratch keeps temporary work outside the project.
 
-The choice of subdirectory is fixed when Caudra starts. `/cd` changes the project but keeps the subdirectory, which is why approval covers the whole root rather than one project's share of it. Directories are owner-only, and Caudra refuses to use one that turns out to be a symlink. Caudra never deletes them, so they last as long as your system keeps its temp root.
+- At startup, Caudra creates a directory such as `caudra-heroic-easy-grouse`. The three words come from the project path, so same-named checkouts get different directories and a project gets the same one on every run. `/cd` keeps the directory chosen at startup.
+- The model sees the path. Commands get it in `TMPDIR`, `TMP`, and `TEMP`. Writes anywhere under the scratch root need no approval. Adjacent paths still require approval.
+- Scratch directories are owner-only. Caudra rejects symlinks and leaves cleanup to the system.
 
-State that belongs to one project sits under `…/state/caudra/projects/<project-id>/`, where the id is the project directory name plus a hash of its path. Memory notes and plan-mode documents both live there, so removing that directory clears everything Caudra kept for the project.
+`CAUDRA_NAMESPACE` selects one directory name for all platform paths. Project `.caudra/` directories stay shared.
 
-Development builds compiled with debug assertions use `caudra-debug` for every platform directory. This keeps global config, sessions, auth, logs, and caches separate from release builds. Per-project `.caudra/` directories remain shared.
-
-Set `CAUDRA_NAMESPACE` to choose the directory name yourself instead of letting the build profile pick it. The value is a single directory name, so `CAUDRA_NAMESPACE=caudra-review` reads and writes `~/.config/caudra-review/`, `~/.local/state/caudra-review/`, and the rest. Use it to give a run its own config and session store, or to point a debug build at your release directories. A value that cannot be a directory name, such as one holding a path separator or `..`, stops Caudra with an error rather than falling back. An empty value counts as unset. Per-project `.caudra/` directories are unaffected.
+- Empty or unset uses `caudra` for releases and `caudra-debug` for debug builds. This separates config, sessions, sign-ins, logs, and caches.
+- `CAUDRA_NAMESPACE=caudra-review` selects `~/.config/caudra-review/`, `~/.local/state/caudra-review/`, and corresponding paths. Use `caudra` to share release directories with a debug build.
+- Invalid names, including path separators or `..`, stop startup with an error.
 
 ## Config file versions
 
-Each TOML config file starts with a top-level `version`, the version of its format. A file without the key predates versioning, so Caudra reads it as version 1 and adds the key when it upgrades the file. A build that finds a newer version than it reads refuses the file instead of guessing what it means, with an error that says the file needs a newer Caudra and where its backup is.
+The top-level `version` identifies a TOML file's format.
+
+Caudra adds a missing `version` on upgrade. A file at a newer version than this build reads fails to load with an error that says it needs a newer Caudra and names the backup.
 
 | File | Version | Without `version` | Newer than this build reads |
 |------|---------|-------------------|-----------------------------|
@@ -1126,21 +1347,30 @@ Each TOML config file starts with a top-level `version`, the version of its form
 | `providers.toml` | 6 | Read as version 1 | Caudra stops with an error |
 | `plugin.toml` | 1 | Read as version 1 | Every permission of that plugin is denied |
 
-When a release changes a format, it raises the version and Caudra upgrades older files as it reads them. A renamed key or tool name gets its new name, and a removed key is commented out rather than deleted. If an old key and its new name are both set, or the upgraded file would not load, Caudra leaves the file unchanged and shows the error.
+Caudra upgrades older formats on read when a release raises `version`.
 
-`init.lua`, which runs only with Lua plugins turned on, has no version because it is a script. To share one `init.lua` across releases, branch on [`caudra.version()`](/docs/lua-api/#caudra-version).
+- Caudra renames keys and tools and comments out removed keys.
+- If both names occur or the result fails to load, Caudra reports the error and leaves the file unchanged.
+- The experimental Lua script `init.lua` has no format version. To share it across releases, branch on [`caudra.version()`](/docs/lua-api/#caudra-version).
 
 ### Global and project files
 
-At startup, Caudra rewrites each global file that is behind its format, after it saves a [backup](#backups). It does this only while no other Caudra process is running, because an older Caudra that is still open would refuse the upgraded file the next time it reloads it. While another session is open, Caudra reads the file upgraded in memory and leaves it unchanged on disk. A notice names the open sessions, and the next start tries again. Until then, saving to that file from inside Caudra fails with an error that says how to finish the upgrade. That covers `/env`, switching a feature in `/decisions`, turning a server on or off in `/mcp`, and saving a key in `/login`.
+At startup, Caudra rewrites each outdated global file after saving a [backup](#backups), but only when no other Caudra process is running. An older Caudra that is still open would refuse the upgraded file on its next reload.
 
-Caudra never rewrites the files in a project's `.caudra/` directory on its own, because they are usually committed and your teammates may run an older Caudra. It reads them upgraded in memory and shows a notice that names the command to update them.
+- With other sessions open, Caudra lists them, uses the upgraded settings without rewriting the files, and retries at the next start. Saves to those files fail with instructions to finish the upgrade. This affects `/env`, feature changes in `/decisions`, server switches in `/mcp`, and key saves in `/login`.
+- Caudra reads upgraded project settings without rewriting `.caudra/` files that teammates might share. A notice gives the upgrade command.
 
-`caudra config migrate` upgrades the global files on demand, and `--project` adds the project files of the current directory. It prints what changed in each file and where the backup is. While another Caudra process is running it writes nothing, lists the open sessions, and exits with an error. `--dry-run` prints each change with a diff and writes nothing, so it works while sessions are open. After `--project`, teammates need the same Caudra release or a newer one to read the files.
+| Command | Result |
+| --- | --- |
+| `caudra config migrate` | Upgrades global files and lists changes and backup paths. If another process is running, lists open sessions and exits with an error without writing. |
+| `caudra config migrate --project` | Includes the current directory's project files. Teammates then need the same release or newer. |
+| `caudra config migrate --dry-run` | Shows a diff for each change without writing, even with open sessions. |
 
 ### Upgrade notes
 
-Every line the upgrade changes gets a comment above it with the Caudra release, the date, what changed, and why. The comments you wrote on that line stay below a lone `#`. A removed key stays as a commented-out line. For example, this file:
+Above each changed line, Caudra comments on what changed and why, with the release and date.
+
+Your comments stay below a single `#`. Removed keys stay as comments. Before the upgrade:
 
 ```toml
 # My settings
@@ -1153,7 +1383,7 @@ python_execution = 40
 defer_builtin_tools = true
 ```
 
-reads like this after the upgrade:
+After the upgrade:
 
 ```toml
 # My settings
@@ -1174,7 +1404,9 @@ code = 40
 
 ### Backups
 
-Before Caudra rewrites a file, it copies the original byte for byte into `backups/` in the [state directory](#directory-layout). Backups are owner-only, and Caudra never deletes them. The time in a name is UTC, so a later upgrade never overwrites an earlier backup.
+Before rewriting a file, Caudra saves an exact copy under `backups/` in the [state directory](#directory-layout).
+
+Only the owner can access backups. UTC timestamps distinguish successive upgrades. Caudra keeps every backup.
 
 | Backup | Path under `backups/` |
 |--------|-----------------------|
@@ -1183,35 +1415,35 @@ Before Caudra rewrites a file, it copies the original byte for byte into `backup
 | `caudra.db` before a schema upgrade | `caudra.db.v<from>.bak` |
 | `caudra.db` before `caudra permissions repair-review --apply` | `caudra.db.permission-review-<ID>.bak` |
 
-`<from>` is the version the file had, and `<project-id>` is the same id as in the project's state directory. Database backups that earlier releases made stay beside `caudra.db`.
+`<from>` is the original version. `<project-id>` matches the project state directory. Older database backups remain beside `caudra.db`.
 
-A database backup from schema 44 on refers to its images and PDFs in `media/` rather than holding them. Prune never removes a media file that a backup refers to, so backups keep their media, and `caudra storage prune` reports the space that only backups keep. To restore such a backup, copy it over `caudra.db` in a state directory that still has the `media/` directory the backup was made with. Prune caches the hashes each backup refers to in `<backup>.media`, and deletes that file once you delete its backup.
+- To restore a database backup that references images or PDFs, copy it over `caudra.db` with the original `media/` directory in place.
+- `caudra storage prune` preserves media that backups reference and reports the space only backups use. It removes `<backup>.media` after you delete the backup.
 
 ### Rolling back
 
-An older Caudra cannot read a file at a newer version. To go back to an older release, copy the backup over the file, for example:
+An older Caudra cannot read newer config formats, and `caudra rollback` leaves config files in place.
+
+To restore the older format, copy the backup over the file:
 
 ```bash
 cp ~/.local/state/caudra/backups/config/global/caudra.toml.v1.20261020T101500Z.bak ~/.config/caudra/caudra.toml
 ```
 
-`caudra rollback` restores only the previous binary. The restored file loses any change made after the upgrade. The next time a newer Caudra starts with no other session open, it upgrades the file again.
+Restoring the backup discards later edits. A newer Caudra upgrades the file again at the next start with no other sessions open.
 
 ## Personal Instructions
 
-Caudra loads project instruction files such as `AGENTS.md` and `CLAUDE.md` from the git root down to the working directory, see [Context](/docs/context/#instruction-files). On top of those, you can add:
+At session start, Caudra adds [instruction files](/docs/context/#instruction-files) to the system prompt.
 
-- `AGENTS.local.md` in any of those project directories for per-directory preferences (gitignored)
-- `~/.config/caudra/AGENTS.md` for preferences that apply to all projects
-
-All of these are added to the system prompt at the start of every session.
+- Project rules come from files such as `AGENTS.md` and `CLAUDE.md` between the Git root and the working directory.
+- `AGENTS.local.md` in any of those directories adds personal preferences that Git ignores.
+- `~/.config/caudra/AGENTS.md` applies to every project.
 
 ## Memory
 
-The `memory` tool keeps project notes as Markdown files under the state directory, scoped per project:
+The `memory` tool saves each project's Markdown notes in `…/state/caudra/projects/<project-id>/memories/`.
 
-`…/state/caudra/projects/<project-id>/memories/`
-
-That is `~/.local/state/caudra/…` on Linux and macOS and `%APPDATA%\caudra\…` on Windows. The Memory model summarizes the notes in the background for the view in the system prompt. Set [`agent.summarize_memory`](#agent) to `false` to stop that spend. [Memory](/docs/memory/) covers the journal, the view, and the `/memory` inspector.
+The [state directory](#directory-layout) starts at `~/.local/state/caudra/` on Linux and macOS or `%APPDATA%\caudra\` on Windows. The `Memory` model summarizes notes in the background for the system prompt. Set [`agent.summarize_memory`](#agent) to `false` to avoid that cost. [Memory](/docs/memory/) covers the journal, the view, and `/memory`.
 
 Related pages: [Skills](/docs/skills/), [CLI](/docs/cli/), [Providers](/docs/providers/#providers-toml).

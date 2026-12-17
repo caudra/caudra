@@ -5,36 +5,54 @@ description: "Share a session a native Caudra process owns with ACP clients, wit
 
 ## Native session controls (experimental)
 
-An ACP host can expose an existing native session through its own controller. Clients load that session by its existing id and share the owner's live conversation, queue, permissions, and questions. The owner still saves the session and controls its lifetime. Closing the session or disconnecting detaches that connection without stopping the native owner or another controller's work. Prompts it queued stay in the queue and run in their turn.
+Load a native session by its existing ID to share the owner's live conversation, queue, permissions, and questions through an ACP host. The owner saves the session and decides when it ends. Closing or disconnecting detaches only your connection. Other work continues and your queued prompts still run.
 
-Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request` rather than succeeding without doing anything. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
+Check `_meta.caudra.features` on `session/new`, `session/load`, `session/resume`, or `session/fork` before offering controls. Unsupported controls return `invalid_request`. A busy session, a finished target, or an unavailable runtime can also prevent a change.
 
-Sessions that `caudra acp` starts offer some of these controls too. They always offer `autopilot`, `hooks`, `session/revert`, and `session/unrevert`, and run [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/sdk/#hooks) do. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and a `_caudra/permission/resolved` with `by: "autopilot"`.
+Sessions started by `caudra acp` always offer `autopilot`, `hooks`, `session/revert`, and `session/unrevert`. While autopilot is engaged, the client still gets each permission prompt. When autopilot answers first, the client gets `$/cancel_request` for the prompt and `_caudra/permission/resolved` with `by: "autopilot"`.
 
-Every request below takes `sessionId`. A `?` marks an optional field. Hook, goal, and autopilot actions go inside a `request` object.
+Every control takes `sessionId`. A `?` marks an optional field.
 
 | Method | Other params | Result |
 | --- | --- | --- |
-| `_caudra/hooks/control` | `request: {action, ...}` from the hook table below | `{kind, detail?}`, with `kind` such as `hooks`, `hook`, `firings`, or `controls` |
-| `_caudra/goal/control` | `request: {action: "set", condition}`, `{action: "clear"}`, or `{action: "setContinuationLimit", limit}` | Set returns `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}`. Clear returns `{cleared}`, the condition of the active goal or finished result it removed, or `null` when neither existed. Setting the limit returns `{}` |
-| `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
-| `_caudra/session/revert` | `itemId` or [`at`](#revert-at-an-anchor), `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert. A refusal is `{status: "refused", reason, detail}`, as [Revert and unrevert](#revert-and-unrevert) describes |
-| `_caudra/session/unrevert` | None | The same status shape as revert |
-| `_caudra/session/implementPlan` | `clearContext?` | Implements the plan the session finished in Plan, as the TUI's **Plan complete** form does, and switches the session to Build. Without `clearContext`, the plan runs in this session, and the answer is `{}` once the run is queued. With `clearContext: true`, the plan starts in a new session, and the answer is `{sessionId, warning?}`, where `warning` says what of the plan did not reach the new session. With no plan waiting, it fails with `invalid_request` and `data.kind: "noPlan"` |
-| `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation. A running task takes the change at its next request, and a stopped task keeps it for its next continuation |
-| `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
-| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, `{status: "notIssued"}`, or `{status: "idle"}`. A stale id never cancels a later run. An id the owner has handed out but not started yet is answered `cancelled`, and that run starts cancelled. An id the owner has not handed out is answered `notIssued` and cancels nothing, so it never stops the run that takes that id later |
-| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?`, `catchUp?`, `summarize?`, `suggest?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
-| `_caudra/btw/cancel` | `runId?` | `{cancelled}`. With `runId`, it stops only that run, so a late stop cannot cancel its replacement. Without it, it stops the last side question a client asked in the session |
+| `_caudra/hooks/control` | `request: {action, ...}` | [Hook controls](#hook-controls) |
+| `_caudra/goal/control` | `request: {action: "set", condition}` | `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}` |
+| `_caudra/goal/control` | `request: {action: "clear"}` | `{cleared}` holds the removed active or finished goal's condition, or `null` if neither existed. |
+| `_caudra/goal/control` | `request: {action: "setContinuationLimit", limit}` | `{}` |
+| `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `request: {action: "stop"}` | `{engaged, goal}` with the goal result or `null` |
+| `_caudra/session/revert` | `itemId` or [`at`](#revert-at-an-anchor), `mode` of `conversation`, `files`, or `both` | [Revert status](#revert-and-unrevert) |
+| `_caudra/session/unrevert` | None | Same status as revert |
+| `_caudra/session/implementPlan` | `clearContext?` | [Run a completed plan](#run-a-completed-plan) |
+| `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. Set at least one setting. Without `taskId`, changes the main chat. Running tasks switch on the next request, stopped tasks on continuation. |
+| `_caudra/session/retryNow` | `taskId?` | `{}`. Ends the current retry delay without resending the last prompt. |
+| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | [Cancellation status](#shared-native-queues-and-boundaries) in `_meta.caudra.cancel` |
+| `_caudra/btw/ask` | `question`, `taskId?`, `newThread?`, `clarify?`, `catchUp?`, `summarize?`, `suggest?` | `{asideId, runId}` for a [native side question](#native-side-questions) |
+| `_caudra/btw/cancel` | `runId?` | `{cancelled}`. Without `runId`, stops the last side question a client asked in the session. |
 
-A plan waits from the end of the run that wrote it in Plan until the next prompt, a switch out of Plan, its implementation, a revert, or a move to another directory or prompt profile. A `clearContext` request that fails leaves the session in Plan with its plan waiting. ACP sends no update for the wait. `caudra serve` reports it as the `{"blocked": "plan"}` [session status](/docs/serve/events/#session-status). A restart of the host forgets it.
+### Run a completed plan
 
-Every connection attached to a native session gets the same `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended` notifications as above for every side question the owner runs. That includes questions asked in the TUI or by another connection. `controller` is left out when the question was asked in the TUI, and the notifications can also carry:
+`_caudra/session/implementPlan` implements the plan the session finished in Plan and switches the session to Build, as the TUI's `Plan complete` form does.
 
-- `taskId`, the task whose conversation the question reads. It is left out for the main conversation.
-- `clarifying: true` when the question asks about a question form waiting for an answer, asked in the TUI or with `clarify`. A client continues that thread only by asking with `clarify` again.
+| Request | Result |
+| --- | --- |
+| Omit `clearContext` | `{}` once the run queues in this session |
+| `clearContext: true` | `{sessionId, warning?}` for a new session. `warning` describes missing plan content. Failure leaves the original in Plan with the plan waiting. |
+| No plan waiting | `invalid_request` with `data.kind: "noPlan"` |
 
-The owner runs one side question at a time. An ask while one runs fails with `invalid_request`: `a side question is still being answered`. So when two clients ask at once, only the first question runs, and the TUI keeps nothing of the refused one. Either client can stop the running question with its `runId`, and every client then gets `_caudra/btw/ended` with `outcome: "cancelled"`.
+A plan waits after its writing run ends until implementation, another prompt, leaving Plan, a revert, or a directory or prompt profile change. A host restart forgets the wait. Only `caudra serve` reports the wait as [session status](/docs/serve/events/#session-status) `{"blocked": "plan"}`. ACP sends no wait update.
+
+### Native side questions
+
+The owner chooses the main or task conversation for `_caudra/btw/ask` and runs one [side question](/docs/acp/sessions/#side-questions-experimental) at a time.
+
+- A competing ask returns `invalid_request` and `a side question is still being answered`. The TUI discards the refused question.
+- Every attached connection receives `_caudra/btw/started`, `_caudra/btw/update`, and `_caudra/btw/ended`, even for another client's questions. TUI questions omit `controller`.
+- `taskId` identifies the task and is absent for the main chat. `clarifying: true` marks questions about a waiting form, including TUI questions. Send `clarify` again to continue that thread.
+- Any client can stop the question by `runId` without risking its replacement. All clients then get `_caudra/btw/ended` with `outcome: "cancelled"`.
+
+### Hook controls
+
+`_caudra/hooks/control` runs [hooks](/docs/hooks/) as [SDK sessions](/docs/headless/sdk/#hooks) do. Send `sessionId` and a `request` object. Each action rejects unknown fields. A `?` marks an optional field.
 
 | Hook `request.action` | Other request fields |
 | --- | --- |
@@ -44,13 +62,33 @@ The owner runs one side question at a time. An ask while one runs fails with `in
 | `history` | `name?`, `limit?` |
 | `pause`, `resume` | None |
 
-These action objects reject unknown fields. `arm` without `spec` arms a hook the session registered, and with one registers it, in the shape the [`hook_arm` control](/docs/headless/sdk/#hook-controls) takes. Arming uses a manual origin and follows the session's [permissions](/docs/hooks/#permissions). When the mode and rules leave it to a person and nobody approved the same registration before, the session sends `session/request_permission` with the whole registration in `rawInput` and arms the hook only once it is allowed. Plan mode and a deny rule refuse it without asking. A hook stopped for approval lists with an `availability` of kind `needs_approval` and its `reason`. History stays within the attached session. Response `detail` keeps the native snapshot's field names. Hook errors retain their typed error in `error.data.error`.
+- Without `spec`, `arm` uses a registered hook. With `spec`, it registers the hook using the [`hook_arm` shape](/docs/headless/sdk/#hook-controls).
+- Manual arming follows [hook permissions](/docs/hooks/#permissions). Plan mode and deny rules refuse without asking. When human approval is required and the registration lacks prior approval, `session/request_permission` includes the whole registration in `rawInput`. Only approval arms it.
+- A hook awaiting approval lists `availability` with kind `needs_approval` and a `reason`. History covers only the attached session.
+- The response is `{kind, detail?}`. Examples of `kind` include `hooks`, `hook`, `firings`, and `controls`. `detail` uses native snapshot field names. Read typed hook errors in `error.data.error`.
 
-A native fork is offered only when the owner can create and retain the child session. It uses the owner's live history rather than a saved copy of the parent. Keep the same `cwd` and pass no new MCP servers or additional directories. The fork response supplies the child's id. Its `_meta.caudra.fork` holds `{draft, warning, loadRequired: true}`, so load the child before prompting. Detaching the parent does not detach the child.
+### Native forks
+
+An owner offers a native fork only when it can create and keep the child session. The fork copies the owner's live history rather than a saved copy of the parent.
+
+1. Keep `cwd` and pass no new MCP servers or additional directories.
+2. Read the child ID and `_meta.caudra.fork` with `{draft, warning, loadRequired: true}`.
+3. Load the child before prompting. Detaching the parent leaves the child attached.
 
 ### Goal and autopilot state
 
-Structured clients whose session lists `goal/state` receive `_meta.caudra.goalState` on new, load, resume, and fork responses, including attachments to a TUI-owned session. Live sessions returned by `session/list` carry it too. Its shape is `{revision, goal, autopilot}`. `goal` is `null` when no goal is active or retained as a finished result. Otherwise it contains:
+[Structured clients](/docs/acp/structured-output/) with `goal/state` get complete goal and autopilot snapshots even when attaching to a TUI session. Plain clients get neither metadata nor notifications.
+
+| Source | State |
+| --- | --- |
+| New, load, resume, fork, and live `session/list` entries | `_meta.caudra.goalState` with `{revision, goal, autopilot}` |
+| `_caudra/goal/state` | `{sessionId, revision, goal, autopilot}` for web, TUI, and autopilot changes, including evaluations and automatic stops. Use this instead of inferring state from `_caudra/event`. |
+
+Keep the higher unsigned `revision` across responses and notifications to ignore late replies. Revisions increase within the owner's process and can reset on restart. Replace session state on reload.
+
+`autopilot` contains two booleans, `{engaged, ownsGoal}`.
+
+`goal` is `null` without an active or retained finished goal. Otherwise it contains these fields:
 
 | Field | Value |
 | --- | --- |
@@ -63,37 +101,61 @@ Structured clients whose session lists `goal/state` receive `_meta.caudra.goalSt
 | `kickoffPending` | Whether the goal still awaits its first run |
 | `setAtMs` | When the goal was set, in Unix milliseconds |
 
-`autopilot` is `{engaged, ownsGoal}`, both booleans. `idle` means the session keeps the goal but no run pursues it; `running` means a run is working on it. A pending kickoff or a goal waiting for background work or an outside change has phase `waiting`. A finished goal keeps its condition and verdict until replaced or cleared. Clear returns the removed condition for a finished result too, so a client showing `finished` can report that the result was dismissed.
+Reload restores the owner's or saved session's goal and autopilot state.
 
-The `_caudra/goal/state` notification carries `{sessionId, revision, goal, autopilot}` with the same complete state. `revision` is an unsigned integer that increases with changes for the lifetime of the process holding the session. Keep the higher revision, whether it came from metadata or a notification, so a late response cannot overwrite newer state. A process restart may reset it; a reload replaces the client's session state.
-
-Changes made in the web UI, the TUI, or by autopilot use this notification, including evaluation results and automatic stops. Clients do not need to infer state from `_caudra/event` status messages. Plain ACP clients receive neither this metadata nor these notifications.
-
-A session loaded again reads its goal and autopilot from the owner or saved session. A pending kickoff or saved timed wait stays `waiting`; a stalled goal stays `stalled`. Other unfinished goals reopen as `idle`, including an interrupted evaluation. Stop, an evaluator failure, or a run limit also leaves a retained goal `idle` when nothing is scheduled.
+| Phase | Meaning and reload |
+| --- | --- |
+| `idle` | The session keeps the goal, but no run pursues it. A stop, an evaluator failure, or a run limit leaves a retained goal `idle` when nothing is scheduled. On reload, every unfinished goal the rows below do not keep, including an interrupted evaluation, reopens as `idle`. |
+| `running` | A run works on the goal. |
+| `checking` | An evaluation checks the goal. |
+| `waiting` | A pending kickoff, or a goal waiting for background work or an outside change. A pending kickoff or saved timed wait stays `waiting` on reload. |
+| `stalled` | Stays `stalled` on reload. |
+| `finished` | Keeps the condition and verdict until replaced or cleared. Clear returns the removed condition for a finished result too, so a client can report that the result was dismissed. |
 
 ### Session notices
 
-Structured clients whose session lists `session/notices` get the rows the TUI writes into a session as `_caudra/event` events of type `notice`. These cover goal checks and results, autopilot rows, model reroutes, account switches, and reminders and messages Caudra added to the conversation. Each event has `kind`, `tone` (`info`, `success`, `warning`, `error`, or `autopilot`), and `text`. `observation: true` marks text the model was shown, whose first line is its title. A later notice with the same `slot` replaces the earlier row. Without a `slot`, show one row per `eventId`, even if two rows have the same text.
+Structured clients with `session/notices` receive TUI rows as `_caudra/event` notifications of type `notice`. They cover goal checks and results, autopilot, model reroutes, provider account switches, reminders, and messages Caudra adds.
 
-Live notices carry the run's `runId`, and a connection that attaches mid-turn gets each one once. A load replays the saved ones after the message they follow, with a `null` `runId`. Notices that only report a wait, such as a deferred goal check, are not saved.
+| Field | Display rule |
+| --- | --- |
+| `kind`, `tone`, `text` | Show the text with tone `info`, `success`, `warning`, `error`, or `autopilot`. |
+| `observation: true` | The model saw this text. Use its first line as the title. |
+| `slot` | Replace the previous row in this slot. Without a slot, show one row per `eventId` even for identical text. |
+| `runId` | Live notices carry the run's `runId`, and a connection that attaches mid-turn gets each one once. A load replays saved notices after the message they follow, with a `null` `runId`. Notices that only report a wait, such as a deferred goal check, do not replay. |
 
 ### Revert and unrevert
 
-`_caudra/session/revert` works as a [conversation revert](/docs/sessions/revert/#conversation-revert) or a [file revert](/docs/sessions/revert/#file-revert) does in the TUI. A revert with `mode` `files` or `both` first answers `preview` and changes nothing. Send the same revert again to run it. The preview belongs to the session, so any attached client, or the TUI that owns the session, can confirm it. Only the first confirm runs. The next confirm finds nothing to run and is refused.
+`_caudra/session/revert` in `files` or `both` mode asks for confirmation before it changes files, as a TUI [file revert](/docs/sessions/revert/#file-revert) does.
 
-A turn that starts after the preview drops it, and the next confirm is refused with reason `files`. Another revert, an unrevert, or a rewind also drops the preview. Asking for the same revert after that previews it again.
+```mermaid
+sequenceDiagram
+  Editor->>Caudra: _caudra/session/revert with files
+  Caudra-->>Editor: preview
+  Browser->>Caudra: Same revert to confirm
+  Caudra-->>Browser: applied
+  Editor->>Caudra: Confirm again
+  Caudra-->>Editor: refused
+```
 
-A refusal leaves the conversation where it was, and only an `unsettled` one can have changed files. `detail` explains the refusal in words, or is `null`. `reason` is one of:
+Use `conversation` for a [conversation revert](/docs/sessions/revert/#conversation-revert). Revert and `_caudra/session/unrevert` return `{status}` with `applied`, `rewound`, `preview`, `unchanged`, or `refused`.
 
-- `busy`: a turn runs, a permission prompt or a question waits for an answer, or a cancel is still stopping a turn. So does another session in the same directory that runs a turn or is starting.
-- `target`: the conversation cannot go back to `itemId` or `at`.
-- `files`: the file half changed nothing, for example because of a conflict or missing records.
-- `unsettled`: a file operation stopped part way. The session keeps the revert pending, and `_caudra/session/unrevert` puts back what it changed.
-- `history`: Caudra could not read the stored conversation.
+- `preview` changes nothing. Any attached client or the owning TUI can repeat the request to confirm. Only the first confirmation runs.
+- A new turn invalidates the preview. Confirmation then fails with `files`. Another revert, unrevert, or rewind also drops it. Requesting the same revert then previews again.
+- `{status: "refused", reason, detail}` leaves the conversation unchanged. `detail` explains why or is `null`. Only `unsettled` can leave file changes.
+
+| `reason` | Cause or recovery |
+| --- | --- |
+| `busy` | A turn runs or is stopping, a permission or question awaits an answer, or another session in this directory starts or runs a turn. |
+| `target` | The conversation cannot return to `itemId` or `at`. |
+| `files` | No file changes, for example after a conflict or missing records. |
+| `unsettled` | File changes stopped partway. The revert stays pending. Use `_caudra/session/unrevert` to restore files. |
+| `history` | Caudra could not read the saved conversation. |
 
 ### Revert at an anchor
 
-A client with [structured output](/docs/acp/structured-output/) finds `session/revertAt` in a session's features when that session offers `session/revert`. Such a session takes `at` in place of `itemId` on `_caudra/session/revert`, and in place of `messageId` on `_caudra/session/fork`. Passing both, or neither, fails with `invalid_params`. `at` names a row of the conversation by the ids a load replays, in one of these shapes:
+[Structured clients](/docs/acp/structured-output/) with `session/revert` also get `session/revertAt` to target a row from the current `session/load` replay.
+
+Use `at` instead of `itemId` on `_caudra/session/revert` or `messageId` on `_caudra/session/fork`. Sending both selectors or neither returns `invalid_params`.
 
 | `at` | Keeps |
 | --- | --- |
@@ -102,22 +164,40 @@ A client with [structured output](/docs/acp/structured-output/) finds `session/r
 | `{"messageId", "role": "thought", "part"}` | The reply up to the end of its thinking run `part`, the `<n>` in the run's `<message id>:thought:<n>` |
 | `{"toolCallId"}` | The reply up to that tool call and its result, along with the results of the calls made beside it. The call must have its own result, and so must every call made beside it |
 
-`role` takes `part` only when it is `thought`, and a message never goes with `toolCallId`. Any other shape fails with `invalid_params`. An anchor resolves only among the rows a load replays, the conversation as it stands now.
+| Condition | Revert | Fork |
+| --- | --- | --- |
+| Invalid shape, including `part` outside `thought` or a message with `toolCallId` | `invalid_params` | `invalid_params` |
+| Missing message, role, or thought part, missing or duplicate call ID, or missing result for any parallel call | `refused` with `target` | `invalid_params` |
+| Unreadable history | `refused` with `history` | `internal_error` |
 
-A revert is refused with reason `target`, and a fork fails with `invalid_params`, when the conversation has nothing to go back to at the anchor:
+New, load, resume, and fork responses include `_meta.caudra.pendingRevert`. When it changes, every attached structured client receives `_caudra/session/revertPending` with `sessionId` and `pending`.
 
-- No row of the conversation has that `messageId` and `role`, or the message has no thinking run `part`.
-- No call has that `toolCallId`, or more than one call has it.
-- The call, or a call made beside it, has no result yet.
-
-When Caudra cannot read the stored conversation, a revert is refused with reason `history`, and a fork fails with `internal_error`.
-
-Such a session also carries `_meta.caudra.pendingRevert` on its new, load, resume, and fork responses: `true` while a revert waits that `_caudra/session/unrevert` can undo, and `false` otherwise. Each time that changes, every connection attached to the session with structured output gets `_caudra/session/revertPending` with `sessionId` and `pending`. A revert or a rewind sets it. An unrevert clears it, and so does a prompt that starts a new turn. A revert or unrevert that fails to save leaves it as it was.
+- Revert or rewind sets `true` when `_caudra/session/unrevert` can undo it.
+- Unrevert or a prompt starting a new turn clears it to `false`. A failed save leaves the value unchanged.
 
 ## Shared native queues and boundaries
 
-A shared session's [prompt queue](/docs/acp/prompts/#prompt-queue-experimental) is its owner's queue, so the TUI and every attached client list and change the same entries. Native queue admission keeps the prepared attachments and command context. If a native restart cannot keep that prepared content, a notice names the prompt so it can be resubmitted. Controller ids and labels identify live submissions and echoes. Caudra does not keep them across process restarts.
+The TUI and all attached clients share the owner's [prompt queue](/docs/acp/prompts/#prompt-queue-experimental). Queued prompts keep attachments and command context. If a restart loses that content, resubmit the prompt named in the notice. Controller IDs and labels identify live submissions and echoes only until restart.
 
-Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`, in sessions `caudra acp` starts too. With it, the cancel reaches only that run, so one that arrives after its run ended never reaches the next one. Without it, native cancellation withdraws that controller's unconsumed prompts and cancels the current run. With it, the cancel withdraws them too when it stops a run that a prompt started. A disconnect leaves them queued, and a cancel from a later connection, a reconnect included, never withdraws them. In a shared native session, a cancel of the current run keeps what other controllers queued behind it, and the next of those prompts starts once the cancelled run ends. On an idle session, a cancel with `runId` stops no running work, so it never frees a waiting prompt. If the owner handed out the id for a run that has not started, that run starts cancelled, and it may be an automatic run rather than the waiting prompt's.
+Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`, including in ACP-started sessions. The extension returns `_meta.caudra.cancel`:
 
-When a rewind, retry, revert, or move replaces a session's conversation, every attached client receives `_caudra/session/boundary` with `{sessionId, sequence, epoch, historyRevision, runId}`, the client that asked for it included. This holds in every session, whether the TUI, another client, or the client itself made the change. Clear the old live view and call `session/load` again. The connection receives no further live content until the new replay is attached, and until it loads, requests naming the session fail with `-32002`. `epoch` tracks history rewrites, not every native restart. A restart can advance `sequence` and `runId` without changing `epoch`. Once `/cd` or a worktree removal has moved the session to another directory, every later notice also carries `cwd`, the directory it works in now. Load the session from there. A connection that has not loaded since its last notice gets no second one. For a local session, the `session/load` result names the current directory in `_meta.caudra.cwd`. If the conversation changes again during replay, load is refused with `-32003` so the client can retry.
+| Result | Effect |
+| --- | --- |
+| `{status: "cancelled", runId}` | Stops only that run. If issued but not started, it starts cancelled. This can be an automatic run. |
+| `{status: "stale", currentRunId}` | Leaves the newer run alone. |
+| `{status: "notIssued"}` | No cancellation, even when the owner later issues this ID. |
+| `{status: "idle"}` | No running work to stop. A targeted idle cancel never releases a waiting prompt. |
+
+Native cancellation affects queued work by connection:
+
+- Without `runId`, cancel stops the current run and withdraws the caller's unconsumed prompts. With `runId`, it withdraws them only when stopping a prompt-started run.
+- Other controllers' prompts stay queued. The next starts after cancellation finishes.
+- Disconnect leaves prompts queued. A later connection cannot withdraw them by cancelling, even after reconnecting.
+
+### Reload after a boundary
+
+A rewind, retry, revert, or move that replaces the conversation stops live updates for every attached client until each reloads. This holds in every session, whether the TUI, another client, or the client itself made the change.
+
+1. On `_caudra/session/boundary` with `{sessionId, sequence, epoch, historyRevision, runId}`, clear the old view even if you requested the change. `epoch` tracks rewrites. A native restart can advance `sequence` and `runId` alone.
+2. Call `session/load` before other requests. Until reload, requests naming the session fail with `-32002` and no second boundary arrives. After `/cd` or worktree removal, use `cwd` on this and later notices. Local load results give `_meta.caudra.cwd`.
+3. Retry `-32003` if the conversation changes again during replay.

@@ -13,7 +13,6 @@ Audience: competent devs. Every line earns its place. No hand-holding, no fluff.
 - Plain words over clever idioms: "sends data only to the endpoint you configure", not "never phones home".
 - State facts and why they matter; never perform emphasis.
 - Vary sentence length; uniform 18-24 word cadence reads machine-made.
-- Use Mermaid when a diagram communicates structure more clearly than prose.
 
 ## Banned AI mannerisms
 
@@ -27,6 +26,63 @@ Audience: competent devs. Every line earns its place. No hand-holding, no fluff.
 - Semicolons. Split the sentence or join with "and".
 
 Fine when genuine: anaphora in scannable checklists ("No prompt text / No model output"), contrasts carrying real information ("`session.id` is on by default, `app.version` is not").
+
+## Technical writing
+
+Write so that a reader finds the fact they came for and can act on it. Load `pstack/technical-writing` and `pstack/unslop` before you rewrite a page.
+
+- Open every section with one sentence that says what the thing is or does. Then give the details in the shape that fits them:
+  - a numbered list for steps
+  - a table for options, values, and comparisons
+  - a bullet list for conditions and rules
+  - a diagram for flows, lifecycles, and topology
+- Keep prose for the reason behind a behaviour and for trade-offs. A paragraph runs to four sentences at most.
+- State each fact once on a page. When another page owns the topic, link to it.
+- Lead with what the reader does or sees. Edge cases follow the common case, in a list introduced as limits or edge cases.
+- Write commands, keys, config keys, and UI labels exactly as Caudra shows them, in code formatting.
+
+## Usage, not internals
+
+Write for someone who uses Caudra.
+
+- Keep what a user sees, sets, or acts on: what happens from their side, defaults, limits, config keys, commands, keys, and error messages with what to do about them.
+- Leave out how Caudra works inside: threads, transactions, timing internals, storage formats, compression, schema versions, algorithms, and reasons that only matter to Caudra developers.
+- Keep a limit or edge case only when it changes what the user does.
+
+## The agent as a reader
+
+The `caudra-docs` skill loads one section at a time, by address (`caudra-docs/<page>#<section>`) or through search. Write each section for a reader who arrives at it without the rest of the page.
+
+- Every H2 and H3 makes sense on its own. Name the subject instead of writing "it" or "as above", and link to what the section assumes.
+- Headings name the task or the thing, such as "Resume after a restart" or `[agent] resume_interrupted`. Search and section addresses match on heading words.
+- Call each thing by one name on every page. The Terminology rules decide which name.
+- Never state a fact only in a diagram. The agent reads diagram source, so every node and edge label must read as plain text, and a sentence beside the diagram states its main point.
+
+## Diagrams
+
+Draw a Mermaid diagram when the reader would otherwise build the picture in their head: three or more actors, states, or branches that relate to each other.
+
+| Shows | Type |
+| --- | --- |
+| a decision, precedence, or pipeline | `flowchart` |
+| messages between processes or machines over time | `sequenceDiagram` |
+| the lifecycle of a session, task, commission, or sign-in | `stateDiagram-v2` |
+| a data model, config layering, or ownership | `classDiagram` or `erDiagram` |
+| machines and the network between them | `flowchart` with `subgraph`, or `architecture-beta` |
+| ordering over time, such as retention windows | `timeline` |
+| the features of a large area | `mindmap`, on overview pages only |
+
+- The website and the web UI draw every type the website's renderer (Pele) supports. The TUI `/docs` modal draws flowcharts and state diagrams and shows any other type as its source, so prefer those two when another type adds nothing. [Diagrams](content/markdown.md#diagrams) lists the syntax the TUI draws.
+- Keep a diagram to about 12 nodes. Labels are short and use the same terms as the text.
+- Colour never carries meaning on its own, because the TUI drops it.
+- Place a diagram after the opening sentence of its section. The prose never repeats what the diagram shows.
+- Keep the source readable as text: one statement per line, indented by two spaces.
+
+## Rewriting a page
+
+- Keep every heading anchor. When the words of a heading change, keep the old anchor by ending the heading with `{#old-anchor}`.
+- Keep every fact unless the code shows it is wrong, or it describes [internals](#usage-not-internals). Removing repetition is fine. Name each fact you drop or correct in the commit message, and list each internal you drop.
+- A rewrite may make a page longer only through tables and diagrams. Its prose gets shorter.
 
 ## Terminology
 

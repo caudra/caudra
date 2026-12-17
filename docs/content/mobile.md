@@ -3,146 +3,495 @@ title: "Caudra Mobile"
 description: "Follow and steer sessions from your phone, and get a notification when a session needs you."
 ---
 
-The Caudra app signs in to a running [`caudra serve`](/docs/serve/) like a browser does. It lists the server's sessions, streams chats, answers permission requests and questions, and opens files, changes, and terminals. With notifications on, the server notifies the phone when a session asks for permission, waits for an answer, has a plan ready for review, finishes its turn, or stops with an error.
+Caudra Mobile signs in to a running [`caudra serve`](/docs/serve/) like a browser. Use it to follow sessions, answer questions and permission requests, and open files, changes, and terminals.
 
 ## Install and upgrade on Android
 
-The Android APK is shared with testers and is not yet in an app store. Open the APK on your phone to install it. The iOS app comes later.
+The Android APK is shared with testers and is not yet in an app store. The iOS app comes later.
 
-To upgrade, open the new APK in the system installer or run `adb install -r caudra-dev-arm64.apk` from your computer. Install over the same app using an APK signed with the same key. This keeps your pairing, follows, and waiting messages. Do not uninstall first.
+- To install, open the APK on your phone.
+- To upgrade, open the new APK in the system installer, or run `adb install -r caudra-dev-arm64.apk` from your computer.
+
+Install an upgrade over the app, from an APK signed with the same key, and do not uninstall first. The app then keeps your pairing, follows, and waiting messages.
 
 ## Pair a server
 
-On the computer that runs your sessions, choose how the phone will reach it:
+Pairing signs the app in to `caudra serve` on the computer that runs your sessions.
 
-- For access away from home, run `caudra mobile setup` and choose [Caudra Connect](/docs/connect/) for a private HTTPS address.
-- On a trusted network, run `caudra mobile setup --lan IP`, replacing `IP` with the computer's LAN address. Join the same network on your phone. Traffic on this address uses plain HTTP.
+1. On that computer, run setup for the way the phone reaches it:
 
-Setup asks whether to start the server at login. Restarting the server stops its sessions. When the QR code appears, tap **Scan QR code** in the app. To get a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI.
+   | Command | Address | Use it |
+   | --- | --- | --- |
+   | `caudra mobile setup`, then choose [Caudra Connect](/docs/connect/) | A private HTTPS address | Away from home |
+   | `caudra mobile setup --lan IP`, with the computer's LAN address for `IP` | The LAN address, over plain HTTP | On a trusted network. Join the same network on your phone |
 
-If the camera is unavailable, paste the sign-in link into **Pair a server** and tap **Sign in**. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/sign-in/#another-device) describes.
+2. Answer whether to start the server at login. Restarting the server stops its sessions.
+3. When the QR code appears, tap `Scan QR code` in the app.
 
-The app keeps its sign-in in the phone's encrypted storage. [Devices](/docs/serve/sign-in/#devices) lists it as `Caudra app on Android`. In **Settings**, **Sign out** in a server's **⋮** menu signs the phone out and forgets the server. Signing the phone out in **Devices** works too, and the app then asks for a new link.
+For a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI. If the camera is unavailable, paste the sign-in link into `Pair a server` and tap `Sign in`. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/sign-in/#another-device) describes.
 
-The server's name at the top of the home screen opens the paired servers to switch between them, and **Add server** there pairs another. The app names a server by the name the server gives itself, its host name until someone renames it for every device in [Nodes](/docs/serve/nodes/) or **Linked machines**. To pick a name only this phone uses, choose **Rename…** in the server's **⋮** menu in **Settings**. **Use the server's name** in the same sheet goes back.
+The app keeps its sign-in in the phone's encrypted storage. [Devices](/docs/serve/sign-in/#devices) lists it as `Caudra app on Android`.
 
-One server is one entry, whichever address you paired it at. If you pair a server the app already has, for example first over Tailscale and then at its connect address, the app keeps the new sign-in and adds the old entry's addresses, waiting messages, and drafts to it. It signs the old device out of the server, so notifications arrive once. When the server cannot confirm that sign-out, the app says so, and you can sign the old device out in [Devices](/docs/serve/sign-in/#devices). The app matches a server too old to send its ID at sign-in only by host name. When two entries you paired earlier reach one server, **Paired servers** in **Settings** says so, and **Merge** keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts. A merge keeps the name you gave the kept entry, else the name you gave the other one.
+| To | Do |
+| --- | --- |
+| Sign the phone out and forget the server | In `Settings`, choose `Sign out` in the server's `⋮` menu |
+| Sign the phone out from another device | Sign it out in [Devices](/docs/serve/sign-in/#devices). The app then asks for a new link |
+| Switch between paired servers | Tap the server's name at the top of the home screen |
+| Pair another server | Tap `Add server` in the same list |
+| Give a server a name only this phone uses | Choose `Rename…` in the server's `⋮` menu in `Settings` |
+| Go back to the server's own name | Choose `Use the server's name` in the same sheet |
+
+By default, the app uses the server's own name. This is its host name until someone renames it for all devices in [Nodes](/docs/serve/nodes/) or `Linked machines`.
+
+### Pair a server the app already has
+
+The app keeps one entry per server, whichever address you paired it at.
+
+- When you pair a server the app already has, for example first over Tailscale and then at its connect address, the app keeps the new sign-in. It adds the old entry's addresses, waiting messages, and drafts to it.
+- The app then signs the old device out of the server, so notifications arrive once. When the server cannot confirm that sign-out, the app says so, and you can sign the old device out in [Devices](/docs/serve/sign-in/#devices).
+- The app matches a server too old to send its ID at sign-in only by host name.
+- When two entries you paired earlier reach one server, `Paired servers` in `Settings` says so. `Merge` keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts.
+- A merge preserves the name you gave the retained entry. If you did not name it, the app uses the other entry's custom name.
 
 ## Addresses
 
-After it signs in, the app learns every address that reaches the server, tries them in turn, and shows how the phone reaches it. See [Server addresses](/docs/mobile/addresses/).
+After sign-in, the app learns the [server addresses](/docs/mobile/addresses/) and shows which route it uses.
 
 ## Use the app
 
-- **Sessions.** The home screen opens on **Needs you** when a session waits for an answer, an approval, or a secret, and on **All** otherwise. **Working** lists running turns, and **Finished since you looked** lists sessions that changed after any of your signed-in devices last opened them. Tap the active filter again to return to **All**. A waiting row says what it waits for and how long it has waited. Other rows show the first line of the latest reply, then the project, branch and machine. A session that works or waits for you shows its plan below as a line of dots around the current step, as many as the row holds: green for done, amber for in progress. Stacked dots at either end stand for the steps that do not fit. Tap the line to list every step. The spinner of a working session is violet while its agent builds and pink in Plan mode, where its status reads **Planning**. A finished row has a button that opens its [turn receipt](#review-a-turn). Search finds words in titles and transcripts. **Group** sorts rows by project or by machine. Swipe a row left to archive it or right to pin it, and tap **Undo** to take it back. While the live status reconnects, a banner warns that the status may be out of date. Pull down the list to reconnect. The app tries the addresses again, closest first, opens its sockets again, and reloads the lists. After you answer a session, the chat offers the next one that waits. Tap a session to open its chat. Running [terminals](#terminals) list above the sessions. In **New session**, choose a project and model. If you have several machines or worktrees, choose where to run it. A worktree that a session added sits indented under the worktree where that session worked when it added it, with the session's name and status. **Start session** opens the chat.
-- **Chat.** Replies, reasoning, and tool calls stream as they run. Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. Tap the card to list each notice. A clock above the message box shows the elapsed time. When the turn ends, its footer shows how long it took. Tap **Copy response** there to copy the turn's replies. [Permission requests](#approve-a-call) and questions open as sheets. **Stop** ends a running turn. **Next** sends a follow-up after the turn ends, and **Guide** adds it before the next model request. **Retry now** skips the wait before an automatic retry. If a server restart cuts off a turn, a notice says whether its tasks restarted and what your next prompt does.
-- **Find your place.** Scroll up to read without following new output. **Jump to latest** resumes following. Use **Find in conversation** in the header to step through matches, or **Conversation turns** to jump to a prompt. If you scroll past the header of an expanded row, tap its pinned bar to return to the header or **Collapse** to close the row.
-- **Tool output.** Tap a call to read its output in chat, in a subagent conversation, or in a side answer, and tap its line again to close it. Expand a `batch` or `code` call, then tap a call inside it to inspect that result. Edits show a diff for each file. Shell calls show the command and separate standard output from errors. **Open output** on a shell call, in its action sheet, or on a command in **Tasks** opens the command's output in a sheet of its own, which updates while the command runs. Its header shows the command's status, an icon for whether it runs in the background, and its elapsed time. **Show in chat** scrolls to the call, opening the subagent's conversation first when a subagent ran it. The **⋮** menu copies the command or its output and opens a background command in **Tasks**. While a command holds up its turn, it also offers **Move to background** and **Stop command**, which asks first, on a server that offers them. Markdown keeps its formatting and todo lists show each item's status. For a large event, **Load details** fetches its output. Tap a decision chip to open **Decisions** and read the outcome and timing, including for a call inside a batch.
-- **Reading replies.** Tap a local image to see it full screen. File links open in the editor and numbered footnotes open in a sheet. Tap **Copy code** to copy a code block. Code blocks and the commands in tool cards are coloured by language, and the body of a heredoc, such as the lines after `python3 - <<'PY'`, takes the colours of the program that reads it. A **Review** card pairs each quoted passage with its comment. Tap a document card to open it. For example, a PDF opens in the phone's viewer.
-- **Prompt queue.** Above the message box, a line counts the waiting prompts, such as `2 queued`. Tap it to show them. Open a prompt's menu to move it up or down, switch between **Guide** and **Up next**, or delete it. **Edit** opens it in the message box and **Save** keeps its place. **Send now** releases a prompt from **Held until sent**. **Replace current run** interrupts the turn to run the selected prompt.
-- **Row actions.** Touch and hold a row to open its action sheet. A short swipe left reveals **More**, which opens the same sheet. With a screen reader on, **More** appears below the row. For a reply, choose **Copy** or **Copy as Markdown**. **Cite in composer** quotes a prompt or reply in your draft. In subagent conversations, the sheet offers only copy and open actions. In side answers, it offers copy actions and **Cite in composer**.
-- **Prompt actions.** From a prompt's sheet you can retry it, fork before it, or choose **Edit** to remove it and everything after it. The prompt replaces your draft. **Revert…** asks whether to restore the conversation, the files, or both. **Undo the last revert** reverses it until another prompt starts. The sheet lists only the actions the session supports.
-- **Finished plans.** When a turn in Plan ends with a plan, a **Plan complete** card above the message box offers three choices. **Implement plan** switches the session to Build and runs the plan. **Clear context and implement** asks first, then starts the plan in a new session. **Refine plan** hides the card so you can keep working on the plan in the message box.
-- **Side questions.** Send `/btw` and a question to ask about the conversation without adding to it. For a summary, tap **Catch me up** in **Controls** or send `/catchup` with an optional topic. The **Side question** sheet shows the thread as one chat. Each question is a prompt, followed by its answer and the read-only tools it runs. **Stop** ends a running answer. Its title and follow-up box stay in view as you scroll. The main turn continues. **New thread** starts again without the earlier questions. **Forget** also closes the sheet. The [web UI's side questions](/docs/serve/chat/) work the same way.
-- **Controls.** The chat's header holds **Find in conversation** and **Controls**, plus **Follow** when [live progress](/docs/mobile/push/#live-progress-on-android) is on. **Controls** opens **Catch me up**, **Changes**, **Turn receipt**, and **Terminal**. Its **Rename session** row renames the session, and **Keep screen on** keeps the display on while a chat is open and the app is in the foreground. It also [silences the session's notifications](/docs/mobile/push/#snooze-mute-and-quiet-hours), opens its todo list, its background work, and its latest prompts, and offers **Undo the last revert**.
-- **Full screen.** **Full screen** in **Controls** hides the header and the system bars, and the chat reaches the top edge of the screen. On Android, swipe in from an edge to show the bars for a moment. Back leaves full screen for this chat only, so the next chat still opens in full screen. **Exit full screen** in the top corner turns it off for later chats too, and the button beside it keeps the screen on. **Chats** in **Settings** sets both for every chat, and **Terminal** does the same for [terminals](#terminals).
-- **Where you left off.** When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with the session list behind it. A link or a share opens its own page instead.
-- **Background work.** **Tasks** lists the session's subagents and shells, each with its latest report and a button that stops it while it runs. **Hooks** lists the session's [hooks](/docs/hooks/), each with its state, such as **Needs approval** and why. Arm or disarm each hook, or pause and resume them all. With [agent messaging](/docs/messaging/) on, **Remote commissions** lists the commissions the session's agent requested, with **Watch** on each one a machine has started.
-- **Subagents.** A subagent's card in chat shows its label, status, and elapsed time, one line of its latest activity, and **Open conversation**. **Details** holds its brief, steps, how it ended, and its report. A background shell's card offers **Open in Tasks**. Tap **Open conversation**, or a subagent's row in **Tasks**, to open its conversation. Above the subagent's name, **Main** returns to the session, and the name of each subagent that started this one opens its conversation. Below the name, the header shows the subagent's status, model, tool calls, and elapsed time. **Show in chat** in the header scrolls the conversation that started the subagent to its call. **Processing prompt** shows how much of the prompt the model has read. Tap the todo count to see the subagent's own list. **Subagent actions** in the header holds **Move to background**, **Retry now**, **Model**, and **Stop subagent**, which asks first. When offered, **Move to background** lets the main turn continue without waiting for the subagent. The message box at the bottom guides the subagent. **Send guidance** queues your message, and **Replace…** under **More ways to send** asks first, then stops its turn and starts a new one with your message. The conversation shows when the subagent takes the guidance. When the subagent takes no guidance, such as after it finished, the box stays and a line under it says why. Each turn ends with a footer, as in the main chat.
-- **Activity.** While subagents or shells run, a chip beside the activity line above the message box counts them, such as **2 running**, with badges such as **1 waiting** and **1 failed**. With only armed hooks, it reads **Activity**. Tap it for the **Activity** sheet, which lists **Running subagents**, **Shells**, **Subagents waiting for you**, and **Hooks**. Rows show each subagent's and shell's status and elapsed time, with a stack of layers for work in the background and an hourglass for work the turn waits for. A subagent row opens its conversation, a shell row opens its output, and the **Hooks** row opens **Tasks** at its **Hooks** section.
-- **Composer.** Type `/` for commands or `@` to mention a file or session. **Attach** offers **Camera**, **Photos**, and **File**. Each attachment shows above the message box with an estimate of the tokens it adds, and its **×** removes it. Tap a quote or text attachment to read and edit it before you send. Tap a file mention to see its path, or a PDF to see its size.
-- **Session controls.** A row of buttons above the message box shows the model, effort, Plan or Build, and the permission mode. Each opens a sheet of choices, and a choice applies to the next prompt. While a turn runs, the model or effort sheet stays open after a choice, and **Switch now** moves the running turn to it from its next request, where the session supports it. The **Goal** button sets, replaces, or clears the session's goal and shows its status. The **Autopilot** button turns autopilot on or off. The row shows only the controls the session offers, and a held or closed chat keeps only its usage. Scroll it sideways when it holds more buttons than fit.
-- **Changes, Terminal.** **Changes** and **Terminal** in **Controls** open the files each turn changed, as diffs, and a [terminal](#terminals) in the session's directory. A file in a tool card or in **Changes** opens in an editor.
-- **Devices and archived sessions.** **Settings** opens **Usage**, **Terminals**, **Archived sessions**, and **Devices** for the server the home screen shows. **Devices** lists the devices signed in to it, each with how it reaches the server, as [Devices](/docs/serve/sign-in/#devices) in the web UI shows it. **Linked machines** below lists the server, marked **Hub**, with how many processes on its own machine link to it, then the paired [linked nodes](/docs/serve/nodes/), whether each is online, and how each linked process reaches the server. The rename button on the server's row or a paired machine's row changes its name for every device. In another device's **⋮** menu, **Details** shows when it signed in, was last used, and expires, and **Sign out** asks first. That device then needs a new sign-in link. **Archived sessions** lists the server's archived sessions with **Unarchive** on each row and **Delete** in its **⋮** menu. **Delete** asks first, and you cannot undo it.
+The home screen lists the server's sessions, and a chat follows and steers one session. Tap a session to open its chat.
+
+### Home screen
+
+The home screen opens on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.
+
+| Filter | Sessions |
+| --- | --- |
+| `Needs you` | Waiting for an answer, approval, or secret |
+| `All` | Every session |
+| `Working` | Running a turn |
+| `Finished since you looked` | Changed since a signed-in device last opened them |
+
+Each row shows:
+
+- For a waiting session, what it waits for and how long it has waited. Other rows show the first line of the latest reply, then the project, branch, and machine.
+- For a session that works or waits for you, its plan as a line of dots around the current step, as many as the row holds: green for done, amber for in progress. Stacked dots at either end stand for the steps that do not fit. Tap the line to list every step.
+- For a working session, a spinner. It is violet while the agent builds, and pink in Plan mode, where the status reads `Planning`.
+- For a finished session, a button that opens its [turn receipt](#review-a-turn).
+
+| To | Do |
+| --- | --- |
+| Find words in titles and transcripts | `Search` |
+| Group rows by project or machine | Tap `Group` |
+| Archive or pin a session | Swipe left to archive or right to pin. Tap `Undo` to reverse either action |
+| Reconnect | Pull down the list |
+
+Reconnecting checks nearby addresses first, reopens connections, and reloads the lists. A banner warns while live status may be out of date.
+
+When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with the session list behind it. A link or a share opens its own page instead.
+
+### Start a session
+
+`New session` starts a session on the paired server.
+
+1. Choose a project and a model.
+2. If you have several machines or worktrees, choose where to run the session. A worktree that a session added sits indented under the worktree that session worked in when it added it, with the session's name and status.
+3. Tap `Start session` to open the chat.
+
+### Chat
+
+A chat streams replies, reasoning, and tool calls as they run.
+
+- Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. Tap the card to list each notice.
+- A clock above the message box shows the elapsed time. When the turn ends, its footer shows how long the turn took, and `Copy response` there copies the turn's replies.
+- [Permission requests](#approve-a-call) and questions open as sheets. After you answer a session, the chat offers the next one that waits.
+- If a server restart cuts off a turn, a notice says whether its tasks restarted and what your next prompt does.
+
+| Control | What it does |
+| --- | --- |
+| `Stop` | Ends a running turn |
+| `Next` | Sends a follow-up after the turn ends |
+| `Guide` | Adds a follow-up before the next model request |
+| `Retry now` | Skips the wait before an automatic retry |
+| `Jump to latest` | Resumes following new output after you scroll up |
+| `Find in conversation` in the header | Steps through matches |
+| `Conversation turns` | Jumps to a prompt |
+| Pinned bar | Returns to the expanded row's header after you scroll past it. `Collapse` closes the row |
+
+### Tool output
+
+Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.
+
+- Expand a `batch` or `code` call, then tap a call inside it to inspect that result.
+- Edits show a diff for each file.
+- Shell calls show the command and separate standard output from errors.
+- Markdown keeps its formatting, and todo lists show each item's status.
+- For a large event, `Load details` fetches its output.
+- Tap a decision chip to open `Decisions` with the outcome and timing, including for a call inside a batch.
+
+`Open output` opens a command's output in a sheet that updates while the command runs. It is on a shell call, in the call's action sheet, and on a command in `Tasks`. The sheet's header shows the command's status, an icon for whether it runs in the background, and its elapsed time.
+
+| Control in the output sheet | What it does |
+| --- | --- |
+| `Show in chat` | Scrolls to the call, opening the subagent's conversation first when a subagent ran it |
+| `⋮` | Copies the command or its output, and opens a background command in `Tasks` |
+| `Move to background` and `Stop command` | In the `⋮` menu while the command holds up its turn, on a server that offers them. `Stop command` asks first |
+
+### Read replies
+
+Replies show images, links, code, and cards that you can tap.
+
+- Tap a local image to see it full screen.
+- File links open in the editor, and numbered footnotes open in a sheet.
+- `Copy code` copies a code block.
+- Code blocks and the commands in tool cards are coloured by language. The body of a heredoc, such as the lines after `python3 - <<'PY'`, takes the colours of the program that reads it.
+- A `Review` card pairs each quoted passage with its comment.
+- Tap a document card to open it. For example, a PDF opens in the phone's viewer.
+
+### Prompt queue
+
+A line above the message box counts the waiting prompts, such as `2 queued`. Tap it to show them. A prompt's menu moves it up or down, switches it between `Guide` and `Up next`, or deletes it.
+
+| Action | What it does |
+| --- | --- |
+| `Edit` | Opens the prompt in the message box. `Save` keeps its place |
+| `Send now` | Releases a prompt from `Held until sent` |
+| `Replace current run` | Interrupts the turn to run the selected prompt |
+
+### Row and prompt actions
+
+Touch and hold a chat row to open its action sheet. A short swipe left reveals `More`, which opens the same sheet. With a screen reader on, `More` appears below the row.
+
+| Row | Actions |
+| --- | --- |
+| A reply | `Copy`, `Copy as Markdown`, and `Cite in composer`, which quotes the reply in your draft |
+| A prompt | `Cite in composer`, and the prompt actions below |
+| A row in a subagent conversation | Copy and open actions only |
+| A row in a side answer | Copy actions and `Cite in composer` |
+
+A prompt's sheet lists only the actions the session supports:
+
+| Prompt action | What it does |
+| --- | --- |
+| `Retry` | Runs the prompt again |
+| `Fork before this prompt` | Starts a separate session from that point |
+| `Edit` | Removes the prompt and everything after it. The prompt replaces your draft |
+| `Revert…` | Asks whether to restore the conversation, the files, or both |
+| `Undo the last revert` | Reverses the revert until another prompt starts |
+
+### Finished plans
+
+When a turn in `Plan` ends with a plan, a `Plan complete` card above the message box offers three choices.
+
+| Choice | What it does |
+| --- | --- |
+| `Implement plan` | Switches the session to `Build` and runs the plan |
+| `Clear context and implement` | Asks first, then starts the plan in a new session |
+| `Refine plan` | Hides the card, so you keep working on the plan in the message box |
+
+### Side questions
+
+A side question asks about the conversation without adding to it. The main turn continues.
+
+- Send `/btw` and a question.
+- For a summary, tap `Catch me up` in `Controls`, or send `/catchup` with an optional topic.
+- The `Side question` sheet shows the thread as one chat. Each question is a prompt, followed by its answer and the read-only tools it runs. Its title and follow-up box stay in view as you scroll.
+- `Stop` ends a running answer. `New thread` starts again without the earlier questions. `Forget` also closes the sheet.
+
+The [web UI's side questions](/docs/serve/chat/) work the same way.
+
+### Chat controls
+
+The chat's header holds `Find in conversation` and `Controls`, plus `Follow` when [live progress](/docs/mobile/push/#live-progress-on-android) is on.
+
+| In `Controls` | What it does |
+| --- | --- |
+| `Catch me up` | Asks a [side question](#side-questions) for a summary |
+| `Changes` | Opens the files each turn changed, as diffs. A file here or in a tool card opens in an editor |
+| `Turn receipt` | Opens the [turn receipt](#review-a-turn) |
+| `Terminal` | Opens a [terminal](#terminals) in the session's directory |
+| `Rename session` | Renames the session |
+| `Keep screen on` | Keeps the display on while a chat is open and the app is in the foreground |
+| `Notifications` | [Silences the session's notifications](/docs/mobile/push/#snooze-mute-and-quiet-hours) |
+| `Full screen` | Hides the header and the system bars |
+| `Undo the last revert` | Reverses the last revert |
+
+`Controls` also opens the session's todo list, its [background work](#background-work-and-subagents), and its latest prompts.
+
+In full screen, the chat reaches the top edge of the screen.
+
+- On Android, swipe in from an edge to show the bars for a moment.
+- `Back` leaves full screen for this chat only, so the next chat still opens in full screen.
+- `Exit full screen` in the top corner turns it off for later chats too. The button beside it keeps the screen on.
+- `Chats` in `Settings` sets full screen and keep screen on for every chat. `Terminal` does the same for [terminals](#terminals).
+
+### Background work and subagents
+
+The `Tasks` sheet, which `Controls` opens, lists the session's background work.
+
+| Section | Lists |
+| --- | --- |
+| `Tasks` | The session's subagents and shells, each with its latest report and a button that stops it while it runs |
+| `Hooks` | [Hooks](/docs/hooks/) with their state, such as `Needs approval`, and the reason |
+| `Remote commissions` | With [agent messaging](/docs/messaging/) on, the commissions the session's agent requested, with `Watch` on each one a machine has started |
+
+In `Hooks`, arm or disarm a hook, or pause and resume them all.
+
+A subagent's card in chat shows its label, status, elapsed time, one line of its latest activity, and `Open conversation`. `Details` holds its brief, steps, how it ended, and its report. A background shell's card offers `Open in Tasks`.
+
+Tap `Open conversation`, or a subagent's row in `Tasks`, to open the subagent's conversation. Its header holds:
+
+- Above the subagent's name, `Main`, which returns to the session, and the name of each subagent that started this one, which opens that conversation.
+- Below the name, the subagent's status, model, tool calls, and elapsed time.
+- `Show in chat`, which scrolls the conversation that started the subagent to its call.
+- `Processing prompt`, which shows how much of the prompt the model has read.
+- The todo count, which shows the subagent's own list.
+- `Subagent actions`, with `Move to background`, `Retry now`, `Model`, and `Stop subagent`, which asks first. When offered, `Move to background` lets the main turn continue without waiting for the subagent.
+
+Use the message box at the bottom to guide the subagent. The conversation shows when it takes your guidance, and each turn ends with a footer as in the main chat.
+
+- `Send guidance` queues your message.
+- `Replace…` under `More ways to send` asks first, then stops the turn and starts another with your message.
+- When the subagent cannot take guidance, for example after it finishes, a line below the box explains why.
+
+While subagents or shells run, a chip beside the activity line above the message box counts them, such as `2 running`, with badges such as `1 waiting` and `1 failed`. With only armed hooks, it reads `Activity`. Tap it for the `Activity` sheet:
+
+| Section | Tapping a row opens |
+| --- | --- |
+| `Running subagents` | The subagent's conversation |
+| `Shells` | The shell's output |
+| `Subagents waiting for you` | The subagent's conversation |
+| `Hooks` | `Tasks` at its `Hooks` section |
+
+Rows show each subagent's and shell's status and elapsed time, with a stack of layers for work in the background and an hourglass for work the turn waits for.
+
+### Composer and session controls
+
+The message box takes your prompt, attachments, and mentions. Type `/` for commands or `@` to mention a file or session.
+
+- `Attach` offers `Camera`, `Photos`, and `File`.
+- Each attachment shows above the message box with an estimate of the tokens it adds, and its `×` removes it.
+- Tap a quote or text attachment to read and edit it before you send. Tap a file mention to see its path, or a PDF to see its size.
+
+The row above the message box shows the model, effort, mode (`Plan` or `Build`), and [permission mode](/docs/permissions/). Tap a setting to choose a value for the next prompt. While a turn runs, the model and effort sheet stays open after a choice. Where supported, `Switch now` applies it to the running turn's next request.
+
+- `Goal` shows the session's goal and status and lets you set, replace, or clear the goal.
+- `Autopilot` turns autopilot on or off.
+- Scroll sideways for more controls. The row shows only supported controls. Held or closed chats show only [Usage](#usage).
+
+### Devices and archived sessions
+
+`Settings` opens [`Usage`](#usage), [`Terminals`](#terminals), `Archived sessions`, and `Devices` for the server on the home screen.
+
+- `Devices` shows how each signed-in device reaches the server, as in the [web UI](/docs/serve/sign-in/#devices). In another device's `⋮` menu, `Details` shows sign-in, last use, and expiry times. `Sign out` asks for confirmation. That device then needs a new link.
+- `Linked machines` below `Devices` marks the server as `Hub` and counts linked processes on its machine. It lists paired [nodes](/docs/serve/nodes/), their online status, and how each process connects. The rename button on a server or machine changes its name for every device.
+- `Archived sessions` lists the server's archived sessions. Tap `Unarchive` on a row or choose `Delete` in its `⋮` menu. Deletion requires confirmation and cannot be undone.
 
 ### Approve a call
 
-A permission request opens a sheet that names the asking agent, asks about the call the way the terminal prompt does, such as **Allow shell command?**, and shows what the call would do. A tool Caudra does not ship keeps its name in the title. A shell command appears in full, with its working directory. A file edit appears as a diff, and a file write as its whole content, marked **Whole file**. When an edit adds or removes the line break at the end of the text, a line under the diff says so. Below that, the sheet shows the rest of the tool's input under **Other input**, the server's notes on the call, and each target in a block of its own, such as **Run command** with its working directory. When every command runs in the same working directory, the sheet shows it once, under the command. A target that is the shown command, word for word, with nothing else to say, does not appear again. Under **Scopes**, it lists any scope that no target shows, as its command and working directory. Blocks keep their line breaks. A command, target, or diff over several lines says how many it has. The buttons stay in view. If the request does not fit on screen, scroll to the end before choosing **Allow once**. A block too long to show ends with a note such as `And 12 more lines.`
+A permission request opens a sheet that names the asking agent and asks about the call the way the terminal prompt does, such as `Allow shell command?`. A tool Caudra does not ship keeps its name in the title.
 
-The sheet offers to allow the call only when it shows the whole request in a form you can read. It does not offer it for a command or target longer than 60 lines, with more than 3 blank lines in a row, or with a character that does not show, or for a number the phone cannot hold exactly. Otherwise it says **Review on the computer to allow this call.** To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
+| Request | What you see |
+| --- | --- |
+| Shell command | The full command and working directory |
+| File edit | A diff and a note if the final line break changed |
+| File write | The entire file, marked `Whole file` |
+| Other tool input | `Other input`, followed by any server notes on the call |
+| Target | A separate block, such as `Run command` with its working directory |
+| `Scopes` | Commands and working directories for scopes missing from the targets |
+
+- If all commands share a working directory, it appears once below the command. The sheet skips a target that only repeats the exact command.
+- Blocks keep line breaks. Multiline commands, targets, and diffs show their line count.
+- A block too long to show ends with a note such as `And 12 more lines.`
+- The buttons stay in view. If the request does not fit on screen, scroll to the end before choosing `Allow once`.
+
+The sheet offers to allow the call only when it shows the whole request in a form you can read. It shows `Review on the computer to allow this call.` instead for a request with any of these:
+
+- A command or target longer than 60 lines
+- More than 3 blank lines in a row
+- A character that does not show
+- A number the phone cannot hold exactly
+
+To remember a decision, choose its lifetime and confirm. When the phone cannot show the scope, deny the call or review it on the computer. Answers do not wait in the offline queue.
 
 ### Review a turn
 
-Open **Turn receipt** from **Controls** in the chat or from the button on a finished session row. Pull the receipt down, or tap **Refresh** in its header, to read it again. The receipt shows how the turn ended and which files it changed. Section headings stay in view as you scroll. Failed and cancelled turns label the last message **Partial output**. **Checkout at review** names the branch and commit the phone read when you opened the receipt. Expand an uncommitted file to read its current diff, even without a code host. A drawing or a workbook shows its change summary instead of hunks. Tap the summary to add a question about those changes to the session's draft. If the branch or commit changed, refresh the receipt first.
+`Turn receipt` shows how a turn ended and which files it changed. Open it from `Controls` in the chat or from the button on a finished session row.
 
-A linked pull request shows its review decision and checks. **Not run** means the host reported no checks. **Unknown** means the phone could not verify a result. **Stale** means the checks do not cover the checkout shown, for example because it has uncommitted edits. Tap a failed check or a diff hunk to add a fix request to the session's draft. Edit it in chat before sending.
+- Pull the receipt down, or tap `Refresh` in its header, to read it again. Section headings stay in view as you scroll.
+- Failed and cancelled turns label the last message `Partial output`.
+- `Checkout at review` names the branch and commit the phone read when you opened the receipt.
+- Expand an uncommitted file to read its current diff, even without a code host. A drawing or a workbook shows its change summary instead of hunks. Tap the summary to add a question about those changes to the session's draft. If the branch or commit changed, refresh the receipt first.
+
+A linked pull request shows its review decision and checks.
+
+| Check state | Means |
+| --- | --- |
+| `Not run` | The host reported no checks |
+| `Unknown` | The phone could not verify a result |
+| `Stale` | The checks do not cover the checkout shown, for example because it has uncommitted edits |
+
+Tap a failed check or a diff hunk to add a fix request to the session's draft. Edit it in chat before sending.
 
 ### Hand work to Caudra
 
-In **New session**, choose a project, then tap **Project queue**. It lists the open cards on the project's [board](/docs/board/) and, when a connected [code host](/docs/integrations/) serves the project's repository, the open issues assigned to you there. **Hand to Caudra** opens **New session** on the machine and in the checkout of the card or issue, and shows the message the session gets: the card's text and the board instruction from [Start session](/docs/board/#sessions), or the issue's title, link, and body. A card's session starts in a checkout of the card's project. If that checkout is no longer on the machine, **New session** says so and starts nothing. **Start session** puts the message in the new chat's composer, where you edit it before sending. Once the server saves the session, the app links it to its card. If the card or issue changed since you opened it, **Start session** shows the new text and starts nothing until you tap it again.
+`Project queue` lists the open cards on the project's [board](/docs/board/). When a connected [code host](/docs/integrations/) serves the project's repository, it also lists the open issues assigned to you there.
+
+1. In `New session`, choose a project, then tap `Project queue`.
+2. Tap `Hand to Caudra` on a card or issue. `New session` shows the machine, checkout, and message. Cards supply their text and the board instruction from [Start session](/docs/board/#sessions). Issues supply their title, link, and body.
+3. Tap `Start session`. The message goes into the new chat's composer, where you edit it before sending.
+
+- A card's session starts in a checkout of the card's project. If that checkout is no longer on the machine, `New session` says so and starts nothing.
+- If the card or issue changed since you opened it, `Start session` shows the new text and starts nothing until you tap it again.
+- Once the server saves the session, the app links it to its card.
 
 ### Move a session from the computer
 
 A session that a TUI on the computer holds open takes no prompts on the phone. Above the composer, a note names the holder and its process, such as `Open in a TUI (pid 1234)`. On Linux and macOS, the note offers two moves to the server:
 
-- **Move to server** asks the TUI to let go once its current turn ends. The app shows the wait.
-- **Move to server now** asks you first, then has the TUI stop the turn and the subagents it started.
+- `Move to server` asks the TUI to let go once its current turn ends. The app shows the wait.
+- `Move to server now` asks you first, then has the TUI stop the turn and the subagents it started.
 
-The TUI saves the session and closes its tab, and the chat opens on the phone with everything the TUI saved. When the TUI keeps the session, for example because its workbench has unsaved edits, the note shows the reason and the session stays in the TUI. When the server cannot ask the holder, as on Windows or with an older Caudra, the note says so and offers no move. Close the session there, then tap **Open here**. [Move a session to the server](/docs/serve/composer/#take-over-a-session) describes the move in full.
+The TUI saves the session and closes its tab, and the chat opens on the phone with everything the TUI saved.
 
-Sessions of a TUI [linked](/docs/serve/link-tui/) to the server need no move. The phone opens them through the TUI and steers them there. A session that the server closed to remove its worktree shows **Reopen**, which opens it from where the server moved it.
+- When the TUI keeps the session, for example because its workbench has unsaved edits, the note shows the reason and the session stays in the TUI.
+- When the server cannot ask the holder, as on Windows or with an older Caudra, the note says so and offers no move. Close the session there, then tap `Open here`.
+- Sessions of a TUI [linked](/docs/serve/link-tui/) to the server need no move. The phone opens them through the TUI and steers them there.
+- A session that the server closed to remove its worktree shows `Reopen`, which opens it from where the server moved it.
+
+[Move a session to the server](/docs/serve/composer/#take-over-a-session) describes the move in full.
 
 ### Terminals
 
-Open **Terminals** in **Settings** to see the server's shells. If you have linked machines, choose one under **Machine**. Each row shows a shell's directory, whether it still runs, and the progress its program reports. Tap a row to open the terminal. **End** in the row's **⋮** menu removes it, and asks first while the shell still runs. **New shell** starts a shell in a project or worktree directory you choose.
+The app opens shells on the server and its linked machines. The shell keeps running when you leave the terminal or put the app in the background. When you come back, the app replays the screen but does not repeat clipboard writes, bells, or notifications.
 
-The terminal button at the top of the home screen also starts a shell. Choose a directory, and a machine first if you have linked machines, and the terminal opens. While shells run, **Terminals** at the top of the home screen's list shows each one with its title and directory, and its machine when you have linked machines. Tap a row to open the terminal, or **All terminals** to open **Terminals**.
+- In `Settings`, open `Terminals`. If you have linked machines, choose one under `Machine`. Each row shows the shell's directory, running state, and any progress the program reports.
+- Tap a row to open it, or choose `End` in its `⋮` menu to remove it. If the shell is running, confirm removal.
+- On the home screen, `Terminals` lists running shells above the sessions by title, directory, and machine if you have linked machines. Tap a row to open it or `All terminals` for the full list.
 
-The terminal's header shows the program's title, or its directory when the program sets no title. Tap the title to switch to another of the server's terminals. The list also offers **New terminal**, which starts a shell on the same machine in the shown terminal's current directory, and **All terminals**, which goes back to **Terminals**. **End** in the header stops the shell. **Keep screen on** keeps the display on while the terminal is open and the app is in the foreground. Pinch to change the text size. In a program that reads the mouse wheel, swipe sideways to scroll sideways, as on a touchpad. In a full-screen program that does not read the mouse, a sideways swipe presses the Left or Right arrow key.
+| Start a shell from | Action | Directory |
+| --- | --- | --- |
+| `Terminals` | Tap `New shell` | Choose a project or worktree directory |
+| Home screen | Tap the terminal button at the top. Choose a machine if you have linked machines | Choose a directory |
+| An open terminal | Tap the title, then `New terminal` | The current directory on the same machine |
 
-The terminal follows the phone theme. Programs can ask whether it is dark or light and request updates when it changes. When a program reports progress, a bar runs along the top of the terminal.
+The header shows the program's title or, if unset, its directory. Tap the title to switch terminals or choose `All terminals` to return to the list. `End` stops the shell. A progress bar appears at the top when the program reports progress.
 
-**Full screen** in the header hides the header and the system bars, and the terminal fills the screen up to its top edge. The buttons in the top corner switch terminals, keep the screen on, and exit full screen. Back leaves full screen for this terminal only, and **Exit full screen** turns it off for the terminals you open next.
+- `Keep screen on` keeps the display on while the terminal is open in the foreground.
+- `Full screen` hides the header and system bars. Use the top corner buttons to switch terminals, keep the screen on, or exit full screen. `Back` leaves full screen for this terminal only. `Exit full screen` turns it off for future terminals too.
+- Pinch to resize text. Swipe sideways to scroll if the program reads the mouse wheel. In full-screen programs without mouse input, this sends `Left` or `Right`.
+- Programs can read the phone's light or dark theme and follow changes.
+- While the terminal is visible, bells and program notifications appear as short notices.
 
-Below the screen, two rows of keys add what a phone keyboard lacks: **Esc**, `/`, `-`, **Home**, **End**, **Tab**, **Ctrl**, **Alt**, the arrows, **PgUp**, and **PgDn**. Swipe up on a key with a small second label for that key instead: `~` on **Esc**, `\` on `/`, `|` on `-`, Shift+Tab on **Tab**, and the previous or next shell prompt on **PgUp** and **PgDn**. **Ctrl** and **Alt** apply to the next key you type. Touch and hold one, or **Fn** while volume up shows it, to lock it until you tap it again. Hold an arrow or a page key to repeat it.
+### Terminal keys and typing
 
-Beside the keys, four buttons sit in two rows. The clipboard button types the phone's clipboard into the shell, and the Enter button presses Enter, or Alt+Enter after **Alt**, without raising the phone's keyboard. The keyboard button shows or hides the phone's keyboard, and only that button raises it, so tapping the terminal or a key leaves it down. On Android, the phone's keyboard offers no word suggestions while you type in the terminal itself. The pencil button opens **Compose**, a field for text you write with autocorrect or voice typing. **Insert** types the text into the terminal, and **Send** also presses Enter. Several lines go in as one paste. Each terminal keeps its unsent text, even after the app restarts.
+The terminal adds two rows of keys below the screen.
 
-Touch and hold the terminal to select a word, then drag the handles to change the selection. In a program that takes the mouse, such as Caudra's TUI, touch and hold and then drag to select in that program. The program copies through OSC 52. The bar over it offers **Copy**, **Paste**, and **Select all**, and **Open** or **Open file** when the selection is a link or a file path. Tapping a web link asks before the app opens it in the browser. Tapping a file path opens the file in the app.
+Below the screen, two rows of keys add what a phone keyboard lacks: `Esc`, `/`, `-`, `Home`, `End`, `Tab`, `Ctrl`, `Alt`, the arrows, `PgUp`, and `PgDn`.
 
-Programs such as tmux and Neovim use the clipboard through OSC 52. Under **Terminal** in **Settings**, choose **Ask**, **Always**, or **Never** for each server. **Programs may copy to the clipboard** starts at **Ask**. **Programs may read the clipboard** starts at **Never**, because the clipboard may hold a password. When the app asks, **Always allow** changes the setting to **Always**. After **Do not allow**, it stops asking for that terminal until the app quits. A program that may not read the clipboard gets it empty, so it never waits for an answer.
+- Swipe up on a key with a small second label for that key instead: `~` on `Esc`, `\` on `/`, `|` on `-`, `Shift+Tab` on `Tab`, and the previous or next shell prompt on `PgUp` and `PgDn`.
+- `Ctrl` and `Alt` apply to the next key you type. Touch and hold one, or `Fn` while volume up shows it, to lock it until you tap it again.
+- Hold an arrow or a page key to repeat it.
 
-While the terminal is on screen, a bell or a program's notification shows as a short notice, at most once every 5 seconds.
+| Button beside the keys | Action |
+| --- | --- |
+| Clipboard | Types the phone's clipboard into the shell |
+| `Enter` | Sends `Enter`, or `Alt+Enter` after `Alt`, without raising the keyboard |
+| Keyboard | Shows or hides the keyboard. Tapping the terminal or a key leaves it down |
+| Pencil | Opens `Compose` for autocorrect or voice typing |
 
-The shell keeps running when you leave the terminal or put the app in the background. When you come back, the app replays the screen but does not repeat clipboard writes, bells, or notifications.
+On Android, the keyboard offers no word suggestions in the terminal itself. In `Compose`, `Insert` types the text into the terminal and `Send` also presses `Enter`. Several lines go in as one paste. Each terminal keeps unsent text across app restarts.
 
-**Terminal** in **Settings** also opens terminals in full screen and keeps the screen on in them. On Android, it has these switches too:
+### Terminal selection and clipboard
 
-- **Volume keys as Ctrl and Fn**, off at first. Volume down holds **Ctrl** and volume up holds **Fn** for the next key. With **Fn**, W, A, S, and D are the arrows, P and N page up and down, T is Tab, E is Escape, and the digits are F1 to F10.
-- **Back sends Escape**, off at first. Back then stays in the terminal and in full screen, and the back arrow and **Exit full screen** still leave.
-- **Haptic feedback**, on at first. The phone vibrates briefly for each key under the terminal and for a bell, when Android's touch feedback is on.
+Touch and hold a word in the terminal, then drag the handles to change the selection. If a program such as Caudra's TUI takes mouse input, touch and hold, then drag to select in that program instead. The program copies through OSC 52.
+
+The selection bar offers `Copy`, `Paste`, and `Select all`. For a web link, `Open` asks before opening the browser. For a path, `Open file` opens the file in the app.
+
+Programs such as tmux and Neovim use the clipboard through OSC 52. Under `Terminal` in `Settings`, choose `Ask`, `Always`, or `Never` for each server:
+
+| Setting | Starts at |
+| --- | --- |
+| `Programs may copy to the clipboard` | `Ask` |
+| `Programs may read the clipboard` | `Never`, because the clipboard may hold a password |
+
+- When the app asks, `Always allow` changes the setting to `Always`.
+- After `Do not allow`, the app stops asking for that terminal until the app quits.
+- A program that may not read the clipboard gets it empty, so it never waits for an answer.
+
+In `Settings`, `Terminal` has these switches on Android:
+
+| Switch | Default | Effect |
+| --- | --- | --- |
+| `Volume keys as Ctrl and Fn` | Off | Volume down holds `Ctrl` and volume up holds `Fn` for the next key |
+| `Back sends Escape` | Off | `Back` sends `Escape` without leaving the terminal or full screen. The back arrow and `Exit full screen` still work |
+| `Haptic feedback` | On | Vibrates briefly for each key below the terminal and for bells when Android touch feedback is on |
+
+With `Fn`, use `W`, `A`, `S`, and `D` for arrows, `P` and `N` for page up and down, `T` for `Tab`, `E` for `Escape`, and the digits for `F1` through `F10`.
 
 ### Usage
 
-Open **Usage** in **Settings** to see each provider account's quota windows, reset times, and the age of its last reading. **Refresh** in the header, or pulling the screen down, asks the server for new readings. In a chat, the usage button above the message box shows how full the session's context is. On the paired server, it also shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open **Usage** with the session's totals. Linked nodes do not report quotas here.
+`Usage` in `Settings` shows each provider account's quota windows, reset times, and the age of its last reading. `Refresh` in the header, or pulling the screen down, asks the server for new readings. Linked nodes do not report quotas here.
+
+In a chat, the usage button above the message box shows how full the session's context is. On the paired server, it also shows the lowest remaining quota among the model provider's accounts when a reading is available. Tap it to open `Usage` with the session's totals.
 
 ### Inbox
 
-**Inbox** at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/web/#the-inbox-in-the-web-ui). It reads the hub again whenever the hub says the inbox changed. **Review** on a commission that waits for approval opens **Commission details**, where you approve it or reject it with a reason. **Dismiss** removes one that failed. **Review** on a held message shows its text, then **Release** or **Reject** it. **Retry** or **Cancel** paused group work.
+`Inbox` at the top of the home screen lists what waits at the hub, grouped as in the [web UI's inbox](/docs/messaging/web/#the-inbox-in-the-web-ui). It updates when the inbox changes.
 
-**Show every commission** lists the hub's commissions, and **Show more** loads more of them. The **⋮** button on a commission opens **Commission details**. There, a commission that is accepted or in progress takes guidance, with **Interrupt its current step** to stop the assignee's current step, and **Cancel** asks for a reason.
+| Item | Actions |
+| --- | --- |
+| A commission that waits for approval | `Review` opens `Commission details`, where you approve it or reject it with a reason |
+| A commission that failed | `Dismiss` removes it |
+| A held message | `Review` shows its text, then `Release` or `Reject` it |
+| Paused group work | `Retry` or `Cancel` |
 
-**Watch** on a commission that a machine has started opens a read-only view of the assignee's work as it arrives. **Show whole conversation** adds the rest of the assignee's session, and **Show only this commission** goes back. **Commission details** shows the commission with its actions. Closing the view leaves the work running. [Commissions](/docs/serve/composer/#commissions) describes the same view in the web UI.
+`Show every commission` lists the hub's commissions, and `Show more` loads more of them. The `⋮` button on a commission opens `Commission details`. There, a commission that is accepted or in progress takes guidance, with `Interrupt its current step` to stop the assignee's current step, and `Cancel` asks for a reason.
+
+`Watch` opens a read-only view of the assignee's live work once a machine starts the commission. Closing the view leaves the work running. See [Commissions](/docs/serve/composer/#commissions) for the web UI.
+
+- `Show whole conversation` adds the rest of the session. `Show only this commission` returns to the commission.
+- `Commission details` shows the commission and its actions.
 
 ### Share to Caudra
 
-On Android, choose **Caudra** in another app's share menu. In **Send to**, choose **New session** or a chat. The chats show in the groups of the web UI's [session picker](/docs/serve/composer/#add-to-a-session), and the chat you shared to last on that server comes first under **Suggested**. Type in **Search sessions** to find older and archived chats too. The shared text and supported files go into the draft for you to review before sending.
+On Android, choose `Caudra` in another app's share menu, then choose `New session` or a chat in `Send to`. The shared text and supported files go into the draft for you to review before sending.
 
-A link such as `caudra://new?prompt=Review%20the%20tests` opens **New session** with a draft for the chat you start. To open an existing chat on a particular paired server, use `caudra://n/<node>/s/<session>?server=<server-id>`. Add `&prompt=<encoded-text>` to fill its composer. Links never send the draft. Touch and hold the Caudra launcher icon for **New session** and up to three recent chats on the selected server.
+- The chats show in the groups of the web UI's [session picker](/docs/serve/composer/#add-to-a-session). The chat you shared to last on that server comes first under `Suggested`.
+- Type in `Search sessions` to find older and archived chats too.
+
+Links open the app with a draft, and never send it.
+
+| Link | Opens |
+| --- | --- |
+| `caudra://new?prompt=Review%20the%20tests` | `New session`, with a draft for the chat you start |
+| `caudra://n/<node>/s/<session>?server=<server-id>` | An existing chat on a particular paired server. Add `&prompt=<encoded-text>` to fill its composer |
+
+Touch and hold the Caudra launcher icon for `New session` and up to three recent chats on the selected server.
 
 ### Offline sending and saved chats
 
-If you send while disconnected, the message waits above the composer. **Edit** puts it back in the composer and **Cancel** removes it. When the chat reconnects, waiting messages go out in order. A retry does not start a second turn. On an older server, a message that may have gone out before the connection dropped waits for you to **Resend** or **Cancel** it.
+A message you send while disconnected waits above the composer, and goes out when the chat reconnects.
 
-Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats stay in private files for each server. Android backup excludes them. Forgetting a server erases its files, including messages still waiting to go out. The app also erases them when the server signs the phone out.
+- `Edit` puts a waiting message back in the composer, and `Cancel` removes it.
+- Waiting messages go out in order. A retry does not start a second turn.
+- On an older server, a message that may have gone out before the connection dropped waits for you to `Resend` or `Cancel` it.
+
+Until the server answers, the app shows a dated copy of the session list and up to five recent chats. The outbox and saved chats are private to the app and separate for each server, and Android backup excludes them. Forgetting a server erases them, including messages still waiting to go out. The app also erases them when the server signs the phone out.
 
 ### Export diagnostics
 
-**Export diagnostics** in **Settings** builds a short report and opens the share sheet, where you choose the app that receives it. The app never uploads the report itself.
+`Export diagnostics` in `Settings` builds a short report and opens the share sheet, where you choose the app that receives it. The app never uploads the report itself.
 
-The report lists the app version, build, and variant, and the Android or iOS version. For each paired server it lists the server version, the features the server offers, the connection state, and how the last check of each address kind went (direct, Tailscale, or `caudra connect`). It also lists the push service kind, the registration status and last error, when the server last accepted a test notification, the notification permission, the number of live cards, and how many messages wait in the outbox.
+| Topic | Included |
+| --- | --- |
+| Phone | App version, build, variant, and Android or iOS version |
+| Each server | Version, features, connection state, and last check result by address kind (direct, Tailscale, or `caudra connect`) |
+| Push service | Kind, registration status, last error, and when the server last accepted a test notification |
+| Notifications | Permission and live card count |
+| Outbox | Waiting message count |
 
-The report leaves out prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and provider account names. It calls the servers server 1, server 2, and so on, in the order of **Paired servers**.
+The report calls servers `server 1`, `server 2`, and so on in `Paired servers` order. It excludes prompts, session titles and IDs, tokens, pairing keys, addresses, host and node names, file paths, and provider account names.
 
 ## Push notifications
 

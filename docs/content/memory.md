@@ -3,35 +3,37 @@ title: "Memory"
 description: "Notes the agent keeps across sessions, the collections that hold them in one project or across many, the summary view of them in the system prompt, the /memory inspector, and the Memory page."
 ---
 
-The agent saves what it learns about a project as notes through the `memory` tool. Later sessions in the project start with a summary view of those notes. A project can collect hundreds of notes, so the view is limited to 32 KiB. Recent notes have one line each. Older notes share summary lines, with each line covering more notes as they age. When a line is relevant to its task, the model opens it to read what it summarizes.
+The agent saves what it learns about a project as notes through the `memory` tool. Later sessions in the project start with a summary view of those notes, limited to 32 KiB. Recent notes get one line each, and older notes share summary lines that cover more notes as they age. When a line is relevant to its task, the model opens it to read what it summarizes.
 
 ## Notes and the journal
 
-Each note is a Markdown file under the state directory, scoped per project:
+Each project note is a Markdown file with the current text, and the journal keeps every version.
 
-`…/state/caudra/projects/<project-id>/memories/`
+| Item | Location |
+|------|----------|
+| Note files | `…/state/caudra/projects/<project-id>/memories/` |
+| State directory | `~/.local/state/caudra/` on Linux and macOS, `%APPDATA%\caudra\` on Windows. See [Directory layout](/docs/configuration/#directory-layout) |
 
-The state directory is `~/.local/state/caudra/` on Linux and macOS and `%APPDATA%\caudra\` on Windows. See [Directory layout](/docs/configuration/#directory-layout).
-
-Caudra also keeps a journal of the notes in its global SQLite state database. Every write and every delete appends an entry, numbered from 0 in the order they happened. You do not need to prune entries by hand. The files hold the current text of each note. The journal holds every version each note has had.
-
-Caudra reads edits made outside the tool, in an editor or the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), at the next turn. A new or changed file appends a note entry, and a removed file appends a delete entry.
-
-The first time Caudra opens a project's journal, it imports the existing notes, oldest first by modification time. The import keeps every note whole.
-
-Removing a project's `memories/` directory clears its journal at the next turn, so deleting the project's state directory still clears everything Caudra kept for the project.
+- Every write and every delete appends a journal entry. Entries are numbered from 0 in the order they happened. You never need to prune them.
+- Caudra reads edits made outside the tool, in an editor or the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), at the next turn. A new or changed file appends a note entry, and a removed file appends a delete entry.
+- The first time Caudra opens a project's journal, it imports the existing notes whole, oldest first by modification time.
+- Removing a project's `memories/` directory clears its journal at the next turn. Deleting the project's state directory therefore clears everything Caudra kept for the project.
 
 ### Note names
 
-Caudra stores note names and folders in lowercase. Writing `Ops/Release.md` creates or updates `ops/release.md`. The receipt shows the stored name. This keeps two spellings from sharing one file on Windows and macOS.
+Caudra stores note names and folders in lowercase, so two spellings never share one file on Windows and macOS.
 
-After an update, Caudra renames existing notes and folders the next time it scans each collection. If `release.md` already exists, Caudra keeps it and renames `Release.md` to `release-2.md`, then `release-3.md` if needed. The journal records the old name as deleted and the new name as a separate note. Earlier versions stay under the old name.
+- Writing `Ops/Release.md` creates or updates `ops/release.md`. The receipt shows the stored name.
+- After an update, Caudra renames existing notes and folders the next time it scans each collection.
+- If `release.md` already exists, Caudra keeps it and renames `Release.md` to `release-2.md`, then `release-3.md` if needed.
+- The journal records the old name as deleted and the new name as a separate note. Earlier versions stay under the old name.
 
 ## The summary tree
 
-The Memory model builds a binary tree of one-line summaries over the journal, in the background. It first compresses each entry into a line of at most 512 bytes. Then it merges adjacent lines in pairs: two lines become one line covering both, two of those become one covering four, and so on up. An entry or a pair of lines short enough to fit in 512 bytes is kept word for word, with no model call.
+The [inspector](#the-inspector) shows how the summary lines in the view group journal entries into a tree.
 
-Each line has an address, `id+n`, for the `n` entries starting at entry `id`. `n` is always a power of two and `id` is a multiple of it, so `368+8` covers entries 368 to 375 and was merged from `368+4` and `372+4`.
+- Each line covers one entry or a pair of adjacent lines. If the text fits in 512 bytes, Caudra keeps it word for word without a model call.
+- A line's address is `id+n`, for the `n` entries starting at entry `id`. For example, `368+8` covers entries 368 to 375. Use `zoom` to open it into `368+4` and `372+4`.
 
 This example has eight entries and a view of four lines. Entry 7 is not summarized yet:
 
@@ -61,15 +63,25 @@ flowchart TD
   N4_2 --> N4_1 & N5_1
 ```
 
-Double borders mark the four lines in the view, and the label on `7+1` says its summary is still pending. Of the other lines, square corners mark those already written, and round corners with dotted edges mark those not written yet. `6+1` and `7+1` are the only pair of sibling lines in the view, so they are the next to merge, into `6+2`. That line can be written once entry 7 is summarized, and `4+4` and `0+8` can follow it.
+Double borders mark the four view lines, including the pending entry `7+1`. Elsewhere, square corners mark completed lines and round corners with dotted edges mark unwritten lines. Once entry 7 has a summary, `6+1` and `7+1` can merge into `6+2`.
 
 ### Stale lines
 
-A summary line over 2 or more entries goes stale once half or more of them were rewritten, deleted or retired by an entry the line's writer did not know of. A line over one entry never goes stale, because the next version has a line of its own. When nothing else waits to be summarized, Caudra drops up to 2 stale lines of the view at a time, the most stale first, together with the lines merged from them that are stale by the same rule, and the Memory model writes them again. It drops at most 8 stale view lines an hour. The new line names each note a later entry replaced, deleted or retired, with what became of it, such as `flaky-tests: retired`, and gives the rest of its space to what still holds.
+The `Memory` model refreshes stale summaries of multiple entries after notes change. The new summary marks replaced, deleted, or retired notes, for example `flaky-tests: retired`. A single entry keeps its original line because the next version gets its own.
 
 ## The view
 
-The main session's system prompt carries the view: at most 32 KiB of lines, about 8k tokens, oldest first, inside `<memory>` tags. A line reads `id+n|text`, with the newlines of its text turned into spaces. An entry not summarized yet shows its name and first heading after `(not summarized yet)`. A shortened example, with invented notes:
+The view is the block of summary lines that the main session's system prompt carries inside `<memory>` tags.
+
+| Property | Value |
+|----------|-------|
+| Size | At most 32 KiB of lines, about 8k tokens |
+| Order | Oldest first |
+| Line | `id+n\|text`, with the newlines of the text turned into spaces |
+| Entry not summarized yet | Its name and first heading after `(not summarized yet)` |
+| Project with no notes | Explains what notes are for and when to write one, and gives an example note |
+
+A shortened example, with invented notes:
 
 ```
 <memory>
@@ -82,11 +94,7 @@ The main session's system prompt carries the view: at most 32 KiB of lines, abou
 </memory>
 ```
 
-Each new entry appends a line of its own. While the lines add up to more than 32 KiB, the pair of sibling lines that ended longest ago merges into its parent line. Age counts in multiples of the pair's own size, so a pair of 16-entry lines goes first only once it ended 16 times as long ago as a pair of single entries. A pair merges only once its parent line is written, and a merged line is never split again.
-
-While a project has no notes, the view explains what notes are for and when to write one, and gives an example note.
-
-While summaries are still being written, during the first import for example, the lines can add up to more than 32 KiB. The view then keeps only the newest lines that fit. Its first line says how many of the oldest entries are left out until their summaries are written, and that `memory search` finds them.
+When summaries are pending, for example during the first import, only the newest lines that fit appear in the view. The first line tells you how many older entries are missing until their summaries are ready. `memory search` still finds those notes.
 
 ## Zoom and search
 
@@ -96,51 +104,78 @@ The [`memory` tool](/docs/tools/#memory) works on the journal and the note files
 |---------|-----------|------|
 | `view` | | Shows the live view, built from the journal as it is now |
 | `zoom` | `id`, `n` | Opens line `id+n` into the two lines it was made from. With `n` = 1 it returns the entry whole, and whether that version is current, rewritten, deleted, or forgotten |
-| `search` | `query` | Searches the current notes by word. A match in a note's name counts more than one in its body, and the newer note wins a tie. Returns the top 10 |
+| `search` | `query` | Searches current notes by word and returns up to 10 matches. A word in the name counts more than one in the body |
 | `read` | `path` | Returns a note's current text |
 | `write` | `path`, `content` | Writes a whole note and appends an entry |
 | `delete` | `path` | Deletes a note and appends a delete entry |
 
-`view`, `zoom`, `search`, and `read` need no approval. `write` and `delete` go through the normal [permission checks](/docs/permissions/#plan-mode). A receipt from either names the number of the entry it appended.
-
-In the transcript, a view or zoom card draws each line beside its address, in a column like a file's line numbers. A search card names each note with its heading and the line that matched, with the searched words marked. Click a hit to open the note in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts).
-
-`read` and `zoom` return the text the journal holds. A note imported from an earlier release comes without the YAML frontmatter that held its tags, while its file keeps it.
-
-To refresh a note, rewrite it under its existing name. This appends it again and moves it to the detailed, recent end of the view. Delete notes that are wrong. Old notes need no pruning because they fold into summaries. A deleted note keeps its earlier versions in the journal, where `zoom` still reaches them.
-
-Sessions saved by this version that hold the new kinds of `memory` result, such as a view or search hits, cannot be opened by older Caudra builds.
+- `view`, `zoom`, `search`, and `read` need no approval. `write` and `delete` go through the normal [permission checks](/docs/permissions/#plan-mode), and their receipts name the number of the entry they appended.
+- In the transcript, a view or zoom card draws each line beside its address, in a column like a file's line numbers. A search card names each note with its heading and the line that matched, with the searched words marked. Click a hit to open the note in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts).
+- `read` and `zoom` return the text the journal holds. A note imported from an earlier release comes without the YAML frontmatter that held its tags, while its file keeps it.
+- To refresh a note, rewrite it under its existing name. The write appends it again and moves it to the detailed, recent end of the view.
+- Delete notes that are wrong. Old notes need no pruning because they fold into summaries. A deleted note keeps its earlier versions in the journal, where `zoom` still reaches them.
+- Sessions saved by this version that hold the new kinds of `memory` result, such as a view or search hits, cannot be opened by older Caudra builds.
 
 ## Who wrote a note and how it is used
 
-An entry that the `memory` tool writes records the model that wrote it. It also records the history item of the `write` call as its evidence, in the subagent's own conversation when a subagent wrote it. An entry from the [learner](/docs/learning/) records the learner's model and the history items it drew the note from. An edit made outside Caudra and an imported note record neither.
+Each journal entry records who wrote it, and Caudra counts how each current note is used.
 
-Caudra also counts how each current note is used:
+| Written by | Entry records |
+|------------|---------------|
+| The `memory` tool | The model that wrote it, and the history item of the `write` call as its evidence. When a subagent wrote it, the item is in the subagent's own conversation |
+| The [learner](/docs/learning/) | The learner's model and the history items it drew the note from |
+| An edit outside Caudra, or an import | Neither |
+
+Caudra counts uses this way:
 
 - Each recall counts every note its reminder names.
 - A `read`, or a `zoom` with `n` = 1 on the note's newest entry, counts as a read once per session. Reading the note again in the same session adds nothing, even after Caudra restarts.
 
-A [move](/docs/memory/global/#moving-a-note) keeps the note's writer, evidence and counts. A deleted note's counts are kept out of sight, so undoing the delete brings them back, and a new note written under its name starts from zero. [Forgetting](#forget) a note drops its counts, and the writer and evidence of every version. The [inspector](#the-inspector) shows all of it.
+These actions affect the writer, the evidence, and the counts:
+
+- A [move](/docs/memory/global/#moving-a-note) keeps all three.
+- A delete hides the counts. Undoing the delete brings them back, and a new note written under its name starts from zero.
+- [Forgetting](#forget) a note drops its counts, and the writer and evidence of every version.
+
+The [inspector](#the-inspector) shows all of it.
 
 ## Dreams and cue words
 
-A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire or confirm them. Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
+A [dream](/docs/learning/#dreams) rereads a few notes beside the history that bears on them, and can revise, merge, retire, or confirm them.
 
-A note that starts with `# Problem` is a [problem record](/docs/learning/#problem-records): a recommendation, a hypothesis, and one line per attempt at a fix. Caudra checks that shape whenever the learner or a dream writes such a note.
-
-A dream can also give a note up to 8 cue words, which are words a later request would use but the note does not. `search` and recall count a cue word like a word of the note's name, so a request that uses one finds the note. Cue words live in the state database beside the journal, never in the note file. A move keeps them. Deleting the note hides them like its counts, and forgetting it drops them.
+- Retiring a note deletes it with the origin `dream:<run>`. The note leaves the view and recall, and the journal keeps its versions for `zoom`. Reverting the dream in `/learn` brings the note back.
+- A note that starts with `# Problem` is a [problem record](/docs/learning/#problem-records): a recommendation, a hypothesis, and one line per attempt at a fix. Caudra checks that shape whenever the learner or a dream writes such a note.
+- A dream can give a note cue words that a later request would use but the note does not. `search` and recall match them like words in the note's name.
+- Cue words are never stored in the note file. A move keeps them, deleting the note hides them like its counts, and forgetting it drops them.
 
 ## The topic index
 
-A project whose view no longer fits a line per entry can keep a topic index at the head of the view. Each row names a kind of task, what a request for it looks like, and up to 4 notes that task needs:
+The topic index is an optional block at the head of the view. Each row names a kind of task, what a request for it looks like, and the notes that task needs:
 
 ```
 index|releasing: cut a release, bump the version and publish the crates -> release.md, changelog.md
 ```
 
-[Dreams](/docs/learning/#dreams) write the index from the project's own notes. A row may name only a note read in at least 2 sessions, or one that a current row already names. A dream that rereads collection notes leaves the index alone, so their text never reaches it. The index holds at most 16 rows and 4 KiB, and at most half the view. Its bytes come out of the view's 32 KiB, so the summary lines fold into the room left. Caudra binds each row to the version of each note the dream was shown, and leaves out a row over a note that changed while the dream ran. A row goes stale when a note it names changes later. A stale row leaves the view and recall until a dream writes the index again. A stale row, or 3 notes ready for a first index, is enough reason for a dream once a day. Undoing a dream in `/learn` drops the rows it wrote.
+When the view no longer fits a line per entry, [dreams](/docs/learning/#dreams) can index the project's own notes. The index takes space from the summary lines.
 
-Recall reads the index too. With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine judges every current row and picks up to 3 for the request, each scored at or above `index_confidence`, 0.6 by default. When the feature is off or the engine fails, recall takes the 3 rows that share the most words with the request instead. The notes of the rows taken join the notes recall weighs, ahead of the word matches, and `memory_recall` then judges each note as usual. The rows in the view change only when the view is taken again, but recall reads the current rows at each request, so it can use rows a dream wrote mid-session.
+| Limit | Value |
+|-------|-------|
+| Rows | At most 16 |
+| Notes per row | Up to 4 |
+| Size | Up to 4 KiB of the view |
+
+- A dream that rereads collection notes leaves the index alone, so their text never reaches it.
+- Caudra leaves out a row over a note that changed while the dream ran.
+- A row goes stale when a note it names changes later. A stale row leaves the view and recall until a dream writes the index again.
+- A stale row or enough frequently read notes for a first index can trigger a dream.
+- Undoing a dream in `/learn` drops the rows it wrote.
+
+Recall reads the index too:
+
+- With the `memory_index` [decision feature](/docs/configuration/#reranking), the engine judges every current row and picks up to 3 for the request, each scored at or above `index_confidence`, 0.6 by default.
+- When the feature is off or the engine fails, recall uses rows that share words with the request.
+- [`memory_recall`](#relevance-from-the-decision-engine) considers notes from those rows alongside word matches.
+- The rows in the view change only when the view is taken again. Recall reads the current rows at each request, so it can use rows a dream wrote mid-session.
 
 The index is off by default:
 
@@ -149,21 +184,21 @@ The index is off by default:
 index = true
 ```
 
-We measured recall on a synthetic project of 32 notes. One dream wrote 10 rows from 43 earlier sessions, and we scored 23 new requests on the notes each one needed. Recall without the index scored nDCG@3 0.615. With rows taken by shared words, as when `memory_index` is off, it scored 0.633, and with the rows the engine picked, 0.758. No setting named a note that a request did not need. The engine's pick adds a call to each recall, which took the median recall from 0.5 to 1.8 seconds.
+In a test on a synthetic project, the index improved recall even with word matching alone. Letting the engine pick rows gave the best results but added a call to each recall and increased the wait.
 
 ## When the view changes
 
-Caudra captures the view in the system prompt when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. Between rebuilds, the view stays unchanged. Writing a note never changes the system prompt mid-session, so the conversation the provider has cached stays valid.
+Caudra captures the view in the system prompt when the session starts and again at each [rebuild](/docs/configuration/#when-caudra-rebuilds), such as after a compaction or when the working directory changes. Between rebuilds the view stays unchanged, so writing a note never invalidates the conversation the provider has cached.
 
-Entries written elsewhere, by other sessions or by edits outside the tool, reach the model as a `# Memory updated` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) instead. It lists one row per entry, with the address, the kind, the note's name, and its first heading:
+The `# Memory updated` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) lists recent changes from other sessions and edits outside the tool. Each row gives the address, kind, note name, and first heading:
 
 ```
 - 548+1 note flaky-tests.md: Flaky tests
 ```
 
-The model can zoom into a row with `n` = 1 to read the entry whole. At the next rebuild the view includes those entries, and the reminder is withdrawn.
-
-Subagents get the `memory` tool without the view.
+- The model can zoom into a row with `n` = 1 to read the entry whole.
+- At the next rebuild the view includes those entries, and the reminder is withdrawn.
+- Subagents get the `memory` tool without the view.
 
 ## Global memory
 
@@ -171,60 +206,65 @@ Shared collections hold notes that reach beyond one project, such as your own ha
 
 ## Reminders to save notes
 
-Models seldom write the first notes in a project on their own. While a project has few notes, the main session gets a one-time `# Save what you learned` reminder right after one of these events:
+While a project has few notes, these events can prompt a `# Save what you learned` reminder:
 
 - A shell command that failed earlier in the turn now passes.
-- The turn's first edit comes after at least 8 reads and searches.
-- You corrected the agent or stated a rule for the project. This needs the `memory_nudge` decision feature, described below.
-- The context is within the last tenth of the window before [compaction](/docs/context/#when-the-window-fills).
+- The turn's first edit follows a long search.
+- You corrected the agent or stated a rule for the project. This needs the `memory_nudge` decision feature.
+- The context window is nearly full before [compaction](/docs/context/#when-the-window-fills).
 
-The reminder names the event and how many notes the project has. The model then saves a note or carries on.
+The reminder names the event and how many notes the project has. The model then saves a note or carries on. Reminders become less frequent as the project gains notes.
 
-Reminders become less frequent as the project gains notes:
+- A project gets at most 3 reminders a day across all its sessions, and a turn gets at most one.
+- A session that wrote or deleted a note gets no more.
+- A request that already carries a [recall](#relevance-from-the-decision-engine) gets no reminder, so one request never mentions memory twice.
+- Reminders stop permanently once the agent regularly saves notes without prompting. Notes the [learner](/docs/learning/) writes do not count.
+- Only the main session in build mode gets reminders, and only when it has the `memory` tool. Subagents, plan mode, `--print` runs, and the learner never do.
 
-| Notes in the project | Responses since the last reminder | Reminders per session | After a long search |
-|----------------------|-----------------------------------|-----------------------|---------------------|
-| 0 | 10 | 3 | Yes |
-| 1 to 4 | 20 | 2 | Yes |
-| 5 to 14 | 20 | 1 | No |
-| 15 or more | Never | 0 | No |
-
-A project gets at most 3 reminders a day across all its sessions, and a turn gets at most one. A session that wrote or deleted a note gets no more. A request that already carries a [recall](#relevance-from-the-decision-engine) gets no reminder, so one request never mentions memory twice.
-
-Reminders stop permanently once the agent saves notes without them. This happens when 2 of the project's 3 newest sessions wrote a note more than 5 responses after the last reminder. Notes the [learner](/docs/learning/) writes do not count.
-
-Only the main session in build mode gets reminders, and only when it has the `memory` tool. Subagents, plan mode, `--print` runs, and the learner never do. To turn them off:
+To turn reminders off:
 
 ```toml
 [agent]
 memory_nudges = false
 ```
 
-The `memory_nudge` decision feature is off by default and supports `shadow` and `advise`. At each new message you send, if the session is still eligible for a reminder, it asks the [decision engine](/docs/providers/#decision-endpoints) whether the message corrects the agent or states a rule a later session should follow. It sends redacted excerpts of the message and of the agent's preceding reply. In `advise`, an answer at or above `routing_confidence` adds the reminder to the turn's next request. `shadow` only records the answer.
+The `memory_nudge` decision feature is off by default. While the session can still get a reminder, it asks the [decision engine](/docs/providers/#decision-endpoints) whether each new message corrects the agent or states a rule for later sessions. It sends redacted excerpts of the message and the agent's preceding reply.
+
+| Mode | Effect |
+|------|--------|
+| `advise` | Adds a reminder to the turn's next request if the score reaches `routing_confidence` |
+| `shadow` | Records the answer only |
 
 ## Relevance from the decision engine
 
-Three [decision features](/docs/configuration/#reranking) can judge which notes matter, and a fourth, `memory_index`, picks rows of the [topic index](#the-topic-index). Each is on by default once a [decision endpoint](/docs/providers/#decision-endpoints) is active. They send note names, headings, and redacted excerpts of up to 400 bytes to that engine.
+These [decision features](/docs/configuration/#reranking) help the agent find relevant notes. They are on by default with an active [decision endpoint](/docs/providers/#decision-endpoints) and send it note names, headings, and redacted excerpts. With the optional [topic index](#the-topic-index), `memory_index` also sends topics, cues, and note names to select rows.
 
 | Feature | Mode | Effect |
 |---------|------|--------|
-| `memory_search` | `enforce` | `search` takes up to 64 word matches and shows the ones the engine scores at or above `relevance_floor`, most relevant first, up to 10. A notice names the matches it left out, and `read` still opens any of them |
+| `memory_search` | `enforce` | `search` shows word matches at or above `relevance_floor`, most relevant first. A notice names the matches it left out, and `read` still opens any of them |
 | `memory_recall` | `advise` | A reminder names up to 3 notes that the engine scores at or above `recall_confidence`. It runs at each new user message, when a todo step starts, when a goal check finds the goal unmet, and after compaction. A note is named once per conversation, and the agent reads it before relying on it |
 | `memory_duplicates` | `advise` | After `write` creates a note under a new name, the receipt names existing notes that may cover the same topic and suggests rewriting one of them instead |
 
-Recall judges the message together with what the session is working on: the todo in progress, up to 3 open todos, the request before a short one such as "commit this", and, after a goal check, the goal and the evaluator's reason. It weighs the 16 notes that share the most significant words with all of these. A rare word counts for more than a common one, a word matches its other forms, so "resizing" finds "resize", and notes the conversation already read are left out. At a new message, recall runs before the turn starts, alongside skill and `code` module suggestions, within `timeout_ms`, and a chip at the right edge of your message counts the wait. Click the chip to see which notes recall named, and the notes that came closest with their scores against `recall_confidence`. A recall when a step starts or a goal check fails comes at least 5 model requests after the previous one. When a step starts, the chip goes on the todo card that started it. A recall Caudra starts on its own names why in its line, such as `memory_recall · step started · no notes`, `goal unmet`, or `after compaction`.
+Recall matches unread notes against your message and the current work. It includes the current and pending todos, the request before a short message such as "commit this", and, after a failed goal check, the goal and the evaluator's reason. A word also matches other forms, so "resizing" finds "resize".
 
-Subagents recall too, from the notes their `memory` tool reads, although their prompt has no view. The [learner](/docs/learning/) never recalls. A write is never blocked or changed by duplicate advice. When the engine fails, times out, or refuses, search shows its word matches as before and the other two add nothing.
+At a new message, recall runs before the turn starts, alongside skill and `code` module suggestions, within `timeout_ms`. A chip at the right edge of your message counts the wait. Click the chip to see which notes recall named, and the notes that came closest with their scores against `recall_confidence`.
+
+- When a step starts, the chip goes on the todo card that started it.
+- Automatic recalls show the reason: `step started`, `goal unmet`, or `after compaction`.
+- Subagents recall too, from the notes their `memory` tool reads, although their prompt has no view. The [learner](/docs/learning/) never recalls.
+- Duplicate advice never blocks or changes a write.
+- When the engine fails, times out, or refuses, search shows its word matches as before, and recall and duplicate advice add nothing.
 
 ## Summaries and spend
 
-The summaries come from the Memory model job. When unbound, it uses the model running the session, as compaction does, because a summary line represents its notes for months. A stronger model costs several times more per line than a Fast one. To spend less, bind Memory to Fast or to an exact model in `/model`, as [Model jobs](/docs/providers/#model-jobs) describes. Caudra chooses the model again each time you switch the Chat model or change a binding in `/model`. The next line uses the new choice, while a line being written finishes on the model it started with. Other Caudra processes that are already running see a binding change only after they restart. When a Memory binding cannot be resolved or its model cannot be loaded, summaries pause until the next switch or the next session.
+The `Memory` model job writes summaries using the session model unless you bind another model. To spend less, bind `Memory` to `Fast` or a cheaper model in `/model`. See [Model jobs](/docs/providers/#model-jobs).
 
-Summaries are written while a TUI, SDK, or [ACP](/docs/acp/) session runs, two at a time. A one-shot `--print` run reads the view and writes notes, and leaves the summaries to the next long-running session.
-
-In `/usage`, the session that runs the summaries counts their spend under the summarizing model, and the lifetime view lists it under `memory`, as does `caudra storage usage --group-by purpose`. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
-
-Several Caudra processes can work on one project at once. They share the summarizing through leases, so no line is written twice. If a model call fails for a temporary reason, such as a rate limit, Caudra retries the line 10 seconds later.
+- When you switch the `Chat` model or change a binding in `/model`, the new choice applies to the next line. A line in progress finishes on the original model.
+- Other Caudra processes that are already running see a binding change only after they restart.
+- If Caudra cannot resolve the `Memory` binding or load its model, summaries pause until the next switch or session. Caudra retries temporary failures such as rate limits automatically.
+- Summaries are written while a TUI, SDK, or [ACP](/docs/acp/) session runs. A one-shot `--print` run reads the view and writes notes, and leaves the summaries to the next long-running session.
+- Several Caudra processes can work on one project at once without writing a line twice.
+- In `/usage`, the session that runs the summaries counts their spend under the summarizing model. The lifetime view lists it under `memory`, as does `caudra storage usage --group-by purpose`. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
 
 Summarizing is on by default. To stop it:
 
@@ -239,7 +279,12 @@ New notes then show in the view by their name and first heading, as not summariz
 
 `/memory` opens an inspector of the current notes and summary tree. It starts on the project's `local` notes, and `g` steps through the [shared collections](/docs/memory/global/) the session sees, then back to `local`. The title names the scope on screen.
 
-The header counts the entries and the lines of the view, draws a gauge of the bytes the view uses out of 32 KiB, or 10 KiB for a shared collection, and counts the lines being summarized and those still pending. It shows `summarizing off` when `summarize_memory` is false. While a view line waits for its summary, or a summary is being written, the inspector reads the journal again every 2 seconds.
+The header shows:
+
+- The number of entries and of view lines.
+- A gauge of the bytes the view uses, out of 32 KiB, or 10 KiB for a shared collection.
+- The number of lines being summarized and of lines still pending.
+- `summarizing off` when `summarize_memory` is false.
 
 The outline lists the view in the order the model reads it. Each line expands one level at a time into the two lines it was made from, down to the notes. A mark in front of each line gives its state:
 
@@ -250,16 +295,24 @@ The outline lists the view in the order the model reads it. Each line expands on
 | `◌` | Not summarized yet |
 | A spinner | A summary is being written |
 
-The bar after each address grows with the line's level, so a line covering 8 entries has a longer bar than one covering 2. A note that was rewritten or deleted later is dimmed, with the entry that replaced it, such as `→ 547`.
+- The bar after each address grows with the line's level, so a line covering 8 entries has a longer bar than one covering 2.
+- A note that was rewritten or deleted later is dimmed, with the entry that replaced it, such as `→ 547`.
+- While summaries are pending or being written, the inspector updates on its own.
 
-The detail pane sits beside the outline on a wide terminal and below it on a narrow one. For the selected line it shows the range of entries, the dates, the size out of 512 B, and the model that wrote it, or `verbatim`. A sentence places the line in the mechanism. For a view line it says what the line merges with next or what it waits for. For a line below the view it names the view line that holds it and the zoom that opens it. On a single entry, the pane then says who wrote it, the model that wrote it, the history it cites, and whether it is still the newest entry of its name. On a note's newest entry it also counts the [recalls and reads](#who-wrote-a-note-and-how-it-is-used), with when a session last read it. The line's text follows, then a small drawing of the tree around the selection, with at most 7 boxes. In the drawing a view line has a double border, a line still waiting for its text has a dotted edge into it, and the selected line sits between `‹` and `›`. With `mermaid = "off"` under [`[ui]`](/docs/configuration/#ui), the drawing uses the outline's tree lines instead.
+The detail pane sits beside the outline on a wide terminal and below it on a narrow one. For the selected line it shows, in order:
+
+1. The range of entries, the dates, the size out of 512 B, and the model that wrote it, or `verbatim`.
+2. A sentence that places the line in the tree. For a view line it says what the line merges with next or what it waits for. For a line below the view it names the view line that holds it and the zoom that opens it.
+3. On a single entry, who wrote it, the model that wrote it, the history it cites, and whether it is still the newest entry of its name. On a note's newest entry, the [recalls and reads](#who-wrote-a-note-and-how-it-is-used), with when a session last read it.
+4. The line's text.
+5. A drawing of the tree around the selection, with at most 7 boxes. A view line has a double border, a line still waiting for its text has a dotted edge into it, and the selected line sits between `‹` and `›`. With `mermaid = "off"` under [`[ui]`](/docs/configuration/#ui), the drawing uses the outline's tree lines instead.
 
 On the project's notes, `s` switches between two modes:
 
 | Mode | Shows |
 |------|-------|
-| Live | The current view |
-| This session | The view captured in this session's system prompt, followed by the entries added since. Each is marked `reminder` when it reached the model through the reminder, or `written here` when this session wrote it. Before the session's first turn it says that no request has been prepared yet |
+| `Live view` | The current view |
+| `This session` | The view captured in this session's system prompt, followed by the entries added since. Each is marked `reminder` when it reached the model through the reminder, or `written here` when this session wrote it. Before the session's first turn it says that no request has been prepared yet |
 
 The inspector takes these keys:
 
@@ -271,7 +324,7 @@ The inspector takes these keys:
 | `Enter` | Expand or collapse. On a note, open it in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts) |
 | `/` | Search the notes. `Enter` on a hit reveals it in the outline |
 | `m` | Jump to the next pair to merge |
-| `s` | Switch between Live and This session. Project notes only |
+| `s` | Switch between `Live view` and `This session`. Project notes only |
 | `g` | Show the next scope: `local`, then each shared collection |
 | `y` | Copy the line text, or the note |
 | `t` | [Move](/docs/memory/global/#moving-a-note) the note to another scope. Press twice. `Tab` between the presses aims at the next scope. Only on the newest entry of a note |
@@ -281,12 +334,16 @@ The inspector takes these keys:
 
 A revealed hit shows the zoom path from the view down to the note, such as `4 zooms from the view: 368+8 › 372+4 › 374+2 › 375+1`. The agent takes the same path with `zoom` to read that note whole.
 
-A click selects a row, and a click on a chevron expands or collapses it. The wheel scrolls the pane under the pointer. A click on a key in the footer runs it, except the arrows.
+With the mouse, a click selects a row, and a click on a chevron expands or collapses it. The wheel scrolls the pane under the pointer. A click on a key in the footer runs it, except the arrows.
 
 ## Forget
 
-`x` in the inspector forgets a note, after a warning and a second press. The model has no command for it.
+Forgetting erases a note from the note files and the journal, which otherwise keeps every version, so it removes a secret that a note held. Press `x` in the [inspector](#the-inspector), then press it again after the warning. The model has no command for it.
 
-Forgetting blanks the text of every version of the note in the journal and removes the note file. A note that moved between collections is forgotten in each collection it passed through. It also drops every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer then writes those lines again without it.
+| Forgetting removes | Forgetting keeps |
+|--------------------|------------------|
+| The note file, and the text of every version of the note in the journal, in each collection the note passed through | A session transcript that read the note |
+| Every summary line that covers the note's first version or any later entry, because the model could have read the note while writing any of them. The summarizer writes those lines again without it | A view that a running session captured earlier |
+| What `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection | |
 
-The journal otherwise keeps every version of every note, so forgetting removes a secret from the notes and journal. It also drops what `/learn` keeps of the note: the learned changes to it, which could bring it back, and the transcripts of the runs that wrote it and of every dream over its project or collection. A dream still running over that project or collection saves no transcript and changes nothing. A session transcript that read the note keeps its copy, and so does a view that a running session captured earlier.
+A dream still running over that project or collection when you forget the note saves no transcript and changes nothing.
