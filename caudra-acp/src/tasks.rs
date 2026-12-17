@@ -13,6 +13,7 @@ use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{TaskGuideReceipt, TaskGuideState};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{History, TaskCard};
+use caudra_providers::transcript_pages::{TRANSCRIPT_PAGE_MESSAGES, page_start};
 use caudra_providers::{ContentBlock, Message};
 use caudra_storage::id::{GenerationId, MessageId, SessionId as CaudraSessionId};
 use caudra_storage::media::MediaStore;
@@ -34,8 +35,6 @@ use crate::{restore, structured, translate};
 pub(crate) const TASK_GUIDE: &str = "_caudra/task/guide";
 pub(crate) const TASK_LIST: &str = "_caudra/task/list";
 pub(crate) const TASK_TRANSCRIPT: &str = "_caudra/task/transcript";
-/// How many messages of a task's transcript one page shows.
-const TRANSCRIPT_PAGE_MESSAGES: usize = 50;
 pub(crate) const CURSOR_PAST_END: &str = "cursor is past the end of the task's transcript";
 pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not both";
 /// A running task's transcript saves reach a structured client at most this
@@ -152,9 +151,7 @@ impl PageSpan {
             }
             (Some(cursor), None) => cursor,
             (None, None) => 0,
-            (None, Some(ReadFrom::End)) => {
-                total.saturating_sub(1) / TRANSCRIPT_PAGE_MESSAGES * TRANSCRIPT_PAGE_MESSAGES
-            }
+            (None, Some(ReadFrom::End)) => page_start(total.saturating_sub(1)),
         };
         Ok(Self {
             start,
@@ -672,7 +669,7 @@ fn child_transcript_page(
                 totals.insert(prompt, kept);
             }
         }
-        restore::carry_turn_totals(&mut updates, &totals);
+        restore::carry_turn_totals(&mut updates, &totals, None, true);
     }
     for update in &mut updates {
         structured::extend(update, json!({ META_SUBAGENT_ID: request.task_id }));

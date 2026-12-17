@@ -4,7 +4,9 @@ import { LINK_DISABLED_CLOSE, LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE
 import { linkEndedText } from "@/chat/machine/selectors"
 import { sessionOn, targetKey } from "@/nodes/routing"
 import { RETRY_FIRST_MS, RETRY_MAX_MS, type ChatModel } from "@/chat/machine/model"
+import { KEPT_WARM } from "@/chat/machine/sockets"
 import {
+  type ChatStep,
   ALLOWED,
   ASKED,
   CANCELLED,
@@ -575,20 +577,40 @@ test("a new session on a linked node moves from the node's socket to its own, wh
 })
 
 const HIDDEN = { ...TWO_TUIS, shown: [] }
+const OTHERS = Array.from({ length: KEPT_WARM }, (_, index) => `s-other-${index}`)
 
-test("a ready linked session no chat shows lets its socket go, and opens it again once a chat shows it", () => {
+/** Shows as many other linked sessions as the page keeps warm, so the ones shown before them are not. */
+function showOthers(): ChatStep[] {
+  return OTHERS.flatMap((sessionId) => linkedReady(sessionId))
+}
+
+test("a ready linked session no chat shows keeps its socket while it was shown lately, so showing it again loads nothing", () => {
   chatStory(
     given({}, HIDDEN),
     ...linkedReady(SESSION),
     ...linkedReady(SECOND_SESSION),
+    effects.expectNo("CloseSocket"),
+    world({ shown: [SESSION] }),
+    effects.expectNo("OpenSocket"),
+    effects.expectNo("Load")
+  )
+})
+
+test("a ready linked session no chat shows lets its socket go once others were shown since, and opens it again once a chat shows it", () => {
+  chatStory(
+    given({}, HIDDEN),
+    ...linkedReady(SESSION),
+    ...linkedReady(SECOND_SESSION),
+    ...showOthers(),
     effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.expect("CloseSocket", { key: SECOND_KEY, channel: 2 }),
     effects.ignore("AbortDirectories"),
     model((current) => expect(current.sessions[SESSION]?.readiness).toBe("ready")),
     world({ shown: [SESSION] }),
     opens(LINKED_KEY),
     effects.expectNo("CloseSocket"),
     staysPut(SESSION),
-    effects.expect("Load", { key: LINKED_KEY, channel: 3, sessionId: SESSION }),
+    effects.expect("Load", { key: LINKED_KEY, channel: 6, sessionId: SESSION }),
     effects.ignore("RefreshProjects")
   )
 })
@@ -601,28 +623,34 @@ test.each([
     given({}, HIDDEN),
     ...linkedReady(SESSION),
     ...linkedReady(SECOND_SESSION),
+    ...showOthers(),
     effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
+    effects.expect("CloseSocket", { key: SECOND_KEY, channel: 2 }),
     effects.ignore("AbortDirectories"),
     world({ statuses: { ...HIDDEN.statuses, [SESSION]: { ...heldBy(SESSION, LINKED, INSTANCE), state } } }),
     opens(LINKED_KEY),
     staysPut(SESSION),
-    effects.expect("Load", { key: LINKED_KEY, channel: 3, sessionId: SESSION }),
+    effects.expect("Load", { key: LINKED_KEY, channel: 6, sessionId: SESSION }),
     effects.ignore("RefreshProjects")
   )
 })
 
-test("a linked session the route leaves lets its socket go, and opens it again once the route names it", () => {
+test("a linked session the route left lets its socket go once others were shown since, and opens it again once the route names it", () => {
   chatStory(
     given({}, HIDDEN),
     ...linkedReady(SESSION),
     message({ type: "Resumed", sessionId: null }),
+    effects.expectNo("CloseSocket"),
+    ...showOthers(),
     effects.expect("CloseSocket", { key: LINKED_KEY, channel: 1 }),
     effects.ignore("AbortDirectories"),
     message({ type: "Resumed", sessionId: SESSION, node: LINKED }),
     effects.expect("ShowSession", { sessionId: SESSION, placement: "follow" }),
     opens(LINKED_KEY),
     staysPut(SESSION),
-    effects.expect("Load", { key: LINKED_KEY, channel: 2, sessionId: SESSION }),
+    effects.expect("Load", { key: LINKED_KEY, channel: 5, sessionId: SESSION }),
+    effects.expect("CloseSocket", { key: targetKey(sessionOn(LINKED, OTHERS[0]!)), channel: 2 }),
+    effects.ignore("AbortDirectories"),
     effects.ignore("RefreshProjects")
   )
 })
@@ -636,6 +664,8 @@ test("a linked session no chat shows keeps its socket while a question waits on 
     message({ type: "FlushDue" }),
     effects.ignore("ScheduleFlush"),
     ...linkedReady(SECOND_SESSION),
+    ...showOthers(),
+    effects.expect("CloseSocket", { key: SECOND_KEY, channel: 2 }),
     effects.expectNo("CloseSocket"),
     message({ type: "AnsweredAsk", requestId: linkedAsk, answer: ALLOWED }),
     effects.expect("AnswerAsk", { requestId: linkedAsk }),

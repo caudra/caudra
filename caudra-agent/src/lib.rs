@@ -106,12 +106,13 @@ pub mod worktree;
 pub use stored_session::{
     OpenTurn, StoredSession, latest_stored_session, load_stored_session,
     load_stored_session_observed, load_stored_session_with_cursor, open_stored_session,
-    open_stored_session_with_cursor, open_stored_session_with_cursor_observed, record_tool_call,
-    recover_session_activity,
+    open_stored_session_shown, open_stored_session_with_cursor,
+    open_stored_session_with_cursor_observed, record_tool_call, recover_session_activity,
 };
 pub use subagent_history::{
-    SubagentHistoryError, SubagentHistoryLease, SubagentHistoryRecord, SubagentHistorySnapshot,
-    SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec, SubagentTaskSpecCandidate,
+    DeferredTask, SubagentHistoryError, SubagentHistoryLease, SubagentHistoryRecord,
+    SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpec,
+    SubagentTaskSpecCandidate, TaskHistoryError,
     active_task_history_versions, active_task_history_versions_with_batch_state,
     active_task_history_versions_with_outputs, batch_task_history_versions, history_tool_call_ids,
 };

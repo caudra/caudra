@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { answeredText } from "@/acp/controls"
+import type { SessionPage } from "@/sessions/meta"
 import { itemsOf, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Readiness } from "@/chat/types"
 import {
@@ -35,6 +36,7 @@ import {
   REPLIED,
   replays,
   SAID,
+  says,
   SECOND_SESSION,
   SELF,
   selfReady,
@@ -61,6 +63,15 @@ const BARE_INVALID = "Invalid params"
 const INTERNAL_ERROR = -32603
 const NO_DIRECTORY = "No such file or directory (os error 2)"
 const FIRST = "first"
+const SECOND = "second"
+const TAIL = { total: 102, start: 100, end: 102, prevCursor: 100, snapshotId: "v1" }
+const META = { caudra: { features: ["session/transcript"], transcript: TAIL } }
+const ANSWER = { sessionUpdate: "agent_message_chunk", messageId: "answer", content: { type: "text", text: REPLIED } } as const
+const CALL = { sessionUpdate: "tool_call", toolCallId: "c", title: "Read", status: "completed" } as const
+const PAGE: SessionPage = {
+  ...TAIL, start: 50, end: 100, prevCursor: 50, snapshotChanged: false,
+  updates: [{ sessionUpdate: "user_message_chunk", messageId: "question", content: { type: "text", text: SAID } }],
+}
 
 const prompted = message({ type: "SentPrompt", sessionId: SESSION, promptId: "p1", messageId: "m1", text: FIRST, content: [{ type: "text", text: FIRST }] })
 
@@ -112,6 +123,83 @@ function loadFails(code: number, text: string = BUSY): ChatStep {
 function readiness(expected: Readiness, sessionId: string = SESSION): ChatStep {
   return model((current) => expect(current.sessions[sessionId]?.readiness).toBe(expected))
 }
+
+function tail(meta: unknown = META): ChatStep[] {
+  return [...loading(), says(SESSION, CALL), says(SESSION, ANSWER), effects.ignore("Held"), loads(SESSION, meta), effects.ignore(...LOAD_SIDE_EFFECTS)]
+}
+
+function earlier(): ChatStep {
+  return message({ type: "RequestEarlierHistory", sessionId: SESSION })
+}
+
+function pageRead(page = PAGE, cursor = TAIL.prevCursor): ChatStep {
+  return effects.resolve("ReadSessionPage", ({ sessionId, read }) => ({ type: "SessionPageRead", sessionId, read, page }), { sessionId: SESSION, cursor, snapshotId: TAIL.snapshotId })
+}
+
+test("a tail load keeps the transcript cursor", () => {
+  const final = chatStory(given(), ...tail())
+  expect(final.sessions[SESSION].history).toMatchObject({ start: 100, prevCursor: 100, total: 102, snapshotId: "v1", reading: null })
+})
+
+test("reaching the start twice issues one page read", () => {
+  chatStory(given(), ...tail(), earlier(), earlier(), effects.expect("ReadSessionPage", { sessionId: SESSION, cursor: 100, snapshotId: "v1" }))
+})
+
+test("a page joins a split turn without repeating messages or calls", () => {
+  const final = chatStory(given(), ...tail(), earlier(), pageRead({ ...PAGE, total: 103, updates: [...PAGE.updates, CALL, ANSWER] }))
+  expect(transcript(final)).toEqual([["user", SAID], "tool", ["agent", REPLIED]])
+  const { turns, history } = final.sessions[SESSION]
+  expect(turns.order).toHaveLength(1)
+  expect(turns.owner["user:question"]).toBe(turns.owner["agent:answer"])
+  expect(history).toMatchObject({ prevCursor: 50, start: 50, total: 103 })
+})
+
+test("a page that crosses a compaction shows its divider where the compaction archived the turn before", () => {
+  const seam = { sessionUpdate: "compaction_update", compactionId: "seam:item", status: "completed", _meta: { caudra: { transcriptSeam: true } } }
+  const plain = { ...seam, compactionId: "live", _meta: {} }
+  const final = chatStory(given(), ...tail(), earlier(), pageRead({ ...PAGE, updates: [...PAGE.updates, plain, seam] as SessionPage["updates"] }))
+  expect(transcript(final)).toEqual([["user", SAID], "compaction", "tool", ["agent", REPLIED]])
+})
+
+test("live updates during a read win over the page and stay at the end", () => {
+  const live = { ...ANSWER, messageId: "live", content: { type: "text", text: SECOND } } as const
+  const final = chatStory(given(), ...tail(), earlier(), says(SESSION, live), effects.expect("ScheduleFlush"), message({ type: "FlushDue" }),
+    model((current) => expect(transcript(current).at(-1)).toEqual(["agent", SECOND])),
+    pageRead({ ...PAGE, updates: [...PAGE.updates, { ...ANSWER, messageId: live.messageId }] }))
+  expect(transcript(final)).toEqual([["user", SAID], "tool", ["agent", REPLIED], ["agent", SECOND]])
+})
+
+test("a rewritten snapshot drops earlier pages and reloads the tail", () => {
+  const final = chatStory(given(), ...tail(), earlier(), pageRead(), earlier(),
+    pageRead({ ...PAGE, updates: [], snapshotChanged: true, snapshotId: "v2" }, 50),
+    readiness("loading"), model((current) => expect(transcript(current)).toEqual(["tool", ["agent", REPLIED]])),
+    ...tailAfterReload())
+  expect(final.sessions[SESSION].history?.snapshotId).toBe("v2")
+})
+
+function tailAfterReload(): ChatStep[] {
+  return [...replays(), loads(SESSION, { caudra: { ...META.caudra, transcript: { ...TAIL, snapshotId: "v2" } } }), effects.ignore(...LOAD_SIDE_EFFECTS)]
+}
+
+test("a late page from before a reload is ignored", () => {
+  const final = chatStory(given(), ...tail(), earlier(), message({ type: "BoundaryCrossed", sessionId: SESSION, key: SELF, channel: 1, runId: null }),
+    effects.ignore("SeeRun"), ...tailAfterReload(), pageRead())
+  expect(final.sessions[SESSION].history?.snapshotId).toBe("v2")
+})
+
+test("full replay, missing feature and the first page never request earlier history", () => {
+  const full = chatStory(given(), ...tail({ caudra: { features: META.caudra.features } }), earlier())
+  expect(full.sessions[SESSION].history).toBeUndefined()
+  expect(transcript(full)).toEqual(["tool", ["agent", REPLIED]])
+  chatStory(given(), ...tail({ caudra: { transcript: TAIL } }), earlier())
+  chatStory(given(), ...tail(), earlier(), pageRead(), earlier(), pageRead({ ...PAGE, start: 0, end: 50, prevCursor: null }, 50), earlier())
+})
+
+test("a failed page read can retry the same cursor", () => {
+  const final = chatStory(given(), ...tail(), earlier(), effects.resolve("ReadSessionPage", ({ sessionId, read }) => ({ type: "SessionPageFailed", sessionId, read })),
+    model((current) => expect(current.sessions[SESSION].history?.failed).toBe(true)), earlier(), pageRead())
+  expect(final.sessions[SESSION].history).toMatchObject({ failed: false, reading: null, prevCursor: 50 })
+})
 
 test("what arrives while a session loads shows after its replay, in order", () => {
   const final = chatStory(

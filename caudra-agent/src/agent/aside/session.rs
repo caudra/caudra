@@ -139,6 +139,10 @@ struct State {
     run: Option<Running>,
     runs: u64,
     threads_started: u64,
+    /// The question waiting for its task's conversation to be read in, which a later question
+    /// that starts, or forgetting its thread, calls off.
+    pending: Option<Pending>,
+    admissions: u64,
     /// Disconnects once the last run started has unwound.
     #[cfg(debug_assertions)]
     unwound: Option<flume::Receiver<()>>,
@@ -150,6 +154,23 @@ struct State {
 struct ThreadKey {
     task_id: Option<String>,
     clarifying: bool,
+}
+
+impl ThreadKey {
+    fn asked(task_id: Option<String>, prompt: &AsidePrompt) -> Self {
+        Self {
+            task_id,
+            clarifying: matches!(
+                prompt,
+                AsidePrompt::Clarify { .. } | AsidePrompt::Suggest { .. }
+            ),
+        }
+    }
+}
+
+struct Pending {
+    admission: u64,
+    key: ThreadKey,
 }
 
 struct ThreadSlot {
@@ -328,11 +349,40 @@ impl SessionAsides {
     pub fn apply(&self, request: AsideRequest) {
         match request {
             AsideRequest::Start {
+                task_id: Some(task_id),
+                prompt,
+                controller,
+                reply,
+            } if self.kept.deferred(&task_id).is_some() => {
+                let pending = {
+                    let mut state = locked(&self.state);
+                    state.admissions += 1;
+                    let admission = state.admissions;
+                    state.pending = Some(Pending {
+                        admission,
+                        key: ThreadKey::asked(Some(task_id.clone()), &prompt),
+                    });
+                    admission
+                };
+                let asides = self.clone();
+                smol::spawn(async move {
+                    let admission = match asides.kept.ensure(&task_id).await {
+                        Ok(()) => asides.start(Some(task_id), prompt, controller, Some(pending)),
+                        Err(error) => {
+                            warn!(%error, "a side question could not read its conversation");
+                            AsideAdmission::Refused(AsideRefusal::Unreadable(error.to_string()))
+                        }
+                    };
+                    reply.send(Ok(admission));
+                })
+                .detach();
+            }
+            AsideRequest::Start {
                 task_id,
                 prompt,
                 controller,
                 reply,
-            } => reply.send(Ok(self.start(task_id, prompt, controller))),
+            } => reply.send(Ok(self.start(task_id, prompt, controller, None))),
             AsideRequest::Stop { run_id, reply } => {
                 let mut state = locked(&self.state);
                 let stopped = state.current(run_id) && state.stop(&self.source);
@@ -351,6 +401,13 @@ impl SessionAsides {
                 if state.run.as_ref().is_some_and(|run| run.origin.key == key) {
                     state.stop(&self.source);
                 }
+                if state
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.key == key)
+                {
+                    state.pending = None;
+                }
                 reply.send(Ok(state.threads.remove(&key).is_some()));
             }
         }
@@ -358,19 +415,25 @@ impl SessionAsides {
 
     /// A controller's question waits for the run answering; the session's
     /// own front end stops that run instead, as the TUI's `/btw` does, once
-    /// its own question is admitted.
+    /// its own question is admitted. A question that waited for its
+    /// conversation as `pending` finds itself called off once another
+    /// started or its thread was forgotten meanwhile.
     fn start(
         &self,
         task_id: Option<String>,
         prompt: AsidePrompt,
         controller: Option<Controller>,
+        pending: Option<u64>,
     ) -> AsideAdmission {
-        let clarifying = matches!(
-            prompt,
-            AsidePrompt::Clarify { .. } | AsidePrompt::Suggest { .. }
-        );
+        let key = ThreadKey::asked(task_id, &prompt);
         let mut state = locked(&self.state);
-        if state.run.is_some() && controller.is_some() {
+        let called_off = pending.is_some_and(|admission| {
+            state
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.admission != admission)
+        });
+        if called_off || (state.run.is_some() && controller.is_some()) {
             return AsideAdmission::Busy;
         }
         let new_thread = matches!(prompt, AsidePrompt::NewThread(_));
@@ -388,10 +451,6 @@ impl SessionAsides {
                 Some(context),
                 Some(form),
             ),
-        };
-        let key = ThreadKey {
-            task_id,
-            clarifying,
         };
         let Some(prefix) = self.prefix(key.task_id.as_deref()) else {
             return AsideAdmission::Unready;
@@ -427,6 +486,7 @@ impl SessionAsides {
             return AsideAdmission::Refused(AsideRefusal::NothingToCatchUp);
         }
         state.stop(&self.source);
+        state.pending = None;
         let State {
             threads,
             threads_started,
@@ -434,6 +494,7 @@ impl SessionAsides {
             runs,
             #[cfg(debug_assertions)]
             unwound,
+            ..
         } = &mut *state;
         let slot = match threads.entry(key.clone()) {
             Entry::Occupied(entry) if kept.is_some() => {

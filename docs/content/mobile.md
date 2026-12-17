@@ -118,6 +118,8 @@ A chat streams replies, reasoning, and tool calls as they run.
 | `Conversation turns` | Jumps to a prompt |
 | Pinned bar | Returns to the expanded row's header after you scroll past it. `Collapse` closes the row |
 
+A long session opens on its latest messages. Scroll to the top to load earlier ones, including those from before a compaction, below a `Context compacted` divider.
+
 ### Tool output
 
 Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.

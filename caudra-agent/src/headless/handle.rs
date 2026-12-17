@@ -33,14 +33,14 @@ use tracing::warn;
 #[cfg(debug_assertions)]
 use super::AdoptionPolicy;
 use super::{
-    AutopilotCheck, ForkRequest, GoalDeferral, GuideError, Guided, InteractiveModeRoute,
-    InteractiveRun, Live, MainSwitch, ModeSelector, PERSIST_FAILED, PERSIST_UNAVAILABLE,
-    RevertAction, RewindError, RunStarts, SavedRun, Selected, SelectionNews, SessionChoices,
-    SessionRun, SessionShares, SessionStore, SharedSession, SubmissionRefusal, Submitting,
-    TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest, WorkStop,
-    WorkTest, announce_goal, announce_host, cancel_session_run, fork_session, goal_kickoff_input,
-    hold_siblings, kept, lock_selected, picking_mode, restored, running_prompt, stored_plan,
-    user_title,
+    AutopilotCheck, FORK_READ_ATTEMPTS, FORK_READ_RACED, ForkRequest, GoalDeferral, GuideError,
+    Guided, InteractiveModeRoute, InteractiveRun, Live, MainSwitch, ModeSelector, PERSIST_FAILED,
+    PERSIST_UNAVAILABLE, RevertAction, RewindError, RunStarts, SavedRun, Selected, SelectionNews,
+    SessionChoices, SessionRun, SessionShares, SessionStore, SharedSession, SubmissionRefusal,
+    Submitting, TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest,
+    WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, fork_session,
+    goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode, read_in_everything,
+    restored, running_prompt, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
 use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
@@ -2092,18 +2092,38 @@ impl InteractiveHandle {
                 return Err(ControlError::Failed(FORK_WHILE_CANCELLING.into()));
             }
             let store = store.upgrade().ok_or(ControlError::Closed)?;
-            let (dir, source, saved) = {
-                let mut store = store.lock().await;
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| ControlError::Failed(PERSIST_UNAVAILABLE.into()))?;
-                (store.dir.clone(), store.session.clone(), store.barrier())
-            };
-            saved
-                .acked()
-                .await
-                .map_err(|error| ControlError::Failed(error.to_string()))?;
-            smol::unblock(move || fork_session(&dir, &source, fork)).await
+            let unavailable = || ControlError::Failed(PERSIST_UNAVAILABLE.into());
+            for _ in 0..FORK_READ_ATTEMPTS {
+                let (dir, source, saved) = {
+                    let mut store = store.lock().await;
+                    let store = store.as_mut().ok_or_else(unavailable)?;
+                    (store.dir.clone(), store.session.clone(), store.barrier())
+                };
+                saved
+                    .acked()
+                    .await
+                    .map_err(|error| ControlError::Failed(error.to_string()))?;
+                if source.is_fully_read() {
+                    return smol::unblock(move || fork_session(&dir, source, fork)).await;
+                }
+                // A save replaces or removes a row the copy read only after the
+                // session changed what it holds unread, which the handle tells.
+                let unread = source.unread_rows();
+                let read_from = dir.clone();
+                let source = smol::unblock(move || read_in_everything(&read_from, source)).await?;
+                let unchanged = store
+                    .lock()
+                    .await
+                    .as_ref()
+                    .ok_or_else(unavailable)?
+                    .session
+                    .unread_rows()
+                    == unread;
+                if unchanged {
+                    return smol::unblock(move || fork_session(&dir, source, fork)).await;
+                }
+            }
+            Err(ControlError::Failed(FORK_READ_RACED.into()))
         }
     }
 

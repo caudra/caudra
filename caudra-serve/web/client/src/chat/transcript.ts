@@ -8,7 +8,7 @@ import { isOpen } from "@/chat/calls"
 import { boxesOutput, printing } from "@/chat/output-box"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
-import type { ChatItem, ToolCallState, ToolItem, Transcript } from "@/chat/types"
+import type { ChatItem, ChatSession, ToolCallState, ToolItem, Transcript } from "@/chat/types"
 import { StoreContext } from "@/store"
 
 /** A transcript a view reads piece by piece: each reader hears every change
@@ -47,6 +47,14 @@ export const ServicesContext = createContext<ChatServices>({})
 /** A transcript that never changes. */
 export function fixedTranscript(transcript: Transcript): TranscriptSource {
   return { subscribe: NEVER_CHANGES, get: () => transcript }
+}
+
+export function useEarlierHistory({ id, history, readiness }: ChatSession) {
+  const store = useContext(StoreContext)!
+  return useMemo(() => {
+    if (readiness !== "ready" || !history?.enabled || history.prevCursor === null) return null
+    return { reading: history.reading !== null, failed: history.failed, read: () => store.getState().requestEarlierHistory(id) }
+  }, [store, id, history, readiness])
 }
 
 /** The transcript of the store's session `sessionId`. */

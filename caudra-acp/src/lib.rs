@@ -57,6 +57,7 @@ mod tasks;
 mod test_link;
 #[cfg(test)]
 mod test_support;
+mod transcript;
 pub mod translate;
 mod transport;
 mod turn;

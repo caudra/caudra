@@ -431,6 +431,8 @@ Opening a session loads all of it at once: the conversation, every tool card, an
 
 Saving has no cap, so a long session can grow past a ceiling that is set too low. Caudra warns once when a session reaches 80 percent of the ceiling. Then trim the session, fork it to carry the useful part forward, or raise the ceiling.
 
+In the TUI, a resumed session opens on its latest messages and builds earlier ones as you scroll up. A task's transcript is built the first time you open it.
+
 ## Retention
 
 Retention decides which sessions keep everything, which keep only their transcript, and which Caudra deletes. Trimming moves a session from the full tier to the transcript tier, and forgetting deletes it.

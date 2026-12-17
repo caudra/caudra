@@ -14,7 +14,7 @@ use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
     FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionDatabase, SessionError,
     SessionMeta, StoredImage, StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec,
-    split_fork_title,
+    StreamFacts, split_fork_title,
 };
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::{StateDir, StorageError};
@@ -25,6 +25,7 @@ use crate::background::forked_record;
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
+use crate::tools::is_container_tool;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
@@ -581,9 +582,67 @@ pub(crate) struct ReachableTasks {
     pub(crate) versions: HashMap<String, String>,
 }
 
+/// What the reachability walk reads of a subagent stream's history: the calls
+/// it makes, the ids its compactions retained, and which calls are to a
+/// container tool, beside the calls its results answer.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StreamEdges {
+    calls: Vec<String>,
+    retained: Vec<String>,
+    containers: Vec<String>,
+    results: Vec<String>,
+}
+
+impl StreamEdges {
+    /// The ids whose child subagents the stream activates, as
+    /// [`crate::history_tool_call_ids`] reads them from its items.
+    fn activated(&self) -> impl Iterator<Item = &String> {
+        self.calls.iter().chain(&self.retained)
+    }
+
+    /// The ids of the calls and results the stream holds.
+    pub(crate) fn call_ids(&self) -> impl Iterator<Item = &String> {
+        self.calls.iter().chain(&self.results)
+    }
+}
+
+impl From<StreamFacts> for StreamEdges {
+    fn from(facts: StreamFacts) -> Self {
+        let containers = facts
+            .calls
+            .iter()
+            .filter(|(_, name)| name.as_deref().is_some_and(is_container_tool))
+            .map(|(call_id, _)| call_id.clone())
+            .collect();
+        Self {
+            calls: facts
+                .calls
+                .into_iter()
+                .map(|(call_id, _)| call_id)
+                .collect(),
+            retained: facts.retained,
+            containers,
+            results: facts.results,
+        }
+    }
+}
+
+/// The edges of the subagent streams a session holds unread, by stream.
+pub(crate) type UnreadEdges = HashMap<String, StreamEdges>;
+
 impl ReachableTasks {
     pub(crate) fn of(history: &[HistoryItem], session: &StoredSession) -> Self {
-        let mut ids = reachable_subagent_ids(history, session);
+        Self::with_unread(history, session, &UnreadEdges::new())
+    }
+
+    /// [`Self::of`] for a session whose unread streams `unread` holds the
+    /// edges of.
+    pub(crate) fn with_unread(
+        history: &[HistoryItem],
+        session: &StoredSession,
+        unread: &UnreadEdges,
+    ) -> Self {
+        let mut ids = reachable_subagent_ids_with_unread(history, session, unread);
         let mut versions = active_task_history_versions_with_outputs(history, |call_id| {
             session.tool_outputs().get(call_id).map(Arc::as_ref)
         });
@@ -592,7 +651,7 @@ impl ReachableTasks {
             if ids.contains(&subagent.tool_use_id)
                 && !versions.contains_key(&subagent.tool_use_id)
                 && let Some(version_id) = &subagent.parent_tool_use_id
-                && session.subagent_messages().contains_key(version_id)
+                && session.has_subagent_stream(version_id)
             {
                 versions.insert(subagent.tool_use_id.clone(), version_id.clone());
             }
@@ -606,11 +665,26 @@ impl ReachableTasks {
         &'a self,
         session: &'a StoredSession,
     ) -> impl Iterator<Item = (&'a String, &'a Arc<Vec<HistoryItem>>)> {
+        self.selected_streams(session)
+            .filter_map(|(task_id, stream)| {
+                session
+                    .subagent_messages()
+                    .get(stream)
+                    .map(|items| (task_id, items))
+            })
+    }
+
+    /// Each reachable task with the stream its selected history is stored
+    /// in, read in or not.
+    pub(crate) fn selected_streams<'a>(
+        &'a self,
+        session: &'a StoredSession,
+    ) -> impl Iterator<Item = (&'a String, &'a String)> {
         let version_ids: HashSet<&str> = self
             .versions
             .iter()
             .filter_map(|(task_id, version_id)| {
-                (task_id != version_id && session.subagent_messages().contains_key(version_id))
+                (task_id != version_id && session.has_subagent_stream(version_id))
                     .then_some(version_id.as_str())
             })
             .collect();
@@ -618,24 +692,43 @@ impl ReachableTasks {
             .iter()
             .filter(move |task_id| !version_ids.contains(task_id.as_str()))
             .filter_map(|task_id| {
-                let version_id = self.versions.get(task_id).unwrap_or(task_id);
+                let stream = self.versions.get(task_id).unwrap_or(task_id);
                 session
-                    .subagent_messages()
-                    .get(version_id)
-                    .map(|items| (task_id, items))
+                    .has_subagent_stream(stream)
+                    .then_some((task_id, stream))
             })
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reachable_subagent_ids(
     history: &[HistoryItem],
     session: &StoredSession,
 ) -> HashSet<String> {
-    let mut walk = SubagentWalk::new(session);
-    walk.reach_all(history_task_ids(history));
+    reachable_subagent_ids_with_unread(history, session, &UnreadEdges::new())
+}
+
+fn reachable_subagent_ids_with_unread(
+    history: &[HistoryItem],
+    session: &StoredSession,
+    unread: &UnreadEdges,
+) -> HashSet<String> {
+    let mut walk = SubagentWalk::new(session, unread);
+    let tasks = walk.task_ids(history);
+    walk.reach_all(tasks);
     walk.activate_all(crate::history_tool_call_ids(history));
     walk.drain();
-    let legacy_fallback = walk.reachable.is_empty()
+    // A conversation whose compactions retained calls is not legacy, though none was a task.
+    let retains_calls = history.iter().any(|item| {
+        matches!(
+            &item.kind,
+            HistoryItemKind::AssistantText {
+                retained_subagent_ids,
+                ..
+            } if !retained_subagent_ids.is_empty()
+        )
+    });
+    let legacy_fallback = (walk.reachable.is_empty() && !retains_calls)
         || history.iter().any(|item| {
             matches!(
                 &item.kind,
@@ -667,8 +760,7 @@ pub(crate) fn reachable_subagent_ids(
     walk.reach_all(generic);
     if legacy_fallback {
         let legacy: Vec<String> = session
-            .subagent_messages()
-            .keys()
+            .subagent_stream_ids()
             .filter(|task_id| !session.subagent_task_specs().contains_key(*task_id))
             .filter(|task_id| {
                 let task_id = task_id.as_str();
@@ -689,6 +781,10 @@ pub(crate) fn reachable_subagent_ids(
 /// joins `reachable`, so every stream and tool output is read once.
 struct SubagentWalk<'a> {
     session: &'a StoredSession,
+    unread: &'a UnreadEdges,
+    /// The calls to a container tool the main conversation's record holds,
+    /// compacted ones among them.
+    containers: HashSet<&'a str>,
     descriptors: HashMap<&'a str, &'a StoredSubagent>,
     children_by_parent: HashMap<&'a str, Vec<&'a str>>,
     children_by_root: HashMap<&'a str, Vec<&'a str>>,
@@ -698,7 +794,7 @@ struct SubagentWalk<'a> {
 }
 
 impl<'a> SubagentWalk<'a> {
-    fn new(session: &'a StoredSession) -> Self {
+    fn new(session: &'a StoredSession, unread: &'a UnreadEdges) -> Self {
         let mut descriptors = HashMap::new();
         let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut children_by_root: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -714,6 +810,8 @@ impl<'a> SubagentWalk<'a> {
         }
         Self {
             session,
+            unread,
+            containers: container_calls(session.messages()).collect(),
             descriptors,
             children_by_parent,
             children_by_root,
@@ -747,7 +845,7 @@ impl<'a> SubagentWalk<'a> {
     }
 
     fn drain(&mut self) {
-        let session = self.session;
+        let (session, unread) = (self.session, self.unread);
         while let Some(task_id) = self.pending.pop() {
             let mut discovered: Vec<String> = self
                 .children_by_parent
@@ -766,34 +864,71 @@ impl<'a> SubagentWalk<'a> {
                 discovered.extend(ids);
             }
             if let Some(nested) = session.subagent_messages().get(&task_id) {
-                discovered.extend(history_task_ids(nested));
+                discovered.extend(self.task_ids(nested));
                 self.activate_all(crate::history_tool_call_ids(nested));
+            } else if let Some(edges) = unread.get(&task_id) {
+                discovered.extend(edges.containers.iter().cloned());
+                discovered.extend(
+                    edges
+                        .retained
+                        .iter()
+                        .filter(|id| self.can_be_task(id))
+                        .cloned(),
+                );
+                self.activate_all(edges.activated().cloned());
             }
             self.reach_all(discovered);
         }
     }
-}
 
-fn history_task_ids(items: &[HistoryItem]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for item in items {
-        match &item.kind {
-            HistoryItemKind::ToolCall { call_id, name, .. }
-                if crate::tools::is_container_tool(name) =>
-            {
-                ids.insert(call_id.clone());
-            }
-            HistoryItemKind::AssistantText {
+    /// The container calls `items` make, and the calls their compactions
+    /// retained that have a subagent stream or record, or that the main
+    /// conversation's record shows calling a container. A compaction retains
+    /// every call it summarized, and any other is only an active call, whose
+    /// output is not searched for task metadata: tasks are found as the
+    /// built-in tools record them, in `task` and `batch` outputs, subagent
+    /// records and streams. Once compacted, a tool that writes task metadata
+    /// into a state of its own, or a container whose call a subagent's
+    /// compaction dropped, names no task through its output.
+    fn task_ids(&self, items: &[HistoryItem]) -> HashSet<String> {
+        let mut ids: HashSet<String> = container_calls(items).map(str::to_owned).collect();
+        for item in items {
+            if let HistoryItemKind::AssistantText {
                 retained_subagent_ids,
                 ..
-            } => ids.extend(retained_subagent_ids.iter().cloned()),
-            _ => {}
+            } = &item.kind
+            {
+                ids.extend(
+                    retained_subagent_ids
+                        .iter()
+                        .filter(|id| self.can_be_task(id))
+                        .cloned(),
+                );
+            }
         }
+        ids
     }
-    ids
+
+    fn can_be_task(&self, id: &str) -> bool {
+        self.containers.contains(id)
+            || self.descriptors.contains_key(id)
+            || self.session.has_subagent_stream(id)
+    }
 }
 
-fn all_tool_call_ids(items: &[HistoryItem]) -> HashSet<String> {
+fn container_calls(items: &[HistoryItem]) -> impl Iterator<Item = &str> {
+    items.iter().filter_map(|item| match &item.kind {
+        HistoryItemKind::ToolCall { call_id, name, .. }
+            if crate::tools::is_container_tool(name) =>
+        {
+            Some(call_id.as_str())
+        }
+        _ => None,
+    })
+}
+
+/// The calls `items` make, without the ones their compactions retained.
+pub(crate) fn all_tool_call_ids(items: &[HistoryItem]) -> HashSet<String> {
     items
         .iter()
         .filter_map(|item| match &item.kind {
@@ -854,8 +989,8 @@ mod tests {
     };
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
-        RuntimeRetry, SessionDatabase, StoredMode, StoredPeerControls, StoredPlanTarget,
-        StoredSubagent, StoredSubagentOutcome,
+        Projected, ProjectedRows, RuntimeRetry, SessionDatabase, SessionRows, StoredMode,
+        StoredPeerControls, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
@@ -865,7 +1000,8 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
-    use crate::tools::TASK_TOOL_NAME;
+    use crate::stored_session::open_stored_session_selective_with_cursor;
+    use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
     use crate::{SubagentTaskSpec, TaskCard, TextOutput, ToolOutput};
 
     const MODEL_SPEC: &str = "provider/model";
@@ -1180,17 +1316,142 @@ mod tests {
         (main, session, &["legacy", "legacy-nested"])
     }
 
+    fn metadata_output(task_id: &str) -> ToolOutput {
+        ToolOutput::Plain(TextOutput {
+            text: String::new(),
+            instructions: None,
+            state: Some(serde_json::json!([{
+                "tool": TASK_TOOL_NAME,
+                "output": format!("{TASK_METADATA_OPEN}\n{TASK_ID_PREFIX}{task_id}\n{TASK_METADATA_CLOSE}"),
+            }])),
+            lua_provenance: None,
+        })
+    }
+
+    fn retained_calls_of_other_tools() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.insert_tool_output("shell-call".into(), metadata_output("stray-task"));
+        stream(&mut session, "stray-task", &[], true);
+        stream(&mut session, "task-a", &[], true);
+        let main =
+            History::new(vec![summary(vec!["shell-call".into(), "task-a".into()])]).into_items();
+        (main, session, &["task-a"])
+    }
+
+    fn a_task_under_a_retained_container() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.replace_messages(tool_call("batch-call", BATCH_TOOL_NAME));
+        session.insert_tool_output("batch-call".into(), metadata_output("meta-task"));
+        stream(&mut session, "meta-task", &[], true);
+        let main = History::new(vec![summary(vec!["batch-call".into()])]).into_items();
+        (main, session, &["batch-call", "meta-task"])
+    }
+
+    fn a_descriptor_under_a_root_a_task_retained() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        session.set_subagent_history(
+            "task-a".into(),
+            History::new(vec![summary(vec!["custom-root".into()])]).into_items(),
+            Some(StoredSubagentTaskSpec::default()),
+        );
+        session.set_subagents(vec![
+            subagent("child", Some("custom-root"), None),
+            subagent("rooted", None, Some("custom-root")),
+        ]);
+        let main = History::new(vec![call("task-a", TASK_TOOL_NAME)]).into_items();
+        (main, session, &["task-a", "child", "rooted"])
+    }
+
+    fn retained_calls_keep_legacy_streams_unreached() -> ReachabilityCase {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        stream(&mut session, "legacy", &[], false);
+        let main = History::new(vec![summary(vec!["shell-call".into()])]).into_items();
+        (main, session, &[])
+    }
+
     #[test_case(retained_streams_and_their_nested_tasks; "retained_streams_and_their_nested_tasks")]
     #[test_case(descriptors_under_an_active_call; "descriptors_under_an_active_call")]
     #[test_case(roots_count_only_as_active_calls; "roots_count_only_as_active_calls")]
     #[test_case(tasks_named_in_task_output_metadata; "tasks_named_in_task_output_metadata")]
     #[test_case(generic_specs_in_the_second_pass; "generic_specs_in_the_second_pass")]
     #[test_case(legacy_streams_without_specs; "legacy_streams_without_specs")]
+    #[test_case(retained_calls_of_other_tools; "retained_calls_of_other_tools")]
+    #[test_case(a_task_under_a_retained_container; "a_task_under_a_retained_container")]
+    #[test_case(a_descriptor_under_a_root_a_task_retained; "a_descriptor_under_a_root_a_task_retained")]
+    #[test_case(retained_calls_keep_legacy_streams_unreached; "retained_calls_keep_legacy_streams_unreached")]
     fn reachability_reaches(case: fn() -> ReachabilityCase) {
         let (main, session, expected) = case();
         let expected: HashSet<String> = expected.iter().map(|id| (*id).to_owned()).collect();
 
         assert_eq!(reachable_subagent_ids(&main, &session), expected);
+        assert_eq!(
+            reachable_unread(&main, session),
+            expected,
+            "{UNREAD_REACHES_ALIKE}"
+        );
+    }
+
+    const UNREAD_REACHES_ALIKE: &str =
+        "a session opened with its subagent streams unread must reach what a full read reaches";
+    const FACTS_REACH_ALIKE: &str =
+        "a session must reach the same whether its record keeps stream facts or not";
+
+    /// What `main` reaches in `session` once stored and opened with every subagent stream left
+    /// unread, the same with the stored stream facts as without them.
+    fn reachable_unread(main: &[HistoryItem], mut session: StoredSession) -> HashSet<String> {
+        let temp = TempDir::new().unwrap();
+        let dir = storage(&temp);
+        session.save(&dir).unwrap();
+        let (with_facts, unfilled) = reachable_opened(main, session.id, &dir);
+        assert!(!unfilled, "{FACTS_REACH_ALIKE}");
+        #[cfg(debug_assertions)]
+        {
+            SessionDatabase::open(&dir)
+                .unwrap()
+                .forget_projections(session.id)
+                .unwrap();
+            let (without_facts, _) = reachable_opened(main, session.id, &dir);
+            assert_eq!(without_facts, with_facts, "{FACTS_REACH_ALIKE}");
+        }
+        with_facts
+    }
+
+    /// What `main` reaches in session `id` opened with every stream unread,
+    /// and whether the record lacked facts.
+    fn reachable_opened(
+        main: &[HistoryItem],
+        id: SessionId,
+        dir: &StateDir,
+    ) -> (HashSet<String>, bool) {
+        let Projected {
+            session: opened,
+            projections: unread,
+            unfilled,
+            ..
+        } = open_stored_session_selective_with_cursor(id, dir, |opened, unread| {
+            let ids = reachable_subagent_ids_with_unread(main, opened, unread);
+            let calls = crate::history_tool_call_ids(main)
+                .into_iter()
+                .chain(ids.clone());
+            ProjectedRows {
+                rows: SessionRows {
+                    calls: calls.collect(),
+                    streams: Vec::new(),
+                },
+                projected: ids.into_iter().collect(),
+            }
+        })
+        .unwrap();
+        assert!(
+            opened
+                .subagent_messages()
+                .values()
+                .all(|items| items.is_empty())
+        );
+        (
+            reachable_subagent_ids_with_unread(main, &opened, &unread),
+            unfilled,
+        )
     }
 
     #[test]
@@ -1214,9 +1475,30 @@ mod tests {
             .collect();
         let main = History::new(vec![summary(retained)]).into_items();
 
+        assert_eq!(reachable_subagent_ids(&main, &session).len(), CHAIN + 1);
+    }
+
+    #[test]
+    fn a_task_under_a_retained_container_keeps_its_selected_version() {
+        const VERSION: &str = "meta-version";
+        const VERSION_CALL: &str = "version-call";
+        let (main, mut session, _) = a_task_under_a_retained_container();
+        session.set_subagents(vec![subagent("meta-task", Some(VERSION), None)]);
+        stream(&mut session, VERSION, &[(VERSION_CALL, "shell")], false);
+
+        let tasks = ReachableTasks::of(&main, &session);
+
         assert_eq!(
-            reachable_subagent_ids(&main, &session).len(),
-            RETAINED + CHAIN + 1
+            tasks.versions.get("meta-task").map(String::as_str),
+            Some(VERSION)
+        );
+        let histories: HashMap<&String, &Arc<Vec<HistoryItem>>> =
+            tasks.histories(&session).collect();
+        assert_eq!(
+            histories
+                .get(&"meta-task".to_owned())
+                .map(|items| all_tool_call_ids(items)),
+            Some(HashSet::from([VERSION_CALL.to_owned()]))
         );
     }
 

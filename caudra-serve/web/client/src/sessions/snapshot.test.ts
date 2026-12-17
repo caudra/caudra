@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { emptySession, reduce } from "@/chat/reducer"
+import { loadedHistory, prependPage } from "@/chat/history"
 import type { ChatSession } from "@/chat/types"
 import { byteLength } from "@/composer/draft"
 import type { ListedSession } from "@/sessions/api"
@@ -34,6 +35,23 @@ test("a saved copy reads back as the list and transcripts it saved, loading and 
   expect(copy.savedAt).toBe(SAVED_AT)
   expect(copy.listed).toEqual([row("s1")])
   expect(copy.transcripts).toEqual([{ ...session, readiness: "loading", turn: null }])
+})
+
+test("the saved tail excludes prepended pages but keeps live messages", () => {
+  const tail = shown("s1")
+  const transcript = { start: 50, end: 52, total: 52, prevCursor: 50, snapshotId: "v1" }
+  const history = loadedHistory({ caudra: { transcript, features: ["session/transcript"] } })!
+  const paged = prependPage(tail, history, {
+    ...transcript, start: 0, end: 50, prevCursor: null, snapshotChanged: false,
+    updates: [{ sessionUpdate: "user_message_chunk", messageId: "archived", content: { type: "text", text: SAID } }],
+  })
+  const live = reduce(paged, [{ type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: "live", content: { type: "text", text: REPLIED } } }])
+  const { text } = takeSnapshot(source([live]), null, SAVED_AT)
+  expect(text).not.toContain("archived")
+  const [saved] = readSnapshot(text)!.transcripts
+  expect(saved.history).toBeUndefined()
+  expect(saved.turns.order).toEqual(tail.turns.order)
+  expect(saved.entities).toEqual({ ...tail.entities, "agent:live": live.entities["agent:live"] })
 })
 
 test("the copy keeps the shown session first and at most its share of transcripts", () => {

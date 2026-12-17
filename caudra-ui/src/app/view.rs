@@ -393,6 +393,7 @@ impl App {
     fn render_messages(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
         grab_scope!("messages", layout.msg_area);
         let accent = self.effective_mode_color();
+        self.page_in_tail(render_chat);
         // Pushed per frame rather than at construction so subagent chats,
         // which are created mid-session, inherit the current mode.
         self.chats[render_chat].set_view(self.view);

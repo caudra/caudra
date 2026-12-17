@@ -338,7 +338,7 @@ function carriedDecisions(meta: unknown): StructuredEvent[] {
 
 /** A saved update, then the decisions it hosts and the totals of the turn
  * it ends, which the page carries on it, as a load tells them after it. */
-function savedEvents(update: SessionUpdate): ChatEvent[] {
+export function savedEvents(update: SessionUpdate): ChatEvent[] {
   const totals = carriedTurnTotals(update._meta)
   const carried = totals === undefined ? carriedDecisions(update._meta) : [...carriedDecisions(update._meta), totals]
   return [{ type: "update", update }, ...carried.map((event): ChatEvent => ({ type: "structured", notification: { sessionId: "", runId: null, event } }))]

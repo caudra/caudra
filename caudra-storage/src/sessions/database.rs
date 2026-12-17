@@ -21,7 +21,7 @@ use std::array;
 use std::cell::Cell;
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -31,6 +31,7 @@ use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{MAIN_SEPARATOR, Path, PathBuf, absolute};
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::thread::{self, available_parallelism};
@@ -58,6 +59,9 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 use zstd::stream::read::Decoder;
+
+pub use projections::{BackfillStep, ProjectionBackfill, StreamFacts};
+use projections::{add_facts, decode_stream_facts, query_stream_facts, write_stream_facts};
 
 /// The run tables schema 5 created and schema 60 drops.
 macro_rules! workflow_tables {
@@ -180,6 +184,14 @@ macro_rules! hooks_downgrade {
             crate::automation::tables!(current, current, current),
             crate::automation::firing_delivery_column!()
         )
+    };
+}
+
+/// Undoes schema 89, dropping the derived facts it added.
+#[cfg(test)]
+macro_rules! session_projections_downgrade {
+    () => {
+        "ALTER TABLE subagent_streams DROP COLUMN projection;\n"
     };
 }
 
@@ -330,11 +342,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 88 to 79, including the collection generation triggers.
+/// Undoes schemas 89 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            session_projections_downgrade!(),
             agent_holder_downgrade!(),
             endpoint_usage_downgrade!(),
             reasoning_estimated_downgrade!(),
@@ -743,6 +756,8 @@ mod node_ids;
 mod peer_names;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
+#[path = "projections.rs"]
+mod projections;
 #[path = "runtime_pool.rs"]
 mod runtime_pool;
 #[path = "source_code_rename.rs"]
@@ -756,10 +771,11 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    ListingKey, Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session,
-    SessionArrangement, SessionError, SessionListing, SessionLocation, SessionMeta,
-    SessionRelocation, SessionRelocationResult, SessionSummary, StoredSubagent,
-    StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
+    Deferred, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
+    SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
+    SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
+    StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
+    StoredToolUsage, next_epoch,
 };
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
@@ -797,6 +813,16 @@ use crate::{
 
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
+/// What separates a nested call's id from the id of the call it ran in, and
+/// the character after it, which bounds the nested ids of one call.
+const NESTED_CALL_SEPARATOR: &str = ":";
+const NESTED_CALL_END: &str = ";";
+/// Two branches, so each searches the key's range: an `OR` of the two
+/// matches made SQLite scan every output of the session once per call.
+const CALL_OUTPUTS_QUERY: &str = "SELECT tool_id, payload, record FROM tool_outputs \
+     WHERE session_id = ?1 AND tool_id = ?2 \
+     UNION ALL SELECT tool_id, payload, record FROM tool_outputs \
+     WHERE session_id = ?1 AND tool_id > ?2 || ?3 AND tool_id < ?2 || ?4";
 
 macro_rules! usage_params {
     ($filters:expr, $providers:expr $(, $key:literal : $value:expr)*) => {
@@ -835,7 +861,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = AGENT_HOLDER_VERSION;
+const SCHEMA_VERSION: i64 = 89;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -1902,6 +1928,11 @@ const MIGRATIONS: &[Migration] = &[
         to: AGENT_HOLDER_VERSION,
         sql: crate::agents::HOLDER_SESSION,
     },
+    Migration {
+        from: AGENT_HOLDER_VERSION,
+        to: SCHEMA_VERSION,
+        sql: projections::COLUMNS,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2435,6 +2466,7 @@ fn full_schema() -> String {
             crate::messages::CONTROL_SCHEMA,
             crate::efficiency::REASONING_ESTIMATED,
             crate::agents::HOLDER_SESSION,
+            projections::COLUMNS,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -2624,7 +2656,7 @@ pub struct SessionCursor {
     saved_epoch: u64,
     saved_rewrites: u64,
     saved_history_count: usize,
-    saved_tool_ids: HashSet<String>,
+    saved_outputs: SavedOutputs,
     saved_subagent_counts: HashMap<String, usize>,
     logical_bytes: usize,
     root_bytes: usize,
@@ -2633,6 +2665,25 @@ pub struct SessionCursor {
 }
 
 type RowDigest = [u8; 32];
+
+/// The tool outputs a save left stored: the ids of those the session held in memory or could
+/// not read, and the unread set it held then, shared rather than copied. A session whose unread
+/// set is still that one has neither read in nor dropped any of them since.
+#[derive(Debug, Clone)]
+struct SavedOutputs {
+    read: HashSet<String>,
+    unread: Arc<Deferred>,
+}
+
+impl SavedOutputs {
+    fn contains(&self, id: &str) -> bool {
+        self.read.contains(id) || self.unread.tool_outputs.contains(id)
+    }
+
+    fn unread_unchanged<M, U, T>(&self, session: &Session<M, U, T>) -> bool {
+        Arc::ptr_eq(&self.unread, &session.deferred)
+    }
+}
 
 /// What a save replaces in place rather than appends since its cursor, read
 /// from the session's rewrite stamps. Empty for a plain delta. The tool
@@ -2775,7 +2826,7 @@ struct SerializedSession {
     root: SerializedRoot,
     messages: Vec<PreparedHistory>,
     tool_outputs: Vec<(String, PreparedPayload)>,
-    subagent_messages: Vec<(String, Vec<PreparedPayload>)>,
+    subagent_messages: Vec<(String, PreparedStream)>,
     task_specs: HashMap<String, String>,
     logical_bytes: usize,
 }
@@ -4923,6 +4974,9 @@ impl SessionDatabase {
                 given_id: session.id,
             });
         }
+        if !session.is_fully_read() {
+            return Err(SessionError::DeferredRows { id: session.id });
+        }
         let deleted_write_version = recreation.deleted_write_version;
         let mut timing = WriteTiming::start(RECREATE_OPERATION, Some(session.id));
         validate_scalars(session)?;
@@ -4982,7 +5036,7 @@ impl SessionDatabase {
                     })?
             ],
         )?;
-        insert_children(&transaction, session, &serialized)?;
+        insert_children(&transaction, session, &serialized, &HashMap::new())?;
         transaction.execute(
             "DELETE FROM session_tombstones WHERE session_id = ?1",
             params![session.id.as_bytes().as_slice()],
@@ -5034,6 +5088,42 @@ impl SessionDatabase {
         let loaded = load_on(&transaction, id, eager_load_limit())?;
         transaction.commit()?;
         Ok(loaded)
+    }
+
+    /// A session as a reader shows it, read in one snapshot: its conversation
+    /// and what it records about it, with the tool outputs and records of only
+    /// the calls `shown` names, and without its subagents' conversations. It is
+    /// never saved back.
+    pub fn load_shown<M, U, T>(
+        &self,
+        id: SessionId,
+        shown: impl FnOnce(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<Session<M, U, T>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        let transaction = self.connection.unchecked_transaction()?;
+        let session = shown_on(&transaction, id, shown)?;
+        transaction.commit()?;
+        Ok(session)
+    }
+
+    /// [`SessionDatabase::load_shown`] as an open reads, retrying while a
+    /// writer holds the database as [`SessionOpenRetry`] allows.
+    pub fn load_shown_for_session<M, U, T>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        shown: impl Fn(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<Session<M, U, T>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        self.session_read_transaction(retry, |transaction| shown_on(transaction, id, &shown))
     }
 
     /// One rich tool output, read without the session around it. An output
@@ -5112,6 +5202,165 @@ impl SessionDatabase {
         self.session_read_transaction(retry, |transaction| {
             load_on(transaction, id, eager_load_limit())
         })
+    }
+
+    /// [`SessionDatabase::load_with_cursor_for_session`] reading in only the
+    /// tool outputs and subagent histories `wanted` names, asked again after
+    /// each read. The rest stays stored and unread: every save keeps it, and
+    /// [`SessionDatabase::hydrate`] reads it in.
+    pub fn load_selective_for_session<M, U, T>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        wanted: impl Fn(&Session<M, U, T>) -> SessionRows,
+    ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            selective_on(transaction, id, eager_load_limit(), &wanted)
+        })
+    }
+
+    /// [`SessionDatabase::load_selective_for_session`] that can also project
+    /// unread streams into `E` from their [`StreamFacts`], read from beside
+    /// the stream where the record keeps them and decoded from its items
+    /// where not. Each ask of `wanted` sees the streams projected so far; the
+    /// load answers them with the session they stay unread in.
+    pub fn load_projecting_for_session<M, U, T, E>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+    ) -> Result<Projected<M, U, T, E>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+        E: From<StreamFacts>,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            projecting_on(transaction, id, eager_load_limit(), &wanted)
+        })
+    }
+
+    /// [`SessionDatabase::load_projecting_for_session`] that also answers, from the same
+    /// snapshot, the outputs and records of the calls `shown` names as
+    /// [`SessionDatabase::load_shown`] holds them, for a reader that shows the session it loads.
+    pub fn load_projecting_shown_for_session<M, U, T, E>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+        shown: impl Fn(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<ProjectedShown<M, U, T, E>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+        E: From<StreamFacts>,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            let projected = projecting_on(transaction, id, eager_load_limit(), &wanted)?;
+            let calls = shown(&projected.session);
+            let outputs = shown_outputs_on(transaction, &projected.session, &calls)?;
+            Ok((projected, outputs))
+        })
+    }
+
+    /// Reads in the outputs of the calls `rows` names, and of the calls
+    /// nested in them, and the histories of its streams, where `session`
+    /// holds them unread. What the next save writes does not change.
+    pub fn hydrate<M, U, T>(
+        &self,
+        session: &mut Session<M, U, T>,
+        rows: &SessionRows,
+    ) -> Result<(), SessionError>
+    where
+        M: DeserializeOwned + Send,
+        T: DeserializeOwned + Send,
+    {
+        if !names_unread(session, rows) {
+            return Ok(());
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        hydrate_rows_on(&transaction, session, rows)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Reads in everything `session` holds unread, refusing rows the record
+    /// no longer stores as `session` found them.
+    pub fn hydrate_all<M, U, T>(&self, session: &mut Session<M, U, T>) -> Result<(), SessionError>
+    where
+        M: DeserializeOwned + Send,
+        T: DeserializeOwned + Send,
+    {
+        if session.is_fully_read() {
+            return Ok(());
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        if session.deferred_tool_output_count() > 0 {
+            let outputs = query_tool_outputs::<T>(&transaction, session.id)?;
+            session.adopt_outputs(outputs.readable, outputs.unreadable, outputs.records);
+        }
+        let record_ids: Vec<String> = session.deferred.records.iter().cloned().collect();
+        read_unread_records(&transaction, session, &record_ids)?;
+        let unread: Vec<String> = session.deferred_streams().cloned().collect();
+        adopt_streams(
+            session,
+            query_stream_histories::<M>(&transaction, session.id, &unread)?,
+        )?;
+        transaction.commit()?;
+        if !session.is_fully_read() {
+            return Err(SessionError::StaleUnreadRows { id: session.id });
+        }
+        Ok(())
+    }
+
+    /// Hands `each` the stored history of each of `streams`, decoded as `M`,
+    /// which may read only part of an item, one stream at a time and all from
+    /// one read of the record. Refuses a stream that holds no items.
+    pub fn each_subagent_history<M: DeserializeOwned + Send>(
+        &self,
+        session: SessionId,
+        streams: &[String],
+        mut each: impl FnMut(Vec<M>),
+    ) -> Result<(), SessionError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        for stream in streams {
+            for (_, items) in
+                query_stream_histories(&transaction, session, slice::from_ref(stream))?
+            {
+                if items.is_empty() {
+                    return Err(SessionError::StaleUnreadRows { id: session });
+                }
+                each(items);
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Fills in one bounded batch of the facts `backfill`'s session lacks
+    /// for rows written before the record kept them. The batch is read
+    /// outside the write lock, then written in one short transaction unless
+    /// the session was written since. It changes nothing a save or a reader
+    /// of the session's payloads sees.
+    pub fn backfill_projections(
+        &mut self,
+        backfill: &mut ProjectionBackfill,
+    ) -> Result<BackfillStep, SessionError> {
+        projections::backfill_step(&mut self.connection, backfill)
+    }
+
+    /// Clears the facts kept beside session `id`'s rows, as a record written
+    /// before they existed holds none.
+    #[cfg(any(test, debug_assertions))]
+    pub fn forget_projections(&self, id: SessionId) -> Result<(), SessionError> {
+        projections::forget(&self.connection, id)
     }
 
     fn session_read_transaction<T>(
@@ -5455,6 +5704,25 @@ impl SessionDatabase {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// The write version and permission generation of a session, which together move on
+    /// every change to its record. `None` for no session.
+    pub fn record_versions(&self, id: SessionId) -> Result<Option<(i64, u64)>, SessionError> {
+        self.connection
+            .query_row(
+                "SELECT write_version, permission_generation FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(write_version, generation)| {
+                Ok((
+                    write_version,
+                    from_i64(generation, "sessions.permission_generation")?,
+                ))
+            })
+            .transpose()
     }
 
     /// The title a session is listed under. `None` for no session.
@@ -5834,16 +6102,28 @@ impl SessionDatabase {
             .fence_permissions(&transaction, session.id)?;
         serialized.logical_bytes =
             serialized.logical_bytes - previous_root_bytes + serialized.root.bytes();
+        let unread_records = unread_record_texts(&transaction, session, &serialized.tool_outputs)?;
         let write_version = match expected {
             Some(expected) => {
                 ensure_write_version(&transaction, session.id, expected)?;
+                ensure_unread_rows_stored(&transaction, session)?;
+                let unread_bytes = clear_children(&transaction, session)?;
+                serialized.logical_bytes = serialized
+                    .logical_bytes
+                    .checked_add(unread_bytes)
+                    .ok_or_else(|| SessionError::CorruptDatabaseValue {
+                        field: "sessions.logical_bytes",
+                        reason: "logical byte accounting overflow".into(),
+                    })?;
                 // The bounded recovery export is already durable under a
                 // pending name. Final publication waits for commit.
                 update_root(&transaction, session, &serialized, expected)?;
-                clear_children(&transaction, session.id)?;
                 expected + 1
             }
             None => {
+                if !session.is_fully_read() {
+                    return Err(SessionError::DeferredRows { id: session.id });
+                }
                 if is_tombstoned(&transaction, session.id)? {
                     return Err(StorageError::NotFound(session.id.to_string()).into());
                 }
@@ -5871,7 +6151,7 @@ impl SessionDatabase {
                 0
             }
         };
-        insert_children(&transaction, session, &serialized)?;
+        insert_children(&transaction, session, &serialized, &unread_records)?;
         if let Some(archive) = &archive {
             register_archive(&transaction, archive)?;
         }
@@ -5919,6 +6199,7 @@ impl SessionDatabase {
         } else {
             SAVE_TARGETED_OPERATION
         };
+        ensure_unread_rows_saved(session, cursor)?;
         let mut timing = WriteTiming::start(operation, Some(session.id));
         validate_scalars(session)?;
         let mut root = SerializedRoot::new(session)?;
@@ -5929,7 +6210,7 @@ impl SessionDatabase {
         };
         let messages = prepare_history(&session.messages[history_start..])?;
         let tool_outputs = prepare_tool_outputs(session.tool_outputs.iter().filter(|(id, _)| {
-            !cursor.saved_tool_ids.contains(*id) || targets.tool_outputs.contains(*id)
+            !cursor.saved_outputs.contains(id) || targets.tool_outputs.contains(*id)
         }))?;
         let mut subagent_messages = Vec::new();
         let mut subagent_starts = HashMap::new();
@@ -5939,9 +6220,8 @@ impl SessionDatabase {
             } else {
                 cursor.saved_subagent_counts.get(id).copied().unwrap_or(0)
             };
-            let payloads = prepare_payloads(&values[saved..], SUBAGENT_HISTORY_KIND)?;
             subagent_starts.insert(id.as_str(), saved);
-            subagent_messages.push((id.clone(), payloads));
+            subagent_messages.push((id.clone(), prepare_stream(&values[saved..])?));
         }
         let task_specs = serialize_task_specs(&session.subagent_task_specs)?;
         let digests = RowDigests::new(session, &task_specs);
@@ -5964,6 +6244,10 @@ impl SessionDatabase {
         timing.acquired();
         record_journal(&transaction, session.id, journal)?;
         root.fence_permissions(&transaction, session.id)?;
+        if !session.is_fully_read() {
+            ensure_write_version(&transaction, session.id, cursor.write_version)?;
+        }
+        let unread_records = unread_record_texts(&transaction, session, &tool_outputs)?;
         let removed_bytes = if targets.is_empty() {
             0
         } else {
@@ -5992,7 +6276,7 @@ impl SessionDatabase {
             insert_history(&transaction, session.id, history_start + offset, payload)?;
         }
         for (id, payload) in &tool_outputs {
-            insert_tool_output(&transaction, session, id, payload)?;
+            insert_tool_output(&transaction, session, id, payload, &unread_records)?;
         }
         upsert_streams(&transaction, session.id, changed_streams, &task_specs)?;
         delete_turn_totals(
@@ -6011,10 +6295,18 @@ impl SessionDatabase {
             session.id,
             digests.changed_turns(&cursor.digests),
         )?;
-        for (id, payloads) in &subagent_messages {
+        for (id, stream) in &subagent_messages {
             let start = subagent_starts[id.as_str()];
-            for (offset, payload) in payloads.iter().enumerate() {
+            for (offset, payload) in stream.payloads.iter().enumerate() {
                 insert_subagent_history(&transaction, session.id, id, start + offset, payload)?;
+            }
+            if !stream.payloads.is_empty()
+                || !cursor.saved_subagent_counts.contains_key(id)
+                || targets.streams.contains(id)
+            {
+                let total = start + stream.payloads.len();
+                let facts = stream.facts.as_ref();
+                write_stream_facts(&transaction, session.id, id, start, facts, total)?;
             }
         }
         if auxiliary_changed {
@@ -6506,11 +6798,439 @@ fn session_location_from_row(row: &rusqlite::Row<'_>) -> Result<SessionLocation,
     })
 }
 
+/// How much of a session a read hydrates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hydration {
+    /// Everything, within the eager load budget, which a session that runs
+    /// again and saves needs.
+    Everything { limit: usize },
+    /// Everything but the tool outputs and subagent histories, which the
+    /// session holds as stored and unread, within the same budget.
+    Deferred { limit: usize },
+    /// The conversation and what the session records about it, without its
+    /// tool outputs or its subagents' conversations, which a reader asks for
+    /// by call.
+    Conversation,
+}
+
 fn load_on<M, U, T>(
     connection: &Connection,
     id: SessionId,
     limit: usize,
 ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+{
+    let Hydrated {
+        session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs,
+        unreadable_tool_ids,
+    } = hydrate_on(connection, id, Hydration::Everything { limit })?;
+    let mut cursor = SessionCursor::new(
+        &session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs.values().map(String::len).sum(),
+        RowDigests::new(&session, &stored_task_specs),
+    );
+    // The session no longer holds these, so the next save cannot be a delta:
+    // the full rewrite it takes instead drops their rows and their count.
+    cursor.saved_outputs.read.extend(unreadable_tool_ids);
+    Ok((session, cursor))
+}
+
+/// [`load_on`] reading in only the rows `wanted` names, asked again after
+/// each read until it names nothing left unread. The cursor counts every
+/// stored row, so a save keeps the unread ones.
+fn selective_on<M, U, T>(
+    connection: &Connection,
+    id: SessionId,
+    limit: usize,
+    wanted: impl Fn(&Session<M, U, T>) -> SessionRows,
+) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+{
+    projecting_on::<M, U, T, StreamFacts>(connection, id, limit, |session, _| ProjectedRows {
+        rows: wanted(session),
+        projected: Vec::new(),
+    })
+    .map(|projected| (projected.session, projected.cursor))
+}
+
+/// A session a projecting load read and its cursor, with what the load knows
+/// of the streams it left unread.
+pub struct Projected<M, U, T, E> {
+    pub session: Session<M, U, T>,
+    pub cursor: SessionCursor,
+    /// The projections of the unread streams the load was asked for.
+    pub projections: HashMap<String, E>,
+    /// The stored facts of every other stream the session holds unread, where
+    /// the record keeps them.
+    pub facts: HashMap<String, StreamFacts>,
+    /// Whether the record lacks the facts of an unread stream written before
+    /// it kept them, which [`SessionDatabase::backfill_projections`] fills in.
+    pub unfilled: bool,
+}
+
+/// [`Projected`] and what a reader shows of the calls it names.
+type ProjectedShown<M, U, T, E> = (Projected<M, U, T, E>, ShownOutputs<T>);
+
+/// [`selective_on`] that also projects the unread streams `wanted` names,
+/// each once, asking again until it names nothing left to read or project.
+/// A stream's projection comes from the facts stored beside it, or from
+/// decoding its items where the record keeps none that cover them all.
+fn projecting_on<M, U, T, E>(
+    connection: &Connection,
+    id: SessionId,
+    limit: usize,
+    wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+) -> Result<Projected<M, U, T, E>, SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+    E: From<StreamFacts>,
+{
+    let Hydrated {
+        mut session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs,
+        ..
+    } = hydrate_on(connection, id, Hydration::Deferred { limit })?;
+    let mut facts = query_stream_facts(connection, id, &session.deferred.streams)?;
+    let unfilled = facts.len() != session.deferred.streams.len();
+    let mut projections = HashMap::new();
+    loop {
+        let ProjectedRows { rows, projected } = wanted(&session, &projections);
+        let read = hydrate_rows_on(connection, &mut session, &rows)?;
+        let projected: Vec<String> = projected
+            .into_iter()
+            .filter(|stream| {
+                session.deferred.streams.contains_key(stream) && !projections.contains_key(stream)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let projecting = !projected.is_empty();
+        let (stored, missing): (Vec<String>, Vec<String>) = projected
+            .into_iter()
+            .partition(|stream| facts.contains_key(stream));
+        for stream in stored {
+            if let Some(stored_facts) = facts.remove(&stream) {
+                projections.insert(stream, E::from(stored_facts));
+            }
+        }
+        for (stream, length, decoded) in decode_stream_facts(connection, session.id, &missing)? {
+            if session.deferred.streams.get(&stream) != Some(&length) {
+                return Err(SessionError::StaleUnreadRows { id: session.id });
+            }
+            projections.insert(stream, E::from(decoded));
+        }
+        if !read && !projecting {
+            break;
+        }
+    }
+    let mut cursor = SessionCursor::new(
+        &session,
+        write_version,
+        logical_bytes,
+        scalar_bytes,
+        stored_task_specs.values().map(String::len).sum(),
+        RowDigests::new(&session, &stored_task_specs),
+    );
+    cursor
+        .saved_outputs
+        .read
+        .extend(session.unreadable_tool_outputs.iter().cloned());
+    facts.retain(|stream, _| session.deferred.streams.contains_key(stream));
+    Ok(Projected {
+        session,
+        cursor,
+        projections,
+        facts,
+        unfilled,
+    })
+}
+
+/// The ids in `unread` of `call` and of the calls nested in it.
+fn calls_of<'a>(unread: &'a BTreeSet<String>, call: &str) -> impl Iterator<Item = &'a String> {
+    unread.get(call).into_iter().chain(
+        unread.range(format!("{call}{NESTED_CALL_SEPARATOR}")..format!("{call}{NESTED_CALL_END}")),
+    )
+}
+
+/// Whether `rows` names anything `session` holds unread.
+fn names_unread<M, U, T>(session: &Session<M, U, T>, rows: &SessionRows) -> bool {
+    let deferred = &session.deferred;
+    if session.is_fully_read() {
+        return false;
+    }
+    rows.calls.iter().any(|call| {
+        calls_of(&deferred.tool_outputs, call).next().is_some()
+            || calls_of(&deferred.records, call).next().is_some()
+    }) || rows
+        .streams
+        .iter()
+        .any(|stream| deferred.streams.contains_key(stream))
+}
+
+/// Reads in the unread rows `rows` names, answering whether there were any.
+/// Refuses rows the record no longer stores as `session` found them.
+fn hydrate_rows_on<M, U, T>(
+    connection: &Connection,
+    session: &mut Session<M, U, T>,
+    rows: &SessionRows,
+) -> Result<bool, SessionError>
+where
+    M: DeserializeOwned + Send,
+    T: DeserializeOwned + Send,
+{
+    let deferred = &session.deferred;
+    let calls: Vec<String> = rows
+        .calls
+        .iter()
+        .filter(|call| calls_of(&deferred.tool_outputs, call).next().is_some())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let record_ids: Vec<String> = rows
+        .calls
+        .iter()
+        .flat_map(|call| calls_of(&deferred.records, call))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let streams: Vec<String> = rows
+        .streams
+        .iter()
+        .filter(|stream| deferred.streams.contains_key(*stream))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if calls.is_empty() && record_ids.is_empty() && streams.is_empty() {
+        return Ok(false);
+    }
+    let outputs = query_tool_outputs_of::<T>(connection, session.id, &calls)?;
+    session.adopt_outputs(outputs.readable, outputs.unreadable, outputs.records);
+    if calls.iter().any(|call| {
+        calls_of(&session.deferred.tool_outputs, call)
+            .next()
+            .is_some()
+    }) {
+        return Err(SessionError::StaleUnreadRows { id: session.id });
+    }
+    read_unread_records(connection, session, &record_ids)?;
+    adopt_streams(
+        session,
+        query_stream_histories::<M>(connection, session.id, &streams)?,
+    )?;
+    Ok(true)
+}
+
+/// Reads in the stored records of `tool_ids`, outputs `session` replaced
+/// while unread, where this build can read them.
+fn read_unread_records<M, U, T>(
+    connection: &Connection,
+    session: &mut Session<M, U, T>,
+    tool_ids: &[String],
+) -> Result<(), SessionError> {
+    let texts = stored_record_texts(connection, session.id, tool_ids)?;
+    if texts.len() != tool_ids.len() {
+        return Err(SessionError::StaleUnreadRows { id: session.id });
+    }
+    let mut records = HashMap::new();
+    for (tool_id, text) in texts {
+        let Some(text) = text else {
+            continue;
+        };
+        match serde_json::from_str(&text) {
+            Ok(record) => {
+                records.insert(tool_id, record);
+            }
+            Err(error) => {
+                warn!(session_id = %session.id, tool_id, %error, "reading a tool call without the record this build cannot read");
+            }
+        }
+    }
+    session.adopt_records(tool_ids, records);
+    Ok(())
+}
+
+/// The stored records of the `outputs` a save writes that `session` replaced
+/// while unread, read before the save deletes their rows.
+fn unread_record_texts<M, U, T>(
+    connection: &Connection,
+    session: &Session<M, U, T>,
+    outputs: &[(String, PreparedPayload)],
+) -> Result<HashMap<String, String>, SessionError> {
+    if session.deferred.records.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(stored_record_texts(
+        connection,
+        session.id,
+        outputs
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| session.deferred.records.contains(*id)),
+    )?
+    .into_iter()
+    .filter_map(|(tool_id, text)| Some((tool_id, text?)))
+    .collect())
+}
+
+/// The stored record text of each of `tool_ids` whose output is stored, if
+/// it has one.
+fn stored_record_texts<'a>(
+    connection: &Connection,
+    session_id: SessionId,
+    tool_ids: impl IntoIterator<Item = &'a String>,
+) -> Result<HashMap<String, Option<String>>, SessionError> {
+    let mut statement = connection
+        .prepare_cached("SELECT record FROM tool_outputs WHERE session_id = ?1 AND tool_id = ?2")?;
+    let mut records = HashMap::new();
+    for tool_id in tool_ids {
+        let record: Option<Option<String>> = statement
+            .query_row(params![session_id.as_bytes().as_slice(), tool_id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(record) = record {
+            records.insert(tool_id.clone(), record);
+        }
+    }
+    Ok(records)
+}
+
+/// Reads in `histories`, each of a stream `session` holds unread, refusing
+/// one that no longer holds the items the load counted.
+fn adopt_streams<M, U, T>(
+    session: &mut Session<M, U, T>,
+    histories: impl IntoIterator<Item = (String, Vec<M>)>,
+) -> Result<(), SessionError> {
+    for (stream, items) in histories {
+        let Some(&expected) = session.deferred.streams.get(&stream) else {
+            continue;
+        };
+        if items.len() != expected {
+            return Err(SessionError::StaleUnreadRows { id: session.id });
+        }
+        session.adopt_stream(stream, items);
+    }
+    Ok(())
+}
+
+fn shown_on<M, U, T>(
+    connection: &Connection,
+    id: SessionId,
+    shown: impl FnOnce(&Session<M, U, T>) -> Vec<String>,
+) -> Result<Session<M, U, T>, SessionError>
+where
+    M: DeserializeOwned + Send,
+    U: DeserializeOwned + Default + Send,
+    T: DeserializeOwned + Send,
+{
+    let Hydrated { mut session, .. } = hydrate_on(connection, id, Hydration::Conversation)?;
+    let calls = shown(&session);
+    let outputs = query_tool_outputs_of::<T>(connection, id, &calls)?;
+    session.tool_outputs = outputs
+        .readable
+        .into_iter()
+        .map(|(tool_id, output)| (tool_id, Arc::new(output)))
+        .collect();
+    session.tool_records = outputs.records;
+    Ok(session)
+}
+
+/// The outputs and records of the calls a reader shows, as [`SessionDatabase::load_shown`]
+/// holds them.
+#[derive(Debug)]
+pub struct ShownOutputs<T> {
+    pub outputs: HashMap<String, Arc<T>>,
+    pub records: HashMap<String, ToolCallRecord>,
+}
+
+/// What [`shown_on`] holds of the calls `calls` names, and of the calls nested in them, taken
+/// from `session` where it holds them read in and read where it holds them unread.
+fn shown_outputs_on<M, U, T>(
+    connection: &Connection,
+    session: &Session<M, U, T>,
+    calls: &[String],
+) -> Result<ShownOutputs<T>, SessionError>
+where
+    T: DeserializeOwned + Send,
+{
+    let unread: Vec<String> = calls
+        .iter()
+        .filter(|call| {
+            calls_of(&session.deferred.tool_outputs, call)
+                .next()
+                .is_some()
+        })
+        .cloned()
+        .collect();
+    let read = query_tool_outputs_of::<T>(connection, session.id, &unread)?;
+    let named: HashSet<&str> = calls.iter().map(String::as_str).collect();
+    let mut outputs: HashMap<String, Arc<T>> = session
+        .tool_outputs
+        .iter()
+        .filter(|(tool_id, _)| names_call(&named, tool_id))
+        .map(|(tool_id, output)| (tool_id.clone(), Arc::clone(output)))
+        .collect();
+    outputs.extend(
+        read.readable
+            .into_iter()
+            .map(|(tool_id, output)| (tool_id, Arc::new(output))),
+    );
+    let mut records: HashMap<String, ToolCallRecord> = session
+        .tool_records
+        .iter()
+        .filter(|(tool_id, _)| names_call(&named, tool_id))
+        .map(|(tool_id, record)| (tool_id.clone(), record.clone()))
+        .collect();
+    records.extend(read.records);
+    Ok(ShownOutputs { outputs, records })
+}
+
+/// Whether `tool_id` is one of `calls` or nested in one, as [`CALL_OUTPUTS_QUERY`] matches it.
+fn names_call(calls: &HashSet<&str>, tool_id: &str) -> bool {
+    calls.contains(tool_id)
+        || tool_id
+            .match_indices(NESTED_CALL_SEPARATOR)
+            .any(|(at, separator)| {
+                at + separator.len() < tool_id.len() && calls.contains(&tool_id[..at])
+            })
+}
+
+struct Hydrated<M, U, T> {
+    session: Session<M, U, T>,
+    write_version: i64,
+    logical_bytes: usize,
+    /// The bytes of the session's own row the cursor counts.
+    scalar_bytes: usize,
+    stored_task_specs: HashMap<String, String>,
+    unreadable_tool_ids: Vec<String>,
+}
+
+fn hydrate_on<M, U, T>(
+    connection: &Connection,
+    id: SessionId,
+    hydration: Hydration,
+) -> Result<Hydrated<M, U, T>, SessionError>
 where
     M: DeserializeOwned + Send,
     U: DeserializeOwned + Default + Send,
@@ -6523,7 +7243,12 @@ where
             expected: SESSION_VERSION,
         });
     }
-    if root.logical_bytes > limit {
+    let everything = matches!(hydration, Hydration::Everything { .. });
+    let deferring = matches!(hydration, Hydration::Deferred { .. });
+    let scalar_bytes = root.token_usage.len() + root.metadata.len() + root.workspace_binding.len();
+    if let Hydration::Everything { limit } | Hydration::Deferred { limit } = hydration
+        && root.logical_bytes > limit
+    {
         return Err(SessionError::LoadBudgetExceeded {
             id,
             logical_bytes: root.logical_bytes,
@@ -6542,11 +7267,28 @@ where
         readable: tool_outputs,
         unreadable: unreadable_tool_ids,
         records: tool_records,
-    } = query_tool_outputs::<T>(connection, id)?;
+    } = if everything {
+        query_tool_outputs::<T>(connection, id)?
+    } else {
+        StoredToolOutputs {
+            readable: Vec::new(),
+            unreadable: Vec::new(),
+            records: HashMap::new(),
+        }
+    };
     let tool_outputs = tool_outputs
         .into_iter()
         .map(|(key, value)| (key, Arc::new(value)))
         .collect::<HashMap<_, _>>();
+    let mut deferred = Deferred::default();
+    if deferring {
+        deferred.tool_outputs = query_keys(
+            connection,
+            "SELECT tool_id FROM tool_outputs WHERE session_id = ?1",
+            id,
+        )?;
+        deferred.streams = query_stream_lengths(connection, id)?;
+    }
     let mut subagent_task_specs = HashMap::new();
     let mut stored_task_specs = HashMap::new();
     let mut stream_ids = Vec::new();
@@ -6572,9 +7314,14 @@ where
     // A stream with no history items still has a row, which is what keeps a
     // completed or resumable empty subagent, so the map is built from the
     // stream list rather than from the histories the payload query returned.
-    let mut histories = query_subagent_histories::<M>(connection, id)?;
+    let mut histories = if everything {
+        query_subagent_histories::<M>(connection, id)?
+    } else {
+        HashMap::new()
+    };
     let subagent_messages: HashMap<_, _> = stream_ids
         .into_iter()
+        .filter(|stream| !deferred.streams.contains_key(stream))
         .map(|stream| {
             let items = histories.remove(&stream).unwrap_or_default();
             (stream, Arc::new(items))
@@ -6585,8 +7332,12 @@ where
     let usage_by_purpose = query_usage(connection, &PURPOSE_USAGE, id)?;
     let tool_usage = query_tool_usage(connection, id)?;
     let (turn_totals, subagent_turn_totals) = query_turn_totals(connection, id)?;
-    let subagent_item_count = subagent_messages.values().map(|items| items.len()).sum();
-    for (field, actual, expected) in [
+    let subagent_item_count = subagent_messages
+        .values()
+        .map(|items| items.len())
+        .chain(deferred.streams.values().copied())
+        .sum();
+    let counts = [
         (
             "history_item_count",
             messages.len(),
@@ -6594,7 +7345,7 @@ where
         ),
         (
             "tool_output_count",
-            tool_outputs.len() + unreadable_tool_ids.len(),
+            tool_outputs.len() + unreadable_tool_ids.len() + deferred.tool_outputs.len(),
             root.tool_output_count,
         ),
         (
@@ -6602,7 +7353,13 @@ where
             subagent_item_count,
             root.subagent_item_count,
         ),
-    ] {
+    ];
+    let checked = if everything || deferring {
+        &counts[..]
+    } else {
+        &counts[..1]
+    };
+    for &(field, actual, expected) in checked {
         if actual != expected {
             return Err(SessionError::CorruptDatabaseValue {
                 field,
@@ -6654,19 +7411,16 @@ where
         forked_outputs: None,
         unreadable_tool_outputs: unreadable_tool_ids.clone(),
         forked_tasks: None,
+        deferred: Arc::new(deferred),
     };
-    let mut cursor = SessionCursor::new(
-        &session,
-        root.write_version,
-        root.logical_bytes,
-        root.token_usage.len() + root.metadata.len() + root.workspace_binding.len(),
-        stored_task_specs.values().map(String::len).sum(),
-        RowDigests::new(&session, &stored_task_specs),
-    );
-    // The session no longer holds these, so the next save cannot be a delta:
-    // the full rewrite it takes instead drops their rows and their count.
-    cursor.saved_tool_ids.extend(unreadable_tool_ids);
-    Ok((session, cursor))
+    Ok(Hydrated {
+        session,
+        write_version: root.write_version,
+        logical_bytes: root.logical_bytes,
+        scalar_bytes,
+        stored_task_specs,
+        unreadable_tool_ids,
+    })
 }
 
 fn root_on(connection: &Connection, id: SessionId) -> Result<RootRow, SessionError> {
@@ -6786,11 +7540,21 @@ impl SessionCursor {
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
             saved_history_count: session.messages.len(),
-            saved_tool_ids: session.tool_outputs.keys().cloned().collect(),
+            saved_outputs: SavedOutputs {
+                read: session.tool_outputs.keys().cloned().collect(),
+                unread: Arc::clone(&session.deferred),
+            },
             saved_subagent_counts: session
                 .subagent_messages
                 .iter()
                 .map(|(id, messages)| (id.clone(), messages.len()))
+                .chain(
+                    session
+                        .deferred
+                        .streams
+                        .iter()
+                        .map(|(id, count)| (id.clone(), *count)),
+                )
                 .collect(),
             logical_bytes,
             root_bytes,
@@ -6816,22 +7580,14 @@ impl RewriteTargets {
             history: session.epoch != cursor.saved_epoch
                 || rewritten.history > tick
                 || cursor.saved_history_count > session.messages.len(),
-            tool_outputs: cursor
-                .saved_tool_ids
-                .iter()
-                .filter(|id| {
-                    !session.tool_outputs.contains_key(*id) || stamped(&rewritten.tool_outputs, id)
-                })
-                .cloned()
-                .collect(),
+            tool_outputs: replaced_outputs(session, &cursor.saved_outputs, tick),
             streams: cursor
                 .saved_subagent_counts
                 .iter()
                 .filter(|(id, count)| {
                     session
-                        .subagent_messages
-                        .get(*id)
-                        .is_none_or(|messages| **count > messages.len())
+                        .stored_stream_len(id)
+                        .is_none_or(|stored| **count > stored)
                         || stamped(&rewritten.streams, id)
                 })
                 .map(|(id, _)| id.clone())
@@ -6844,13 +7600,36 @@ impl RewriteTargets {
     }
 }
 
+/// The stored outputs of `saved` that `session` no longer holds or replaced since. While its
+/// unread set is the saved one, only the stamped ones among those can have been.
+fn replaced_outputs<M, U, T>(
+    session: &Session<M, U, T>,
+    saved: &SavedOutputs,
+    tick: u64,
+) -> HashSet<String> {
+    let stamps = &session.rewritten.tool_outputs;
+    let replaced =
+        |id: &&String| !session.has_tool_output(id) || stamps.get(*id).is_some_and(|at| *at > tick);
+    let read = saved.read.iter().filter(replaced);
+    if saved.unread_unchanged(session) {
+        let unread = stamps
+            .iter()
+            .filter(|(id, at)| **at > tick && saved.unread.tool_outputs.contains(*id))
+            .map(|(id, _)| id);
+        read.chain(unread).cloned().collect()
+    } else {
+        read.chain(saved.unread.tool_outputs.iter().filter(replaced))
+            .cloned()
+            .collect()
+    }
+}
+
 impl RowDigests {
     /// `task_specs` is the text the stream rows hold, keyed by stream.
     fn new<M, U, T>(session: &Session<M, U, T>, task_specs: &HashMap<String, String>) -> Self {
         Self {
             task_specs: session
-                .subagent_messages
-                .keys()
+                .subagent_stream_ids()
                 .map(|id| {
                     let digest = task_specs
                         .get(id)
@@ -7003,11 +7782,8 @@ impl SerializedSession {
         let subagent_messages = session
             .subagent_messages
             .iter()
-            .map(|(id, values)| {
-                prepare_payloads(values, SUBAGENT_HISTORY_KIND)
-                    .map(|payloads| (id.clone(), payloads))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(id, values)| Ok((id.clone(), prepare_stream(values)?)))
+            .collect::<Result<Vec<_>, SessionError>>()?;
         let task_specs = serialize_task_specs(&session.subagent_task_specs)?;
         let logical_bytes = root.bytes()
             + prepared_bytes(&messages, &tool_outputs, &subagent_messages)
@@ -7064,14 +7840,22 @@ fn prepare_history<M: Serialize>(messages: &[M]) -> Result<Vec<PreparedHistory>,
         .collect()
 }
 
-fn prepare_payloads<T: Serialize>(
-    values: &[T],
-    kind: &'static str,
-) -> Result<Vec<PreparedPayload>, SessionError> {
-    values
-        .iter()
-        .map(|value| PreparedPayload::new(&serialize_json(value, kind, MAX_PAYLOAD_BYTES)?))
-        .collect()
+/// A stream's items prepared to insert, with what they say of their calls,
+/// `None` where one is no history item.
+struct PreparedStream {
+    payloads: Vec<PreparedPayload>,
+    facts: Option<StreamFacts>,
+}
+
+fn prepare_stream<T: Serialize>(values: &[T]) -> Result<PreparedStream, SessionError> {
+    let mut facts = Some(StreamFacts::default());
+    let mut payloads = Vec::with_capacity(values.len());
+    for value in values {
+        let payload = serialize_json(value, SUBAGENT_HISTORY_KIND, MAX_PAYLOAD_BYTES)?;
+        add_facts(&mut facts, &payload);
+        payloads.push(PreparedPayload::new(&payload)?);
+    }
+    Ok(PreparedStream { payloads, facts })
 }
 
 fn prepare_tool_outputs<'a, T: Serialize + 'a>(
@@ -7088,7 +7872,7 @@ fn prepare_tool_outputs<'a, T: Serialize + 'a>(
 fn prepared_bytes(
     messages: &[PreparedHistory],
     tool_outputs: &[(String, PreparedPayload)],
-    subagent_messages: &[(String, Vec<PreparedPayload>)],
+    subagent_messages: &[(String, PreparedStream)],
 ) -> usize {
     messages
         .iter()
@@ -7100,7 +7884,7 @@ fn prepared_bytes(
             .sum::<usize>()
         + subagent_messages
             .iter()
-            .flat_map(|(_, values)| values)
+            .flat_map(|(_, stream)| &stream.payloads)
             .map(|payload| payload.bytes)
             .sum::<usize>()
 }
@@ -7108,13 +7892,13 @@ fn prepared_bytes(
 fn prepared_rows(
     messages: &[PreparedHistory],
     tool_outputs: &[(String, PreparedPayload)],
-    subagent_messages: &[(String, Vec<PreparedPayload>)],
+    subagent_messages: &[(String, PreparedStream)],
 ) -> usize {
     messages.len()
         + tool_outputs.len()
         + subagent_messages
             .iter()
-            .map(|(_, values)| values.len())
+            .map(|(_, stream)| stream.payloads.len())
             .sum::<usize>()
 }
 
@@ -8573,15 +9357,8 @@ fn insert_root<M, U, T>(
             to_i64(session.updated_at, "updated_at")?,
             to_i64(serialized.logical_bytes, "logical_bytes")?,
             to_i64(session.messages.len(), "history item count")?,
-            to_i64(session.tool_outputs.len(), "tool output count")?,
-            to_i64(
-                session
-                    .subagent_messages
-                    .values()
-                    .map(|messages| messages.len())
-                    .sum::<usize>(),
-                "subagent item count"
-            )?,
+            to_i64(session.stored_tool_output_count(), "tool output count")?,
+            to_i64(session.stored_subagent_item_count(), "subagent item count")?,
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
@@ -8668,15 +9445,8 @@ fn update_root_values<M, U, T>(
             to_i64(session.updated_at, "updated_at")?,
             to_i64(logical_bytes, "logical_bytes")?,
             to_i64(session.messages.len(), "history item count")?,
-            to_i64(session.tool_outputs.len(), "tool output count")?,
-            to_i64(
-                session
-                    .subagent_messages
-                    .values()
-                    .map(|messages| messages.len())
-                    .sum::<usize>(),
-                "subagent item count"
-            )?,
+            to_i64(session.stored_tool_output_count(), "tool output count")?,
+            to_i64(session.stored_subagent_item_count(), "subagent item count")?,
             root.token_usage,
             root.metadata,
             root.workspace_binding,
@@ -8789,7 +9559,7 @@ fn delete_targets<M, U, T>(
              RETURNING byte_count",
             params![id.as_slice(), stream],
         )?;
-        if !session.subagent_messages.contains_key(stream) {
+        if !session.has_subagent_stream(stream) {
             transaction.execute(
                 "DELETE FROM subagent_streams WHERE session_id = ?1 AND subagent_id = ?2",
                 params![id.as_slice(), stream],
@@ -8813,11 +9583,15 @@ fn deleted_bytes(
     Ok(bytes)
 }
 
-fn clear_children(transaction: &Transaction<'_>, id: SessionId) -> Result<(), SessionError> {
+/// Deletes the rows a full save writes again, keeping the tool outputs and
+/// subagent streams `session` holds unread, whose logical bytes it returns.
+fn clear_children<M, U, T>(
+    transaction: &Transaction<'_>,
+    session: &Session<M, U, T>,
+) -> Result<usize, SessionError> {
+    let id = session.id.as_bytes();
     for table in [
         "main_history_items",
-        "tool_outputs",
-        "subagent_streams",
         "subagents",
         MODEL_USAGE.name,
         PURPOSE_USAGE.name,
@@ -8825,8 +9599,123 @@ fn clear_children(transaction: &Transaction<'_>, id: SessionId) -> Result<(), Se
     ] {
         transaction.execute(
             &format!("DELETE FROM {table} WHERE session_id = ?1"),
-            params![id.as_bytes().as_slice()],
+            params![id.as_slice()],
         )?;
+    }
+    if session.is_fully_read() {
+        for table in ["tool_outputs", "subagent_streams"] {
+            transaction.execute(
+                &format!("DELETE FROM {table} WHERE session_id = ?1"),
+                params![id.as_slice()],
+            )?;
+        }
+        return Ok(0);
+    }
+    let stored_outputs = query_keys(
+        transaction,
+        "SELECT tool_id FROM tool_outputs WHERE session_id = ?1",
+        session.id,
+    )?;
+    for tool_id in stored_outputs
+        .iter()
+        .filter(|tool_id| !session.is_deferred_output(tool_id))
+    {
+        transaction.execute(
+            "DELETE FROM tool_outputs WHERE session_id = ?1 AND tool_id = ?2",
+            params![id.as_slice(), tool_id],
+        )?;
+    }
+    let stored_streams = query_keys(
+        transaction,
+        "SELECT subagent_id FROM subagent_streams WHERE session_id = ?1",
+        session.id,
+    )?;
+    for stream in stored_streams
+        .iter()
+        .filter(|stream| !session.is_deferred_stream(stream))
+    {
+        transaction.execute(
+            "DELETE FROM subagent_streams WHERE session_id = ?1 AND subagent_id = ?2",
+            params![id.as_slice(), stream],
+        )?;
+    }
+    let mut unread_bytes = 0usize;
+    for sql in [
+        "SELECT coalesce(sum(byte_count), 0) FROM tool_outputs WHERE session_id = ?1",
+        "SELECT coalesce(sum(byte_count), 0) FROM subagent_history_items WHERE session_id = ?1",
+    ] {
+        let bytes = transaction.query_row(sql, params![id.as_slice()], |row| row.get(0))?;
+        unread_bytes = unread_bytes.saturating_add(from_i64_usize(bytes, DELETED_BYTES_FIELD)?);
+    }
+    Ok(unread_bytes)
+}
+
+/// [`ensure_unread_rows_stored`] for a delta save, read from `cursor` rather
+/// than storage: the version check its save makes holds storage at what the
+/// cursor's commit stored, so a copy that holds a row unread which that commit
+/// replaced or removed is refused without a scan under the write lock.
+fn ensure_unread_rows_saved<M, U, T>(
+    session: &Session<M, U, T>,
+    cursor: &SessionCursor,
+) -> Result<(), SessionError> {
+    if cursor.saved_outputs.unread_unchanged(session) {
+        return Ok(());
+    }
+    let outputs_saved = session
+        .deferred
+        .tool_outputs
+        .iter()
+        .all(|id| cursor.saved_outputs.contains(id));
+    let streams_saved = session
+        .deferred
+        .streams
+        .iter()
+        .all(|(id, count)| cursor.saved_subagent_counts.get(id) == Some(count));
+    if outputs_saved && streams_saved {
+        Ok(())
+    } else {
+        Err(SessionError::StaleUnreadRows { id: session.id })
+    }
+}
+
+/// Refuses to save `session` over rows it holds unread that a newer save of
+/// it replaced or removed, which the save would keep and count as they were
+/// read: every unread output must be stored, and every unread stream must
+/// hold as many items as it did then.
+fn ensure_unread_rows_stored<M, U, T>(
+    transaction: &Transaction<'_>,
+    session: &Session<M, U, T>,
+) -> Result<(), SessionError> {
+    if session.is_fully_read() {
+        return Ok(());
+    }
+    let id = session.id.as_bytes();
+    let stale = || SessionError::StaleUnreadRows { id: session.id };
+    let mut statement =
+        transaction.prepare_cached("SELECT tool_id FROM tool_outputs WHERE session_id = ?1")?;
+    let mut rows = statement.query(params![id.as_slice()])?;
+    let mut stored = 0;
+    while let Some(row) = rows.next()? {
+        let tool_id =
+            row.get_ref(0)?
+                .as_str()
+                .map_err(|error| SessionError::CorruptDatabaseValue {
+                    field: "tool_outputs.tool_id",
+                    reason: error.to_string(),
+                })?;
+        stored += usize::from(session.is_deferred_output(tool_id));
+    }
+    if stored != session.deferred_tool_output_count() {
+        return Err(stale());
+    }
+    let mut statement = transaction.prepare_cached(
+        "SELECT count(*) FROM subagent_history_items WHERE session_id = ?1 AND subagent_id = ?2",
+    )?;
+    for (stream, &expected) in &session.deferred.streams {
+        let count: i64 = statement.query_row(params![id.as_slice(), stream], |row| row.get(0))?;
+        if from_i64_usize(count, "subagent_history_items.count")? != expected {
+            return Err(stale());
+        }
     }
     Ok(())
 }
@@ -8885,12 +9774,13 @@ fn insert_children<M, U, T>(
     transaction: &Transaction<'_>,
     session: &Session<M, U, T>,
     serialized: &SerializedSession,
+    unread_records: &HashMap<String, String>,
 ) -> Result<(), SessionError> {
     for (ordinal, payload) in serialized.messages.iter().enumerate() {
         insert_history(transaction, session.id, ordinal, payload)?;
     }
     for (id, payload) in &serialized.tool_outputs {
-        insert_tool_output(transaction, session, id, payload)?;
+        insert_tool_output(transaction, session, id, payload, unread_records)?;
     }
     upsert_streams(
         transaction,
@@ -8898,10 +9788,12 @@ fn insert_children<M, U, T>(
         session.subagent_messages.keys(),
         &serialized.task_specs,
     )?;
-    for (id, values) in &serialized.subagent_messages {
-        for (ordinal, payload) in values.iter().enumerate() {
+    for (id, stream) in &serialized.subagent_messages {
+        for (ordinal, payload) in stream.payloads.iter().enumerate() {
             insert_subagent_history(transaction, session.id, id, ordinal, payload)?;
         }
+        let count = stream.payloads.len();
+        write_stream_facts(transaction, session.id, id, 0, stream.facts.as_ref(), count)?;
     }
     upsert_turn_totals(transaction, session.id, kept_turns(session))?;
     replace_auxiliary(transaction, session)
@@ -9059,19 +9951,22 @@ fn insert_history(
     Ok(())
 }
 
+/// `unread_records` holds the stored records of outputs replaced while
+/// unread, written for those the session holds no record of.
 fn insert_tool_output<M, U, T>(
     transaction: &Transaction<'_>,
     session: &Session<M, U, T>,
     id: &str,
     payload: &PreparedPayload,
+    unread_records: &HashMap<String, String>,
 ) -> Result<(), SessionError> {
-    let record = session
-        .tool_records
-        .get(id)
-        .filter(|record| !record.is_empty())
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(StorageError::from)?;
+    let record = match session.tool_records.get(id) {
+        Some(record) => (!record.is_empty())
+            .then(|| serde_json::to_string(record))
+            .transpose()
+            .map_err(StorageError::from)?,
+        None => unread_records.get(id).cloned(),
+    };
     transaction.execute(
         "INSERT INTO tool_outputs (session_id, tool_id, payload, byte_count, record) \
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -9261,6 +10156,59 @@ fn query_tool_outputs<T: DeserializeOwned + Send>(
     Ok(outputs)
 }
 
+/// The outputs and records of the calls `tool_ids` names and of the calls nested in them,
+/// whose ids extend theirs after a [`NESTED_CALL_SEPARATOR`], as [`query_tool_outputs`] reads
+/// every call's.
+fn query_tool_outputs_of<T: DeserializeOwned + Send>(
+    connection: &Connection,
+    id: SessionId,
+    tool_ids: &[String],
+) -> Result<StoredToolOutputs<T>, SessionError> {
+    let mut statement = connection.prepare_cached(CALL_OUTPUTS_QUERY)?;
+    let mut keys = Vec::new();
+    let mut stored = Vec::new();
+    let mut records = HashMap::new();
+    for called in tool_ids {
+        let mut rows = statement.query(params![
+            id.as_bytes().as_slice(),
+            called,
+            NESTED_CALL_SEPARATOR,
+            NESTED_CALL_END,
+        ])?;
+        while let Some(row) = rows.next()? {
+            let tool_id = row.get::<_, String>(0)?;
+            if let Some(record) = row.get::<_, Option<String>>(2)? {
+                match serde_json::from_str(&record) {
+                    Ok(record) => {
+                        records.insert(tool_id.clone(), record);
+                    }
+                    Err(error) => {
+                        warn!(session_id = %id, tool_id, %error, "showing a tool call without the record this build cannot read");
+                    }
+                }
+            }
+            stored.push(row.get::<_, Vec<u8>>(1)?);
+            keys.push(tool_id);
+        }
+    }
+    let decoded = decode_payloads_with(stored, "payload", decode_readable_payload::<T>)?;
+    let mut outputs = StoredToolOutputs {
+        readable: Vec::with_capacity(keys.len()),
+        unreadable: Vec::new(),
+        records,
+    };
+    for (tool_id, decoded) in keys.into_iter().zip(decoded) {
+        match decoded {
+            Ok(output) => outputs.readable.push((tool_id, output)),
+            Err(error) => {
+                warn!(session_id = %id, tool_id, error, "skipping a stored tool output this build cannot read");
+                outputs.unreadable.push(tool_id);
+            }
+        }
+    }
+    Ok(outputs)
+}
+
 /// Every subagent's history in one pass, keyed by the stream that owns it.
 /// Querying per stream gave each one its own decode, and a stream shorter than
 /// the parallel threshold decodes on a single core, so a session made of many
@@ -9286,6 +10234,72 @@ fn query_subagent_histories<T: DeserializeOwned + Send>(
         histories.entry(owner).or_default().push(value);
     }
     Ok(histories)
+}
+
+/// The histories of `streams`, one entry each, empty for a stream without
+/// items, decoded in one batch as [`query_subagent_histories`] does.
+fn query_stream_histories<T: DeserializeOwned + Send>(
+    connection: &Connection,
+    session_id: SessionId,
+    streams: &[String],
+) -> Result<Vec<(String, Vec<T>)>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT payload FROM subagent_history_items \
+         WHERE session_id = ?1 AND subagent_id = ?2 ORDER BY ordinal",
+    )?;
+    let mut lengths = Vec::with_capacity(streams.len());
+    let mut stored = Vec::new();
+    for stream in streams {
+        let mut rows = statement.query(params![session_id.as_bytes().as_slice(), stream])?;
+        let start = stored.len();
+        while let Some(row) = rows.next()? {
+            stored.push(row.get::<_, Vec<u8>>(0)?);
+        }
+        lengths.push(stored.len() - start);
+    }
+    let mut values = decode_payloads(stored, "subagent history payload")?.into_iter();
+    Ok(streams
+        .iter()
+        .zip(lengths)
+        .map(|(stream, length)| (stream.clone(), values.by_ref().take(length).collect()))
+        .collect())
+}
+
+/// The first column of every row `sql` selects for session `id`, which must
+/// be a text key.
+fn query_keys(
+    connection: &Connection,
+    sql: &str,
+    id: SessionId,
+) -> Result<BTreeSet<String>, SessionError> {
+    let mut statement = connection.prepare_cached(sql)?;
+    let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
+    let mut keys = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        keys.insert(row.get::<_, String>(0)?);
+    }
+    Ok(keys)
+}
+
+/// How many history items each subagent stream with any holds, read from
+/// the keys alone.
+fn query_stream_lengths(
+    connection: &Connection,
+    id: SessionId,
+) -> Result<HashMap<String, usize>, SessionError> {
+    let mut statement = connection.prepare(
+        "SELECT subagent_id, count(*) FROM subagent_history_items \
+         WHERE session_id = ?1 GROUP BY subagent_id",
+    )?;
+    let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
+    let mut lengths = HashMap::new();
+    while let Some(row) = rows.next()? {
+        lengths.insert(
+            row.get::<_, String>(0)?,
+            from_i64_usize(row.get(1)?, "subagent_history_items.count")?,
+        );
+    }
+    Ok(lengths)
 }
 
 fn query_subagents(
@@ -11660,7 +12674,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     type TestSession = Session<TestMessage, Value, Value>;
 
-    fn state_dir() -> (TempDir, StateDir) {
+    pub(super) fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         (temp, state_dir)
@@ -15840,7 +16854,15 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .execute_batch(CALL_AND_TURN_RECORDS)
             .unwrap();
         database.connection.execute_batch(TURN_INVOCATIONS).unwrap();
+        database
+            .connection
+            .execute_batch(projections::COLUMNS)
+            .unwrap();
         database.save(session, None).unwrap();
+        database
+            .connection
+            .execute_batch(session_projections_downgrade!())
+            .unwrap();
         database
             .connection
             .execute_batch(tool_call_record_downgrade!())
@@ -17828,6 +18850,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -17862,6 +18885,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated, lifecycle,
                      created_ms, seen_ms)
@@ -17894,6 +18918,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -17936,6 +18961,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!()
@@ -17958,6 +18984,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -18932,6 +19959,29 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             plan.iter()
                 .any(|step| step.contains("COVERING INDEX sessions_listing")),
             "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_call_output_read_searches_the_call_ids_not_the_whole_session() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let mut statement = database
+            .connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {CALL_OUTPUTS_QUERY}"))
+            .unwrap();
+        let unbound = vec![SqlValue::Null; statement.parameter_count()];
+        let searches: Vec<String> = statement
+            .query_map(params_from_iter(unbound), |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|step| step.starts_with("SEARCH"))
+            .collect();
+
+        assert_eq!(searches.len(), 2, "{searches:?}");
+        assert!(
+            searches.iter().all(|step| step.contains("tool_id")),
+            "{searches:?}"
         );
     }
 
@@ -20000,6 +21050,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -20163,6 +21214,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -20489,6 +21541,98 @@ CREATE TABLE subagents (
         assert_eq!(ids, [ADDED_ID, READABLE_ID]);
     }
 
+    #[test]
+    fn a_shown_load_reads_the_conversation_and_only_the_shown_calls_outputs() {
+        const SHOWN: &str = "batch";
+        const SHOWN_CHILDREN: [&str; 2] = ["batch:0", "batch:12"];
+        const UNSHOWN: [&str; 3] = ["batched", "batch;", "other"];
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        for message in messages(&[CALL_A, CALL_B]) {
+            session.push_message(message);
+        }
+        for id in [SHOWN].iter().chain(&SHOWN_CHILDREN).chain(&UNSHOWN) {
+            session.insert_tool_output((*id).into(), json!({ "output": id }));
+        }
+        session.set_subagent_messages(CALL_B.into(), messages(&["child"]));
+        database.save(&session, None).unwrap();
+
+        let loaded = database
+            .load_shown::<TestMessage, Value, Value>(session.id, |loaded| {
+                assert_eq!(loaded.messages(), session.messages());
+                vec![SHOWN.into()]
+            })
+            .unwrap();
+
+        let mut ids: Vec<&str> = loaded.tool_outputs().keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [SHOWN, SHOWN_CHILDREN[0], SHOWN_CHILDREN[1]]);
+        assert_eq!(loaded.messages(), session.messages());
+        assert!(loaded.subagent_messages()[CALL_B].is_empty());
+    }
+
+    #[test_case(&[]; "nothing read in")]
+    #[test_case(&["batch"]; "the shown call read in")]
+    #[test_case(&["batched", "other"]; "only unshown calls read in")]
+    #[test_case(&["batch", "batch:3", "batched", "batch;", "other"]; "everything read in")]
+    fn a_projecting_load_shows_what_a_shown_load_reads(read_in: &[&str]) {
+        const SHOWN: [&str; 2] = ["batch", "missing"];
+        const STORED: [&str; 6] = ["batch", "batch:0", "batch:12", "batched", "batch;", "other"];
+        const RETIRED: &str = "batch:3";
+        const SHOWN_AS_LOADED: &str = "a projecting load shows what a shown load reads";
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        enum KnownOutput {
+            Known(String),
+        }
+        type KnownSession = Session<TestMessage, Value, KnownOutput>;
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        for message in messages(&[CALL_A]) {
+            session.push_message(message);
+        }
+        for id in STORED {
+            session.insert_tool_output(id.into(), json!({ "Known": id }));
+        }
+        session.insert_tool_output(RETIRED.into(), json!({ "Retired": {} }));
+        for id in STORED.into_iter().chain([RETIRED]) {
+            session.amend_tool_record(id, |record| record.duration_ms = Some(id.len() as u64));
+        }
+        database.save(&session, None).unwrap();
+        let shown = |_: &KnownSession| SHOWN.map(String::from).to_vec();
+        let expected = database
+            .load_shown::<TestMessage, Value, KnownOutput>(session.id, shown)
+            .unwrap();
+
+        let retry = SessionOpenRetry::new(session.id, &|_| unreachable!(), &|| false);
+        let wanted = |_: &KnownSession, _: &HashMap<String, StreamFacts>| ProjectedRows {
+            rows: SessionRows {
+                calls: read_in.iter().map(|id| (*id).to_owned()).collect(),
+                streams: Vec::new(),
+            },
+            projected: Vec::new(),
+        };
+        let (_, shown) = database
+            .load_projecting_shown_for_session::<TestMessage, Value, KnownOutput, StreamFacts>(
+                session.id, &retry, wanted, shown,
+            )
+            .unwrap();
+
+        assert_eq!(
+            shown.outputs.iter().collect::<BTreeMap<_, _>>(),
+            expected.tool_outputs().iter().collect::<BTreeMap<_, _>>(),
+            "{SHOWN_AS_LOADED}"
+        );
+        assert_eq!(
+            shown.records.iter().collect::<BTreeMap<_, _>>(),
+            expected.tool_records().iter().collect::<BTreeMap<_, _>>(),
+            "{SHOWN_AS_LOADED}"
+        );
+        assert!(!shown.outputs.contains_key(RETIRED));
+        assert!(shown.records.contains_key(RETIRED));
+    }
+
     #[test_case(""; "empty")]
     #[test_case(LEGACY_ZSTD_PAYLOAD; "json_with_unicode_and_escapes")]
     fn current_zstd_payload_roundtrips(payload: &str) {
@@ -20731,7 +21875,9 @@ CREATE TABLE subagents (
         assert_eq!(home_relative(cwd.to_owned(), home.map(Path::new)), expected);
     }
 
-    fn schema_objects(database: &SessionDatabase) -> Vec<(String, String, Option<String>)> {
+    pub(super) fn schema_objects(
+        database: &SessionDatabase,
+    ) -> Vec<(String, String, Option<String>)> {
         let mut statement = database
             .connection
             .prepare(
@@ -21238,6 +22384,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -21434,7 +22581,10 @@ CREATE TABLE subagents (
         }
         database
             .connection
-            .execute_batch(agent_holder_downgrade!())
+            .execute_batch(concat!(
+                session_projections_downgrade!(),
+                agent_holder_downgrade!()
+            ))
             .unwrap();
         database
             .connection
@@ -21587,5 +22737,639 @@ CREATE TABLE subagents (
             [("ninfer/decision-1".to_owned(), 13, Some(0.5))],
             "{ENDPOINT_USAGE_ADDED_UP}"
         );
+    }
+
+    mod selective {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::Ordering;
+
+        use rusqlite::params;
+        use rusqlite::types::Value as SqlValue;
+        use serde::{Deserialize, Serialize};
+        use serde_json::{Value, json};
+        use tempfile::TempDir;
+        use test_case::test_case;
+
+        use super::{CWD, MODEL, TestMessage, TestSession, messages, state_dir, task_spec};
+        use crate::id::SessionId;
+        use crate::sessions::database::{RewriteTargets, SessionCursor, id_from_bytes};
+        use crate::sessions::{
+            SessionDatabase, SessionError, SessionOpenRetry, SessionRows, ToolOutcome,
+        };
+
+        const KEPT_CALL: &str = "kept";
+        const KEPT_NESTED_CALL: &str = "kept:child";
+        const UNREAD_CALL: &str = "unread-a";
+        const OTHER_UNREAD_CALL: &str = "unread-b";
+        const NEW_CALL: &str = "new";
+        const KEPT_STREAM: &str = "stream-kept";
+        const UNREAD_STREAM: &str = "stream-unread";
+        const EMPTY_STREAM: &str = "stream-empty";
+        const LOADED_UNREAD: [&str; 3] = [UNREAD_CALL, OTHER_UNREAD_CALL, UNREAD_STREAM];
+        const SPEC_MODEL: &str = "spec/model";
+        const AMENDED_DURATION_MS: u64 = 42;
+        const RETIRED_CALL: &str = "retired";
+        const SAME_AS_FULL_LOAD: &str =
+            "a selectively loaded session must store what a fully loaded one does";
+        const UNREAD_ROW_WRITTEN: &str = "a save must never write a row the session holds unread";
+        const UNCHANGED_ROW_WRITTEN: &str =
+            "a delta save must write only the unread rows the session replaced or removed";
+        const LOGGED_TABLES: [(&str, &str); 3] = [
+            ("tool_outputs", "tool_id"),
+            ("subagent_streams", "subagent_id"),
+            ("subagent_history_items", "subagent_id"),
+        ];
+        const LOGGED_EVENTS: [(&str, &str); 3] =
+            [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")];
+
+        #[derive(Debug, PartialEq)]
+        struct StoredState {
+            root: (i64, i64, i64, i64),
+            history: Vec<(i64, Vec<u8>)>,
+            outputs: Vec<(String, Vec<u8>, i64, Option<String>)>,
+            streams: Vec<(String, Option<String>)>,
+            items: Vec<(String, i64, Vec<u8>, i64)>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            Nothing,
+            Append,
+            ReplaceUnreadOutput,
+            ReplaceUnreadStream,
+            RemoveUnreadStream,
+            RemoveUnreadOutput,
+            AmendUnreadRecord,
+            HydrateEverything,
+        }
+
+        impl Change {
+            /// The rows read in at load that a delta save of this change writes.
+            fn replaces(self) -> &'static [&'static str] {
+                match self {
+                    Self::Nothing | Self::Append | Self::HydrateEverything => &[],
+                    Self::ReplaceUnreadOutput | Self::AmendUnreadRecord => &[UNREAD_CALL],
+                    Self::ReplaceUnreadStream | Self::RemoveUnreadStream => &[UNREAD_STREAM],
+                    Self::RemoveUnreadOutput => &[UNREAD_CALL, UNREAD_STREAM],
+                }
+            }
+        }
+
+        /// How a save finds what to write: by its cursor, without one, or with
+        /// one whose rewrite clock it cannot read, which falls back to a full save.
+        #[derive(Clone, Copy, Debug)]
+        enum Save {
+            Delta,
+            NoCursor,
+            Fallback,
+        }
+
+        impl Save {
+            fn run(
+                self,
+                database: &mut SessionDatabase,
+                session: &TestSession,
+                cursor: &SessionCursor,
+            ) -> Result<SessionCursor, SessionError> {
+                match self {
+                    Self::Delta => database.save(session, Some(cursor)),
+                    Self::NoCursor => database.save(session, None),
+                    Self::Fallback => {
+                        let mut unreadable = cursor.clone();
+                        unreadable.saved_rewrites = u64::MAX;
+                        assert!(RewriteTargets::since(session, &unreadable).is_none());
+                        database.save(session, Some(&unreadable))
+                    }
+                }
+            }
+        }
+
+        fn stored_state(database: &SessionDatabase, id: SessionId) -> StoredState {
+            let connection = &database.connection;
+            let id = id.as_bytes().to_vec();
+            let rows = |sql: &str| {
+                let mut statement = connection.prepare(sql).unwrap();
+                statement
+                    .query_map(params![id], |row| {
+                        (0..row.as_ref().column_count())
+                            .map(|column| row.get::<_, SqlValue>(column))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            };
+            let text = |value: &SqlValue| match value {
+                SqlValue::Text(text) => Some(text.clone()),
+                _ => None,
+            };
+            let blob = |value: &SqlValue| match value {
+                SqlValue::Blob(blob) => blob.clone(),
+                other => panic!("expected a blob, found {other:?}"),
+            };
+            let int = |value: &SqlValue| match value {
+                SqlValue::Integer(value) => *value,
+                other => panic!("expected an integer, found {other:?}"),
+            };
+            let root = rows(
+                "SELECT logical_bytes, history_item_count, tool_output_count, subagent_item_count \
+                 FROM sessions WHERE id = ?1",
+            );
+            StoredState {
+                root: (
+                    int(&root[0][0]),
+                    int(&root[0][1]),
+                    int(&root[0][2]),
+                    int(&root[0][3]),
+                ),
+                history: rows(
+                    "SELECT ordinal, payload FROM main_history_items WHERE session_id = ?1 \
+                     ORDER BY ordinal",
+                )
+                .iter()
+                .map(|row| (int(&row[0]), blob(&row[1])))
+                .collect(),
+                outputs: rows(
+                    "SELECT tool_id, payload, byte_count, record FROM tool_outputs \
+                     WHERE session_id = ?1 ORDER BY tool_id",
+                )
+                .iter()
+                .map(|row| {
+                    (
+                        text(&row[0]).unwrap(),
+                        blob(&row[1]),
+                        int(&row[2]),
+                        text(&row[3]),
+                    )
+                })
+                .collect(),
+                streams: rows(
+                    "SELECT subagent_id, task_spec FROM subagent_streams WHERE session_id = ?1 \
+                     ORDER BY subagent_id",
+                )
+                .iter()
+                .map(|row| (text(&row[0]).unwrap(), text(&row[1])))
+                .collect(),
+                items: rows(
+                    "SELECT subagent_id, ordinal, payload, byte_count FROM subagent_history_items \
+                     WHERE session_id = ?1 ORDER BY subagent_id, ordinal",
+                )
+                .iter()
+                .map(|row| {
+                    (
+                        text(&row[0]).unwrap(),
+                        int(&row[1]),
+                        blob(&row[2]),
+                        int(&row[3]),
+                    )
+                })
+                .collect(),
+            }
+        }
+
+        /// Logs from here on the key of every tool output, stream and stream
+        /// item `database` inserts, updates or deletes, which [`written`] reads.
+        fn log_writes(database: &SessionDatabase) {
+            let mut sql = String::from("CREATE TEMP TABLE writes (key TEXT NOT NULL);");
+            for (table, column) in LOGGED_TABLES {
+                for (event, row) in LOGGED_EVENTS {
+                    sql.push_str(&format!(
+                        "CREATE TEMP TRIGGER log_{table}_{event} AFTER {event} ON main.{table} \
+                         BEGIN INSERT INTO writes VALUES ({row}.{column}); END;"
+                    ));
+                }
+            }
+            database.connection.execute_batch(&sql).unwrap();
+        }
+
+        fn written(database: &SessionDatabase) -> BTreeSet<String> {
+            let mut statement = database
+                .connection
+                .prepare("SELECT DISTINCT key FROM writes")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        }
+
+        fn unread_keys(session: &TestSession) -> BTreeSet<String> {
+            LOADED_UNREAD
+                .into_iter()
+                .filter(|key| session.is_deferred_output(key) || session.is_deferred_stream(key))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn stored_session() -> TestSession {
+            let mut session = TestSession::new(MODEL, CWD);
+            for call in [
+                KEPT_CALL,
+                UNREAD_CALL,
+                OTHER_UNREAD_CALL,
+                KEPT_STREAM,
+                UNREAD_STREAM,
+                EMPTY_STREAM,
+            ] {
+                session.push_message(TestMessage(call.into()));
+            }
+            for call in [KEPT_CALL, KEPT_NESTED_CALL, UNREAD_CALL, OTHER_UNREAD_CALL] {
+                session.insert_tool_output(call.into(), json!({ "call": call }));
+            }
+            session.amend_tool_record(UNREAD_CALL, |record| record.outcome = Some(ToolOutcome::Ok));
+            session.set_subagent_messages(KEPT_STREAM.into(), messages(&["kept-1"]));
+            session.set_subagent_history(
+                UNREAD_STREAM.into(),
+                messages(&["unread-1", "unread-2"]),
+                Some(task_spec(SPEC_MODEL)),
+            );
+            session.set_subagent_messages(EMPTY_STREAM.into(), Vec::new());
+            session
+        }
+
+        fn start_rows(_: &TestSession) -> SessionRows {
+            SessionRows {
+                calls: vec![KEPT_CALL.into()],
+                streams: vec![KEPT_STREAM.into()],
+            }
+        }
+
+        fn open_selective(
+            database: &SessionDatabase,
+            id: SessionId,
+        ) -> (TestSession, SessionCursor) {
+            let retry = SessionOpenRetry::new(id, &|_| unreachable!(), &|| false);
+            database
+                .load_selective_for_session(id, &retry, start_rows)
+                .unwrap()
+        }
+
+        fn saved(session: &TestSession) -> (TempDir, SessionDatabase) {
+            let (temp, state_dir) = state_dir();
+            let mut database = SessionDatabase::open(&state_dir).unwrap();
+            session.base_write_version.store(-1, Ordering::Release);
+            database.save(session, None).unwrap();
+            (temp, database)
+        }
+
+        fn change(database: &SessionDatabase, session: &mut TestSession, change: Change) {
+            match change {
+                Change::Nothing => {}
+                Change::Append => {
+                    session.push_message(TestMessage(NEW_CALL.into()));
+                    session.insert_tool_output(NEW_CALL.into(), json!({ "call": NEW_CALL }));
+                    session
+                        .set_subagent_messages(KEPT_STREAM.into(), messages(&["kept-1", "kept-2"]));
+                }
+                Change::ReplaceUnreadOutput => {
+                    session.insert_tool_output(UNREAD_CALL.into(), json!({ "replaced": true }));
+                }
+                Change::ReplaceUnreadStream => session.set_subagent_history(
+                    UNREAD_STREAM.into(),
+                    messages(&["unread-1", "unread-2", "unread-3"]),
+                    Some(task_spec(SPEC_MODEL)),
+                ),
+                Change::RemoveUnreadStream => session.prune_orphans(|message| {
+                    (message.0 != UNREAD_STREAM)
+                        .then(|| message.0.clone())
+                        .into_iter()
+                        .collect()
+                }),
+                Change::RemoveUnreadOutput => session.prune_orphans(|message| {
+                    (![UNREAD_STREAM, UNREAD_CALL].contains(&message.0.as_str()))
+                        .then(|| message.0.clone())
+                        .into_iter()
+                        .collect()
+                }),
+                Change::AmendUnreadRecord => {
+                    database
+                        .hydrate(
+                            session,
+                            &SessionRows {
+                                calls: vec![UNREAD_CALL.into()],
+                                streams: Vec::new(),
+                            },
+                        )
+                        .unwrap();
+                    session.amend_tool_record(UNREAD_CALL, |record| {
+                        record.duration_ms = Some(AMENDED_DURATION_MS);
+                    });
+                }
+                Change::HydrateEverything => database.hydrate_all(session).unwrap(),
+            }
+        }
+
+        #[test]
+        fn selective_load_reads_only_the_rows_asked_for() {
+            let (_temp, database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+
+            let (session, _) = open_selective(&database, id);
+
+            let mut resident: Vec<&str> =
+                session.tool_outputs().keys().map(String::as_str).collect();
+            resident.sort_unstable();
+            assert_eq!(resident, [KEPT_CALL, KEPT_NESTED_CALL]);
+            assert_eq!(session.deferred_tool_output_count(), 2);
+            assert!(session.is_deferred_stream(UNREAD_STREAM));
+            assert_eq!(session.deferred_stream_count(), 1);
+            assert_eq!(session.subagent_messages()[KEPT_STREAM].len(), 1);
+            assert!(session.subagent_messages()[EMPTY_STREAM].is_empty());
+            assert_eq!(
+                session.subagent_task_specs.get(UNREAD_STREAM),
+                Some(&task_spec(SPEC_MODEL))
+            );
+        }
+
+        #[test_case(Change::Nothing ; "unchanged")]
+        #[test_case(Change::HydrateEverything ; "after_hydrating_everything")]
+        fn a_delta_save_of_rows_only_read_writes_nothing(changed: Change) {
+            let (_temp, mut database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let before = stored_state(&database, id);
+            let (mut session, cursor) = open_selective(&database, id);
+            change(&database, &mut session, changed);
+            assert_eq!(session.rewrites, 0);
+            log_writes(&database);
+
+            database.save(&session, Some(&cursor)).unwrap();
+
+            assert_eq!(
+                written(&database),
+                BTreeSet::new(),
+                "{UNCHANGED_ROW_WRITTEN}"
+            );
+            assert_eq!(stored_state(&database, id), before);
+        }
+
+        #[test]
+        fn amending_an_unread_record_after_hydrating_it_reaches_storage() {
+            let (_temp, mut database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let (mut session, cursor) = open_selective(&database, id);
+
+            change(&database, &mut session, Change::AmendUnreadRecord);
+            database.save(&session, Some(&cursor)).unwrap();
+
+            let record = database.tool_record(id, UNREAD_CALL).unwrap().unwrap();
+            assert_eq!(record.duration_ms, Some(AMENDED_DURATION_MS));
+            assert_eq!(record.outcome, Some(ToolOutcome::Ok));
+        }
+
+        #[test]
+        fn a_new_record_refuses_a_session_with_unread_rows() {
+            let (_temp, database) = saved(&stored_session());
+            let (session, _) = open_selective(&database, stored_session_id(&database));
+            let (_other_temp, other_state_dir) = state_dir();
+            let mut other = SessionDatabase::open(&other_state_dir).unwrap();
+            session.base_write_version.store(-1, Ordering::Release);
+
+            assert!(matches!(
+                other.save(&session, None),
+                Err(SessionError::DeferredRows { id }) if id == session.id
+            ));
+        }
+
+        #[test_case(Change::Nothing, Save::Delta ; "nothing_delta")]
+        #[test_case(Change::Nothing, Save::NoCursor ; "nothing_no_cursor")]
+        #[test_case(Change::Nothing, Save::Fallback ; "nothing_fallback")]
+        #[test_case(Change::Append, Save::Delta ; "append_delta")]
+        #[test_case(Change::Append, Save::NoCursor ; "append_no_cursor")]
+        #[test_case(Change::Append, Save::Fallback ; "append_fallback")]
+        #[test_case(Change::ReplaceUnreadOutput, Save::Delta ; "replace_unread_output_delta")]
+        #[test_case(Change::ReplaceUnreadOutput, Save::NoCursor ; "replace_unread_output_no_cursor")]
+        #[test_case(Change::ReplaceUnreadOutput, Save::Fallback ; "replace_unread_output_fallback")]
+        #[test_case(Change::ReplaceUnreadStream, Save::Delta ; "replace_unread_stream_delta")]
+        #[test_case(Change::ReplaceUnreadStream, Save::NoCursor ; "replace_unread_stream_no_cursor")]
+        #[test_case(Change::ReplaceUnreadStream, Save::Fallback ; "replace_unread_stream_fallback")]
+        #[test_case(Change::RemoveUnreadStream, Save::Delta ; "remove_unread_stream_delta")]
+        #[test_case(Change::RemoveUnreadStream, Save::NoCursor ; "remove_unread_stream_no_cursor")]
+        #[test_case(Change::RemoveUnreadStream, Save::Fallback ; "remove_unread_stream_fallback")]
+        #[test_case(Change::RemoveUnreadOutput, Save::Delta ; "remove_unread_output_delta")]
+        #[test_case(Change::RemoveUnreadOutput, Save::NoCursor ; "remove_unread_output_no_cursor")]
+        #[test_case(Change::RemoveUnreadOutput, Save::Fallback ; "remove_unread_output_fallback")]
+        #[test_case(Change::AmendUnreadRecord, Save::Delta ; "amend_unread_record_delta")]
+        #[test_case(Change::AmendUnreadRecord, Save::NoCursor ; "amend_unread_record_no_cursor")]
+        #[test_case(Change::AmendUnreadRecord, Save::Fallback ; "amend_unread_record_fallback")]
+        #[test_case(Change::HydrateEverything, Save::Delta ; "hydrate_everything_delta")]
+        #[test_case(Change::HydrateEverything, Save::NoCursor ; "hydrate_everything_no_cursor")]
+        #[test_case(Change::HydrateEverything, Save::Fallback ; "hydrate_everything_fallback")]
+        fn a_selectively_loaded_session_saves_what_a_full_load_does(changed: Change, save: Save) {
+            let session = stored_session();
+            let (_selective_temp, mut selective) = saved(&session);
+            let (_full_temp, mut loaded) = saved(&session);
+
+            let (mut partial, partial_cursor) = open_selective(&selective, session.id);
+            change(&selective, &mut partial, changed);
+            log_writes(&selective);
+            save.run(&mut selective, &partial, &partial_cursor).unwrap();
+            let (mut whole, whole_cursor) = loaded
+                .load_with_cursor::<TestMessage, Value, Value>(session.id)
+                .unwrap();
+            change(&loaded, &mut whole, changed);
+            save.run(&mut loaded, &whole, &whole_cursor).unwrap();
+
+            assert_eq!(
+                stored_state(&selective, session.id),
+                stored_state(&loaded, session.id),
+                "{SAME_AS_FULL_LOAD}"
+            );
+            let written = written(&selective);
+            assert!(
+                written.is_disjoint(&unread_keys(&partial)),
+                "{UNREAD_ROW_WRITTEN}: {written:?}"
+            );
+            if matches!(save, Save::Delta) {
+                let replaced: BTreeSet<String> = written
+                    .into_iter()
+                    .filter(|key| LOADED_UNREAD.contains(&key.as_str()))
+                    .collect();
+                let expected: BTreeSet<String> = changed
+                    .replaces()
+                    .iter()
+                    .map(|key| key.to_string())
+                    .collect();
+                assert_eq!(replaced, expected, "{UNCHANGED_ROW_WRITTEN}");
+            }
+            let reloaded = selective
+                .load::<TestMessage, Value, Value>(session.id)
+                .unwrap();
+            assert_eq!(reloaded.subagent_messages(), whole.subagent_messages());
+        }
+
+        #[test_case(Change::ReplaceUnreadStream, Save::Delta ; "replaced_stream_delta")]
+        #[test_case(Change::ReplaceUnreadStream, Save::Fallback ; "replaced_stream_fallback")]
+        #[test_case(Change::RemoveUnreadStream, Save::Delta ; "removed_stream_delta")]
+        #[test_case(Change::RemoveUnreadStream, Save::Fallback ; "removed_stream_fallback")]
+        fn a_save_of_a_copy_over_rows_a_newer_save_replaced_is_refused(
+            changed: Change,
+            save: Save,
+        ) {
+            let (_temp, mut database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let (mut newer, cursor) = open_selective(&database, id);
+            let older = newer.clone();
+            change(&database, &mut newer, changed);
+            let cursor = database.save(&newer, Some(&cursor)).unwrap();
+            let committed = stored_state(&database, id);
+            let mut stale = older.clone();
+            stale.insert_tool_output(KEPT_CALL.into(), json!({ "rewritten": true }));
+            if matches!(save, Save::Delta) {
+                assert!(RewriteTargets::since(&stale, &cursor).is_some());
+            }
+
+            let refused = save.run(&mut database, &stale, &cursor);
+
+            assert!(
+                matches!(refused, Err(SessionError::StaleUnreadRows { id: refused }) if refused == id),
+                "{refused:?}"
+            );
+            assert_eq!(stored_state(&database, id), committed);
+            database.load::<TestMessage, Value, Value>(id).unwrap();
+        }
+
+        #[test]
+        fn reading_rows_a_newer_save_removed_is_refused() {
+            let (_temp, mut database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let (mut newer, cursor) = open_selective(&database, id);
+            let mut stale = newer.clone();
+            change(&database, &mut newer, Change::RemoveUnreadStream);
+            database.save(&newer, Some(&cursor)).unwrap();
+
+            let streams = SessionRows {
+                calls: Vec::new(),
+                streams: vec![UNREAD_STREAM.into()],
+            };
+            assert!(stale.unread_rows() != newer.unread_rows());
+            assert!(matches!(
+                database.hydrate(&mut stale.clone(), &streams),
+                Err(SessionError::StaleUnreadRows { .. })
+            ));
+            assert!(matches!(
+                database.hydrate_all(&mut stale),
+                Err(SessionError::StaleUnreadRows { .. })
+            ));
+        }
+
+        #[test]
+        fn a_copy_reads_as_its_session_until_either_changes_what_it_holds_unread() {
+            let (_temp, database) = saved(&stored_session());
+            let (mut session, _) = open_selective(&database, stored_session_id(&database));
+            let copy = session.clone();
+            assert!(copy.unread_rows() == session.unread_rows());
+
+            session.insert_tool_output(KEPT_CALL.into(), json!({ "rewritten": true }));
+            assert!(copy.unread_rows() == session.unread_rows());
+
+            database
+                .hydrate(
+                    &mut session,
+                    &SessionRows {
+                        calls: vec![OTHER_UNREAD_CALL.into()],
+                        streams: Vec::new(),
+                    },
+                )
+                .unwrap();
+            assert!(copy.unread_rows() != session.unread_rows());
+        }
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum KnownOutput {
+            Known(u64),
+        }
+
+        type KnownSession = crate::sessions::Session<TestMessage, Value, KnownOutput>;
+
+        /// A record holding `KEPT_CALL`'s output and `RETIRED_CALL`'s, which
+        /// this build cannot read, with an outcome on its record.
+        fn retired_record() -> (TempDir, SessionDatabase, SessionId) {
+            let mut session = TestSession::new(MODEL, CWD);
+            session.insert_tool_output(KEPT_CALL.into(), json!({ "Known": 1 }));
+            session.insert_tool_output(RETIRED_CALL.into(), json!({ "Retired": {} }));
+            session.amend_tool_record(RETIRED_CALL, |record| {
+                record.outcome = Some(ToolOutcome::Ok);
+            });
+            let (temp, database) = saved(&session);
+            (temp, database, session.id)
+        }
+
+        fn open_unread(database: &SessionDatabase, id: SessionId) -> (KnownSession, SessionCursor) {
+            let retry = SessionOpenRetry::new(id, &|_| unreachable!(), &|| false);
+            let (mut session, cursor) = database
+                .load_selective_for_session(id, &retry, |_| SessionRows::default())
+                .unwrap();
+            database
+                .hydrate(
+                    &mut session,
+                    &SessionRows {
+                        calls: vec![RETIRED_CALL.into()],
+                        streams: Vec::new(),
+                    },
+                )
+                .unwrap();
+            (session, cursor)
+        }
+
+        #[test]
+        fn an_unreadable_output_read_in_is_dropped_as_a_full_load_drops_it() {
+            let (_temp, mut database, id) = retired_record();
+            let (loaded, cursor) = open_unread(&database, id);
+
+            assert_eq!(loaded.unreadable_tool_outputs(), [RETIRED_CALL]);
+            assert_eq!(
+                loaded.tool_records()[RETIRED_CALL].outcome,
+                Some(ToolOutcome::Ok)
+            );
+            database.save(&loaded, Some(&cursor)).unwrap();
+
+            let stored = stored_state(&database, id);
+            let ids: Vec<&str> = stored.outputs.iter().map(|row| row.0.as_str()).collect();
+            assert_eq!(ids, [KEPT_CALL]);
+            assert_eq!(stored.root.2, 1);
+        }
+
+        #[test]
+        fn an_unreadable_output_replaced_after_amending_its_record_is_stored_whole() {
+            let (_selective_temp, mut selective, id) = retired_record();
+            let (_full_temp, mut loaded, _) = retired_record();
+            let replace = |session: &mut KnownSession| {
+                session.amend_tool_record(RETIRED_CALL, |record| {
+                    record.duration_ms = Some(AMENDED_DURATION_MS);
+                });
+                session.insert_tool_output(RETIRED_CALL.into(), KnownOutput::Known(2));
+            };
+            let (mut partial, partial_cursor) = open_unread(&selective, id);
+            replace(&mut partial);
+            selective.save(&partial, Some(&partial_cursor)).unwrap();
+            let full_id = stored_session_id(&loaded);
+            let (mut whole, whole_cursor) = loaded
+                .load_with_cursor::<TestMessage, Value, KnownOutput>(full_id)
+                .unwrap();
+            replace(&mut whole);
+            loaded.save(&whole, Some(&whole_cursor)).unwrap();
+
+            for (database, id) in [(&selective, id), (&loaded, full_id)] {
+                let reloaded = database
+                    .load::<TestMessage, Value, KnownOutput>(id)
+                    .unwrap();
+                assert_eq!(
+                    reloaded.tool_outputs()[RETIRED_CALL].as_ref(),
+                    &KnownOutput::Known(2)
+                );
+                let record = &reloaded.tool_records()[RETIRED_CALL];
+                assert_eq!(record.outcome, Some(ToolOutcome::Ok));
+                assert_eq!(record.duration_ms, Some(AMENDED_DURATION_MS));
+            }
+        }
+
+        fn stored_session_id(database: &SessionDatabase) -> SessionId {
+            let id: Vec<u8> = database
+                .connection
+                .query_row("SELECT id FROM sessions", [], |row| row.get(0))
+                .unwrap();
+            id_from_bytes(&id, "sessions.id").unwrap()
+        }
     }
 }

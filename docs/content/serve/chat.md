@@ -329,6 +329,7 @@ The server's permission flags apply to every session a browser opens or reloads.
 
 The chat timeline follows new output until you scroll away. `Jump to latest` shows how many new rows arrived while you were reading.
 
+- A long session opens on its latest messages. Scrolling to the top loads the 50 before them, back to the session's first prompt. Messages from before a compaction load too, below a `Context compacted` divider.
 - Switching sessions restores their scroll positions within the tab.
 - On desktop, the turn numbers along the right edge jump to earlier prompts.
 - `Mod+F` searches the loaded messages and tool titles. `Enter` moves to the next match, `Shift+Enter` moves back, and `Escape` closes search.

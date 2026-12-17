@@ -335,7 +335,7 @@ impl App {
     /// Scrolls the main transcript to decision `seq`'s row. A row the
     /// transcript does not hold leaves the panel up, saying so.
     fn jump_to_autopilot_decision(&mut self, seq: u64) {
-        let Some(row) = self.chats[MAIN_CHAT].autopilot_decision_row(seq) else {
+        let Some(row) = self.page_in_row(MAIN_CHAT, |chat| chat.autopilot_decision_row(seq)) else {
             self.flash(ROW_NOT_LOADED.into());
             return;
         };

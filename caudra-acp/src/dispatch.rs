@@ -4,15 +4,15 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::structured::{self, OutputRequest};
 use agent_client_protocol_schema::v1::{
     AgentResponse, CancelRequestNotification, CloseSessionRequest, CloseSessionResponse,
     DeleteSessionRequest, Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest,
     ListSessionsRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, RequestId,
-    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
-    SetSessionModeResponse,
+    ResumeSessionRequest, SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
 };
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::session::anchor::HistoryAnchor;
@@ -28,7 +28,7 @@ use flume::{Sender, WeakSender};
 use serde::{Deserialize, Serialize};
 use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::asks::{ClientProfile, cancel_unsent, permission_answer, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
@@ -55,8 +55,8 @@ use crate::listing::{list_sessions, with_prompts};
 use crate::methods;
 use crate::native::SAVE_PERMISSION_RULE;
 use crate::outbound::{
-    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Observer, Outbound, ReplayRead,
-    ReservedReplay,
+    Answer, AskKind, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Line, Observer, Outbound,
+    ReplayRead, ReservedReplay, replay_lines,
 };
 use crate::ownership::SessionOwnership;
 use crate::policy::ConnectionPolicy;
@@ -64,14 +64,15 @@ use crate::prompt_queue::{
     META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_GET, QUEUE_LIST, QUEUE_MOVE,
     QUEUE_PLACE, QUEUE_REMOVE, QUEUE_SEND, queue_listing,
 };
-use crate::restore::{replay_stored, stored_spans};
+use crate::restore::{TranslatedReplay, read_replay, stored_spans};
 use crate::server::{Connection, Incoming, Queued, Server, SessionSlot};
 use crate::session::{SessionState, in_force_meta};
 use crate::tabs::{TAB_SESSION, withdraw_client};
+use crate::transcript::{ReplayExtent, TranscriptSpan};
 use crate::translate::META_NAMESPACE;
 use crate::{
     agent_open, btw, changes, compose, controls, estimate, implement, locked, mcp_resources,
-    observe, rename, rewind, shell_control, task_output, task_queue, tasks,
+    observe, rename, rewind, shell_control, task_output, task_queue, tasks, transcript,
 };
 
 pub(crate) const INITIALIZE: &str = "initialize";
@@ -157,13 +158,83 @@ pub(crate) struct Replayed {
     /// What the connection watches when it only observes the session rather than loading it.
     observer: Option<Observer>,
     result: Result<ReplaySnapshot, AcpError>,
+    cost: ReplayCost,
 }
 
 struct ReplaySnapshot {
-    updates: Vec<SessionUpdate>,
+    lines: Vec<Line>,
     through: Option<u64>,
     /// The commission markers an observer is told of, none for a load.
     spans: Vec<CommissionSpan>,
+    /// Which units of the transcript a tail showed.
+    transcript: Option<TranscriptSpan>,
+}
+
+/// Where a replay of a running session spent its time, and what it carried.
+#[derive(Default)]
+struct ReplayCost {
+    /// From the load's admission until the session's queue was listed.
+    queue_wait: Duration,
+    /// Storage reads, the ones a save raced included.
+    read: Duration,
+    reads: usize,
+    translate: Duration,
+    stored_items: usize,
+    replayed_messages: usize,
+    tool_outputs: usize,
+    lines: usize,
+    bytes: usize,
+    transcript: Option<TranscriptSpan>,
+}
+
+impl ReplayCost {
+    fn translated(&mut self, translated: &TranslatedReplay) {
+        self.stored_items = translated.stored_items;
+        self.replayed_messages = translated.replayed_messages;
+        self.tool_outputs = translated.tool_outputs;
+        self.transcript.clone_from(&translated.transcript);
+    }
+
+    fn lines(&mut self, lines: &[Line]) {
+        self.lines = lines.len();
+        self.bytes = lines.iter().map(|line| line.len()).sum();
+    }
+
+    fn log(&self, session: &SessionId, tabs: bool, attach: Duration, error: Option<&AcpError>) {
+        info!(
+            %session,
+            tabs,
+            error = error.map(|error| error.message.as_str()),
+            queue_wait_ms = self.queue_wait.as_millis(),
+            read_ms = self.read.as_millis(),
+            reads = self.reads,
+            translate_ms = self.translate.as_millis(),
+            attach_ms = attach.as_millis(),
+            stored_items = self.stored_items,
+            replayed_messages = self.replayed_messages,
+            tool_outputs = self.tool_outputs,
+            lines = self.lines,
+            bytes = self.bytes,
+            transcript_total = self.transcript.as_ref().map(|span| span.total),
+            transcript_start = self.transcript.as_ref().map(|span| span.start),
+            "session replay served"
+        );
+    }
+}
+
+/// Reads storage behind `reading`'s fence, counting the reads a save raced.
+fn read_snapshot<T>(
+    reading: &ReplayRead,
+    cost: &mut ReplayCost,
+    mut read: impl FnMut() -> Result<T, AcpError>,
+) -> Result<(T, Option<u64>), AcpError> {
+    let started = Instant::now();
+    let read = reading.read(|| {
+        cost.reads += 1;
+        read()
+    });
+    cost.read = started.elapsed();
+    read
 }
 
 pub(crate) enum SelectedSetting {
@@ -350,6 +421,7 @@ impl Server {
             | QUEUE_GET
             | tasks::TASK_LIST
             | tasks::TASK_TRANSCRIPT
+            | transcript::SESSION_TRANSCRIPT
             | task_output::TASK_OUTPUT
             | task_queue::TASK_QUEUE_LIST
             | changes::SESSION_CHANGES
@@ -461,6 +533,7 @@ impl Server {
             | task_queue::TASK_QUEUE_DELIVERY => self.task_queue_request(method, caller, &raw),
             tasks::TASK_LIST => self.list_tasks(caller, &raw),
             tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
+            transcript::SESSION_TRANSCRIPT => self.session_transcript(caller, &raw),
             btw::BTW_ASK => self.ask_btw(caller, &raw),
             btw::BTW_CANCEL => self.cancel_btw(caller, &raw),
             compose::CHANGE_REQUEST_COMPOSE => self.compose_change_request(caller, &raw),
@@ -639,6 +712,9 @@ impl Server {
     /// load of a stored session is asked so by counting against that budget
     /// from here, without reading storage on this loop.
     fn reopen_session(&mut self, caller: Caller, raw: Value, how: Reopen) {
+        let structured = self
+            .client(caller.connection)
+            .is_some_and(|client| client.structured);
         let parsed = match how {
             Reopen::Load => parse_params::<LoadSessionRequest>(&raw).map(|request| {
                 (
@@ -647,6 +723,7 @@ impl Server {
                     request.additional_directories,
                     request.mcp_servers,
                     false,
+                    ReplayExtent::asked(request.meta.as_ref(), structured),
                 )
             }),
             Reopen::Resume => parse_params::<ResumeSessionRequest>(&raw).map(|request| {
@@ -657,14 +734,17 @@ impl Server {
                     request.additional_directories,
                     request.mcp_servers,
                     leaves_notice,
+                    ReplayExtent::Active,
                 )
             }),
         };
-        let checked = parsed.and_then(|(sid, cwd, directories, mcp_servers, leaves_notice)| {
-            check_additional_directories(&sid.0, &cwd, &directories)?;
-            Ok((sid, cwd, mcp_servers, leaves_notice))
-        });
-        let (sid, cwd, mcp_servers, leaves_notice) = match checked {
+        let checked = parsed.and_then(
+            |(sid, cwd, directories, mcp_servers, leaves_notice, extent)| {
+                check_additional_directories(&sid.0, &cwd, &directories)?;
+                Ok((sid, cwd, mcp_servers, leaves_notice, extent))
+            },
+        );
+        let (sid, cwd, mcp_servers, leaves_notice, extent) = match checked {
             Ok(checked) => checked,
             Err(error) => return self.respond(caller, Err(error)),
         };
@@ -687,7 +767,7 @@ impl Server {
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
                     Reopen::Load => {
-                        return self.replay_active(caller, sid, cwd, None);
+                        return self.replay_active(caller, sid, cwd, None, extent);
                     }
                     Reopen::Resume => state.outbound.join_served(connection).map(|unsent| {
                         cancel_unsent(state, &unsent);
@@ -720,6 +800,7 @@ impl Server {
                             cwd,
                             mcp_servers,
                             replay,
+                            extent,
                         }
                     }
                     Reopen::Resume if connection.behind_on_replays() => {
@@ -746,6 +827,7 @@ impl Server {
         session: SessionId,
         cwd: PathBuf,
         observer: Option<Observer>,
+        extent: ReplayExtent,
     ) {
         let Some(SessionSlot::Active(state)) = self.sessions.get(&session) else {
             return;
@@ -758,6 +840,8 @@ impl Server {
                 .outbound
                 .respond(caller.request, Err(still_replaying()));
         };
+        let started = Instant::now();
+        let media = reserved.media();
         let mut reading = state.outbound.begin_replay();
         reading.pause(
             &connection.outbound,
@@ -784,54 +868,69 @@ impl Server {
         let listing = state
             .owner
             .command(|reply| SessionCommand::Queue(QueueRequest::List { reply }));
+        let replayed_session = session.clone();
+        let scoped = observer.clone();
         state.owner.dispatch(async move {
-            let queue = listing
-                .await
-                .map(queue_listing)
-                .map(Some)
-                .map_err(control_error);
-            smol::unblock(move || {
-                let (queue, result) = match queue {
-                    Err(error) => (None, Err(error)),
-                    Ok(queue) => (
-                        queue,
-                        reading
-                            .read(|| {
-                                #[cfg(test)]
-                                if let Some(reached) = &steps {
-                                    reached(session_ref.id(), StartStep::ReadingHistory);
-                                }
-                                replay_stored(&tools, &storage, session_ref.id(), &cwd, tab)
-                            })
-                            .map(|(mut updates, through)| {
-                                let spans = observer.as_ref().map_or_else(Vec::new, |observer| {
-                                    let mut spans = stored_spans(&storage, session_ref.id());
-                                    observe::scope(observer, &mut updates, &mut spans);
-                                    spans
-                                });
-                                ReplaySnapshot {
-                                    updates,
-                                    through,
-                                    spans,
-                                }
-                            }),
-                    ),
-                };
-                if let Some(events) = events.upgrade() {
-                    let _ = events.send(Incoming::Replayed(Box::new(Replayed {
-                        id,
-                        caller,
-                        session,
-                        connection,
-                        reading,
-                        reserved,
-                        queue,
-                        observer,
-                        result,
-                    })));
-                }
-            })
-            .await;
+            let listed = async {
+                let queue = listing.await;
+                (queue, started.elapsed())
+            };
+            let read = smol::unblock(move || {
+                let mut cost = ReplayCost::default();
+                let snapshot = read_snapshot(&reading, &mut cost, || {
+                    #[cfg(test)]
+                    if let Some(reached) = &steps {
+                        reached(session_ref.id(), StartStep::ReadingHistory);
+                    }
+                    read_replay(&storage, session_ref.id(), tab, extent)
+                })
+                .and_then(|(stored, through)| {
+                    let translating = Instant::now();
+                    let translated = stored.replay(&tools, &storage, &cwd, media)?;
+                    cost.translated(&translated);
+                    let TranslatedReplay {
+                        mut updates,
+                        transcript,
+                        ..
+                    } = translated;
+                    let spans = scoped.as_ref().map_or_else(Vec::new, |observer| {
+                        let mut spans = stored_spans(&storage, session_ref.id());
+                        observe::scope(observer, &mut updates, &mut spans);
+                        spans
+                    });
+                    let lines = replay_lines(&replayed_session, updates);
+                    cost.lines(&lines);
+                    cost.translate = translating.elapsed();
+                    Ok(ReplaySnapshot {
+                        lines,
+                        through,
+                        spans,
+                        transcript,
+                    })
+                });
+                (reading, snapshot, cost)
+            });
+            let ((queue, queue_wait), (reading, snapshot, mut cost)) =
+                smol::future::zip(listed, read).await;
+            cost.queue_wait = queue_wait;
+            let (queue, result) = match queue.map(queue_listing).map_err(control_error) {
+                Err(error) => (None, Err(error)),
+                Ok(queue) => (Some(queue), snapshot),
+            };
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::Replayed(Box::new(Replayed {
+                    id,
+                    caller,
+                    session,
+                    connection,
+                    reading,
+                    reserved,
+                    queue,
+                    observer,
+                    result,
+                    cost,
+                })));
+            }
         });
     }
 
@@ -846,6 +945,7 @@ impl Server {
             queue,
             observer,
             result,
+            cost,
         } = replayed;
         let Some(current) = self
             .connections
@@ -867,26 +967,31 @@ impl Server {
         let client = current.profile();
         let queued = mem::take(&mut replaying.queued);
         drop(reserved);
+        let attaching = Instant::now();
         let result = match self.sessions.get_mut(&session) {
             Some(SessionSlot::Active(state))
                 if reading.belongs_to(&state.outbound) && !self.stopping =>
             {
                 result.and_then(|snapshot| {
                     let ReplaySnapshot {
-                        updates,
+                        lines,
                         through,
                         spans,
+                        transcript,
                     } = snapshot;
                     if let Some(observer) = observer.clone() {
                         let answer = observe::observed(&session, &observer, &spans, true);
-                        reading.observe(&connection, &session, updates, through, observer)?;
+                        reading.observe(&connection, lines, through, observer)?;
                         return ext_response(&answer);
                     }
-                    let unsent = reading.attach(&connection, &session, updates, through)?;
+                    let unsent = reading.attach(&connection, lines, through)?;
                     cancel_unsent(state, &unsent);
                     let mut response = load_response(state, self.model_specs.get(), &client);
                     if plan_choice {
                         hand_over_in_force(state, &mut response);
+                    }
+                    if let Some(transcript) = &transcript {
+                        transcript.tell(&mut response);
                     }
                     if let Some(queue) = queue
                         && let AgentResponse::LoadSessionResponse(loaded) = &mut response
@@ -900,6 +1005,12 @@ impl Server {
             }
             _ => Err(request_cancelled()),
         };
+        cost.log(
+            &session,
+            self.serves_tabs(),
+            attaching.elapsed(),
+            result.as_ref().err(),
+        );
         let reopened = result.is_ok() && observer.is_none();
         connection.respond(caller.request, result);
         if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {

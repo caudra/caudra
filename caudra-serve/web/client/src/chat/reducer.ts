@@ -1,6 +1,6 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 
-import { modeInForce, omittedCount, peerCommission } from "@/acp/meta"
+import { modeInForce, omittedCount, peerCommission, transcriptSeam } from "@/acp/meta"
 import { ACTIVE_TASKS } from "@/acp/tasks"
 import { attribution, type Attribution, type BatchEntry, type DeferredOutput, type StructuredEvent, type StructuredNotification, type ToolOutput } from "@/acp/structured"
 import { executionOf, isOpen } from "@/chat/calls"
@@ -453,6 +453,9 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
           return
         case "usage_update":
           session.usage = { used: update.used, size: update.size }
+          return
+        case "compaction_update":
+          if (transcriptSeam(update._meta)) put(draft, { type: "compaction", key: `compaction:${update.compactionId}`, complete: true })
           return
         default:
           return

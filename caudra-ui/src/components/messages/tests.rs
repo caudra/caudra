@@ -54,6 +54,7 @@ use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use std::collections::HashSet;
 use std::iter;
+use std::mem;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
@@ -2757,6 +2758,33 @@ fn a_task_keeps_its_model_through_usage_and_settling(batched: bool) {
     assert_eq!(panel.tool_model(call), Some(SUBAGENT_MODEL));
 }
 
+/// A resumed child's model can arrive while its batch still sits in an
+/// unbuilt page, so the model is filed under the child's own id until the
+/// page brings the batch card in.
+#[test]
+fn a_batch_child_keeps_its_model_when_its_batch_is_paged_in() {
+    let mut earlier = panel_with_tools(&[]);
+    let mut event = start(TOOL_ID, BATCH_TOOL);
+    event.output = Some(ToolOutput::Batch {
+        entries: vec![running_child(TASK_TOOL_NAME)],
+        text: String::new(),
+    });
+    earlier.tool_start(event);
+    let mut panel = panel_with_tools(&[(LATER_TOOL_ID, TASK_TOOL_NAME)]);
+    render(&mut panel, MODEL_WIDTH, 24);
+    panel.set_tool_model(EAGER_CHILD_ID, SUBAGENT_MODEL, Some(SUBAGENT_THINKING));
+
+    panel.prepend_messages(mem::take(&mut earlier.messages));
+    render(&mut panel, MODEL_WIDTH, 24);
+
+    assert!(
+        seg_text(&panel, TOOL_ID).contains(&format!("{SUBAGENT_MODEL} · {SUBAGENT_THINKING}")),
+        "{THINKING_SHOWN}"
+    );
+    assert_eq!(panel.tool_model(EAGER_CHILD_ID), Some(SUBAGENT_MODEL));
+    assert!(!panel.subagent_models.cards.contains_key(EAGER_CHILD_ID));
+}
+
 #[test]
 fn set_tool_turn_usage_updates_exact_tool_and_keeps_model() {
     let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "task")]);
@@ -3897,7 +3925,7 @@ fn the_commissions_an_agent_requested_keep_its_target_and_their_latest_state() {
     panel.push(commission_card("show", &completed, None));
 
     assert_eq!(
-        panel.requested_commissions(),
+        panel.requested_commissions(iter::empty()),
         [WatchRequest {
             commission: requested.id,
             seen: Some(Box::new(completed)),
@@ -7539,6 +7567,43 @@ fn anchored_resize_keeps_the_topmost_visible_segment() {
     assert!(
         !panel.auto_scroll(),
         "an anchored mid-transcript resize must not flip to the bottom pin"
+    );
+}
+
+const HELD_MESSAGES: usize = 4;
+const PAGED_MESSAGES: usize = 40;
+const PAGED_TARGET: usize = 20;
+const JUMP_AFTER_PAGING: &str =
+    "a jump made before the frame after a page comes in must land on its row, not the bottom";
+
+fn paged_row(index: usize) -> String {
+    format!("paged {index:02}")
+}
+
+#[test]
+fn a_jump_right_after_a_page_comes_in_lands_on_its_row() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for index in 0..HELD_MESSAGES {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            format!("held {index}"),
+        ));
+    }
+    render(&mut panel, 80, 10);
+    panel.scroll_to_top();
+    render(&mut panel, 80, 10);
+    let page = (0..PAGED_MESSAGES)
+        .map(|index| DisplayMessage::new(DisplayRole::Assistant, paged_row(index)))
+        .collect();
+    panel.prepend_messages(page);
+
+    panel.land_on_message(PAGED_TARGET);
+
+    assert!(!panel.auto_scroll(), "{JUMP_AFTER_PAGING}");
+    let shown = buffer_text(&render(&mut panel, 80, 10));
+    assert!(
+        shown.contains(&paged_row(PAGED_TARGET)),
+        "{JUMP_AFTER_PAGING}: {shown}"
     );
 }
 

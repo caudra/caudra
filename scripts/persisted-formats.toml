@@ -356,6 +356,14 @@ const = "SCHEMA_VERSION"
 kind = "database"
 
 [[tracked]]
+name = "session-stream-projection"
+path = "caudra-storage/src/sessions/projections.rs"
+const = "PROJECTION_FORMAT"
+# v1 is the JSON facts schema 89 keeps beside each subagent stream. A reader
+# takes a projection in another format for none and decodes the stream.
+kind = "database"
+
+[[tracked]]
 name = "history-search-index"
 path = "caudra-storage/src/history_search.rs"
 const = "INDEX_VERSION"

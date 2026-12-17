@@ -216,6 +216,10 @@ impl Segment {
         }
     }
 
+    pub fn margin_top(&self) -> u16 {
+        self.margin_top
+    }
+
     pub fn set_margin_top(&mut self, margin_top: u16) {
         if self.margin_top != margin_top {
             self.margin_top = margin_top;
@@ -967,6 +971,19 @@ impl SegmentCache {
 
     pub fn mark_built(&mut self, count: usize) {
         self.msg_count = count;
+    }
+
+    /// Puts `front`, built for messages put before every one this cache holds,
+    /// ahead of its segments, which name their messages `count` further on.
+    pub fn prepend(&mut self, mut front: SegmentCache, count: usize) {
+        for segment in &mut self.segments {
+            if let Some(index) = &mut segment.msg_index {
+                *index += count;
+            }
+        }
+        front.segments.append(&mut self.segments);
+        self.segments = front.segments;
+        self.msg_count += count;
     }
 
     pub fn msg_count(&self) -> usize {

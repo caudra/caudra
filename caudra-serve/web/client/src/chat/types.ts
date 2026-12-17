@@ -284,7 +284,20 @@ export interface Holder {
  * or at once, stopping it. */
 export type TakeOverWhen = "idle" | "now"
 
+export interface SessionHistory {
+  start: number
+  prevCursor: number | null
+  snapshotId: string
+  total: number
+  enabled: boolean
+  reading: number | null
+  failed: boolean
+  /** Item keys before the load's tail, not server message units. */
+  prepended: number
+}
+
 export interface ChatSession extends Transcript {
+  history?: SessionHistory
   /** Where each turn-level feature started waiting, until its answer arrives. */
   decisionWaits?: Readonly<Record<string, string>>
   id: string

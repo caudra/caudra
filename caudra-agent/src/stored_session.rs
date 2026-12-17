@@ -3,12 +3,13 @@ use caudra_storage::StateDir;
 use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
-    Session, SessionActivity, SessionCursor, SessionDatabase, SessionError, SessionOpenEvent,
-    SessionOpenRetry,
+    Projected, ProjectedRows, Session, SessionActivity, SessionCursor, SessionDatabase,
+    SessionError, SessionOpenEvent, SessionOpenRetry, ShownOutputs,
 };
 
 use crate::ToolOutput;
 use crate::efficiency::{self, TurnMeter, TurnOwner, done_end, subagent_end};
+use crate::session_fork::{StreamEdges, UnreadEdges};
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
@@ -16,6 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
+
+/// A session a selective load read, its cursor, and the edges of the streams it left unread.
+pub(crate) type Selective = Projected<HistoryItem, TokenUsage, ToolOutput, StreamEdges>;
+
+/// A [`Selective`] read and what a reader shows of its calls.
+pub(crate) type SelectiveShown = (Selective, ShownOutputs<ToolOutput>);
 
 /// Keeps what `event` says of how a call went beside the output the call
 /// stores, so a reload draws its row as the live session did. A call written
@@ -328,6 +335,59 @@ fn read_stored_session_with_cursor(
     })();
     progress(SessionOpenEvent::Finished);
     result
+}
+
+/// [`open_stored_session_with_cursor`] reading in only the tool outputs and
+/// subagent histories `wanted` names, and reading only the reachability edges
+/// of the unread streams it projects, asked again after each read. The rest
+/// stays stored: saves keep it, and [`SessionDatabase::hydrate`] reads it in.
+pub(crate) fn open_stored_session_selective_with_cursor(
+    id: SessionId,
+    storage: &StateDir,
+    wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
+) -> Result<Selective, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_projecting_for_session::<_, _, _, StreamEdges>(id, retry, wanted)
+    })
+}
+
+/// [`open_stored_session_selective_with_cursor`] that also answers, from the same read, the
+/// outputs and records [`open_stored_session_shown`] reads of the calls `shown` names.
+pub(crate) fn open_stored_session_selective_shown(
+    id: SessionId,
+    storage: &StateDir,
+    wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
+    shown: impl Fn(&StoredSession) -> Vec<String>,
+) -> Result<SelectiveShown, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_projecting_shown_for_session::<_, _, _, StreamEdges>(id, retry, wanted, shown)
+    })
+}
+
+/// The user opening the session to read it, as [`open_stored_session`]
+/// records, with the outputs of only the calls `shown` names and without its
+/// subagents' conversations. It is never saved back.
+pub fn open_stored_session_shown(
+    id: SessionId,
+    storage: &StateDir,
+    shown: impl Fn(&StoredSession) -> Vec<String>,
+) -> Result<StoredSession, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_shown_for_session(id, retry, shown)
+    })
+}
+
+/// What `load` reads of session `id`, recorded as the user opening it.
+fn opened_by_user<T>(
+    id: SessionId,
+    storage: &StateDir,
+    load: impl FnOnce(&SessionDatabase, &SessionOpenRetry<'_>) -> Result<T, SessionError>,
+) -> Result<T, SessionError> {
+    let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
+    let database = SessionDatabase::open_for_session(storage, &retry)?;
+    let loaded = load(&database, &retry)?;
+    database.mark_opened_for_session(id, &retry)?;
+    Ok(loaded)
 }
 
 /// A load that is the user opening the session: resume, `--continue`, the

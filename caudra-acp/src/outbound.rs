@@ -47,11 +47,11 @@ use crate::activity::{Activity, ActivitySink, session_state};
 use crate::child_work::{ChildView, project, projected_id};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::editors::EDITOR_SAVE;
-use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed, still_replaying};
+use crate::errors::{OBSERVING, OBSERVING_KIND, not_served, replay_changed};
 use crate::locked;
 use crate::structured::{self, Legacy, OutputCache, OutputRequest};
 use crate::task_queue::{self, TASK_QUEUE_CHANGED};
-use crate::translate::{META_COMMISSION, META_NAMESPACE};
+use crate::translate::{META_COMMISSION, META_NAMESPACE, Media};
 use crate::turn::{CancelSignal, Turns};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
@@ -266,7 +266,7 @@ pub(crate) enum Answer {
 pub(crate) struct Undeliverable;
 
 /// One serialized JSON-RPC message, shared by every connection it goes to.
-type Line = Arc<str>;
+pub(crate) type Line = Arc<str>;
 
 /// A request, and what a connection that reads a subagent's calls on the
 /// parent's transcript is sent in its place.
@@ -1175,6 +1175,16 @@ impl ReservedReplay {
             .map(Self)
     }
 
+    /// How the replay carries stored images: by reference only when every
+    /// connection it is sent to blanks their data anyway.
+    pub(crate) fn media(&self) -> Media {
+        if self.0.iter().all(Reserved::structured) {
+            Media::Referenced
+        } else {
+            Media::Inline
+        }
+    }
+
     /// Holds the conversation `updates` replay, counted as what is sent.
     pub(crate) fn hold(&mut self, sid: &SessionId, updates: Vec<SessionUpdate>) {
         let lines = replay_lines(sid, updates);
@@ -1253,15 +1263,13 @@ impl ReplayRead {
     pub(crate) fn attach(
         &self,
         connection: &Outbound,
-        sid: &SessionId,
-        updates: Vec<SessionUpdate>,
+        stored: Vec<Line>,
         loaded_through: Option<u64>,
     ) -> Result<Vec<i64>, AcpError> {
         self.outbound.attach_since(
             Some(self.releases),
             connection,
-            sid,
-            updates,
+            stored,
             loaded_through,
             None,
         )
@@ -1272,8 +1280,7 @@ impl ReplayRead {
     pub(crate) fn observe(
         &self,
         connection: &Outbound,
-        sid: &SessionId,
-        updates: Vec<SessionUpdate>,
+        stored: Vec<Line>,
         loaded_through: Option<u64>,
         observer: Observer,
     ) -> Result<(), AcpError> {
@@ -1281,19 +1288,21 @@ impl ReplayRead {
             .attach_since(
                 Some(self.releases),
                 connection,
-                sid,
-                updates,
+                stored,
                 loaded_through,
                 Some(observer),
             )
             .map(drop)
     }
 
-    pub(crate) fn read(
+    /// What `read` finds in storage, and the last run storage held for it. A
+    /// read a save raced is read again, and the last attempt keeps the next
+    /// save from starting until it is done.
+    pub(crate) fn read<T>(
         &self,
-        mut read: impl FnMut() -> Result<Vec<SessionUpdate>, AcpError>,
-    ) -> Result<(Vec<SessionUpdate>, Option<u64>), AcpError> {
-        for _ in 0..REPLAY_READ_ATTEMPTS {
+        mut read: impl FnMut() -> Result<T, AcpError>,
+    ) -> Result<(T, Option<u64>), AcpError> {
+        for _ in 1..REPLAY_READ_ATTEMPTS {
             let before = self.saved.as_ref().map(SavedRun::snapshot);
             let updates = read()?;
             let after = self.saved.as_ref().map(SavedRun::snapshot);
@@ -1301,7 +1310,9 @@ impl ReplayRead {
                 return Ok((updates, after.and_then(|(_, run)| run)));
             }
         }
-        Err(still_replaying())
+        let held = self.saved.as_ref().map(SavedRun::hold);
+        let updates = read()?;
+        Ok((updates, held.and_then(|run| *run)))
     }
 }
 
@@ -1814,7 +1825,7 @@ impl Outbound {
     ) -> Result<Vec<i64>, AcpError> {
         let reading = self.begin_replay();
         let (updates, through) = reading.read(replay)?;
-        self.attach_snapshot(connection, sid, updates, through)
+        self.attach_since(None, connection, replay_lines(sid, updates), through, None)
     }
 
     #[cfg(test)]
@@ -1825,7 +1836,13 @@ impl Outbound {
         updates: Vec<SessionUpdate>,
         loaded_through: Option<u64>,
     ) -> Result<Vec<i64>, AcpError> {
-        self.attach_since(None, connection, sid, updates, loaded_through, None)
+        self.attach_since(
+            None,
+            connection,
+            replay_lines(sid, updates),
+            loaded_through,
+            None,
+        )
     }
 
     /// Attaches `connection`: the stored conversation and the
@@ -1844,8 +1861,7 @@ impl Outbound {
         &self,
         releases: Option<u64>,
         connection: &Outbound,
-        sid: &SessionId,
-        updates: Vec<SessionUpdate>,
+        stored: Vec<Line>,
         loaded_through: Option<u64>,
         observer: Option<Observer>,
     ) -> Result<Vec<i64>, AcpError> {
@@ -1868,7 +1884,6 @@ impl Outbound {
         {
             return Err(replay_changed());
         }
-        let stored = replay_lines(sid, updates);
         let scope = observer.as_ref().and_then(Observer::commission);
         let missed = |view| {
             audience
@@ -3443,7 +3458,7 @@ fn line_commission(line: &str) -> Option<String> {
 /// The lines of a replay: each update, then the events it carried, the
 /// decisions it hosts, the notices that follow it and, after the last of a
 /// turn, the turn's totals, as the events a structured client reads them from.
-fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
+pub(crate) fn replay_lines(sid: &SessionId, updates: Vec<SessionUpdate>) -> Vec<Line> {
     updates
         .into_iter()
         .flat_map(|mut update| {
@@ -4010,7 +4025,7 @@ mod tests {
         }
         let reading = early.unwrap_or_else(|| session.begin_replay());
         let (id, late, frames) = connection(&AskCaps::default());
-        let attached = reading.attach(&late, &sid(), vec![chunk(STORED)], None);
+        let attached = reading.attach(&late, replay_lines(&sid(), vec![chunk(STORED)]), None);
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
 
         let attaches = released && !before;
@@ -4275,6 +4290,36 @@ mod tests {
         assert_eq!(texts(&frames), [STORED]);
     }
 
+    /// Saves racing every read but the last cannot refuse the load: the last
+    /// read holds the next save off until it is done.
+    #[test]
+    fn saves_racing_every_read_leave_the_last_holding_the_next_off() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let reading = session.begin_replay();
+        let mut reads = 0;
+        let (held, through) = reading
+            .read(|| {
+                reads += 1;
+                if reads < REPLAY_READ_ATTEMPTS {
+                    saved.begin().stored(RUN + reads as u64);
+                    Ok(false)
+                } else {
+                    Ok(saved.try_saved().is_none())
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            (reads, held, through),
+            (
+                REPLAY_READ_ATTEMPTS,
+                true,
+                Some(RUN + REPLAY_READ_ATTEMPTS as u64 - 1)
+            )
+        );
+    }
+
     /// A run whose save is queued but not yet acknowledged may already be in
     /// what a read sees, so the read waits for the fence to settle.
     #[test]
@@ -4430,7 +4475,7 @@ mod tests {
             store();
         }
         reading
-            .attach(&loader, &sid(), vec![replay], through)
+            .attach(&loader, replay_lines(&sid(), vec![replay]), through)
             .unwrap();
         drop(reading);
         if sent == UsageSent::AfterTheLoad {
@@ -6482,7 +6527,7 @@ mod tests {
         let (id, connection, frames) = connection(&AskCaps::default());
         session
             .begin_replay()
-            .observe(&connection, &sid(), Vec::new(), None, observer)
+            .observe(&connection, Vec::new(), None, observer)
             .unwrap();
         (id, frames)
     }
@@ -6768,7 +6813,7 @@ mod tests {
         session.run_update(&sid(), Some(RUN), running_output(LIVE), None, None);
         let held = shown_output(&frames);
 
-        reading.attach(&opener, &sid(), Vec::new(), None).unwrap();
+        reading.attach(&opener, Vec::new(), None).unwrap();
         drop(reading);
 
         assert_eq!(
@@ -6905,7 +6950,7 @@ mod tests {
         watching.structured(true);
         session
             .begin_replay()
-            .observe(&watching, &sid(), Vec::new(), None, observer())
+            .observe(&watching, Vec::new(), None, observer())
             .unwrap();
         session.commission_span(&sid(), &span(commission, SpanKind::Claim));
         watched.drain().for_each(drop);
@@ -6915,7 +6960,7 @@ mod tests {
         late.structured(true);
         session
             .begin_replay()
-            .observe(&late, &sid(), Vec::new(), None, observer())
+            .observe(&late, Vec::new(), None, observer())
             .unwrap();
 
         (told_tails(&watched), told_tails(&joined))
@@ -6970,7 +7015,7 @@ mod tests {
 
         tell_call(&session, NEXT);
         let held = told_tails(&frames);
-        reading.attach(&opener, &sid(), Vec::new(), None).unwrap();
+        reading.attach(&opener, Vec::new(), None).unwrap();
         drop(reading);
 
         assert_eq!(

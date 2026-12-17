@@ -33,9 +33,9 @@ use super::{
     McpStart, OwedRuntimes, PERSIST_FAILED, PendingHooks, PlanHandoff, PreparedInteractive,
     RECOVERED_WAKES, RESTORE_FAILED, RestartSelection, RevertAction, RewindError, RunEndHold,
     RunStarts, SESSION_DATABASE_UNAVAILABLE, SavedRun, Saving, SdkHooks, Selected, SelectionNews,
-    SessionChoices, SessionShares, SessionStore, SessionSwaps, SwapLedger, SwapsEnded,
-    TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest, announce_goal,
-    announce_host, automatic_input, cancel_on_stop, cancel_session_run,
+    SessionChoices, SessionShares, SessionStore, SessionSwaps, StoredTaskHistories, SwapLedger,
+    SwapsEnded, TaskConversations, TaskRestarter, TransitionRequest, WorkStop, WorkTest,
+    announce_goal, announce_host, automatic_input, cancel_on_stop, cancel_session_run,
     count_autopilot_continuation, goal_kickoff_input, implement_message, let_flushes_go,
     lock_selected, mail_unsettles, messaging_eligible, owe_save, peer_name,
     prepare_background_transition, publish_stored_permissions, record_aside_spend, record_plan,
@@ -353,7 +353,7 @@ pub(super) async fn spawn_prepared_session(
     let mut restored = match &background {
         Some(background) => {
             background
-                .take_restored_recovering(&items, &store.subagent_history.snapshot())
+                .take_restored_recovering(&items, |task_ids| store.recovery_histories(task_ids))
                 .await
         }
         None => RestoredWork::default(),
@@ -408,7 +408,7 @@ pub(super) async fn spawn_prepared_session(
 
     let session_lease = Arc::clone(&params.session_lease);
     let subagent_history = store.subagent_history.clone();
-    let call_ids = SessionCallIds::stored(&store.session);
+    let call_ids = SessionCallIds::stored(&store.session, &store.dir, &store.projected_call_ids);
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
     let host_goal_deferral = Arc::clone(&goal_deferral);
@@ -600,6 +600,7 @@ pub(super) async fn spawn_prepared_session(
     let host_submission_refusal = params.tab.submission_refusal.clone();
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
+    subagent_history.bind_source(Arc::new(StoredTaskHistories(Arc::downgrade(&store))));
     let context = ContextStore::new();
 
     let active_prompt_profile_name: Arc<str> = Arc::from(
@@ -4837,7 +4838,7 @@ mod tests {
         store.save().unwrap();
         drop(store);
 
-        let mut reopened = store_in(&tmp);
+        let reopened = store_in(&tmp);
         let selected = if continued { CONTINUATION } else { LAUNCH };
         let version = if batch {
             format!("{selected}-child")
@@ -4853,8 +4854,11 @@ mod tests {
         let mut ctx = stub_ctx_with(&mode, None, Some(NEXT));
         ctx.subagent_history = reopened.subagent_history.clone();
         ctx.provider = provider.provider.clone();
-        let tasks =
-            smol::block_on(BackgroundTasks::spawn(reopened.dir.clone(), session_id())).unwrap();
+        let dir = reopened.dir.clone();
+        let running = Arc::new(Mutex::new(Some(reopened)));
+        ctx.subagent_history
+            .bind_source(Arc::new(StoredTaskHistories(Arc::downgrade(&running))));
+        let tasks = smol::block_on(BackgroundTasks::spawn(dir, session_id())).unwrap();
         let result = smol::block_on(tasks.execute(
             &ctx,
             TaskRequest {
@@ -4870,6 +4874,7 @@ mod tests {
             false,
         ));
         smol::block_on(tasks.shutdown()).unwrap();
+        let mut reopened = running.lock_blocking().take().unwrap();
         if !loaded && !durable {
             assert!(
                 matches!(result, Err(error) if error == format!("{MISSING}: {TASK} at {version}"))
@@ -4924,7 +4929,8 @@ mod tests {
             .unwrap();
         drop(reopened);
 
-        let reopened = store_in(&tmp);
+        let mut reopened = store_in(&tmp);
+        reopened.load_task_history(TASK).unwrap();
         let lease = reopened
             .subagent_history
             .continue_task_with(TASK, Default::default())
@@ -11174,6 +11180,155 @@ mod tests {
                 unknown,
                 AsideAdmission::Refused(AsideRefusal::NoConversation)
             ));
+        });
+    }
+
+    const ONE_TASK_READ: &str = "a side question must read in its own task's conversation alone";
+    const UNREAD_TASK: &str = "survey-task";
+    const OTHER_UNREAD_TASK: &str = "other-task";
+    const UNREAD_TASK_PROMPT: &str = "survey the parser";
+    const UNREAD_TASK_DONE: &str = "surveyed";
+    const CALLED_OFF_STARTED: &str =
+        "a side question called off while it read its conversation must not start";
+    const LATER_RUN_STOPPED: &str =
+        "a side question called off while it read its conversation must leave the later run";
+
+    /// Stores a session whose conversation launched `UNREAD_TASK` and `OTHER_UNREAD_TASK`,
+    /// which it opens without their conversations.
+    fn store_unread_tasks(session: &TestSession) {
+        let mut stored = StoredSession::new(MODEL_SPEC, &session.project.to_string_lossy());
+        stored.id = session_id();
+        let mut messages = vec![Message::user(PROMPT.into())];
+        for task_id in [UNREAD_TASK, OTHER_UNREAD_TASK] {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    task_id,
+                    TASK_TOOL_NAME,
+                    serde_json::json!({}),
+                )],
+                ..Default::default()
+            });
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: task_id.into(),
+                    content: UNREAD_TASK_DONE.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            });
+            stored.set_subagent_history(
+                task_id.into(),
+                History::new(vec![Message::user(UNREAD_TASK_PROMPT.into())]).into_items(),
+                Some(crate::SubagentTaskSpec::default()),
+            );
+        }
+        for item in History::new(messages).into_items() {
+            stored.push_message(item);
+        }
+        stored.save(&session.state_dir).unwrap();
+    }
+
+    /// Asks a side question on `task_id` whose admission arrives on the receiver returned.
+    fn ask_aside_later(
+        handle: &InteractiveHandle,
+        task_id: &str,
+    ) -> flume::Receiver<Result<AsideAdmission, ControlError>> {
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id: Some(task_id.into()),
+                    prompt: AsidePrompt::Question(ASIDE_QUESTION.into()),
+                    controller: None,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        response
+    }
+
+    /// A side question on a task the session opened without its conversation reads that
+    /// conversation in, and no other task's.
+    #[test]
+    fn a_side_question_on_an_unread_task_reads_in_its_conversation_alone() {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.resume_stored = true;
+            store_unread_tasks(&session);
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+
+            let response = ask_aside_later(&handle, UNREAD_TASK);
+            let admission = within(NO_CONTROL_REPLY, response.recv_async()).await;
+            let (run_id, _completion) = aside_started(admission.unwrap().unwrap());
+            let task = aside_event(&handle.event_rx, run_id, aside_ended).await;
+            let asked = last_request(&session);
+            let unread = {
+                let store = handle.store.upgrade().unwrap();
+                let store = store.lock().await;
+                let session = &store.as_ref().unwrap().session;
+                [UNREAD_TASK, OTHER_UNREAD_TASK].map(|task_id| session.is_deferred_stream(task_id))
+            };
+            shutdown_interactive(handle).await;
+
+            assert_eq!(task.task_id.as_deref(), Some(UNREAD_TASK));
+            assert!(mentions(&asked, UNREAD_TASK_PROMPT) > 0);
+            assert_eq!(unread, [false, true], "{ONE_TASK_READ}");
+        });
+    }
+
+    /// A side question still reading in its task's conversation when another question starts,
+    /// or its thread is forgotten, never starts: it would stop what came after it.
+    #[test_case(true ; "a_later_question_started")]
+    #[test_case(false ; "its_thread_forgotten")]
+    fn a_side_question_called_off_while_it_reads_its_conversation_starts_nothing(
+        later_question: bool,
+    ) {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            session.resume_stored = true;
+            store_unread_tasks(&session);
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (_unanswered, held_responses) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(held_responses);
+            let store = handle.store.upgrade().unwrap();
+
+            let reading = store.lock().await;
+            let response = ask_aside_later(&handle, UNREAD_TASK);
+            let later = if later_question {
+                let admission = ask_aside(
+                    &handle,
+                    None,
+                    AsidePrompt::Question(ASIDE_FOLLOW_UP.into()),
+                    None,
+                );
+                Some(aside_started(admission))
+            } else {
+                forget_aside(&handle, Some(UNREAD_TASK), false);
+                None
+            };
+            drop(reading);
+            let admission = within(NO_CONTROL_REPLY, response.recv_async()).await;
+            let later_live = later.map(|(run_id, _completion)| stop_aside(&handle, run_id));
+            drop(store);
+            shutdown_interactive(handle).await;
+
+            assert!(
+                matches!(admission.unwrap().unwrap(), AsideAdmission::Busy),
+                "{CALLED_OFF_STARTED}"
+            );
+            assert_eq!(
+                later_live,
+                later_question.then_some(true),
+                "{LATER_RUN_STOPPED}"
+            );
         });
     }
 

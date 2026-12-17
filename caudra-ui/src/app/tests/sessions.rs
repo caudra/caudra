@@ -2336,6 +2336,7 @@ fn typed_task_outputs_select_launch_versions_for_restore_and_fork(batch: bool) {
     app.reset_ui_chrome();
     app.restore_display();
     app.focus_task(TASK).unwrap();
+    rendered(&mut app);
     assert_eq!(
         app.chats[app.active_chat].message_at(0).unwrap().text,
         NEXT_TEXT

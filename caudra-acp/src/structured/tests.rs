@@ -919,6 +919,7 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
                 spans: &[],
                 archived: 0,
             },
+            crate::translate::Media::Inline,
         );
         let (outbound, frames) = Outbound::channel();
         outbound.structured(true);

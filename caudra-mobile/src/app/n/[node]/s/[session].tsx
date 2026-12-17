@@ -7,6 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context"
 
 import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { FIND } from "@/chat/navigation"
+import { useEarlierHistory } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
 import { SESSION_CONTROLS } from "@/controls/model"
@@ -66,6 +67,7 @@ function Conversation({
   const writable = useApp((state) => sessionWritable(state, session.id))
   const ready = writable && session.readiness === READY
   const running = session.turn !== null
+  const earlier = useEarlierHistory(session)
   const insets = useSafeAreaInsets()
   const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
@@ -83,7 +85,8 @@ function Conversation({
           <View className="flex-1 bg-background" style={{ paddingBottom: insets.bottom }}>
             <AttentionSeat sessionId={session.id} asks={session.asks} writable={writable}>
               <RowServices rootSessionId={session.id} sessionId={session.id}>
-                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers reveal={reveal.site} onRevealed={reveal.revealed} />
+                <MessageList key={session.id} sessionId={session.id} running={running} closeFind={closeFind} footers reveal={reveal.site} onRevealed={reveal.revealed}
+                  onStartReached={earlier?.failed ? undefined : earlier?.read} loadingEarlier={earlier?.reading} retryEarlier={earlier?.failed ? earlier.read : undefined} />
               </RowServices>
               <ActivityLine session={session} />
             </AttentionSeat>

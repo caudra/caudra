@@ -2,11 +2,23 @@ use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use async_lock::OnceCell;
 use caudra_providers::{ContentBlock, HistoryItemKind, ProviderEvent, StreamResponse};
-use caudra_storage::id::CallId;
+use caudra_storage::StateDir;
+use caudra_storage::id::{CallId, SessionId};
+use caudra_storage::sessions::{SessionDatabase, SessionError, StreamFacts};
+use flume::Receiver;
+use serde::Deserialize;
 use tracing::warn;
 
+use crate::session_fork::{StreamEdges, UnreadEdges};
 use crate::stored_session::StoredSession;
+
+/// The `type` tags of the history items that carry a call id.
+const CALL_ITEM_TYPES: [&str; 2] = ["tool_call", "tool_result"];
+const SCAN_FAILED: &str = "could not read the call ids of the subagent histories the session left unread; minting fresh ones";
+
+type Scan = Receiver<Result<HashSet<String>, SessionError>>;
 
 /// Every call id a session tree went by: its main agent's, its subagents' and
 /// its background tasks'. One map stores all their outputs, so a child must
@@ -14,16 +26,69 @@ use crate::stored_session::StoredSession;
 /// provider numbers its calls alone, as some local OpenAI-compatible servers
 /// do (`call_0` for every conversation's first call). Shared like the path
 /// locks.
-#[derive(Default)]
-pub struct SessionCallIds(Mutex<HashSet<String>>);
+pub struct SessionCallIds {
+    ids: Mutex<HashSet<String>>,
+    /// The read of the calls in the subagent histories the session's load
+    /// left unread, until [`Self::scanned`] takes it in.
+    scan: Mutex<Option<Scan>>,
+    /// Set once `ids` holds every id the record went by, or the read of them
+    /// failed: whether a provider's id may be kept.
+    complete: OnceCell<bool>,
+}
+
+impl Default for SessionCallIds {
+    fn default() -> Self {
+        Self {
+            ids: Mutex::default(),
+            scan: Mutex::default(),
+            complete: OnceCell::from(true),
+        }
+    }
+}
+
+/// The call ids of the unread subagent streams a load projected or found
+/// stored facts of, so no scan reads those streams again.
+#[derive(Debug, Default)]
+pub(crate) struct ProjectedCallIds {
+    streams: HashSet<String>,
+    ids: HashSet<String>,
+}
+
+impl ProjectedCallIds {
+    pub(crate) fn of(unread: &UnreadEdges, facts: &HashMap<String, StreamFacts>) -> Self {
+        Self {
+            streams: unread.keys().chain(facts.keys()).cloned().collect(),
+            ids: unread
+                .values()
+                .flat_map(StreamEdges::call_ids)
+                .chain(facts.values().flat_map(StreamFacts::call_ids))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+/// The part of a stored history item that names a call.
+#[derive(Deserialize)]
+struct CallRef {
+    #[serde(rename = "type")]
+    kind: String,
+    call_id: Option<String>,
+}
 
 impl SessionCallIds {
     /// The ids `session`'s record went by: every stored output's, those this
     /// build cannot read among them, every call and result its conversations
     /// hold, every subagent history's, the calls each subagent ran under, the
     /// subagents whose unsent messages it keeps, and every call that ran
-    /// without a change record.
-    pub(crate) fn stored(session: &StoredSession) -> Arc<Self> {
+    /// without a change record. The calls of the subagent histories the
+    /// session holds unread come from `projected`, or are read from the
+    /// record in `dir` meanwhile when its load projected none.
+    pub(crate) fn stored(
+        session: &StoredSession,
+        dir: &StateDir,
+        projected: &ProjectedCallIds,
+    ) -> Arc<Self> {
         let histories = session.subagent_messages();
         let calls = session
             .messages()
@@ -41,20 +106,74 @@ impl SessionCallIds {
         });
         let unrecorded = session.meta.unrecorded.iter().map(|gap| &gap.call_id);
         let ids = session
-            .tool_outputs()
-            .keys()
+            .tool_output_ids()
             .chain(session.unreadable_tool_outputs())
             .chain(session.meta.unsent_subagent_messages.keys())
-            .chain(histories.keys())
+            .chain(session.subagent_stream_ids())
             .chain(subagents)
             .chain(unrecorded)
             .chain(calls)
+            .chain(&projected.ids)
             .cloned()
             .collect();
-        Arc::new(Self(Mutex::new(ids)))
+        let unread: Vec<String> = session
+            .deferred_streams()
+            .filter(|stream| !projected.streams.contains(*stream))
+            .cloned()
+            .collect();
+        if unread.is_empty() {
+            return Arc::new(Self {
+                ids: Mutex::new(ids),
+                ..Self::default()
+            });
+        }
+        let (sender, receiver) = flume::bounded(1);
+        let (dir, id) = (dir.clone(), session.id);
+        smol::unblock(move || {
+            let _ = sender.send(unread_call_ids(&dir, id, &unread));
+        })
+        .detach();
+        Arc::new(Self {
+            ids: Mutex::new(ids),
+            scan: Mutex::new(Some(receiver)),
+            complete: OnceCell::new(),
+        })
     }
 
-    /// A fresh id, which the session goes by from then on.
+    /// Waits until the session holds the ids of the subagent histories its
+    /// load left unread. A provider's id claimed before keeps none of its own.
+    pub(crate) async fn scanned(&self) {
+        self.complete
+            .get_or_init(|| async {
+                let scan = self
+                    .scan
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                let Some(scan) = scan else {
+                    return true;
+                };
+                let scanned = scan
+                    .recv_async()
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|scanned| scanned.map_err(|error| error.to_string()));
+                match scanned {
+                    Ok(scanned) => {
+                        self.ids().extend(scanned);
+                        true
+                    }
+                    Err(error) => {
+                        warn!(error, "{SCAN_FAILED}");
+                        false
+                    }
+                }
+            })
+            .await;
+    }
+
+    /// A fresh id, which the session goes by from then on. Minted ids grow
+    /// with time, so one can never be an id the unread histories went by.
     pub fn fresh(&self) -> String {
         mint(&mut self.ids())
     }
@@ -71,8 +190,9 @@ impl SessionCallIds {
     /// `raw` unless it is empty or the session went by it already, else a
     /// fresh id. The session goes by the answer from then on.
     fn claim(&self, raw: &str) -> String {
+        let complete = self.complete.get().copied().unwrap_or_default();
         let mut ids = self.ids();
-        if !raw.is_empty() && !ids.contains(raw) {
+        if complete && !raw.is_empty() && !ids.contains(raw) {
             ids.insert(raw.to_owned());
             return raw.to_owned();
         }
@@ -82,13 +202,32 @@ impl SessionCallIds {
     }
 
     fn ids(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.ids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     pub(crate) fn held(&self) -> HashSet<String> {
         self.ids().clone()
     }
+}
+
+/// The ids of the calls and results in the stored histories of `streams`,
+/// read one stream at a time from one read of the record.
+fn unread_call_ids(
+    dir: &StateDir,
+    session: SessionId,
+    streams: &[String],
+) -> Result<HashSet<String>, SessionError> {
+    let mut ids = HashSet::new();
+    SessionDatabase::open(dir)?.each_subagent_history::<CallRef>(session, streams, |items| {
+        ids.extend(
+            items
+                .into_iter()
+                .filter(|item| CALL_ITEM_TYPES.contains(&item.kind.as_str()))
+                .filter_map(|item| item.call_id),
+        );
+    })?;
+    Ok(ids)
 }
 
 /// A generated id none of `ids` holds, which `ids` holds from then on.
@@ -205,12 +344,15 @@ mod tests {
     use caudra_providers::{InvalidToolInput, Message, Role};
     use caudra_storage::id::ItemId;
     use caudra_storage::sessions::{
-        StoredQueuedDraft, StoredSubagent, StoredSubagentOutcome, UnrecordedCall,
+        Projected, ProjectedRows, SessionRows, StoredQueuedDraft, StoredSubagent,
+        StoredSubagentOutcome, UnrecordedCall,
     };
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::{History, ToolOutput};
 
     const EARLIER: &str = "call_0";
@@ -222,6 +364,17 @@ mod tests {
     const TASK: &str = "tsk_earlier";
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const CWD: &str = "/work/project";
+    const PROJECTED_RESCANNED: &str =
+        "a history whose calls the load projected or found stored facts of must not be read again";
+
+    /// How a load came by the calls of the unread history: from facts stored
+    /// beside it, by projecting it, or not at all.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Opened {
+        Filled,
+        Projected,
+        Unfilled,
+    }
 
     fn start(id: &str) -> ProviderEvent {
         ProviderEvent::ToolUseStart {
@@ -236,6 +389,12 @@ mod tests {
             id: id.into(),
             delta: "{}".into(),
         }
+    }
+
+    fn state_dir() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(temp.path().to_path_buf());
+        (temp, dir)
     }
 
     fn event_id(event: &ProviderEvent) -> &str {
@@ -426,9 +585,87 @@ mod tests {
     #[test_case(Record::UnsentSubagentMessage ; "a_subagent_with_an_unsent_message")]
     #[cfg_attr(debug_assertions, test_case(Record::UnreadableOutput ; "a_stored_output_this_build_cannot_read"))]
     fn an_id_the_stored_session_went_by_is_replaced(record: Record) {
-        let session = SessionCallIds::stored(&recorded(record));
+        let (_temp, dir) = state_dir();
+        let session = SessionCallIds::stored(&recorded(record), &dir, &ProjectedCallIds::default());
         let (_, response) = stream(&mut CallIds::new([], &session), &[EARLIER]);
         assert_ne!(call_ids(&response), [EARLIER]);
+    }
+
+    /// A record whose subagent history `TASK` holds the unanswered call
+    /// `EARLIER`, opened without reading that history in, and the calls its
+    /// load came by of that history as `opened` says.
+    fn opened_with_an_unread_history(
+        dir: &StateDir,
+        opened: Opened,
+    ) -> (StoredSession, ProjectedCallIds) {
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let unanswered = History::new(vec![response(&[EARLIER]).message]).into_items();
+        session.set_subagent_history(TASK.into(), unanswered, None);
+        session.save(dir).unwrap();
+        #[cfg(debug_assertions)]
+        if opened != Opened::Filled {
+            SessionDatabase::open(dir)
+                .unwrap()
+                .forget_projections(session.id)
+                .unwrap();
+        }
+        let Projected {
+            session: loaded,
+            projections,
+            facts,
+            ..
+        } = open_stored_session_selective_with_cursor(session.id, dir, |_, unread| ProjectedRows {
+            rows: SessionRows::default(),
+            projected: if opened == Opened::Projected && unread.is_empty() {
+                vec![TASK.into()]
+            } else {
+                Vec::new()
+            },
+        })
+        .unwrap();
+        assert!(loaded.is_deferred_stream(TASK));
+        (loaded, ProjectedCallIds::of(&projections, &facts))
+    }
+
+    /// A projected history's calls come with the load, so nothing reads that
+    /// history again.
+    #[cfg_attr(debug_assertions, test_case(EARLIER, false, Opened::Unfilled ; "an_id_an_unread_history_went_by"))]
+    #[cfg_attr(debug_assertions, test_case(FRESH, true, Opened::Unfilled ; "an_id_no_history_went_by"))]
+    #[test_case(EARLIER, false, Opened::Projected ; "an_id_a_projected_history_went_by")]
+    #[test_case(FRESH, true, Opened::Projected ; "an_id_no_projected_history_went_by")]
+    #[test_case(EARLIER, false, Opened::Filled ; "an_id_a_history_with_stored_facts_went_by")]
+    #[test_case(FRESH, true, Opened::Filled ; "an_id_no_history_with_stored_facts_went_by")]
+    fn a_provider_id_is_kept_only_when_no_unread_history_went_by_it(
+        raw: &str,
+        kept: bool,
+        opened: Opened,
+    ) {
+        let (_temp, dir) = state_dir();
+        let (loaded, projected_ids) = opened_with_an_unread_history(&dir, opened);
+        let ids = SessionCallIds::stored(&loaded, &dir, &projected_ids);
+        let scans = ids.scan.lock().unwrap().is_some();
+
+        smol::block_on(ids.scanned());
+        let (_, response) = stream(&mut CallIds::new([], &ids), &[raw]);
+
+        assert_eq!(call_ids(&response) == [raw], kept);
+        assert_eq!(scans, opened == Opened::Unfilled, "{PROJECTED_RESCANNED}");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn every_provider_id_is_replaced_when_an_unread_history_is_gone() {
+        let (_temp, dir) = state_dir();
+        let (loaded, projected) = opened_with_an_unread_history(&dir, Opened::Unfilled);
+        let mut stored = crate::load_stored_session(loaded.id, &dir).unwrap();
+        stored.set_subagent_history(TASK.into(), Vec::new(), None);
+        stored.save(&dir).unwrap();
+        let ids = SessionCallIds::stored(&loaded, &dir, &projected);
+
+        smol::block_on(ids.scanned());
+        let (_, response) = stream(&mut CallIds::new([], &ids), &[FRESH]);
+
+        assert_ne!(call_ids(&response), [FRESH]);
     }
 
     #[test]

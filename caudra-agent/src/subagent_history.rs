@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::ToolOutput;
 use crate::tools::native::batch::child_tool_use_id;
-use caudra_providers::{HistoryItem, HistoryItemKind, Message};
+use caudra_providers::{HistoryItem, HistoryItemKind, HistoryProjectionError, Message};
 use caudra_storage::DescriptiveIdCandidates;
 use caudra_storage::id::TaskId;
+use caudra_storage::sessions::SessionError;
 pub use caudra_storage::sessions::{
     StoredMode as SubagentTaskMode, StoredSubagentTaskSpec as SubagentTaskSpec,
 };
 use caudra_storage::thinking::StoredThinking;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const TASK_ID_EXHAUSTED: &str = "task identity allocation exhausted after 4096 candidates; use a different description or start a new session";
@@ -68,6 +71,59 @@ pub enum SubagentHistoryError {
     GenericSessionRequired { task_id: String },
     #[error("subagent task `{task_id}` saved no settings to change; continue it once first")]
     NoSpec { task_id: String },
+    #[error("subagent task `{task_id}`'s stored history is not read in yet")]
+    Unloaded { task_id: String },
+}
+
+/// Why a task's stored history could not be read in.
+#[derive(Debug, Error)]
+pub enum TaskHistoryError {
+    #[error("the session that stores subagent task `{task_id}` is closed")]
+    Closed { task_id: String },
+    #[error("subagent task `{task_id}`'s selected history `{stream}` is not stored")]
+    Missing { task_id: String, stream: String },
+    #[error("subagent task `{task_id}`'s stored history changed since the session read it")]
+    Stale { task_id: String },
+    #[error("could not read subagent task `{task_id}`'s stored history: {error}")]
+    Storage {
+        task_id: String,
+        error: Box<SessionError>,
+    },
+    #[error("subagent task `{task_id}`'s stored history is invalid: {error}")]
+    Invalid {
+        task_id: String,
+        error: Box<HistoryProjectionError>,
+    },
+}
+
+/// Where a session reads in the histories of the tasks it opened without them.
+pub(crate) trait TaskHistorySource: Debug + Send + Sync {
+    /// Reads in `task_id`'s selected history and installs it, unless the task
+    /// moved on meanwhile. Blocks.
+    fn load(&self, task_id: &str) -> Result<(), TaskHistoryError>;
+}
+
+/// A task the session stores whose history stays unread until a continuation
+/// needs it: its spec and the version its conversation selected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeferredTask {
+    pub(crate) spec: Option<SubagentTaskSpec>,
+    pub(crate) version_id: Option<String>,
+}
+
+impl DeferredTask {
+    pub fn spec(&self) -> Option<&SubagentTaskSpec> {
+        self.spec.as_ref()
+    }
+
+    pub fn version_id(&self) -> Option<&str> {
+        self.version_id.as_deref()
+    }
+
+    /// The stream `task_id`'s selected history is stored in.
+    pub(crate) fn stream<'a>(&'a self, task_id: &'a str) -> &'a str {
+        self.version_id().unwrap_or(task_id)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -179,10 +235,47 @@ impl SubagentHistoryRecord {
 pub struct SubagentHistorySnapshot {
     revision: u64,
     records: Arc<HashMap<String, Arc<SubagentHistoryRecord>>>,
+    deferred: Arc<HashMap<String, DeferredTask>>,
     legacy_histories: OnceLock<HashMap<String, Arc<Vec<Message>>>>,
 }
 
 impl SubagentHistorySnapshot {
+    /// The tasks whose histories are not read in, which [`Self::records`]
+    /// leaves out.
+    pub fn deferred(&self) -> &HashMap<String, DeferredTask> {
+        &self.deferred
+    }
+
+    /// Every task's spec, read in or not.
+    pub fn task_specs(&self) -> impl Iterator<Item = (&String, &SubagentTaskSpec)> {
+        let records = self
+            .records
+            .iter()
+            .filter_map(|(task_id, record)| Some((task_id, record.spec()?)));
+        let deferred = self
+            .deferred
+            .iter()
+            .filter_map(|(task_id, task)| Some((task_id, task.spec()?)));
+        records.chain(deferred)
+    }
+
+    /// `task_id`'s spec, read in or not.
+    pub fn task_spec(&self, task_id: &str) -> Option<&SubagentTaskSpec> {
+        match self.records.get(task_id) {
+            Some(record) => record.spec(),
+            None => self.deferred.get(task_id)?.spec(),
+        }
+    }
+
+    /// Takes in `record` as `task_id`'s, as read in after this snapshot.
+    pub(crate) fn adopt(&mut self, task_id: String, record: Arc<SubagentHistoryRecord>) {
+        if self.deferred.contains_key(&task_id) {
+            Arc::make_mut(&mut self.deferred).remove(&task_id);
+        }
+        Arc::make_mut(&mut self.records).insert(task_id, record);
+        self.legacy_histories = OnceLock::new();
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -204,10 +297,12 @@ impl SubagentHistorySnapshot {
     pub(crate) fn read(
         revision: u64,
         records: HashMap<String, Arc<SubagentHistoryRecord>>,
+        deferred: HashMap<String, DeferredTask>,
     ) -> Self {
         Self {
             revision,
             records: Arc::new(records),
+            deferred: Arc::new(deferred),
             legacy_histories: OnceLock::new(),
         }
     }
@@ -217,8 +312,48 @@ impl SubagentHistorySnapshot {
 struct State {
     revision: u64,
     records: Arc<HashMap<String, Arc<SubagentHistoryRecord>>>,
+    /// Tasks whose histories stay unread until [`SubagentHistoryStore::ensure`]
+    /// reads them in through `source`. Disjoint from `records`.
+    deferred: Arc<HashMap<String, DeferredTask>>,
+    source: Option<Arc<dyn TaskHistorySource>>,
     active: HashSet<String>,
     selected_versions: HashMap<String, String>,
+}
+
+impl State {
+    fn occupied(&self, task_id: &str) -> bool {
+        self.records.contains_key(task_id)
+            || self.deferred.contains_key(task_id)
+            || self.selected_versions.contains_key(task_id)
+    }
+
+    /// The record a continuation of `task_id` resumes.
+    fn continued(&self, task_id: &str) -> Result<Arc<SubagentHistoryRecord>, SubagentHistoryError> {
+        if self.active.contains(task_id) {
+            return Err(SubagentHistoryError::AlreadyActive {
+                task_id: task_id.to_owned(),
+            });
+        }
+        if let Some(record) = self.records.get(task_id) {
+            return Ok(Arc::clone(record));
+        }
+        let task_id = task_id.to_owned();
+        Err(if self.deferred.contains_key(&task_id) {
+            SubagentHistoryError::Unloaded { task_id }
+        } else {
+            SubagentHistoryError::Unknown { task_id }
+        })
+    }
+
+    /// Makes `record` `task_id`'s, which no longer waits to be read in.
+    fn replace(&mut self, task_id: String, record: SubagentHistoryRecord) {
+        if self.deferred.contains_key(&task_id) {
+            Arc::make_mut(&mut self.deferred).remove(&task_id);
+        }
+        self.selected_versions.remove(&task_id);
+        Arc::make_mut(&mut self.records).insert(task_id, Arc::new(record));
+        self.revision += 1;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,10 +373,7 @@ impl SubagentHistoryStore {
             .map(TaskId::into_string);
         for task_id in candidates {
             let mut state = self.lock();
-            if state.active.contains(&task_id)
-                || state.records.contains_key(&task_id)
-                || state.selected_versions.contains_key(&task_id)
-            {
+            if state.active.contains(&task_id) || state.occupied(&task_id) {
                 continue;
             }
             state.active.insert(task_id.clone());
@@ -326,7 +458,7 @@ impl SubagentHistoryStore {
         if state.active.contains(&task_id) {
             return Err(SubagentHistoryError::AlreadyActive { task_id });
         }
-        if state.records.contains_key(&task_id) || state.selected_versions.contains_key(&task_id) {
+        if state.occupied(&task_id) {
             return Err(SubagentHistoryError::AlreadyCompleted { task_id });
         }
         state.active.insert(task_id.clone());
@@ -334,24 +466,85 @@ impl SubagentHistoryStore {
         Ok(SubagentHistoryLease::new(self.clone(), task_id, None, spec))
     }
 
+    /// A store of the tasks a session opened without reading their histories
+    /// in, which [`Self::ensure`] reads once a source is bound, and of the
+    /// versions selected for tasks whose stored history is gone.
+    pub(crate) fn deferring(
+        deferred: HashMap<String, DeferredTask>,
+        selected_versions: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                deferred: Arc::new(deferred),
+                selected_versions,
+                ..State::default()
+            })),
+        }
+    }
+
+    /// Reads deferred task histories from `source` from now on.
+    pub(crate) fn bind_source(&self, source: Arc<dyn TaskHistorySource>) {
+        self.lock().source = Some(source);
+    }
+
+    /// `task_id`'s entry while its history waits to be read in.
+    pub(crate) fn deferred(&self, task_id: &str) -> Option<DeferredTask> {
+        self.lock().deferred.get(task_id).cloned()
+    }
+
+    /// Reads in `task_id`'s stored history if the session opened without it,
+    /// so a continuation can take its lease. A task the store does not defer
+    /// needs nothing; one that cannot be read never counts as an empty
+    /// conversation.
+    pub async fn ensure(&self, task_id: &str) -> Result<(), TaskHistoryError> {
+        let source = {
+            let state = self.lock();
+            if !state.deferred.contains_key(task_id) {
+                return Ok(());
+            }
+            state
+                .source
+                .clone()
+                .ok_or_else(|| TaskHistoryError::Closed {
+                    task_id: task_id.to_owned(),
+                })?
+        };
+        let task_id = task_id.to_owned();
+        smol::unblock(move || source.load(&task_id)).await
+    }
+
+    /// Makes `messages`, read from `stream`, the deferred task `task_id`'s
+    /// history, unless it no longer waits on that stream. Answers the record
+    /// installed. Reading in changes nothing a save writes, so the revision
+    /// stays.
+    pub(crate) fn install(
+        &self,
+        task_id: &str,
+        stream: &str,
+        messages: Arc<Vec<Message>>,
+    ) -> Option<Arc<SubagentHistoryRecord>> {
+        let mut state = self.lock();
+        let task = state
+            .deferred
+            .get(task_id)
+            .filter(|task| task.stream(task_id) == stream)?
+            .clone();
+        Arc::make_mut(&mut state.deferred).remove(task_id);
+        let record = Arc::new(SubagentHistoryRecord {
+            messages,
+            spec: task.spec,
+            version_id: task.version_id,
+        });
+        Arc::make_mut(&mut state.records).insert(task_id.to_owned(), Arc::clone(&record));
+        Some(record)
+    }
+
     pub fn continue_task(
         &self,
         task_id: &str,
     ) -> Result<SubagentHistoryLease, SubagentHistoryError> {
         let mut state = self.lock();
-        if state.active.contains(task_id) {
-            return Err(SubagentHistoryError::AlreadyActive {
-                task_id: task_id.to_owned(),
-            });
-        }
-        let record =
-            state
-                .records
-                .get(task_id)
-                .cloned()
-                .ok_or_else(|| SubagentHistoryError::Unknown {
-                    task_id: task_id.to_owned(),
-                })?;
+        let record = state.continued(task_id)?;
         if record.spec().is_some_and(|spec| !spec.is_generic()) {
             return Err(SubagentHistoryError::TaskSpecRequired {
                 task_id: task_id.to_owned(),
@@ -382,19 +575,7 @@ impl SubagentHistoryStore {
         defaults: SubagentTaskSpec,
     ) -> Result<SubagentHistoryLease, SubagentHistoryError> {
         let mut state = self.lock();
-        if state.active.contains(task_id) {
-            return Err(SubagentHistoryError::AlreadyActive {
-                task_id: task_id.to_owned(),
-            });
-        }
-        let record =
-            state
-                .records
-                .get(task_id)
-                .cloned()
-                .ok_or_else(|| SubagentHistoryError::Unknown {
-                    task_id: task_id.to_owned(),
-                })?;
+        let record = state.continued(task_id)?;
         let spec = match record.spec() {
             Some(stored) if stored.is_generic() => {
                 return Err(SubagentHistoryError::GenericSessionRequired {
@@ -419,6 +600,7 @@ impl SubagentHistoryStore {
         SubagentHistorySnapshot {
             revision: state.revision,
             records: Arc::clone(&state.records),
+            deferred: Arc::clone(&state.deferred),
             legacy_histories: OnceLock::new(),
         }
     }
@@ -433,12 +615,18 @@ impl SubagentHistoryStore {
 
     pub(crate) fn selected_version(&self, task_id: &str) -> Option<String> {
         let state = self.lock();
-        state.selected_versions.get(task_id).cloned().or_else(|| {
-            state
-                .records
+        let version = match state.records.get(task_id) {
+            Some(record) => record.version_id(),
+            None => state
+                .deferred
                 .get(task_id)
-                .and_then(|record| record.version_id().map(str::to_owned))
-        })
+                .and_then(DeferredTask::version_id),
+        };
+        state
+            .selected_versions
+            .get(task_id)
+            .cloned()
+            .or_else(|| version.map(str::to_owned))
     }
 
     /// Moves a task that is not running to another model or level, so its
@@ -455,23 +643,33 @@ impl SubagentHistoryStore {
                 task_id: task_id.to_owned(),
             });
         }
-        let Some(record) = state.records.get(task_id) else {
-            return Err(SubagentHistoryError::Unknown {
-                task_id: task_id.to_owned(),
-            });
+        let stored = match state.records.get(task_id) {
+            Some(record) => record.spec(),
+            None => match state.deferred.get(task_id) {
+                Some(task) => task.spec(),
+                None => {
+                    return Err(SubagentHistoryError::Unknown {
+                        task_id: task_id.to_owned(),
+                    });
+                }
+            },
         };
-        let Some(mut spec) = record.spec.clone() else {
+        let Some(mut spec) = stored.cloned() else {
             return Err(SubagentHistoryError::NoSpec {
                 task_id: task_id.to_owned(),
             });
         };
         spec.retarget(model, thinking);
-        let retargeted = SubagentHistoryRecord {
-            spec: Some(spec.clone()),
-            ..SubagentHistoryRecord::clone(record)
-        };
-        Arc::make_mut(&mut state.records).insert(task_id.to_owned(), Arc::new(retargeted));
-        state.revision += 1;
+        if let Some(record) = state.records.get(task_id).cloned() {
+            let retargeted = SubagentHistoryRecord {
+                spec: Some(spec.clone()),
+                ..SubagentHistoryRecord::clone(&record)
+            };
+            state.replace(task_id.to_owned(), retargeted);
+        } else if let Some(task) = Arc::make_mut(&mut state.deferred).get_mut(task_id) {
+            task.spec = Some(spec.clone());
+            state.revision += 1;
+        }
         Ok(spec)
     }
 
@@ -493,9 +691,7 @@ impl SubagentHistoryStore {
         }
         let mut record = SubagentHistoryRecord::new(history, Some(spec));
         record.version_id = Some(version_id);
-        state.selected_versions.remove(&task_id);
-        Arc::make_mut(&mut state.records).insert(task_id, Arc::new(record));
-        state.revision += 1;
+        state.replace(task_id, record);
         Ok(())
     }
 
@@ -514,11 +710,9 @@ impl SubagentHistoryStore {
     ) {
         let mut state = self.lock();
         state.active.remove(&task_id);
-        state.selected_versions.remove(&task_id);
         let mut record = SubagentHistoryRecord::new(history, spec);
         record.version_id = version_id;
-        Arc::make_mut(&mut state.records).insert(task_id, Arc::new(record));
-        state.revision += 1;
+        state.replace(task_id, record);
     }
 
     fn release(&self, task_id: &str) {
@@ -806,7 +1000,78 @@ impl Drop for SubagentHistoryLease {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use caudra_providers::Message;
+
+    use super::{DeferredTask, SubagentHistoryStore, TaskHistoryError, TaskHistorySource};
+
+    /// The streams a session stores, read into `store` as a running session reads them.
+    #[derive(Debug)]
+    pub(crate) struct StoredStreams {
+        store: SubagentHistoryStore,
+        streams: HashMap<String, Arc<Vec<Message>>>,
+        loads: AtomicUsize,
+    }
+
+    impl StoredStreams {
+        /// How many reads the store asked for.
+        pub(crate) fn loads(&self) -> usize {
+            self.loads.load(Ordering::SeqCst)
+        }
+    }
+
+    impl TaskHistorySource for StoredStreams {
+        fn load(&self, task_id: &str) -> Result<(), TaskHistoryError> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            let Some(task) = self.store.deferred(task_id) else {
+                return Ok(());
+            };
+            let stream = task.stream(task_id);
+            let messages =
+                self.streams
+                    .get(stream)
+                    .cloned()
+                    .ok_or_else(|| TaskHistoryError::Missing {
+                        task_id: task_id.into(),
+                        stream: stream.into(),
+                    })?;
+            self.store.install(task_id, stream, messages);
+            Ok(())
+        }
+    }
+
+    /// A store that opened `task_id` as `task` without reading its history, which it reads
+    /// in as `stored` if a session stores one.
+    pub(crate) fn deferring(
+        task_id: &str,
+        task: DeferredTask,
+        stored: Option<Arc<Vec<Message>>>,
+    ) -> (SubagentHistoryStore, Arc<StoredStreams>) {
+        let stream = task.stream(task_id).to_owned();
+        let store = SubagentHistoryStore::deferring(
+            HashMap::from([(task_id.to_owned(), task)]),
+            HashMap::new(),
+        );
+        let source = Arc::new(StoredStreams {
+            store: store.clone(),
+            streams: stored
+                .map(|messages| (stream, messages))
+                .into_iter()
+                .collect(),
+            loads: AtomicUsize::new(0),
+        });
+        store.bind_source(Arc::clone(&source) as Arc<dyn TaskHistorySource>);
+        (store, source)
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::testing::{self, StoredStreams};
     use super::*;
     use caudra_providers::{ItemId, MessageId};
     use std::sync::{Barrier, mpsc};
@@ -1506,5 +1771,172 @@ mod tests {
             second.histories()[TASK_ID][0].user_text(),
             Some(SECOND_PROMPT)
         );
+    }
+
+    const VERSION_ID: &str = "task-1-version";
+    const READ_AT_OPEN: &str = "a deferred task's history must stay unread until a continuation";
+    const READ_ONCE: &str = "a deferred task's history must be read in once";
+
+    /// A store that opened `TASK_ID` with `spec` unread, its selected version stored as
+    /// `stored`.
+    fn deferring(
+        spec: SubagentTaskSpec,
+        stored: Option<&str>,
+    ) -> (SubagentHistoryStore, Arc<StoredStreams>) {
+        testing::deferring(
+            TASK_ID,
+            DeferredTask {
+                spec: Some(spec),
+                version_id: Some(VERSION_ID.into()),
+            },
+            stored.map(history),
+        )
+    }
+
+    fn continued(
+        store: &SubagentHistoryStore,
+        task: bool,
+    ) -> Result<SubagentHistoryLease, SubagentHistoryError> {
+        if task {
+            store.continue_task_with(TASK_ID, SubagentTaskSpecCandidate::default())
+        } else {
+            store.continue_task(TASK_ID)
+        }
+    }
+
+    #[test_case(true; "task")]
+    #[test_case(false; "generic_session")]
+    fn a_deferred_task_continues_its_selected_history_once_read_in(task: bool) {
+        let spec = if task {
+            spec(PROFILE, SubagentTaskMode::Plan)
+        } else {
+            SubagentTaskSpec::generic()
+        };
+        let (store, source) = deferring(spec.clone(), Some(FIRST_PROMPT));
+        let unloaded = SubagentHistoryError::Unloaded {
+            task_id: TASK_ID.into(),
+        };
+
+        assert_eq!(continued(&store, task).unwrap_err(), unloaded);
+        assert_eq!(
+            store.reserve(TASK_ID).unwrap_err(),
+            SubagentHistoryError::AlreadyCompleted {
+                task_id: TASK_ID.into()
+            }
+        );
+        let snapshot = store.snapshot();
+        assert!(snapshot.records().is_empty(), "{READ_AT_OPEN}");
+        assert_eq!(snapshot.task_spec(TASK_ID), Some(&spec));
+        assert_eq!(store.selected_version(TASK_ID).as_deref(), Some(VERSION_ID));
+        assert_eq!(source.loads(), 0, "{READ_AT_OPEN}");
+
+        smol::block_on(store.ensure(TASK_ID)).unwrap();
+        smol::block_on(store.ensure(TASK_ID)).unwrap();
+
+        assert_eq!(source.loads(), 1, "{READ_ONCE}");
+        assert_eq!(store.snapshot().revision(), snapshot.revision());
+        let lease = continued(&store, task).unwrap();
+        assert_eq!(lease.history().unwrap()[0].user_text(), Some(FIRST_PROMPT));
+        assert_eq!(
+            continued(&store, task).unwrap_err(),
+            SubagentHistoryError::AlreadyActive {
+                task_id: TASK_ID.into()
+            }
+        );
+        lease.complete(history(SECOND_PROMPT));
+        assert_eq!(store.selected_version(TASK_ID), None);
+    }
+
+    #[test]
+    fn a_deferred_task_whose_history_is_gone_never_continues_empty() {
+        let (store, _source) = deferring(SubagentTaskSpec::generic(), None);
+
+        let error = smol::block_on(store.ensure(TASK_ID)).unwrap_err();
+
+        assert!(matches!(error, TaskHistoryError::Missing { stream, .. } if stream == VERSION_ID));
+        assert_eq!(
+            store.continue_task(TASK_ID).unwrap_err(),
+            SubagentHistoryError::Unloaded {
+                task_id: TASK_ID.into()
+            }
+        );
+    }
+
+    #[test]
+    fn an_unbound_store_cannot_read_a_deferred_task() {
+        let task = DeferredTask {
+            spec: None,
+            version_id: None,
+        };
+        let store = SubagentHistoryStore::deferring(
+            HashMap::from([(TASK_ID.into(), task)]),
+            HashMap::new(),
+        );
+
+        let error = smol::block_on(store.ensure(TASK_ID)).unwrap_err();
+
+        assert!(matches!(error, TaskHistoryError::Closed { .. }));
+    }
+
+    #[test]
+    fn retargeting_a_deferred_task_reads_nothing() {
+        let (store, source) = deferring(spec(PROFILE, SubagentTaskMode::Plan), Some(FIRST_PROMPT));
+        let revision = store.revision();
+
+        let retargeted = store
+            .retarget(
+                TASK_ID,
+                Some(CHOSEN_MODEL.into()),
+                Some(effort(CHOSEN_LEVEL)),
+            )
+            .unwrap();
+
+        assert_eq!(source.loads(), 0, "{READ_AT_OPEN}");
+        assert!(store.snapshot().records().is_empty(), "{READ_AT_OPEN}");
+        assert_eq!(store.snapshot().task_spec(TASK_ID), Some(&retargeted));
+        assert_eq!(store.revision(), revision + 1);
+        smol::block_on(store.ensure(TASK_ID)).unwrap();
+        assert_eq!(
+            store.snapshot().records()[TASK_ID].spec(),
+            Some(&retargeted)
+        );
+    }
+
+    #[test]
+    fn a_snapshot_that_adopts_a_read_in_record_no_longer_defers_its_task() {
+        let (store, _source) = deferring(spec(PROFILE, SubagentTaskMode::Plan), Some(FIRST_PROMPT));
+        let mut saved = store.snapshot();
+        smol::block_on(store.ensure(TASK_ID)).unwrap();
+        let read_in = Arc::clone(&store.snapshot().records()[TASK_ID]);
+
+        saved.adopt(TASK_ID.into(), Arc::clone(&read_in));
+
+        assert!(saved.deferred().is_empty());
+        assert!(Arc::ptr_eq(&saved.records()[TASK_ID], &read_in));
+    }
+
+    /// A read that lands after the task moved on to another history installs nothing over it.
+    #[test]
+    fn a_late_read_leaves_the_history_the_task_moved_on_to() {
+        let (store, _source) = deferring(spec(PROFILE, SubagentTaskMode::Plan), Some(FIRST_PROMPT));
+        let deferred = store.deferred(TASK_ID).unwrap();
+        store
+            .restore_version(
+                TASK_ID.into(),
+                history(SECOND_PROMPT),
+                spec(PROFILE, SubagentTaskMode::Plan),
+                CONTINUATION.into(),
+            )
+            .unwrap();
+
+        let installed = store.install(TASK_ID, deferred.stream(TASK_ID), history(FIRST_PROMPT));
+
+        assert!(installed.is_none());
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.histories()[TASK_ID][0].user_text(),
+            Some(SECOND_PROMPT)
+        );
+        assert!(snapshot.deferred().is_empty());
     }
 }

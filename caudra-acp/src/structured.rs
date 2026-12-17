@@ -52,7 +52,7 @@ const TAIL_WINDOW_BYTES: usize = 2 * PAGE_BYTES;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
 const STRUCTURED_FIELDS: [&str; 12] = [
-    "output",
+    OUTPUT,
     CARD,
     "preview",
     ANNOTATION,
@@ -70,6 +70,7 @@ const STRUCTURED_FIELDS: [&str; 12] = [
 const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
 /// The hints a client draws a call's row with.
 pub(crate) const CARD: &str = "card";
+const OUTPUT: &str = "output";
 /// What a call that has not started waits on, `null` once it waits no more.
 pub(crate) const STAGE: &str = "stage";
 /// The text a call's card shows beside its header.
@@ -466,7 +467,8 @@ pub(crate) fn replay(
                 } else {
                     Tense::Past
                 };
-                let mut fields = json!({ "output": output, ANNOTATION: Value::Null, CARD: policy.hints(name, *effect, title, tense, false) });
+                let mut fields = json!({ OUTPUT: Value::Null, ANNOTATION: Value::Null, CARD: policy.hints(name, *effect, title, tense, false) });
+                fields[OUTPUT] = output;
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
@@ -1017,7 +1019,7 @@ impl Stream {
                     fields.insert(PROVENANCE.into(), json!(Provenance::Early));
                 }
                 if let Some(output) = &start.output {
-                    fields.insert("output".into(), self.payload(&start.id, output, outbound));
+                    fields.insert(OUTPUT.into(), self.payload(&start.id, output, outbound));
                 }
                 fields.insert(ANNOTATION.into(), json!(start.annotation));
                 fields.insert(
@@ -1040,7 +1042,7 @@ impl Stream {
                     .remove(&done.id)
                     .unwrap_or_else(|| (effect(registry, &done.tool, None), done.tool.to_string()));
                 fields.insert(
-                    "output".into(),
+                    OUTPUT.into(),
                     self.payload(&done.id, &done.output, outbound),
                 );
                 fields.insert(ANNOTATION.into(), json!(done.annotation));

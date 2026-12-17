@@ -2,6 +2,7 @@ import { interrupted, interruptionOpen, modeInForce, omittedCount, workingDirect
 import type { ChatPlacement } from "@/center/model"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession } from "@/chat/reducer"
+import { loadedHistory, prependPage, sessionTail } from "@/chat/history"
 import type { ChatEvent, ChatSession, Holder } from "@/chat/types"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
@@ -258,7 +259,7 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta,
     enqueue(ctx, sessionId, { type: "mode-in-force", mode: modeInForce(modesMeta) })
     enqueue(ctx, sessionId, { type: "ready" })
     flush(ctx)
-    patchSession(ctx, sessionId, { catchingUp: false })
+    patchSession(ctx, sessionId, { catchingUp: false, history: loadedHistory(meta) })
   } else {
     redeliverAsks(ctx, sessionId, held)
   }
@@ -493,6 +494,36 @@ function openSaved(ctx: Ctx, saved: ChatSession) {
 export function handleLoad(ctx: Ctx, msg: Msg): boolean {
   const restoration = "restoration" in msg ? ctx.m.restorations[msg.restoration] : undefined
   switch (msg.type) {
+    case "RequestEarlierHistory": {
+      const { sessionId } = msg
+      const session = ctx.m.sessions[sessionId]
+      const history = session?.history
+      if (session?.readiness !== "ready" || !history?.enabled || history.reading !== null || history.prevCursor === null) return true
+      const key = sessionKey(ctx.m, sessionId)
+      const channel = openChannel(ctx.m, key)
+      if (channel === null) return true
+      const read = ++ctx.m.nextId
+      patchSession(ctx, sessionId, { history: { ...history, reading: read, failed: false } })
+      emit(ctx, { type: "ReadSessionPage", key, channel, sessionId, read, cursor: history.prevCursor, snapshotId: history.snapshotId })
+      return true
+    }
+    case "SessionPageRead":
+    case "SessionPageFailed": {
+      flush(ctx)
+      const { sessionId } = msg
+      const session = ctx.m.sessions[sessionId]
+      const history = session?.history
+      if (session?.readiness !== "ready" || history?.reading !== msg.read) return true
+      if (msg.type === "SessionPageFailed") {
+        patchSession(ctx, sessionId, { history: { ...history, reading: null, failed: true } })
+      } else if (msg.page.snapshotChanged) {
+        ctx.m.sessions = { ...ctx.m.sessions, [sessionId]: sessionTail(session) }
+        startLoad(ctx, sessionId, false)
+      } else {
+        ctx.m.sessions = { ...ctx.m.sessions, [sessionId]: prependPage(session, history, msg.page) }
+      }
+      return true
+    }
     case "OpenedSession":
       openSession(ctx, msg.listed, msg.placement)
       return true
