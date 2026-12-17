@@ -4,6 +4,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { CircleAlertIcon, CloudOffIcon, CopyIcon, FingerprintIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 import { NODE_INCOMPATIBLE, type NodeProviderAccounts } from "@/provider-accounts/fleet"
+import { AttentionMark } from "#web/attention/context"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
 import { CopyValue } from "#web/components/surfaces/copy-value"
 import { DetailList, DetailRow, DetailSection } from "#web/components/surfaces/details"
@@ -376,6 +377,7 @@ function HubCard({ locals, providerAccounts, onOpen, selection }: { locals: Link
           {instances.some((instance) => instance.policy.paused) && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
           {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} data-testid="version-skew" />}
           <AttentionPill reasons={reasons} />
+          <AttentionMark path={`node:${SELF_NODE}`} />
         </>
       }
       meta={
@@ -426,6 +428,7 @@ function NodeCard({ node, providerAccounts, onOpen, selection }: { node: LinkedN
           {node.instances.some((instance) => instance.policy.paused) && <StatusPill size="sm" tone="warn" icon={PauseIcon} label={PAUSED} />}
           {skew && <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={skew} data-testid="version-skew" />}
           <AttentionPill reasons={reasons} />
+          <AttentionMark path={`node:${node.id}`} />
         </>
       }
       meta={

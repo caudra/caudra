@@ -42,8 +42,10 @@ const THRESHOLDS = { switch_below: 5, prefer_below: 20 }
 test.each<[number, QuotaTier]>([
   [40, "healthy"],
   [80, "healthy"],
+  [80.1, "low"],
   [80.6, "low"],
   [95, "low"],
+  [95.1, "spent"],
   [95.6, "spent"],
   [100, "spent"],
 ])("a window %p percent used is %p, as the terminal colours it", (used, tier) => {

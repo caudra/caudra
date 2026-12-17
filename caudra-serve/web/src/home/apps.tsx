@@ -4,6 +4,7 @@ import { useMemo } from "react"
 import type { AppSummary } from "@/apps/api"
 import { byHealth } from "@/apps/attention"
 import { HEALTH, lastRunText, nextTriggerText, reasonText } from "@/apps/text"
+import { useAttention } from "#web/attention/context"
 import { useAppsListing } from "@/headless/use-apps"
 import { APPS, HealthDot, useOpenApp } from "#web/apps/apps-list"
 import { Disclosure, Row, Rows, useSectionOpen } from "#web/home/section"
@@ -14,7 +15,8 @@ const HEALTH_TEST_ID = "home-app-health"
 
 /** The server's apps, the least healthy first, listed again as they change while `shown`. */
 export function useHomeApps(shown: boolean): AppSummary[] {
-  const { listing } = useAppsListing(shown)
+  const { connected } = useAttention()
+  const { listing } = useAppsListing(shown && !connected)
   return useMemo(() => (listing ? byHealth(listing) : NO_APPS), [listing])
 }
 

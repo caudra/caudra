@@ -503,6 +503,9 @@ pub(crate) enum ProviderAccountState {
 #[derive(Debug, Serialize)]
 #[cfg_attr(test, derive(serde::Deserialize, PartialEq))]
 pub(crate) struct Window {
+    /// The saved switching filter name, not the presentation label.
+    pub config_name: Option<String>,
+    pub model_scope: Option<String>,
     /// Such as `5h`, `weekly`, or `weekly opus`.
     pub label: String,
     /// 0 once the window has reset.
@@ -1078,6 +1081,8 @@ fn listed(
 
 fn window(reading: &QuotaWindow, now_ms: u64) -> Window {
     Window {
+        config_name: reading.kind.config_name().map(str::to_owned),
+        model_scope: reading.kind.model_scope().map(str::to_owned),
         label: reading.kind.label(),
         used_percent: FULL_PERCENT - reading.left_percent(now_ms),
         resets_at: reading.resets_at.and_then(timestamp),
@@ -1866,11 +1871,15 @@ mod tests {
                 left_percent: Some(LEFT_PERCENT),
                 windows: vec![
                     Window {
+                        config_name: WindowKind::FiveHour.config_name().map(str::to_owned),
+                        model_scope: None,
                         label: WindowKind::FiveHour.label(),
                         used_percent: FIVE_HOUR_USED,
                         resets_at: timestamp(NOW_MS + HOUR_MS),
                     },
                     Window {
+                        config_name: WindowKind::Weekly.config_name().map(str::to_owned),
+                        model_scope: None,
                         label: WindowKind::Weekly.label(),
                         used_percent: 0.0,
                         resets_at: timestamp(NOW_MS - HOUR_MS),

@@ -50,17 +50,23 @@ function arrange(listed: ListedSession[], outside: ListedSession[], pill: (id: s
  * start first, and last the rest newest first. What needs the user and what
  * works list whatever row is picked. A section that holds the same rows
  * keeps its identity, so a change to one row draws only its section. */
-export function useOrganized(): Organized {
+export function useOrganized(includeWait?: (state: AppState, row: ListedSession) => boolean): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
   const outside = useActiveOutside(listed)
-  return useApp(useKept((state) => arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)))
+  return useApp(useKept((state) => {
+    const organized = arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)
+    if (includeWait) organized.needs = organized.needs.filter(row => includeWait(state, row))
+    return organized
+  }))
 }
 
 /** The sessions as {@link useOrganized} has them in `state`, for what reads
  * them once, as a key press does, rather than drawing them. */
-export function organizedIn(state: AppState): Organized {
+export function organizedIn(state: AppState, includeWait?: (state: AppState, row: ListedSession) => boolean): Organized {
   const listed = state.listed ?? NOT_LISTED
-  return arrange(listed, knownRows(state.known, activeOutside(state, listed)), (id) => sessionAttention(state, id), state.workingOrder)
+  const organized = arrange(listed, knownRows(state.known, activeOutside(state, listed)), (id) => sessionAttention(state, id), state.workingOrder)
+  if (includeWait) organized.needs = organized.needs.filter(row => includeWait(state, row))
+  return organized
 }
 
 /** What the sessions the sidebar lists do together, but the open one,

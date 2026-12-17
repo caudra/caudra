@@ -14,6 +14,8 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
 import { DocsLinks } from "#web/docs/links"
 import { useDocsNavigation } from "#web/docs/navigation"
+import { AttentionMark } from "#web/attention/context"
+import { OverviewButton } from "#web/attention/sidebar"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { SELF_NODE } from "@/lib/node"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet } from "#web/router"
@@ -82,8 +84,9 @@ export function FleetLayout() {
           {current?.group !== THIS_BROWSER && <MachineMark node={SELF_NODE} />}
           <span className="truncate">{owner}</span>
         </span>
+        <OverviewButton />
         <Button size="sm" variant="ghost" onClick={() => show("manage")} className="pointer-coarse:min-h-11">
-          <SearchIcon />{MANAGE}
+          <SearchIcon />{MANAGE}<AttentionMark path="manage" compact />
         </Button>
         <HelpButton topic="server-pages" label={SERVER_PAGES} className="pointer-coarse:size-11" />
       </header>
@@ -91,10 +94,10 @@ export function FleetLayout() {
         <nav ref={nav} aria-label={SERVER_PAGES} className="flex shrink-0 gap-1 overflow-auto p-2 max-md:border-b md:w-52 md:flex-col md:border-r">
           {FLEET_PAGES.map(({ id, to, label, icon: Icon, group }, index) => (
             <div key={id} className="contents">
-              {group !== FLEET_PAGES[index - 1]?.group && <h2 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground max-md:hidden">{group}</h2>}
+              {group !== FLEET_PAGES[index - 1]?.group && <h2 className="px-2.5 pt-2 text-xs font-medium text-muted-foreground max-md:hidden">{group} <AttentionMark path={`group:${group}`} compact /></h2>}
               <Link to={to} className={PAGE_LINK} data-testid={`fleet-page-${id}`}>
                 <Icon aria-hidden className="size-4" />
-                {label}
+                {label}<AttentionMark path={id} />
               </Link>
             </div>
           ))}

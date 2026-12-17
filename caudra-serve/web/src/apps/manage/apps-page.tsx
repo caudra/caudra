@@ -3,6 +3,7 @@ import { AppWindowIcon, BlocksIcon } from "lucide-react"
 
 import type { AppSummary } from "@/apps/api"
 import { RUN_STATUS } from "@/apps/text"
+import { useAttention } from "#web/attention/context"
 import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
@@ -100,7 +101,7 @@ function AppCard({ app }: { app: AppSummary }) {
 
 /** Every app the server runs, with or without a UI: how it is doing, its last run and its next trigger. */
 export function AppsPage() {
-  const { listing, error } = useAppsListing()
+  const { listing, error } = useAppsListing(!useAttention().connected)
   return (
     <>
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />

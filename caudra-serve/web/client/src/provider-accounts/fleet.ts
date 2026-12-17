@@ -141,8 +141,12 @@ export function readProviderAccounts(
 
 /** `rows` with `row` settled in it, in the order of `sources`. A source with no row yet stays out. */
 export function settledRow(rows: readonly NodeProviderAccounts[], row: NodeProviderAccounts, sources: readonly ProviderAccountsSource[]): NodeProviderAccounts[] {
-  return sources.flatMap(({ node }) => {
-    const shown = node === row.node ? row : rows.find((held) => held.node === node)
-    return shown ? [shown] : []
-  })
+  const settled = new Map(rows.map(held => [held.node, held]))
+  settled.set(row.node, row)
+  const ordered: NodeProviderAccounts[] = []
+  for (const { node } of sources) {
+    const shown = settled.get(node)
+    if (shown) ordered.push(shown)
+  }
+  return ordered
 }

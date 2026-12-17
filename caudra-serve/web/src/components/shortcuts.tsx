@@ -46,6 +46,10 @@ import {
   type Keybinding,
 } from "#web/lib/keybindings"
 import { WebhooksPanel } from "#web/webhooks/webhooks-panel"
+import type { ReviewKind } from "@/attention/issues"
+import { useAttention } from "#web/attention/context"
+import { AttentionProvider } from "#web/attention/provider"
+import { OverviewSheet } from "#web/attention/overview"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
@@ -60,6 +64,7 @@ import { recordVisit } from "@/sessions/visits"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
+import { inScope } from "#web/home/model"
 import { organizedIn, useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "#web/workbench/picker"
 import { useIntegrations } from "#web/integrations/use-integrations"
@@ -182,6 +187,7 @@ function ShownGroupPicker({ close }: { close: () => void }) {
 function ShellPalette({ close, bindings, shell }: { close: () => void; bindings: Keybinding[]; shell: Shell }) {
   const online = useApp((state) => state.connection === "online")
   const pages = useDestinations()
+  const attention = useAttention()
   const show = useContext(SettingsNavigation)!
   const activeGroup = useApp((state) => state.center.activeGroup)
   const openUntitled = useApp((state) => state.openUntitled)
@@ -216,7 +222,11 @@ function ShellPalette({ close, bindings, shell }: { close: () => void; bindings:
           ...(online && boardTree ? [{ id: "open-board", label: "Open board", run: () => openInTab.board(worktreeRefOf(boardTree)) }] : []),
           ...(online ? [{ id: "pull-requests", label: `${requestsNoun.charAt(0).toUpperCase()}${requestsNoun.slice(1)}s`, run: () => openPullRequests(worktree?.remote ? { host: worktree.remote.host, repo: worktree.remote.path } : undefined) }] : []),
         ].map(inWorkspace),
-        ...settingsActions(shell, online, pages, show),
+        { id: "needs-you", label: "Open Needs you", aliases: "attention notifications alerts", run: () => attention.overview() },
+        ...settingsActions(shell, online, pages, show).map(action => {
+          const mark = attention.marks.get(action.id)
+          return mark ? { ...action, label: `${action.label} · ${mark.label}` } : action
+        }),
         ...(online && integrations && issueConnections(integrations).length > 0 ? [{ id: "issues", label: "Find an issue", run: shell.openIssues }] : []),
       ]}
     />
@@ -231,7 +241,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const [picker, setPicker] = useState<PickerKind | null>(null)
   const [palette, setPalette] = useState(false)
   const [newTab, setNewTab] = useState(false)
-  const [sheet, setSheet] = useState<SettingsPanel | "provider-accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
+  const [filter, setFilter] = useState<string | null>(null)
+  const [sheet, setSheet] = useState<SettingsPanel | "attention" | ReviewKind | "provider-accounts" | "webhooks" | "inbox" | "issues" | "restart" | null>(null)
   const returnFromHelp = useFocusReturn(help)
   const returnFromSheet = useFocusReturn(palette || sheet !== null)
   const shell = useMemo<Shell>(() => {
@@ -300,7 +311,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     const row = stepped(rows, active, direction)
     if (row !== null) open(row)
   }
-  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState())), direction)
+  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState(), inScope)), direction)
   useEffect(() => {
     if (active) recordVisit(localStorage, active)
   }, [active])
@@ -461,8 +472,11 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!signedIn) setSheet(null)
   }, [signedIn])
+  const reviewKind = sheet === "held" || sheet === "commission" || sheet === "commission_failed" || sheet === "work_review" ? sheet : undefined
   return (
     <ShellContext.Provider value={shell}>
+      <AttentionProvider show={group => { setFilter(group ?? null); setSheet("attention") }} close={() => setSheet(null)} review={setSheet}>
+      {sheet === "attention" && <OverviewSheet filter={filter} close={() => setSheet(null)} onCloseAutoFocus={returnFromSheet} />}
       <SettingsNavigation.Provider value={setSheet}>
         {children}
         {palette && (
@@ -486,7 +500,8 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         onCloseAutoFocus={returnFromSheet}
       />
       <InboxPanel
-        open={sheet === "inbox"}
+        open={sheet === "inbox" || reviewKind !== undefined}
+        {...(reviewKind && { initialKind: reviewKind })}
         onOpenChange={(open) => setSheet(open ? "inbox" : null)}
         onCloseAutoFocus={returnFromSheet}
         openMessaging={() => shell.openMessaging("inbox")}
@@ -515,6 +530,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
           </DialogBody>
         </DialogContent>
       </Dialog>
+      </AttentionProvider>
     </ShellContext.Provider>
   )
 }

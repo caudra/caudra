@@ -60,7 +60,8 @@ export function createAppsSlice(fetch: Fetch, storage: TokenStorage): StateCreat
 
     async function list() {
       try {
-        set({ appsListing: await api.list(), appsError: null })
+        const appsListing = await api.list()
+        if (get().connection !== "signed-out") set({ appsListing, appsError: null })
       } catch (error) {
         set({ appsError: failureText(error, get().refresh) })
       }

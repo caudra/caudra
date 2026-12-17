@@ -17,6 +17,7 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
 import { releaseNotesPlace } from "@/docs/address"
 import { useDocsNavigation } from "#web/docs/navigation"
+import { AttentionMark } from "#web/attention/context"
 import { FLEET, FLEET_PAGES, HUB, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
 import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
@@ -157,14 +158,14 @@ function Manage({ close }: { close: () => void }) {
             if (!matches.length) return null
             return (
               <section key={group}>
-                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group}</h3>
+                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group} <AttentionMark path={`group:${group}`} /></h3>
                 <div className="mt-1 grid grid-cols-1 sm:grid-cols-2">
                   {matches.map(({ id, label, icon: Icon, run }) => (
                     <Button key={id} variant="ghost" disabled={!online && id !== "preferences"} className="justify-start font-normal pointer-coarse:min-h-11" data-testid={id === "restart-server" ? id : `open-${id}`} onClick={() => {
                       if (id !== "preferences") close()
                       run()
                     }}>
-                      <Icon />{label}
+                      <Icon /><span className="truncate">{label}</span><AttentionMark path={id} />
                     </Button>
                   ))}
                 </div>
@@ -221,7 +222,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon-sm" aria-label={SETTINGS} data-testid="settings">
-                <SettingsIcon />
+                <SettingsIcon /><AttentionMark path="settings" compact />
               </Button>
             </DropdownMenuTrigger>
           </TooltipTrigger>
@@ -235,7 +236,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
             className="h-10 min-w-0 flex-1 justify-start rounded-none px-3 font-normal pointer-coarse:min-h-11"
             data-testid="settings"
           >
-            <SettingsIcon />
+            <SettingsIcon /><AttentionMark path="settings" compact />
             {SETTINGS}
           </Button>
         </DropdownMenuTrigger>
@@ -252,20 +253,20 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
       >
         <DropdownMenuLabel>{WORKSPACE}</DropdownMenuLabel>
         <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
-          <InboxIcon />Inbox…
+          <InboxIcon />Inbox…<AttentionMark path="inbox" />
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
-          <MessagesSquareIcon />{MESSAGING}
+          <MessagesSquareIcon />{MESSAGING}<AttentionMark path="messaging" />
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
-          <BlocksIcon />Apps
+          <BlocksIcon />Apps<AttentionMark path="apps" />
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={opens(() => show("preferences"))} data-testid="open-preferences">
           <PaletteIcon />{PREFERENCES}<DropdownMenuShortcut>{THIS_BROWSER}</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuItem disabled={!online} onSelect={opens(() => show("manage"))} data-testid="open-manage">
-          <SlidersHorizontalIcon />{MANAGE}<DropdownMenuShortcut>{online ? "Hub & nodes" : "Offline"}</DropdownMenuShortcut>
+          <SlidersHorizontalIcon />{MANAGE}<AttentionMark path="manage" /><DropdownMenuShortcut className="truncate">{online ? "Hub & nodes" : "Offline"}</DropdownMenuShortcut>
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={opens(openHelp)}>
