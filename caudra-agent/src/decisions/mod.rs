@@ -60,6 +60,7 @@ use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use caudra_storage::{StateDir, StorageError, now_epoch};
 use futures_lite::future;
 use http::header::{HeaderName, HeaderValue};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -1315,6 +1316,7 @@ impl Decisions {
         );
         let service = self.clone();
         let requested = model.to_owned();
+        let booked_at = Timestamp::now();
         // Pricing reads the model catalog, and its first reader builds it,
         // which on the executor would stall every call polled beside this one.
         let spent: Vec<_> = smol::unblock(move || {
@@ -1323,7 +1325,12 @@ impl Decisions {
                 .map(|billed| {
                     let usage = token_usage(&billed.usage);
                     let cost = service.endpoint().and_then(|endpoint| {
-                        decision_cost(&endpoint.protocol, &[&billed.model, &requested], &usage)
+                        decision_cost(
+                            &endpoint.protocol,
+                            &[&billed.model, &requested],
+                            &usage,
+                            booked_at,
+                        )
                     });
                     (usage, cost)
                 })

@@ -2,10 +2,12 @@
 //! price comes from the `image_models` table of the model file.
 
 use caudra_models::{ImageModel, ImagePricing};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use super::ImageUsage;
 use crate::model::Billing;
+use crate::pricing::price_at;
 
 const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 const ESTIMATE_MARK: &str = "≈";
@@ -90,6 +92,11 @@ pub fn price_summary(pricing: &ImagePricing) -> Option<String> {
     }
 }
 
+/// The price `entry` has at `at`. The picker shows the one in force now.
+pub fn image_pricing(entry: &ImageModel, at: Timestamp) -> &ImagePricing {
+    price_at(&entry.pricing, &entry.price_periods, at)
+}
+
 /// The table entry for the first of `models` it knows on `backend`: the id
 /// that answered, then the one requested. The longest matching id wins, so a
 /// dated snapshot is priced by its model's entry.
@@ -105,12 +112,14 @@ pub fn image_entry(backend: &str, models: &[&str]) -> Option<ImageModel> {
     })
 }
 
+/// What a call that ended at `at` cost, priced at the rates in force then.
 pub fn image_cost(
     backend: &str,
     models: &[&str],
     quality: Option<&str>,
     usage: &ImageUsage,
     billing: Billing,
+    at: Timestamp,
 ) -> ImageCost {
     if billing.is_subscription() {
         return ImageCost::Subscription;
@@ -119,7 +128,7 @@ pub fn image_cost(
         return ImageCost::Reported(reported);
     }
     image_entry(backend, models).map_or(ImageCost::Unpriced, |entry| {
-        priced(&entry.pricing, quality, usage)
+        priced(image_pricing(&entry, at), quality, usage)
     })
 }
 
@@ -180,15 +189,50 @@ mod tests {
 
     use caudra_models::ImagePricing;
 
-    use super::{ImageCost, image_cost, image_entry, price_summary};
+    use caudra_models::{EntryPricePeriod, Period};
+    use jiff::Timestamp;
+
+    use super::{ImageCost, image_cost, image_entry, image_pricing, price_summary};
     use crate::images::ImageUsage;
     use crate::model::Billing;
+    use crate::model_data::edit_payload;
 
     const TOLERANCE: f64 = 1e-9;
     const BACKEND: &str = "fixture";
     const PER_IMAGE: &str = "image-a";
     const PER_MEGAPIXEL: &str = "image-b";
     const TOKENS: &str = "image-c";
+    const NOW: &str = "2026-10-29T12:00:00Z";
+    const PRICE_CHANGE: &str = "2027-01-01";
+    const RAISED_PRICE: f64 = 0.05;
+
+    fn now() -> Timestamp {
+        NOW.parse().unwrap()
+    }
+
+    /// Raises image-a's base price from `PRICE_CHANGE`.
+    fn schedule_a_raise() {
+        edit_payload(|payload| {
+            let entry = payload
+                .image_models
+                .iter_mut()
+                .find(|entry| entry.backend == BACKEND && entry.id == PER_IMAGE)
+                .unwrap();
+            entry.price_periods.push(EntryPricePeriod {
+                during: Period {
+                    from: Some(PRICE_CHANGE.parse().unwrap()),
+                    until: None,
+                },
+                pricing: ImagePricing::PerImage {
+                    image: RAISED_PRICE,
+                    by_quality: Default::default(),
+                    input_image: 0.0,
+                },
+                note: None,
+                source: None,
+            });
+        });
+    }
 
     fn usage() -> ImageUsage {
         ImageUsage {
@@ -198,7 +242,7 @@ mod tests {
     }
 
     fn estimated(model: &str, quality: Option<&str>, usage: &ImageUsage) -> f64 {
-        match image_cost(BACKEND, &[model], quality, usage, Billing::Api) {
+        match image_cost(BACKEND, &[model], quality, usage, Billing::Api, now()) {
             ImageCost::Estimated(usd) => usd,
             other => panic!("expected an estimate, got {other:?}"),
         }
@@ -259,7 +303,7 @@ mod tests {
             ..usage()
         };
         assert_eq!(
-            image_cost(BACKEND, &[PER_IMAGE], None, &usage, Billing::Api),
+            image_cost(BACKEND, &[PER_IMAGE], None, &usage, Billing::Api, now()),
             ImageCost::Reported(0.123)
         );
     }
@@ -282,7 +326,14 @@ mod tests {
             ..usage()
         };
         assert_eq!(
-            image_cost(BACKEND, &[PER_IMAGE], None, &usage, Billing::Subscription),
+            image_cost(
+                BACKEND,
+                &[PER_IMAGE],
+                None,
+                &usage,
+                Billing::Subscription,
+                now()
+            ),
             ImageCost::Subscription
         );
     }
@@ -323,8 +374,36 @@ mod tests {
     #[test]
     fn another_backends_entry_never_prices_a_model() {
         assert_eq!(
-            image_cost("elsewhere", &[PER_IMAGE], None, &usage(), Billing::Api),
+            image_cost(
+                "elsewhere",
+                &[PER_IMAGE],
+                None,
+                &usage(),
+                Billing::Api,
+                now()
+            ),
             ImageCost::Unpriced
+        );
+    }
+
+    #[test_case("2026-12-31T23:59:59Z", 0.04, "from $0.04/image"; "before_the_raise")]
+    #[test_case("2027-01-01T00:00:00Z", RAISED_PRICE, "$0.05/image"; "from_the_raise")]
+    fn a_price_period_prices_the_calls_and_the_summary_of_its_days(
+        at: &str,
+        expected: f64,
+        summary: &str,
+    ) {
+        schedule_a_raise();
+        let at: Timestamp = at.parse().unwrap();
+        let cost = match image_cost(BACKEND, &[PER_IMAGE], None, &usage(), Billing::Api, at) {
+            ImageCost::Estimated(usd) => usd,
+            other => panic!("expected an estimate, got {other:?}"),
+        };
+        assert!((cost - expected).abs() < TOLERANCE, "{cost} != {expected}");
+        let entry = image_entry(BACKEND, &[PER_IMAGE]).unwrap();
+        assert_eq!(
+            price_summary(image_pricing(&entry, at)).as_deref(),
+            Some(summary)
         );
     }
 }

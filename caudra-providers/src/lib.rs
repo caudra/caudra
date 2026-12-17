@@ -1,6 +1,7 @@
 pub mod calibration;
 mod cassette;
 pub mod decision_pricing;
+pub mod embedding_pricing;
 pub mod embeddings;
 pub mod endpoint_usage;
 pub(crate) mod error;
