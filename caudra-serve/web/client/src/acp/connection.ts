@@ -466,6 +466,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     taskTranscript: async (sessionId, taskId, cursor, held = {}) =>
       taskTranscriptResultSchema.parse(
         await agent.request("_caudra/task/transcript", {
+          includeUnreadGuidance: true,
           sessionId, taskId, ...(held.invocationId === undefined ? {} : { invocationId: held.invocationId }), ...(cursor === "end" ? { from: "end" } : { cursor }),
           ...(held.snapshotId === undefined ? {} : { snapshotId: held.snapshotId }), ...(held.have?.length ? { have: held.have } : {}),
         })

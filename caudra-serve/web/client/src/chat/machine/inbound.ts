@@ -67,6 +67,9 @@ export function handleInbound(ctx: Ctx, msg: Msg): boolean {
     case "ReceivedDelivery":
       deliverOwn(ctx, msg.key, msg.notice.sessionId, { type: "notice", text: msg.notice.message, ...(msg.notice.kind === STOP_FAILED_KIND ? { ended: "error" } : {}) })
       return true
+    case "GuidanceUnread":
+      deliverFrom(ctx, msg.key, msg.sessionId, { type: "guidance-unread", taskId: msg.taskId })
+      return true
     case "ReceivedSubagent":
       deliverFrom(ctx, msg.key, msg.report.sessionId, { type: "subagent", report: msg.report })
       return true

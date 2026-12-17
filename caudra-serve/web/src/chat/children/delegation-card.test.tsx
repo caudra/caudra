@@ -85,7 +85,7 @@ function conversation(subagentId: string, steps: readonly (SessionUpdate | ChatE
 }
 
 const readFile = (index: number) => call(`read-${index}`, "file_read", { filePath: `file-${index}.ts` })
-const said = (sessionUpdate: "agent_message_chunk" | "agent_thought_chunk", messageId: string, text: string) => ({ sessionUpdate, messageId, content: { type: "text", text } }) as SessionUpdate
+const said = (sessionUpdate: "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk", messageId: string, text: string) => ({ sessionUpdate, messageId, content: { type: "text", text } }) as SessionUpdate
 const thought = (messageId: string, title?: string) => said("agent_thought_chunk", messageId, title === undefined ? "Weighing it." : `**${title}**\n\nWeighing it.`)
 const batched = (index: number, entry: BatchEntry, id = BATCH_CALL): ChatEvent => ({ type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "batch_progress", id, index, entry } } as never })
 /** An open batch of `entries`, each as its progress said it. */
@@ -302,6 +302,16 @@ describe("a delegation card", () => {
     const badge = shown.querySelector('.delegation-head .tool-mark > .tool-state[role="img"]')!
     expect(badge.getAttribute("aria-label")).toBe(word)
     expect(badge.querySelector(word === NEEDS_ANSWER ? ".lucide-hand" : word === STOPPING ? ".lucide-square" : ".tool-spinner")).not.toBeNull()
+  })
+
+  test("Activity shows the delivered guidance between calls, not the initial brief", () => {
+    const child = subagent({ state: "working" })
+    const steps = conversation(child.id, [said("user_message_chunk", "initial", "Brief"), readFile(1), said("user_message_chunk", "guide", GUIDANCE), readFile(2)])
+    const shown = card(child, { [child.id]: steps })
+    const rows = panel(shown, "Activity").querySelectorAll('[data-testid="delegation-step"]')
+    expect(rows.length).toBe(3)
+    expect(rows[1].textContent).toContain(PHASE_WORDS.guidance.done)
+    expect(rows[1].textContent).toContain(GUIDANCE)
   })
 
   test.each<[string, Partial<Subagent>, string[], string]>([

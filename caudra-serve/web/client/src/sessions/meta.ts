@@ -264,7 +264,7 @@ export const taskListResultSchema = z.strictObject({
  * live and found on no page. */
 export const taskTranscriptSchema = z.strictObject({
   sessionId: z.string(), taskId: z.string(), invocationId: z.string().optional(), cursor: count.optional(), from: z.literal("end").optional(),
-  snapshotId: z.string().optional(), have: z.array(z.string()).max(MAX_HAVE_IDS).optional(),
+  snapshotId: z.string().optional(), have: z.array(z.string()).max(MAX_HAVE_IDS).optional(), includeUnreadGuidance: z.boolean().optional(),
 }).refine((request) => request.cursor === undefined || request.from === undefined, "name a cursor or read from the end, not both")
 /** A page of a task's transcript as `session/update`s, as a load replays a
  * conversation, of the `total` messages saved. `nextCursor` is null on the
@@ -279,7 +279,7 @@ export const taskTranscriptResultSchema = z.strictObject({
   prevCursor: count.nullable().optional(), total: count.optional(),
   snapshotId: z.string().nullable().optional(), snapshotChanged: z.boolean().optional(), stableIds: z.boolean().optional(),
   start: count.optional(), end: count.optional(), saved: z.array(z.string()).optional(), settled: z.array(z.string()).optional(),
-  finished: z.boolean().optional(), dropped: z.boolean().optional(),
+  finished: z.boolean().optional(), dropped: z.boolean().optional(), unreadGuidance: z.boolean().optional(),
   notices: z.array(z.strictObject({ eventId: z.string(), event: z.looseObject({ type: z.string() }), messageIndex: count })).optional(),
 })
 /** The `_caudra/event` every structured connection hears when a running

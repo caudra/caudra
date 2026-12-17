@@ -392,6 +392,7 @@ export type ChatEvent =
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
   | { type: "notice"; text: string; ended?: NoticeItem["ended"] }
+  | { type: "guidance-unread"; taskId: string }
   /** A load says which mode stays in force while a switch waits. */
   | { type: "mode-in-force"; mode: string | null }
   /** The load says whether what a restart cut off is still open, and what

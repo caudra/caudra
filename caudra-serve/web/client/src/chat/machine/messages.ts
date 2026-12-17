@@ -106,6 +106,7 @@ export type Inbound = Over &
     | { type: "ReceivedTask"; report: TaskReport }
     | { type: "ReceivedDelivery"; notice: DeliveryNotice }
     | { type: "ReceivedSubagent"; report: SubagentReport }
+    | { type: "GuidanceUnread"; sessionId: string; taskId: string }
     | { type: "AskArrived"; sessionId: string; ask: Ask }
     | { type: "AskAborted"; requestId: RequestId }
     | { type: "RequestResolved"; requestId: RequestId }

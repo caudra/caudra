@@ -2,6 +2,7 @@
 //! `_caudra/task/kill`.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Not;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,6 +52,7 @@ const EVENT_FIELD: &str = "event";
 const INVOCATION_ID_FIELD: &str = "invocationId";
 pub(crate) const SNAPSHOT_ID_FIELD: &str = "snapshotId";
 const REWRITTEN_FIELD: &str = "rewritten";
+const UNDELIVERED_GUIDANCE_FIELD: &str = "undelivered_guidance";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +191,8 @@ struct ReconcileRequest {
     snapshot_id: Option<GenerationId>,
     #[serde(default)]
     have: Vec<String>,
+    #[serde(default)]
+    include_unread_guidance: bool,
 }
 
 impl ReconcileRequest {
@@ -222,6 +226,8 @@ struct ChildTranscriptPage {
     settled: Vec<String>,
     finished: bool,
     dropped: bool,
+    #[serde(skip_serializing_if = "Not::not")]
+    unread_guidance: bool,
     /// The notices the page's messages told, which a page with no update to follow still holds.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notices: Vec<PageNotice>,
@@ -420,13 +426,19 @@ impl Server {
                         .await
                         .map_err(|error| internal(&error))?
                         .unwrap_or_default();
-                    let dropped = background
+                    let record = background
                         .record_invocation(&card.invocation_id)
                         .await
-                        .map_err(|error| internal(&error))?
-                        .request[TRANSCRIPT_DROPPED_FIELD]
+                        .map_err(|error| internal(&error))?;
+                    let dropped = record.request[TRANSCRIPT_DROPPED_FIELD]
                         .as_bool()
                         .unwrap_or(false);
+                    let unread_guidance = reconciliation.include_unread_guidance
+                        && record
+                            .outcome
+                            .as_ref()
+                            .and_then(|outcome| outcome[UNDELIVERED_GUIDANCE_FIELD].as_array())
+                            .is_some_and(|messages| !messages.is_empty());
                     return smol::unblock(move || {
                         let page = child_transcript_page(
                             &registry,
@@ -455,6 +467,7 @@ impl Server {
                             settled: page.settled,
                             finished,
                             dropped,
+                            unread_guidance,
                             notices: page.notices,
                         })
                     })
@@ -786,6 +799,42 @@ mod tests {
         smol::block_on(background.shutdown()).unwrap();
     }
 
+    #[test_case(None, INVOCATION, false; "legacy_request")]
+    #[test_case(Some(false), INVOCATION, false; "opted_out")]
+    #[test_case(Some(true), INVOCATION, true; "unread_on_older_run")]
+    #[test_case(Some(true), NEWER_INVOCATION, false; "empty_on_newer_run")]
+    fn child_pages_only_flag_unread_guidance_on_request(
+        include: Option<bool>,
+        invocation: &str,
+        unread: bool,
+    ) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let temp = TempDir::new().unwrap();
+        let background = running_tasks(&test, &sid, &temp);
+        sessions_client(&mut test);
+        let mut older = settled_run(&background, TASK, INVOCATION, 0, false);
+        older.outcome = Some(json!({ UNDELIVERED_GUIDANCE_FIELD: [GUIDANCE] }));
+        background.insert_record_for_test(older);
+        let mut newer = settled_run(&background, TASK, NEWER_INVOCATION, 1, false);
+        newer.outcome = Some(json!({ UNDELIVERED_GUIDANCE_FIELD: [] }));
+        background.insert_record_for_test(newer);
+        let mut params =
+            json!({ "sessionId": sid, "taskId": TASK, INVOCATION_ID_FIELD: invocation });
+        if let Some(include) = include {
+            params["includeUnreadGuidance"] = json!(include);
+        }
+        test.server.handle_message(request(TASK_TRANSCRIPT, params));
+        let page = test.awaited_message()["result"].take();
+        assert_eq!(page[INVOCATION_ID_FIELD], invocation);
+        assert_eq!(
+            page.get("unreadGuidance"),
+            unread.then_some(&Value::Bool(true))
+        );
+        assert!(!page.to_string().contains(GUIDANCE));
+        smol::block_on(background.shutdown()).unwrap();
+    }
+
     /// A read naming an invocation shows that run of the task, even once a
     /// newer one started; a read naming none shows the newest.
     #[test_case(Some(INVOCATION), INVOCATION, true; "the_named_older_run")]
@@ -1022,8 +1071,8 @@ mod tests {
             from: None,
         };
         let options = ReconcileRequest {
-            snapshot_id: None,
             have: vec![id.to_string(), CALL.into()],
+            ..Default::default()
         };
         let page = child_transcript_page(
             &ToolRegistry::default(),
@@ -1199,10 +1248,7 @@ mod tests {
             cursor,
             from: None,
         };
-        let options = ReconcileRequest {
-            snapshot_id: None,
-            have: Vec::new(),
-        };
+        let options = ReconcileRequest::default();
 
         let page = child_transcript_page(
             &ToolRegistry::default(),
@@ -1260,6 +1306,7 @@ mod tests {
             from: (!stale).then_some(ReadFrom::End),
         };
         let options = ReconcileRequest {
+            include_unread_guidance: false,
             snapshot_id: Some(if stale {
                 GenerationId::generate()
             } else {
@@ -1451,8 +1498,8 @@ mod tests {
             from: None,
         };
         let options = ReconcileRequest {
-            snapshot_id: None,
             have: vec![CALL.into(), id.to_string()],
+            ..Default::default()
         };
         let page = child_transcript_page(
             &ToolRegistry::default(),
@@ -1969,6 +2016,7 @@ mod tests {
                 settled: Vec::new(),
                 finished: false,
                 dropped: false,
+                unread_guidance: false,
                 notices: vec![PageNotice {
                     event_id: format!("{HISTORY_EVENT}:{message_id}"),
                     event: structured::event(&AgentEvent::Injected {

@@ -25,8 +25,9 @@ export interface Phase {
 }
 
 const NO_HISTORY: History = { keys: [], calls: 0, lastCall: null }
+const AGENT_GUIDANCE = "[Guidance from the agent that started this task]"
 /** Each turn's steps by its items, which stay the same array while no item joins it. */
-const stepsByItems = new WeakMap<readonly string[], History>()
+const stepsByItems = new WeakMap<readonly string[], { prompt: string | null; steps: History }>()
 const historyByTurns = new WeakMap<Turns, History>()
 /** The steps each turn made and what they add up to, by the turns' order, for
  * turns that changed only by an item being written to. */
@@ -37,13 +38,14 @@ function isStep(item: ChatItem | undefined): boolean {
 }
 
 /** The steps among `items`, kept only once every one of them has its item. */
-function turnSteps(entities: Transcript["entities"], items: readonly string[]): History {
+function turnSteps(entities: Transcript["entities"], items: readonly string[], prompt: string | null): History {
   const known = stepsByItems.get(items)
-  if (known !== undefined) return known
+  if (known?.prompt === prompt) return known.steps
   const keys = items.filter((key) => isStep(entities[key]))
+  if (prompt !== null) keys.unshift(prompt)
   const calls = keys.filter((key) => entities[key]?.type === "tool")
   const steps = { keys, calls: calls.length, lastCall: calls.at(-1) ?? null }
-  if (items.every((key) => entities[key] !== undefined)) stepsByItems.set(items, steps)
+  if (items.every((key) => entities[key] !== undefined)) stepsByItems.set(items, { prompt, steps })
   return steps
 }
 
@@ -62,7 +64,15 @@ export function historyOf(transcript: Transcript | undefined): History {
   const { turns, entities } = transcript
   const known = historyByTurns.get(turns)
   if (known !== undefined) return known
-  const steps = turns.order.map((id) => turnSteps(entities, turns.byId[id].items))
+  let started = false
+  const steps = turns.order.map((id) => {
+    const { items, prompt } = turns.byId[id]
+    const message = prompt === null ? undefined : entities[prompt]
+    const guidance = message?.type === "message" && message.role === "user" && !message.aside && (started || message.text.startsWith(AGENT_GUIDANCE))
+    const turn = turnSteps(entities, items, guidance ? prompt : null)
+    started ||= prompt !== null || turn.keys.length > 0
+    return turn
+  })
   const before = historyByOrder.get(turns.order)
   const history = before !== undefined && before.turns.every((turn, index) => turn === steps[index]) ? before.history : joined(steps)
   historyByOrder.set(turns.order, { turns: steps, history })
@@ -75,7 +85,7 @@ export function historyOf(transcript: Transcript | undefined): History {
 function stillOpen(item: ChatItem | undefined): boolean {
   if (item?.type === "tool") return isOpen(item.call.execution)
   if (item?.type === "compaction") return !item.complete
-  return item?.type === "message" && item.durationMs === undefined
+  return item?.type === "message" && item.role !== "user" && item.durationMs === undefined
 }
 
 /** The turn running last: the latest with a prompt or a step. A turn holding
@@ -99,7 +109,11 @@ export function currentStep(transcript: Transcript | undefined, working: boolean
 export function phaseOf(transcript: Transcript, key: string, now: boolean): Phase | null {
   const item = transcript.entities[key]
   if (item?.type === "compaction") return phase("compaction", "", now)
-  if (item?.type !== "message" || item.role === "user") return null
+  if (item?.type !== "message") return null
+  if (item.role === "user") {
+    const text = item.text.startsWith(AGENT_GUIDANCE) ? item.text.slice(AGENT_GUIDANCE.length) : item.text
+    return phase("guidance", brief(text.trim()), false)
+  }
   if (item.role === "agent") return phase("reply", "", now)
   const { title } = now ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
   return phase("thought", title === null ? "" : brief(title), now)
