@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react"
+import { useCallback, useState, type ReactNode } from "react"
 import { ActivityIndicator, Text, View } from "react-native"
 
 import type { AppBinding, AppDetail, AppTool, AppTrigger } from "@/apps/api"
@@ -7,7 +7,9 @@ import { byteSize } from "@/chat/tools/output"
 import { useAppDetail, useAppRuns } from "@/headless/use-apps"
 import { errorMessage } from "@/lib/error-message"
 import type { PillTone } from "@/lib/state-tone"
-import { BottomSheet, SheetTitle } from "~/asks/controls"
+import { useApp } from "@/store"
+import { APP_CHANGED, ToolRunner, type ToolSelection } from "~/apps/tool-runner"
+import { SheetContent, SheetFrame, SheetTitle } from "~/asks/controls"
 import { Button } from "~/ui/button"
 import { DetailRow } from "~/ui/detail-row"
 import { icons } from "~/ui/icons"
@@ -79,7 +81,7 @@ function Card({ children, testID }: { children: ReactNode; testID?: string }) {
   return <View testID={testID} className="gap-1 rounded-lg border border-border p-3">{children}</View>
 }
 
-function ToolCard({ tool }: { tool: AppTool }) {
+function ToolCard({ tool, open }: { tool: AppTool; open: () => void }) {
   return (
     <Card testID={`app-tool-${tool.name}`}>
       <View className="flex-row flex-wrap items-center gap-1.5">
@@ -88,6 +90,7 @@ function ToolCard({ tool }: { tool: AppTool }) {
         {tool.destructive && <StatusPill label={DESTRUCTIVE} tone="error" />}
       </View>
       {tool.description !== "" && <Muted text={tool.description} />}
+      <View className="mt-1 flex-row"><Button label={`Open ${tool.name}`} onPress={open} /></View>
     </Card>
   )
 }
@@ -175,7 +178,7 @@ function Runs({ name }: { name: string }) {
   )
 }
 
-function Detail({ detail, setPaused }: { detail: AppDetail; setPaused: (paused: boolean, trigger?: string) => Promise<void> }) {
+function Detail({ detail, setPaused, open }: { detail: AppDetail; setPaused: (paused: boolean, trigger?: string) => Promise<void>; open: (tool: AppTool) => void }) {
   const health = HEALTH[detail.health]
   return (
     <>
@@ -199,7 +202,7 @@ function Detail({ detail, setPaused }: { detail: AppDetail; setPaused: (paused: 
         {detail.running && <DetailRow label={RUNNING} value={`${detail.running.tool}, started ${relativeTime(detail.running.started_at)}`} />}
       </Section>
       <Section title={TOOLS}>
-        {detail.tools.length === 0 ? <Muted text={NO_TOOLS} /> : detail.tools.map((tool) => <ToolCard key={tool.name} tool={tool} />)}
+        {detail.tools.length === 0 ? <Muted text={NO_TOOLS} /> : detail.tools.map((tool) => <ToolCard key={tool.name} tool={tool} open={() => open(tool)} />)}
       </Section>
       <Section title={TRIGGERS}>
         <Triggers name={detail.name} triggers={detail.triggers} setPaused={setPaused} />
@@ -223,12 +226,22 @@ function Detail({ detail, setPaused }: { detail: AppDetail; setPaused: (paused: 
 /** App `name`'s health, tools, triggers, connections, recent runs and revision, read fresh as the app moves. */
 export function AppSheet({ name, onClose }: { name: string; onClose: () => void }) {
   const { view, reload, setPaused } = useAppDetail(name)
+  const api = useApp((state) => state.appsApi)
+  const revision = useApp((state) => state.appChanges[name]?.revision)
+  const [selection, select] = useState<ToolSelection | null>(null)
+  const back = useCallback(() => select(null), [])
+  const detail = view.state === "ready" && view.detail.name === name ? view.detail : null
+  const current = selection && selection.api === api && selection.app === name && selection.revision === detail?.revision &&
+    (revision === undefined || revision === selection.revision)
   return (
-    <BottomSheet testID="app-sheet" visible onClose={onClose} header={<SheetTitle icon={APP_ICON}>{name}</SheetTitle>}>
-      {view.state === "loading" && <ActivityIndicator testID="app-loading" accessibilityLabel={LOADING_APP} />}
-      {view.state === "missing" && <Notice testID="app-missing" tone="warning" text={noApp(name)} />}
-      {view.state === "failed" && <Notice testID="app-failed" tone="danger" text={view.message} action={<Button testID="app-retry" icon={icons.retry} label={RETRY} onPress={reload} />} />}
-      {view.state === "ready" && <Detail detail={view.detail} setPaused={setPaused} />}
-    </BottomSheet>
+    <SheetFrame testID="app-sheet" visible onClose={() => { back(); onClose() }} header={<SheetTitle icon={APP_ICON}>{name}</SheetTitle>}>
+      {current ? <ToolRunner selection={selection} back={back} reload={reload} /> : <SheetContent>
+        {selection && <Notice tone="warning" text={APP_CHANGED} />}
+        {view.state === "loading" && <ActivityIndicator testID="app-loading" accessibilityLabel={LOADING_APP} />}
+        {view.state === "missing" && <Notice testID="app-missing" tone="warning" text={noApp(name)} />}
+        {view.state === "failed" && <Notice testID="app-failed" tone="danger" text={view.message} action={<Button testID="app-retry" icon={icons.retry} label={RETRY} onPress={reload} />} />}
+        {detail && <Detail detail={detail} setPaused={setPaused} open={(tool) => select({ api, app: name, revision: detail.revision, tool })} />}
+      </SheetContent>}
+    </SheetFrame>
   )
 }

@@ -98,7 +98,9 @@ When the phone stops the app, or you swipe it away, the app opens again on the c
 
 ### Check Apps on the phone
 
-`Apps` lists the selected server’s apps, with those that need attention first. Tap an app to check its latest runs, inspect its tools and connections, or pause and resume triggers. To use an app’s custom interface, open it on the web.
+`Apps` lists the selected server's apps, with those that need attention first. Tap an app to check its latest runs, inspect its tools and connections, or pause and resume triggers. To use an app's custom interface, open it on the web.
+
+To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{}` for a tool that takes no input. Tap `Review call`, check the input, then tap `Run tool`. If the server asks for confirmation, review the connections and permissions before you choose `Allow once` or `Decline`.
 
 ### Start a session
 
