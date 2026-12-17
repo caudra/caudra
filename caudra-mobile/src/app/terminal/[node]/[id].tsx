@@ -19,6 +19,7 @@ import TerminalDom, { type TerminalHandle } from "~/dom/terminal"
 import { useDark } from "~/dom/use-dark"
 import { useLastScreen } from "~/navigation/remember-screen"
 import { EdgeNavigation } from "~/navigation/edge-navigation"
+import type { SwitcherTab } from "~/navigation/switcher"
 import { fileHref } from "~/navigation/routes"
 import { useCurrentCheck } from "~/navigation/use-current-check"
 import { nativeNotifier } from "~/servers/notifier"
@@ -44,7 +45,7 @@ const ONLINE = "online"
 const FILL = { flex: 1 }
 /** Android's keyboard apps send keys to xterm's field, which turns off suggestions and corrections, as they do in
  * Termux: no suggestions or toolbar. The compose field keeps them. */
-const DOM_PROPS = { style: FILL, plainFieldsTakeKeys: true }
+const DOM_PROPS = { style: FILL, plainFieldsTakeKeys: true, nestedScrollEnabled: false }
 const SCREEN_KIND = "terminal"
 const LINK_FAILED = "Could not open the link."
 const RELEASE_VARIANT = "prod"
@@ -235,9 +236,8 @@ function TerminalScreen({ server, storage, node, id }: { server: string; storage
 
 export default function TerminalRoute() {
   const params = useLocalSearchParams<{ node: string; id: string }>()
-  const [switching, setSwitching] = useState(false)
-  return <ServerScreen>{(connection) => <View className="flex-1">
+  const [switching, setSwitching] = useState<SwitcherTab | null>(null)
+  return <ServerScreen>{(connection) => <EdgeNavigation connection={connection} tab={switching} show={setSwitching}>
     <TerminalScreen server={connection.id} storage={connection.storage} node={nodeIdSchema.parse(params.node)} id={Number(params.id)} />
-    <EdgeNavigation connection={connection} visible={switching} show={setSwitching} />
-  </View>}</ServerScreen>
+  </EdgeNavigation>}</ServerScreen>
 }

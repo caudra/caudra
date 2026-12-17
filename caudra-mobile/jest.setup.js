@@ -1,3 +1,8 @@
+jest.mock("react-native-gesture-handler", () => ({
+  GestureHandlerRootView: require("react-native").View,
+  GestureDetector: require("react-native").View,
+  useManualGesture: () => ({}),
+}))
 require("react-native-reanimated").setUpTests()
 // The native View mock supplies measure(), but not the synchronous layout API.
 require("react-native").View.prototype.getBoundingClientRect = () => ({ top: 0, bottom: 0 })

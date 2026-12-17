@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, jest, test } from "@jest/globals"
 import { useState, type ComponentType } from "react"
-import { Text } from "react-native"
+import { Dimensions, Text } from "react-native"
 import { act, fireEvent, screen } from "@testing-library/react-native"
 import { router, Stack } from "expo-router"
 
 import type { ListedSession } from "@/sessions/api"
 import { StoreContext } from "@/store"
 import { EdgeNavigation } from "~/navigation/edge-navigation"
-import { TERMINALS } from "~/navigation/switcher"
+import { TERMINALS, type SwitcherTab } from "~/navigation/switcher"
 import type { ServerConnection } from "~/servers/connection"
 import { quietStore } from "~/test/quiet-store"
 
@@ -31,11 +31,10 @@ const { renderRouter } = jest.requireActual<RouterTesting>("expo-router/testing-
 jest.mock("~/servers/use-server-name", () => ({ useServerName: () => "Studio" }))
 
 function Host({ sessionId }: { sessionId?: string }) {
-  const [open, setOpen] = useState(true)
-  return <>
-    {!open && <Text>{CLOSED}</Text>}
-    <EdgeNavigation connection={CONNECTION} sessionId={sessionId} visible={open} show={setOpen} />
-  </>
+  const [tab, show] = useState<SwitcherTab | null>("Sessions")
+  return <EdgeNavigation connection={CONNECTION} sessionId={sessionId} tab={tab} show={show}>
+    {!tab && <Text>{CLOSED}</Text>}
+  </EdgeNavigation>
 }
 
 async function show(sessionId?: string) {
@@ -114,41 +113,86 @@ async function edges() {
   return stack
 }
 
-function gesture(side: "left" | "right") {
-  const handle = screen.getByTestId(`edge-${side}`)
-  return (event: string, inward: number, up: number, fingers = 1) => fireEvent(handle, `responder${event}`, {
-    nativeEvent: { pageX: side === "left" ? 5 + inward : 395 - inward, pageY: 400 - up, touches: Array(fingers).fill({}) },
+type Touch = { numberOfTouches: number; changedTouches: { x: number; y: number }[] }
+type Events = Record<"onTouchesDown" | "onTouchesMove" | "onTouchesUp", (event: Touch) => void> & {
+  onFinalize: (event: { canceled: boolean }) => void
+}
+let mockGesture: Events
+const mockTap = jest.fn()
+const mockActivate = jest.fn()
+jest.mock("~/terminal/use-terminal-keys", () => ({ useKeyTap: () => mockTap }))
+jest.mock("react-native-gesture-handler", () => ({
+  GestureHandlerRootView: require("react-native").View,
+  GestureDetector: require("react-native").View,
+  useManualGesture: (events: Events) => { mockGesture = events },
+  GestureStateManager: {
+    activate: () => mockActivate(),
+    fail: () => mockGesture.onFinalize({ canceled: true }),
+    deactivate: () => mockGesture.onFinalize({ canceled: false }),
+  },
+}))
+
+function gesture(x: number, y: number) {
+  mockTap.mockClear()
+  mockActivate.mockClear()
+  return (event: keyof Omit<Events, "onFinalize">, dx = 0, dy = 0, fingers = 1) => act(async () => {
+    mockGesture[event]({ numberOfTouches: fingers, changedTouches: [{ x: x + dx, y: y + dy }] })
+    jest.runAllTicks()
   })
 }
 
-test.each(["left", "right"] as const)("up then inward from the %s edge opens only on release", async (side) => {
+const right = Dimensions.get("window").width - 4
+
+test.each([
+  ["Sessions", 4, 90, 65, -40],
+  ["Projects", 4, 590, 65, 40],
+  [TERMINALS, right, 720, -65, -40],
+] as const)("%s gives feedback once after the turn and opens on release", async (target, x, y, dx, dy) => {
   const stack = await edges()
-  const touch = gesture(side)
-  await touch("Grant", 0, 0)
-  await touch("Move", 3, 40)
-  await touch("Move", 65, 40)
+  const touch = gesture(x, y)
+  await touch("onTouchesDown")
+  await touch("onTouchesMove", 1, dy)
+  expect(mockActivate).not.toHaveBeenCalled()
+  expect(mockTap).not.toHaveBeenCalled()
+  await touch("onTouchesMove", dx, dy)
+  await touch("onTouchesMove", dx, dy)
+  expect(mockActivate).toHaveBeenCalledTimes(1)
+  expect(mockTap).toHaveBeenCalledTimes(1)
+  expect(screen.getByTestId("edge-hint")).toHaveTextContent(target)
   expect(screen.queryByTestId("switcher")).toBeNull()
   expect(stack()).toEqual(["index"])
-  await touch("Release", 65, 40, 0)
-  if (side === "left") expect(screen.getByRole("tab", { name: "Sessions" })).toBeSelected()
-  else expect(stack()).toEqual(["index", "terminals"])
+  await touch("onTouchesUp", dx, dy, 0)
+  expect(screen.queryByTestId("edge-hint")).toBeNull()
+  if (target === TERMINALS) expect(stack()).toEqual(["index", "terminals"])
+  else expect(screen.getByRole("tab", { name: target })).toBeSelected()
 })
 
-test("straight swipes, downward starts, reversals, interruptions and second fingers do not open the switcher", async () => {
-  await edges()
-  const touch = gesture("left")
-  for (const [firstX, firstY, lastX, lastY] of [[35, 0, 90, 50], [0, -30, 65, 40], [0, 40, 0, 80], [0, 40, 10, 40]]) {
-    await touch("Grant", 0, 0)
-    await touch("Move", firstX, firstY)
-    if (lastX === 10) await touch("Move", 65, 40)
-    await touch("Release", lastX, lastY, 0)
-    expect(screen.queryByTestId("switcher")).toBeNull()
+test("Back, scrolling, off-edge starts and down then left stay with the screen", async () => {
+  const stack = await edges()
+  for (const [x, firstX, firstY, dx, dy] of [[4, 35, 0, 90, -50], [4, 0, -40, 0, -80], [90, 0, -40, 65, -40], [right, 0, 40, -65, 40]]) {
+    const touch = gesture(x, 100)
+    await touch("onTouchesDown")
+    await touch("onTouchesMove", firstX, firstY)
+    await touch("onTouchesMove", dx, dy)
+    await touch("onTouchesUp", dx, dy, 0)
+    expect(mockActivate).not.toHaveBeenCalled()
+    expect(mockTap).not.toHaveBeenCalled()
   }
-  for (const event of ["Terminate", "Start"]) {
-    await touch("Grant", 0, 0)
-    await touch("Move", 0, 40)
-    await touch(event, 0, 40, 2)
-    await touch("Release", 65, 40, 0)
+  expect(screen.queryByTestId("switcher")).toBeNull()
+  expect(stack()).toEqual(["index"])
+})
+
+test("retraction, cancellation and another finger clear feedback without navigation", async () => {
+  await edges()
+  for (const end of ["retract", "cancel", "second"]) {
+    const touch = gesture(4, 300)
+    await touch("onTouchesDown")
+    await touch("onTouchesMove", 0, -40)
+    await touch("onTouchesMove", 70, -40)
+    if (end === "retract") await touch("onTouchesUp", 10, -40, 0)
+    else if (end === "cancel") await act(async () => { mockGesture.onFinalize({ canceled: true }); jest.runAllTicks() })
+    else await touch("onTouchesDown", 30, 0, 2)
+    expect(screen.queryByTestId("edge-hint")).toBeNull()
     expect(screen.queryByTestId("switcher")).toBeNull()
   }
 })

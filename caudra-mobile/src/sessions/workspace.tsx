@@ -100,8 +100,8 @@ function ScopedSessions({ group, connection }: { group: SessionGroup; connection
     ListFooterComponent={error ? <Pressable accessibilityRole="button" className="p-4" onPress={() => void load(page?.nextCursor ?? undefined)}><Text className="text-destructive">Could not load sessions · Retry</Text></Pressable> : loading && page?.nextCursor ? <ActivityIndicator /> : undefined} />
 }
 
-export function Workspace({ connection, initialFilter }: { connection: WorkspaceConnection; initialFilter?: TriageFilter }) {
-  const [projects, showProjects] = useState(false)
+export function Workspace({ connection, initialFilter, initialProjects = false }: { connection: WorkspaceConnection; initialFilter?: TriageFilter; initialProjects?: boolean }) {
+  const [projects, showProjects] = useState(initialProjects)
   const [scope, setScope] = useState<Scope>()
   const serverName = useServerName()
   const local = useApp(state => state.projectTree)

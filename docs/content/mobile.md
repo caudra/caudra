@@ -67,7 +67,13 @@ Use `Home` to check the selected server, `Workspace` to find a session, and `App
 
 ### Find sessions in Workspace
 
-In a chat or terminal, start at the short mark halfway down either edge. Swipe up, then toward the middle without lifting your finger. Release to open `Sessions` from the left edge or `Terminals` from the right. To browse worktrees, choose `Projects` beside `Sessions`.
+In a chat or terminal, start anywhere along an edge. Change direction without lifting your finger. Release when the destination appears.
+
+| Start | Swipe | Opens |
+| --- | --- | --- |
+| Left edge | Up then right | `Sessions` |
+| Left edge | Down then right | `Projects` |
+| Right edge | Up then left | `Terminals` |
 
 You can also tap the chat title to open the switcher. It has a `Terminals` button above the tabs.
 

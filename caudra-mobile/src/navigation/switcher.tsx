@@ -13,7 +13,9 @@ const SWITCHER_TITLE = "Switch to"
 export const TERMINALS = "Terminals"
 const BODY_FRACTION = 0.72
 
-export function Switcher({ connection, onClose }: { connection: ServerConnection; onClose: () => void }) {
+export type SwitcherTab = "Sessions" | "Projects"
+
+export function Switcher({ connection, tab, onClose }: { connection: ServerConnection; tab: SwitcherTab; onClose: () => void }) {
   const navigation = useNavigation()
   const { height } = useWindowDimensions()
   const left = useEffectEvent(onClose)
@@ -33,7 +35,7 @@ export function Switcher({ connection, onClose }: { connection: ServerConnection
       </View>
     }>
       <View className="shrink" style={{ height: height * BODY_FRACTION }}>
-        <Workspace connection={connection} />
+        <Workspace connection={connection} initialProjects={tab === "Projects"} />
       </View>
     </SheetFrame>
   )
