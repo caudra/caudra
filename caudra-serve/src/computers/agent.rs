@@ -13,9 +13,10 @@ use axum::{Extension, Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_READ_BYTES,
-    DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES, MAX_READ_BYTES,
-    MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply, SinceReply,
+    AGENT_PATH, ActResult, AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS,
+    DEFAULT_READ_BYTES, DescribeReply, ExecReply, MAX_EXEC_TIMEOUT_SECS, MAX_FILE_BYTES,
+    MAX_READ_BYTES, MAX_SINCE_BYTES, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, ReadReply,
+    SinceReply,
 };
 use caudra_computer::backend::{
     BackendError, Command, ExecEvent, ExecRun, ExecSpec, FileRead, ProcessSpec,
@@ -59,6 +60,8 @@ const EXEC_LOST: &str = "the command's start ended without an answer";
 const CONTROL_FIELD: &str = "control";
 /// How long killing a command may take before the server gives up on it.
 const KILL_BUDGET: Duration = Duration::from_secs(10);
+/// The field of an `act` answer saying whether its input went out.
+const RESULT_FIELD: &str = "result";
 
 /// The routes only the command line's secret opens. A session's agent sends the secret it read
 /// from the server's record, as `caudra computer` does, so the server answers its calls as it
@@ -276,6 +279,11 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
                 opener: inside.opener,
             })
         }
+        AgentRequest::Drive { name, event } => {
+            let target = service.computers().await?.desktop(&name, expecting).await?;
+            service.codrives().on_run(target.computer, session, event)?;
+            json!({ "computer": name })
+        }
         request @ (AgentRequest::Screenshot { .. }
         | AgentRequest::Click { .. }
         | AgentRequest::DoubleClick { .. }
@@ -287,13 +295,19 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Clipboard { .. }
         | AgentRequest::Desktop { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            desktop::answer(service, request, expected, call.control, session).await?
+            let admitted = admitted(service, &request, expecting).await?;
+            let answer = desktop::answer(service, request, expected, call.control, session).await?;
+            stepped(service, admitted, &answer);
+            answer
         }
         request @ (AgentRequest::Observe { .. }
         | AgentRequest::Act { .. }
         | AgentRequest::WaitFor { .. }) => {
             let session = session.as_deref().unwrap_or_default();
-            observe::answer(service, request, expected, call.control, session).await?
+            let admitted = admitted(service, &request, expecting).await?;
+            let answer = observe::answer(service, request, expected, call.control, session).await?;
+            stepped(service, admitted, &answer);
+            answer
         }
         AgentRequest::Preview { request } => {
             let session = session.as_deref().unwrap_or_default();
@@ -308,6 +322,47 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
             desktop::hold(service, request, expected, session).await?
         }
     })
+}
+
+/// The computer whose desktop input `request` sends, once the run driving it is not held
+/// paused. `None` for a call that sends no input.
+async fn admitted(
+    service: &ComputerService,
+    request: &AgentRequest,
+    expected: Option<&ComputerId>,
+) -> Result<Option<ComputerId>, ComputerRefusal> {
+    let sends_input = matches!(
+        request,
+        AgentRequest::Click { .. }
+            | AgentRequest::DoubleClick { .. }
+            | AgentRequest::Move { .. }
+            | AgentRequest::Drag { .. }
+            | AgentRequest::Scroll { .. }
+            | AgentRequest::Type { .. }
+            | AgentRequest::Key { .. }
+            | AgentRequest::Act { .. }
+            | AgentRequest::Clipboard { text: Some(_), .. }
+    );
+    let Some(name) = request.computer().filter(|_| sends_input) else {
+        return Ok(None);
+    };
+    let computer = service
+        .computers()
+        .await?
+        .desktop(name, expected)
+        .await?
+        .computer;
+    service.codrives().admit(computer)?;
+    Ok(Some(computer))
+}
+
+/// Uses up the step the user let through once input went out, which an `act` refused before
+/// any input did not send.
+fn stepped(service: &ComputerService, admitted: Option<ComputerId>, answer: &Value) {
+    let refused_before_input = answer[RESULT_FIELD] == json!(ActResult::StaleBeforeInput);
+    if let Some(computer) = admitted.filter(|_| !refused_before_input) {
+        service.codrives().stepped(computer);
+    }
 }
 
 /// Refuses a call on `terminal` that the user approved in the computer `approved` when the
@@ -745,13 +800,17 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
         AGENT_PATH, ActReply, ActResult, AgentCall, AgentReply, AgentRequest, ClipboardReply,
-        ControlReply, DescribeReply, ElementOp, ExecReply, HoldState, MAX_CLIPBOARD_BYTES,
-        MAX_FILE_BYTES, MAX_KEYS_BYTES, ObserveReply, PROTOCOL_VERSION, PointerButton,
-        PreviewReply, ReadReply, ScreenshotReply, SinceReply, WaitForReply,
+        ControlReply, DescribeReply, EDITABLE_STATE, ElementOp, ExecReply, FOCUSED_STATE,
+        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, ObserveReply,
+        PROTOCOL_VERSION, PointerButton, PreviewReply, RUN_PAUSED, ReadReply, ScreenshotReply,
+        SinceReply, TERMINAL_ROLE as WIRE_TERMINAL_ROLE, WaitForReply,
     };
+    use caudra_browser::codrive::{RunEvent, RunStep, StepStatus};
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
     use caudra_computer::catalog::{A11Y_LABEL, USER_LABEL, VNC_LABEL};
-    use caudra_computer::desktop::a11y::{A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale};
+    use caudra_computer::desktop::a11y::{
+        self, A11yError, HELPER_VERSION, MAX_HELPER_BYTES, Stale,
+    };
     use caudra_computer::desktop::control::{AgentCursor, Controls, Owner};
     use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use caudra_computer::desktop::input::{self, Button, Input};
@@ -779,10 +838,13 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
+    use super::super::codrive::DESKTOP_ANOTHER_RUN;
     use super::super::desktop::{
         CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD, WITHDRAWN_TOOK_CONTROL, WITHDRAWN_USER_HOLDS,
     };
-    use super::super::observe::{FOCUS_MISSED, NOT_EDITABLE, TYPE_NEEDS_TEXT, helper_command};
+    use super::super::observe::{
+        FOCUS_MISSED, NOT_EDITABLE, NOT_FOCUSED, TYPE_NEEDS_TEXT, helper_command,
+    };
     use super::super::viewer::view;
     use super::{Capture, ComputerRefusal, NEWLINE, since};
     use crate::link::{ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission};
@@ -868,6 +930,14 @@ mod tests {
     const UNKNOWN_ELEMENT: &str = "e9";
     const FIRST_ELEMENT: &str = "e1";
     const WAIT_SECS: u64 = 1;
+    const RUN: &str = "crn_save-notes";
+    const OTHER_RUN: &str = "crn_other";
+    const GOAL: &str = "save the notes";
+    const STEER: &str = "use the File menu";
+    const RUN_MESSAGE: &str = "run";
+    const STEP_OP: &str = "click";
+    const DRIVING: &str = "driving";
+    const STEP_TARGET: [f64; 4] = [124.0, 199.0, 32.0, 32.0];
 
     struct Rig {
         server: TestServer,
@@ -2462,12 +2532,42 @@ mod tests {
         }
 
         fn observe(&self, marks: bool) -> Result<ObserveReply, String> {
+            self.observe_for(marks, None)
+        }
+
+        /// Observes as run `run` does, which reads what the user told it.
+        fn observe_for(&self, marks: bool, run: Option<&str>) -> Result<ObserveReply, String> {
             self.call(AgentRequest::Observe {
                 name: NAME.to_owned(),
                 max_dimension: None,
                 marks,
+                run: run.map(str::to_owned),
             })
             .map(|observed| serde_json::from_value(observed).unwrap())
+        }
+
+        fn drive(&self, event: RunEvent) -> Result<Value, String> {
+            self.call(AgentRequest::Drive {
+                name: NAME.to_owned(),
+                event,
+            })
+        }
+
+        /// Starts run [`RUN`] on the desktop, with a viewer open that watches it.
+        fn driven(&self) -> Viewer {
+            let mut viewer = self.viewer(None);
+            let start = RunEvent::Start {
+                run: RUN.to_owned(),
+                goal: GOAL.to_owned(),
+            };
+            self.drive(start).unwrap();
+            self.server.block_on(async {
+                let mut shown = told(&mut viewer, RUN_MESSAGE).await;
+                while shown[DRIVING].is_null() {
+                    shown = told(&mut viewer, RUN_MESSAGE).await;
+                }
+            });
+            viewer
         }
 
         fn act(
@@ -2716,14 +2816,156 @@ mod tests {
         assert_eq!(desktop.inputs(), click);
     }
 
-    #[test]
-    fn typing_into_a_button_is_refused_unsent() {
+    #[test_case(ElementOp::Type ; "type")]
+    #[test_case(ElementOp::TypeFocused ; "type_focused")]
+    fn typing_into_a_button_is_refused_unsent(op: ElementOp) {
         let (rig, desktop, observed) = observed_save();
 
-        let refused = rig.act(&observed.observation, ElementOp::Type, Some(TYPED));
+        let refused = rig.act(&observed.observation, op, Some(TYPED));
 
         assert_eq!(refused, Err(NOT_EDITABLE.to_owned()));
         assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn typing_into_the_focused_field_sends_its_keys_without_a_click() {
+        let (rig, desktop, observed) = observed_with(field(true));
+
+        let acted = rig
+            .act(&observed.observation, ElementOp::TypeFocused, Some(TYPED))
+            .unwrap();
+
+        let expected = keys::typed(TYPED).unwrap();
+        assert_eq!(acted.result, ActResult::Changed);
+        assert_eq!(acted.input.unwrap().sent, expected.len());
+        assert_eq!(desktop.inputs(), expected);
+    }
+
+    #[test]
+    fn typing_into_a_field_without_the_focus_is_refused_before_any_input() {
+        let (rig, desktop, observed) = observed_with(field(false));
+
+        let acted = rig
+            .act(&observed.observation, ElementOp::TypeFocused, Some(TYPED))
+            .unwrap();
+
+        assert_eq!(acted.result, ActResult::StaleBeforeInput);
+        assert_eq!(acted.reason.as_deref(), Some(NOT_FOCUSED));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn the_desktop_and_its_helper_name_focus_and_editing_alike() {
+        assert_eq!(
+            [FOCUSED_STATE, EDITABLE_STATE, WIRE_TERMINAL_ROLE],
+            [a11y::FOCUSED, a11y::EDITABLE, a11y::TERMINAL_ROLE]
+        );
+    }
+
+    #[test]
+    fn a_paused_run_holds_the_agents_input_until_the_user_lets_one_step_through() {
+        let (rig, desktop, observed) = observed_save();
+        let mut viewer = rig.driven();
+        rig.say(&mut viewer, json!({"type": "pause"}));
+
+        let paused = rig.act(&observed.observation, ElementOp::Click, None);
+        let unsent = desktop.inputs().is_empty();
+        rig.say(&mut viewer, json!({"type": "step"}));
+        let stepped = rig.act(&observed.observation, ElementOp::Click, None);
+        let again = rig.observe(false).unwrap();
+        let held = rig.act(&again.observation, ElementOp::Click, None);
+
+        assert_eq!(paused, Err(RUN_PAUSED.to_owned()));
+        assert!(unsent);
+        assert_eq!(stepped.unwrap().result, ActResult::Changed);
+        assert_eq!(held, Err(RUN_PAUSED.to_owned()));
+        assert_eq!(desktop.inputs(), input::click(SAVE_CENTER, Button::Left, 1));
+    }
+
+    #[test]
+    fn a_paused_run_holds_the_agents_clipboard_writes_but_not_its_reads() {
+        let (rig, _desktop, _observed) = observed_save();
+        rig.backend()
+            .on_exec(Command::Shell(SET_CLIPBOARD.to_owned()), canned(b"", 0));
+        rig.backend().on_exec(
+            Command::Shell(GET_CLIPBOARD.to_owned()),
+            canned(CLIPBOARD_TEXT.as_bytes(), 0),
+        );
+        let mut viewer = rig.driven();
+        rig.say(&mut viewer, json!({"type": "pause"}));
+        let execs = rig.backend().execs();
+
+        let paused = rig.clipboard(Some(CLIPBOARD_TEXT));
+        let unrun = rig.backend().execs() == execs;
+        let read = rig.clipboard(None);
+        rig.say(&mut viewer, json!({"type": "step"}));
+        let stepped = rig.clipboard(Some(CLIPBOARD_TEXT));
+        let held = rig.clipboard(Some(CLIPBOARD_TEXT));
+
+        assert_eq!(paused, Err(RUN_PAUSED.to_owned()));
+        assert!(unrun);
+        assert_eq!(read.unwrap()["text"], CLIPBOARD_TEXT);
+        assert_eq!(stepped, Ok(json!({"bytes": CLIPBOARD_TEXT.len()})));
+        assert_eq!(held, Err(RUN_PAUSED.to_owned()));
+    }
+
+    #[test]
+    fn a_runs_observation_carries_what_the_user_steered_once() {
+        let (rig, _desktop, _observed) = observed_save();
+        let mut viewer = rig.driven();
+        rig.say(&mut viewer, json!({"type": "steer", "text": STEER}));
+
+        let read = rig.observe_for(false, Some(RUN)).unwrap().run.unwrap();
+        let again = rig.observe_for(false, Some(RUN)).unwrap().run.unwrap();
+        let unnamed = rig.observe(false).unwrap().run;
+
+        assert_eq!(read.steer, [STEER]);
+        assert!(again.steer.is_empty());
+        assert_eq!(unnamed, None);
+    }
+
+    #[test]
+    fn a_viewer_sees_the_runs_step_and_the_run_end() {
+        let (rig, _desktop, _observed) = observed_save();
+        let mut viewer = rig.driven();
+        let step = RunStep {
+            op: Some(STEP_OP.to_owned()),
+            target: Some(STEP_TARGET),
+            top: Vec::new(),
+            status: StepStatus::Acting,
+        };
+
+        rig.drive(RunEvent::Step {
+            run: RUN.to_owned(),
+            step,
+        })
+        .unwrap();
+        let stepped = rig.server.block_on(told(&mut viewer, RUN_MESSAGE));
+        rig.drive(RunEvent::End {
+            run: RUN.to_owned(),
+            waiting: None,
+        })
+        .unwrap();
+        let ended = rig.server.block_on(told(&mut viewer, RUN_MESSAGE));
+
+        assert_eq!(stepped[DRIVING]["run"], RUN);
+        assert_eq!(stepped["step"]["run"], RUN);
+        assert_eq!(stepped["step"]["target"], json!(STEP_TARGET));
+        assert_eq!(ended[DRIVING], Value::Null);
+        assert_eq!(ended["step"], Value::Null);
+    }
+
+    #[test]
+    fn another_runs_start_on_a_driven_desktop_is_refused() {
+        let (rig, _desktop, _observed) = observed_save();
+        let _viewer = rig.driven();
+
+        let refused = rig.drive(RunEvent::Start {
+            run: OTHER_RUN.to_owned(),
+            goal: GOAL.to_owned(),
+        });
+
+        assert_eq!(refused, Err(DESKTOP_ANOTHER_RUN.to_owned()));
     }
 
     #[test]

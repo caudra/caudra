@@ -132,6 +132,7 @@ impl MobileSession {
             | Alert::Failed
             | Alert::Review
             | Alert::Browser
+            | Alert::Desktop
             | Alert::App => None,
         }
     }

@@ -54,6 +54,28 @@ Holding the desktop stops the agent's desktop calls, not its commands. A command
 
 The builtin `caudra-computers` [skill](/docs/skills/#caudra-computers) teaches the agent when to use each call, to tell you why before it creates or removes a computer, and that your permissions hold per computer.
 
+## Runs
+
+`computer.run(name, { goal, inputs })` lets the [decision engine](/docs/providers/#decision-endpoints) drive a desktop toward a goal, such as "write hello in the text editor and save it as ~/hello.txt". Each step observes the active window, the engine picks one action and its element, and `act` sends it. To check the desktop between actions, use `computer.step` for one decision and at most one action. A run needs an active decision endpoint with its `computer` feature on, and fails with a message that says so otherwise.
+
+| Option | Effect |
+| --- | --- |
+| `max_steps` | Limits actions per call, 30 by default. |
+| `max_decisions` | Limits decisions per call, 90 by default. |
+| `max_unchanged` | Stops the run after this many observations in a row show the screen unchanged, 3 by default. |
+| `max_seconds` | Limits the call's time, 300 seconds by default, never past the snippet's deadline. |
+| `max_usd` | Limits what the run spends on the model that writes field text. |
+
+- A run sends at most one input per observation, and never the same action twice to a screen that did not change. After an input whose effect is unknown, it sends nothing until the screen changes.
+- A run reports `done` only once a fresh look at the screen shows the goal met.
+- On a screen that lists no elements, an engine that takes images narrows a grid over the screenshot to the point it clicks.
+- A run that lacks confidence stops for guidance.
+- A run types text the engine picked from `inputs`, else text the `Browser` [model job](/docs/providers/#model-jobs) writes, else it stops with `needs: "text"`. A password field takes only text you pass in `inputs` or with `resume`.
+- The result's `status` is `done`, `needs`, `blocked`, `limit`, or `agent`, as for a [browser run](/docs/serve/browser/#browser-runs). Only the starting session can resume an unfinished run with `computer.run(name, { resume: run, text, guidance, inputs })`.
+- A run asks once, as a click does. Taking the desktop over stops the run with `needs: "user"`.
+
+A desktop that a run drives shows `Agent is driving. Take over to use the desktop.` above the screen, with the controls a [browser run](/docs/serve/browser/#co-drive-a-run) has. `Pause` holds the run's next input, including a clipboard write, `Step` lets one through, `Resume` lets the run go on, and the steer box sends the run up to 500 characters of guidance. A box marks the element the run acts on next, beside the five likeliest actions. When a run stops for you, the desktop shows why, and with [push notifications](/docs/mobile/push/) on, your devices get `Waits for you on a computer`.
+
 ## Permissions
 
 A computer keeps the agent's commands away from your machine, and your permissions decide what runs inside it:

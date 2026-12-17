@@ -42,6 +42,11 @@ export const statsMessageSchema = z.strictObject({
   rttMs: z.number(), level: natural, quality: natural, scale: z.number(),
 })
 
+/** The run that drives a tab or a desktop: `Driving` in `caudra-browser/src/codrive.rs`. */
+export const drivingSchema = z.strictObject({
+  run: z.string(), goal: z.string(), paused: z.boolean(), waiting: z.string().nullable(),
+})
+
 export const tabSchema = z.strictObject({
   id: z.string(),
   url: z.string(),
@@ -55,10 +60,7 @@ export const tabSchema = z.strictObject({
   canForward: z.boolean(),
   dialog: z.strictObject({ id: z.number().int(), kind: z.string(), message: z.string(), defaultPrompt: z.string() }).nullable(),
   fileChooser: z.strictObject({ mode: z.string() }).nullable(),
-  /** The run that drives the tab: `Driving` in `caudra-browser/src/codrive.rs`. */
-  driving: z.strictObject({
-    run: z.string(), goal: z.string(), paused: z.boolean(), waiting: z.string().nullable(),
-  }).nullable(),
+  driving: drivingSchema.nullable(),
   /** Requests the profile's filter lists stopped since the tab's page loaded. */
   blocked: natural,
   hold: holdSchema.nullable(),
@@ -106,6 +108,12 @@ export const tabSchema = z.strictObject({
 
 export const runStepStatusSchema = z.enum(["acting", "waiting", "stopped", "done"])
 const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
+/** One decision of run `run`: `RunStep` in `caudra-browser/src/codrive.rs`. `target` is
+ * `[x, y, width, height]` in the pixels of the page or desktop it acts on. */
+export const runStepSchema = z.strictObject({
+  run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
+  top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
+})
 
 const consoleEntrySchema = z.strictObject({ level: z.string(), text: z.string(), url: z.string().nullable(), ts: z.number() })
 const pickerSchema = z.strictObject({
@@ -216,10 +224,7 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("download"), download: downloadSchema, path: z.string().optional() }),
   z.strictObject({ type: z.literal("agentCursor"), tab: z.string(), x: z.number(), y: z.number(), action: z.string() }),
   z.strictObject({ type: z.literal("cursor"), tab: z.string(), cursor: cursorSchema }),
-  z.strictObject({
-    type: z.literal("runStep"), tab: z.string(), run: z.string(), op: z.string().nullable(), target: rectSchema.nullable(),
-    top: z.array(z.strictObject({ label: z.string(), probability: z.number() })), status: runStepStatusSchema,
-  }),
+  runStepSchema.extend({ type: z.literal("runStep"), tab: z.string() }),
   z.strictObject({ type: z.literal("needSwitch"), id: z.string().nullable() }),
   statsMessageSchema,
   z.strictObject({ type: z.literal("grab"), payload: z.unknown().nullable(), error: z.string().nullable() }),
@@ -395,6 +400,7 @@ export type BlockedRequest = z.infer<typeof blockedRequestSchema>
 export type Capture = z.infer<typeof captureSchema>
 export type CaptureKind = z.infer<typeof captureKindSchema>
 export type RunStepMessage = Extract<ServerMessage, { type: "runStep" }>
+export type RunStep = z.infer<typeof runStepSchema>
 export type Driving = NonNullable<Tab["driving"]>
 export type TabHold = NonNullable<Tab["hold"]>
 export type TabApproval = NonNullable<Tab["approval"]>

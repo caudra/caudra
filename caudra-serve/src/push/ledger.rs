@@ -59,7 +59,7 @@ pub(super) struct Stamp {
 pub(super) enum Wait {
     /// The session's answer, or the inbox's review.
     Answer,
-    /// A browser tab a run stopped in for the user.
+    /// A browser tab or a desktop a run stopped in for the user.
     Browser,
 }
 
@@ -69,7 +69,7 @@ impl Wait {
             Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Review => {
                 Some(Self::Answer)
             }
-            Alert::Browser => Some(Self::Browser),
+            Alert::Browser | Alert::Desktop => Some(Self::Browser),
             Alert::Finished | Alert::Failed | Alert::App => None,
         }
     }

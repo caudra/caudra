@@ -76,6 +76,7 @@ pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
 pub(super) const BROWSER_BODY: &str = "Waits for you in the browser";
+const DESKTOP_BODY: &str = "Waits for you on a computer";
 const APP_BODY: &str = "From an app";
 /// One per device, so a newer digest replaces the one in the shade.
 pub(super) const DIGEST_ID: &str = "digest";
@@ -103,6 +104,10 @@ pub(crate) enum Alert {
     Review,
     /// A run in the built-in browser stopped for the user, as for a human check.
     Browser,
+    /// A run on a computer's desktop stopped for the user. The apps show it as they show a
+    /// browser run's.
+    #[serde(rename = "browser")]
+    Desktop,
     /// An app's trigger handler tells the user something.
     App,
 }
@@ -141,6 +146,7 @@ impl Alert {
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
             Self::Browser => BROWSER_BODY,
+            Self::Desktop => DESKTOP_BODY,
             Self::App => APP_BODY,
         }
     }
@@ -246,7 +252,8 @@ impl Budget {
             | Alert::Plan
             | Alert::Secret
             | Alert::Review
-            | Alert::Browser => Self::Ask,
+            | Alert::Browser
+            | Alert::Desktop => Self::Ask,
             Alert::Finished | Alert::Failed | Alert::App => Self::Routine,
         }
     }
@@ -313,24 +320,26 @@ fn backoff(attempt: u32) -> Duration {
     FIRST_BACKOFF * 2u32.pow(attempt)
 }
 
-/// The browser tabs runs left waiting for the user, by run and tab, with
-/// the session of each run.
+/// The browser tabs and desktops runs left waiting for the user, by run and
+/// tab or computer, with the session of each run.
 type Told = HashMap<(String, String), Option<SessionId>>;
 
-/// What changed of the browser tabs that wait since `told` was last updated.
+/// What changed of the tabs and desktops that wait since `told` was last
+/// updated.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct BrowserWaits {
-    /// The sessions whose runs left a tab waiting, each once until the tab
-    /// stops waiting.
-    began: Vec<SessionId>,
-    /// The sessions none of whose tabs waits any longer.
+struct RunWaits {
+    /// The sessions whose runs left a tab or a desktop waiting, with the
+    /// alert that tells it, each once until it stops waiting.
+    began: Vec<(SessionId, Alert)>,
+    /// The sessions none of whose tabs or desktops waits any longer.
     ended: Vec<SessionId>,
 }
 
-fn browser_waits(told: &mut Told, waiting: Vec<Waiting>) -> BrowserWaits {
+/// `waiting` holds each wait with the alert that tells it.
+fn run_waits(told: &mut Told, waiting: Vec<(Waiting, Alert)>) -> RunWaits {
     let keys: HashSet<(String, String)> = waiting
         .iter()
-        .map(|wait| (wait.run.clone(), wait.tab.clone()))
+        .map(|(wait, _)| (wait.run.clone(), wait.tab.clone()))
         .collect();
     let mut ended = Vec::new();
     told.retain(|key, session| {
@@ -342,16 +351,16 @@ fn browser_waits(told: &mut Told, waiting: Vec<Waiting>) -> BrowserWaits {
     });
     let began = waiting
         .into_iter()
-        .filter_map(|wait| {
+        .filter_map(|(wait, alert)| {
             let session = wait.session.and_then(|session| session.parse().ok());
             match told.entry((wait.run, wait.tab)) {
                 Entry::Occupied(_) => None,
-                Entry::Vacant(vacant) => *vacant.insert(session),
+                Entry::Vacant(vacant) => vacant.insert(session).map(|session| (session, alert)),
             }
         })
         .collect();
     ended.retain(|session| !told.values().any(|told| *told == Some(*session)));
-    BrowserWaits { began, ended }
+    RunWaits { began, ended }
 }
 
 /// Pushes to the apps as sessions change, until the server stops.
@@ -365,6 +374,9 @@ pub(crate) struct Notifier {
     pub feed: StatusFeed,
     pub links: Option<Arc<LinkHub>>,
     pub browsers: Arc<Browsers>,
+    /// The desktops whose runs stopped for the user, as they change. None on a
+    /// server that runs no computers.
+    pub desktops: Option<watch::Receiver<Vec<Waiting>>>,
 }
 
 /// What a linked node's session does.
@@ -638,6 +650,7 @@ impl Notifier {
         let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
         let mut outbox = Outbox::default();
         let mut tabs = self.browsers.tabs_changes();
+        let mut desktops = self.desktops.clone();
         let mut told = Told::new();
         let mut asking = Asking::default();
         let mut noticed: u64 = 0;
@@ -656,16 +669,23 @@ impl Notifier {
                 () = inbox_changed(&mut inbox) => reviews.changed(Instant::now()),
                 () = wake_at(wake) => {}
                 () = self.device_sessions.notifications_changed() => {}
-                () = tabs_changed(&mut tabs) => {
+                () = runs_changed(&mut tabs, &mut desktops) => {
                     let hosts = self.linked();
                     let node = |session: &SessionId| hosts.get(session).map_or(SELF_NODE, |seen| seen.node.as_str());
-                    let waits = browser_waits(&mut told, self.browsers.waiting());
+                    let browser = self.browsers.waiting().into_iter().map(|wait| (wait, Alert::Browser));
+                    let desktop = desktops
+                        .as_mut()
+                        .map(|desktops| desktops.borrow_and_update().clone())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|wait| (wait, Alert::Desktop));
+                    let waits = run_waits(&mut told, browser.chain(desktop).collect());
                     for session in waits.ended {
                         self.settle(&Subject::session(node(&session), session), Wait::Browser);
                     }
-                    for session in waits.began {
-                        let raised = self.raise(session, node(&session), Alert::Browser);
-                        self.alert(session, node(&session), Alert::Browser, raised, &mut outbox, &stop);
+                    for (session, alert) in waits.began {
+                        let raised = self.raise(session, node(&session), alert);
+                        self.alert(session, node(&session), alert, raised, &mut outbox, &stop);
                     }
                 }
                 Some(notice) = notices.recv() => {
@@ -1302,14 +1322,32 @@ pub(super) async fn deliver<'a>(
     tracing::warn!(%device, service, attempts = MAX_ATTEMPTS, "gave up a push the push service kept refusing");
 }
 
-/// Wakes as the hub's inbox may have changed; never without links.
-/// Returns once a browser's tabs changed, and never once the browsers are gone.
-async fn tabs_changed(tabs: &mut watch::Receiver<u64>) {
-    if tabs.changed().await.is_err() {
-        future::pending::<()>().await;
+/// Returns once a browser's tabs or a desktop's run changed, and never once
+/// both are gone.
+async fn runs_changed(
+    tabs: &mut watch::Receiver<u64>,
+    desktops: &mut Option<watch::Receiver<Vec<Waiting>>>,
+) {
+    let tabs = async {
+        if tabs.changed().await.is_err() {
+            future::pending::<()>().await;
+        }
+    };
+    let desktops = async {
+        if let Some(desktops) = desktops
+            && desktops.changed().await.is_ok()
+        {
+            return;
+        }
+        future::pending::<()>().await
+    };
+    tokio::select! {
+        () = tabs => {}
+        () = desktops => {}
     }
 }
 
+/// Wakes as the hub's inbox may have changed; never without links.
 async fn inbox_changed(inbox: &mut Option<watch::Receiver<u64>>) {
     if let Some(changes) = inbox
         && changes.changed().await.is_ok()
@@ -1453,12 +1491,12 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        APP_URL_PREFIX, ASK_BURST, Alert, Asking, BROWSER_BODY, BrowserWaits, Budget, Channel,
-        Collected, DIGEST_ALERT, DIGEST_ID, DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE,
+        APP_URL_PREFIX, ASK_BURST, Alert, Asking, BROWSER_BODY, Budget, Channel, Collected,
+        DESKTOP_BODY, DIGEST_ALERT, DIGEST_ID, DIGEST_URL, Deferred, FAILED_BODY, FINISH_GRACE,
         FINISHED_BODY, FIRST_BACKOFF, KEEP_FOR, Logged, MAX_ATTEMPTS, MAX_TITLE_CHARS,
         PERMISSION_BODY, PLAN_BODY, Pending, PendingDelivery, PendingKey, Progress, RATE_WINDOW,
-        ROUTINE_BURST, RateLimit, SECRET_BODY, SESSION_SEGMENT, Subject, TITLE_SEPARATOR, Timing,
-        Told, UNTITLED, backoff, browser_waits, deliver, digest_payload, payload,
+        ROUTINE_BURST, RateLimit, RunWaits, SECRET_BODY, SESSION_SEGMENT, Subject, TITLE_SEPARATOR,
+        Timing, Told, UNTITLED, backoff, deliver, digest_payload, payload, run_waits,
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
@@ -2166,6 +2204,7 @@ mod tests {
     #[test_case(Alert::Failed, FAILED_BODY, false, "failed" ; "failure")]
     #[test_case(Alert::Finished, FINISHED_BODY, true, "finished" ; "quiet_finish")]
     #[test_case(Alert::Browser, BROWSER_BODY, false, "browser" ; "browser")]
+    #[test_case(Alert::Desktop, DESKTOP_BODY, false, "browser" ; "desktop_named_as_a_browser_wait")]
     fn payload_names_the_session(alert: Alert, body: &str, quiet: bool, named: &str) {
         let session = SessionId::generate();
 
@@ -2281,36 +2320,44 @@ mod tests {
         );
     }
 
-    fn waiting(run: &str, session: Option<SessionId>) -> Waiting {
-        Waiting {
+    fn waiting(run: &str, session: Option<SessionId>) -> (Waiting, Alert) {
+        waiting_in(run, session, Alert::Browser)
+    }
+
+    fn waiting_in(run: &str, session: Option<SessionId>, alert: Alert) -> (Waiting, Alert) {
+        let wait = Waiting {
             project: "p1".to_owned(),
             tab: "t1".to_owned(),
             run: run.to_owned(),
             session: session.map(|session| session.to_string()),
             reason: "the page shows a human check".to_owned(),
-        }
+        };
+        (wait, alert)
     }
 
     #[test]
     fn a_waiting_browser_tab_alerts_its_session_once_per_wait() {
         let session = SessionId::generate();
         let mut told = Told::new();
-        let began = |sessions: &[SessionId]| BrowserWaits {
-            began: sessions.to_vec(),
+        let began = |sessions: &[SessionId]| RunWaits {
+            began: sessions
+                .iter()
+                .map(|&session| (session, Alert::Browser))
+                .collect(),
             ended: Vec::new(),
         };
 
-        let first = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let again = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let resumed = browser_waits(&mut told, Vec::new());
-        let waits_again = browser_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
-        let sessionless = browser_waits(&mut told, vec![waiting("brn_check-prices", None)]);
+        let first = run_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let again = run_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let resumed = run_waits(&mut told, Vec::new());
+        let waits_again = run_waits(&mut told, vec![waiting("brn_sign-up", Some(session))]);
+        let sessionless = run_waits(&mut told, vec![waiting("brn_check-prices", None)]);
 
         assert_eq!(first, began(&[session]));
-        assert_eq!(again, BrowserWaits::default());
+        assert_eq!(again, RunWaits::default());
         assert_eq!(
             resumed,
-            BrowserWaits {
+            RunWaits {
                 began: Vec::new(),
                 ended: vec![session],
             }
@@ -2318,7 +2365,7 @@ mod tests {
         assert_eq!(waits_again, began(&[session]));
         assert_eq!(
             sessionless,
-            BrowserWaits {
+            RunWaits {
                 began: Vec::new(),
                 ended: vec![session],
             }
@@ -2329,7 +2376,7 @@ mod tests {
     fn a_session_waits_in_the_browser_while_any_of_its_runs_does() {
         let session = SessionId::generate();
         let mut told = Told::new();
-        browser_waits(
+        run_waits(
             &mut told,
             vec![
                 waiting("brn_sign-up", Some(session)),
@@ -2337,10 +2384,31 @@ mod tests {
             ],
         );
 
-        let one_left = browser_waits(&mut told, vec![waiting("brn_check-prices", Some(session))]);
-        let none_left = browser_waits(&mut told, Vec::new());
+        let one_left = run_waits(&mut told, vec![waiting("brn_check-prices", Some(session))]);
+        let none_left = run_waits(&mut told, Vec::new());
 
-        assert_eq!(one_left, BrowserWaits::default());
+        assert_eq!(one_left, RunWaits::default());
+        assert_eq!(none_left.ended, [session]);
+    }
+
+    #[test]
+    fn a_desktop_run_alerts_as_a_desktop_and_ends_the_wait_only_with_the_browsers() {
+        let session = SessionId::generate();
+        let mut told = Told::new();
+        let desktop = || waiting_in("crn_save-hello", Some(session), Alert::Desktop);
+
+        let began = run_waits(
+            &mut told,
+            vec![waiting("brn_sign-up", Some(session)), desktop()],
+        );
+        let browser_resumed = run_waits(&mut told, vec![desktop()]);
+        let none_left = run_waits(&mut told, Vec::new());
+
+        assert_eq!(
+            began.began,
+            [(session, Alert::Browser), (session, Alert::Desktop)]
+        );
+        assert_eq!(browser_resumed, RunWaits::default());
         assert_eq!(none_left.ended, [session]);
     }
 }

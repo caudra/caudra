@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use caudra_browser::codrive::{RunControl, RunEvent};
 use caudra_config::computers::ComputerNetwork;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -34,6 +35,13 @@ pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 pub const DEFAULT_WAIT_SECS: u64 = 10;
 pub const MIN_WAIT_SECS: u64 = 1;
 pub const MAX_WAIT_SECS: u64 = 60;
+/// Why the server refuses an agent's input while the user holds the run on the desktop paused.
+pub const RUN_PAUSED: &str =
+    "the user paused the run on this desktop; observe again once they resume it";
+/// The states and role of an element an observation lists, as the image's helper names them.
+pub const FOCUSED_STATE: &str = "focused";
+pub const EDITABLE_STATE: &str = "editable";
+pub const TERMINAL_ROLE: &str = "terminal";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCall {
@@ -237,13 +245,16 @@ pub enum AgentRequest {
         text: Option<String>,
     },
     /// The elements of computer `name`'s active window, with a screenshot whose pixels their
-    /// centers count in. `marks` draws each element's number on a copy of it.
+    /// centers count in. `marks` draws each element's number on a copy of it. A `run` that
+    /// drives the desktop also reads what the user told it.
     Observe {
         name: String,
         #[serde(default)]
         max_dimension: Option<u32>,
         #[serde(default)]
         marks: bool,
+        #[serde(default)]
+        run: Option<String>,
     },
     /// Sends `op` to the center of element `element` of observation `observation`, once the
     /// element is found again as it was observed.
@@ -271,6 +282,11 @@ pub enum AgentRequest {
     /// Checks that computer `name` has a desktop to show, and answers its size.
     Desktop {
         name: String,
+    },
+    /// Tells computer `name`'s desktop viewers about the run that drives it.
+    Drive {
+        name: String,
+        event: RunEvent,
     },
     /// Hands computer `name`'s desktop to the user, and answers the hold to wait on. With `hold`,
     /// waits on that hold again, or answers how it ended.
@@ -342,6 +358,9 @@ pub enum ElementOp {
     RightClick,
     /// Clicks, then types the call's text.
     Type,
+    /// Types the call's text into the element without a click, once it is found to hold the
+    /// keyboard focus. Only a run sends it.
+    TypeFocused,
 }
 
 impl AgentRequest {
@@ -373,6 +392,7 @@ impl AgentRequest {
             | Self::Act { name, .. }
             | Self::WaitFor { name, .. }
             | Self::Desktop { name }
+            | Self::Drive { name, .. }
             | Self::Handoff { name, .. }
             | Self::AwaitHandBack { name, .. }
             | Self::AwaitControl { name, .. }
@@ -424,6 +444,7 @@ impl AgentRequest {
             | Self::Act { .. }
             | Self::WaitFor { .. }
             | Self::Desktop { .. }
+            | Self::Drive { .. }
             | Self::Handoff { .. }
             | Self::AwaitHandBack { .. }
             | Self::AwaitControl { .. }
@@ -587,6 +608,9 @@ pub struct ObserveReply {
     pub marks: Option<MarksReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks_error: Option<String>,
+    /// What the user told the run that drives the desktop, when the call named it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunControl>,
 }
 
 /// An element as the agent is shown it, its center in the pixels of the observation's

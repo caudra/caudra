@@ -150,12 +150,13 @@ pub enum DecisionFeature {
     MemoryIndex,
     SkillCandidate,
     Browser,
+    Computer,
     TaskOutcome,
 }
 
 impl DecisionFeature {
     /// Configured features in `[decisions.features]` order, then the `code` tool.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::PermissionAdvice,
         Self::AutoScreening,
         Self::ShellEffect,
@@ -181,6 +182,7 @@ impl DecisionFeature {
         Self::MemoryIndex,
         Self::SkillCandidate,
         Self::Browser,
+        Self::Computer,
         Self::TaskOutcome,
         Self::Code,
     ];
@@ -215,6 +217,7 @@ impl DecisionFeature {
             Self::MemoryIndex => "memory_index",
             Self::SkillCandidate => "skill_candidate",
             Self::Browser => "browser",
+            Self::Computer => "computer",
             Self::TaskOutcome => "task_outcome",
         }
     }
@@ -250,6 +253,7 @@ impl DecisionFeature {
             Self::MemoryIndex => Some("memory_index"),
             Self::SkillCandidate => Some("skill_candidate"),
             Self::Browser => Some("browser"),
+            Self::Computer => Some("computer"),
             Self::TaskOutcome => Some("task_outcome"),
         }
     }
@@ -301,6 +305,7 @@ impl DecisionFeature {
             Self::MemoryIndex => &features.memory_index,
             Self::SkillCandidate => &features.skill_candidate,
             Self::Browser => &features.browser,
+            Self::Computer => &features.computer,
             Self::TaskOutcome => &features.task_outcome,
         }
     }
@@ -336,7 +341,7 @@ impl DecisionFeature {
             | Self::SkillCandidate
             | Self::TaskOutcome
             | Self::TodoNudge => config.timeout_ms,
-            Self::Browser => config.browser_timeout_ms,
+            Self::Browser | Self::Computer => config.browser_timeout_ms,
         }
     }
 
@@ -349,7 +354,7 @@ impl DecisionFeature {
     }
 
     fn state_budget(&self) -> &'static StateBudget {
-        if matches!(self, Self::Browser) {
+        if matches!(self, Self::Browser | Self::Computer) {
             &BROWSER_BUDGET
         } else {
             &DEFAULT_BUDGET
@@ -386,7 +391,8 @@ impl DecisionFeature {
             | Self::SkillCandidate
             | Self::TodoNudge
             | Self::TaskOutcome
-            | Self::Browser => None,
+            | Self::Browser
+            | Self::Computer => None,
         }
     }
 }
@@ -966,7 +972,9 @@ impl Decisions {
         }
         let started = Instant::now();
         let asked = match feature {
-            DecisionFeature::Browser => redacted_questions(questions.questions()),
+            DecisionFeature::Browser | DecisionFeature::Computer => {
+                redacted_questions(questions.questions())
+            }
             _ => questions.questions().clone(),
         };
         let Ok(bounded) = DecisionState::within(input.state, feature.state_budget()) else {

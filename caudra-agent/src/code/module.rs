@@ -574,6 +574,8 @@ mod tests {
         "computer.clipboard",
         "computer.handoff",
         "computer.act",
+        "computer.run",
+        "computer.step",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

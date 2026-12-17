@@ -3,8 +3,9 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import type { ClientMessage, Driving, RunStepMessage } from "@/browser/schema"
-import { DRIVING, RunBar, RunStepOverlay, STEER } from "#web/browser/run"
+import { DRIVING, RunBar, RunStepOverlay, RunStepView, STEER } from "#web/browser/run"
 import { pageFeed } from "#web/browser/use-browser"
+import { DESKTOP_DRIVING } from "#web/computers/desktop-view"
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -23,6 +24,7 @@ const STEP: RunStepMessage = {
   top: [{ label: 'click "Subscribe"', probability: 0.82 }, { label: "scroll_down page", probability: 0.08 }],
 }
 const PAGE = { width: 1000, height: 500 }
+const FITTED = "640px"
 const mounted: Root[] = []
 const sent: ClientMessage[] = []
 const send = (message: ClientMessage) => void sent.push(message)
@@ -103,6 +105,22 @@ test("a step about to act boxes its target in the page and lists the likeliest a
   expect(overlay.aspectRatio).toBe("1000 / 500")
   expect([box.left, box.top, box.width, box.height]).toEqual(["10%", "10%", "20%", "5%"])
   expect(likely).toEqual(['click "Subscribe"82%', "scroll_down page8%"])
+})
+
+test("a driven desktop names the desktop in its run bar", async () => {
+  await render(<RunBar driving={DRIVEN} send={send} unavailable={null} chip={DESKTOP_DRIVING} />)
+
+  expect(document.querySelector(".browser-run-chip")!.textContent).toBe(DESKTOP_DRIVING)
+})
+
+test("a step over a desktop takes the box the desktop gives it", async () => {
+  await render(<RunStepView step={STEP} size={PAGE} fit={{ width: FITTED }} />)
+
+  const overlay = document.querySelector<HTMLElement>('[data-testid="browser-run-step"]')!.style
+  const box = document.querySelector<HTMLElement>('[data-testid="browser-run-target"]')!.style
+
+  expect([overlay.aspectRatio, overlay.width]).toEqual(["1000 / 500", FITTED])
+  expect([box.left, box.top, box.width, box.height]).toEqual(["10%", "10%", "20%", "5%"])
 })
 
 test.each([

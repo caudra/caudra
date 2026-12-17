@@ -405,6 +405,9 @@ slug_kinds! {
     /// A goal the browser driver pursues over several steps, which a later call resumes:
     /// `brn_sign-in-staging`.
     BrowserRun / BrowserRunId,
+    /// A goal the decision engine pursues on a computer's desktop over several steps, which a
+    /// later call resumes: `crn_save-hello`.
+    ComputerRun / ComputerRunId,
     /// A session's messaging name: `peer_fix-login-bug`.
     PeerName / PeerNameId,
 }
@@ -420,6 +423,11 @@ impl SlugKind for BrowserTab {
 
 impl SlugKind for BrowserRun {
     const PREFIX: &'static str = "brn";
+    const BARE: bool = false;
+}
+
+impl SlugKind for ComputerRun {
+    const PREFIX: &'static str = "crn";
     const BARE: bool = false;
 }
 

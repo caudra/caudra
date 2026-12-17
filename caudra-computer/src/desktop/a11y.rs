@@ -789,6 +789,11 @@ mod tests {
     const OTHER_TOPLEVEL: &str = "/org/a11y/atspi/accessible/2";
     const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_FINGERPRINT: &str = "fedcba9876543210fedcba9876543210";
+    /// The run driver's replayed desktop frames, each with the helper output it was read from.
+    const RUN_FIXTURES: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../caudra-agent/src/computer_run/fixtures/scenarios.json"
+    ));
 
     fn raw_element(path: &str, name: &str, bounds: [i64; 4]) -> Value {
         json!({
@@ -1216,6 +1221,56 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(observations.made.len(), MAX_OBSERVATIONS_PER_COMPUTER);
+    }
+
+    #[test]
+    fn the_run_fixtures_show_what_their_helper_output_projects_to() {
+        let fixtures: Value = serde_json::from_str(RUN_FIXTURES).unwrap();
+        let [width, height] = [0, 1].map(|side| fixtures["geometry"][side].as_u64().unwrap());
+        let geometry = Geometry {
+            width: u16::try_from(width).unwrap(),
+            height: u16::try_from(height).unwrap(),
+            generation: 0,
+            epoch: 0,
+        };
+        let shot =
+            [0, 1].map(|side| u32::try_from(fixtures["shot"][side].as_u64().unwrap()).unwrap());
+        let frames = fixtures["frames"].as_object().unwrap();
+        assert!(!frames.is_empty());
+        for (name, frame) in frames {
+            let helper = &fixtures["helpers"][frame["helper"].as_str().unwrap()];
+            let tree = parse(helper.to_string().as_bytes()).unwrap();
+            let (shown, _) = project(&tree, &geometry, (shot[0], shot[1]));
+            let projected: Vec<Value> = shown
+                .iter()
+                .map(|element| {
+                    json!({
+                        "id": element.id,
+                        "role": element.role,
+                        "label": element.label,
+                        "center": [element.center.0, element.center.1],
+                        "states": element.states,
+                        "text": element.text,
+                    })
+                })
+                .collect();
+            let recorded: Vec<Value> = frame["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|element| {
+                    json!({
+                        "id": element["id"],
+                        "role": element["role"],
+                        "label": element["label"],
+                        "center": element["center"],
+                        "states": element.get("states").cloned().unwrap_or(json!([])),
+                        "text": element["text"],
+                    })
+                })
+                .collect();
+            assert_eq!(projected, recorded, "frame {name}");
+        }
     }
 
     #[test]

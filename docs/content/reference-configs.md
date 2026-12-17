@@ -1109,8 +1109,8 @@ version = 14
 # Type: integer, at least 1.
 # rerank_timeout_ms = 10000
 
-# Positive deadline in milliseconds for one decision of the `browser` feature,
-# which can carry screenshots.
+# Positive deadline in milliseconds for one decision of the `browser` and
+# `computer` features, which can carry screenshots.
 # Type: integer, at least 1.
 # browser_timeout_ms = 15000
 
@@ -1320,6 +1320,15 @@ version = 14
 # enforce.
 # Type: string.
 # browser = "enforce"
+
+# Let the engine drive a computer's desktop for `computer.run`, picking each
+# step's action and target from the active window's elements, or from its
+# screenshot when the window lists none. `off` leaves the desktop to the agent.
+# Sends the goal, the window title, a redacted excerpt of its elements and of a
+# terminal's newest text, and, when the endpoint takes images, unredacted
+# screenshots. Modes: off, shadow, enforce.
+# Type: string.
+# computer = "enforce"
 
 # Label finished turns for the Efficiency view of the Usage page: what the next
 # prompt was (a new request, a correction, a continuation or an acceptance),

@@ -851,6 +851,17 @@ impl Server {
             None => AppFrames::new(state_dir.clone(), notices.clone()),
         };
         let apps = Arc::new(apps);
+        #[cfg(target_os = "linux")]
+        let computers = Arc::new(ComputerService::new(
+            state_dir.clone(),
+            access.computers,
+            projects.changes().clone(),
+            stop.clone(),
+        ));
+        #[cfg(target_os = "linux")]
+        let desktop_waits = Some(computers.run_waits());
+        #[cfg(not(target_os = "linux"))]
+        let desktop_waits = None;
         let (serving, signals, events) = {
             let _context = runtime.enter();
             let events = EventHub::start(
@@ -876,6 +887,7 @@ impl Server {
                     feed: status.clone(),
                     links: links.as_ref().ok().cloned(),
                     browsers: projects.browsers(),
+                    desktops: desktop_waits,
                 }
                 .start(waiting, stop.clone());
                 LiveNotifier::new(
@@ -902,13 +914,6 @@ impl Server {
         let browsers = projects.browsers();
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
-        #[cfg(target_os = "linux")]
-        let computers = Arc::new(ComputerService::new(
-            state_dir.clone(),
-            access.computers,
-            projects.changes().clone(),
-            stop.clone(),
-        ));
         #[cfg(target_os = "linux")]
         runtime.spawn(Arc::clone(&computers).reconcile());
         #[cfg(all(test, target_os = "linux"))]

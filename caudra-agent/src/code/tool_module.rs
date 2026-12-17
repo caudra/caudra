@@ -233,6 +233,9 @@ const MAX_DECISIONS_PARAM: &str = "max_decisions";
 const ALLOWED_ORIGINS_PARAM: &str = "allowed_origins";
 const RESUME_PARAM: &str = "resume";
 const GUIDANCE_PARAM: &str = "guidance";
+const MAX_UNCHANGED_PARAM: &str = "max_unchanged";
+const MAX_SECONDS_PARAM: &str = "max_seconds";
+const MAX_USD_PARAM: &str = "max_usd";
 const DRIVERS: &[&str] = &["auto", "decisions", "agent"];
 const IMAGE_MODES: &[&str] = &["auto", "off"];
 /// What `browser.run` and `browser.step` take: a goal for a new run, or `resume` and what the
@@ -2903,10 +2906,83 @@ static COMPUTER: ToolBacking = ToolBacking {
         action("observe"),
         action("act"),
         action("wait_for"),
+        action("run"),
+        action("step"),
     ],
 };
 
 const COMPUTER_NAME: Param = Param::required(NAME_PARAM, Type::Str, "The computer's name.");
+/// What `computer.run` and `computer.step` take: a goal for a new run, or `resume` and what the
+/// held run lacked.
+const COMPUTER_RUN_PARAMS: &[Param] = &[
+    COMPUTER_NAME,
+    Param::optional(
+        GOAL_PARAM,
+        Type::Str,
+        Fallback::Null,
+        "What to reach on the desktop, such as \"write hello in the text editor and save it as ~/hello.txt\". Needed unless `resume` is given.",
+    ),
+    Param::optional(
+        INPUTS_PARAM,
+        Type::Dict,
+        Fallback::Null,
+        "Up to 32 named strings to type into fields, such as `{ greeting: \"hello\" }`. The engine gets the names, never the values.",
+    ),
+    Param::optional(
+        MAX_STEPS_PARAM,
+        Type::Int,
+        Fallback::Null,
+        "Most actions this call takes: 30 when left out.",
+    ),
+    Param::optional(
+        MAX_DECISIONS_PARAM,
+        Type::Int,
+        Fallback::Null,
+        "Most decision requests this call makes: 90 when left out.",
+    ),
+    Param::optional(
+        MAX_UNCHANGED_PARAM,
+        Type::Int,
+        Fallback::Null,
+        "Most observations in a row that show the screen unchanged before the run stops: 3 when left out.",
+    ),
+    Param::optional(
+        MAX_SECONDS_PARAM,
+        Type::Int,
+        Fallback::Null,
+        "Most seconds this call takes: 300 when left out, and never past the snippet's deadline.",
+    ),
+    Param::optional(
+        MAX_USD_PARAM,
+        Type::Float,
+        Fallback::Null,
+        "Most US dollars the run spends on the model that writes field text.",
+    ),
+    Param::optional(
+        IMAGES_PARAM,
+        Type::OneOf(IMAGE_MODES),
+        Fallback::Null,
+        "`auto` shows the engine the screen when its endpoint takes images; `off` keeps it to the element list.",
+    ),
+    Param::optional(
+        RESUME_PARAM,
+        Type::Str,
+        Fallback::Null,
+        "The `run` id of a result to go on with.",
+    ),
+    Param::optional(
+        TEXT_FIELD,
+        Type::Str,
+        Fallback::Null,
+        "With `resume`, the text for the field the run stopped on.",
+    ),
+    Param::optional(
+        GUIDANCE_PARAM,
+        Type::Str,
+        Fallback::Null,
+        "With `resume`, advice the run adds to its goal.",
+    ),
+];
 const GUEST_PATH: Param = Param::required(PATH_FIELD, Type::Str, "A file path in the computer.");
 const LOCAL_FILE: Param = Param::required(
     "local",
@@ -3442,6 +3518,22 @@ Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await c
             replay_safe: true,
             read_first: false,
             page: "Reads the active window until exactly one uncovered element has `role` and `label`, waiting longer between reads each time. Returns `{ found, waited_ms, note, untrusted }` with `found` as `{ role, label, window }`, whose label and window title come from the computer's applications. It returns `{ reason, waited_ms }` when the time ran out, another window became active first, or the user took the desktop. While the window's elements are cut short it finds nothing, since it cannot tell one match from several, and `reason` says so if the time runs out. The window active at the first read is the one it waits in, and a dialog that window opens may become active while it waits. Observe before acting on what it found. It asks to read the desktop as `screenshot` does.",
+        },
+        MemberDoc {
+            name: "run",
+            params: COMPUTER_RUN_PARAMS,
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Drives the desktop toward `goal` until a fresh look shows it met: each step observes the active window, the decision engine picks one action and its element, and `act` sends it, one input per observation. On a screen that lists no elements, an engine that sees images narrows a grid over the screenshot to the point it clicks. The `browser` model writes text no input holds, never for a password field. Returns `{ status, run, computer, steps, cost }`, where `run` is an id named after the goal, such as `crn_save-hello`, and `status` is `done`, `blocked` (with `reason`), `needs` (with `needs`: `text` and the `field`, `guidance`, or `user` when the user took the desktop or holds the run), `limit` (steps, decisions, time, spend, or too many unchanged screens), or `agent`: the engine cannot drive this screen, so `observation` holds it for you to drive with `observe` and `act`. A run that did not finish waits: `computer.run(name, { resume: result.run, text })` goes on with the text, `guidance` or more `inputs`. `steps` lists this call's actions, each with `op`, `element`, `label`, `value` (where typed text came from: an input's id, `composed` or `given`, never the text), `p`, the engine's confidence, and `outcome`. It never sends the same action twice to an unchanged screen, and after an action whose effect is unknown it sends nothing until the screen changes. It asks once for the run, as a click does, and stops once the user takes the desktop. Example: `const r = await computer.run(\"box\", { goal: \"Write hello in the text editor and save it as ~/hello.txt\" })`.",
+        },
+        MemberDoc {
+            name: "step",
+            params: COMPUTER_RUN_PARAMS,
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "One decision and at most one action of a run toward `goal`, or of the run `resume` names. Returns what `run` returns, with `status: \"stepped\"` after an action, so you can check the desktop between steps and `resume` the same run with `run` or `step`.",
         },
     ],
 };

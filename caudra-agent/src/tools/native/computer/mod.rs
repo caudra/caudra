@@ -20,7 +20,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -28,6 +28,7 @@ use caudra_browser::marks::JPEG;
 use caudra_config::computers::{
     MAX_PREVIEW_PNG_BYTES, MAX_SCREENSHOT_PNG_BYTES, is_observation_id, is_screenshot_id,
 };
+use caudra_storage::usage_ledger::LedgerPurpose;
 #[cfg(unix)]
 use rustix::process::geteuid;
 use serde::Deserialize;
@@ -52,6 +53,8 @@ use self::wire::{
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
 use crate::code::gateway::OUTPUT_ID_FIELD;
+use crate::computer_run::{COMPOSE_SYSTEM, Driver, RunSpec};
+use crate::engine_run::{SideComposer, Sleep};
 use crate::permissions::{
     COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
     COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
@@ -68,7 +71,7 @@ use crate::tools::registry::{
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::shell_result::shell_result;
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
-use crate::types::{TextOutput, ToolOutput};
+use crate::types::{AgentEvent, TextOutput, ToolOutput};
 
 pub const NAME: &str = "computer";
 pub const DESCRIPTION: &str = "Create, run and control the Linux computers of `caudra serve` through the `computer` module in the code tool: `await computer.exec(name, command)`, then `read`, `write`, `terminal` and the rest. See `help(\"computer\")` in a snippet. Creating, starting, stopping, removing and uploading ask the user every time, unless Caudra runs with `--yolo`.";
@@ -179,7 +182,16 @@ const ACTIONS: &[&str] = &[
     "observe",
     "act",
     "wait_for",
+    RUN_ACTION,
+    STEP_ACTION,
 ];
+const RUN_ACTION: &str = "run";
+const STEP_ACTION: &str = "step";
+const IMAGE_MODES: &[&str] = &["auto", "off"];
+/// What a run leaves of the snippet's time to answer with its result.
+const RUN_MARGIN: Duration = Duration::from_secs(10);
+const RUN_GESTURE: &str = "drive the desktop toward";
+const RESUME_GESTURE: &str = "resume driving the desktop in run";
 const OPS: &[&str] = &["click", "double_click", "right_click", "type"];
 const VIEWS: &[&str] = &[TERMINAL_ACTION, DESKTOP_ACTION];
 const BUTTONS: &[&str] = &["left", "middle", "right"];
@@ -282,7 +294,7 @@ static LENGTH_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static TEXT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For write, the file's text. For type and act with op type, the text to type. For clipboard, the text to set, or unset to read it.",
+    description: "For write, the file's text. For type and act with op type, the text to type. For clipboard, the text to set, or unset to read it. For run and step, the text of the field a resumed run stopped on.",
 };
 static LOCAL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -384,6 +396,45 @@ static LABEL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "For wait_for, the element's label as observe shows it.",
 };
+static GOAL_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "What run and step drive the desktop toward, such as \"write hello in the text editor and save it as ~/hello.txt\".",
+};
+static INPUTS_PARAM: ParamSchema = ParamSchema::Any {
+    description: "Object of up to 32 named strings a run types into fields, such as {\"greeting\": \"...\"}. The engine gets the names, never the values.",
+};
+static MAX_STEPS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most actions one run call takes, 30 by default.",
+};
+static MAX_DECISIONS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most decision requests one run call makes, 90 by default.",
+};
+static MAX_UNCHANGED_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most observations in a row a run sees the screen unchanged before it stops, 3 by default.",
+};
+static MAX_SECONDS_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Most seconds one run call takes, 300 by default and never past the snippet's time.",
+};
+static MAX_USD_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Number,
+    description: "Most US dollars a run spends on the text model that writes field text.",
+};
+static IMAGES_PARAM: ParamSchema = ParamSchema::Enum {
+    variants: IMAGE_MODES,
+    description: "Whether the decision engine also sees the screen: `auto` when the endpoint takes images, or `off`.",
+};
+static RESUME_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Run id to resume, from a run or step result.",
+};
+static GUIDANCE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Advice a resumed run adds to its goal.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     ("name", &NAME_PARAM, false, &[]),
@@ -426,6 +477,16 @@ static PROPERTIES: &[Property] = &[
     ("op", &OP_PARAM, false, &[]),
     ("role", &ROLE_PARAM, false, &[]),
     ("label", &LABEL_PARAM, false, &[]),
+    ("goal", &GOAL_PARAM, false, &[]),
+    ("inputs", &INPUTS_PARAM, false, &[]),
+    ("max_steps", &MAX_STEPS_PARAM, false, &[]),
+    ("max_decisions", &MAX_DECISIONS_PARAM, false, &[]),
+    ("max_unchanged", &MAX_UNCHANGED_PARAM, false, &[]),
+    ("max_seconds", &MAX_SECONDS_PARAM, false, &[]),
+    ("max_usd", &MAX_USD_PARAM, false, &[]),
+    ("images", &IMAGES_PARAM, false, &[]),
+    ("resume", &RESUME_PARAM, false, &[]),
+    ("guidance", &GUIDANCE_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -528,6 +589,14 @@ impl Tool for ComputerTool {
                 fields.insert(ACTION_FIELD.to_owned(), opened.into());
                 Request::Open(parsed(fields)?)
             }
+            Some(action @ (RUN_ACTION | STEP_ACTION)) => {
+                let once = action == STEP_ACTION;
+                fields.remove(ACTION_FIELD);
+                Request::Run {
+                    spec: parsed(fields)?,
+                    once,
+                }
+            }
             _ => Request::Agent(parsed(fields)?),
         };
         Ok(Box::new(ComputerCall {
@@ -567,6 +636,11 @@ enum Request {
     /// A [`AgentRequest::Terminal`] or [`AgentRequest::Desktop`] the session's web pages then
     /// show in a tab.
     Open(AgentRequest),
+    /// A decision-driven run on the desktop, one action at most when `once`.
+    Run {
+        spec: RunSpec,
+        once: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -1100,6 +1174,23 @@ impl ToolInvocation for ComputerCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             let intent = match &self.request {
+                Request::Run { spec, .. } => {
+                    let placed = self.placed(ctx, &spec.name).await?;
+                    let mut intent = placed.intent(
+                        DESKTOP_RESOURCE,
+                        run_gesture(spec),
+                        PermissionResourceAccess::Write,
+                        ComputerAction::Gui,
+                    );
+                    let reads = placed.intent(
+                        DESKTOP_RESOURCE,
+                        OBSERVE_DESKTOP.to_owned(),
+                        PermissionResourceAccess::Read,
+                        ComputerAction::ReadDesktop,
+                    );
+                    intent.resources.extend(reads.resources);
+                    intent
+                }
                 Request::Upload(transfer) | Request::Download(transfer) => {
                     let placed = self.placed(ctx, &transfer.name).await?;
                     let upload = matches!(self.request, Request::Upload(_));
@@ -1281,7 +1372,9 @@ impl ToolInvocation for ComputerCall {
                         PermissionResourceAccess::Write,
                         ComputerAction::Gui,
                     ),
-                    AgentRequest::Preview { .. } | AgentRequest::AwaitControl { .. } => {
+                    AgentRequest::Preview { .. }
+                    | AgentRequest::AwaitControl { .. }
+                    | AgentRequest::Drive { .. } => {
                         return Ok(None);
                     }
                     AgentRequest::Create { .. }
@@ -1301,18 +1394,21 @@ impl ToolInvocation for ComputerCall {
     /// they take it or the computer stops, which refuses the call whatever the user answers. It
     /// fails the call too once the server could not answer [`WITHDRAW_RETRIES`] times in a row.
     fn withdrawn<'a>(&'a self, ctx: &'a ToolContext) -> Option<BoxFuture<'a, String>> {
-        let Request::Agent(request) = &self.request else {
-            return None;
+        let name = match &self.request {
+            Request::Agent(request) => {
+                let desktop = inputs(request)
+                    || matches!(
+                        request,
+                        AgentRequest::Screenshot { .. }
+                            | AgentRequest::Observe { .. }
+                            | AgentRequest::WaitFor { .. }
+                            | AgentRequest::Clipboard { .. }
+                    );
+                request.computer().filter(|_| desktop)?.to_owned()
+            }
+            Request::Run { spec, .. } => spec.name.clone(),
+            _ => return None,
         };
-        let desktop = inputs(request)
-            || matches!(
-                request,
-                AgentRequest::Screenshot { .. }
-                    | AgentRequest::Observe { .. }
-                    | AgentRequest::WaitFor { .. }
-                    | AgentRequest::Clipboard { .. }
-            );
-        let name = request.computer().filter(|_| desktop)?.to_owned();
         let control = *self.control.get()?;
         let approved = self.approved.get()?;
         Some(Box::pin(async move {
@@ -1398,6 +1494,9 @@ impl ToolInvocation for ComputerCall {
                     agent(ctx, request, approved, control.into_inner()).await
                 }
                 Request::Open(request) => open(ctx, request, approved).await,
+                Request::Run { spec, once } => {
+                    drive(ctx, spec, once, approved, control.into_inner()).await
+                }
                 Request::Upload(transfer) => upload(ctx, transfer, approved).await,
                 Request::Download(transfer) => match download(ctx, &transfer, approved).await {
                     Ok(answer) => {
@@ -1423,6 +1522,58 @@ impl ToolInvocation for ComputerCall {
             }
         })
     }
+}
+
+/// Runs or resumes a decision-driven run on the desktop, telling the card of the call that
+/// started it each step. Its input carries `control`, the generation the call was approved at,
+/// so the server refuses it once the user took the desktop since.
+async fn drive(
+    ctx: &ToolContext,
+    spec: RunSpec,
+    once: bool,
+    approved: Option<&String>,
+    control: Option<u64>,
+) -> Result<Value, String> {
+    let reach = reach().ok_or(UNAVAILABLE)?;
+    let events = ctx.event_tx.clone();
+    let card = ctx
+        .local_root_tool_use_id
+        .clone()
+        .or_else(|| ctx.tool_use_id.clone());
+    let deadline = match ctx.deadline.remaining() {
+        Ok(Some(left)) => Some(Instant::now() + left.saturating_sub(RUN_MARGIN)),
+        Ok(None) => None,
+        Err(_) => Some(Instant::now()),
+    };
+    let driver = Driver {
+        reach,
+        name: spec.name.clone(),
+        computer: approved.cloned(),
+        control,
+        directory: ctx.permissions.project_cwd(),
+        decisions: ctx.permissions.decisions(),
+        composer: Arc::new(SideComposer {
+            system: COMPOSE_SYSTEM,
+            purpose: LedgerPurpose::Computer,
+            provider: Arc::clone(&ctx.chat_provider),
+            model: Arc::clone(&ctx.chat_model),
+            timeouts: ctx.timeouts,
+            model_policy: Arc::clone(&ctx.model_policy),
+            cancel: ctx.cancel.clone(),
+            events: ctx.event_tx.clone(),
+        }),
+        progress: Box::new(move |annotation| {
+            if let Some(id) = card.clone() {
+                events.try_send(AgentEvent::ToolAnnotation { id, annotation });
+            }
+        }),
+        session: ctx.session_id.as_ref().map(ToString::to_string),
+        clock: Arc::new(Sleep),
+        deadline,
+    };
+    let answer = driver.call(spec, once).await;
+    (driver.progress)(String::new());
+    answer
 }
 
 /// Sends `request` as [`ask`] does, noting the keys a sent call typed into a terminal so the next
@@ -1755,6 +1906,7 @@ async fn observe(
         screenshot,
         marks,
         marks_error,
+        run: _,
     } = read_reply(ask(ctx, request, approved).await?)?;
     if !is_observation_id(&observation) {
         return Err(UNREADABLE_ANSWER.to_owned());
@@ -2034,6 +2186,15 @@ fn gesture(request: &AgentRequest) -> String {
     }
 }
 
+/// What a run's prompt names: the goal it drives the desktop toward, or the run it resumes.
+fn run_gesture(spec: &RunSpec) -> String {
+    match (&spec.goal, &spec.resume) {
+        (_, Some(run)) => format!("{RESUME_GESTURE} {run}"),
+        (Some(goal), None) => format!("{RUN_GESTURE} {goal}"),
+        (None, None) => RUN_GESTURE.to_owned(),
+    }
+}
+
 /// What the user is asked before a lifecycle call: creating, starting, stopping or removing a
 /// computer asks every time. Every other call that changes something asks through its
 /// [`PermissionIntent`].
@@ -2094,6 +2255,10 @@ fn header(request: &Request) -> String {
         }
         Request::Open(request) => {
             format!("{OPEN_ACTION} {}", request.computer().unwrap_or_default())
+        }
+        Request::Run { spec, once } => {
+            let action = if *once { STEP_ACTION } else { RUN_ACTION };
+            format!("{action} {} {}", spec.name, run_gesture(spec))
         }
         Request::Agent(request) => {
             let value = serde_json::to_value(request).unwrap_or_default();
@@ -2460,7 +2625,7 @@ mod tests {
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
         JPEG_EXTENSION, MARKS_SUFFIX, NAME, OBSERVE_DESKTOP, PNG_EXTENSION, PRIVATE_DIR_MODE,
-        Pending, READ_CLIPBOARD, SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE,
+        Pending, READ_CLIPBOARD, RUN_ACTION, SCREENSHOT_FILE_MODE, SCREENSHOT_ONLY_NOTE,
         SHARED_SCREENSHOTS_DIR, TAKE_SCREENSHOT, UNAVAILABLE, UNCHANGED_NOTE, UNREADABLE_ANSWER,
         UNTRUSTED_NOTE, UPLOAD_ACTION, permission_contract, read_approved, screenshots_dir,
         unavailable, write_approved,
@@ -2570,6 +2735,7 @@ mod tests {
     const CONTROL: u64 = 41;
     const TOOK_CONTROL: &str = "the user took control of the desktop";
     const NO_PREVIEW: &str = "no preview";
+    const RUN_GOAL: &str = "save the note";
     const SHOT_FAILED: &str = "the desktop did not redraw its screen in time";
     const ELEMENT: &str = "e2";
     const BUTTON_ROLE: &str = "push button";
@@ -5088,6 +5254,7 @@ mod tests {
     #[test_case(act_of(false), &[NO_PREVIEW] ; "an_act")]
     #[test_case(observe_of(false), &[] ; "an_observe")]
     #[test_case(wait_for_of(), &[] ; "a_wait_for")]
+    #[test_case(run_of(), &[] ; "a_run")]
     #[test_case(click_of(SHOT), &[NO_PREVIEW, NO_SERVER] ; "a_click_after_the_server_failed_to_answer_once")]
     fn a_takeover_withdraws_the_prompt_of_a_desktop_call_and_fails_the_call(
         input: Value,
@@ -5169,7 +5336,13 @@ mod tests {
                 | AgentRequest::Act { .. }
                 | AgentRequest::Observe { .. }
                 | AgentRequest::WaitFor { .. }
+                | AgentRequest::Desktop { .. }
+                | AgentRequest::Drive { .. }
         )));
+    }
+
+    fn run_of() -> Value {
+        json!({"action": RUN_ACTION, "name": BOX, "goal": RUN_GOAL})
     }
 
     fn observe_of(marks: bool) -> Value {
@@ -5209,6 +5382,7 @@ mod tests {
             screenshot: shot_reply(Some(PNG_BYTES), shot),
             marks,
             marks_error: None,
+            run: None,
         }
     }
 

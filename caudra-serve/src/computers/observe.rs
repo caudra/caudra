@@ -14,6 +14,7 @@ use caudra_agent::tools::native::computer::wire::{
     ActReply, ActResult, AgentRequest, DEFAULT_WAIT_SECS, ElementOp, ElementReply, FoundReply,
     MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply, PreviewReply, WaitForReply,
 };
+use caudra_browser::codrive::RunControl;
 use caudra_browser::marks;
 use caudra_computer::backend::Command;
 use caudra_computer::desktop::a11y::{
@@ -34,6 +35,7 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 use tokio::time::{self, Instant};
 
+use super::codrive::CoDrives;
 use super::desktop::{bounded_run, input_reply, on_display, screenshot_reply};
 use super::{ComputerRefusal, ComputerService};
 
@@ -69,6 +71,8 @@ pub(super) const TOOK_CONTROL_MID_INPUT: &str = "the user took control of the de
 pub(super) const MAYBE_SENT: &str = "Some of the input may have reached the desktop.";
 pub(super) const FOCUS_MISSED: &str =
     "the element was clicked, but the keyboard focus did not reach it, so nothing was typed";
+pub(super) const NOT_FOCUSED: &str =
+    "the element no longer holds the keyboard focus, so nothing was typed. Observe again.";
 pub(super) const TYPING_STOPPED: &str = "the element was clicked, but typing stopped:";
 pub(super) const WAIT_TIMED_OUT: &str = "no single matching element showed before the timeout";
 pub(super) const WAIT_WINDOW_CHANGED: &str =
@@ -90,6 +94,7 @@ pub(super) async fn answer(
     answered(
         computers,
         service.desktops(),
+        Some(service.codrives()),
         request,
         expected,
         control,
@@ -107,7 +112,7 @@ pub async fn desktop_element_call(
     session: &str,
     request: AgentRequest,
 ) -> Result<Value, String> {
-    answered(computers, desktops, request, None, None, session)
+    answered(computers, desktops, None, request, None, None, session)
         .await
         .map_err(|error| error.to_string())
 }
@@ -115,6 +120,7 @@ pub async fn desktop_element_call(
 async fn answered(
     computers: Arc<Computers>,
     desktops: &Desktops,
+    codrives: Option<&CoDrives>,
     request: AgentRequest,
     expected: Option<ComputerId>,
     control: Option<u64>,
@@ -134,6 +140,7 @@ async fn answered(
         AgentRequest::Observe {
             max_dimension,
             marks,
+            run,
             ..
         } => {
             let (tree, reason) = match helper.tree().await {
@@ -153,7 +160,8 @@ async fn answered(
                 true => Some(marked(desktops, &observed).await),
                 false => None,
             };
-            Ok(json!(observed_reply(observed, &tree, reason, marked)))
+            let run = run.and_then(|reader| codrives?.control(target.computer, &reader));
+            Ok(json!(observed_reply(observed, &tree, reason, marked, run)))
         }
         AgentRequest::Act {
             observation,
@@ -287,6 +295,7 @@ fn observed_reply(
     tree: &Tree,
     reason: Option<String>,
     marked: Option<Result<MarksReply, String>>,
+    run: Option<RunControl>,
 ) -> ObserveReply {
     let (marks, marks_error) = match marked {
         Some(Ok(marks)) => (Some(marks), None),
@@ -315,6 +324,7 @@ fn observed_reply(
         screenshot: screenshot_reply(observed.screenshot),
         marks,
         marks_error,
+        run,
     }
 }
 
@@ -354,12 +364,12 @@ struct Asked<'a> {
     text: Option<&'a str>,
 }
 
-/// The input an `act` sends: the click at the element's center, the keys it types once the
-/// element holds the focus, and how the viewer shows the agent's pointer.
+/// The input an `act` sends: the click at the element's center with how the viewer shows the
+/// agent's pointer, none when it types into the focused element, and the keys it types once
+/// the element holds the focus.
 struct Planned {
-    click: Vec<Input>,
+    click: Option<(Vec<Input>, &'static str)>,
     keys: Option<Vec<Input>>,
-    action: &'static str,
 }
 
 /// Sends `asked` to its element's center once the observation still holds, the element is
@@ -367,7 +377,8 @@ struct Planned {
 /// center still looks as the observation's screenshot showed it. Anything else refuses it
 /// before any input, as `stale_before_input`; nothing ever falls back to a click elsewhere.
 /// The desktop's input stays held from reading the element again until the last key, and
-/// `type` types only once the click gave the element the focus.
+/// `type` types only once the click gave the element the focus. `type_focused` sends no click,
+/// and types only when the fresh read finds the element holding the focus already.
 async fn act(
     desktops: &Desktops,
     helper: &Helper<'_>,
@@ -384,11 +395,7 @@ async fn act(
         Err(error) => return Err(error.into()),
     };
     let guard = observation.guard(asked.element)?.clone();
-    let Planned {
-        click,
-        keys,
-        action,
-    } = planned(asked.op, asked.text, &guard)?;
+    let Planned { click, keys } = planned(asked.op, asked.text, &guard)?;
     let ticket = control.or(Some(observation.control));
     let serial = desktops.serialize(helper.target).await;
     let aim = match desktops.aim(helper.target, session, &observation.screenshot) {
@@ -403,6 +410,30 @@ async fn act(
     if let Err(why) = a11y::resolve(&guard, observation.window, &fresh) {
         return Ok(stale(why.to_string()));
     }
+    let sending = Sending {
+        desktops,
+        serial: &serial,
+        target: helper.target,
+        session,
+        ticket,
+    };
+    let Some((click, action)) = click else {
+        if !a11y::focused(&guard, observation.window, &fresh) {
+            return Ok(stale(NOT_FOCUSED.to_owned()));
+        }
+        let keys = keys.unwrap_or_default();
+        let typed = keys.len();
+        let act = Act {
+            inputs: keys,
+            aim: Some(aim),
+            targets: vec![guard.center],
+            cursor: None,
+        };
+        return match sending.send(act, screenshot).await {
+            Ok(effect) => Ok(sent(effect, typed)),
+            Err(failure) => first_send_failed(failure),
+        };
+    };
     let (x, y) = guard.center;
     let clicked = click.len();
     let act = Act {
@@ -412,13 +443,6 @@ async fn act(
         cursor: Some(AgentCursor { x, y, action }),
     };
     let click_screenshot = screenshot.filter(|_| keys.is_none());
-    let sending = Sending {
-        desktops,
-        serial: &serial,
-        target: helper.target,
-        session,
-        ticket,
-    };
     let effect = match sending.send(act, click_screenshot).await {
         Ok(effect) => effect,
         Err(failure) => return first_send_failed(failure),
@@ -559,16 +583,19 @@ fn planned(op: ElementOp, text: Option<&str>, guard: &Guard) -> Result<Planned, 
         message: message.to_owned(),
     };
     let clicking = |click: Vec<Input>, action| Planned {
-        click,
+        click: Some((click, action)),
         keys: None,
-        action,
     };
+    let typed = |text: &str| keys::typed(text).map_err(DesktopError::from);
     let planned = match (op, text) {
-        (ElementOp::Type, None) => return Err(refused(TYPE_NEEDS_TEXT)),
+        (ElementOp::Type | ElementOp::TypeFocused, None) => return Err(refused(TYPE_NEEDS_TEXT)),
         (ElementOp::Type, Some(text)) => Planned {
-            click: input::click(at, Button::Left, 1),
-            keys: Some(keys::typed(text).map_err(DesktopError::from)?),
-            action: CLICK,
+            click: Some((input::click(at, Button::Left, 1), CLICK)),
+            keys: Some(typed(text)?),
+        },
+        (ElementOp::TypeFocused, Some(text)) => Planned {
+            click: None,
+            keys: Some(typed(text)?),
         },
         (_, Some(_)) => return Err(refused(TEXT_NEEDS_TYPE)),
         (ElementOp::DoubleClick, None) => {
@@ -1008,6 +1035,7 @@ mod tests {
     #[test_case(ElementOp::Type, Some(TYPED), guard(ROLE, vec![]), NOT_EDITABLE ; "type_into_a_button")]
     #[test_case(ElementOp::Click, None, guard(ROLE, vec![DISABLED]), ELEMENT_DISABLED ; "click_a_disabled_button")]
     #[test_case(ElementOp::Type, Some(TYPED), guard(ROLE, vec![EDITABLE, DISABLED]), ELEMENT_DISABLED ; "type_into_a_disabled_field")]
+    #[test_case(ElementOp::TypeFocused, Some(TYPED), guard(ROLE, vec![EDITABLE, DISABLED]), ELEMENT_DISABLED ; "type_focused_into_a_disabled_field")]
     fn input_an_element_cannot_take_is_refused(
         op: ElementOp,
         text: Option<&str>,
@@ -1025,7 +1053,19 @@ mod tests {
     #[test_case(guard(TERMINAL_ROLE, vec![]) ; "terminal")]
     fn typing_clicks_then_types_into_a_field_or_a_terminal(guard: Guard) {
         let planned = planned(ElementOp::Type, Some(TYPED), &guard).unwrap();
-        assert!(!planned.click.is_empty());
+        assert!(planned.click.is_some_and(|(click, _)| !click.is_empty()));
+        assert!(planned.keys.is_some_and(|keys| !keys.is_empty()));
+    }
+
+    #[test]
+    fn typing_into_the_focused_element_plans_no_click() {
+        let planned = planned(
+            ElementOp::TypeFocused,
+            Some(TYPED),
+            &guard(ROLE, vec![EDITABLE]),
+        )
+        .unwrap();
+        assert!(planned.click.is_none());
         assert!(planned.keys.is_some_and(|keys| !keys.is_empty()));
     }
 

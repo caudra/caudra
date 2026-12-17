@@ -1,0 +1,49 @@
+{
+  "width": 1280,
+  "height": 800,
+  "states": {
+    "desktop": {
+      "what": "the bare XFCE desktop: the target is the Applications button at the top left of the panel",
+      "operation": "click",
+      "target": [
+        2,
+        0,
+        100,
+        26
+      ]
+    },
+    "editor": {
+      "what": "Mousepad without its accessibility bridge: the target is its File menu",
+      "operation": "click",
+      "target": [
+        6,
+        59,
+        34,
+        22
+      ]
+    },
+    "menu": {
+      "what": "Mousepad's File menu open: the target is its Quit item",
+      "operation": "click",
+      "target": [
+        5,
+        441,
+        281,
+        25
+      ]
+    },
+    "closed": {
+      "what": "the desktop after the editor closed, which meets the goal",
+      "operation": "done",
+      "met": true
+    }
+  },
+  "screens": {
+    "53a2fc7e00e0ed2f": "closed",
+    "d4a18a403036e61b": "closed",
+    "e17800883c80512f": "desktop",
+    "ef417fb7b72669d9": "desktop",
+    "f4ddf11dc973ee53": "editor",
+    "de869062cc5873ad": "menu"
+  }
+}

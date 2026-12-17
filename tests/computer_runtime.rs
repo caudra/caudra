@@ -8,18 +8,32 @@
 #![cfg(all(target_os = "linux", debug_assertions))]
 
 use std::env;
+use std::fs::{DirBuilder, File};
 use std::future::Future;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Process, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use caudra_agent::code::js::JsRunner;
+use caudra_agent::code::runner as script_runner;
+use caudra_agent::decisions::Decisions;
+use caudra_agent::permissions::PermissionManager;
+use caudra_agent::tools::native as native_tools;
+use caudra_agent::tools::native::code::CodeTool;
 use caudra_agent::tools::native::computer::wire::{
-    ActReply, ActResult, AgentRequest, ElementOp, ElementReply, ObserveReply, WaitForReply,
+    ActReply, ActResult, AgentCall, AgentRequest, ElementOp, ElementReply, ObserveReply,
+    PROTOCOL_VERSION, WaitForReply,
 };
+use caudra_agent::tools::native::computer::{self as computer_tool, ComputerReach};
+use caudra_agent::tools::{Tool, ToolContext, ToolRegistry, cli_tool_ctx};
+use caudra_agent::types::ToolOutput;
 use caudra_computer::backend::{
-    BackendError, Command, ComputerState, ExecEvent, ExecOutput, ExecSpec, FileRead, ProcessSpec,
-    PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
+    BackendError, Command, ComputerBackend, ComputerState, ExecEvent, ExecOutput, ExecSpec,
+    FileRead, ProcessSpec, PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
 };
 use caudra_computer::desktop::a11y::TERMINAL_ROLE;
 use caudra_computer::desktop::input::{self, Button, Point};
@@ -32,14 +46,21 @@ use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
 use caudra_computer::runtime::kernel::{self, KernelStatus};
-use caudra_config::ComputersConfig;
+use caudra_config::decisions::{
+    DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
+};
+use caudra_config::{ComputersConfig, PermissionsConfig};
 use caudra_serve::{desktop_clipboard, desktop_element_call};
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
+use caudra_storage::decision_log::{DecisionFilter, DecisionLog};
+use caudra_storage::id::SessionRef;
+use caudra_storage::tool_outputs::ToolOutputStore;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use microsandbox::config::set_sdk_msb_path;
 use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const GATE_ENV: &str = "CAUDRA_COMPUTER_KVM";
@@ -136,6 +157,63 @@ const OPEN_ITEM: &str = "Open...";
 const FILE_CHOOSER_ROLE: &str = "file chooser";
 const FILE_CHOOSER: &str = "File Chooser Widget";
 const DIALOG_WAIT_SECS: u64 = 20;
+const ENGINE_URL_ENV: &str = "CAUDRA_COMPUTER_ENGINE_URL";
+const ENGINE_MODEL_ENV: &str = "CAUDRA_COMPUTER_ENGINE_MODEL";
+/// Names the file the live run writes its logged decisions to, one JSON row per line.
+const CALIBRATION_ENV: &str = "CAUDRA_COMPUTER_CALIBRATION";
+const ENGINE_NAME: &str = "live";
+const LIVE_PREFIX: &str = "caudra-live";
+const DATA_HOME: &str = "d";
+const STATE_HOME: &str = "s";
+/// The XDG directories of the live run's own `caudra serve`, by the variable that names each.
+const XDG_DIRS: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", "c"),
+    ("XDG_DATA_HOME", DATA_HOME),
+    ("XDG_STATE_HOME", STATE_HOME),
+    ("XDG_CACHE_HOME", "k"),
+];
+/// What a debug build names its directory in each XDG one.
+const DEBUG_APP_DIR: &str = "caudra-debug";
+/// The computers home a server keeps in its data directory.
+const MSB_HOME: &str = "msb";
+const SERVE_ARGS: [&str; 5] = ["serve", "--port", "0", "--no-open", "--no-startup-link"];
+const SERVE_LOG: &str = "serve.log";
+const PROJECT_DIR: &str = "project";
+const AGENT_STATE_DIR: &str = "agent";
+const PRIVATE_MODE: u32 = 0o700;
+const LIVE_COMPUTER: &str = "desk";
+const DESKTOP_USER_HOME: &str = "/home/ubuntu";
+const DESKTOP_DISPLAY: &str = ":1";
+const PANEL_UP: &str = "xdotool search --onlyvisible --class xfce4-panel";
+const EDITOR_GOAL: &str = "open the text editor, write hello, save to ~/hello.txt";
+const EDITOR_INPUTS: &str = r#"{ content: "hello", path: "~/hello.txt" }"#;
+const SAVED_FILE: &str = "/home/ubuntu/hello.txt";
+const SAVED_TEXT: &str = "hello";
+/// Mousepad without its accessibility bridge, so the screen lists no elements. A running
+/// Mousepad would open the window in its own process, so it goes first.
+const OPEN_BARE_EDITOR: &str = "pkill -x mousepad; while pgrep -x mousepad >/dev/null; do sleep 0.1; done; \
+     NO_AT_BRIDGE=1 setsid -f mousepad >/dev/null 2>&1";
+const BARE_EDITOR_UP: &str = "xdotool search --sync --onlyvisible --class mousepad";
+const GRID_GOAL: &str = "quit the text editor through its File menu";
+/// What the live run steers a run that stopped for guidance with, as an agent would.
+const EDITOR_GUIDANCE: &str = "The text editor is Mousepad: click the word Applications at the top left corner of the screen, then Accessories, then Mousepad.";
+const GRID_GUIDANCE: &str =
+    "The File menu is at the top left of the editor window, and Quit is its last item.";
+const MAX_STEERS: usize = 2;
+const CLOSE_EDITOR: &str =
+    "pkill -x mousepad; while pgrep -x mousepad >/dev/null; do sleep 0.1; done";
+/// A goal the bare desktop already shows met, which a run finishes without input.
+const MET_GOAL: &str = "close the text editor";
+const MET_GUIDANCE: &str = "The text editor is Mousepad.";
+const EDITOR_LEFT: &str = "pgrep -x mousepad || echo gone";
+const EDITOR_GONE: &str = "gone";
+const DONE_STATUS: &str = "done";
+/// How a run that handed back without meeting its goal ends: waiting for guidance, or at a limit.
+const STOPPED_STATUSES: [&str; 2] = ["needs", "limit"];
+const CHANGED: &str = "changed";
+const CODE_SECONDS: u64 = 900;
+const COMPUTER_FEATURE: &str = "computer";
+const LOGGED_DECISIONS: usize = 1000;
 const WHOLE_FILE: FileRead = FileRead {
     offset: 0,
     length: KEPT.len(),
@@ -205,6 +283,361 @@ fn caudra_drives_a_desktop_computer() {
             driven.unwrap();
             removed.unwrap();
         });
+}
+
+/// Runs `computer.run` through the `code` tool on a desktop computer of a `caudra serve` of its
+/// own, with the decision engine `CAUDRA_COMPUTER_ENGINE_URL` serves as
+/// `CAUDRA_COMPUTER_ENGINE_MODEL`: toward [`EDITOR_GOAL`], checked through `computer.exec`, then
+/// toward [`GRID_GOAL`] in an editor whose accessibility bridge is off, which only the grid
+/// reaches, then toward [`MET_GOAL`] once the editor is gone. The engine decides how far each run
+/// gets, so the test holds what must not depend on it: a run ends done or stopped for guidance,
+/// never done with its check unmet, and the grid sends input. Writes the decisions the engine
+/// answered to the file `CAUDRA_COMPUTER_CALIBRATION` names, for the calibration fixture.
+#[test]
+fn caudra_runs_a_desktop_toward_a_goal_with_a_live_engine() {
+    let gated = (
+        env::var_os(DESKTOP_IMAGE_ENV).map(PathBuf::from),
+        env::var(ENGINE_URL_ENV),
+        env::var(ENGINE_MODEL_ENV),
+        env::var(GATE_ENV).as_deref() == Ok(GATE_ON) && Path::new(KVM_DEVICE).exists(),
+    );
+    let (Some(archive), Ok(url), Ok(model), true) = gated else {
+        eprintln!(
+            "skipped: needs {KVM_DEVICE}, {GATE_ENV}={GATE_ON}, {DESKTOP_IMAGE_ENV}, {ENGINE_URL_ENV} and {ENGINE_MODEL_ENV}"
+        );
+        return;
+    };
+    let root = tempfile::Builder::new()
+        .prefix(LIVE_PREFIX)
+        .tempdir_in(SHORT_TEMP_ROOT)
+        .unwrap();
+    let xdg: Vec<(&str, PathBuf)> = XDG_DIRS
+        .iter()
+        .map(|(variable, dir)| (*variable, private_dir(&root.path().join(dir))))
+        .collect();
+    let app_dir = |home: &str| root.path().join(home).join(DEBUG_APP_DIR);
+    let home = private_dir(&app_dir(DATA_HOME).join(MSB_HOME));
+    let state = StateDir::from_path(app_dir(STATE_HOME));
+    set_sdk_msb_path(BINARY);
+    let image = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(loaded_image(&home, &archive))
+        .unwrap();
+    let serve_log = File::create(root.path().join(SERVE_LOG)).unwrap();
+    let _served = Served(
+        Process::new(BINARY)
+            .args(SERVE_ARGS)
+            .envs(xdg.iter().map(|(variable, dir)| (*variable, dir)))
+            .stdin(Stdio::null())
+            .stdout(serve_log.try_clone().unwrap())
+            .stderr(serve_log)
+            .spawn()
+            .unwrap(),
+    );
+    let reach = caudra_serve::computer_reach(state);
+    let agent_state = StateDir::from_path(private_dir(&root.path().join(AGENT_STATE_DIR)));
+    let driven = smol::block_on(drive_live(
+        &reach,
+        &image,
+        &root.path().join(PROJECT_DIR),
+        &agent_state,
+        endpoint(&url, &model),
+    ));
+    let removed = smol::block_on(agent_call(
+        &reach,
+        AgentRequest::Remove {
+            name: LIVE_COMPUTER.to_owned(),
+            stop: true,
+        },
+    ));
+    let written = write_calibration(&agent_state);
+    driven.unwrap();
+    removed.unwrap();
+    written.unwrap();
+}
+
+/// A `caudra serve` the live run started, stopped when dropped.
+struct Served(Child);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn private_dir(path: &Path) -> PathBuf {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_MODE)
+        .create(path)
+        .unwrap();
+    path.to_owned()
+}
+
+/// Downloads the kernel when missing and loads the desktop image into `home`, answering its
+/// reference.
+async fn loaded_image(home: &Path, archive: &Path) -> Result<String> {
+    if let KernelStatus::Missing(offer) = kernel::status(home)? {
+        timed("downloaded the kernel", offer.accept()).await?;
+    }
+    let backend = MicrosandboxBackend::open_in(home.to_owned())?;
+    let loaded = timed("loaded the desktop image", backend.load_image(archive)).await?;
+    loaded
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre!("{} holds no image", archive.display()))
+}
+
+fn endpoint(url: &str, model: &str) -> DecisionsConfig {
+    let mut endpoint =
+        DecisionEndpoint::new(ENGINE_NAME, DecisionProtocol::OpenAI, url.parse().unwrap());
+    endpoint.model = model.to_owned();
+    endpoint.allow_http = true;
+    let mut config = DecisionsConfig {
+        endpoint: Some(endpoint),
+        log: true,
+        features: DecisionFeatures::OFF,
+        ..DecisionsConfig::default()
+    };
+    config.features.computer = FeatureMode::Enforce;
+    config
+}
+
+async fn drive_live(
+    reach: &Arc<dyn ComputerReach>,
+    image: &str,
+    project: &Path,
+    agent_state: &StateDir,
+    config: DecisionsConfig,
+) -> Result<()> {
+    let started = Instant::now();
+    while reach.unavailable().is_some() {
+        ensure!(started.elapsed() < BOOT_WAIT, "{:?}", reach.unavailable());
+        smol::Timer::after(RETRY).await;
+    }
+    let booting = Instant::now();
+    agent_call(
+        reach,
+        AgentRequest::Create {
+            name: LIVE_COMPUTER.to_owned(),
+            image: image.to_owned(),
+            cpus: Some(DESKTOP_CPUS),
+            memory_mib: Some(DESKTOP_MEMORY_MIB),
+            disk_gib: Some(DESKTOP_DISK_GIB),
+            network: None,
+        },
+    )
+    .await?;
+    while desktop_exec(reach, PANEL_UP).await?["exit_code"] != 0 {
+        ensure!(
+            booting.elapsed() < BOOT_WAIT,
+            "the desktop's panel never showed"
+        );
+        smol::Timer::after(RETRY).await;
+    }
+    eprintln!("booted to a ready desktop in {:?}", booting.elapsed());
+
+    script_runner::install(Arc::new(JsRunner::default()));
+    computer_tool::install(Arc::clone(reach));
+    let registry = ToolRegistry::new();
+    native_tools::register(&registry)?;
+    let project = private_dir(project);
+    let mut ctx = cli_tool_ctx(&project);
+    ctx.session_id = Some(SessionRef::generate());
+    ctx.registry = Arc::new(registry);
+    ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(agent_state.clone())));
+    let unasked = PermissionsConfig {
+        yolo: true,
+        ..PermissionsConfig::default()
+    };
+    ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
+        unasked,
+        project,
+        Arc::default(),
+    ));
+    ctx.permissions
+        .set_decisions(Some(Decisions::new(config, agent_state)?));
+
+    let edited = timed(
+        "ran toward the editor goal",
+        run_toward(
+            &ctx,
+            &format!("{{ goal: {EDITOR_GOAL:?}, inputs: {EDITOR_INPUTS} }}"),
+            EDITOR_GUIDANCE,
+            &format!("cat {SAVED_FILE}"),
+        ),
+    )
+    .await;
+
+    let opened = desktop_exec(reach, OPEN_BARE_EDITOR).await?;
+    ensure!(opened["exit_code"] == 0, "{opened}");
+    let up = desktop_exec(reach, BARE_EDITOR_UP).await?;
+    ensure!(up["exit_code"] == 0, "{up}");
+    let quit = timed(
+        "ran toward the grid goal",
+        run_toward(
+            &ctx,
+            &format!("{{ goal: {GRID_GOAL:?} }}"),
+            GRID_GUIDANCE,
+            EDITOR_LEFT,
+        ),
+    )
+    .await;
+
+    let closed = desktop_exec(reach, CLOSE_EDITOR).await?;
+    ensure!(closed["exit_code"] == 0, "{closed}");
+    let already = timed(
+        "ran toward a goal already met",
+        run_toward(
+            &ctx,
+            &format!("{{ goal: {MET_GOAL:?} }}"),
+            MET_GUIDANCE,
+            EDITOR_LEFT,
+        ),
+    )
+    .await;
+
+    let (edited, quit, already) = (edited?, quit?, already?);
+    for (driven, met) in [
+        (&edited, edited.checked.contains(SAVED_TEXT)),
+        (&quit, quit.checked.contains(EDITOR_GONE)),
+        (&already, already.checked.contains(EDITOR_GONE)),
+    ] {
+        ensure!(driven.done || driven.stopped, "{}", driven.checked);
+        ensure!(!driven.done || met, "done, but {}", driven.checked);
+    }
+    ensure!(quit.changed > 0, "the grid never reached the screen");
+    Ok(())
+}
+
+/// Runs toward `options` and, while the run stops for guidance, resumes it with `guidance` up to
+/// [`MAX_STEERS`] times. Prints every call's result and answers what `check` printed.
+async fn run_toward(
+    ctx: &ToolContext,
+    options: &str,
+    guidance: &str,
+    check: &str,
+) -> Result<Driven> {
+    let ran = code(
+        ctx,
+        &format!(
+            "let last = await computer.run({LIVE_COMPUTER:?}, {options});\n\
+             const calls = [last];\n\
+             while (calls.length <= {MAX_STEERS} && last.needs === \"guidance\") {{\n\
+               last = await computer.run({LIVE_COMPUTER:?}, {{ resume: last.run, guidance: {guidance:?} }});\n\
+               calls.push(last);\n\
+             }}\n\
+             const checked = await computer.exec({LIVE_COMPUTER:?}, {check:?});\n\
+             return {{ calls, checked: checked.output }};"
+        ),
+    )
+    .await?;
+    eprintln!("{ran:#}");
+    let calls = ran["calls"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let steps = || {
+        calls.iter().flat_map(|call| {
+            call["steps"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        })
+    };
+    Ok(Driven {
+        done: calls
+            .last()
+            .is_some_and(|last| last["status"] == DONE_STATUS),
+        stopped: calls.last().is_some_and(|last| {
+            STOPPED_STATUSES
+                .iter()
+                .any(|status| last["status"] == *status)
+        }),
+        changed: steps().filter(|step| step["outcome"] == CHANGED).count(),
+        checked: ran["checked"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+/// How a live run ended, and what its check printed.
+struct Driven {
+    done: bool,
+    stopped: bool,
+    changed: usize,
+    checked: String,
+}
+
+async fn agent_call(reach: &Arc<dyn ComputerReach>, request: AgentRequest) -> Result<Value> {
+    let call = AgentCall {
+        version: PROTOCOL_VERSION,
+        session: Some(SESSION.to_owned()),
+        computer: None,
+        control: None,
+        request,
+    };
+    Result::<Value, String>::from(reach.call(call).await).map_err(|error| eyre!(error))
+}
+
+/// Runs `script` on the desktop's display, as [`desktop_command`] does.
+async fn desktop_exec(reach: &Arc<dyn ComputerReach>, script: &str) -> Result<Value> {
+    let env = [
+        ("DISPLAY", DESKTOP_DISPLAY.to_owned()),
+        (
+            "XAUTHORITY",
+            format!("{DESKTOP_USER_HOME}/{XAUTHORITY_FILE}"),
+        ),
+    ];
+    agent_call(
+        reach,
+        AgentRequest::Exec {
+            name: LIVE_COMPUTER.to_owned(),
+            command: script.to_owned(),
+            cwd: None,
+            env: env
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value))
+                .collect(),
+            timeout_sec: Some(DESKTOP_COMMAND_TIMEOUT.as_secs()),
+        },
+    )
+    .await
+}
+
+/// What `snippet` returned through the `code` tool.
+async fn code(ctx: &ToolContext, snippet: &str) -> Result<Value> {
+    let invocation = CodeTool
+        .parse(&json!({"code": snippet, "timeoutSec": CODE_SECONDS}))
+        .map_err(|error| eyre!("{error:?}"))?;
+    let result = invocation.execute(ctx).await;
+    let Ok(ToolOutput::Code(output)) = result.output else {
+        return Err(eyre!("not a code card: {:?}", result.model_output));
+    };
+    let returned = output
+        .result
+        .as_deref()
+        .ok_or_else(|| eyre!("the snippet returned nothing: {output:?}"))?;
+    Ok(serde_json::from_str(returned)?)
+}
+
+/// Writes the engine's logged `computer` decisions, oldest first, where [`CALIBRATION_ENV`] says.
+fn write_calibration(agent_state: &StateDir) -> Result<()> {
+    let Some(path) = env::var_os(CALIBRATION_ENV) else {
+        return Ok(());
+    };
+    let log = DecisionLog::open_read_only(agent_state)?
+        .ok_or_else(|| eyre!("the run logged no decisions"))?;
+    let filter = DecisionFilter {
+        feature: Some(COMPUTER_FEATURE),
+        ..DecisionFilter::default()
+    };
+    let mut rows = log.recent(&filter, LOGGED_DECISIONS)?;
+    rows.reverse();
+    let mut file = File::create(path)?;
+    for row in rows {
+        writeln!(file, "{}", serde_json::to_string(&row)?)?;
+    }
+    Ok(())
 }
 
 async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -> Result<()> {
@@ -551,6 +984,7 @@ fn observe(name: &str) -> AgentRequest {
         name: name.to_owned(),
         max_dimension: None,
         marks: false,
+        run: None,
     }
 }
 

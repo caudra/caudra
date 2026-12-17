@@ -15,6 +15,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_browser::codrive::CoDrive;
 use caudra_browser::ladder::{Ladder, SETTLE, STATS_INTERVAL, STILL_QUALITY};
 use caudra_browser::wire::{
     ClientMessage, FRAME_FORMAT_VERSION, KeyEvent, MouseEvent, TouchEvent, encode_frame,
@@ -37,6 +38,7 @@ use tokio_tungstenite::tungstenite::protocol::{
 };
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
+use super::codrive::RunView;
 use super::streams::{Stream, Tick};
 use super::{ComputerRefusal, ComputerService, GUEST_ROOT, service};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, accept_held, send};
@@ -53,7 +55,7 @@ const HANDSHAKE: Handshake = Handshake {
     ticket_refused: "Request a fresh ticket for this computer's desktop",
 };
 /// Raised whenever a message of the desktop viewer changes shape.
-const STREAM_PROTOCOL_VERSION: u32 = 3;
+const STREAM_PROTOCOL_VERSION: u32 = 4;
 /// How often the viewer looks for bands to send while the ladder has room for a frame.
 const POLL: Duration = Duration::from_millis(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -122,6 +124,8 @@ enum Outgoing<'a> {
     Pong {
         t: f64,
     },
+    /// The run that drives the desktop and its newest step, as the viewer's run bar shows them.
+    Run(RunView),
     Error {
         message: String,
     },
@@ -270,6 +274,10 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
     if !tell(&mut sink, &hello).await || !told_control(&mut sink, &mut control, service).await {
         return;
     }
+    let mut run = service.codrives().watch(computer);
+    if !told_run(&mut sink, &mut run).await {
+        return;
+    }
     let mut viewer = Viewer::default();
     let mut poll = interval(POLL);
     poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -291,6 +299,11 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
                 if let Some(answer) = answer
                     && !tell(&mut sink, &answer).await
                 {
+                    return;
+                }
+            }
+            changed = run.changed() => {
+                if changed.is_err() || !told_run(&mut sink, &mut run).await {
                     return;
                 }
             }
@@ -354,6 +367,27 @@ async fn tell(
         Ok(text) => send(sink, Message::Text(text.into()), SEND_TIMEOUT).await,
         Err(_) => false,
     }
+}
+
+async fn told_run(
+    sink: &mut (impl Sink<Message, Error = SocketError> + Unpin),
+    run: &mut watch::Receiver<RunView>,
+) -> bool {
+    let view = run.borrow_and_update().clone();
+    tell(sink, &Outgoing::Run(view)).await
+}
+
+/// Changes how the run driving the desktop goes on, as the user asked, answering a refusal.
+fn co_drive(
+    service: &ComputerService,
+    computer: ComputerId,
+    change: impl FnOnce(&mut CoDrive) -> Result<(), &'static str>,
+) -> Option<Outgoing<'static>> {
+    service
+        .codrives()
+        .user(computer, change)
+        .err()
+        .map(|message| Outgoing::Error { message })
 }
 
 /// Tells the viewer who holds the desktop now, for which session, and where the agent's
@@ -435,6 +469,12 @@ impl Viewer {
                 None
             }
             ClientMessage::Ping { t } => Some(Outgoing::Pong { t }),
+            ClientMessage::Steer { text } => {
+                co_drive(service, computer, |codrive| codrive.steer(&text))
+            }
+            ClientMessage::Pause => co_drive(service, computer, CoDrive::pause),
+            ClientMessage::Resume => co_drive(service, computer, CoDrive::resume),
+            ClientMessage::Step => co_drive(service, computer, CoDrive::step),
             ClientMessage::TakeControl => {
                 controls.take_over(computer);
                 sent(desktops, stream, computer, Vec::new(), false).await

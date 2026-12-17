@@ -24,6 +24,7 @@ use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
+use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -37,9 +38,10 @@ use workcell_web::{
 
 use super::typst::{canonical, filesystem_intent};
 use crate::background::BrowserWaitMetadata;
-use crate::browser_run::{Clock, Driver, RunSpec, SideComposer, Sleep};
+use crate::browser_run::{COMPOSE_SYSTEM, Driver, RunSpec};
 use crate::cancel::CancelToken;
 use crate::code::pdf::engine::IsolatedPdfExtractor;
+use crate::engine_run::{Clock, SideComposer, Sleep};
 use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
 use crate::scratch;
 use crate::tools::registry::{
@@ -1332,6 +1334,8 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, Ag
         directory: ctx.permissions.project_cwd(),
         decisions: ctx.permissions.decisions(),
         composer: Arc::new(SideComposer {
+            system: COMPOSE_SYSTEM,
+            purpose: LedgerPurpose::Browser,
             provider: Arc::clone(&ctx.chat_provider),
             model: Arc::clone(&ctx.chat_model),
             timeouts: ctx.timeouts,

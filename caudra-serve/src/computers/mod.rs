@@ -5,6 +5,7 @@
 //! dropped request does not cancel.
 
 mod agent;
+mod codrive;
 mod desktop;
 mod observe;
 #[cfg(test)]

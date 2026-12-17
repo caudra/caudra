@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
 import { MonitorIcon, Undo2Icon } from "lucide-react"
 
 import type { ClientMessage } from "@/browser/schema"
@@ -10,6 +10,7 @@ import {
   type DesktopControl,
   type DesktopCursor,
   type DesktopMessage,
+  type DesktopRun,
   type GuestCursor,
 } from "@/computers/desktop"
 import { DESKTOP_LABEL } from "@/computers/text"
@@ -18,6 +19,7 @@ import type { NodeId } from "@/lib/node"
 import { connectViewer, type ConnectionState } from "#web/browser/connection"
 import { Control } from "#web/browser/control"
 import { HAND_BACK, HoldBar } from "#web/browser/hold"
+import { RunBar, RunStepView } from "#web/browser/run"
 import Screencast from "#web/browser/screencast"
 import { ASK_TAKE_OVER_DESKTOP, TakeOverBar } from "#web/browser/take-over"
 import { Notice } from "#web/components/surfaces/notice"
@@ -35,6 +37,7 @@ const CONNECTION: Record<Exclude<ConnectionState, "live">, string> = {
   failed: "Disconnected",
 }
 export const USER_HOLDS = "You control this desktop. The agent cannot use it until you hand it back."
+export const DESKTOP_DRIVING = "Agent is driving. Take over to use the desktop."
 const OFFLINE: Record<Exclude<ConnectionState, "live">, string> = {
   connecting: "The desktop is still connecting.",
   reconnecting: "The desktop is reconnecting.",
@@ -42,6 +45,13 @@ const OFFLINE: Record<Exclude<ConnectionState, "live">, string> = {
 }
 
 type Listener = (frame: DesktopFrame) => void
+type ScreenSize = { width: number; height: number }
+
+/** The box the desktop canvas takes in the viewport: its own size at most, shrunk to fit both
+ * sides in the screen's shape, so a run's target stays on its element. */
+const screenBox = (size: ScreenSize): CSSProperties => ({
+  width: `min(${size.width}px, 100cqw, calc(100cqh * ${size.width} / ${size.height}))`,
+})
 
 /** The desktop of computer `name` on `node` while the page is visible: who controls it, where the
  * agent's pointer last landed, and its frames for the one screen that subscribes. */
@@ -52,6 +62,8 @@ function useDesktop(node: NodeId, name: string) {
   const [control, setControl] = useState<DesktopControl | null>(null)
   const [cursor, setCursor] = useState<DesktopCursor | null>(null)
   const [guestCursor, setGuestCursor] = useState<GuestCursor | null>(null)
+  const [run, setRun] = useState<DesktopRun | null>(null)
+  const [size, setSize] = useState<ScreenSize | null>(null)
   const viewer = useRef<{ send: (message: DesktopClientMessage) => void } | null>(null)
   const shown = useRef<DesktopControl | null>(null)
   const listener = useRef<Listener | null>(null)
@@ -85,6 +97,8 @@ function useDesktop(node: NodeId, name: string) {
           setError(reason ?? null)
         },
         frame: (frame) => {
+          const { width, height } = frame.header
+          setSize((shown) => (shown?.width === width && shown.height === height ? shown : { width, height }))
           if (listener.current) listener.current(frame)
           else waiting.current.push(frame)
         },
@@ -100,6 +114,9 @@ function useDesktop(node: NodeId, name: string) {
               break
             case "cursor":
               setGuestCursor({ png: message.png, x: message.x, y: message.y })
+              break
+            case "run":
+              setRun({ driving: message.driving, step: message.step })
               break
             case "error":
               setError(message.message)
@@ -117,12 +134,14 @@ function useDesktop(node: NodeId, name: string) {
     }
   }, [node, name, visible])
 
-  return { connection, error, control, cursor, guestCursor, send, refresh, subscribe }
+  return { connection, error, control, cursor, guestCursor, run, size, send, refresh, subscribe }
 }
 
 /** Computer `name`'s desktop, which the user watches, takes over from the agent, and hands back. */
 export function DesktopView({ node, name }: { node: NodeId; name: string }) {
-  const { connection, error, control, cursor, guestCursor, send, refresh, subscribe } = useDesktop(node, name)
+  const { connection, error, control, cursor, guestCursor, run, size, send, refresh, subscribe } = useDesktop(node, name)
+  const driving = run?.driving ?? null
+  const step = driving && run?.step?.run === driving.run ? run.step : null
   const [reaching] = useState(reachingForPage)
   const [asked, setAsked] = useState(false)
   const driven = control?.owner === "agent"
@@ -166,6 +185,7 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
           {error}
         </Notice>
       )}
+      {driving && <RunBar driving={driving} send={send} unavailable={unavailable} chip={DESKTOP_DRIVING} />}
       {driven && asked && <TakeOverBar send={send} unavailable={unavailable} dismiss={() => setAsked(false)} ask={ASK_TAKE_OVER_DESKTOP} />}
       {control?.hold && <HoldBar hold={control.hold} send={send} unavailable={unavailable} held={DESKTOP} />}
       {control?.owner === "user" && !control.hold && (
@@ -179,7 +199,7 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
           </Button>
         </div>
       )}
-      <div className="browser-viewport flex min-h-0 flex-1 flex-col [&_.browser-canvas]:w-auto [&_.browser-canvas]:max-w-full">
+      <div className="browser-viewport flex min-h-0 flex-1 flex-col [container-type:size] [&_.browser-canvas]:w-auto [&_.browser-canvas]:max-w-full">
         {live ? (
           <Screencast
             subscribe={subscribe}
@@ -201,6 +221,7 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
             <p>{CONNECTION[connection]}</p>
           </div>
         )}
+        {live && step && size && <RunStepView step={step} size={size} fit={screenBox(size)} />}
       </div>
     </section>
   )

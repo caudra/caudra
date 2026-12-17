@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_browser::codrive::Waiting;
 #[cfg(debug_assertions)]
 use caudra_computer::backend::ImageInfo;
 use caudra_computer::backend::{ComputerBackend, ComputerState};
@@ -40,6 +41,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::ComputerRefusal;
+use super::codrive::CoDrives;
 use super::streams::Streams;
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
@@ -191,6 +193,7 @@ pub(crate) struct ComputerService {
     install: Mutex<Install>,
     desktops: Desktops,
     streams: Streams,
+    codrives: CoDrives,
     names: Mutex<SessionNames>,
 }
 
@@ -234,6 +237,7 @@ impl ComputerService {
             seen: Mutex::default(),
             install: Mutex::default(),
             streams: Streams::default(),
+            codrives: CoDrives::default(),
             names: Mutex::default(),
         }
     }
@@ -261,6 +265,16 @@ impl ComputerService {
 
     pub(super) fn streams(&self) -> &Streams {
         &self.streams
+    }
+
+    /// The runs that drive the desktops, which their viewers watch and steer.
+    pub(super) fn codrives(&self) -> &CoDrives {
+        &self.codrives
+    }
+
+    /// The desktops whose runs stopped for the user, as they change.
+    pub(crate) fn run_waits(&self) -> watch::Receiver<Vec<Waiting>> {
+        self.codrives.waits()
     }
 
     /// The title of `session` from the session store, None for one untitled or not held here,

@@ -65,7 +65,7 @@ The anchor is the `Chat` model selected when a main turn starts. `Plan` can sele
 | `Memory` | [Note summaries](/docs/memory/#summaries-and-spend) |
 | `Learn`, `Dream` | [Continual learning](/docs/learning/) |
 | `Autopilot` | [Autopilot decisions](/docs/autopilot/#the-model-and-its-cost) |
-| `Browser` | [Form text](/docs/serve/browser/) when `browser.run` omits it |
+| `Browser` | [Form text](/docs/serve/browser/) when `browser.run` or [`computer.run`](/docs/computers/#runs) omits it |
 
 ## Supply metadata
 

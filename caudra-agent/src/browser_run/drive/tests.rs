@@ -26,11 +26,12 @@ use smol::future;
 use test_case::test_case;
 
 use super::super::tests::{GOAL, PAGE_URL, TAB, element, observation};
-use super::super::{
-    Clock, Compose, Composed, Driver, GIVEN, MAX_INPUTS, Mode, NO_ENGINE, NOT_WAITING_FOR_TEXT,
-    RunSpec, UNKNOWN_RUN, resolve, too_many_inputs,
-};
+use super::super::{Driver, Mode, NO_ENGINE, RunSpec, resolve};
 use super::*;
+use crate::engine_run::choice::MALFORMED;
+use crate::engine_run::{
+    Clock, Compose, Composed, GIVEN, MAX_INPUTS, NOT_WAITING_FOR_TEXT, UNKNOWN_RUN, too_many_inputs,
+};
 use crate::tools::native::browser::{Answer as Reply, BrowserReach};
 
 #[cfg(target_os = "linux")]
@@ -529,7 +530,7 @@ fn an_answer_that_does_not_hold_together_asks_for_guidance() {
 
     assert_eq!(result["status"], "needs");
     assert_eq!(result["needs"], "guidance");
-    assert_eq!(result["reason"], ask::MALFORMED);
+    assert_eq!(result["reason"], MALFORMED);
     assert!(harness.page.0.lock().unwrap().performs.is_empty());
 }
 

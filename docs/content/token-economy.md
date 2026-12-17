@@ -267,6 +267,7 @@ caudra storage usage --prune-older-than 1y
 | `image` | Image generation |
 | `learning` | [Learning](/docs/learning/) runs |
 | `browser` | Browser model calls to compose text for fields |
+| `computer` | Browser model calls to compose text a [computer run](/docs/computers/#runs) types |
 | `app` | `ctx.decisions` calls from [apps](/docs/apps/#decisions) |
 | `tool_json_repair` | Model repairs of malformed tool arguments |
 | `cache_warm` | [Cache warming](#cache-warming) on the model whose cache the request refreshes |
