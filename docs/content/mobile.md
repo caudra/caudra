@@ -59,11 +59,17 @@ After sign-in, the app learns the [server addresses](/docs/mobile/addresses/) an
 
 ## Use the app
 
-The home screen lists the server's sessions, and a chat follows and steers one session. Tap a session to open its chat.
+Use `Home` to check the selected server, `Workspace` to find a session, and `Apps` to manage [Caudra Apps](/docs/apps/). Tap a session to open its chat.
 
 ### Home screen
 
-The home screen opens on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.
+`Home` puts sessions that need a response first. Below them, you can reopen terminals, check running work and recent finishes, or pick up a chat under `Resume`. Each session section shows up to three rows. Tap `Show all` to open the full list in `Workspace`.
+
+### Find sessions in Workspace
+
+`Projects` lists projects and worktrees by machine. Search by machine, project, branch, or path. Tap a project or worktree to see its sessions, then tap `New session here` to start one there. Choose `All projects` to remove the selection.
+
+`Sessions` lets you search across projects and filter by status. When you open `Sessions` directly, it starts on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.
 
 | Filter | Sessions |
 | --- | --- |
@@ -88,7 +94,11 @@ Each row shows:
 
 Reconnecting checks nearby addresses first, reopens connections, and reloads the lists. A banner warns while live status may be out of date.
 
-When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with the session list behind it. A link or a share opens its own page instead.
+When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with `Home` behind it. A link or a share opens its own page instead.
+
+### Check Apps on the phone
+
+`Apps` lists the selected server’s apps, with those that need attention first. Tap an app to check its latest runs, inspect its tools and connections, or pause and resume triggers. To use an app’s custom interface, open it on the web.
 
 ### Start a session
 
