@@ -288,6 +288,10 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Desktop { .. }) => {
             desktop::answer(service, request, expected, call.control).await?
         }
+        AgentRequest::Preview { request } => desktop::preview(service, *request, expected).await?,
+        AgentRequest::AwaitControl { name, control } => {
+            desktop::await_control(service, &name, expected, control).await?
+        }
         request @ (AgentRequest::Handoff { .. }
         | AgentRequest::AwaitHandBack { .. }
         | AgentRequest::ForgetWait { .. }) => {
@@ -729,9 +733,9 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use caudra_agent::tools::native::computer::wire::{
-        AGENT_PATH, AgentCall, AgentReply, AgentRequest, ClipboardReply, DescribeReply, ExecReply,
-        HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES, PROTOCOL_VERSION,
-        PointerButton, ReadReply, ScreenshotReply, SinceReply,
+        AGENT_PATH, AgentCall, AgentReply, AgentRequest, ClipboardReply, ControlReply,
+        DescribeReply, ExecReply, HoldState, MAX_CLIPBOARD_BYTES, MAX_FILE_BYTES, MAX_KEYS_BYTES,
+        PROTOCOL_VERSION, PointerButton, PreviewReply, ReadReply, ScreenshotReply, SinceReply,
     };
     use caudra_computer::backend::{BackendError, Command, ImageInfo};
     use caudra_computer::catalog::{USER_LABEL, VNC_LABEL};
@@ -1087,6 +1091,7 @@ mod tests {
             y,
             screenshot_id: screenshot_id.to_owned(),
             button: PointerButton::Left,
+            screenshot: false,
         }
     }
 
@@ -1124,7 +1129,7 @@ mod tests {
 
         let shot = rig.half_screenshot();
 
-        let png = STANDARD.decode(&shot.png).unwrap();
+        let png = STANDARD.decode(shot.png.unwrap()).unwrap();
         let dimension = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
         assert!(png.starts_with(PNG_SIGNATURE));
         assert_eq!((shot.width, shot.height), (HALF_WIDTH, HALF_HEIGHT));
@@ -1135,13 +1140,13 @@ mod tests {
     }
 
     #[test_case(|id: &str| click(id, 10, 20), input::click(doubled(10, 20), Button::Left, 1) ; "click")]
-    #[test_case(|id: &str| AgentRequest::DoubleClick { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), button: PointerButton::Right },
+    #[test_case(|id: &str| AgentRequest::DoubleClick { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), button: PointerButton::Right, screenshot: false },
         input::click(doubled(10, 20), Button::Right, 2) ; "double_click")]
-    #[test_case(|id: &str| AgentRequest::Move { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned() },
+    #[test_case(|id: &str| AgentRequest::Move { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), screenshot: false },
         input::moved(doubled(10, 20)) ; "move")]
-    #[test_case(|id: &str| AgentRequest::Drag { name: NAME.to_owned(), x: 10, y: 20, to_x: 30, to_y: 40, screenshot_id: id.to_owned(), button: PointerButton::Left },
+    #[test_case(|id: &str| AgentRequest::Drag { name: NAME.to_owned(), x: 10, y: 20, to_x: 30, to_y: 40, screenshot_id: id.to_owned(), button: PointerButton::Left, screenshot: false },
         input::drag(doubled(10, 20), doubled(30, 40), Button::Left) ; "drag")]
-    #[test_case(|id: &str| AgentRequest::Scroll { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), dx: 0, dy: -2 },
+    #[test_case(|id: &str| AgentRequest::Scroll { name: NAME.to_owned(), x: 10, y: 20, screenshot_id: id.to_owned(), dx: 0, dy: -2, screenshot: false },
         input::scroll(doubled(10, 20), 0, -2) ; "scroll")]
     #[test_case(|id: &str| click(id, HALF_WIDTH - 1, HALF_HEIGHT - 1),
         input::click((FAKE_WIDTH - 1, FAKE_HEIGHT - 1), Button::Left, 1) ; "the_last_pixel")]
@@ -1155,7 +1160,7 @@ mod tests {
 
         let sent = rig.call(request(&shot.screenshot_id)).unwrap();
 
-        assert_eq!(sent, json!({"sent": expected.len()}));
+        assert_eq!(sent["sent"], json!(expected.len()));
         assert_eq!(desktop.inputs(), expected);
     }
 
@@ -1240,9 +1245,61 @@ mod tests {
         let refused = rig.call(AgentRequest::Type {
             name: NAME.to_owned(),
             text: NAME.to_owned(),
+            screenshot: false,
         });
 
         assert_eq!(refused, Err(DesktopError::UserHolds.to_string()));
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_prompt_hears_the_user_take_the_desktop() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, control) = rig.checked();
+
+        rig.controls().take_over(id);
+        let heard = rig.call(AgentRequest::AwaitControl {
+            name: NAME.to_owned(),
+            control,
+        });
+
+        let reply: ControlReply = serde_json::from_value(heard.unwrap()).unwrap();
+        assert_eq!(
+            reply.took_control,
+            Some(DesktopError::TookControl.to_string())
+        );
+    }
+
+    #[test]
+    fn the_preview_of_a_click_marks_its_target_and_sends_nothing() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let shot = rig.half_screenshot();
+
+        let previewed = rig.call(AgentRequest::Preview {
+            request: Box::new(click(&shot.screenshot_id, 10, 20)),
+        });
+
+        let reply: PreviewReply = serde_json::from_value(previewed.unwrap()).unwrap();
+        let png = STANDARD.decode(reply.png.unwrap()).unwrap();
+        assert!(png.starts_with(PNG_SIGNATURE));
+        assert_eq!(reply.keys, None);
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: "hi\n".to_owned(), screenshot: false }, r#""hi" Enter"# ; "typed_text")]
+    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+c".to_owned(), screenshot: false }, "Ctrl+C" ; "key_combos")]
+    fn the_preview_of_keyboard_input_spells_its_keys(request: AgentRequest, spelled: &str) {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+
+        let previewed = rig.call(AgentRequest::Preview {
+            request: Box::new(request),
+        });
+
+        let reply: PreviewReply = serde_json::from_value(previewed.unwrap()).unwrap();
+        assert_eq!(reply.keys.as_deref(), Some(spelled));
         assert!(desktop.inputs().is_empty());
     }
 
@@ -1530,8 +1587,8 @@ mod tests {
         assert!(desktop.inputs().is_empty());
     }
 
-    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned() }, keys::typed(TYPED).unwrap() ; "typed_text")]
-    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+shift+a ctrl+shift+c".to_owned() },
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned(), screenshot: false }, keys::typed(TYPED).unwrap() ; "typed_text")]
+    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+shift+a ctrl+shift+c".to_owned(), screenshot: false },
         keys::combos("ctrl+shift+a ctrl+shift+c").unwrap() ; "key_combos")]
     fn keyboard_calls_reach_the_desktop(request: AgentRequest, expected: Vec<Input>) {
         let rig = Rig::start();
@@ -1556,6 +1613,7 @@ mod tests {
         let refused = rig.call(AgentRequest::Key {
             name: NAME.to_owned(),
             keys: TYPED.to_owned(),
+            screenshot: false,
         });
 
         let unknown = KeyError::Unknown(TYPED.split_whitespace().next().unwrap().to_owned());
@@ -1564,7 +1622,7 @@ mod tests {
 
     #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None } ; "screenshot")]
     #[test_case(click(UNKNOWN_SHOT, 0, 0) ; "click")]
-    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned() } ; "type")]
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned(), screenshot: false } ; "type")]
     #[test_case(AgentRequest::Clipboard { name: NAME.to_owned(), text: None } ; "clipboard")]
     #[test_case(AgentRequest::Desktop { name: NAME.to_owned() } ; "open")]
     fn a_computer_whose_image_has_no_desktop_is_refused(request: AgentRequest) {

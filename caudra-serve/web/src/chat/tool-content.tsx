@@ -3,6 +3,7 @@ import { useMemo, useState } from "react"
 
 import { brief, clipLines } from "@/chat/budget"
 import { lineDiff } from "@/chat/diff"
+import { PREVIEW_MIME } from "@/headless/asks"
 import { Markdown } from "#web/chat/markdown"
 import { More } from "#web/chat/show-more"
 import { cn } from "#web/lib/utils"
@@ -39,7 +40,21 @@ export function ToolContent({ content }: { content: ToolCallContent }) {
     case "diff":
       return <Diff path={content.path} oldText={content.oldText} newText={content.newText} />
     case "content":
-      return content.content.type === "text" ? <Markdown text={content.content.text} className="max-h-96 overflow-auto text-xs" /> : null
+      switch (content.content.type) {
+        case "text":
+          return <Markdown text={content.content.text} className="max-h-96 overflow-auto text-xs" />
+        case "image":
+          return content.content.mimeType === PREVIEW_MIME ? (
+            <img
+              data-testid="content-image"
+              src={`data:${PREVIEW_MIME};base64,${content.content.data}`}
+              alt=""
+              className="max-h-96 max-w-full self-start rounded-md border object-contain"
+            />
+          ) : null
+        default:
+          return null
+      }
     default:
       return null
   }

@@ -1,6 +1,9 @@
 //! What the agent's keyboard calls send the desktop: text as one keysym per character, and key
 //! combos like `ctrl+l` from a small grammar.
 
+use std::mem;
+use std::ops::RangeInclusive;
+
 use thiserror::Error;
 
 use super::input::Input;
@@ -50,6 +53,35 @@ const NAMED_KEYS: &[(&str, u32)] = &[
     ("space", 0x0020),
     ("menu", 0xff67),
     ("plus", 0x002b),
+];
+
+/// The names the approval card gives keys before it looks in [`DOM_KEYS`].
+const SPELLED_KEYS: &[(&str, u32)] = &[
+    ("Ctrl", 0xffe3),
+    ("Super", 0xffeb),
+    ("Meta", 0xffe7),
+    ("Left", 0xff51),
+    ("Up", 0xff52),
+    ("Right", 0xff53),
+    ("Down", 0xff54),
+    ("Space", 0x0020),
+    ("Plus", 0x002b),
+];
+
+/// Code points that print nothing yet change what text means or how it reads: zero-width
+/// characters, direction overrides, variation selectors, the byte order mark and tags.
+const INVISIBLE: &[RangeInclusive<u32>] = &[
+    0x00ad..=0x00ad,
+    0x034f..=0x034f,
+    0x061c..=0x061c,
+    0x180e..=0x180e,
+    0x200b..=0x200f,
+    0x202a..=0x202e,
+    0x2060..=0x2064,
+    0x2066..=0x206f,
+    0xfe00..=0xfe0f,
+    0xfeff..=0xfeff,
+    0xe0000..=0xe007f,
 ];
 
 /// The keys a viewer presses, named as DOM's `KeyboardEvent.key` names them.
@@ -135,7 +167,92 @@ pub fn dom_key(key: &str) -> Option<u32> {
     lookup(DOM_KEYS, key).or_else(|| function_key(key))
 }
 
+/// `keys` as the approval card shows them, each combo spelled out like `Ctrl+Shift+T`.
+pub fn spelled_combos(keys: &str) -> Result<String, KeyError> {
+    combos(keys)?;
+    let spelled = keys
+        .split_whitespace()
+        .map(|text| {
+            let (held, pressed) = parsed(text)?;
+            let mut names: Vec<String> = held.into_iter().map(key_name).collect();
+            names.push(key_name(pressed));
+            Ok(names.join("+"))
+        })
+        .collect::<Result<Vec<_>, KeyError>>()?;
+    Ok(spelled.join(" "))
+}
+
+/// `text` as the approval card shows it: quoted runs of what prints, with line ends and tabs as
+/// the keys they press and anything that prints nothing as its code point.
+pub fn spelled_text(text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut run = String::new();
+    for character in text.replace(CRLF, "\n").chars() {
+        let key = match character {
+            '\n' | '\r' => Some(key_name(RETURN)),
+            '\t' => Some(key_name(TAB)),
+            _ if invisible(character) => Some(format!("U+{:04X}", u32::from(character))),
+            '"' | '\\' => {
+                run.extend(['\\', character]);
+                None
+            }
+            _ => {
+                run.push(character);
+                None
+            }
+        };
+        if let Some(key) = key {
+            if !run.is_empty() {
+                parts.push(format!("\"{}\"", mem::take(&mut run)));
+            }
+            parts.push(key);
+        }
+    }
+    if !run.is_empty() || parts.is_empty() {
+        parts.push(format!("\"{run}\""));
+    }
+    parts.join(" ")
+}
+
+/// Whether `character` prints nothing a reader would see, or could hide what follows it.
+fn invisible(character: char) -> bool {
+    let point = u32::from(character);
+    character.is_control()
+        || (character.is_whitespace() && character != ' ')
+        || INVISIBLE.iter().any(|range| range.contains(&point))
+}
+
+/// The name the approval card gives `keysym`.
+fn key_name(keysym: u32) -> String {
+    let named = |table: &[(&'static str, u32)]| {
+        table
+            .iter()
+            .find(|&&(_, known)| known == keysym)
+            .map(|&(name, _)| name.to_owned())
+    };
+    if let Some(name) = named(SPELLED_KEYS).or_else(|| named(DOM_KEYS)) {
+        return name;
+    }
+    if (FIRST_FUNCTION_KEY..FIRST_FUNCTION_KEY + FUNCTION_KEYS).contains(&keysym) {
+        return format!("F{}", keysym - FIRST_FUNCTION_KEY + 1);
+    }
+    let point = keysym.checked_sub(UNICODE_KEYSYM).unwrap_or(keysym);
+    char::from_u32(point)
+        .filter(|character| !invisible(*character))
+        .map(|character| character.to_uppercase().collect())
+        .unwrap_or_else(|| format!("U+{point:04X}"))
+}
+
 fn combo(text: &str) -> Result<Vec<Input>, KeyError> {
+    let (held, pressed) = parsed(text)?;
+    let mut inputs: Vec<Input> = held.iter().map(|&keysym| press(keysym, true)).collect();
+    inputs.extend(tap(pressed));
+    inputs.extend(held.iter().rev().map(|&keysym| press(keysym, false)));
+    Ok(inputs)
+}
+
+/// The modifiers combo `text` holds and the key it presses.
+fn parsed(text: &str) -> Result<(Vec<u32>, u32), KeyError> {
     let (modifiers, key) = match text.strip_suffix("++") {
         Some(modifiers) => (modifiers, "+"),
         None if text == "+" => ("", "+"),
@@ -158,10 +275,7 @@ fn combo(text: &str) -> Result<Vec<Input>, KeyError> {
         Some(_) => return Err(KeyError::OnlyModifiers(text.to_owned())),
         None => named(key).ok_or_else(|| KeyError::Unknown(key.to_owned()))?,
     };
-    let mut inputs: Vec<Input> = held.iter().map(|&keysym| press(keysym, true)).collect();
-    inputs.extend(tap(pressed));
-    inputs.extend(held.iter().rev().map(|&keysym| press(keysym, false)));
-    Ok(inputs)
+    Ok((held, pressed))
 }
 
 fn modifier(name: &str) -> Option<u32> {
@@ -215,12 +329,34 @@ fn tap(keysym: u32) -> [Input; 2] {
 mod tests {
     use test_case::test_case;
 
-    use super::{KeyError, MAX_COMBOS, MAX_TYPED_CHARS, combos, dom_key, typed};
+    use super::{
+        KeyError, MAX_COMBOS, MAX_TYPED_CHARS, combos, dom_key, spelled_combos, spelled_text, typed,
+    };
     use crate::desktop::input::Input;
 
     const CTRL: u32 = 0xffe3;
     const SHIFT: u32 = 0xffe1;
     const RETURN: u32 = 0xff0d;
+
+    #[test_case("ctrl+l", "Ctrl+L" ; "a_shortcut")]
+    #[test_case("control+shift+t alt+f4", "Ctrl+Shift+T Alt+F4" ; "two_combos")]
+    #[test_case("enter pageup super+up", "Enter PageUp Super+Up" ; "named_keys")]
+    #[test_case("ctrl++ space", "Ctrl+Plus Space" ; "plus_and_space")]
+    fn combos_are_spelled_as_the_keys_they_press(keys: &str, expected: &str) {
+        assert_eq!(spelled_combos(keys).as_deref(), Ok(expected));
+    }
+
+    #[test_case("hello", r#""hello""# ; "plain_text")]
+    #[test_case("ls -la\n", r#""ls -la" Enter"# ; "a_command")]
+    #[test_case("a\tb\r\n", r#""a" Tab "b" Enter"# ; "tabs_and_line_ends")]
+    #[test_case("say \"hi\"", r#""say \"hi\"""# ; "quotes")]
+    #[test_case("pay\u{202e}gnp.exe", r#""pay" U+202E "gnp.exe""# ; "a_direction_override")]
+    #[test_case("a\u{200b}b\u{a0}c", r#""a" U+200B "b" U+00A0 "c""# ; "zero_width_and_no_break_spaces")]
+    #[test_case("日本🙂", r#""日本🙂""# ; "text_beyond_ascii")]
+    #[test_case("", r#""""# ; "nothing")]
+    fn typed_text_shows_what_prints_nothing(text: &str, expected: &str) {
+        assert_eq!(spelled_text(text), expected);
+    }
 
     fn downs(inputs: &[Input]) -> Vec<u32> {
         inputs

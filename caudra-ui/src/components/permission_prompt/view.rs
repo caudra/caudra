@@ -1575,10 +1575,10 @@ pub(super) mod tests {
         AutoNote, COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE,
         CONFINED_READ_AUTHORITY, ComputerAction, EngineFlag, NORMALIZED_COMMAND_ATTRIBUTE,
         OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionAuthorityProfile, PermissionExecutorKind,
-        PermissionLifetime, PermissionRequest, PermissionResource, PermissionResourceAccess,
-        PermissionResourceKind, PermissionRisk, PermissionSubject, PromptReason, ResourceCoverage,
-        RuleOrigin, ScriptLanguage, ShellOpacity, StructuredPermissionEffect,
-        mcp_permission_intent,
+        PermissionLifetime, PermissionPreview, PermissionRequest, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
+        PromptReason, ResourceCoverage, RuleOrigin, ScriptLanguage, ShellOpacity,
+        StructuredPermissionEffect, mcp_permission_intent,
     };
     use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::{self, PlanAccess};
@@ -1600,7 +1600,7 @@ pub(super) mod tests {
         PROJECT, command_resource, commands_request, native_shell_request, shell_request,
     };
     use super::super::inspector::tests::learned_request;
-    use super::super::notes::READ_ONLY_BADGE;
+    use super::super::notes::{KEYS_PREFIX, PREVIEW_PREFIX, READ_ONLY_BADGE};
     use super::super::scope::{COMPUTER_REACH, SHELL_REACH, option_summary};
     use super::super::{Panel, PermissionPrompt};
     use super::{PLAN_READ_QUESTION, PLAN_WRITE_QUESTION, WARNING_MARK};
@@ -1641,6 +1641,9 @@ pub(super) mod tests {
     const COMPUTER_PLACE: &str =
         "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const COMPUTER_CWD: &str = "/srv/app";
+    const PREVIEW_PNG: &str = "iVBORw0KGgo=";
+    const PREVIEW_PATH: &str = "/tmp/screenshots/preview-0f3c9a52.png";
+    const PREVIEW_KEYS: &str = "\"hi\" Enter";
     const COMPUTER_START: &str = "started in /srv/app.";
     const PROJECT_CHOICE: &str = "in this project";
     #[cfg(unix)]
@@ -2206,6 +2209,27 @@ pub(super) mod tests {
         ] {
             assert!(text.contains(line), "{line}\n{text}");
         }
+    }
+
+    #[test]
+    fn a_desktop_prompt_spells_its_keys_and_points_to_the_screen_around_its_target() {
+        let mut request = computer_request();
+        request.presentation.preview = Some(PermissionPreview {
+            png: Some(PREVIEW_PNG.into()),
+            path: Some(PREVIEW_PATH.into()),
+            keys: Some(PREVIEW_KEYS.into()),
+        });
+        let mut prompt = prompt_for(request);
+
+        let text = screen(&mut prompt, ROOMY_WIDTH, ROOMY_HEIGHT);
+
+        for line in [
+            format!("{KEYS_PREFIX}{PREVIEW_KEYS}"),
+            format!("{PREVIEW_PREFIX}{PREVIEW_PATH}"),
+        ] {
+            assert!(text.contains(&line), "{line}\n{text}");
+        }
+        assert!(!text.contains(PREVIEW_PNG), "{text}");
     }
 
     #[test]

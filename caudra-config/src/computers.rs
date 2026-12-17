@@ -24,6 +24,8 @@ const SCREENSHOT_NONCE_DIGITS: usize = 16;
 const SCREENSHOT_COUNTER_SEPARATOR: char = '-';
 /// The largest PNG a screenshot answers with.
 pub const MAX_SCREENSHOT_PNG_BYTES: usize = 4 * 1024 * 1024;
+/// The largest PNG of the screen around a desktop call's target that its approval card shows.
+pub const MAX_PREVIEW_PNG_BYTES: usize = 96 * 1024;
 
 /// What a new computer may reach on the network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

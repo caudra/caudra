@@ -8,6 +8,7 @@ pub mod fake;
 pub mod input;
 pub mod keys;
 pub mod listener;
+pub mod patch;
 pub mod rfb;
 pub mod screen;
 pub mod secret;
@@ -26,11 +27,11 @@ use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use self::control::{AgentCursor, Controls, Fence, HoldError, Refusal};
-use self::input::Input;
+use self::input::{Input, Point};
 use self::keys::KeyError;
 use self::rfb::RfbDesktop;
 use self::screen::{Frame, Geometry};
-use self::shots::{Aim, ShotError, Shots};
+use self::shots::{Aim, ShotError, Shots, Taken, Unfelt};
 use crate::registry::Readiness;
 
 /// The first display a VNC server's port stands for, `:0` on 5900.
@@ -73,6 +74,14 @@ pub enum DesktopError {
         "the user controls the desktop, so no input was sent. Ask for it with handoff, which waits until they hand it back."
     )]
     UserHolds,
+    #[error(
+        "the screen around the target no longer looks as screenshot `{0}` showed it, so no input was sent. Take a new screenshot."
+    )]
+    TargetChanged(String),
+    #[error(
+        "the same call on the same spot changed nothing last time, and the screen has not changed since, so it was not sent again. Take a new screenshot and try something else."
+    )]
+    Repeated,
     #[error(transparent)]
     Hold(#[from] HoldError),
     #[error(transparent)]
@@ -138,12 +147,46 @@ pub type Connector = Arc<dyn Fn(&DesktopTarget) -> Arc<dyn Desktop> + Send + Syn
 /// A desktop session and the target it was opened for.
 type Session = (DesktopTarget, Arc<dyn Desktop>);
 
-/// A screenshot as the agent receives it.
+/// A screenshot as the agent receives it: a PNG, or none when the screen looked as it did in
+/// screenshot `unchanged_since`, whose PNG the agent already has.
+#[derive(Debug)]
 pub struct Screenshot {
     pub id: String,
-    pub png: Vec<u8>,
+    pub png: Option<Vec<u8>>,
+    pub unchanged_since: Option<String>,
     pub width: u32,
     pub height: u32,
+}
+
+/// Input the agent sends, and for a pointer call, the screenshot it aims into and the desktop
+/// pixels it targets there.
+pub struct Act {
+    pub inputs: Vec<Input>,
+    pub aim: Option<Aim>,
+    pub targets: Vec<Point>,
+    pub cursor: Option<AgentCursor>,
+}
+
+impl Act {
+    /// Input that targets no point on the screen, like keys.
+    pub fn untargeted(inputs: Vec<Input>) -> Self {
+        Self {
+            inputs,
+            aim: None,
+            targets: Vec::new(),
+            cursor: None,
+        }
+    }
+}
+
+/// What the agent's input did to the screen, unknown where the screen after it could not be read.
+#[derive(Debug, Default)]
+pub struct Effect {
+    /// Whether anything on the screen changed.
+    pub changed: Option<bool>,
+    /// Whether the screen around a pointer call's targets changed.
+    pub changed_near: Option<bool>,
+    pub screenshot: Option<Screenshot>,
 }
 
 /// The desktops the server holds a session with, one per computer, and the screenshots taken of
@@ -258,38 +301,62 @@ impl Desktops {
         let max = shots::max_dimension(max_dimension)?;
         let session = self.session(target);
         let control = self.controls.generation(target.computer);
-        let encoding = Arc::clone(&self.encodes)
-            .acquire_owned()
-            .await
-            .map_err(|error| ShotError::Encode(error.to_string()))?;
         let frame = session.frame().await?;
-        let geometry = frame.geometry.clone();
-        let encoded = tokio::task::spawn_blocking(move || {
-            let _encoding = encoding;
-            shots::encode(&frame, max, MAX_SCREENSHOT_PNG_BYTES)
-        })
-        .await
-        .map_err(|error| ShotError::Encode(error.to_string()))??;
+        self.shoot(target, &session, frame, max, control).await
+    }
+
+    /// Records `frame` of `session` as a screenshot taken at control generation `control`: a PNG
+    /// whose longer edge is at most `max`, or a note naming the newest screenshot when it looks
+    /// the same.
+    async fn shoot(
+        &self,
+        target: &DesktopTarget,
+        session: &Arc<dyn Desktop>,
+        frame: Frame,
+        max: u32,
+        control: u64,
+    ) -> Result<Screenshot, DesktopError> {
+        let newest = lock(&self.shots).newest(target.computer, max);
+        let newest = newest.filter(|newest| !patch::differs(&newest.frame, &frame, None));
+        let (png, size, shown) = match newest {
+            Some(newest) => (None, (newest.width, newest.height), Some(newest.shown)),
+            None => {
+                let encoding = Arc::clone(&self.encodes)
+                    .acquire_owned()
+                    .await
+                    .map_err(|error| ShotError::Encode(error.to_string()))?;
+                let shown = frame.clone();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let _encoding = encoding;
+                    shots::encode(&shown, max, MAX_SCREENSHOT_PNG_BYTES)
+                })
+                .await
+                .map_err(|error| ShotError::Encode(error.to_string()))??;
+                (Some(encoded.png), (encoded.width, encoded.height), None)
+            }
+        };
         let sessions = lock(&self.sessions);
         let current = sessions
             .get(&target.computer)
-            .is_some_and(|(known, open)| known == target && Arc::ptr_eq(open, &session));
-        if !current || session.geometry().as_ref() != Some(&geometry) {
+            .is_some_and(|(known, open)| known == target && Arc::ptr_eq(open, session));
+        if !current || session.geometry().as_ref() != Some(&frame.geometry) {
             return Err(DesktopError::ShotOutdated);
         }
-        let id = lock(&self.shots).record(
-            target.computer,
-            geometry,
-            (encoded.width, encoded.height),
+        let taken = Taken {
+            frame,
+            max,
+            size,
             control,
-            Instant::now(),
-        );
+            shown: shown.clone(),
+        };
+        let id = lock(&self.shots).record(target.computer, taken, Instant::now());
         drop(sessions);
         Ok(Screenshot {
             id,
-            png: encoded.png,
-            width: encoded.width,
-            height: encoded.height,
+            png,
+            unchanged_since: shown,
+            width: size.0,
+            height: size.1,
         })
     }
 
@@ -304,26 +371,101 @@ impl Desktops {
         Ok(aim)
     }
 
-    /// Sends the agent's `inputs`, refused when the screen shown is no longer `aimed`, when the
-    /// user holds the desktop or took it since `ticket`, and when no session is open to send them
-    /// through. Once they are sent, the viewer shows the agent's pointer at `cursor`.
+    /// The screen `aim` shows around `targets`, with a marker on each, as a PNG for the approval
+    /// card.
+    pub async fn preview(&self, aim: &Aim, targets: Vec<Point>) -> Result<Vec<u8>, DesktopError> {
+        let encoding = Arc::clone(&self.encodes)
+            .acquire_owned()
+            .await
+            .map_err(|error| ShotError::Encode(error.to_string()))?;
+        let frame = aim.frame().clone();
+        let encoded = tokio::task::spawn_blocking(move || {
+            let _encoding = encoding;
+            patch::preview(&frame, &targets)
+        })
+        .await
+        .map_err(|error| ShotError::Encode(error.to_string()))??;
+        Ok(encoded.png)
+    }
+
+    /// Sends `act`, refused when no session is open to send it through, when the user holds the
+    /// desktop or took it since `ticket`, when the screen around its targets no longer looks as
+    /// its screenshot showed it, and when it repeats a pointer call that changed nothing on a
+    /// screen that has not changed since. Once it is sent, the viewer shows the agent's pointer
+    /// at its cursor, and the screen, once settled, tells what it changed. `screenshot` asks for
+    /// a screenshot of that screen whose longer edge is at most that.
     pub async fn send(
         &self,
         target: &DesktopTarget,
-        inputs: Vec<Input>,
-        aimed: Option<Geometry>,
+        act: Act,
         ticket: Option<u64>,
-        cursor: Option<AgentCursor>,
-    ) -> Result<(), DesktopError> {
+        screenshot: Option<u32>,
+    ) -> Result<Effect, DesktopError> {
         let desktop = self
             .open(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
+        let before = desktop.frame().await?;
         let claim = self.controls.claim(target.computer, ticket)?;
-        desktop.send(inputs, aimed, Some(claim.fence())).await?;
+        let Act {
+            inputs,
+            aim,
+            targets,
+            cursor,
+        } = act;
+        let around = |frame: &Frame, point: &Point| patch::patch_around(&frame.geometry, *point);
+        if let Some(aim) = &aim {
+            if *aim.geometry() != before.geometry {
+                return Err(DesktopError::ScreenChanged);
+            }
+            if targets
+                .iter()
+                .any(|point| patch::differs(aim.frame(), &before, Some(&around(&before, point))))
+            {
+                return Err(DesktopError::TargetChanged(aim.id().to_owned()));
+            }
+            let repeated = lock(&self.shots).repeated(target.computer, &inputs);
+            if repeated.is_some_and(|after| !patch::differs(&after, &before, None)) {
+                return Err(DesktopError::Repeated);
+            }
+        }
+        let sent = aim.as_ref().map(|_| inputs.clone());
+        desktop
+            .send(
+                inputs,
+                aim.as_ref().map(|aim| aim.geometry().clone()),
+                Some(claim.fence()),
+            )
+            .await?;
         if let Some(cursor) = cursor {
             claim.point(cursor);
         }
-        Ok(())
+        let control = self.controls.generation(target.computer);
+        drop(claim);
+        let Ok(after) = desktop.frame().await else {
+            return Ok(Effect::default());
+        };
+        let changed = patch::differs(&before, &after, None);
+        let changed_near = aim.as_ref().map(|_| {
+            targets
+                .iter()
+                .any(|point| patch::differs(&before, &after, Some(&around(&after, point))))
+        });
+        let screenshot = match screenshot {
+            Some(max) => (self
+                .shoot(target, &desktop, after.clone(), max, control)
+                .await)
+                .ok(),
+            None => None,
+        };
+        if let Some(inputs) = sent {
+            let unfelt = (!changed).then_some(Unfelt { inputs, after });
+            lock(&self.shots).felt(target.computer, unfelt);
+        }
+        Ok(Effect {
+            changed: Some(changed),
+            changed_near,
+            screenshot,
+        })
     }
 
     /// Sends the user's `inputs` from the viewer behind `fence`, the one
@@ -371,8 +513,8 @@ mod tests {
     use super::fake::FakeDesktop;
     use super::input::{self, Button, Input};
     use super::keys;
-    use super::shots::ShotError;
-    use super::{Desktop, DesktopError, DesktopTarget, Desktops, NO_SESSION, lock};
+    use super::shots::{DEFAULT_MAX_DIMENSION, ShotError};
+    use super::{Act, Desktop, DesktopError, DesktopTarget, Desktops, Effect, NO_SESSION, lock};
 
     const PORT: u16 = 41000;
     const GUEST_PORT: u16 = 5901;
@@ -443,11 +585,10 @@ mod tests {
         let sent = desktops
             .send(
                 &target,
-                vec![Input::Key {
+                Act::untargeted(vec![Input::Key {
                     keysym: KEYSYM,
                     down: true,
-                }],
-                None,
+                }]),
                 None,
                 None,
             )
@@ -481,8 +622,7 @@ mod tests {
         let sent = desktops
             .send(
                 &target,
-                input::click(FROM, Button::Left, 1),
-                None,
+                Act::untargeted(input::click(FROM, Button::Left, 1)),
                 Some(ticket),
                 None,
             )
@@ -513,7 +653,7 @@ mod tests {
         desktops.controls().take_over(target.computer);
 
         let sent = desktops
-            .send(&target, input::moved(FROM), None, None, None)
+            .send(&target, Act::untargeted(input::moved(FROM)), None, None)
             .await;
 
         assert!(matches!(sent, Err(DesktopError::UserHolds)));
@@ -528,7 +668,7 @@ mod tests {
         let pause = fake.pause_after(FIRST_INPUTS);
         let total = inputs.len();
 
-        let sending = desktops.send(&target, inputs, None, None, None);
+        let sending = desktops.send(&target, Act::untargeted(inputs), None, None);
         let taking = async {
             pause.reached().await;
             desktops.controls().take_over(target.computer);
@@ -575,10 +715,10 @@ mod tests {
         inputs: Vec<Input>,
         written: usize,
         batches: Vec<Vec<Input>>,
-    ) -> (Result<(), DesktopError>, Vec<Input>) {
+    ) -> (Result<Effect, DesktopError>, Vec<Input>) {
         let (desktops, target, fake) = opened();
         let pause = fake.pause_after(written);
-        let sending = desktops.send(&target, inputs, None, None, None);
+        let sending = desktops.send(&target, Act::untargeted(inputs), None, None);
         let taking = async {
             pause.reached().await;
             desktops.controls().take_over(target.computer);
@@ -658,5 +798,106 @@ mod tests {
 
         assert!(matches!(refused, Err(DesktopError::TookControl)));
         assert_eq!(fake.inputs(), [key(CONTROL, true), key(KEYSYM, true)]);
+    }
+
+    /// A left click on `FROM` of screenshot `id`.
+    fn click_on(desktops: &Desktops, target: &DesktopTarget, id: &str) -> Act {
+        let aim = desktops.aim(target, id).unwrap();
+        let point = aim.point(u32::from(FROM.0), u32::from(FROM.1)).unwrap();
+        Act {
+            inputs: input::click(point, Button::Left, 1),
+            aim: Some(aim),
+            targets: vec![point],
+            cursor: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_whose_target_changed_since_its_screenshot_is_refused() {
+        let (desktops, target, fake) = opened();
+        let shot = desktops.screenshot(&target, None).await.unwrap();
+        let click = click_on(&desktops, &target, &shot.id);
+
+        fake.repaint();
+        let sent = desktops.send(&target, click, None, None).await;
+
+        assert!(matches!(sent, Err(DesktopError::TargetChanged(id)) if id == shot.id));
+        assert!(fake.inputs().is_empty());
+    }
+
+    #[test_case(false, true ; "a_screen_the_click_draws_on")]
+    #[test_case(true, false ; "a_screen_that_stays_still")]
+    #[tokio::test]
+    async fn a_click_tells_whether_the_screen_changed(still: bool, changed: bool) {
+        let (desktops, target, fake) = opened();
+        if still {
+            fake.still();
+        }
+        let shot = desktops.screenshot(&target, None).await.unwrap();
+
+        let click = click_on(&desktops, &target, &shot.id);
+        let effect = desktops.send(&target, click, None, None).await.unwrap();
+
+        assert_eq!(effect.changed, Some(changed));
+        assert_eq!(effect.changed_near, Some(changed));
+    }
+
+    #[tokio::test]
+    async fn a_click_that_changed_nothing_is_refused_again_until_a_new_screenshot() {
+        let (desktops, target, fake) = opened();
+        fake.still();
+        let shot = desktops.screenshot(&target, None).await.unwrap();
+        let click = || click_on(&desktops, &target, &shot.id);
+        desktops.send(&target, click(), None, None).await.unwrap();
+        let clicked = fake.inputs().len();
+
+        let again = desktops.send(&target, click(), None, None).await;
+        let looked = desktops.screenshot(&target, None).await.unwrap();
+        let after_looking = desktops
+            .send(
+                &target,
+                click_on(&desktops, &target, &looked.id),
+                None,
+                None,
+            )
+            .await;
+
+        assert!(matches!(again, Err(DesktopError::Repeated)));
+        assert!(after_looking.is_ok());
+        assert_eq!(fake.inputs().len(), 2 * clicked);
+    }
+
+    #[tokio::test]
+    async fn a_screenshot_of_an_unchanged_screen_is_a_note_naming_the_one_that_shows_it() {
+        let (desktops, target, fake) = opened();
+        let first = desktops.screenshot(&target, None).await.unwrap();
+
+        let same = desktops.screenshot(&target, None).await.unwrap();
+        let again = desktops.screenshot(&target, None).await.unwrap();
+        fake.repaint();
+        let changed = desktops.screenshot(&target, None).await.unwrap();
+
+        assert!(first.png.is_some());
+        assert_eq!(same.png, None);
+        assert_eq!(same.unchanged_since.as_ref(), Some(&first.id));
+        assert_eq!(again.unchanged_since.as_ref(), Some(&first.id));
+        assert!(desktops.aim(&target, &same.id).is_ok());
+        assert!(changed.png.is_some() && changed.unchanged_since.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_click_asked_for_a_screenshot_answers_one_to_aim_into() {
+        let (desktops, target, _fake) = opened();
+        let shot = desktops.screenshot(&target, None).await.unwrap();
+
+        let click = click_on(&desktops, &target, &shot.id);
+        let effect = desktops
+            .send(&target, click, None, Some(DEFAULT_MAX_DIMENSION))
+            .await
+            .unwrap();
+        let after = effect.screenshot.unwrap();
+
+        assert!(after.png.is_some());
+        assert!(desktops.aim(&target, &after.id).is_ok());
     }
 }

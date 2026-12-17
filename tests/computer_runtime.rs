@@ -20,8 +20,8 @@ use caudra_computer::backend::{
 };
 use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
-use caudra_computer::desktop::shots::ShotError;
-use caudra_computer::desktop::{DesktopError, DesktopTarget, Desktops, keys, rfb};
+use caudra_computer::desktop::shots::{Aim, ShotError};
+use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Screenshot, keys, rfb};
 use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
@@ -87,6 +87,7 @@ const DESKTOP_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TYPED: &str = "echo hi-$((6*7))\n";
 const ECHOED: &str = "hi-42";
 const SELECT_ALL_AND_COPY: &str = "ctrl+shift+a ctrl+shift+c";
+const CLOSE_MENU: &str = "escape";
 const XAUTHORITY_FILE: &str = ".Xauthority";
 const KILL_VNC_SERVER: &str = "pkill -x 'Xvnc|Xtigervnc'";
 const ROOT: &str = "root";
@@ -185,10 +186,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
 
     let desktops = Desktops::rfb();
     let first = timed("took a screenshot", desktops.screenshot(&target, None)).await?;
-    ensure!(
-        first.png.starts_with(PNG_SIGNATURE),
-        "the screenshot is not a PNG"
-    );
+    ensure!(is_png(&first), "the screenshot is not a PNG");
     let opened = desktop_command(computers, name, &target, OPEN_TERMINAL).await?;
     ensure!(opened.code == 0, "{opened:?}");
     let window = timed(
@@ -217,20 +215,15 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
         window.contains(point),
         "a {SMALL_DIMENSION} screenshot moved the point out of the terminal to {point:?}"
     );
+    let ticket = Some(aim.control());
     desktops
-        .send(
-            &target,
-            input::click(point, Button::Left, 1),
-            Some(aim.geometry().clone()),
-            Some(aim.control()),
-            None,
-        )
+        .send(&target, aimed_click(aim, point, Button::Left), ticket, None)
         .await?;
     let session = &desktops.session(&target);
     let before = &session.frame().await?;
     let typing = Instant::now();
     desktops
-        .send(&target, keys::typed(TYPED)?, None, None, None)
+        .send(&target, Act::untargeted(keys::typed(TYPED)?), None, None)
         .await?;
     let window = &window;
     let changed = until(|| async move {
@@ -242,8 +235,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     desktops
         .send(
             &target,
-            keys::combos(SELECT_ALL_AND_COPY)?,
-            None,
+            Act::untargeted(keys::combos(SELECT_ALL_AND_COPY)?),
             None,
             None,
         )
@@ -257,6 +249,36 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     .await?;
     ensure!(copied, "the clipboard never held {ECHOED}");
     eprintln!("typed and read back {ECHOED} in {:?}", typing.elapsed());
+
+    let menu = desktops.screenshot(&target, Some(SMALL_DIMENSION)).await?;
+    let aim = desktops.aim(&target, &menu.id)?;
+    let point = aim.point(x * menu.width / shot.width, y * menu.height / shot.height)?;
+    let ticket = Some(aim.control());
+    let opening = Instant::now();
+    let opened = desktops
+        .send(
+            &target,
+            aimed_click(aim, point, Button::Right),
+            ticket,
+            None,
+        )
+        .await?;
+    ensure!(
+        opened.changed == Some(true) && opened.changed_near == Some(true),
+        "a right click into the terminal changed nothing: {opened:?}"
+    );
+    eprintln!(
+        "a right click opened the menu, settled in {:?}",
+        opening.elapsed()
+    );
+    desktops
+        .send(
+            &target,
+            Act::untargeted(keys::combos(CLOSE_MENU)?),
+            None,
+            None,
+        )
+        .await?;
 
     let restarting = Instant::now();
     timed("stopped the desktop computer", computers.stop(name, None)).await?;
@@ -293,11 +315,24 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
         desktops.screenshot(&target, None),
     )
     .await?;
-    ensure!(
-        revived.png.starts_with(PNG_SIGNATURE),
-        "the screenshot is not a PNG"
-    );
+    ensure!(is_png(&revived), "the screenshot is not a PNG");
     Ok(())
+}
+
+fn is_png(shot: &Screenshot) -> bool {
+    shot.png
+        .as_deref()
+        .is_some_and(|png| png.starts_with(PNG_SIGNATURE))
+}
+
+/// A click at `point` through screenshot `aim`, which points the agent's cursor nowhere.
+fn aimed_click(aim: Aim, point: Point, button: Button) -> Act {
+    Act {
+        inputs: input::click(point, button, 1),
+        aim: Some(aim),
+        targets: vec![point],
+        cursor: None,
+    }
 }
 
 /// The desktop of computer `name` once the registry saw its VNC server greet.

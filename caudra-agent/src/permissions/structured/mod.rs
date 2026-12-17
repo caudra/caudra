@@ -377,6 +377,21 @@ pub struct PermissionPresentation {
     /// Where the call runs when that is not this machine, such as a computer and what it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PermissionPreview>,
+}
+/// What the prompt of a call to a computer's desktop shows of it: the screen around its target
+/// with a marker, and the keys it presses.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PermissionPreview {
+    /// The PNG in base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    /// Where the PNG is saved, for a prompt that cannot show images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PermissionRequest {
@@ -595,6 +610,7 @@ impl PermissionRequest {
             request.presentation.action = action_summary(action);
         }
         request.presentation.place.clone_from(&intent.place);
+        request.presentation.preview.clone_from(&intent.preview);
         request
     }
     /// Shows the call as its caller wrote it, such as a `code` module call, instead of the
@@ -673,6 +689,7 @@ pub fn mcp_permission_intent(
         mcp: facts,
         action: None,
         place: None,
+        preview: None,
     }
 }
 pub fn prepared_command_binding(resource_value: &str, input: &Value) -> String {

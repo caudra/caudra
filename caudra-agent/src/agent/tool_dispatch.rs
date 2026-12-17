@@ -1141,7 +1141,7 @@ async fn run_inner(
             }
         }
 
-        if let Err(refusal) = enforce_permission(
+        let enforced = enforce_permission(
             invocation.as_ref(),
             prepared_intent.as_ref(),
             entry,
@@ -1149,9 +1149,15 @@ async fn run_inner(
             input,
             ctx,
             &id,
-        )
-        .await
-        {
+        );
+        let enforced = match invocation.withdrawn(ctx) {
+            Some(withdrawn) => {
+                let withdrawn = async { Err(ToolError::new(ToolFailure::Other, withdrawn.await)) };
+                future::or(enforced, withdrawn).await
+            }
+            None => enforced.await,
+        };
+        if let Err(refusal) = enforced {
             invocation.abandon(ctx).await;
             return done_error(refusal.failure, refusal.message);
         }

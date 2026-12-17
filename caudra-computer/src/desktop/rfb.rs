@@ -674,6 +674,9 @@ impl Session<'_> {
             VncEvent::Text(text) => {
                 return budget.charge(MIN_CHARGE.saturating_add(text.len() as u64), now);
             }
+            VncEvent::SetCursor(rect, _) => {
+                return budget.charge(MIN_CHARGE.max(Rect::from(rect).pixels()), now);
+            }
             _ => return budget.charge(MIN_CHARGE, now),
         };
         let geometry = self.screen.as_ref().map(Screen::geometry);
@@ -858,6 +861,7 @@ where
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
         .add_encoding(VncEncoding::DesktopSizePseudo)
+        .add_encoding(VncEncoding::CursorPseudo)
         .allow_shared(true)
         .set_pixel_format(PixelFormat::rgba())
         .build()
@@ -1054,7 +1058,7 @@ mod tests {
     /// nothing more leaves every later write waiting.
     const STALLED_PIPE_BYTES: usize = 1;
     /// The SetPixelFormat and SetEncodings the client sends as it ends its handshake.
-    const CLIENT_SETUP_BYTES: usize = 40;
+    const CLIENT_SETUP_BYTES: usize = 44;
     /// How many messages vnc-rs's input channel holds.
     const VNC_INPUT_SLOTS: usize = 4096;
     /// Past what the stalled connection loop holds and its channel takes, so the last of them

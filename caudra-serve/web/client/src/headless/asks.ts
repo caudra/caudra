@@ -53,6 +53,11 @@ const DERIVED_ATTRIBUTES = new Set(["normalized_command", "confined_read", "opac
 /** How `permission_scope_summary` in caudra-acp starts its note, and how
  * `shell_permission_scope` in caudra-agent frames a shell scope's working directory. */
 const SCOPES_HEADING = "Permission scopes:\n"
+/** How `keys_block` in caudra-acp starts the note spelling out the keys a desktop call presses,
+ * fenced on the lines around them. */
+export const KEYS_HEADING = "Keys:\n\n"
+/** The type of the image caudra-acp sends of the screen around a desktop call's target. */
+export const PREVIEW_MIME = "image/png"
 const SCOPE_WORKDIR = " # caudra-workdir["
 const SCOPE_FRAME = " # caudra-frame["
 const FRAME_LENGTH = /^(\d+)\]$/
@@ -271,8 +276,34 @@ function actionOf(input: Record<string, unknown>): { action: PermissionAction; s
 /** The server's words about the call, its scopes and any cautions, or null
  * when it sent something a text sheet cannot show. */
 function notesOf(content: PermissionAsk["toolCall"]["content"]): string | null {
-  const texts = (content ?? []).map((item) => (item.type === "content" && item.content.type === "text" && safeBlock(item.content.text) ? item.content.text : null))
+  const texts = (content ?? [])
+    .filter((item) => previewPart(item) === null)
+    .map((item) => (item.type === "content" && item.content.type === "text" && safeBlock(item.content.text) ? item.content.text : null))
   return texts.every((text) => text !== null) ? texts.join("\n\n") : null
+}
+
+/** What a desktop call's prompt shows of it: the screen around its target as a base64 PNG, and
+ * the keys it presses, spelled out. */
+export interface PermissionPreview {
+  image: string | null
+  keys: string | null
+}
+
+type ContentItem = NonNullable<PermissionAsk["toolCall"]["content"]>[number]
+
+/** The part of a desktop call's preview `item` carries, or null for any other item. */
+function previewPart(item: ContentItem): Partial<PermissionPreview> | null {
+  if (item.type !== "content") return null
+  const block = item.content
+  if (block.type === "image") return block.mimeType === PREVIEW_MIME ? { image: block.data } : null
+  if (block.type !== "text" || !block.text.startsWith(KEYS_HEADING) || !safeBlock(block.text)) return null
+  const fenced = block.text.slice(KEYS_HEADING.length).split("\n")
+  return fenced.length < 3 ? null : { keys: fenced.slice(1, -1).join("\n") }
+}
+
+function previewOf(content: PermissionAsk["toolCall"]["content"]): PermissionPreview | null {
+  const parts = (content ?? []).map(previewPart).filter((part) => part !== null)
+  return parts.length === 0 ? null : parts.reduce<PermissionPreview>((preview, part) => ({ ...preview, ...part }), { image: null, keys: null })
 }
 
 /** The scopes the server's note lists, where the note is that list and nothing else. */
@@ -373,7 +404,7 @@ export function permissionReview({ toolCall, replaced, options }: PermissionAsk)
   const shownCommands = shownTargets.filter(({ kind }) => kind === "command").length
   const title = titleOf(tool, serverTitle, question(reached, shownCommands))
   const shownScopes = scopes.map((scope) => (scope.workdir !== null && scope.workdir === shared ? { ...scope, workdir: null } : scope))
-  return { faithful, title, place: permissionPlace(toolCall), targets, action: shownAction, input, notes: clippedNotes, scopes: shownScopes }
+  return { faithful, title, place: permissionPlace(toolCall), targets, action: shownAction, input, notes: clippedNotes, scopes: shownScopes, preview: previewOf(toolCall.content) }
 }
 
 /** A title a person reads at a glance, as the TUI's permission prompt words

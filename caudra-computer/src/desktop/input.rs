@@ -41,6 +41,8 @@ const WHEEL_RIGHT: u8 = 1 << 6;
 pub const MAX_SCROLL_NOTCHES: u32 = 50;
 /// The pointer moves through this many points between a drag's ends, so the guest sees a drag.
 const DRAG_STEPS: i32 = 8;
+/// How far apart, in desktop pixels on each axis, two pointer calls still land on the same spot.
+pub const REPEAT_DISTANCE: u16 = 5;
 
 pub type Point = (u16, u16);
 
@@ -114,6 +116,27 @@ pub fn scroll(point: Point, dx: i32, dy: i32) -> Vec<Input> {
     inputs
 }
 
+/// Whether `later` does what `earlier` did: the same events, its pointer within
+/// [`REPEAT_DISTANCE`] of where `earlier` put it.
+pub fn repeats(earlier: &[Input], later: &[Input]) -> bool {
+    earlier.len() == later.len()
+        && earlier.iter().zip(later).all(|pair| match pair {
+            (
+                Input::Pointer { x, y, buttons },
+                Input::Pointer {
+                    x: later_x,
+                    y: later_y,
+                    buttons: later_buttons,
+                },
+            ) => {
+                buttons == later_buttons
+                    && x.abs_diff(*later_x) <= REPEAT_DISTANCE
+                    && y.abs_diff(*later_y) <= REPEAT_DISTANCE
+            }
+            (earlier, later) => earlier == later,
+        })
+}
+
 /// The keys and buttons that input written to a desktop left down.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pressed {
@@ -168,12 +191,23 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Button, Input, MAX_SCROLL_NOTCHES, Point, Pressed, click, dom_buttons, drag, scroll,
+        Button, Input, MAX_SCROLL_NOTCHES, Point, Pressed, REPEAT_DISTANCE, click, dom_buttons,
+        drag, repeats, scroll,
     };
 
     const POINT: Point = (10, 20);
     const ELSEWHERE: Point = (90, 4);
+    const NEARBY: Point = (POINT.0 + REPEAT_DISTANCE, POINT.1 - REPEAT_DISTANCE);
+    const JUST_OUT_OF_REACH: Point = (POINT.0 + REPEAT_DISTANCE + 1, POINT.1);
     const KEYSYM: u32 = 0x61;
+
+    #[test_case(click(NEARBY, Button::Left, 1), true ; "a_click_nearby")]
+    #[test_case(click(JUST_OUT_OF_REACH, Button::Left, 1), false ; "a_click_further_away")]
+    #[test_case(click(POINT, Button::Right, 1), false ; "another_button")]
+    #[test_case(click(POINT, Button::Left, 2), false ; "a_double_click")]
+    fn a_pointer_call_repeats_one_on_the_same_spot(later: Vec<Input>, expected: bool) {
+        assert_eq!(repeats(&click(POINT, Button::Left, 1), &later), expected);
+    }
 
     fn pointer((x, y): Point, buttons: u8) -> Input {
         Input::Pointer { x, y, buttons }

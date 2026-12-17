@@ -4,9 +4,11 @@ import { SHOWN_LINES } from "@/chat/budget"
 import {
   cutNote,
   EDIT_QUESTION,
+  KEYS_HEADING,
   linesNote,
   permissionReview,
   POSSIBLE_WORKDIRS,
+  PREVIEW_MIME,
   SHELL_BATCH_QUESTION,
   SHELL_QUESTION,
   UNKNOWN_WORKDIR,
@@ -60,6 +62,34 @@ test("a call in a computer names the computer", () => {
 
 test.each([[null], [42], ["  "], ["In computer `a\u202e`"]])("a place the sheet cannot show safely is left out: %p", (place) => {
   expect(permissionReview(placed(place)).place).toBeNull()
+})
+
+const PREVIEW_PNG = "iVBORw0KGgo="
+const SPELLED = '"hi" Enter'
+
+function previewed(...content: NonNullable<PermissionAsk["toolCall"]["content"]>): PermissionAsk {
+  return ask({ command: "pwd" }, [{ type: "content", content: { type: "text", text: SCOPES } }, ...content])
+}
+
+test("a desktop call's preview shows apart from the notes, which still list the scopes", () => {
+  const review = permissionReview(
+    previewed(
+      { type: "content", content: { type: "image", data: PREVIEW_PNG, mimeType: PREVIEW_MIME } },
+      { type: "content", content: { type: "text", text: `${KEYS_HEADING}\`\`\`\n${SPELLED}\n\`\`\`` } },
+    ),
+  )
+  expect(review.preview).toEqual({ image: PREVIEW_PNG, keys: SPELLED })
+  expect(review.faithful).toBe(true)
+})
+
+test("an image of another type is no preview, and the sheet cannot show it whole", () => {
+  const review = permissionReview(previewed({ type: "content", content: { type: "image", data: PREVIEW_PNG, mimeType: "image/svg+xml" } }))
+  expect(review.preview).toBeNull()
+  expect(review.faithful).toBe(false)
+})
+
+test("a call without a preview has none", () => {
+  expect(permissionReview(ask({ command: "pwd" })).preview).toBeNull()
 })
 
 test("a call on this machine names no place", () => {

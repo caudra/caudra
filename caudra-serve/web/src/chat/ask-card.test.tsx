@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client"
 
 import { FormCard, PermissionCard } from "#web/chat/ask-card"
 import type { Ask } from "@/chat/types"
+import { KEYS_HEADING, PREVIEW_MIME } from "@/headless/asks"
 import { LONE_SEAT, seated } from "#web/test/seat"
 
 /** The `session/request_permission` frames `caudra serve` sent in Ask mode for
@@ -29,6 +30,8 @@ const WRITTEN = ["+ first line", "+ second line"]
 const OPTION_NAMES = ["Allow once", "Allow exact call for conversation", "Reject once", "Reject exact call for project"]
 const SCOPES_HEADING = "Permission scopes:"
 const COMPUTER_PLACE = "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)"
+const PREVIEW_PNG = "iVBORw0KGgo="
+const SPELLED_KEYS = "Ctrl+Shift+T"
 
 type Recorded = Record<"edit" | "write" | "shell", { id: number; params: RequestPermissionRequest }>
 
@@ -111,6 +114,28 @@ describe("an approval card", () => {
 
   test("names no place for a call on this machine", async () => {
     expect(render(askOf((await recorded()).shell))).not.toContain('data-testid="permission-place"')
+  })
+
+  test("shows the screen around a desktop call's target and the keys it presses", () => {
+    const ask: Extract<Ask, { kind: "permission" }> = {
+      kind: "permission",
+      requestId: 1,
+      toolCall: {
+        toolCallId: "call",
+        title: "Click in computer box",
+        rawInput: { action: "click", x: 10, y: 20 },
+        content: [
+          { type: "content", content: { type: "image", data: PREVIEW_PNG, mimeType: PREVIEW_MIME } },
+          { type: "content", content: { type: "text", text: `${KEYS_HEADING}\`\`\`\n${SPELLED_KEYS}\n\`\`\`` } },
+        ],
+      },
+      options: [],
+    }
+
+    const markup = render(ask)
+
+    expect(markup).toContain(`data-testid="content-image" src="data:${PREVIEW_MIME};base64,${PREVIEW_PNG}"`)
+    expect(markup).toContain(SPELLED_KEYS)
   })
 
   test("opens the raw input of a call it has no preview for", async () => {

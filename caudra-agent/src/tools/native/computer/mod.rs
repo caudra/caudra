@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, is_screenshot_id};
+use caudra_config::computers::{MAX_PREVIEW_PNG_BYTES, MAX_SCREENSHOT_PNG_BYTES, is_screenshot_id};
 #[cfg(unix)]
 use rustix::process::geteuid;
 use serde::Deserialize;
@@ -41,9 +41,9 @@ use workcell_tool_contract::shell_env::is_shell_startup_variable;
 
 use self::transfer::{read_approved, write_approved};
 use self::wire::{
-    AgentCall, AgentReply, AgentRequest, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply, ExecReply,
-    HoldState, MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS, PROTOCOL_VERSION, PointerButton,
-    ScreenshotReply,
+    AgentCall, AgentReply, AgentRequest, ControlReply, DEFAULT_EXEC_TIMEOUT_SECS, DescribeReply,
+    ExecReply, HoldState, InputReply, MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS,
+    PROTOCOL_VERSION, PointerButton, PreviewReply, ScreenshotReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -51,8 +51,8 @@ use crate::code::gateway::OUTPUT_ID_FIELD;
 use crate::permissions::{
     COMPUTER_ACTION_ATTRIBUTE, COMPUTER_ATTRIBUTE, COMPUTER_CWD_ATTRIBUTE, COMPUTER_ENV_ATTRIBUTE,
     COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
-    NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionResource,
-    PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+    NORMALIZED_COMMAND_ATTRIBUTE, PermissionAuthorityProfile, PermissionPreview,
+    PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
 };
 use crate::scratch;
 use crate::shell_environment::LocalShell;
@@ -91,6 +91,12 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 const PERMISSION_BITS: u32 = 0o777;
 /// The base64 of the largest PNG the server sends.
 const MAX_SCREENSHOT_BASE64_BYTES: usize = MAX_SCREENSHOT_PNG_BYTES.div_ceil(3) * 4;
+const MAX_PREVIEW_BASE64_BYTES: usize = MAX_PREVIEW_PNG_BYTES.div_ceil(3) * 4;
+const PREVIEW_PREFIX: &str = "preview-";
+/// The bytes of its PNG's SHA-256 a saved preview is named by, in hex.
+const PREVIEW_DIGEST_BYTES: usize = 8;
+const UNCHANGED_FIELD: &str = "unchanged_since";
+const NOTE_FIELD: &str = "note";
 #[cfg(unix)]
 const SHARED_SCREENSHOTS_DIR: &str = "the screenshot directory belongs to another user or others may enter it, so Caudra writes no screenshot there";
 const READ_CLIPBOARD: &str = "read the clipboard";
@@ -310,6 +316,10 @@ static ROWS_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
     description: "For resize, the rows.",
 };
+static SCREENSHOT_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Bool,
+    description: "For the pointer actions, type and key, also take a screenshot once the screen settles.",
+};
 static PROPERTIES: &[Property] = &[
     (ACTION_FIELD, &ACTION_PARAM, true, &[]),
     ("name", &NAME_PARAM, false, &[]),
@@ -345,6 +355,7 @@ static PROPERTIES: &[Property] = &[
     ("dy", &DY_PARAM, false, &[]),
     ("reason", &REASON_PARAM, false, &[]),
     ("hold", &HOLD_PARAM, false, &[]),
+    ("screenshot", &SCREENSHOT_PARAM, false, &[]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
     properties: PROPERTIES,
@@ -1170,13 +1181,28 @@ impl ToolInvocation for ComputerCall {
                     | AgentRequest::Drag { name, .. }
                     | AgentRequest::Scroll { name, .. }
                     | AgentRequest::Type { name, .. }
-                    | AgentRequest::Key { name, .. }
-                    | AgentRequest::Clipboard { name, .. } => self.placed(ctx, name).await?.intent(
+                    | AgentRequest::Key { name, .. } => {
+                        let placed = self.placed(ctx, name).await?;
+                        let intent = placed.intent(
+                            DESKTOP_RESOURCE,
+                            gesture(request),
+                            PermissionResourceAccess::Write,
+                            ComputerAction::Gui,
+                        );
+                        match preview(ctx, request, &placed.id).await {
+                            Some(preview) => intent.with_preview(preview),
+                            None => intent,
+                        }
+                    }
+                    AgentRequest::Clipboard { name, .. } => self.placed(ctx, name).await?.intent(
                         DESKTOP_RESOURCE,
                         gesture(request),
                         PermissionResourceAccess::Write,
                         ComputerAction::Gui,
                     ),
+                    AgentRequest::Preview { .. } | AgentRequest::AwaitControl { .. } => {
+                        return Ok(None);
+                    }
                     AgentRequest::Create { .. }
                     | AgentRequest::Exec { .. }
                     | AgentRequest::Upload { .. }
@@ -1188,6 +1214,36 @@ impl ToolInvocation for ComputerCall {
             };
             Ok(Some(intent))
         })
+    }
+
+    /// A desktop call's prompt is withdrawn once the user took the desktop since the call was
+    /// checked, which refuses its input whatever the user answers.
+    fn withdrawn<'a>(&'a self, ctx: &'a ToolContext) -> Option<BoxFuture<'a, String>> {
+        let Request::Agent(request) = &self.request else {
+            return None;
+        };
+        let writes = match request {
+            AgentRequest::Clipboard { text, .. } => text.is_some(),
+            request => inputs(request),
+        };
+        let name = request.computer().filter(|_| writes)?.to_owned();
+        let control = *self.control.get()?;
+        let approved = self.approved.get()?;
+        Some(Box::pin(async move {
+            loop {
+                let waiting = AgentRequest::AwaitControl {
+                    name: name.clone(),
+                    control,
+                };
+                match read_answer(ask(ctx, waiting, Some(approved)).await) {
+                    Ok(ControlReply {
+                        took_control: Some(refusal),
+                    }) => return refusal,
+                    Ok(ControlReply { took_control: None }) => {}
+                    Err(_) => return future::pending().await,
+                }
+            }
+        }))
     }
 
     fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -1223,6 +1279,9 @@ impl ToolInvocation for ComputerCall {
                 }
                 Request::Agent(request @ AgentRequest::Handoff { .. }) => {
                     handoff(ctx, request, approved).await
+                }
+                Request::Agent(request) if inputs(&request) => {
+                    acted(ctx, request, approved, control.into_inner()).await
                 }
                 Request::Agent(request) => {
                     agent(ctx, request, approved, control.into_inner()).await
@@ -1393,27 +1452,58 @@ async fn screenshot(
     request: AgentRequest,
     approved: Option<&String>,
 ) -> Result<Value, String> {
-    let answer = ask(ctx, request, approved).await?;
-    smol::unblock(move || saved_screenshot(answer)).await
+    let reply = read_reply(ask(ctx, request, approved).await?)?;
+    smol::unblock(move || saved_screenshot(reply)).await
 }
 
-/// Writes the screenshot `answer` holds to a new owner-only file of the scratch directory, named
-/// by its id, which the file lives as long as.
-fn saved_screenshot(answer: Value) -> Result<Value, String> {
+fn read_reply<T: DeserializeOwned>(answer: Value) -> Result<T, String> {
+    serde_json::from_value(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())
+}
+
+/// Writes screenshot `reply` to a new owner-only file of the scratch directory, named by its id,
+/// which the file lives as long as. A screenshot that looked as an earlier one did answers that
+/// one's id in place of a file.
+fn saved_screenshot(reply: ScreenshotReply) -> Result<Value, String> {
     let ScreenshotReply {
         png,
+        unchanged_since,
         width,
         height,
         screenshot_id,
-    } = serde_json::from_value(answer).map_err(|_| UNREADABLE_ANSWER.to_owned())?;
-    if png.len() > MAX_SCREENSHOT_BASE64_BYTES || !is_screenshot_id(&screenshot_id) {
+    } = reply;
+    if !is_screenshot_id(&screenshot_id) {
         return Err(UNREADABLE_ANSWER.to_owned());
     }
+    let mut answer = json!({
+        "width": width,
+        "height": height,
+        "screenshot_id": screenshot_id,
+    });
+    match (png, unchanged_since) {
+        (Some(png), None) if png.len() <= MAX_SCREENSHOT_BASE64_BYTES => {
+            let path = screenshots_dir()?
+                .join(&screenshot_id)
+                .with_extension(PNG_EXTENSION);
+            write_png(&path, &png)?;
+            answer[PATH_FIELD] = json!(path);
+        }
+        (None, Some(shown)) if is_screenshot_id(&shown) => {
+            answer[NOTE_FIELD] = format!(
+                "The screen looks as it did in screenshot `{shown}`, so no image was saved. Point into it with this screenshot_id."
+            )
+            .into();
+            answer[UNCHANGED_FIELD] = shown.into();
+        }
+        _ => return Err(UNREADABLE_ANSWER.to_owned()),
+    }
+    Ok(answer)
+}
+
+/// Writes PNG `png`, in base64, to new owner-only file `path`.
+fn write_png(path: &Path, png: &str) -> Result<(), String> {
     let png = STANDARD
         .decode(png)
         .map_err(|_| UNREADABLE_ANSWER.to_owned())?;
-    let directory = screenshots_dir()?;
-    let path = directory.join(&screenshot_id).with_extension(PNG_EXTENSION);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1421,15 +1511,88 @@ fn saved_screenshot(answer: Value) -> Result<Value, String> {
         .mode(SCREENSHOT_FILE_MODE)
         .custom_flags(libc::O_NOFOLLOW);
     options
-        .open(&path)
+        .open(path)
         .and_then(|mut file| file.write_all(&png))
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(json!({
-        PATH_FIELD: path,
-        "width": width,
-        "height": height,
-        "screenshot_id": screenshot_id,
-    }))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Sends desktop input as [`checked`] does, answering what it changed on the screen with the
+/// screenshot it asked for saved as [`screenshot`] saves one.
+async fn acted(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+    control: Option<u64>,
+) -> Result<Value, String> {
+    let InputReply {
+        sent,
+        changed,
+        changed_near,
+        screenshot,
+    } = read_reply(checked(ctx, request, approved, control).await?)?;
+    let mut answer = json!({ "sent": sent, "changed": changed });
+    if let Some(near) = changed_near {
+        answer["changed_near"] = near.into();
+    }
+    if let Some(reply) = screenshot {
+        answer["screenshot"] = smol::unblock(move || saved_screenshot(reply)).await?;
+    }
+    Ok(answer)
+}
+
+/// Whether `request` sends pointer or keyboard input to a desktop.
+fn inputs(request: &AgentRequest) -> bool {
+    matches!(
+        request,
+        AgentRequest::Click { .. }
+            | AgentRequest::DoubleClick { .. }
+            | AgentRequest::Move { .. }
+            | AgentRequest::Drag { .. }
+            | AgentRequest::Scroll { .. }
+            | AgentRequest::Type { .. }
+            | AgentRequest::Key { .. }
+    )
+}
+
+/// What the prompt of desktop input `request` shows of it: the screen around its target, saved
+/// for prompts that cannot show images, or the keys it presses. None when the server could not
+/// say, which leaves the prompt as it was.
+async fn preview(
+    ctx: &ToolContext,
+    request: &AgentRequest,
+    approved: &String,
+) -> Option<PermissionPreview> {
+    let asked = AgentRequest::Preview {
+        request: Box::new(request.clone()),
+    };
+    let PreviewReply { png, keys } =
+        read_reply(ask(ctx, asked, Some(approved)).await.ok()?).ok()?;
+    let png = png.filter(|png| png.len() <= MAX_PREVIEW_BASE64_BYTES);
+    if png.is_none() && keys.is_none() {
+        return None;
+    }
+    let path = match &png {
+        Some(png) => {
+            let png = png.clone();
+            smol::unblock(move || saved_preview(&png)).await.ok()
+        }
+        None => None,
+    };
+    Some(PermissionPreview { png, path, keys })
+}
+
+/// Writes preview `png`, in base64, to an owner-only file of the scratch directory named by its
+/// digest, answering its path.
+fn saved_preview(png: &str) -> Result<String, String> {
+    let mut name = PREVIEW_PREFIX.to_owned();
+    for byte in &Sha256::digest(png.as_bytes())[..PREVIEW_DIGEST_BYTES] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    let path = screenshots_dir()?.join(name).with_extension(PNG_EXTENSION);
+    if !path.exists() {
+        write_png(&path, png)?;
+    }
+    Ok(path.display().to_string())
 }
 
 /// The screenshot directory of the private scratch directory startup made, refused unless this
@@ -1822,24 +1985,27 @@ pub(crate) mod testing {
 
     use async_lock::{Mutex as TurnLock, MutexGuard};
 
-    use super::wire::{AgentCall, AgentReply};
+    use super::wire::{AgentCall, AgentReply, AgentRequest};
     use super::{Answer, ComputerReach, REACH, install};
 
     /// Every test installs its own reach in the one process-wide slot, so they take turns.
     static SLOT: TurnLock<()> = TurnLock::new(());
     const NO_REPLY: &str = "the fake server has no reply left";
 
-    /// A server that answers each call with the next of `replies`, and never answers the next
-    /// call while `hang` is set.
+    /// A server that answers each call with the next of `replies`, never answers the next call
+    /// while `hang` is set, and answers the next wait for the user to take the desktop once
+    /// `takeover` lets it.
     pub(crate) struct Fake {
         reason: Option<&'static str>,
         replies: Mutex<VecDeque<AgentReply>>,
         pub calls: Mutex<Vec<AgentCall>>,
         pub hang: AtomicBool,
+        pub takeover: Mutex<Option<flume::Receiver<()>>>,
     }
 
     impl ComputerReach for Fake {
         fn call(&self, call: AgentCall) -> Answer {
+            let awaits_control = matches!(call.request, AgentRequest::AwaitControl { .. });
             self.calls.lock().unwrap().push(call);
             if self.hang.swap(false, Ordering::SeqCst) {
                 return Box::pin(pending());
@@ -1850,7 +2016,15 @@ pub(crate) mod testing {
                 .unwrap()
                 .pop_front()
                 .unwrap_or_else(|| AgentReply::Error(NO_REPLY.to_owned()));
-            Box::pin(async move { reply })
+            let takeover = awaits_control
+                .then(|| self.takeover.lock().unwrap().take())
+                .flatten();
+            Box::pin(async move {
+                if let Some(takeover) = takeover {
+                    let _ = takeover.recv_async().await;
+                }
+                reply
+            })
         }
 
         fn unavailable(&self) -> Option<String> {
@@ -1881,6 +2055,7 @@ pub(crate) mod testing {
             replies: Mutex::new(replies.into()),
             calls: Mutex::default(),
             hang: AtomicBool::default(),
+            takeover: Mutex::default(),
         });
         install(Arc::clone(&fake) as Arc<dyn ComputerReach>);
         (fake, turn)
@@ -1919,7 +2094,10 @@ mod tests {
 
     use super::testing::installed;
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
-    use super::wire::{AgentReply, AgentRequest, ExecReply, MAX_FILE_BYTES, ScreenshotReply};
+    use super::wire::{
+        AgentReply, AgentRequest, ControlReply, ExecReply, InputReply, MAX_FILE_BYTES,
+        PreviewReply, ScreenshotReply,
+    };
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR, NAME,
         PNG_EXTENSION, PRIVATE_DIR_MODE, Pending, READ_CLIPBOARD, SCREENSHOT_FILE_MODE,
@@ -1935,10 +2113,10 @@ mod tests {
         COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE, ComputerAction,
         NORMALIZED_COMMAND_ATTRIBUTE, PERMISSION_DENIED_PREFIX, PermissionAnswer,
         PermissionArgumentConstraint, PermissionAuthorityProfile, PermissionExecutorKind,
-        PermissionLifetime, PermissionManager, PermissionRequest, PermissionResource,
-        PermissionResourceAccess, PermissionResourceKind, PermissionResourceSelector,
-        PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
-        StructuredPermissionRule, UnaskedStanding,
+        PermissionLifetime, PermissionManager, PermissionPreview, PermissionRequest,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind,
+        PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
+        StructuredPermissionEffect, StructuredPermissionRule, UnaskedStanding,
     };
     use crate::scratch;
     use crate::tool_output::shell_output_label;
@@ -2021,6 +2199,13 @@ mod tests {
     const SHARED_MODE: u32 = 0o755;
     const ANY_COMMAND: &str = "any command";
     const SCREENSHOT_CALLED_AS: &str = "computer.screenshot";
+    const CLICK_CALLED_AS: &str = "computer.click";
+    const CLICK_EVENTS: usize = 3;
+    const TYPED: &str = "echo hi\n";
+    const SPELLED: &str = "\"echo hi\" Enter";
+    const CONTROL: u64 = 41;
+    const TOOK_CONTROL: &str = "the user took control of the desktop";
+    const NO_PREVIEW: &str = "no preview";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
     fn clean_build() -> String {
@@ -3275,7 +3460,9 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|call| match call.request {
-                AgentRequest::Describe { .. } => false,
+                AgentRequest::Describe { .. }
+                | AgentRequest::Preview { .. }
+                | AgentRequest::AwaitControl { .. } => false,
                 AgentRequest::Get { .. } => call.computer.is_some(),
                 _ => true,
             })
@@ -3785,17 +3972,29 @@ mod tests {
     }
 
     fn screenshot_answer(png: &[u8], screenshot_id: &str) -> Result<Value, String> {
-        scratch::settle(std::env::temp_dir());
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.hosted = Some(HostedCall::new(NAME, SCREENSHOT_CALLED_AS.to_owned()));
-        let reply = ScreenshotReply {
-            png: STANDARD.encode(png),
+        answered(
+            json!({"action": "screenshot", "name": BOX}),
+            json!(shot_reply(Some(png), screenshot_id)),
+        )
+    }
+
+    fn shot_reply(png: Option<&[u8]>, screenshot_id: &str) -> ScreenshotReply {
+        ScreenshotReply {
+            png: png.map(|png| STANDARD.encode(png)),
+            unchanged_since: None,
             width: SHOT_WIDTH,
             height: SHOT_HEIGHT,
             screenshot_id: screenshot_id.to_owned(),
-        };
-        let (_fake, _turn) = installed(None, vec![AgentReply::Ok(json!(reply))]);
-        let input = json!({"action": "screenshot", "name": BOX});
+        }
+    }
+
+    /// Calls `input` from a `code` snippet, the server answering `reply`, and returns what the
+    /// snippet was offered.
+    fn answered(input: Value, reply: Value) -> Result<Value, String> {
+        scratch::settle(std::env::temp_dir());
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.hosted = Some(HostedCall::new(NAME, SCREENSHOT_CALLED_AS.to_owned()));
+        let (_fake, _turn) = installed(None, vec![AgentReply::Ok(reply)]);
 
         let result = smol::block_on(ComputerTool.parse(&input).unwrap().execute(&ctx));
 
@@ -4209,5 +4408,160 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left.len(), 2, "{left:?}");
+    }
+
+    #[test]
+    fn a_screenshot_of_an_unchanged_screen_names_the_one_that_shows_it_in_place_of_a_file() {
+        let (shown, shot) = (fresh_shot(), fresh_shot());
+        let reply = ScreenshotReply {
+            unchanged_since: Some(shown.clone()),
+            ..shot_reply(None, &shot)
+        };
+
+        let answer = answered(json!({"action": "screenshot", "name": BOX}), json!(reply)).unwrap();
+
+        assert_eq!(answer["unchanged_since"], json!(shown));
+        assert_eq!(answer["screenshot_id"], json!(shot));
+        assert!(answer.get("path").is_none());
+        assert!(answer["note"].as_str().unwrap().contains(&shown));
+    }
+
+    #[test]
+    fn a_click_answers_what_it_changed_with_the_screenshot_it_asked_for_saved() {
+        let shot = fresh_shot();
+        let reply = InputReply {
+            sent: CLICK_EVENTS,
+            changed: Some(true),
+            changed_near: Some(false),
+            screenshot: Some(shot_reply(Some(PNG_BYTES), &shot)),
+        };
+        let mut input = click_of(SHOT);
+        input["screenshot"] = true.into();
+
+        let answer = answered(input, json!(reply)).unwrap();
+
+        let path = PathBuf::from(answer["screenshot"]["path"].as_str().unwrap());
+        assert_eq!(fs::read(&path).unwrap(), PNG_BYTES);
+        assert_eq!(
+            answer,
+            json!({
+                "sent": CLICK_EVENTS,
+                "changed": true,
+                "changed_near": false,
+                "screenshot": {"path": path, "width": SHOT_WIDTH, "height": SHOT_HEIGHT, "screenshot_id": shot},
+            })
+        );
+    }
+
+    #[test]
+    fn a_click_prompt_shows_the_screen_around_its_target_saved_for_prompts_without_images() {
+        scratch::settle(std::env::temp_dir());
+        let png = STANDARD.encode(PNG_BYTES);
+        let preview = PreviewReply {
+            png: Some(png.clone()),
+            keys: None,
+        };
+        let replies = vec![computer(COMPUTER_ID), AgentReply::Ok(json!(preview))];
+
+        let asked = intent_of(&stub_ctx(&AgentMode::Build), click_of(SHOT), replies).unwrap();
+
+        let shown = asked.intent.preview.clone().unwrap();
+        assert_eq!(shown.png, Some(png));
+        assert_eq!(fs::read(shown.path.unwrap()).unwrap(), PNG_BYTES);
+    }
+
+    #[test]
+    fn a_typing_prompt_spells_out_the_keys_it_presses() {
+        let typed = json!({"action": "type", "name": BOX, "text": TYPED});
+        let preview = PreviewReply {
+            png: None,
+            keys: Some(SPELLED.to_owned()),
+        };
+        let replies = vec![computer(COMPUTER_ID), AgentReply::Ok(json!(preview))];
+
+        let asked = intent_of(&stub_ctx(&AgentMode::Build), typed, replies).unwrap();
+
+        assert_eq!(
+            asked.intent.preview,
+            Some(PermissionPreview {
+                keys: Some(SPELLED.to_owned()),
+                ..PermissionPreview::default()
+            })
+        );
+    }
+
+    #[test]
+    fn a_takeover_withdraws_the_prompt_of_a_desktop_call_and_fails_the_call() {
+        let (sender, events) = flume::unbounded();
+        let sender = EventSender::new(sender, 0);
+        let permissions = Arc::new(PermissionManager::new_nonpersistent(
+            PermissionsConfig::default(),
+            PathBuf::from(SHELL_WORKDIR),
+            Arc::default(),
+        ));
+        let mut ctx = stub_ctx_asking(&AgentMode::Build, Arc::clone(&permissions), &sender);
+        super::super::register(&ctx.registry).unwrap();
+        ctx.hosted = Some(HostedCall::new(NAME, CLICK_CALLED_AS.to_owned()));
+        let mut placed = computer_view(COMPUTER_ID);
+        placed["control"] = CONTROL.into();
+        let took = ControlReply {
+            took_control: Some(TOOK_CONTROL.to_owned()),
+        };
+        let replies = vec![
+            AgentReply::Ok(placed),
+            AgentReply::Error(NO_PREVIEW.to_owned()),
+            AgentReply::Ok(json!(took)),
+        ];
+        let (fake, _turn) = installed(None, replies);
+        let (take_over, takeover) = flume::bounded(1);
+        *fake.takeover.lock().unwrap() = Some(takeover);
+        let input = click_of(SHOT);
+        let mut dispatch = Box::pin(tool_dispatch::run_screened(
+            &ctx.registry,
+            None,
+            REQUEST_ID.into(),
+            NAME,
+            &input,
+            &ctx,
+            Emit::Silent,
+        ));
+        let event = || async { events.recv_async().await.unwrap().event };
+        let asked = smol::block_on(future::race(
+            async { panic!("{}", dispatch.as_mut().await.0.output.as_text()) },
+            async {
+                loop {
+                    if let AgentEvent::PermissionRequest(request) = event().await {
+                        break request.id;
+                    }
+                }
+            },
+        ));
+        take_over.send(()).unwrap();
+        let withdrawn = async {
+            loop {
+                if let AgentEvent::PermissionRequestResolved { request_id, .. } = event().await {
+                    break request_id;
+                }
+            }
+        };
+
+        let ((done, ..), withdrawn) = smol::block_on(future::zip(dispatch, withdrawn));
+
+        assert!(done.is_error);
+        assert!(done.output.as_text().contains(TOOK_CONTROL));
+        assert_eq!(withdrawn, asked);
+        let calls = fake.calls.lock().unwrap();
+        assert!(matches!(
+            calls.last().map(|call| &call.request),
+            Some(AgentRequest::AwaitControl {
+                control: CONTROL,
+                ..
+            })
+        ));
+        assert!(
+            !calls
+                .iter()
+                .any(|call| matches!(call.request, AgentRequest::Click { .. }))
+        );
     }
 }

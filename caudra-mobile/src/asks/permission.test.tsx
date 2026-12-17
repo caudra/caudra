@@ -2,7 +2,7 @@ import { expect, jest, test } from "@jest/globals"
 import { fireEvent, render, screen } from "@testing-library/react-native"
 
 import { SHOWN_LINES } from "@/chat/budget"
-import { cutNote, FINAL_LINE_BREAK, linesNote, SHELL_BATCH_QUESTION, SHELL_QUESTION, WORKDIR, type PermissionAsk } from "@/headless/asks"
+import { cutNote, FINAL_LINE_BREAK, KEYS_HEADING, linesNote, PREVIEW_MIME, SHELL_BATCH_QUESTION, SHELL_QUESTION, WORKDIR, type PermissionAsk } from "@/headless/asks"
 import { PermissionCard } from "~/asks/permission"
 
 const SCOPES = 'Permission scopes:\n[\n  "pwd # caudra-workdir[5]=/repo # caudra-frame[5]"\n]'
@@ -51,6 +51,21 @@ async function measure(content: number) {
 function scrollTo(y: number) {
   return fireEvent.scroll(body(), { nativeEvent: { contentOffset: { y }, contentSize: { height: LONG_BODY }, layoutMeasurement: { height: VIEWPORT } } })
 }
+
+const PREVIEW_PNG = "iVBORw0KGgo="
+const SPELLED_KEYS = '"hi" Enter'
+
+test("a desktop call shows the screen around its target and the keys it presses", async () => {
+  const content = [
+    ...ask.toolCall.content!,
+    { type: "content", content: { type: "image", data: PREVIEW_PNG, mimeType: PREVIEW_MIME } },
+    { type: "content", content: { type: "text", text: `${KEYS_HEADING}\`\`\`\n${SPELLED_KEYS}\n\`\`\`` } },
+  ] as const
+  await show({ ...ask, toolCall: { ...ask.toolCall, content: [...content] } })
+  expect(screen.getByTestId("permission-preview").props.source).toEqual({ uri: `data:${PREVIEW_MIME};base64,${PREVIEW_PNG}` })
+  expect(screen.getByTestId("permission-keys")).toHaveTextContent(SPELLED_KEYS)
+  expect(screen.getByTestId("permission-lifetime")).toHaveTextContent(THIS_CALL_ONLY)
+})
 
 test("grants stay disabled until the end is visible, but Deny does not wait", async () => {
   const answer = await show(ask)

@@ -25,8 +25,8 @@ use serde_json::{Value, json};
 
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
-    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
-    PermissionRisk, PermissionSubject,
+    PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionPreview,
+    PermissionResource, PermissionRisk, PermissionSubject,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -535,6 +535,7 @@ pub struct PermissionIntent {
     pub action: Option<String>,
     /// Where the call runs when that is not this machine, a line the prompt shows under the action.
     pub place: Option<String>,
+    pub preview: Option<PermissionPreview>,
 }
 
 impl PermissionIntent {
@@ -551,6 +552,7 @@ impl PermissionIntent {
             mcp: None,
             action: None,
             place: None,
+            preview: None,
         }
     }
 
@@ -566,6 +568,11 @@ impl PermissionIntent {
 
     pub fn with_place(mut self, place: String) -> Self {
         self.place = Some(place);
+        self
+    }
+
+    pub fn with_preview(mut self, preview: PermissionPreview) -> Self {
+        self.preview = Some(preview);
         self
     }
 }
@@ -676,6 +683,12 @@ pub trait ToolInvocation: Send + Sync {
         Box::pin(std::future::ready(None))
     }
     fn permission_input(&self) -> Option<&Value> {
+        None
+    }
+    /// Resolves, with why, once the call may no longer run whatever the user answers, as a
+    /// desktop call does once the user took the desktop. Dispatch then withdraws its prompt and
+    /// fails the call with that.
+    fn withdrawn<'a>(&'a self, _ctx: &'a ToolContext) -> Option<BoxFuture<'a, String>> {
         None
     }
     /// Runs after permission enforcement and `ToolStart`. Some call paths skip

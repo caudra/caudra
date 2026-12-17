@@ -2,7 +2,7 @@
 //! calls run in tests without a VM.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -17,10 +17,13 @@ use super::{Connector, Desktop, DesktopError, DesktopTarget, lock};
 pub const FAKE_WIDTH: u16 = 1280;
 pub const FAKE_HEIGHT: u16 = 800;
 
-/// A desktop whose picture changes with every input it receives.
+/// A desktop whose picture changes with every input it receives, unless it was told to stay
+/// still.
 pub struct FakeDesktop {
     geometry: Mutex<Geometry>,
     inputs: Mutex<Vec<Input>>,
+    shade: AtomicU8,
+    still: AtomicBool,
     closed: AtomicBool,
     pause: Mutex<Option<(usize, Arc<Pause>)>>,
 }
@@ -52,6 +55,8 @@ impl Default for FakeDesktop {
                 epoch: 1,
             }),
             inputs: Mutex::default(),
+            shade: AtomicU8::default(),
+            still: AtomicBool::default(),
             closed: AtomicBool::default(),
             pause: Mutex::default(),
         }
@@ -75,6 +80,16 @@ impl FakeDesktop {
         lock(&self.geometry).epoch += 1;
     }
 
+    /// Keeps the picture as it is whatever input arrives, as a screen the input has no effect on.
+    pub fn still(&self) {
+        self.still.store(true, Ordering::Relaxed);
+    }
+
+    /// Draws a new picture without any input, as an application changing on its own.
+    pub fn repaint(&self) {
+        self.shade.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inputs(&self) -> Vec<Input> {
         lock(&self.inputs).clone()
     }
@@ -95,7 +110,7 @@ impl FakeDesktop {
 impl Desktop for FakeDesktop {
     async fn frame(&self) -> Result<Frame, DesktopError> {
         let geometry = lock(&self.geometry).clone();
-        let shade = lock(&self.inputs).len() as u8;
+        let shade = self.shade.load(Ordering::Relaxed);
         let pixels = (0..usize::from(geometry.height))
             .flat_map(|y| {
                 (0..usize::from(geometry.width)).map(move |x| [x as u8, y as u8, shade, 0])
@@ -135,6 +150,9 @@ impl Desktop for FakeDesktop {
                     }
                     None => None,
                 };
+                if !self.still.load(Ordering::Relaxed) {
+                    self.repaint();
+                }
                 let mut recorded = lock(&self.inputs);
                 recorded.push(input);
                 recorded.len()

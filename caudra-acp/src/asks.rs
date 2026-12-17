@@ -8,9 +8,9 @@ use std::{iter, mem};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, CompleteElicitationNotification, ContentBlock, ElicitationId,
-    ExtRequest, InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SessionId, SessionUpdate, TextContent, ToolCallContent, ToolCallId,
-    ToolCallUpdate, ToolCallUpdateFields,
+    ExtRequest, ImageContent, InitializeRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionUpdate, TextContent,
+    ToolCallContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
 };
 use caudra_agent::ElicitAction;
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest, ElicitResponse, Elicitor};
@@ -81,6 +81,11 @@ const MOBILE_TARGETS: &str = "permissionTargets";
 const MOBILE_TOOL: &str = "permissionTool";
 /// Where a call runs when it is not this machine, as the prompt's line under the action says.
 const PERMISSION_PLACE: &str = "permissionPlace";
+/// Opens the text block of a desktop call's prompt that spells out the keys it presses.
+const KEYS_HEADING: &str = "Keys:";
+const PNG_MIME: &str = "image/png";
+const FENCE_TICK: char = '`';
+const MIN_FENCE: usize = 3;
 
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
@@ -864,9 +869,34 @@ fn permission_content(request: &CaudraPermissionRequest) -> Vec<ToolCallContent>
         text.push_str("\n\n");
         text.push_str(DECISION_ADVISORY_GUIDANCE);
     }
-    vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
+    let mut content = vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
         text,
-    )))]
+    )))];
+    let Some(preview) = &request.presentation.preview else {
+        return content;
+    };
+    if let Some(png) = &preview.png {
+        content.push(ToolCallContent::from(ContentBlock::Image(
+            ImageContent::new(png.clone(), PNG_MIME),
+        )));
+    }
+    if let Some(keys) = &preview.keys {
+        content.push(ToolCallContent::from(ContentBlock::Text(TextContent::new(
+            keys_block(keys),
+        ))));
+    }
+    content
+}
+
+/// `keys` under [`KEYS_HEADING`] in a code fence longer than any run of backticks they hold.
+fn keys_block(keys: &str) -> String {
+    let longest = keys
+        .split(|character| character != FENCE_TICK)
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    let fence = FENCE_TICK.to_string().repeat(MIN_FENCE.max(longest + 1));
+    format!("{KEYS_HEADING}\n\n{fence}\n{keys}\n{fence}")
 }
 
 /// Shows the client what changed about a request it is still asking about,
@@ -1098,7 +1128,7 @@ pub(crate) fn withdraw_asks(session: &SessionState, cancels: &RunCancels) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::permissions::PermissionLifetime;
+    use caudra_agent::permissions::{PermissionLifetime, PermissionPreview};
     use caudra_agent::secrets::SecretVaults;
     use caudra_agent::tools::test_support::stub_ctx;
     use caudra_agent::types::AskedQuestion;
@@ -1125,6 +1155,7 @@ mod tests {
     const COMPUTER_PLACE: &str =
         "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const MCP_SERVER: &str = "deploys";
+    const PREVIEW_PNG: &str = "iVBORw0KGgo=";
     const MCP_URL: &str = "https://example.com/authorize";
     const MCP_ELICITATION_ID: &str = "server-elicitation-1";
     const OTHER_MCP_SERVER: &str = "billing";
@@ -1276,6 +1307,35 @@ mod tests {
                 "{MCP_NOTE}\n\n{}",
                 permission_scope_summary(&request.scopes)
             )
+        );
+    }
+
+    #[test_case(Some(PREVIEW_PNG), None, &[json!({"type": "image", "data": PREVIEW_PNG, "mimeType": PNG_MIME})] ; "a_click_shows_its_target")]
+    #[test_case(None, Some("Ctrl+C"), &[json!({"type": "text", "text": format!("{KEYS_HEADING}\n\n```\nCtrl+C\n```")})] ; "a_key_call_spells_its_keys")]
+    #[test_case(None, Some("\"a```b\""), &[json!({"type": "text", "text": format!("{KEYS_HEADING}\n\n````\n\"a```b\"\n````")})] ; "typed_backticks_never_close_the_fence")]
+    #[test_case(None, None, &[] ; "no_preview")]
+    fn a_desktop_call_prompt_shows_its_preview_after_the_scopes(
+        png: Option<&str>,
+        keys: Option<&str>,
+        shown: &[Value],
+    ) {
+        let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
+        request.presentation.preview = Some(PermissionPreview {
+            png: png.map(str::to_owned),
+            path: None,
+            keys: keys.map(str::to_owned),
+        });
+
+        let content = serde_json::to_value(permission_content(&request)).unwrap();
+
+        let blocks: Vec<Value> = content.as_array().unwrap()[1..]
+            .iter()
+            .map(|item| item["content"].clone())
+            .collect();
+        assert_eq!(blocks, shown);
+        assert_eq!(
+            content[0]["content"]["text"],
+            permission_scope_summary(&request.scopes)
         );
     }
 

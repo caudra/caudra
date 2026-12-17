@@ -1,7 +1,7 @@
 //! Screenshots the agent took, so the pixels it points at in one are turned into the desktop's
 //! own once, and refused when the screen changed size or the desktop reconnected since.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
 use thiserror::Error;
 
-use super::input::Point;
-use super::screen::{BYTES_PER_PIXEL, Frame, Geometry};
+use super::input::{self, Input, Point};
+use super::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
 /// The longest edge of a screenshot unless the call asks for another.
 pub const DEFAULT_MAX_DIMENSION: u32 = 1280;
@@ -27,6 +27,9 @@ pub const SHOT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const SHOT_LIFETIME_MINUTES: u64 = SHOT_LIFETIME.as_secs() / 60;
 /// The screenshots kept for one computer, oldest forgotten first.
 const MAX_SHOTS_PER_COMPUTER: usize = 32;
+/// The newest screenshots of one computer that keep the screen they show, which the pointer
+/// calls aimed into them compare the screen around their target with.
+pub const KEPT_FRAMES: usize = 3;
 const RGB_BYTES: usize = 3;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -39,6 +42,10 @@ pub enum ShotError {
         "the screen changed size or the desktop reconnected since screenshot `{0}`, so its coordinates no longer hold. Take a new one."
     )]
     Stale(String),
+    #[error(
+        "screenshot `{0}` is older than the last {KEPT_FRAMES} of this computer, so the screen around its target is no longer known. Take a new one."
+    )]
+    Superseded(String),
     #[error("({x}, {y}) is outside screenshot `{id}`, which is {width}x{height}")]
     Outside {
         id: String,
@@ -65,8 +72,15 @@ pub struct Encoded {
 #[derive(Clone)]
 struct Shot {
     id: String,
+    /// The screenshot whose PNG the agent saw this screen in: this one, or an earlier one it
+    /// looked the same as.
+    shown: String,
     computer: ComputerId,
     geometry: Geometry,
+    /// The screen it shows, kept for the newest [`KEPT_FRAMES`] of the computer.
+    frame: Option<Frame>,
+    /// The longest edge the agent asked for.
+    max: u32,
     width: u32,
     height: u32,
     /// The desktop's control generation when it was taken.
@@ -74,13 +88,50 @@ struct Shot {
     taken: Instant,
 }
 
-/// A screenshot the agent points into, still matching the screen shown.
-pub struct Aim(Shot);
+/// A screenshot as it was taken.
+pub struct Taken {
+    pub frame: Frame,
+    /// The longest edge the agent asked for.
+    pub max: u32,
+    /// The size it was scaled to.
+    pub size: (u32, u32),
+    /// The desktop's control generation when it was taken.
+    pub control: u64,
+    /// The earlier screenshot whose PNG the agent got instead of this one's, which looked the
+    /// same.
+    pub shown: Option<String>,
+}
+
+/// The newest screenshot of a computer, which a new one that looks the same refers to.
+pub struct Newest {
+    /// The screenshot whose PNG the agent saw the screen in.
+    pub shown: String,
+    pub frame: Frame,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A pointer call that changed nothing on the screen, which the same call again would not either.
+pub struct Unfelt {
+    pub inputs: Vec<Input>,
+    pub after: Frame,
+}
+
+/// A screenshot the agent points into, still matching the screen shown, and the screen it shows.
+pub struct Aim(Shot, Frame);
 
 impl Aim {
     /// The screen the aimed-at screenshot shows, which input sent through it must still match.
     pub fn geometry(&self) -> &Geometry {
         &self.0.geometry
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub fn frame(&self) -> &Frame {
+        &self.1
     }
 
     pub fn control(&self) -> u64 {
@@ -116,6 +167,8 @@ impl Aim {
 /// repeats one an earlier server gave.
 pub struct Shots {
     taken: VecDeque<Shot>,
+    /// Each computer's last pointer call that changed nothing, until its next screenshot.
+    unfelt: HashMap<ComputerId, Unfelt>,
     nonce: u64,
     next: u64,
 }
@@ -124,6 +177,7 @@ impl Default for Shots {
     fn default() -> Self {
         Self {
             taken: VecDeque::new(),
+            unfelt: HashMap::new(),
             nonce: RandomState::new().hash_one(SCREENSHOT_ID_PREFIX),
             next: 0,
         }
@@ -131,16 +185,15 @@ impl Default for Shots {
 }
 
 impl Shots {
-    /// Remembers a screenshot of `geometry` scaled to `width` by `height`, taken at control
-    /// generation `control`, and names it.
-    pub fn record(
-        &mut self,
-        computer: ComputerId,
-        geometry: Geometry,
-        (width, height): (u32, u32),
-        control: u64,
-        now: Instant,
-    ) -> String {
+    /// Remembers screenshot `taken` of `computer` and names it.
+    pub fn record(&mut self, computer: ComputerId, taken: Taken, now: Instant) -> String {
+        let Taken {
+            frame,
+            max,
+            size: (width, height),
+            control,
+            shown,
+        } = taken;
         self.taken
             .retain(|shot| now.duration_since(shot.taken) < SHOT_LIFETIME);
         let mut of_computer = self.taken.iter().filter(|shot| shot.computer == computer);
@@ -149,12 +202,25 @@ impl Shots {
         {
             self.taken.retain(|shot| shot.id != oldest);
         }
+        for older in self
+            .taken
+            .iter_mut()
+            .rev()
+            .filter(|shot| shot.computer == computer)
+            .skip(KEPT_FRAMES - 1)
+        {
+            older.frame = None;
+        }
+        self.unfelt.remove(&computer);
         self.next += 1;
         let id = screenshot_id(self.nonce, self.next);
         self.taken.push_back(Shot {
+            shown: shown.unwrap_or_else(|| id.clone()),
             id: id.clone(),
             computer,
-            geometry,
+            geometry: frame.geometry.clone(),
+            frame: Some(frame),
+            max,
             width,
             height,
             control,
@@ -163,8 +229,23 @@ impl Shots {
         id
     }
 
+    /// The newest screenshot of `computer`, when it was taken for a longer edge of at most `max`.
+    pub fn newest(&self, computer: ComputerId, max: u32) -> Option<Newest> {
+        let shot = self
+            .taken
+            .iter()
+            .rfind(|shot| shot.computer == computer)
+            .filter(|shot| shot.max == max)?;
+        Some(Newest {
+            shown: shot.shown.clone(),
+            frame: shot.frame.clone()?,
+            width: shot.width,
+            height: shot.height,
+        })
+    }
+
     /// Screenshot `id` to point into, refused when the screen, now `current`, changed size or the
-    /// desktop reconnected since it was taken.
+    /// desktop reconnected since it was taken, and once newer ones made it drop its frame.
     pub fn aim(
         &self,
         computer: ComputerId,
@@ -183,11 +264,33 @@ impl Shots {
         if current != Some(&shot.geometry) {
             return Err(ShotError::Stale(id.to_owned()));
         }
-        Ok(Aim(shot.clone()))
+        let frame = shot
+            .frame
+            .clone()
+            .ok_or_else(|| ShotError::Superseded(id.to_owned()))?;
+        Ok(Aim(shot.clone(), frame))
+    }
+
+    /// Remembers `computer`'s pointer call that changed nothing, or forgets it with `None`.
+    pub fn felt(&mut self, computer: ComputerId, unfelt: Option<Unfelt>) {
+        match unfelt {
+            Some(unfelt) => self.unfelt.insert(computer, unfelt),
+            None => self.unfelt.remove(&computer),
+        };
+    }
+
+    /// The screen after `computer`'s last pointer call that changed nothing, when `inputs`
+    /// repeats it.
+    pub fn repeated(&self, computer: ComputerId, inputs: &[Input]) -> Option<Frame> {
+        self.unfelt
+            .get(&computer)
+            .filter(|unfelt| input::repeats(&unfelt.inputs, inputs))
+            .map(|unfelt| unfelt.after.clone())
     }
 
     pub fn forget(&mut self, computer: ComputerId) {
         self.taken.retain(|shot| shot.computer != computer);
+        self.unfelt.remove(&computer);
     }
 }
 
@@ -199,8 +302,7 @@ fn scale_coordinate(at: u32, shot: u32, desktop: u16) -> u16 {
 }
 
 /// The size a `width` by `height` screen scales to so its longer edge is at most `max`.
-pub fn scaled(width: u16, height: u16, max: u32) -> (u32, u32) {
-    let (width, height) = (u32::from(width), u32::from(height));
+pub fn scaled(width: u32, height: u32, max: u32) -> (u32, u32) {
     let long = width.max(height);
     if long <= max {
         return (width, height);
@@ -222,18 +324,44 @@ pub fn max_dimension(asked: Option<u32>) -> Result<u32, ShotError> {
 /// `max_bytes`.
 pub fn encode(frame: &Frame, max: u32, max_bytes: usize) -> Result<Encoded, ShotError> {
     let Geometry { width, height, .. } = frame.geometry;
-    let rgb: Vec<u8> = frame
-        .pixels
-        .as_chunks::<BYTES_PER_PIXEL>()
-        .0
-        .iter()
-        .flat_map(|pixel| pixel[..RGB_BYTES].iter().copied())
-        .collect();
-    let image = RgbImage::from_raw(u32::from(width), u32::from(height), rgb)
-        .ok_or_else(|| ShotError::Encode("the frame's pixels do not fill its size".to_owned()))?;
-    let mut edge = max.min(u32::from(width.max(height)));
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    encode_image(&rgb(frame, &whole)?, max, max_bytes)
+}
+
+/// The `region` of `frame` as an RGB image.
+pub fn rgb(frame: &Frame, region: &Rect) -> Result<RgbImage, ShotError> {
+    let stride = usize::from(frame.geometry.width) * BYTES_PER_PIXEL;
+    let mut rgb = Vec::with_capacity(region.pixels() as usize * RGB_BYTES);
+    for row in region.y..region.y.saturating_add(region.height) {
+        let start = usize::from(row) * stride + usize::from(region.x) * BYTES_PER_PIXEL;
+        let end = start + usize::from(region.width) * BYTES_PER_PIXEL;
+        let pixels = frame.pixels.get(start..end).ok_or_else(unfilled)?;
+        rgb.extend(
+            pixels
+                .as_chunks::<BYTES_PER_PIXEL>()
+                .0
+                .iter()
+                .flat_map(|pixel| pixel[..RGB_BYTES].iter().copied()),
+        );
+    }
+    RgbImage::from_raw(u32::from(region.width), u32::from(region.height), rgb).ok_or_else(unfilled)
+}
+
+fn unfilled() -> ShotError {
+    ShotError::Encode("the frame's pixels do not fill its size".to_owned())
+}
+
+/// `image` as a PNG whose longer edge is at most `max`, scaled down further until it holds at
+/// most `max_bytes`.
+pub fn encode_image(image: &RgbImage, max: u32, max_bytes: usize) -> Result<Encoded, ShotError> {
+    let mut edge = max.min(image.width().max(image.height()));
     loop {
-        let encoded = encode_at(&image, width, height, edge)?;
+        let encoded = encode_at(image, edge)?;
         if encoded.png.len() <= max_bytes {
             return Ok(encoded);
         }
@@ -244,11 +372,12 @@ pub fn encode(frame: &Frame, max: u32, max_bytes: usize) -> Result<Encoded, Shot
     }
 }
 
-/// `image`, a `width` by `height` screen, as a PNG whose longer edge is at most `max`.
-fn encode_at(image: &RgbImage, width: u16, height: u16, max: u32) -> Result<Encoded, ShotError> {
+/// `image` as a PNG whose longer edge is at most `max`.
+fn encode_at(image: &RgbImage, max: u32) -> Result<Encoded, ShotError> {
+    let (width, height) = image.dimensions();
     let (shot_width, shot_height) = scaled(width, height, max);
     let resized;
-    let image = match (shot_width, shot_height) == (u32::from(width), u32::from(height)) {
+    let image = match (shot_width, shot_height) == (width, height) {
         true => image,
         false => {
             resized = imageops::resize(image, shot_width, shot_height, FilterType::Triangle);
@@ -275,8 +404,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DEFAULT_MAX_DIMENSION, MAX_MAX_DIMENSION, SHOT_LIFETIME, ShotError, Shots, encode,
-        max_dimension, scaled,
+        DEFAULT_MAX_DIMENSION, KEPT_FRAMES, MAX_MAX_DIMENSION, SHOT_LIFETIME, ShotError, Shots,
+        Taken, encode, max_dimension, scaled,
     };
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 
@@ -314,10 +443,55 @@ mod tests {
         }
     }
 
+    /// A screenshot of the desktop, whose pixels recording it never reads.
+    fn taken_as(shown: Option<String>) -> Taken {
+        Taken {
+            frame: Frame {
+                geometry: desktop(),
+                pixels: Arc::default(),
+            },
+            max: SHOT_WIDTH,
+            size: (SHOT_WIDTH, SHOT_HEIGHT),
+            control: 0,
+            shown,
+        }
+    }
+
     fn taken(computer: ComputerId, now: Instant) -> (Shots, String) {
         let mut shots = Shots::default();
-        let id = shots.record(computer, desktop(), (SHOT_WIDTH, SHOT_HEIGHT), 0, now);
+        let id = shots.record(computer, taken_as(None), now);
         (shots, id)
+    }
+
+    #[test]
+    fn a_screenshot_older_than_the_kept_frames_is_refused_as_superseded() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let (mut shots, first) = taken(computer, now);
+        let newer: Vec<String> = (0..KEPT_FRAMES)
+            .map(|_| shots.record(computer, taken_as(None), now))
+            .collect();
+
+        let aimed = |id: &str| shots.aim(computer, id, Some(&desktop()), now).err();
+
+        assert_eq!(aimed(&first), Some(ShotError::Superseded(first.clone())));
+        assert!(newer.iter().all(|id| aimed(id).is_none()));
+    }
+
+    #[test]
+    fn a_screenshot_that_looked_the_same_names_the_one_the_agent_saw() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let (mut shots, first) = taken(computer, now);
+        shots.record(computer, taken_as(Some(first.clone())), now);
+
+        let newest = shots
+            .newest(computer, SHOT_WIDTH)
+            .map(|newest| newest.shown);
+        let smaller = shots.newest(computer, SHOT_WIDTH / 2);
+
+        assert_eq!(newest, Some(first));
+        assert!(smaller.is_none());
     }
 
     #[test_case(0, 0, (1, 1) ; "the_first_pixel_lands_in_the_middle_of_the_two_it_covers")]
@@ -379,8 +553,8 @@ mod tests {
     #[test_case(1000, 3000, 1280, (427, 1280) ; "a_portrait_screen")]
     #[test_case(8192, 1, 64, (64, 1) ; "a_sliver_keeps_a_pixel")]
     fn the_longer_edge_scales_to_the_bound(
-        width: u16,
-        height: u16,
+        width: u32,
+        height: u32,
         max: u32,
         expected: (u32, u32),
     ) {

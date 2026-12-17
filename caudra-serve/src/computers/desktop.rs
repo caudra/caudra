@@ -9,12 +9,14 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
-    AgentRequest, ClipboardReply, HoldState, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
+    AgentRequest, ClipboardReply, ControlReply, HoldState, InputReply, MAX_CLIPBOARD_BYTES,
+    PointerButton, PreviewReply, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
 use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError};
-use caudra_computer::desktop::input::{self, Button, Point};
-use caudra_computer::desktop::{DesktopError, DesktopTarget, keys};
+use caudra_computer::desktop::input::{self, Button, Input, Point};
+use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
+use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Screenshot, keys};
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -36,6 +38,9 @@ const XAUTHORITY_FILE: &str = ".Xauthority";
 const DOUBLE: u8 = 2;
 /// How long one `await_hand_back` call waits before answering that the hold still waits.
 const HAND_BACK_SLICE: Duration = Duration::from_secs(30);
+/// How long one `await_control` call waits before answering that the user has not taken the
+/// desktop.
+const CONTROL_SLICE: Duration = Duration::from_secs(30);
 const CLICK: &str = "click";
 const DOUBLE_CLICK: &str = "doubleClick";
 const MOVE: &str = "move";
@@ -58,36 +63,18 @@ pub(super) async fn answer(
     let computers = service.computers().await?;
     let target = computers.desktop(&name, expected.as_ref()).await?;
     let desktops = service.desktops();
-    let mut aimed = None;
-    let mut aim = |id: &str| {
-        let aim = desktops.aim(&target, id)?;
-        aimed = Some(aim.geometry().clone());
-        Ok::<_, ComputerRefusal>(aim)
-    };
-    let pointed = |point: Point, action: &'static str| {
-        Some(AgentCursor {
-            x: point.0,
-            y: point.1,
-            action,
-        })
-    };
-    let (inputs, cursor) = match request {
+    match request {
         AgentRequest::Screenshot { max_dimension, .. } => {
             let shot = desktops.screenshot(&target, max_dimension).await?;
-            return Ok(json!(ScreenshotReply {
-                png: STANDARD.encode(&shot.png),
-                width: shot.width,
-                height: shot.height,
-                screenshot_id: shot.id,
-            }));
+            Ok(json!(screenshot_reply(shot)))
         }
         AgentRequest::Desktop { .. } => {
             let geometry = desktops.geometry(&target).await?;
-            return Ok(json!({
+            Ok(json!({
                 "computer": target.computer.to_string(),
                 "width": geometry.width,
                 "height": geometry.height,
-            }));
+            }))
         }
         AgentRequest::Clipboard { text, .. } => {
             let claim = desktops
@@ -103,22 +90,62 @@ pub(super) async fn answer(
                 // and its text is dropped below.
                 None => json!(read_clipboard(computers, &name, &target, expected).await?),
             };
-            return match claim.lost() {
+            match claim.lost() {
                 true => Err(DesktopError::TookControl.into()),
                 false => Ok(answer),
-            };
+            }
         }
+        request => {
+            let (act, screenshot) = act(desktops, &target, &request)?;
+            let sent = act.inputs.len();
+            let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
+            let effect = desktops.send(&target, act, control, max).await?;
+            Ok(json!(InputReply {
+                sent,
+                changed: effect.changed,
+                changed_near: effect.changed_near,
+                screenshot: effect.screenshot.map(screenshot_reply),
+            }))
+        }
+    }
+}
+
+/// The input pointer or key call `request` sends, aimed into its screenshot, and whether it asks
+/// for a screenshot once the input settled.
+fn act(
+    desktops: &Desktops,
+    target: &DesktopTarget,
+    request: &AgentRequest,
+) -> Result<(Act, bool), ComputerRefusal> {
+    let aimed = |id: &str,
+                 points: &[(u32, u32)],
+                 action: &'static str,
+                 inputs: &dyn Fn(&[Point]) -> Vec<Input>| {
+        let aim = desktops.aim(target, id)?;
+        let targets = points
+            .iter()
+            .map(|&(x, y)| aim.point(x, y))
+            .collect::<Result<Vec<Point>, _>>()?;
+        Ok::<_, ComputerRefusal>(Act {
+            inputs: inputs(&targets),
+            aim: Some(aim),
+            cursor: targets.last().map(|&(x, y)| AgentCursor { x, y, action }),
+            targets,
+        })
+    };
+    Ok(match request {
         AgentRequest::Click {
             x,
             y,
             screenshot_id,
             button,
+            screenshot,
             ..
         } => {
-            let point = aim(&screenshot_id)?.point(x, y)?;
+            let click = |at: &[Point]| input::click(at[0], button_of(*button), 1);
             (
-                input::click(point, button_of(button), 1),
-                pointed(point, CLICK),
+                aimed(screenshot_id, &[(*x, *y)], CLICK, &click)?,
+                *screenshot,
             )
         }
         AgentRequest::DoubleClick {
@@ -126,22 +153,27 @@ pub(super) async fn answer(
             y,
             screenshot_id,
             button,
+            screenshot,
             ..
         } => {
-            let point = aim(&screenshot_id)?.point(x, y)?;
+            let click = |at: &[Point]| input::click(at[0], button_of(*button), DOUBLE);
             (
-                input::click(point, button_of(button), DOUBLE),
-                pointed(point, DOUBLE_CLICK),
+                aimed(screenshot_id, &[(*x, *y)], DOUBLE_CLICK, &click)?,
+                *screenshot,
             )
         }
         AgentRequest::Move {
             x,
             y,
             screenshot_id,
+            screenshot,
             ..
         } => {
-            let point = aim(&screenshot_id)?.point(x, y)?;
-            (input::moved(point), pointed(point, MOVE))
+            let moved = |at: &[Point]| input::moved(at[0]);
+            (
+                aimed(screenshot_id, &[(*x, *y)], MOVE, &moved)?,
+                *screenshot,
+            )
         }
         AgentRequest::Drag {
             x,
@@ -150,14 +182,12 @@ pub(super) async fn answer(
             to_y,
             screenshot_id,
             button,
+            screenshot,
             ..
         } => {
-            let aim = aim(&screenshot_id)?;
-            let to = aim.point(to_x, to_y)?;
-            (
-                input::drag(aim.point(x, y)?, to, button_of(button)),
-                pointed(to, DRAG),
-            )
+            let drag = |at: &[Point]| input::drag(at[0], at[1], button_of(*button));
+            let ends = [(*x, *y), (*to_x, *to_y)];
+            (aimed(screenshot_id, &ends, DRAG, &drag)?, *screenshot)
         }
         AgentRequest::Scroll {
             x,
@@ -165,22 +195,103 @@ pub(super) async fn answer(
             screenshot_id,
             dx,
             dy,
+            screenshot,
             ..
         } => {
-            let point = aim(&screenshot_id)?.point(x, y)?;
-            (input::scroll(point, dx, dy), pointed(point, SCROLL))
+            let scroll = |at: &[Point]| input::scroll(at[0], *dx, *dy);
+            (
+                aimed(screenshot_id, &[(*x, *y)], SCROLL, &scroll)?,
+                *screenshot,
+            )
         }
-        AgentRequest::Type { text, .. } => (keys::typed(&text).map_err(desktop_error)?, None),
-        AgentRequest::Key { keys: pressed, .. } => {
-            (keys::combos(&pressed).map_err(desktop_error)?, None)
+        AgentRequest::Type {
+            text, screenshot, ..
+        } => (
+            Act::untargeted(keys::typed(text).map_err(desktop_error)?),
+            *screenshot,
+        ),
+        AgentRequest::Key {
+            keys: pressed,
+            screenshot,
+            ..
+        } => (
+            Act::untargeted(keys::combos(pressed).map_err(desktop_error)?),
+            *screenshot,
+        ),
+        other => return Err(not_a_desktop_call(other)),
+    })
+}
+
+/// Answers what the approval card of desktop input `request` shows: the screen around its
+/// target in its screenshot, with a marker, or the keys it presses.
+pub(super) async fn preview(
+    service: &ComputerService,
+    request: AgentRequest,
+    expected: Option<ComputerId>,
+) -> Result<Value, ComputerRefusal> {
+    let reply = match &request {
+        AgentRequest::Type { text, .. } => PreviewReply {
+            png: None,
+            keys: Some(keys::spelled_text(text)),
+        },
+        AgentRequest::Key { keys: pressed, .. } => PreviewReply {
+            png: None,
+            keys: Some(keys::spelled_combos(pressed).map_err(desktop_error)?),
+        },
+        pointed => {
+            let name = pointed
+                .computer()
+                .ok_or_else(|| not_a_desktop_call(pointed))?;
+            let target = service
+                .computers()
+                .await?
+                .desktop(name, expected.as_ref())
+                .await?;
+            let desktops = service.desktops();
+            let (act, _) = act(desktops, &target, pointed)?;
+            let aim = act.aim.ok_or_else(|| not_a_desktop_call(pointed))?;
+            let png = desktops.preview(&aim, act.targets).await?;
+            PreviewReply {
+                png: Some(STANDARD.encode(png)),
+                keys: None,
+            }
         }
-        other => return Err(not_a_desktop_call(&other)),
     };
-    let sent = inputs.len();
-    desktops
-        .send(&target, inputs, aimed, control, cursor)
-        .await?;
-    Ok(json!({ "sent": sent }))
+    Ok(json!(reply))
+}
+
+/// Answers once the user took computer `name`'s desktop past control generation `control`, or
+/// after [`CONTROL_SLICE`] that they have not.
+pub(super) async fn await_control(
+    service: &ComputerService,
+    name: &str,
+    expected: Option<ComputerId>,
+    control: u64,
+) -> Result<Value, ComputerRefusal> {
+    let computer = service
+        .computers()
+        .await?
+        .desktop(name, expected.as_ref())
+        .await?
+        .computer;
+    let mut watched = service.desktops().controls().watch(computer);
+    let moved = time::timeout(
+        CONTROL_SLICE,
+        watched.wait_for(|now| now.generation != control),
+    )
+    .await;
+    let took_control = matches!(moved, Ok(Ok(_))).then(|| DesktopError::TookControl.to_string());
+    Ok(json!(ControlReply { took_control }))
+}
+
+fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {
+    ScreenshotReply {
+        png: shot.png.map(|png| STANDARD.encode(png)),
+        unchanged_since: shot.unchanged_since,
+        width: shot.width,
+        height: shot.height,
+        screenshot_id: shot.id,
+    }
 }
 
 /// Answers the calls that hand the desktop to the user and wait for it back. `session` is the

@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -157,6 +157,9 @@ pub enum AgentRequest {
         screenshot_id: String,
         #[serde(default)]
         button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     DoubleClick {
         name: String,
@@ -165,12 +168,18 @@ pub enum AgentRequest {
         screenshot_id: String,
         #[serde(default)]
         button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     Move {
         name: String,
         x: u32,
         y: u32,
         screenshot_id: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     Drag {
         name: String,
@@ -181,6 +190,9 @@ pub enum AgentRequest {
         screenshot_id: String,
         #[serde(default)]
         button: PointerButton,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Turns the wheel `dx` notches right and `dy` down, negative for left and up.
     Scroll {
@@ -192,15 +204,24 @@ pub enum AgentRequest {
         dx: i32,
         #[serde(default)]
         dy: i32,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     Type {
         name: String,
         text: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Presses key combos like `ctrl+l`, separated by spaces.
     Key {
         name: String,
         keys: String,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
     },
     /// Sets the desktop's clipboard to `text`, or answers it when `text` is unset.
     Clipboard {
@@ -225,6 +246,17 @@ pub enum AgentRequest {
     AwaitHandBack {
         name: String,
         hold: u64,
+    },
+    /// What the approval card shows for desktop input `request`: the screen around its target
+    /// with a marker, or the keys it presses.
+    Preview {
+        request: Box<AgentRequest>,
+    },
+    /// Waits a while for the user to take computer `name`'s desktop past control generation
+    /// `control`.
+    AwaitControl {
+        name: String,
+        control: u64,
     },
     /// Stops waiting for `hold`, leaving the user in control. Without `hold`, stops waiting for
     /// the session's own pending hold, whose answer never arrived.
@@ -290,7 +322,9 @@ impl AgentRequest {
             | Self::Desktop { name }
             | Self::Handoff { name, .. }
             | Self::AwaitHandBack { name, .. }
+            | Self::AwaitControl { name, .. }
             | Self::ForgetWait { name, .. } => Some(name),
+            Self::Preview { request } => request.computer(),
             Self::Images
             | Self::List
             | Self::Send { .. }
@@ -336,6 +370,8 @@ impl AgentRequest {
             | Self::Desktop { .. }
             | Self::Handoff { .. }
             | Self::AwaitHandBack { .. }
+            | Self::AwaitControl { .. }
+            | Self::Preview { .. }
             | Self::ForgetWait { .. } => None,
         }
     }
@@ -407,12 +443,47 @@ pub struct SinceReply {
 }
 
 /// What `screenshot` answers: the PNG in base64, its size, and the ID the pointer calls name it by.
+/// No PNG when the screen looked as it did in screenshot `unchanged_since`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenshotReply {
-    pub png: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchanged_since: Option<String>,
     pub width: u32,
     pub height: u32,
     pub screenshot_id: String,
+}
+
+/// What pointer and key calls answer: the events sent, whether the screen changed once it
+/// settled, anywhere and around a pointer call's target, and the screenshot the call asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputReply {
+    pub sent: usize,
+    #[serde(default)]
+    pub changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_near: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<ScreenshotReply>,
+}
+
+/// What `preview` answers: the screen around the target with a marker, as a PNG in base64, and
+/// the keys the input presses, spelled out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+}
+
+/// What `await_control` answers: why the agent's input is refused once the user took the
+/// desktop, `None` while they have not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ControlReply {
+    #[serde(default)]
+    pub took_control: Option<String>,
 }
 
 /// What reading the clipboard answers: its text, cut at [`MAX_CLIPBOARD_BYTES`].

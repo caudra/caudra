@@ -206,6 +206,7 @@ pub(super) fn presentation_for(
         auto: None,
         autopilot: None,
         place: None,
+        preview: None,
         resources: resources
             .iter()
             .map(|resource| {
@@ -429,6 +430,7 @@ mod tests {
             auto: None,
             autopilot: None,
             place: None,
+            preview: None,
         };
         let granted = ResourceCoverage {
             origin: RuleOrigin::Project,
