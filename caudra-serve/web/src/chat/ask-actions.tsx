@@ -1,7 +1,6 @@
 import { ClockIcon, EllipsisIcon, MessageSquareIcon, NotebookPenIcon, SquareIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useRef, type ComponentProps, type ReactNode } from "react"
 
-import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
 import {
   ADD_NOTE,
   ASK_ABOUT,
@@ -19,15 +18,13 @@ import {
   TIP_STOP,
 } from "@/chat/ask-words"
 import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "#web/chat/attention"
-import { clarification, clarifiedTask, suggestable } from "#web/chat/clarify"
 import { isDeferred, type AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { CardFooter } from "#web/components/ui/card"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuShortcut, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { Textarea } from "#web/components/ui/textarea"
-import { useStopFromAsk, type AskSeat, type FooterAction } from "@/headless/asks"
-import { sessionFeatures, useApp } from "@/store"
+import { useAskAbout, useStopFromAsk, type AskSeat, type FooterAction } from "@/headless/asks"
 
 const HINT_SEPARATOR = " · "
 
@@ -65,19 +62,6 @@ export function NoteBox({ note }: { note: FooterNote | null }) {
       {...NOTE_BOX}
     />
   )
-}
-
-/** Opens the side question panel about `ask`'s form, where the session takes one. */
-function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
-  const offered = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_CLARIFY_FEATURE))
-  const tasks = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
-  const setBtwOpen = useApp((state) => state.setBtwOpen)
-  const context = offered ? clarification(ask) : null
-  if (context === null) return null
-  const taskId = tasks ? clarifiedTask(ask) : undefined
-  const questions = suggestable(ask)
-  return () =>
-    setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }), ...(questions !== null && { questions }) })
 }
 
 interface MenuAction {

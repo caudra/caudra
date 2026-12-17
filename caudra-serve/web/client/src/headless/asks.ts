@@ -1,7 +1,7 @@
 import type { PermissionOption, PermissionOptionKind } from "@agentclientprotocol/sdk"
 
 import type { AskAnswer } from "@/acp/connection"
-import { DEFERRED_ANSWER, questionReply } from "@/acp/controls"
+import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE, DEFERRED_ANSWER, questionReply } from "@/acp/controls"
 import {
   DISMISS,
   DISMISS_HINT,
@@ -18,12 +18,13 @@ import {
 } from "@/chat/ask-words"
 import { breaksUpTo, clipLines, clipText, type Clipped } from "@/chat/budget"
 import { askingChild } from "@/chat/children/session"
+import { clarification, clarifiedTask, suggestable } from "@/chat/clarify"
 import { lineDiff, type DiffLine } from "@/chat/diff"
 import { isDeferred, type QuestionAsk } from "@/chat/question"
 import { commandOf, inputDiff } from "@/chat/tools/model"
 import { ownTool } from "@/chat/tools/registry"
 import type { Ask, RequestId } from "@/chat/types"
-import { useApp } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 
 export type Answer = (requestId: RequestId, answer: AskAnswer) => void
 export type PermissionAsk = Extract<Ask, { kind: "permission" }>
@@ -417,6 +418,19 @@ export function laterAction(ask: QuestionAsk, answer: Answer, seat: AskSeat): Fo
 export function dismissAction(ask: QuestionAsk, answer: Answer, seat: AskSeat, note: string): FooterAction {
   if (isDeferred(ask)) return { label: PUT_ASIDE, tip: TIP_PUT_ASIDE, hint: PUT_ASIDE_HINT, run: seat.putAside }
   return { label: DISMISS, tip: TIP_DISMISS, hint: DISMISS_HINT, run: () => answer(ask.requestId, questionReply(null, note)) }
+}
+
+/** Opens the side question panel about `ask`'s form, where the session takes one. */
+export function useAskAbout(sessionId: string, ask: Ask): (() => void) | null {
+  const offered = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_CLARIFY_FEATURE))
+  const tasks = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_TASKS_FEATURE))
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const context = offered ? clarification(ask) : null
+  if (context === null) return null
+  const taskId = tasks ? clarifiedTask(ask) : undefined
+  const questions = suggestable(ask)
+  return () =>
+    setBtwOpen(sessionId, { requestId: ask.requestId, context, ...(taskId !== undefined && { taskId }), ...(questions !== null && { questions }) })
 }
 
 /** Stops what asked `ask`, while it works: the child that asked, or else the

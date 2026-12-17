@@ -1,11 +1,12 @@
 import { useState } from "react"
 import { Text, TextInput, View } from "react-native"
 
-import { DISMISS, SKIP, SUBMIT } from "@/chat/ask-words"
+import { ASK_ABOUT, DISMISS, SKIP, SUBMIT } from "@/chat/ask-words"
 import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import type { Ask } from "@/chat/types"
-import type { Answer } from "@/headless/asks"
+import { useAskAbout, type Answer, type AskSeat } from "@/headless/asks"
 import { SheetContent, Buttons, ErrorText, OptionRow, SheetButton } from "~/asks/controls"
+import { icons } from "~/ui/icons"
 import { Switch } from "~/ui/switch"
 
 const INPUT_CLASS = "min-h-11 rounded-md border border-border px-3 py-2 text-base text-foreground"
@@ -55,10 +56,11 @@ function Control({ field, draft, onChange }: { field: Field; draft: Draft; onCha
 /** A form the agent or an MCP server asks the user to fill, sent back with
  * each value typed as its schema says once every field checks out. One that
  * stands in for a form too long to show can only be declined. */
-export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
+export function FormCard({ ask, answer, seat, kept, keep }: { ask: FormAsk; answer: Answer; seat: AskSeat; kept: Drafts | undefined; keep: (drafts: Drafts) => void }) {
   const [fields] = useState(() => fieldsOf(ask.schema))
-  const [drafts, setDrafts] = useState<Drafts>(() => draftsOf(fields))
+  const drafts = kept ?? draftsOf(fields)
   const [errors, setErrors] = useState(byField<string>)
+  const about = useAskAbout(seat.sessionId, ask)
   const submit = () => {
     const checked = submission(fields, drafts)
     if ("errors" in checked) setErrors(checked.errors)
@@ -69,6 +71,7 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
       <Buttons>
         {!ask.replaced && <SheetButton label={SUBMIT} tone="primary" onPress={submit} />}
         <SheetButton label={SKIP} onPress={() => answer(ask.requestId, { action: "decline" })} />
+        {about !== null && <SheetButton testID="ask-about" icon={icons.question} label={ASK_ABOUT} onPress={about} />}
         <SheetButton label={DISMISS} onPress={() => answer(ask.requestId, { action: "cancel" })} />
       </Buttons>
     }>
@@ -81,7 +84,7 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
             {fieldLabel(field)}
             {field.required && REQUIRED_MARK}
           </Text>
-          <Control field={field} draft={drafts[field.name] ?? field.initial} onChange={(draft) => setDrafts((current) => withDraft(current, field.name, draft))} />
+          <Control field={field} draft={drafts[field.name] ?? field.initial} onChange={(draft) => keep(withDraft(drafts, field.name, draft))} />
           {field.description && <Text className="text-xs text-muted-foreground">{field.description}</Text>}
           <ErrorText text={errors[field.name]} />
         </View>

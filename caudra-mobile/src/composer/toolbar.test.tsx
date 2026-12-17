@@ -2,6 +2,8 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { router } from "expo-router"
+import { BTW_FEATURE } from "@/acp/btw"
+import { SIDE_QUESTION } from "@/btw/words"
 
 import {
   AUTOPILOT_FEATURE,
@@ -97,6 +99,14 @@ async function renderToolbar(store: AppStore, session: ChatSession, ready = true
 function answering(outcome: OptionOutcome) {
   return jest.fn<AppState["setOption"]>(async () => outcome)
 }
+
+test("side questions open directly from the toolbar without sending a prompt", async () => {
+  const { store, session } = setup({ features: [BTW_FEATURE] })
+  await renderToolbar(store, session)
+  await fireEvent.press(screen.getByLabelText(SIDE_QUESTION))
+  expect(store.getState().btwOpen).toBe(session.id)
+  expect(store.getState().btwThreads[session.id]).toBeUndefined()
+})
 
 test("a session that offers nothing shows no chips", async () => {
   const { store, session } = setup({ options: [] })

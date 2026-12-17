@@ -5,6 +5,9 @@ import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg"
 import { useResolveClassNames } from "uniwind"
 
 import { AUTOPILOT_FEATURE, GOAL_FEATURE, GOAL_STATE_FEATURE, NO_GOAL_STATE, type QUEUED_MODES } from "@/acp/controls"
+import { BTW_FEATURE } from "@/acp/btw"
+import { btwRunning } from "@/btw/reducer"
+import { ANSWERING, SIDE_QUESTION } from "@/btw/words"
 import { panelTitle, progressText, todosOf } from "@/chat/todos/model"
 import type { ChatSession } from "@/chat/types"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
@@ -57,6 +60,8 @@ function EdgeFade({ side }: { side: "start" | "end" }) {
 
 export function ComposerToolbar({ session, ready, settings }: { session: ChatSession; ready: boolean; settings: boolean }) {
   const features = useApp((state) => sessionFeatures(state, session.id))
+  const side = useApp(state => state.btwThreads[session.id])
+  const openSide = useApp(state => state.setBtwOpen)
   const goalState = useApp((state) => controlsOf(state, session.id).goalState)
   const autopilotEvent = useApp((state) => controlsOf(state, session.id).runtime.autopilot)
   const catalog = useApp((state) => modelsOf(state, sessionOn(session.node, session.id)))
@@ -141,6 +146,8 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
           {scrolled > EDGE_SLACK_DP && <EdgeFade side="start" />}
           {width > 0 && scrolled + width < contentWidth - EDGE_SLACK_DP && <EdgeFade side="end" />}
         </View>
+        {has(BTW_FEATURE) && <IconButton testID="side-question" icon={icons.question} label={side && btwRunning(side) ? `${SIDE_QUESTION}: ${ANSWERING}` : SIDE_QUESTION}
+          disabled={!ready && !side} onPress={() => openSide(session.id)} />}
         <View className="max-w-[44%]"><UsageChip sessionId={session.id} /></View>
       </View>
       {waiting && <Text testID="mode-pending" className="px-1 text-xs text-muted-foreground">{pendingModeText(waiting)}</Text>}

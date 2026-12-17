@@ -206,24 +206,31 @@ A prompt's sheet lists only the actions the session supports:
 
 ### Finished plans
 
-When a turn in `Plan` ends with a plan, a `Plan complete` card above the message box offers three choices.
+When a turn in `Plan` ends with a plan, a `Plan complete` card appears above the message box. Tap the title to hide or show the choices.
 
 | Choice | What it does |
 | --- | --- |
 | `Implement plan` | Switches the session to `Build` and runs the plan |
 | `Clear context and implement` | Asks first, then starts the plan in a new session |
 | `Refine plan` | Hides the card, so you keep working on the plan in the message box |
+| `Ask about the plan` | Opens a side question and leaves the plan waiting |
 
 ### Side questions
 
 A side question asks about the conversation without adding to it. The main turn continues.
 
-- Send `/btw` and a question.
+- Tap `Side question` beside usage, or send `/btw` and a question.
 - For a summary, tap `Catch me up` in `Controls`, or send `/catchup` with an optional topic.
 - The `Side question` sheet shows the thread as one chat. Each question is a prompt, followed by its answer and the read-only tools it runs. Its title and follow-up box stay in view as you scroll.
 - `Stop` ends a running answer. `New thread` starts again without the earlier questions. `Forget` also closes the sheet.
 
-The [web UI's side questions](/docs/serve/chat/) work the same way.
+On servers that support [side question summaries](/docs/serve/chat/#summaries-from-side-questions), the next step depends on where you opened the thread:
+
+| Opened from | How to use the answer |
+| --- | --- |
+| Chat | Choose `Summarize for chat`, then `Use in chat` to add the summary to your draft. |
+| `Ask about this` on a question | Choose `Suggest an answer`, then `Apply to form`. Check or edit the answers before submitting. |
+| `Ask about the plan` | Choose `Refine plan`, then `Use` to add revision instructions to your draft. The plan stays in Plan mode. |
 
 ### Chat controls
 
