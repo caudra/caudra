@@ -10,7 +10,7 @@ import { backToLatest, revealEarlier, shoot } from "./timeline"
 import { startSession } from "./actions"
 import { AT_END_PX } from "../client/src/chat/follow"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../client/src/chat/reasoning-summary"
-import { COMMAND_FORMAT_KEY } from "../src/chat/command-format-setting"
+import { CODE_FORMAT_KEY } from "../src/chat/code-format-setting"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
@@ -227,7 +227,7 @@ test("a shell command shows laid out until the reader turns that off, for every 
   await expect(first.locator("code")).toHaveText(LAID_OUT_COMMAND, { useInnerText: true })
   await first.getByTestId("code-block-format").click()
   await expect(first.locator("code")).toHaveText(CHAINED_COMMAND, { useInnerText: true })
-  expect(await page.evaluate((key) => localStorage.getItem(key), COMMAND_FORMAT_KEY)).toBe("off")
+  expect(await page.evaluate((key) => localStorage.getItem(key), CODE_FORMAT_KEY)).toBe("off")
 
   const second = await commandOf(`${LAID_OUT_PREFIX}-2`)
   await expect(second.locator("code")).toHaveText(CHAINED_COMMAND, { useInnerText: true })

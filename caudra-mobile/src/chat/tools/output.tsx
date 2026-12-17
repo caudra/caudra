@@ -14,7 +14,7 @@ import { mediaKey, outputMedia } from "@/media/model"
 import { CallDecisions, DecisionChips } from "~/chat/decisions"
 import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { RowActions } from "~/chat/row-sheet"
-import { CommandBlock } from "~/chat/tools/command"
+import { CommandBlock, SnippetBlock } from "~/chat/tools/command"
 import { useFoldKey } from "~/chat/services"
 import { DecisionAnswerBody } from "~/chat/tools/decision-answer"
 import { Delegated } from "~/chat/tools/delegated"
@@ -118,6 +118,8 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
                 {call.source &&
                   (isShellLanguage(call.source.language) ? (
                     <CommandBlock command={call.source.code} drafting={call.execution === "drafting"} />
+                  ) : call.source.language === SNIPPET_LANGUAGE ? (
+                    <SnippetBlock source={call.source.code} />
                   ) : (
                     <CodeBlock text={call.source.code} language={call.source.language} />
                   ))}
@@ -177,7 +179,7 @@ function CodeBody({ value, depth, runner, input }: BodyProps<OutputOf<"Code">>) 
   const ending = snippetEnding(value.outcome)
   return (
     <>
-      {source !== "" && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
+      {source !== "" && <SnippetBlock source={source} />}
       {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={runner?.id ?? ""} />}
       {value.stdout && (
         <>

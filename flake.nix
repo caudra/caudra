@@ -144,6 +144,8 @@
           "sha256-PjuAUIedfnuk9I3rYzWjbqhdirzmyJBQWnbmbJKhVm4=";
         "git+https://github.com/hyperium/h3?rev=43745ad87e95b0c035ac9c547aad467303213425#43745ad87e95b0c035ac9c547aad467303213425" =
           "sha256-Dmz2HcEkIdypr3HVG4SlSwTu+e00psQVB9SUoCsXZ7Q=";
+        "git+https://github.com/oxc-project/oxc?rev=63228730a6f9ce14b871cd6cc2c70e90c5aa0c56#63228730a6f9ce14b871cd6cc2c70e90c5aa0c56" =
+          "sha256-t/eaEqp9fPfPw85nKCN4VB11rokVZ3AWA7F4fkrrEoI=";
       };
 
       missingGitDepHashes = builtins.filter (s: !(builtins.hasAttr s gitDepHashes)) gitDepSources;

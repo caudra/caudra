@@ -19,7 +19,7 @@ import { COMMAND_LANGUAGE, PLAIN } from "@/chat/tools/output"
 import { useWordWrap } from "#web/workbench/word-wrap-setting"
 
 export const WRAP_LINES = "Wrap lines"
-export const FORMAT_COMMAND = "Format command"
+export const FORMAT_CODE = "Format code"
 export const COPY_CODE = "Copy code"
 /** Languages that need no name over their code, and shorter names for some. */
 const UNNAMED = new Set([PLAIN, "plaintext", "txt"])
@@ -129,7 +129,7 @@ export const CodeBlock = memo(function CodeBlock({
       <div className="flex items-center justify-end gap-1 px-1 pointer-fine:absolute pointer-fine:top-1 pointer-fine:right-1 pointer-fine:z-10 pointer-fine:px-0" {...{ [COPY_SKIP]: true }}>
         {name && <span className="mr-auto rounded-sm bg-muted/80 px-1.5 py-0.5 font-mono text-[0.625rem] leading-none text-muted-foreground pointer-fine:mr-0" data-testid="code-language">{name}</span>}
         {format && (
-          <Button variant="ghost" size="icon-sm" className={cn(ON_HOVER, OVER_CODE)} aria-label={FORMAT_COMMAND} title={FORMAT_COMMAND} aria-pressed={format.on} data-testid="code-block-format" onClick={() => format.set(!format.on)}>
+          <Button variant="ghost" size="icon-sm" className={cn(ON_HOVER, OVER_CODE)} aria-label={FORMAT_CODE} title={FORMAT_CODE} aria-pressed={format.on} data-testid="code-block-format" onClick={() => format.set(!format.on)}>
             <IndentIncreaseIcon aria-hidden />
           </Button>
         )}

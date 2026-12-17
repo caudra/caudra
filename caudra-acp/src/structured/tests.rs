@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
 use caudra_agent::card::{CardPolicy, Tense};
+use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::CodeProgressEvent;
 use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
     ScreeningVerdict,
 };
 use caudra_agent::notice::NoticeLogs;
-use caudra_agent::tools::{ToolEffect, ToolRegistry};
-use caudra_agent::types::AutopilotEvent;
+use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolRegistry};
+use caudra_agent::types::{AutopilotEvent, ToolInput};
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
     ImageSource, QueueItemId, StoredSession, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -39,6 +40,7 @@ use super::{
     preview, stored_output,
 };
 use crate::asks::ClientProfile;
+use crate::laid_out::LAID_OUT;
 use crate::notices::NOTICE_EVENT;
 use crate::outbound::{ConnectionId, Frame, Frames, Outbound};
 use crate::test_support::{FIXTURE_MESSAGE_ID, Wire, transports};
@@ -68,6 +70,8 @@ const SETTLED_TOKENS: u32 = 340;
 const STORED_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const EARLIER_HASH: &str = "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7";
 const SNIPPET: &str = "6 * 7";
+const CRAMMED_SNIPPET: &str = "const n = await count({ open: true }); return n";
+const LAID_OUT_SNIPPET: &str = "const n = await count({ open: true });\nreturn n;";
 const PROGRESS_ROW: &str = "line downloading 40%";
 const LINE_START: &str = "line ";
 const LONG_ROWS_PER_PAGE: usize = 8;
@@ -1141,6 +1145,91 @@ fn observed(events: &[AgentEvent]) -> Value {
 #[test_case(vec![start(), done()], Some(Value::Null); "finished")]
 fn a_call_says_what_it_waits_on(events: Vec<AgentEvent>, stage: Option<Value>) {
     assert_eq!(observed(&events).get(super::STAGE), stage.as_ref());
+}
+
+fn crammed_output() -> ToolOutput {
+    serde_json::from_value(
+        json!({ "Code": { "code": CRAMMED_SNIPPET, "outcome": { "status": "completed" } } }),
+    )
+    .unwrap()
+}
+
+fn snippet_start() -> AgentEvent {
+    let AgentEvent::ToolStart(mut started) = start() else {
+        unreachable!()
+    };
+    started.input = Some(ToolInput::Code {
+        language: CODE_LANGUAGE.into(),
+        code: CRAMMED_SNIPPET.into(),
+    });
+    AgentEvent::ToolStart(started)
+}
+
+fn snippet_done() -> AgentEvent {
+    let mut done = ToolDoneEvent::error(CALL.into(), String::new());
+    done.output = crammed_output();
+    AgentEvent::ToolDone(Box::new(done))
+}
+
+#[test_case(vec![snippet_start()], true; "started")]
+#[test_case(vec![snippet_start(), fragment(true)], false; "written")]
+#[test_case(vec![snippet_start(), snippet_done()], true; "finished")]
+fn a_snippet_is_sent_laid_out_once_it_runs(events: Vec<AgentEvent>, sent: bool) {
+    let shown = sent.then(|| json!({ CRAMMED_SNIPPET: LAID_OUT_SNIPPET }));
+    assert_eq!(observed(&events).get(LAID_OUT), shown.as_ref());
+}
+
+#[test]
+fn a_replayed_snippet_is_sent_laid_out() {
+    let temp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(temp.path().into());
+    let mut session = StoredSession::new(MODEL, CWD);
+    session.insert_tool_output(CALL.into(), crammed_output());
+    let history = History::new(vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: CALL.into(),
+                name: CODE_TOOL_NAME.into(),
+                input: json!({ "code": CRAMMED_SNIPPET }),
+                thought_signature: None,
+            }],
+            ..Default::default()
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: BODY.into(),
+                is_error: false,
+                output_ref: None,
+            }],
+            ..Default::default()
+        },
+    ]);
+    let updates = restore::replay(
+        &ToolRegistry::new(),
+        &history,
+        Path::new(CWD),
+        &storage,
+        &restore::Kept {
+            outputs: session.tool_outputs(),
+            records: session.tool_records(),
+            turn_totals: session.turn_totals(),
+            decisions: &[],
+            notices: &NoticeLogs::default(),
+            spans: &[],
+            archived: 0,
+        },
+        translate::Media::Inline,
+    );
+    let shown = json!({ CRAMMED_SNIPPET: LAID_OUT_SNIPPET });
+    assert!(updates.iter().any(|update| {
+        serde_json::to_value(update)
+            .unwrap()
+            .pointer(&format!("/_meta/caudra/{LAID_OUT}"))
+            == Some(&shown)
+    }));
 }
 
 #[test_case(vec![pending()], WRITING_COMMAND; "announced")]

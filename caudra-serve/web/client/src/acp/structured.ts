@@ -225,6 +225,7 @@ export const structuredToolSchema = z.looseObject({
   durationMs: count.optional().catch(undefined), resultTokens: count.optional().catch(undefined),
   provenance: provenanceSchema.nullable().optional().catch(undefined), revised: z.literal(true).optional().catch(undefined),
   abandoned: abandonedSchema.nullable().optional().catch(undefined),
+  laidOut: z.record(z.string(), z.string()).optional().catch(undefined),
 })
 export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),

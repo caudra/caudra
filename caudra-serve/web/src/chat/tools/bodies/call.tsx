@@ -4,6 +4,7 @@ import { isOpen, isUnstarted } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
 import { CommandBlock } from "#web/chat/command-block"
 import { DeferredBody } from "#web/chat/deferred-output"
+import { LaidOutSnippets, NO_SNIPPETS } from "@/chat/laid-out"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
 import { LiveOutput, NotApplied, Unstarted } from "#web/chat/tools/bodies/kit"
@@ -39,37 +40,39 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
   const boxes = boxesOutput(call)
   return (
     <CallDecisionContext value={item}>
-      {command && (
-        <Streaming value={drafting}>
-          {entry.drafts === "command" ? <CommandBlock command={command} numbered /> : <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />}
-        </Streaming>
-      )}
-      {box.held ? (
-        <CallOutputBox ref={box.ref} item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
-      ) : (
-        <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && !result && call.content.length === 0}>
-          {shown?.kind === "deferred" ? (
-            <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
-          ) : shown?.kind === "output" ? (
-            <LiveOutput value={proposed && !ended}>
-              <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
-                <Unstarted value={proposed && isUnstarted(call.execution)}>
-                  <Streaming value={drafting}>
-                    <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
-                  </Streaming>
-                </Unstarted>
-              </NotApplied>
-            </LiveOutput>
-          ) : shown?.kind === "script" ? (
-            <Streaming value={drafting}>
-              <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[call.toolName ?? ""] ?? PLAIN} />
-            </Streaming>
-          ) : (
-            call.content.map((content, index) => <ToolContent key={index} content={content} />)
-          )}
-          {result && <JsonTree value={result} opened />}
-        </LiveWindow>
-      )}
+      <LaidOutSnippets value={structured?.laidOut ?? NO_SNIPPETS}>
+        {command && (
+          <Streaming value={drafting}>
+            {entry.drafts === "command" ? <CommandBlock command={command} numbered /> : <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />}
+          </Streaming>
+        )}
+        {box.held ? (
+          <CallOutputBox ref={box.ref} item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
+        ) : (
+          <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && !result && call.content.length === 0}>
+            {shown?.kind === "deferred" ? (
+              <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
+            ) : shown?.kind === "output" ? (
+              <LiveOutput value={proposed && !ended}>
+                <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
+                  <Unstarted value={proposed && isUnstarted(call.execution)}>
+                    <Streaming value={drafting}>
+                      <OutputBody output={shown.output} scope={item.key} input={call.rawInput} />
+                    </Streaming>
+                  </Unstarted>
+                </NotApplied>
+              </LiveOutput>
+            ) : shown?.kind === "script" ? (
+              <Streaming value={drafting}>
+                <CodeBlock text={shown.text} language={SCRIPT_LANGUAGES[call.toolName ?? ""] ?? PLAIN} />
+              </Streaming>
+            ) : (
+              call.content.map((content, index) => <ToolContent key={index} content={content} />)
+            )}
+            {result && <JsonTree value={result} opened />}
+          </LiveWindow>
+        )}
+      </LaidOutSnippets>
     </CallDecisionContext>
   )
 }

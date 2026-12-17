@@ -32,6 +32,7 @@ use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
     memory_card, peer_card, task_card,
 };
+use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::CodeOutput;
 use caudra_agent::tools::native::html_render;
 use caudra_agent::tools::timeout_annotation;
@@ -4235,8 +4236,12 @@ fn push_script(
     }
 }
 
-/// `code` laid out for reading, when it is a shell command that reads better so.
+/// `code` laid out for reading, when it is a shell command or a snippet that
+/// reads better so.
 pub(crate) fn laid_out(language: &str, code: &str) -> Option<String> {
+    if language == CODE_LANGUAGE {
+        return caudra_format::format_snippet(code);
+    }
     SHELL_LANGUAGES
         .iter()
         .any(|shell| shell.eq_ignore_ascii_case(language))
@@ -4830,7 +4835,6 @@ mod tests {
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
-    use caudra_agent::code::CODE_LANGUAGE;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -4902,6 +4906,27 @@ mod tests {
         diffs.request(LANDING_CARD, &requests);
         diffs.finish_next();
         diffs.landed();
+    }
+
+    const CRAMMED_SNIPPET: &str = "const n = await count({ open: true }); return n";
+    const LAID_OUT_SNIPPET: [&str; 2] = ["const n = await count({ open: true });", "return n;"];
+
+    #[test]
+    fn a_snippet_is_laid_out_and_copied_as_written() {
+        let input = ToolInput::Code {
+            language: CODE_LANGUAGE.into(),
+            code: CRAMMED_SNIPPET.into(),
+        };
+        let content = render_tool_content(Some(&input), None, false, RenderLimits::default());
+        let rows: Vec<_> = content.lines.iter().map(line_text).collect();
+        assert!(
+            rows.iter()
+                .zip(LAID_OUT_SNIPPET)
+                .all(|(row, line)| row.ends_with(line)),
+            "{rows:?}"
+        );
+        assert_eq!(rows.len(), LAID_OUT_SNIPPET.len(), "{rows:?}");
+        assert_eq!(content.source.unwrap().text, CRAMMED_SNIPPET);
     }
 
     fn assert_rhai_code_content(input: Option<&ToolInput>, output: Option<&ToolOutput>) {

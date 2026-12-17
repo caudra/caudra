@@ -74,6 +74,8 @@ const PRINTED = "Compiling caudra\n"
 const RAW_OUT = "test result: ok"
 const CHAINED_COMMAND = "cd web && bun install && bun run build"
 const LAID_OUT_COMMAND = "cd web &&\n  bun install &&\n  bun run build"
+const SNIPPET = "const n = await count({ open: true }); return n"
+const LAID_OUT_SNIPPET = "const n = await count({ open: true });\nreturn n;"
 const WARNING = "warning: unused import"
 const FILTERED = "1 passed"
 const UPDATE_TEXT = "the whole log so far"
@@ -317,6 +319,15 @@ test("a shell's command shows laid out for reading and copies as written", async
   expect(screen.getByText(LAID_OUT_COMMAND, { normalizer: (text) => text })).toBeOnTheScreen()
   await fireEvent.press(screen.getByRole("button", { name: COPY_CODE }))
   expect(setStringAsync).toHaveBeenCalledWith(CHAINED_COMMAND)
+})
+
+test("a snippet shows as the server laid it out and copies as written", async () => {
+  const output = { Code: { code: SNIPPET, outcome: { status: "completed" } } }
+  await renderAfter([started("code", CARD), update("tool_call_update", { status: "completed", _meta: { caudra: { output, laidOut: { [SNIPPET]: LAID_OUT_SNIPPET } } } })])
+  if (!rowFold().props.accessibilityState?.expanded) await fireEvent.press(rowFold())
+  expect(screen.getByText(LAID_OUT_SNIPPET, { normalizer: (text) => text })).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: COPY_CODE }))
+  expect(setStringAsync).toHaveBeenCalledWith(SNIPPET)
 })
 
 test("a running shell opens on its own to one box of what it prints, never the text its updates carry, and keeps that box once it ends", async () => {

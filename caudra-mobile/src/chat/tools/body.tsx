@@ -3,6 +3,7 @@ import { useMemo } from "react"
 import { Text, View } from "react-native"
 
 import { isOpen } from "@/chat/calls"
+import { LaidOutSnippets, NO_SNIPPETS } from "@/chat/laid-out"
 import { NO_OUTPUT_YET } from "@/chat/output-box"
 import { Streaming } from "@/chat/streaming"
 import { shownCommand } from "@/chat/tools/model"
@@ -93,26 +94,28 @@ export function ToolBody({ item, box, qualifier }: { item: ToolItem; box: Output
   const raw = shown === null && sent.length === 0 && ended && call.rawOutput != null && call.rawOutput !== ""
   return (
     <BodyFold value={item.id}>
-      <View className="ml-5 gap-1">
-        {command !== null &&
-          (toolEntry(structured?.card?.family, toolName).drafts === "command" ? (
-            <CommandBlock command={command} drafting={call.execution === "drafting"} />
+      <LaidOutSnippets value={structured?.laidOut ?? NO_SNIPPETS}>
+        <View className="ml-5 gap-1">
+          {command !== null &&
+            (toolEntry(structured?.card?.family, toolName).drafts === "command" ? (
+              <CommandBlock command={command} drafting={call.execution === "drafting"} />
+            ) : (
+              <CodeBlock text={command} language={COMMAND_LANGUAGE} />
+            ))}
+          {box.held ? (
+            <CallOutputBox item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
           ) : (
-            <CodeBlock text={command} language={COMMAND_LANGUAGE} />
-          ))}
-        {box.held ? (
-          <CallOutputBox item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
-        ) : (
-          <>
-            <CallDecisions value={item.decisions}>
-              {shown !== null && <ShownBody shown={shown} item={item} runner={runner} />}
-              {sent.map((content, index) => <ContentPart key={index} content={content} />)}
-              {raw && <FallbackBody value={call.rawOutput} />}
-            </CallDecisions>
-            <Printed id={item.key} empty={shown === null && sent.length === 0 && !raw} />
-          </>
-        )}
-      </View>
+            <>
+              <CallDecisions value={item.decisions}>
+                {shown !== null && <ShownBody shown={shown} item={item} runner={runner} />}
+                {sent.map((content, index) => <ContentPart key={index} content={content} />)}
+                {raw && <FallbackBody value={call.rawOutput} />}
+              </CallDecisions>
+              <Printed id={item.key} empty={shown === null && sent.length === 0 && !raw} />
+            </>
+          )}
+        </View>
+      </LaidOutSnippets>
     </BodyFold>
   )
 }
