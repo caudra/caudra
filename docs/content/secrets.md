@@ -3,86 +3,113 @@ title: "Secrets"
 description: "Give shell commands an API token or password without pasting it into chat, and manage what each session keeps."
 ---
 
-When a command needs a credential, such as `wrangler` needing a Cloudflare token, the agent asks for it on a private card. You type or paste the value there. It never enters the chat, and the session's shell commands receive it as an environment variable.
+When a command needs a credential, such as a Cloudflare token for `wrangler`, the agent asks on a private card. Type or paste the value there to give shell commands an environment variable without putting the secret in chat.
 
-## The card
+## Answer a secret card {#the-card}
 
-The agent calls the `request_secret` tool with a variable name, such as `CLOUDFLARE_API_TOKEN`, a title, and a line that says what the secret is for and where to get it. The card shows these above a masked field. The value never appears on screen, and copying the card or selecting it with the mouse leaves the value out.
+The `request_secret` card shows a title, the variable name, why the agent needs the secret, and where to get it.
 
-| Choice | Effect |
-|---|---|
-| `Save` (`Enter`) | This session's shell commands receive the value |
-| `Remember for all sessions` | Every session's shell commands receive it, until you delete it |
-| `Decline` (`F3`) | Caudra tells the agent you declined and saves nothing |
+| Choice | Result |
+| --- | --- |
+| `Save` (`Enter`) | Shell commands in this session receive the value. |
+| `Remember for all sessions` | Shell commands in every local session receive it until you delete it or change its scope. |
+| `Decline` (`F3`) | Caudra tells the agent you declined and saves nothing. |
 
-If the name already holds a secret, the card says that saving replaces it. The model reads only the variable's name and whether you saved it.
-
-The name must be a valid variable name. Before showing a card, Caudra refuses names that control how Bash starts, such as `BASH_ENV`, and names that shell commands already get from Caudra, such as `PATH` and `HOME`.
+- The field masks the value. Copying the card or selecting it with the mouse omits the value.
+- If the name already holds a secret, the card says `Saving replaces the value $NAME holds now.`
+- The model sees only the name and the outcome, including whether Caudra remembered the secret.
+- Before showing a card, Caudra rejects invalid variable names, Bash startup variables such as `BASH_ENV`, and variables Caudra already supplies, such as `PATH` and `HOME`.
 
 ## How commands receive a secret
 
-Every shell command that the session or one of its subagents runs on this machine gets the secret as `$NAME`. Commands that [pstack's scripts](/docs/code/#pstack-scripts) run also receive it. The agent writes `$CLOUDFLARE_API_TOKEN` in the command, and Bash expands it. A session secret takes precedence over an `[agent.shell_env]` value with the same name.
+Every local shell command in the session receives the secret as `$NAME`, including commands from subagents and [pstack scripts](/docs/code/#pstack-scripts).
 
-When a command prints the value, Caudra replaces it with `${NAME}` before it shows the output, saves it, or sends it to the model. This applies to the final output, to live output while the command runs, and to the output of a cancelled command.
-
-The `execution_environment` tool lists `NAME (session secret)` among the forwarded variables, so the agent can tell which secrets are set after you resume or edit them.
+- The agent writes `$CLOUDFLARE_API_TOKEN` in the command. Bash expands it. A session secret overrides an `[agent.shell_env]` value of the same name.
+- Caudra replaces the exact value with `${NAME}` before displaying, saving, or sending output to the model. This covers live and final output, even after cancellation.
+- `execution_environment` lists `NAME (session secret)` among forwarded variables so the agent can check after a resume or edit.
 
 ## Session and remembered secrets
 
-A session secret lasts 24 hours from when it was last saved. Each press of `r` in `/secrets` adds another 24 hours. It survives quitting and resuming. When it expires, shell commands stop receiving it, and `/env` marks it `expired`. Caudra keeps it in an owner-only file under `sessions/<id>/secrets/` in the [state directory](/docs/configuration/#directory-layout), and deleting the session deletes it.
+A session secret survives a restart and expires 24 hours after the last save unless you extend it in [`/secrets`](#manage-secrets).
 
-A remembered secret is an owner-only file, `secrets/<NAME>` in the state directory. Caudra adds an `[agent.shell_env] set` entry to the global `caudra.toml` that reads it:
+```mermaid
+stateDiagram-v2
+  state "This session" as session
+  state "All sessions" as remembered
+  state "Expired" as expired
+  session --> remembered : move to all sessions
+  remembered --> session : move to this session
+  session --> expired : time runs out
+  expired --> session : save a new value
+```
+
+| Scope | File in the [state directory](/docs/configuration/#directory-layout) | What changes |
+| --- | --- | --- |
+| `session` | `sessions/<id>/secrets/` | At expiry, commands stop receiving the value and `/env` shows `expired`. Deleting the session deletes its secrets. |
+| `remembered` | `secrets/<NAME>` | Caudra adds an `[agent.shell_env] set` entry that reads the file to the global `caudra.toml`. Every local session receives it from the next command, as it does any [forwarded variable](/docs/cli/#forwarding-more-variables). |
 
 ```toml
 [agent.shell_env]
 set = { CLOUDFLARE_API_TOKEN = "{file:/home/me/.local/state/caudra/secrets/CLOUDFLARE_API_TOKEN}" }
 ```
 
-Every local session receives it from the next shell command, as it does any [forwarded variable](/docs/cli/#forwarding-more-variables). If `set` already holds a different value for that name, Caudra saves the secret for this session only and tells the agent why. You can then move it in `/secrets`, which asks before it replaces the entry.
+If `set` already holds a different value, Caudra saves the secret for this session only and tells the agent why. To replace the entry, move the secret in `/secrets` and confirm.
 
 ## Manage secrets
 
-`/secrets` opens [`/env`](/docs/cli/#forwarding-more-variables) at its Secrets section. Each row shows a name, a `session` or `remembered` badge, and how long a session secret has left. Values are always masked, and `v` cannot reveal them.
+`/secrets` opens the `Secrets` section of [`/env`](/docs/cli/#forwarding-more-variables). Each row shows the name, a `session` or `remembered` badge, and any time left. Even `v` leaves the value masked.
 
 | Key | Action |
-|---|---|
-| `s` | Save a new secret, for this session |
-| `e` | Replace the selected secret. The field starts empty, because Caudra never shows the old value |
-| `r` | Add 24 hours to the selected session secret. An expired one needs a new value from `e` |
-| `m` | Move the selected secret between this session and all sessions |
-| `d` | Delete the selected secret, after you confirm |
+| --- | --- |
+| `s` | Save a new secret for this session. |
+| `e` | Replace the selected secret. The field starts empty. |
+| `r` | Add 24 hours to the selected session secret. For an expired secret, use `e` instead. |
+| `m` | Move the secret between this session and all sessions. |
+| `d` | Delete the secret after confirmation. For a remembered secret, Caudra removes both the `set` entry and the file. |
 
-A replaced or moved secret applies from the next shell command. When you replace a remembered secret, every session in this Caudra process reads the new file at once. Another running Caudra process reads it the next time it loads its config. Deleting a remembered secret removes the `set` entry first and then the file, so the config never points at a missing file.
+Moves and replacements apply to the next shell command. When you replace a remembered secret, all sessions in this Caudra process see the new value immediately. Other running processes pick it up when they reload their config.
 
-With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's **Env & secrets** tab in the web UI lists its remembered secrets and the secrets of every session on it, with each one's session and time left. The tab replaces, renews, moves, and deletes them, and **Add secret** saves a new one for all sessions. A value goes to the machine and never comes back to the browser.
+With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab lists remembered secrets and all session secrets with their sessions and time left. You can replace, renew, move, or delete them. `Add secret` saves a new secret for all sessions. The machine never sends the value back to the browser.
 
 ## Secrets from the hub
 
-A hub that [manages](/docs/serve/nodes/#manage-a-node) other machines can lend them variables and secrets. The hub keeps them as entries, each with a label, a variable name, a kind, and a value or a reference. Several entries may share a name, such as `prod` and `staging` for `AWS_PROFILE`, and each one has its own list of nodes. A node holds at most one entry per name, so giving it another entry of that name switches it. [Hub env and secrets](/docs/serve/hub/#hub-env-and-secrets) says how to manage them.
+A [hub](/docs/serve/hub/#hub-env-and-secrets) can lend variables and secrets to [managed nodes](/docs/serve/nodes/#manage-a-node).
 
-- The hub's own `[agent.shell_env] set` entries and remembered secrets are entries too, labelled with their name. A `pass` pattern is never lent.
-- The hub reads an entry's references, not the node. `{env:NAME}` lends the value `NAME` has in the environment of the hub's `caudra serve`.
-- The node's own value wins. Its `pass`, `set`, and secrets all take precedence over a lent value of the same name, and its **Env & secrets** tab marks the lent entry as overridden.
-- The node holds a lent value in memory only, never in a file. It drops the value when the link ends, when you take the entry back, or when the hub deletes it. A command already running keeps the value it started with.
-- Shell output hides a lent value as `${NAME}` when its kind is secret, or when it comes from a reference, which the hub reads again each time it lends it. A literal variable shows as written. A value that mixes literal text with a reference counts as a secret.
-- Lent values reach shell commands and the commands [pstack's scripts](/docs/code/#pstack-scripts) run. A node's `{env:NAME}` references in its MCP or provider config never see them.
-- `execution_environment` lists `NAME (lent by hub: <label>)`, or marks the entry unavailable while the link is down.
+- Each entry has a label, variable name, kind, value or reference, and list of nodes. For example, `prod` and `staging` can both supply `AWS_PROFILE`. Assigning a second entry of that name to a node replaces the first.
+- The hub also offers its `[agent.shell_env] set` entries and remembered secrets under their variable names. It never lends `pass` patterns.
+- The hub reads references each time it lends a value. `{env:NAME}` uses the environment of the hub's `caudra serve`.
+- Lent values reach shell commands and [pstack scripts](/docs/code/#pstack-scripts). The node's MCP and provider configs cannot read them through `{env:NAME}`.
+- Shell output shows literal variables as written. Secrets and values containing any reference appear as `${NAME}`.
 
-In the node's `/env`, **Lent by hub** lists each entry with its label and status: `active`, `overridden`, `unavailable`, or `refused` with the reason. These rows are read-only. On the hub, `/env` marks a `set` entry or remembered secret **lend only** when the hub's own shell commands use another entry of that name, or none. Every Caudra process on the hub's machine follows the hub's choice, whether or not it runs `caudra serve`.
+The node's `/env` lists labels and read-only statuses under `Lent by hub`.
+
+| Status | Meaning |
+| --- | --- |
+| `active` | Commands receive the value. `execution_environment` lists `NAME (lent by hub: <label>)`. |
+| `overridden` | The node's `pass`, `set`, or secret wins. `Env & secrets` also marks the override. |
+| `unavailable` | The link is down. `execution_environment` also reports this. |
+| `refused` | The row gives the reason. |
+
+The node never saves lent values to disk. It drops them on disconnect, withdrawal, or deletion at the hub. Running commands keep their original values.
+
+On the hub, `/env` marks a `set` entry or remembered secret `lend only` if local commands use another entry of that name or none. The choice applies to every Caudra process on the hub machine, even without `caudra serve`.
 
 ## Where secrets work
 
-Secrets reach only shell commands that run on this machine.
+Secrets reach only shell commands that run on the session's machine. Each interface handles a secret request as follows.
 
-- [Headless runs](/docs/headless/), such as `caudra -p`, have no card to show, so Caudra refuses the request.
-- Over [ACP](/docs/acp/#permissions-and-questions), a client that supports form elicitation gets a form with the value field marked `caudra/masked` in its `_meta`, and a choice between this session and all sessions. A client that reads the mark masks the field. A client without form elicitation gets a refusal. ACP has no `/secrets`.
-- In the [web UI](/docs/serve/chat/), the card offers the same choices. For a session on a node the hub manages, it adds **Keep it on the hub**, which saves the value as a secret entry on the hub and lends it to that node, as [Hub env and secrets](/docs/serve/hub/#hub-env-and-secrets) describes.
-- [Autopilot](/docs/permissions/#autopilot) never answers the card for you.
+| Interface | What happens |
+| --- | --- |
+| [Headless runs](/docs/headless/) such as `caudra -p` | Caudra refuses the request because it cannot show a card. |
+| [ACP](/docs/acp/#permissions-and-questions) | Clients with form elicitation offer this session or all sessions. Caudra marks the value field `caudra/masked` in its `_meta`, and only clients that read the mark mask the field. Without forms, Caudra refuses the request. ACP has no `/secrets`. |
+| [Web UI](/docs/serve/chat/) | The [card choices](#the-card) also apply here. On a managed node, `Keep it on the hub` saves a [hub secret](/docs/serve/hub/#hub-env-and-secrets) and lends it to that node. |
+| [Autopilot](/docs/permissions/#autopilot) | Autopilot never answers a secret card for you. |
 
-## What this protects
+## What secret masking protects {#what-this-protects}
 
-The value stays out of the chat, the transcript, tool results, saved tool outputs, the session database, logs, telemetry, and every request to the model provider.
+Caudra keeps the value out of chat, transcripts, tool results, saved outputs, the session database, logs, telemetry, and requests to the model provider.
 
-It does not hide the secret from the agent itself. An agent that can run commands can print the value in a form Caudra does not recognise, write it to a file, or send it over the network. Redaction only catches the exact value, so a command that encodes, splits, or transforms it shows the result as is. Approve commands that use a secret with the same care as any other, and use a token with the narrowest scope that does the job.
+- Only you can read the secret files on disk. They are unencrypted.
+- Masking does not hide the secret from the agent. The agent can still run commands that write the secret to a file or send it over the network. Output that encodes, splits, or otherwise changes the value bypasses masking.
 
-The files on disk are readable only by you and are not encrypted.
+Review commands that use a secret as carefully as any other command. Use the narrowest token scope that covers the task.
