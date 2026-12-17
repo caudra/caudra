@@ -31,12 +31,14 @@ import {
 import { CodeBlock } from "#web/chat/code-block"
 import { BoundedText } from "#web/chat/show-more"
 import { Caption } from "#web/chat/tools/bodies/kit"
+import type { JsonTreeProps } from "#web/chat/tools/bodies/json-tree"
 import { PAGE_ENTRIES } from "@/chat/tools/output"
 import { Button } from "#web/components/ui/button"
 import { copy } from "#web/lib/clipboard"
 import "#web/chat/tools/bodies/json-viewer.css"
 
 const INDENT_CH = 2
+const PREVIEW_ENTRIES = 6
 /** The JSON Pointer of the root, which holds the tab stop until the reader moves it. */
 const ROOT_ID = ""
 const TREE_ITEM = '[role="treeitem"]'
@@ -199,16 +201,20 @@ function Raw({ value, source }: { value: unknown; source?: string }) {
  * shared by all its open branches, a search that opens the way to each hit,
  * and its text on request. `source` is the text the value arrived as. An
  * `opened` tree starts with every branch open, however large the value. */
-export default function JsonViewer({ value, source, opened = false }: { value: unknown; source?: string; opened?: boolean }) {
+export default function JsonViewer({ value, source, opened = false, mode }: JsonTreeProps) {
   const tree = useRef<HTMLDivElement>(null)
-  const [raw, setRaw] = useState(false)
-  const [browse, setBrowse] = useState(() => folds(opened ? Infinity : isLarge(value) ? 0 : OPEN_LEVELS))
+  const tools = mode !== "preview"
+  const [showRaw, setRaw] = useState(false)
+  const raw = tools && showRaw
+  const [browse, setBrowse] = useState(() => folds(mode ? 1 : opened ? Infinity : isLarge(value) ? 0 : OPEN_LEVELS))
   const [searchFolds, setSearchFolds] = useState<SearchFolds>()
   const [pages, setPages] = useState<ReadonlyMap<string, number>>(() => new Map())
-  const [pageSize, setPageSize] = useState(PAGE_ENTRIES)
+  const initialPage = mode ? PREVIEW_ENTRIES : PAGE_ENTRIES
+  const [pageSize, setPageSize] = useState(initialPage)
   const [budget, setBudget] = useState(ROW_BUDGET)
   const [active, select] = useState(ROOT_ID)
-  const [query, setQuery] = useState("")
+  const [term, setQuery] = useState("")
+  const query = tools ? term : ""
   const [hitIndex, setHitIndex] = useState(0)
   const { paths, partial } = useMemo(() => search(value, query), [value, query])
   const current = paths.length > 0 ? hitIndex % paths.length : 0
@@ -241,7 +247,7 @@ export default function JsonViewer({ value, source, opened = false }: { value: u
   const foldAll = (open: boolean) => {
     setQuery("")
     setBrowse(folds(open ? Infinity : 0))
-    setPageSize(open ? Infinity : PAGE_ENTRIES)
+    setPageSize(open ? Infinity : initialPage)
     setPages(new Map())
     setBudget(ROW_BUDGET)
     select(ROOT_ID)
@@ -298,7 +304,7 @@ export default function JsonViewer({ value, source, opened = false }: { value: u
   const actions: RowActions = { select, toggle: changeFold, keyDown }
   return (
     <div className="json-tree" data-testid="json-tree">
-      <div className="json-toolbar" role="group" aria-label="JSON controls">
+      {tools && <div className="json-toolbar" role="group" aria-label="JSON controls">
         {!raw && (
           <>
             <Button type="button" variant="ghost" size="xs" onClick={() => foldAll(true)}>
@@ -339,7 +345,7 @@ export default function JsonViewer({ value, source, opened = false }: { value: u
             </Button>
           </>
         )}
-      </div>
+      </div>}
       {raw ? (
         <Raw value={value} source={source} />
       ) : (
