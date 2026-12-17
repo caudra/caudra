@@ -14,6 +14,7 @@ use caudra_storage::speed_samples::{
     EndpointKind, SAMPLE_UNSTREAMED, SampleOutcome, SpeedEndpoint, SpeedSample,
 };
 use futures_lite::future;
+use jiff::Timestamp;
 use smol::Task;
 use url::{Origin, Url};
 
@@ -65,23 +66,25 @@ impl DecisionSpend {
     }
 }
 
-/// What a call's replies billed, each timed into `speed` as it arrives.
+/// What a call's replies billed and when each arrived, each timed into
+/// `speed` as it arrives.
 struct Collected {
-    billed: Mutex<Vec<Billed>>,
+    billed: Mutex<Vec<(Billed, Timestamp)>>,
     speed: Option<(&'static SpeedModels, SpeedTarget)>,
 }
 
 impl Meter for Collected {
     fn billed(&self, billed: Billed) {
+        let arrived = Timestamp::now();
         if let Some((models, target)) = &self.speed {
             models.record(target.sample(&billed));
         }
-        lock(&self.billed).push(billed);
+        lock(&self.billed).push((billed, arrived));
     }
 }
 
 impl Collected {
-    fn take(&self) -> Vec<Billed> {
+    fn take(&self) -> Vec<(Billed, Timestamp)> {
         mem::take(&mut *lock(&self.billed))
     }
 }
@@ -284,18 +287,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
 
     use std::time::Duration;
 
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
-    use caudra_decision::{Billed, ReplyLatency, Usage};
+    use caudra_decision::{Billed, Meter, ReplyLatency, Usage};
     use caudra_providers::TokenUsage;
     use caudra_storage::speed_samples::{EndpointKind, SAMPLE_UNSTREAMED};
+    use jiff::Timestamp;
     use test_case::test_case;
 
-    use super::{DecisionSpend, LingerSlot, MAX_LINGERING_CALLS, SpeedTarget, Spent};
+    use super::{Collected, DecisionSpend, LingerSlot, MAX_LINGERING_CALLS, SpeedTarget, Spent};
 
     const MODEL: &str = "jev-1.14.0";
     const OTHER_MODEL: &str = "decision-1";
@@ -408,6 +413,35 @@ mod tests {
             (sample.first_content_us, sample.done_us),
             (Some(50_000), 50_000)
         );
+    }
+
+    #[test]
+    fn a_reply_keeps_the_time_it_arrived_until_it_is_booked() {
+        let meter = Collected {
+            billed: Mutex::default(),
+            speed: None,
+        };
+        let before = Timestamp::now();
+        meter.billed(Billed {
+            model: MODEL.into(),
+            usage: Usage {
+                input_tokens: 1,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            latency: ReplyLatency {
+                head: Duration::ZERO,
+                done: Duration::ZERO,
+                in_flight: 1,
+            },
+        });
+        let after = Timestamp::now();
+        thread::sleep(Duration::from_millis(5));
+
+        let taken = meter.take();
+        assert_eq!(taken.len(), 1);
+        assert!((before..=after).contains(&taken[0].1));
     }
 
     #[test]
