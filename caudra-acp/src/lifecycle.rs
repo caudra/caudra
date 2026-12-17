@@ -64,7 +64,7 @@ use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, StartRead, open_for_start, replay, restored, restored_cost, restored_mode,
-    restored_plan, restored_usage, stored_bytes, stored_logs, stored_model, stored_spans,
+    restored_plan, restored_usage, stored_bytes, stored_logs, stored_model, stored_spans, walked,
 };
 use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
@@ -874,8 +874,9 @@ struct Restore {
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
     handed: Option<HandedSession>,
-    /// The transcript a load replays the tail of, none where it replays the whole history.
-    transcript: Option<Transcript>,
+    /// The items of the transcript a load replays the tail of, none where it replays the whole
+    /// history.
+    transcript: Option<Vec<HistoryItem>>,
 }
 
 enum Restoring {
@@ -1058,6 +1059,7 @@ impl Starter<'_> {
                 let (decisions, notices) = stored_logs(&ctx.storage, session.id());
                 let restored = restored(
                     &prepared,
+                    &walked(&prepared),
                     decisions,
                     notices,
                     stored_spans(&ctx.storage, session.id()),
@@ -1283,8 +1285,8 @@ impl Starter<'_> {
             Restoring::Load(mut replayed, _) => {
                 let shown_cwd = restored.cwd.as_deref().unwrap_or(&cwd);
                 let updates = match &transcript {
-                    Some(transcript) => {
-                        let tail = transcript.tail(&Showing {
+                    Some(items) => {
+                        let tail = Transcript::new(items.iter().collect()).tail(&Showing {
                             registry: &runtime.registry,
                             cwd: shown_cwd,
                             storage: &ctx.storage,

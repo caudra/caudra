@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
@@ -24,8 +25,9 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
-    HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, UserOrigin,
-    active_history_items, active_history_refs, resolve_history_head, transcript_history_refs,
+    HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, TranscriptPath,
+    UserOrigin, active_history_items, active_history_refs, resolve_history_head,
+    transcript_history_path, transcript_history_refs,
 };
 #[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
@@ -437,8 +439,8 @@ impl SessionStore {
         lease: Arc<SessionLease>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
-        let opened = OpenedSession::timed(&dir, || {
-            open_stored_session_selective_with_cursor(session_id, &dir, start_rows)
+        let opened = OpenedSession::timed(&dir, |walk| {
+            open_stored_session_selective_with_cursor(session_id, &dir, walking_start_rows(walk))
                 .map(|read| (read, ()))
         });
         match opened {
@@ -470,9 +472,10 @@ impl SessionStore {
             cursor,
             unread,
             unfilled,
+            walked,
         } = opened;
         let session_id = session.id;
-        let store = Self::restored(storage, session, false, lease, database, unread);
+        let store = Self::restored(storage, session, walked, false, lease, database, unread);
         store.writer.adopt_cursor(cursor);
         if unfilled {
             store.writer.backfill(session_id);
@@ -521,9 +524,11 @@ impl SessionStore {
         lease: Arc<SessionLease>,
     ) -> Self {
         let database = open_database(&dir);
+        let walked = walk_history(&session);
         Self::restored(
             dir,
             session,
+            walked,
             created,
             lease,
             database,
@@ -531,12 +536,13 @@ impl SessionStore {
         )
     }
 
-    /// `unread` is what reading `session` from the record learned of the subagent streams it
-    /// left unread, and how long the read took. The tasks the conversation reaches stay unread
-    /// until a continuation reads one in.
+    /// `walked` is the walk of `session`'s history, and `unread` what reading `session` from the
+    /// record learned of the subagent streams it left unread, and how long the read took. The
+    /// tasks the conversation reaches stay unread until a continuation reads one in.
     fn restored(
         dir: StateDir,
         mut session: StoredSession,
+        walked: HistoryWalk,
         created: bool,
         lease: Arc<SessionLease>,
         database: Option<SessionDatabase>,
@@ -549,8 +555,12 @@ impl SessionStore {
             session.meta.history_head,
             session.meta.pending_revert.is_some(),
         );
-        let active_history =
-            active_history_items(session.messages(), head).unwrap_or_else(|error| {
+        let active_history = walked
+            .and_then(|path| {
+                let active = path.active(session.messages())?;
+                Ok(active.into_iter().cloned().collect())
+            })
+            .unwrap_or_else(|error| {
                 warn!(%error, "failed to resolve active history for subagent restoration");
                 Vec::new()
             });
@@ -1771,20 +1781,32 @@ fn event_rows(event: &AgentEvent) -> SessionRows {
 /// seen a file when the file versions its record keeps were not taken at its head and must be
 /// retraced. The tasks' histories stay unread: only the edges that reach further tasks are
 /// projected from them.
-fn start_rows(session: &StoredSession, unread: &UnreadEdges) -> ProjectedRows {
+fn start_rows(
+    session: &StoredSession,
+    walked: &HistoryWalk,
+    unread: &UnreadEdges,
+) -> ProjectedRows {
     let head = resolve_history_head(
         session.messages(),
         session.meta.history_head,
         session.meta.pending_revert.is_some(),
     );
-    let active = active_history_items(session.messages(), head).unwrap_or_default();
+    let messages = session.messages();
+    let active: Vec<HistoryItem> = walked
+        .as_ref()
+        .ok()
+        .and_then(|path| path.active(messages).ok())
+        .map_or_else(Vec::new, |active| active.into_iter().cloned().collect());
     let tasks = ReachableTasks::with_unread(&active, session, unread);
     let retrace = [&session.meta.sheet_seen, &session.meta.drawing_seen]
         .iter()
         .any(|seen| seen.head != head);
     let mut calls = all_tool_call_ids(&active);
     calls.extend(tasks.ids.iter().cloned());
-    calls.extend(transcript_calls(session, head, |name| {
+    let transcript = walked
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |path| path.items(messages));
+    calls.extend(calls_named(transcript, |name| {
         name == TODOWRITE_TOOL_NAME
             || name == BATCH_TOOL_NAME
             || (retrace && FILE_VERSION_TOOLS.contains(&name))
@@ -1796,6 +1818,34 @@ fn start_rows(session: &StoredSession, unread: &UnreadEdges) -> ProjectedRows {
         },
         projected: tasks.ids.into_iter().collect(),
     }
+}
+
+/// [`start_rows`] of each session a read projects, keeping the walk of its history in `walk`
+/// for what reads the session after. A read that retries keeps the walk of the session it
+/// answers, which it projects last.
+fn walking_start_rows(
+    walk: &Cell<Option<HistoryWalk>>,
+) -> impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows + '_ {
+    move |session, unread| {
+        let walked = walk_history(session);
+        let rows = start_rows(session, &walked, unread);
+        walk.set(Some(walked));
+        rows
+    }
+}
+
+/// A stored session's history walked once from the head it selects: its transcript, with the
+/// active history at its end.
+pub type HistoryWalk = Result<TranscriptPath, HistoryProjectionError>;
+
+/// Walks the history of `session` from the head it selects.
+pub fn walk_history(session: &StoredSession) -> HistoryWalk {
+    let head = resolve_history_head(
+        session.messages(),
+        session.meta.history_head,
+        session.meta.pending_revert.is_some(),
+    );
+    transcript_history_path(session.messages(), head)
 }
 
 /// The spec `session` stores for task `task_id`, none for a stream that only holds a version.
@@ -1814,18 +1864,24 @@ fn transcript_calls(
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     transcript_history_refs(session.messages(), head)
-        .map(|transcript| {
-            transcript
-                .into_iter()
-                .filter_map(|item| match &item.kind {
-                    HistoryItemKind::ToolCall { call_id, name, .. } if wanted(name) => {
-                        Some(call_id.clone())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
+        .map(|transcript| calls_named(transcript, wanted))
         .unwrap_or_default()
+}
+
+/// The calls of `items` whose tool names `wanted` takes.
+fn calls_named<'a>(
+    items: impl IntoIterator<Item = &'a HistoryItem>,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    items
+        .into_iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::ToolCall { call_id, name, .. } if wanted(name) => {
+                Some(call_id.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The workbook and drawing versions `session`'s conversation at `head` had seen: for each kind,
@@ -2406,6 +2462,8 @@ pub struct OpenedSession {
     unread: UnreadStreams,
     /// Whether the record lacks facts of rows written before it kept them.
     unfilled: bool,
+    /// The walk of the session's history the read made.
+    walked: HistoryWalk,
 }
 
 /// What a load learned of the subagent streams it left unread: the edges of
@@ -2421,22 +2479,36 @@ struct UnreadStreams {
 impl OpenedSession {
     /// Reads session `session_id` from `storage` as a start does, recording the user opening
     /// it, with the outputs and records of the calls `shown` names as
-    /// [`crate::open_stored_session_shown`] reads them.
+    /// [`crate::open_stored_session_shown`] reads them. `shown` reads the session with the
+    /// walk of its history the read made.
     pub fn read(
         session_id: SessionId,
         storage: &StateDir,
-        shown: impl Fn(&StoredSession) -> Vec<String>,
+        shown: impl Fn(&StoredSession, &HistoryWalk) -> Vec<String>,
     ) -> Result<(Self, ShownOutputs<ToolOutput>), SessionError> {
-        Self::timed(storage, || {
-            open_stored_session_selective_shown(session_id, storage, start_rows, shown)
+        Self::timed(storage, |walk| {
+            let shown = |session: &StoredSession| {
+                let walked = walk.take().unwrap_or_else(|| walk_history(session));
+                let calls = shown(session, &walked);
+                walk.set(Some(walked));
+                calls
+            };
+            open_stored_session_selective_shown(
+                session_id,
+                storage,
+                walking_start_rows(walk),
+                shown,
+            )
         })
     }
 
-    /// The session `read` reads from `storage`, timed, and what else it answers.
+    /// The session `read` reads from `storage`, timed, and what else it answers. `read` keeps
+    /// the walk of the session's history in the cell it is given.
     fn timed<T>(
         storage: &StateDir,
-        read: impl FnOnce() -> Result<(Selective, T), SessionError>,
+        read: impl FnOnce(&Cell<Option<HistoryWalk>>) -> Result<(Selective, T), SessionError>,
     ) -> Result<(Self, T), SessionError> {
+        let walk = Cell::new(None);
         let started = Instant::now();
         let (
             Projected {
@@ -2447,8 +2519,9 @@ impl OpenedSession {
                 unfilled,
             },
             answered,
-        ) = read()?;
+        ) = read(&walk)?;
         let load_ms = started.elapsed().as_millis() as u64;
+        let walked = walk.into_inner().unwrap_or_else(|| walk_history(&session));
         let opened = Self {
             storage: storage.clone(),
             session,
@@ -2459,12 +2532,17 @@ impl OpenedSession {
                 load_ms,
             },
             unfilled,
+            walked,
         };
         Ok((opened, answered))
     }
 
     pub fn session(&self) -> &StoredSession {
         &self.session
+    }
+
+    pub fn walked(&self) -> &HistoryWalk {
+        &self.walked
     }
 }
 
@@ -8427,7 +8505,9 @@ mod tests {
             CWD, MODEL_SPEC, load, permission_manager, session_id, store_in,
         };
         use crate::headless::tests::conversation_permission;
-        use crate::headless::{ForkRequest, OpenedSession, Saving, SessionStore, fork_session};
+        use crate::headless::{
+            ForkRequest, HistoryWalk, OpenedSession, Saving, SessionStore, fork_session,
+        };
         use crate::permissions::PermissionManager;
         use crate::session::anchor::HistoryAnchor;
         use crate::tools::TASK_TOOL_NAME;
@@ -9058,7 +9138,7 @@ mod tests {
             let lease =
                 |tmp: &TempDir| Arc::new(SessionLease::acquire(&dir(tmp), session_id()).unwrap());
             let (handed_lease, fresh_lease) = (lease(&handed_tmp), lease(&fresh_tmp));
-            let shown = |_: &StoredSession| vec![STRAY_CALL.to_owned()];
+            let shown = |_: &StoredSession, _: &HistoryWalk| vec![STRAY_CALL.to_owned()];
             let (mut opened, shown) =
                 OpenedSession::read(session_id(), &dir(&handed_tmp), shown).unwrap();
             opened.session.title = FRONT_END_TITLE.into();
@@ -9396,6 +9476,7 @@ mod tests {
     /// facts are filled in, and prints what each open and the backfill took.
     /// It migrates and writes the record, so point it at a copy.
     mod real_data_parity {
+        use std::cell::Cell;
         use std::collections::{BTreeMap, BTreeSet};
         use std::env;
         use std::fs;
@@ -9410,7 +9491,7 @@ mod tests {
         use serde_json::json;
 
         use crate::agent::{ProjectedCallIds, SessionCallIds};
-        use crate::headless::start_rows;
+        use crate::headless::walking_start_rows;
         use crate::session_fork::ReachableTasks;
         use crate::stored_session::open_stored_session_selective_with_cursor;
 
@@ -9449,7 +9530,12 @@ mod tests {
                 projections,
                 facts,
                 unfilled,
-            } = open_stored_session_selective_with_cursor(id, dir, start_rows).unwrap();
+            } = open_stored_session_selective_with_cursor(
+                id,
+                dir,
+                walking_start_rows(&Cell::default()),
+            )
+            .unwrap();
             let load_ms = started.elapsed().as_millis();
             let head = resolve_history_head(
                 session.messages(),

@@ -11,13 +11,11 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, CompactionId, CompactionStatus, CompactionUpdate, Error as AcpError, Meta,
     SessionId, SessionUpdate,
 };
+use caudra_agent::headless::HistoryWalk;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::{History, StoredSession};
 use caudra_providers::transcript_pages::{Stretch, TranscriptUnits, page_start};
-use caudra_providers::{
-    HistoryItem, HistoryItemKind, active_history_items, resolve_history_head,
-    transcript_history_items,
-};
+use caudra_providers::{HistoryItem, HistoryItemKind};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId as CaudraSessionId;
 use serde::{Deserialize, Serialize};
@@ -25,9 +23,9 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::dispatch::ext_response;
-use crate::errors::{internal, invalid_params, invalid_request, parse_params};
+use crate::errors::{invalid_params, invalid_request, parse_params};
 use crate::outbound::Caller;
-use crate::restore::{self, Kept};
+use crate::restore::{self, Kept, Walk};
 use crate::server::Server;
 use crate::structured;
 use crate::translate::{META_NAMESPACE, Media};
@@ -52,7 +50,6 @@ const SEAM_ID_PREFIX: &str = "seam:";
 const SNAPSHOT_SEPARATOR: char = ':';
 pub(crate) const CURSOR_OUTSIDE: &str =
     "cursor must be past the start of the session's transcript and not past its end";
-const NOT_READ: &str = "the session's transcript was not read";
 
 /// How much of a session's transcript a load replays.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,30 +124,22 @@ pub(crate) struct Tail {
 /// A session's transcript as a reader scrolls it, in the units
 /// [`TranscriptUnits`] counts.
 #[derive(Default)]
-pub(crate) struct Transcript {
-    items: Vec<HistoryItem>,
+pub(crate) struct Transcript<'a> {
+    items: Vec<&'a HistoryItem>,
     units: TranscriptUnits,
 }
 
-impl Transcript {
-    /// The transcript of `session`, or its active history alone where the
-    /// stretches before it cannot be walked.
-    pub(crate) fn of(session: &StoredSession) -> Self {
-        let head = resolve_history_head(
-            session.messages(),
-            session.meta.history_head,
-            session.meta.pending_revert.is_some(),
-        );
-        let items = transcript_history_items(session.messages(), head)
-            .or_else(|error| {
-                warn!(%error, session = %session.id, "transcript not walked; paging the active history alone");
-                active_history_items(session.messages(), head)
-            })
-            .unwrap_or_default();
-        Self::new(items)
+impl<'a> Transcript<'a> {
+    /// The transcript `walked` found over the history of `session`, empty where its history
+    /// could not be walked, as then neither could its active history.
+    pub(crate) fn of(session: &'a StoredSession, walked: &HistoryWalk) -> Self {
+        walked.as_ref().map_or_else(
+            |_| Self::default(),
+            |path| Self::new(path.items(session.messages())),
+        )
     }
 
-    fn new(items: Vec<HistoryItem>) -> Self {
+    pub(crate) fn new(items: Vec<&'a HistoryItem>) -> Self {
         Self {
             units: TranscriptUnits::new(&items),
             items,
@@ -240,7 +229,7 @@ impl Transcript {
     fn snapshot_id(&self, start: usize) -> String {
         match start.checked_sub(1) {
             Some(last) if start <= self.total() => {
-                let item = &self.items[self.units.unit_item(last)];
+                let item = self.items[self.units.unit_item(last)];
                 format!("{start}{SNAPSHOT_SEPARATOR}{}", item.id)
             }
             _ => start.to_string(),
@@ -274,7 +263,7 @@ impl Transcript {
                 continue;
             }
             if at > 0 && shown.start == stretch.first_unit {
-                updates.push(seam(&self.items[stretch.items.start]));
+                updates.push(seam(self.items[stretch.items.start]));
             }
             let before = updates.len();
             let local = shown.start - stretch.first_unit..shown.end - stretch.first_unit;
@@ -296,7 +285,7 @@ impl Transcript {
     ) -> (Vec<SessionUpdate>, Vec<usize>) {
         let items = &self.items[stretch.items.clone()];
         let read = stretch.units.get(local.end).copied().unwrap_or(items.len());
-        let history = match History::restored(items[..read].to_vec()) {
+        let history = match History::restored(items[..read].iter().copied().cloned().collect()) {
             Ok(history) => history,
             Err(error) => {
                 warn!(%error, first_unit = stretch.first_unit, "transcript stretch unreadable; paging past it");
@@ -348,7 +337,7 @@ fn fitting(bytes: &[usize]) -> usize {
 /// The unit, of `units` over `items`, each message of `history` starts in. A
 /// message the read made up, as for a call stored without its result, is in
 /// the unit of the message before it.
-fn message_units(history: &History, items: &[HistoryItem], units: &[usize]) -> Vec<usize> {
+fn message_units(history: &History, items: &[&HistoryItem], units: &[usize]) -> Vec<usize> {
     let mut firsts = HashMap::new();
     for (at, item) in items.iter().enumerate() {
         firsts.entry(item.group_id).or_insert(at);
@@ -440,22 +429,19 @@ fn read_page(
     session: CaudraSessionId,
     request: &PageRequest,
 ) -> Result<Page, AcpError> {
-    let mut asked = None;
-    let read = restore::read_stored(storage, session, |stored| {
-        let transcript = Transcript::of(stored);
-        let units = transcript.asked(request);
-        let calls = match &units {
-            Ok(Some(units)) => transcript.calls(units.clone()),
+    let walk = Walk::default();
+    let shown = walk.shown_by(|stored, walked| {
+        let transcript = Transcript::of(stored, walked);
+        match transcript.asked(request) {
+            Ok(Some(units)) => transcript.calls(units),
             _ => Vec::new(),
-        };
-        asked = Some((transcript, units));
-        calls
-    })
-    .map_err(|error| restore::unread(session, &error))?;
-    let Some((transcript, units)) = asked else {
-        return Err(internal(NOT_READ));
-    };
-    let Some(units) = units? else {
+        }
+    });
+    let read = restore::read_stored(storage, session, shown)
+        .map_err(|error| restore::unread(session, &error))?;
+    let walked = walk.of(&read.session);
+    let transcript = Transcript::of(&read.session, &walked);
+    let Some(units) = transcript.asked(request)? else {
         return Ok(Page {
             updates: Vec::new(),
             span: TranscriptSpan {
@@ -505,7 +491,11 @@ mod tests {
     use caudra_agent::notice::NoticeLogs;
     use caudra_agent::{AgentEvent, Envelope};
     use caudra_providers::transcript_pages::TRANSCRIPT_PAGE_MESSAGES;
-    use caudra_providers::{ContentBlock, Message, Role};
+    use caudra_providers::{
+        ContentBlock, Message, Role, active_history_items, resolve_history_head,
+        transcript_history_items,
+    };
+    use caudra_storage::sessions::PendingConversationRevert;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -528,6 +518,9 @@ mod tests {
     const LIVE_RUN: u64 = 1;
     const FIXTURE_SNAPSHOT: &str = "50:itm_01k8zpx2scfn79y451pb1x9sfp";
     const FIXTURE_SEAM: &str = "seam:itm_01k8zpx2scfn79y451pb1x9sfp";
+    const BRANCH: &str = "c";
+    const WALKED_APART: &str =
+        "a read that walks its history once must show what walking it apart showed";
 
     fn assistant(text: &str) -> Message {
         Message {
@@ -550,6 +543,10 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn of(items: &[HistoryItem]) -> Transcript<'_> {
+        Transcript::new(items.iter().collect())
     }
 
     fn numbered(prefix: &str, units: Range<usize>) -> Vec<String> {
@@ -643,7 +640,8 @@ mod tests {
             assistant(ACTIVE),
         ];
 
-        let transcript = Transcript::new(history_items(&messages));
+        let items = history_items(&messages);
+        let transcript = of(&items);
 
         assert_eq!(transcript.total(), 3);
         assert_eq!(transcript.calls(1..2), [CALL]);
@@ -657,7 +655,8 @@ mod tests {
         units: Range<usize>,
         expected: &[String],
     ) {
-        let transcript = Transcript::new(compacted(4, 2));
+        let items = compacted(4, 2);
+        let transcript = of(&items);
 
         let (updates, ends) = showing(|showing| transcript.replay(units.clone(), showing));
 
@@ -672,7 +671,8 @@ mod tests {
         let mut messages = turns(ARCHIVED, 2 * PAGE);
         messages.push(Message::user(ACTIVE.into()));
         messages.extend((0..2 * PAGE).map(|unit| assistant(&format!("{ACTIVE}{unit}"))));
-        let transcript = Transcript::new(history_items(&messages));
+        let items = history_items(&messages);
+        let transcript = of(&items);
 
         let (tail, (whole, ends)) = showing(|showing| {
             (
@@ -694,7 +694,8 @@ mod tests {
             messages.push(Message::user(format!("{ACTIVE}{unit}")));
             messages.push(assistant(&large));
         }
-        let transcript = Transcript::new(history_items(&messages));
+        let items = history_items(&messages);
+        let transcript = of(&items);
 
         let tail = showing(|showing| transcript.tail(showing).unwrap());
 
@@ -714,20 +715,142 @@ mod tests {
     fn a_snapshot_holds_until_the_units_before_it_are_rewritten() {
         let messages = turns(ACTIVE, 3 * PAGE);
         let items = history_items(&messages);
-        let held = Transcript::new(items[..2 * PAGE].to_vec()).snapshot_id(PAGE);
+        let held = of(&items[..2 * PAGE]).snapshot_id(PAGE);
         let mut compacted = items.clone();
         compacted.extend(history_items(&turns(ARCHIVED, 2)));
 
-        assert!(Transcript::new(items).holds(&held), "appended");
-        assert!(Transcript::new(compacted).holds(&held), "compacted");
+        assert!(of(&items).holds(&held), "appended");
+        assert!(of(&compacted).holds(&held), "compacted");
+        assert!(!of(&history_items(&messages)).holds(&held), "rewritten");
         assert!(
-            !Transcript::new(history_items(&messages)).holds(&held),
-            "rewritten"
-        );
-        assert!(
-            !Transcript::new(history_items(&turns(ACTIVE, PAGE - 1))).holds(&held),
+            !of(&history_items(&turns(ACTIVE, PAGE - 1))).holds(&held),
             "reverted before it"
         );
+    }
+
+    enum Shape {
+        Compacted,
+        Rewound,
+        RevertPending,
+        RevertedToTheRoot,
+        TailCapped,
+    }
+
+    fn shaped(shape: Shape) -> StoredSession {
+        let mut items = compacted(2 * PAGE + 7, PAGE + 3);
+        let (original, target) = (items.last().map(|item| item.id), items[items.len() - 4].id);
+        let pending = match shape {
+            Shape::RevertPending => Some(Some(target)),
+            Shape::RevertedToTheRoot => Some(None),
+            _ => None,
+        };
+        match shape {
+            Shape::Compacted | Shape::RevertPending | Shape::RevertedToTheRoot => {}
+            Shape::Rewound => {
+                let mut branch = history_items(&turns(BRANCH, 3));
+                branch[0].parent_id = Some(target);
+                items.extend(branch);
+            }
+            Shape::TailCapped => {
+                let large = "x".repeat(TAIL_MAX_BYTES / PAGE * 4);
+                let messages: Vec<_> = (0..PAGE + 4)
+                    .flat_map(|unit| [Message::user(format!("{ACTIVE}{unit}")), assistant(&large)])
+                    .collect();
+                let mut after = history_items(&messages);
+                after[0].supersedes = items.last().map(|item| item.id);
+                items.append(&mut after);
+            }
+        }
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        session.replace_messages(items);
+        if let Some(target_head) = pending {
+            session.meta.history_head = target_head;
+            session.meta.pending_revert = Some(PendingConversationRevert {
+                original_head: original,
+                target_head,
+                file_status: None,
+            });
+        }
+        session
+    }
+
+    /// A read walks a stored session's history once for its replay, its tail and its pages,
+    /// and shows what walking its transcript and its active history apart shows.
+    #[test_case(Shape::Compacted ; "a_compaction_seam")]
+    #[test_case(Shape::Rewound ; "a_rewind_leaving_a_branch")]
+    #[test_case(Shape::RevertPending ; "a_revert_pending")]
+    #[test_case(Shape::RevertedToTheRoot ; "a_revert_to_the_empty_root")]
+    #[test_case(Shape::TailCapped ; "a_tail_past_its_cap")]
+    fn a_read_walked_once_shows_what_separate_walks_show(shape: Shape) {
+        let dir = TempDir::new().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = shaped(shape);
+        session.save(&storage).unwrap();
+        let head = resolve_history_head(
+            session.messages(),
+            session.meta.history_head,
+            session.meta.pending_revert.is_some(),
+        );
+        let transcript_items = transcript_history_items(session.messages(), head).unwrap();
+        let expected = of(&transcript_items);
+        let active =
+            History::restored(active_history_items(session.messages(), head).unwrap()).unwrap();
+        let registry = ToolRegistry::new();
+        let cwd = Path::new(PROJECT);
+        let replayed = |extent| {
+            restore::read_replay(&storage, session.id, false, extent)
+                .unwrap()
+                .replay(&registry, &storage, cwd, Media::Inline)
+                .unwrap()
+        };
+
+        let (tail, whole) = (replayed(ReplayExtent::Tail), replayed(ReplayExtent::Active));
+
+        let (expected_tail, expected_whole) = showing(|showing| {
+            let kept = &showing.kept;
+            let whole = restore::replay(
+                &registry,
+                &active,
+                cwd,
+                showing.storage,
+                kept,
+                Media::Inline,
+            );
+            (expected.tail(showing).unwrap(), whole)
+        });
+        assert_eq!(
+            json!(tail.updates),
+            json!(expected_tail.updates),
+            "{WALKED_APART}"
+        );
+        assert_eq!(
+            tail.transcript.as_ref(),
+            Some(&expected_tail.span),
+            "{WALKED_APART}"
+        );
+        assert_eq!(
+            json!(whole.updates),
+            json!(expected_whole),
+            "{WALKED_APART}"
+        );
+        let snapshot_id = expected_tail.span.snapshot_id;
+        let mut cursor = expected_tail.span.start;
+        while cursor > 0 {
+            let request = PageRequest {
+                session_id: SessionId::new(session.id.to_string()),
+                cursor,
+                snapshot_id: snapshot_id.clone(),
+            };
+            let units = page_start(cursor - 1)..cursor;
+
+            let page = read_page(&storage, &registry, cwd, session.id, &request).unwrap();
+
+            let (mut updates, _) = showing(|showing| expected.replay(units.clone(), showing));
+            structured::structured_replay(&mut updates);
+            assert_eq!(json!(page.updates), json!(updates), "{WALKED_APART}");
+            assert_eq!(page.span, expected.span(units.clone(), snapshot_id.clone()));
+            cursor = units.start;
+        }
     }
 
     fn structured_server() -> TestServer {
@@ -924,7 +1047,8 @@ mod tests {
                 snapshot_id: FIXTURE_SNAPSHOT.into(),
             }),
         );
-        let transcript = Transcript::new(compacted(1, 1));
+        let items = compacted(1, 1);
+        let transcript = of(&items);
         let (updates, _) = showing(|showing| transcript.replay(0..2, showing));
         let mut page = json!(Page {
             updates,

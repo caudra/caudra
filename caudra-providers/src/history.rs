@@ -367,7 +367,53 @@ pub fn transcript_history_refs(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<&HistoryItem>, HistoryProjectionError> {
+    transcript_history_path(items, head).map(|path| path.items(items))
+}
+
+/// [`transcript_history_items`] as where `items` holds each of them, which outlives a borrow of
+/// `items`, for a reader that reads the transcript and the active history at its end from one
+/// walk.
+pub fn transcript_history_path(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+) -> Result<TranscriptPath, HistoryProjectionError> {
     transcript(items, head, Seams::Reconstructed)
+}
+
+/// A transcript as the positions of its items in the items it was walked over, every stretch a
+/// compaction replaced first and the active history last.
+#[derive(Debug, Default)]
+pub struct TranscriptPath {
+    positions: Vec<usize>,
+    archived: usize,
+}
+
+impl TranscriptPath {
+    /// The transcript's items of `items`, the items it was walked over.
+    pub fn items<'a>(&self, items: &'a [HistoryItem]) -> Vec<&'a HistoryItem> {
+        self.positions
+            .iter()
+            .map(|&position| &items[position])
+            .collect()
+    }
+
+    /// How many of its items come before the active history.
+    pub fn archived(&self) -> usize {
+        self.archived
+    }
+
+    /// [`active_history_refs`] of `items`, the items it was walked over.
+    pub fn active<'a>(
+        &self,
+        items: &'a [HistoryItem],
+    ) -> Result<Vec<&'a HistoryItem>, HistoryProjectionError> {
+        let path: Vec<_> = self.positions[self.archived..]
+            .iter()
+            .map(|&position| &items[position])
+            .collect();
+        validate_item_structure(path.iter().copied())?;
+        Ok(path)
+    }
 }
 
 /// [`transcript_history_items`] across the seams compaction recorded, and across a seam rebuilt
@@ -379,7 +425,8 @@ pub fn unambiguous_transcript_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
-    transcript(items, head, Seams::Unambiguous).map(|path| path.into_iter().cloned().collect())
+    transcript(items, head, Seams::Unambiguous)
+        .map(|path| path.items(items).into_iter().cloned().collect())
 }
 
 /// Which seams a transcript crosses: those compaction recorded and those rebuilt from store
@@ -395,10 +442,10 @@ fn transcript(
     items: &[HistoryItem],
     head: Option<ItemId>,
     seams: Seams,
-) -> Result<Vec<&HistoryItem>, HistoryProjectionError> {
+) -> Result<TranscriptPath, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(head) = head else {
-        return Ok(Vec::new());
+        return Ok(TranscriptPath::default());
     };
     if !index.contains_key(&head) {
         return Err(HistoryProjectionError::MissingHead { head_id: head });
@@ -411,23 +458,24 @@ fn transcript(
         let mut segment = Vec::new();
         let mut current = Some(start);
         while let Some(id) = current.filter(|id| visited.insert(*id)) {
-            let item = &items[index[&id]];
-            segment.push(item);
-            current = item.parent_id;
+            let position = index[&id];
+            segment.push(position);
+            current = items[position].parent_id;
         }
         segment.reverse();
         resume = superseded_by(items, &index, &segment, &visited, seams);
         segments.push((segment, reconstructed));
     }
 
-    let mut path = Vec::new();
+    let mut path = TranscriptPath::default();
     let mut reconstructed_join = false;
     for (segment, reconstructed) in segments.into_iter().rev() {
         if reconstructed_join {
-            trim_repeated_tail(&mut path, &segment);
+            trim_repeated_tail(items, &mut path.positions, &segment);
         }
         reconstructed_join = reconstructed;
-        path.extend(segment);
+        path.archived = path.positions.len();
+        path.positions.extend(segment);
     }
     Ok(path)
 }
@@ -443,11 +491,15 @@ fn transcript(
 fn superseded_by(
     items: &[HistoryItem],
     index: &HashMap<ItemId, usize>,
-    segment: &[&HistoryItem],
+    segment: &[usize],
     visited: &HashSet<ItemId>,
     seams: Seams,
 ) -> Option<(ItemId, bool)> {
-    let root = segment.first().filter(|root| root.parent_id.is_none())?;
+    let position = *segment.first()?;
+    let root = &items[position];
+    if root.parent_id.is_some() {
+        return None;
+    }
     if let Some(id) = root.supersedes.filter(|id| index.contains_key(id)) {
         return Some((id, false));
     }
@@ -457,12 +509,12 @@ fn superseded_by(
     let introduces_a_summary = segment
         .iter()
         .skip(1)
+        .map(|&at| &items[at])
         .take_while(|item| !matches!(item.kind, HistoryItemKind::User { .. }))
-        .any(|item| is_compaction_summary(item));
+        .any(is_compaction_summary);
     if !introduces_a_summary {
         return None;
     }
-    let position = index[&root.id];
     let previous = items.get(position.checked_sub(1)?)?;
     if seams == Seams::Unambiguous && !single_branch(items, position) {
         return None;
@@ -494,9 +546,13 @@ fn single_branch(items: &[HistoryItem], seam: usize) -> bool {
 /// Drops the turns a reconstructed seam would show twice. Compaction re-expands
 /// the turns it preserved with fresh ids, so those copies sit both at the end of
 /// the stretch it replaced and again after the summary. A recorded seam names
-/// the last turn it summarized and needs none of this.
-fn trim_repeated_tail(older: &mut Vec<&HistoryItem>, newer: &[&HistoryItem]) {
-    let Some(summary) = newer.iter().position(|item| is_compaction_summary(item)) else {
+/// the last turn it summarized and needs none of this. `older` and `newer` are
+/// positions in `items`.
+fn trim_repeated_tail(items: &[HistoryItem], older: &mut Vec<usize>, newer: &[usize]) {
+    let Some(summary) = newer
+        .iter()
+        .position(|&at| is_compaction_summary(&items[at]))
+    else {
         return;
     };
     let preserved = &newer[summary + 1..];
@@ -505,7 +561,7 @@ fn trim_repeated_tail(older: &mut Vec<&HistoryItem>, newer: &[&HistoryItem]) {
         && !older[older.len() - overlap..]
             .iter()
             .zip(preserved)
-            .all(|(left, right)| left.kind == right.kind)
+            .all(|(&left, &right)| items[left].kind == items[right].kind)
     {
         overlap -= 1;
     }
@@ -2680,6 +2736,87 @@ mod tests {
         let transcript = unambiguous_transcript_history_items(&items, Some(head)).unwrap();
 
         assert_eq!(user_texts(&transcript), expected);
+    }
+
+    enum Shape {
+        Linear,
+        RecordedSeam,
+        ReconstructedSeam,
+        TwoSeams,
+        Rewound,
+        RevertedToTheRoot,
+    }
+
+    fn shaped_store(shape: Shape) -> (Vec<HistoryItem>, Option<ItemId>) {
+        let preserved = [Message::user(PRESERVED_TURN.into())];
+        let replaced = [Message::user(FIRST_TURN.into()), preserved[0].clone()];
+        match shape {
+            Shape::Linear => {
+                let mut items = Vec::new();
+                for message in &replaced {
+                    append_message(&mut items, message);
+                }
+                let head = items.last().map(|item| item.id);
+                (items, head)
+            }
+            Shape::RecordedSeam => {
+                let (items, head) = compacted_store(&replaced, &preserved, true);
+                (items, Some(head))
+            }
+            Shape::ReconstructedSeam => {
+                let (items, head) = compacted_store(&replaced, &preserved, false);
+                (items, Some(head))
+            }
+            Shape::TwoSeams => {
+                let (mut items, first_head) = compacted_store(&replaced, &preserved, true);
+                let mut second = Vec::new();
+                append_message(&mut second, &Message::synthetic(ANCHOR_TEXT.into()));
+                append_message(&mut second, &summary(SUMMARY_TEXT));
+                second[0].supersedes = Some(first_head);
+                let head = second.last().map(|item| item.id);
+                items.extend(second);
+                (items, head)
+            }
+            Shape::Rewound => {
+                let (mut items, _) = compacted_store(&replaced, &preserved, true);
+                let anchor = items[replaced.len()].id;
+                let branch = expand_message(&Message::user(BRANCH_TURN.into()), Some(anchor));
+                let head = branch.last().map(|item| item.id);
+                items.extend(branch);
+                (items, head)
+            }
+            Shape::RevertedToTheRoot => (compacted_store(&replaced, &preserved, true).0, None),
+        }
+    }
+
+    /// One walk answers the transcript and the active history at its end, which is what the
+    /// active walk alone answers, every stretch a compaction replaced coming before it.
+    #[test_case(Shape::Linear, &[FIRST_TURN, PRESERVED_TURN], 0 ; "linear")]
+    #[test_case(Shape::RecordedSeam, &[FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT, PRESERVED_TURN], 2 ; "a_recorded_seam")]
+    #[test_case(Shape::ReconstructedSeam, &[FIRST_TURN, ANCHOR_TEXT, PRESERVED_TURN], 1 ; "a_reconstructed_seam_trimmed")]
+    #[test_case(Shape::TwoSeams, &[FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT, PRESERVED_TURN, ANCHOR_TEXT], 5 ; "two_seams")]
+    #[test_case(Shape::Rewound, &[FIRST_TURN, PRESERVED_TURN, ANCHOR_TEXT, BRANCH_TURN], 2 ; "a_rewind_off_the_seam")]
+    #[test_case(Shape::RevertedToTheRoot, &[], 0 ; "a_revert_to_the_empty_root")]
+    fn a_transcript_path_ends_in_the_active_history(
+        shape: Shape,
+        transcript: &[&str],
+        archived: usize,
+    ) {
+        let (items, head) = shaped_store(shape);
+
+        let path = transcript_history_path(&items, head).unwrap();
+
+        let read: Vec<_> = path.items(&items).into_iter().cloned().collect();
+        assert_eq!(user_texts(&read), transcript);
+        assert_eq!(path.archived(), archived);
+        assert_eq!(
+            path.active(&items).unwrap(),
+            active_history_refs(&items, head).unwrap()
+        );
+        assert_eq!(
+            read[archived..],
+            active_history_items(&items, head).unwrap()
+        );
     }
 
     #[test]

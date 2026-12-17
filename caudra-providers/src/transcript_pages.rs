@@ -3,6 +3,7 @@
 //! that answers it, a page holds [`TRANSCRIPT_PAGE_MESSAGES`] units starting at
 //! a multiple of it, and a session opens on its tail.
 
+use std::borrow::Borrow;
 use std::ops::Range;
 
 use crate::{HistoryItem, HistoryItemKind, MessageId, UserOrigin};
@@ -40,12 +41,12 @@ pub struct Stretch {
 }
 
 impl TranscriptUnits {
-    pub fn new(items: &[HistoryItem]) -> Self {
+    pub fn new(items: &[impl Borrow<HistoryItem>]) -> Self {
         let mut stretches: Vec<Stretch> = Vec::new();
         let mut total = 0;
         let mut turn = None;
-        for (at, item) in items.iter().enumerate() {
-            let previous = at.checked_sub(1).map(|before| &items[before]);
+        for (at, item) in items.iter().map(Borrow::borrow).enumerate() {
+            let previous = at.checked_sub(1).map(|before| items[before].borrow());
             let seam = previous.is_none_or(|previous| item.parent_id != Some(previous.id));
             if seam {
                 stretches.push(Stretch {
@@ -115,9 +116,10 @@ impl TranscriptUnits {
 
 /// Whether the message of group `group`, which `items` start with, holds a
 /// tool result, so it belongs with the calls before it.
-fn answers_calls(group: MessageId, items: &[HistoryItem]) -> bool {
+fn answers_calls(group: MessageId, items: &[impl Borrow<HistoryItem>]) -> bool {
     items
         .iter()
+        .map(Borrow::borrow)
         .take_while(|item| item.group_id == group)
         .any(|item| matches!(item.kind, HistoryItemKind::ToolResult { .. }))
 }

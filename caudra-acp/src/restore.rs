@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::mem;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
-use caudra_agent::headless::{HandedSession, OpenedSession};
+use caudra_agent::headless::{HandedSession, HistoryWalk, OpenedSession, walk_history};
 use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::native::batch::{child_calls, child_parent};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -19,8 +20,7 @@ use caudra_agent::{
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
-    ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, active_history_items,
-    active_history_refs, resolve_history_head, settle_session, transcript_history_refs,
+    ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, settle_session,
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -165,8 +165,8 @@ fn stored_not_found(session_id: SessionId, error: &SessionError) -> AcpError {
 /// A stored session opened for its agent to start from.
 pub(crate) struct StartRead {
     pub(crate) restored: Restored,
-    /// The transcript a load whose client pages it replays the tail of.
-    pub(crate) transcript: Option<Transcript>,
+    /// The items of the transcript a load whose client pages it replays the tail of.
+    pub(crate) transcript: Option<Vec<HistoryItem>>,
     /// The read the agent starts from, none where the session could only be read to show.
     pub(crate) handed: Option<HandedSession>,
 }
@@ -181,25 +181,39 @@ pub(crate) fn open_for_start(
 ) -> Result<StartRead, AcpError> {
     match OpenedSession::read(session_id, storage, shown_calls) {
         Ok((opened, shown)) => {
-            let session = opened.session();
+            let (session, walked) = (opened.session(), opened.walked());
             let (decisions, notices) = stored_logs(storage, session_id);
             let spans = stored_spans(storage, session_id);
             Ok(StartRead {
-                restored: restored_showing(session, shown, decisions, notices, spans)?,
-                transcript: paged.then(|| Transcript::of(session)),
+                restored: restored_showing(session, walked, shown, decisions, notices, spans)?,
+                transcript: paged.then(|| transcript_items(session, walked)),
                 handed: Some(HandedSession::Read(Box::new(opened))),
             })
         }
         Err(error) => {
             debug!(%session_id, %error, "session not read for its agent; reading it to show");
-            let (restored, session) = opened(storage, session_id)?;
+            let (restored, session, walked) = opened(storage, session_id)?;
             Ok(StartRead {
                 restored,
-                transcript: paged.then(|| Transcript::of(&session)),
+                transcript: paged.then(|| transcript_items(&session, &walked)),
                 handed: None,
             })
         }
     }
+}
+
+/// The items of the transcript `walked` found over the history of `session`, none where its
+/// history could not be walked.
+fn transcript_items(session: &StoredSession, walked: &HistoryWalk) -> Vec<HistoryItem> {
+    walked.as_ref().map_or_else(
+        |_| Vec::new(),
+        |path| {
+            path.items(session.messages())
+                .into_iter()
+                .cloned()
+                .collect()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -213,17 +227,20 @@ pub(crate) fn load_history_from(
 fn opened(
     storage: &StateDir,
     session_id: SessionId,
-) -> Result<(Restored, StoredSession), AcpError> {
-    let session = open_stored_session_shown(session_id, storage, shown_calls)
+) -> Result<(Restored, StoredSession, HistoryWalk), AcpError> {
+    let walk = Walk::default();
+    let session = open_stored_session_shown(session_id, storage, walk.shown_by(shown_calls))
         .map_err(|error| stored_not_found(session_id, &error))?;
+    let walked = walk.of(&session);
     let (decisions, notices) = stored_logs(storage, session_id);
     let restored = restored(
         &session,
+        &walked,
         decisions,
         notices,
         stored_spans(storage, session_id),
     )?;
-    Ok((restored, session))
+    Ok((restored, session, walked))
 }
 
 /// The main agent's decisions storage keeps for `session_id`, and the logs
@@ -268,10 +285,12 @@ pub(crate) fn read_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    let read = read_stored(storage, session_id, shown_calls)
+    let walk = Walk::default();
+    let read = read_stored(storage, session_id, walk.shown_by(shown_calls))
         .map_err(|error| unread(session_id, &error))?;
     restored(
         &read.session,
+        &walk.of(&read.session),
         agent_decisions(read.decisions, session_id, None),
         read.notices,
         readable_spans(read.spans, session_id),
@@ -312,15 +331,45 @@ pub(crate) fn read_stored(
     })
 }
 
+/// Walks the history of `session` from the head it selects.
+pub(crate) fn walked(session: &StoredSession) -> HistoryWalk {
+    walk_history(session)
+        .inspect_err(|error| warn!(%error, session = %session.id, "history not walked"))
+}
+
+/// The walk a read of a stored session made of its history, for what reads the session after.
+#[derive(Default)]
+pub(crate) struct Walk(Cell<Option<HistoryWalk>>);
+
+impl Walk {
+    /// What a read shows of the session it reads: the calls `calls` names of it, given the walk
+    /// of its history. A read that retries keeps the walk of the session it answers, which it
+    /// walks last.
+    pub(crate) fn shown_by<'a>(
+        &'a self,
+        calls: impl Fn(&StoredSession, &HistoryWalk) -> Vec<String> + 'a,
+    ) -> impl Fn(&StoredSession) -> Vec<String> + 'a {
+        move |session| {
+            let walked = walked(session);
+            let shown = calls(session, &walked);
+            self.0.set(Some(walked));
+            shown
+        }
+    }
+
+    /// The walk of `session`, the session read, walked again only where its read made none.
+    pub(crate) fn of(self, session: &StoredSession) -> HistoryWalk {
+        self.0.into_inner().unwrap_or_else(|| walked(session))
+    }
+}
+
 /// The calls whose outputs a restore shows: each call of the active history,
 /// and each stored one that may have set the todo list.
-fn shown_calls(session: &StoredSession) -> Vec<String> {
-    let head = resolve_history_head(
-        session.messages(),
-        session.meta.history_head,
-        session.meta.pending_revert.is_some(),
-    );
-    let active = active_history_refs(session.messages(), head)
+fn shown_calls(session: &StoredSession, walked: &HistoryWalk) -> Vec<String> {
+    let active = walked
+        .as_ref()
+        .ok()
+        .and_then(|path| path.active(session.messages()).ok())
         .map(|history| calls_in(history, false))
         .unwrap_or_default();
     with_todo_calls(active, session)
@@ -380,59 +429,70 @@ pub(crate) fn agent_decisions(
         })
 }
 
-/// What `session` holds as it would be restored. Legacy relative recordings fall
-/// back to the caller's cwd when replayed.
+/// What `session` holds as it would be restored, read from the walk of its history `walked`.
+/// Legacy relative recordings fall back to the caller's cwd when replayed.
 pub(crate) fn restored(
     session: &StoredSession,
+    walked: &HistoryWalk,
     decisions: Vec<StoredEngineDecision>,
     notices: NoticeLogs,
     spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
-    let held = ShownOutputs {
+    restored_showing(session, walked, held(session), decisions, notices, spans)
+}
+
+/// The outputs and records `session` holds.
+fn held(session: &StoredSession) -> ShownOutputs<ToolOutput> {
+    ShownOutputs {
         outputs: session.tool_outputs().clone(),
         records: session.tool_records().clone(),
-    };
-    restored_showing(session, held, decisions, notices, spans)
+    }
 }
 
 /// [`restored`] showing the calls whose outputs and records `shown` holds, in place of those
 /// `session` holds.
 fn restored_showing(
     session: &StoredSession,
+    walked: &HistoryWalk,
     shown: ShownOutputs<ToolOutput>,
     decisions: Vec<StoredEngineDecision>,
     notices: NoticeLogs,
     spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
+    let (mut restored, active) =
+        restored_beside(session, walked, shown, decisions, notices, spans)?;
+    restored.history = active.into_iter().cloned().collect();
+    Ok(restored)
+}
+
+/// [`restored_showing`] without the active history, which it answers beside, borrowed from
+/// `session`, for a replay that keeps none of it.
+fn restored_beside<'a>(
+    session: &'a StoredSession,
+    walked: &HistoryWalk,
+    shown: ShownOutputs<ToolOutput>,
+    decisions: Vec<StoredEngineDecision>,
+    notices: NoticeLogs,
+    spans: Vec<CommissionSpan>,
+) -> Result<(Restored, Vec<&'a HistoryItem>), AcpError> {
     let recorded = Path::new(&session.cwd)
         .is_absolute()
         .then(|| PathBuf::from(&session.cwd));
-    let head = resolve_history_head(
-        session.messages(),
-        session.meta.history_head,
-        session.meta.pending_revert.is_some(),
-    );
-    let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
-    let transcript = transcript_history_refs(session.messages(), head)
-        .inspect_err(|error| warn!(%error, "the transcript's todo list was not read"))
-        .ok();
-    let todos = transcript.as_ref().and_then(|transcript| {
-        stored_todos(transcript.iter().copied(), |call_id| {
-            shown.outputs.get(call_id).map(Arc::as_ref)
-        })
+    let path = walked.as_ref().map_err(internal)?;
+    let active = path.active(session.messages()).map_err(|e| internal(&e))?;
+    let todos = stored_todos(path.items(session.messages()).into_iter(), |call_id| {
+        shown.outputs.get(call_id).map(Arc::as_ref)
     });
     let archived = if !notices.is_empty()
         || decisions
             .iter()
             .any(|row| matches!(row.anchor, StoredDecisionAnchor::History(_)))
     {
-        transcript.map_or(0, |transcript| {
-            transcript.len().saturating_sub(history.len())
-        })
+        path.archived()
     } else {
         0
     };
-    Ok(Restored {
+    let restored = Restored {
         todos,
         outputs: shown.outputs,
         records: shown.records,
@@ -457,8 +517,9 @@ fn restored_showing(
         fast: session.meta.fast,
         title: session.title.clone(),
         updated_at: session.updated_at,
-        history,
-    })
+        history: Vec::new(),
+    };
+    Ok((restored, active))
 }
 
 /// What shows a stored conversation to the client that just opened it.
@@ -835,9 +896,8 @@ pub(crate) fn replay_stored(
 /// translated, so a read that must not race a save is no longer than the read.
 pub(crate) struct StoredReplay {
     session: SessionId,
-    read: Option<StoredRead>,
-    /// The transcript whose tail the replay shows, which a full replay has none of.
-    transcript: Option<Transcript>,
+    /// What storage holds, with the walk of its history, none for a tab that stored nothing.
+    read: Option<(StoredRead, HistoryWalk)>,
     extent: ReplayExtent,
 }
 
@@ -861,24 +921,30 @@ pub(crate) fn read_replay(
     tab: bool,
     extent: ReplayExtent,
 ) -> Result<StoredReplay, AcpError> {
-    let mut transcript = None;
-    let stored = read_stored(storage, session, |stored| match extent {
-        ReplayExtent::Active => shown_calls(stored),
-        ReplayExtent::Tail => {
-            let read = Transcript::of(stored);
-            let calls = read.calls(read.tail_candidate()..read.total());
-            transcript = Some(read);
-            with_todo_calls(calls, stored)
-        }
-    });
+    let walk = Walk::default();
+    let stored = read_stored(
+        storage,
+        session,
+        walk.shown_by(|stored, walked| match extent {
+            ReplayExtent::Active => shown_calls(stored, walked),
+            ReplayExtent::Tail => {
+                let transcript = Transcript::of(stored, walked);
+                let calls = transcript.calls(transcript.tail_candidate()..transcript.total());
+                with_todo_calls(calls, stored)
+            }
+        }),
+    );
     let read = match stored {
         Err(SessionError::Storage(StorageError::NotFound(_))) if tab => None,
-        stored => Some(stored.map_err(|error| internal(&error))?),
+        stored => {
+            let read = stored.map_err(|error| internal(&error))?;
+            let walked = walk.of(&read.session);
+            Some((read, walked))
+        }
     };
     Ok(StoredReplay {
         session,
         read,
-        transcript,
         extent,
     })
 }
@@ -891,7 +957,7 @@ impl StoredReplay {
         request_cwd: &Path,
         media: Media,
     ) -> Result<TranslatedReplay, AcpError> {
-        let Some(read) = self.read else {
+        let Some((read, walked)) = self.read else {
             return Ok(TranslatedReplay {
                 updates: Vec::new(),
                 stored_items: 0,
@@ -901,17 +967,18 @@ impl StoredReplay {
                     .then(|| Transcript::default().whole()),
             });
         };
-        let mut restored = restored(
+        let (restored, active) = restored_beside(
             &read.session,
+            &walked,
+            held(&read.session),
             agent_decisions(read.decisions, self.session, None),
             read.notices,
             readable_spans(read.spans, self.session),
         )?;
-        let active = mem::take(&mut restored.history);
         let cwd = restored.cwd.as_deref().unwrap_or(request_cwd);
-        let (updates, replayed_messages, transcript) = match self.transcript {
-            Some(transcript) => {
-                let tail = transcript.tail(&Showing {
+        let (updates, replayed_messages, transcript) = match self.extent {
+            ReplayExtent::Tail => {
+                let tail = Transcript::of(&read.session, &walked).tail(&Showing {
                     registry,
                     cwd,
                     storage,
@@ -924,8 +991,9 @@ impl StoredReplay {
                     Some(tail.span),
                 )
             }
-            None => {
-                let history = History::restored(active).map_err(|e| internal(&e))?;
+            ReplayExtent::Active => {
+                let history = History::restored(active.into_iter().cloned().collect())
+                    .map_err(|e| internal(&e))?;
                 let updates = replay(registry, &history, cwd, storage, &restored.kept(), media);
                 (updates, history.len(), None)
             }
@@ -1384,7 +1452,7 @@ mod tests {
         let mut session = branched_session();
         session.save(&storage).unwrap();
 
-        let (separate, _) = opened(&storage, session.id).unwrap();
+        let (separate, ..) = opened(&storage, session.id).unwrap();
         let once = open_for_start(&storage, session.id, false).unwrap();
 
         assert!(once.handed.is_some(), "{READ_ONCE}");
