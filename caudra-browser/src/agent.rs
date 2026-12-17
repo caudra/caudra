@@ -304,11 +304,13 @@ pub enum AgentRequest {
         #[serde(default)]
         text: Option<String>,
     },
-    /// Draws `page` in a throwaway tab, as the web UI frames a `render.html` page, and answers
-    /// with the PNG; the caller writes the file.
+    /// Draws `page` under the web UI's frame policy in a throwaway tab and answers with the PNG.
     Render {
         page: String,
         frame: Frame,
+        /// A standalone SVG document rather than HTML.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        svg: bool,
     },
     /// Exports the deck of slides the drawing file `drawing`, in base64, holds, answered with
     /// [`crate::deck_export::Exported`]'s shape; the caller writes the files. Only the server runs it, which holds the
@@ -901,7 +903,9 @@ pub async fn run(
             browser.answer_dialog(&admitted.tab, accept, text).await?;
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
-        AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
+        AgentRequest::Render { page, frame, svg } => {
+            render::screenshot(&browser, &page, frame, svg).await
+        }
         AgentRequest::DrawingExport { .. } => {
             Err(BrowserError::Refused(EXPORT_NEEDS_SERVER.to_owned()))
         }
@@ -1614,6 +1618,7 @@ mod tests {
 
     use super::*;
     use crate::emulation::{Preset, Throttle};
+    use crate::render::Theme;
 
     const CAPTURE: &str = "cap_0123456789ab";
     const OTHER_CAPTURE: &str = "cap_ba9876543210";
@@ -1656,6 +1661,23 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AgentRequest>(value).unwrap(),
             expected
+        );
+    }
+
+    #[test_case(false ; "legacy_html")]
+    #[test_case(true ; "native_svg")]
+    fn only_svg_adds_a_flag_to_the_render_request(svg: bool) {
+        let frame = Frame::new(None, None, false, Theme::Light).unwrap();
+        let page = "<svg/>".to_owned();
+        let mut wire = json!({ "action": "render", "page": page, "frame": frame });
+        if svg {
+            wire["svg"] = json!(true);
+        }
+        let request = AgentRequest::Render { page, frame, svg };
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<AgentRequest>(wire).unwrap(),
+            request
         );
     }
 

@@ -689,7 +689,7 @@ fn an_agent_capture_call_names_only_the_projects_captures(request: AgentRequest)
 }
 
 #[test_case(open(PAGE.to_owned()) ; "open")]
-#[test_case(AgentRequest::Render { page: PAGE_TITLE.to_owned(), frame: Frame::new(None, None, false, Theme::Light).unwrap() } ; "render_screenshot")]
+#[test_case(AgentRequest::Render { page: PAGE_TITLE.to_owned(), frame: Frame::new(None, None, false, Theme::Light).unwrap(), svg: false } ; "render_screenshot")]
 fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request: AgentRequest) {
     let fixture = Fixture::refusing_to_start();
 
@@ -835,18 +835,21 @@ fn an_agent_call_carries_the_largest_deck_an_export_reads() {
     assert_eq!(reply.status, StatusCode::OK);
 }
 
-#[test_case(MAX_HTML_BYTES, PLAIN_CHARACTER, StatusCode::OK ; "a_page_at_the_render_limit")]
-#[test_case(MAX_HTML_BYTES, ESCAPED_CHARACTER, StatusCode::OK ; "the_same_page_escaped_in_full")]
-#[test_case(AGENT_BODY_LIMIT, PLAIN_CHARACTER, StatusCode::PAYLOAD_TOO_LARGE ; "a_call_past_the_body_limit")]
+#[test_case(MAX_HTML_BYTES, PLAIN_CHARACTER, false, StatusCode::OK ; "a_page_at_the_render_limit")]
+#[test_case(MAX_HTML_BYTES, ESCAPED_CHARACTER, false, StatusCode::OK ; "the_same_page_escaped_in_full")]
+#[test_case(MAX_HTML_BYTES, ESCAPED_CHARACTER, true, StatusCode::OK ; "an_svg_escaped_in_full")]
+#[test_case(AGENT_BODY_LIMIT, PLAIN_CHARACTER, false, StatusCode::PAYLOAD_TOO_LARGE ; "a_call_past_the_body_limit")]
 fn an_agent_call_carries_a_render_page_up_to_the_body_limit(
     page_bytes: usize,
     character: char,
+    svg: bool,
     status: StatusCode,
 ) {
     let fixture = Fixture::without_browser();
     let call = fixture.call(AgentRequest::Render {
         page: character.to_string().repeat(page_bytes),
         frame: Frame::new(None, None, false, Theme::Light).unwrap(),
+        svg,
     });
 
     let reply = fixture.cli(&self_path(AGENT_PATH), &call);

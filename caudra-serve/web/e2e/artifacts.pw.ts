@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -6,7 +6,8 @@ import { promisify } from "node:util"
 
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
 import { startSession } from "./actions"
-import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage } from "./model"
+import { revealEarlier } from "./timeline"
+import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage, VISUALS_PROMPT, VISUALS_REPLY, VISUAL_SVG } from "./model"
 
 const exec = promisify(execFile)
 const SAVED = "dashboard.html"
@@ -15,16 +16,79 @@ const EXPECT_TIMEOUT_MS = 15_000
 const TEST_TIMEOUT_MS = 60_000 + LIVE_MS
 const LAST_CODE_CARD = '[data-testid="tool-card"][data-tool="code"]:not([data-nested])'
 
-test("a page the agent renders opens in Artifacts beside the chat, versioned and saved to the project", async ({ page }, info) => {
-  test.setTimeout(TEST_TIMEOUT_MS)
+async function openSession(page: Page, name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const root = join(runtime.project, `artifacts-${info.project.name}`)
+  const root = join(runtime.project, name)
   await mkdir(root)
   await exec("git", ["init", "-b", "artifacts"], { cwd: root, env: runtime.env })
-  await page.addInitScript((key) => localStorage.setItem(key, "on"), ARTIFACTS_AUTO_OPEN_KEY)
+  await page.addInitScript((key) => { if (window === top) localStorage.setItem(key, "on") }, ARTIFACTS_AUTO_OPEN_KEY)
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
+  return root
+}
+
+test("inline charts, tables and standalone SVGs survive replay without opening Artifacts", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  await page.emulateMedia({ colorScheme: null })
+  await page.addInitScript(() => { if (window === top) localStorage.setItem("caudra-theme", "dark") })
+  const root = await openSession(page, `visuals-${info.project.name}`)
+  await page.getByTestId("prompt").fill(VISUALS_PROMPT)
+  await page.getByTestId("send").click()
+  const reply = page.getByText(VISUALS_REPLY, { exact: true })
+  await expect(reply).toBeVisible({ timeout: EXPECT_TIMEOUT_MS })
+  const cards = page.getByTestId("inline-visual")
+  const panel = page.getByTestId("media-panel")
+  await expect(panel).toHaveCount(0)
+  await expect(cards).toHaveCount(3)
+  const first = cards.filter({ hasText: "Timing" })
+  await revealEarlier(page, first)
+  await first.scrollIntoViewIfNeeded()
+  const chart = first.locator("iframe")
+  if (info.project.name === "phone") await first.getByText("Tap to interact").tap()
+  await chart.contentFrame().getByRole("button", { name: /view as table/i }).click()
+  await expect(chart.contentFrame().getByRole("table")).toBeVisible()
+  const measurements = cards.filter({ hasText: "Measurements" })
+  if (info.project.name === "phone") await measurements.getByText("Tap to interact").tap()
+  const table = measurements.locator("iframe").contentFrame()
+  await table.getByRole("button", { name: "ms" }).click()
+  await expect(table.locator("tbody")).toContainText("second")
+  await table.getByRole("searchbox").fill("first")
+  await expect(table.locator("tbody")).toContainText("first")
+
+  await page.reload()
+  await expect(reply).toBeVisible()
+  await expect(cards).toHaveCount(3)
+  await expect(panel).toHaveCount(0)
+  const card = cards.last()
+  await card.scrollIntoViewIfNeeded()
+  const frame = card.locator("iframe")
+  await expect(frame).toHaveAttribute("sandbox", "")
+  await expect(frame).toHaveAttribute("src", /svg-frame\?/)
+  await expect(frame.contentFrame().locator("rect").first()).toHaveCSS("fill", "rgb(138, 180, 248)")
+  const rect = await frame.boundingBox()
+  expect(rect!.width / rect!.height).toBeCloseTo(4, 1)
+  await card.getByRole("button", { name: "Zoom in" }).click()
+  await expect.poll(async () => (await frame.boundingBox())!.width).toBeGreaterThan(rect!.width)
+  const download = page.waitForEvent("download")
+  await card.getByRole("button", { name: /download/i }).click()
+  const saved = await download
+  expect(saved.suggestedFilename()).toMatch(/\.svg$/)
+  expect(await readFile(await saved.path(), "utf8")).toBe(VISUAL_SVG)
+  await card.getByRole("button", { name: "Expand" }).click()
+  await expect(panel.locator("iframe")).toHaveAttribute("sandbox", "")
+  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  const dialog = page.getByTestId("save-as")
+  const file = dialog.getByRole("textbox", { name: "File name" })
+  await expect(file).toHaveValue("Stages.svg")
+  await dialog.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(await readFile(join(root, "Stages.svg"), "utf8")).toBe(VISUAL_SVG)
+})
+
+test("a page the agent renders opens in Artifacts beside the chat, versioned and saved to the project", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  const root = await openSession(page, `artifacts-${info.project.name}`)
   await page.getByTestId("prompt").fill(ARTIFACTS_PROMPT)
   await page.getByTestId("send").click()
   const panel = page.getByTestId("media-panel")

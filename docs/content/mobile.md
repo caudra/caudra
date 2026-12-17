@@ -170,6 +170,7 @@ Replies show images, links, code, and cards that you can tap.
 - File links open in the editor, and numbered footnotes open in a sheet.
 - `Copy code` copies a code block.
 - Code blocks and the commands in tool cards are coloured by language. The body of a heredoc, such as the lines after `python3 - <<'PY'`, takes the colours of the program that reads it.
+- A shell card shows its command one statement to a line, and breaks long `&&` chains and pipelines after each operator. A `code` card lays out its snippet the way Prettier lays out TypeScript. `Copy code` copies the text as written.
 - A `Review` card pairs each quoted passage with its comment.
 - Tap a document card to open it. For example, a PDF opens in the phone's viewer.
 

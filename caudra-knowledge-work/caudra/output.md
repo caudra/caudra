@@ -13,6 +13,15 @@ A skill that calls for an artifact, a page, or a view the user opens beside the 
 
 A page the skill would present as slides is the same: one HTML page with a section per slide, unless the user asks for a slide file.
 
+## A chart or table in the reply
+
+When an answer rests on a trend, a ranking, or rows the user will want to sort, show it in the reply with the `render` module. It shows in the web UI just before the reply, beside any page the skill keeps rather than instead of it.
+
+- `await render.chart({ title, type, rows, x, y })` draws a `"line"`, `"bar"`, or `"scatter"` chart. `rows` is an array of objects, one per row. `x` names the field for the horizontal axis, and `y` names one field or an array of fields.
+- `await render.table({ title, rows, columns })` shows rows the user can sort and filter.
+
+Never drop rows to fit. When the data is too large for a table, aggregate it first, or build a workbook with `sheet`. `help("render")` lists the other options.
+
 ## A workbook
 
 Build and edit `.xlsx` workbooks with the `sheet` module of the `code` tool: `sheet.create`, `sheet.write` with formulas, then `sheet.read` to check the computed values and `errors`. `help("sheet")` has the rest. Formulas stay live, so a total the user can audit is a formula, not a typed number.

@@ -7,13 +7,14 @@ import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { boxedHeader } from "@/chat/output-box"
 import { rowName } from "@/chat/tools/model"
 import { batchCalls, nestedHeader, nestedOpened, parsedOutput, PRINTED, RETURNED, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, type NestedCall, type Runner } from "@/chat/tools/nested"
-import { kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
+import { isShellLanguage, kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { mediaKey, outputMedia } from "@/media/model"
 import { CallDecisions, DecisionChips } from "~/chat/decisions"
 import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { RowActions } from "~/chat/row-sheet"
+import { CommandBlock, SnippetBlock } from "~/chat/tools/command"
 import { useFoldKey } from "~/chat/services"
 import { DecisionAnswerBody } from "~/chat/tools/decision-answer"
 import { Delegated } from "~/chat/tools/delegated"
@@ -31,11 +32,11 @@ import { CodeBlock } from "~/markdown/code-block"
 import { toolIcons } from "~/ui/icons"
 
 type Body<K extends OutputKind> = ComponentType<BodyProps<OutputOf<K>>>
-type MediaKind = "Image" | "SavedImage" | "HtmlRender"
+type MediaKind = "Image" | "SavedImage" | "HtmlRender" | "SvgRender"
 
 /** Outputs whose media shows under the row of the call the conversation
  * shows, so their body only names it, never spells out its bytes. */
-const MEDIA: ReadonlySet<OutputKind> = new Set<MediaKind>(["Image", "SavedImage", "HtmlRender"])
+const MEDIA: ReadonlySet<OutputKind> = new Set<MediaKind>(["Image", "SavedImage", "HtmlRender", "SvgRender"])
 
 /** Every other output kind the server sends, by the key it sends it under.
  * Add a kind here, as nothing else chooses a body. The three edit kinds share
@@ -114,7 +115,14 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
           <Fold line={<ToolLine parts={parts} icon={toolIcons[entry.icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <BodyFold value={scope}>
               <View className="gap-1">
-                {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+                {call.source &&
+                  (isShellLanguage(call.source.language) ? (
+                    <CommandBlock command={call.source.code} drafting={call.execution === "drafting"} />
+                  ) : call.source.language === SNIPPET_LANGUAGE ? (
+                    <SnippetBlock source={call.source.code} />
+                  ) : (
+                    <CodeBlock text={call.source.code} language={call.source.language} />
+                  ))}
                 {box.held ? (
                   <NestedOutputBox call={call} output={output} />
                 ) : (
@@ -170,7 +178,7 @@ function CodeBody({ value, depth, runner, input }: BodyProps<OutputOf<"Code">>) 
   const ending = snippetEnding(value.outcome)
   return (
     <>
-      {source !== "" && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
+      {source !== "" && <SnippetBlock source={source} />}
       {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={runner?.id ?? ""} />}
       {value.stdout && (
         <>

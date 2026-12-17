@@ -1,0 +1,30 @@
+:root {
+  color-scheme: light dark;
+  --background: light-dark(#fff, #19191d);
+  --foreground: light-dark(#18181b, #fafafa);
+  --muted: light-dark(#f4f4f5, #27272a);
+  --muted-foreground: light-dark(#52525b, #b4b4bf);
+  --primary: var(--foreground);
+  --primary-foreground: var(--background);
+  --border: light-dark(#e4e4e7, #414147);
+  --accent: var(--muted);
+  --accent-foreground: var(--foreground);
+  background: var(--background);
+  color: var(--foreground);
+  font: 14px/1.5 system-ui, sans-serif;
+}
+body { margin: 0; display: flow-root; }
+:where(button, input, select, textarea) {
+  box-sizing: border-box;
+  font: inherit;
+  color: inherit;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+}
+:where(button:enabled) { cursor: pointer; font-weight: 500; }
+:where(button:disabled) { opacity: .5; }
+:where(button:enabled:hover) { background: var(--accent); color: var(--accent-foreground); }
+:where(:focus-visible) { outline: 2px solid var(--primary); outline-offset: 2px; }

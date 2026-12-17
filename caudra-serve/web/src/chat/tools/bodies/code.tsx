@@ -2,13 +2,13 @@ import { useContext, useMemo } from "react"
 
 import { CallDecisionContext } from "#web/chat/tools/decisions"
 import { jsonTree, printedPieces } from "@/chat/json-tree"
-import { CodeBlock } from "#web/chat/code-block"
+import { SnippetBlock } from "#web/chat/command-block"
 import { DrawingDrafts } from "#web/chat/tools/bodies/drawing-drafts"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
 import { Caption, Entries, Text, Unstarted, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { NestedCalls } from "#web/chat/tools/bodies/nested"
 import { SheetDrafts } from "#web/chat/tools/bodies/sheet-drafts"
-import { PRINTED, RETURNED, rowRunner, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "@/chat/tools/nested"
+import { PRINTED, RETURNED, rowRunner, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "@/chat/tools/nested"
 
 /** A value the snippet returned: a tree where it reads as JSON, its text otherwise. */
 function Returned({ text }: { text: string }) {
@@ -29,7 +29,7 @@ export function CodeBody({ value, depth, scope, runner, input }: BodyProps<Outpu
   const unstarted = useContext(Unstarted)
   return (
     <>
-      {source && <CodeBlock text={source} language={SNIPPET_LANGUAGE} />}
+      {source && <SnippetBlock source={source} />}
       {source && unstarted && <SheetDrafts source={source} />}
       {source && unstarted && <DrawingDrafts source={source} />}
       {calls.length > 0 && <NestedCalls calls={calls} depth={depth} scope={scope} />}

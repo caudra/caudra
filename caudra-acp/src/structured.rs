@@ -29,6 +29,7 @@ use tracing::warn;
 use workcell_output_filter::{incomplete_escape_start, strip_escape_sequences};
 
 use crate::errors::{internal, invalid_params};
+use crate::laid_out::{LAID_OUT, laid_out};
 use crate::notices::{LiveNotices, ReplayedNotice};
 use crate::outbound::Outbound;
 use crate::translate::{self, META_COMMISSION, META_NAMESPACE};
@@ -51,9 +52,10 @@ pub(crate) const TAIL_LINES: usize = 300;
 const TAIL_WINDOW_BYTES: usize = 2 * PAGE_BYTES;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 12] = [
+const STRUCTURED_FIELDS: [&str; 13] = [
     OUTPUT,
     CARD,
+    LAID_OUT,
     "preview",
     ANNOTATION,
     RESULT_TOKENS,
@@ -71,6 +73,9 @@ const MESSAGE_FIELDS: [&str; 2] = [MODEL, THINKING];
 /// The hints a client draws a call's row with.
 pub(crate) const CARD: &str = "card";
 const OUTPUT: &str = "output";
+/// The renders a deferred output holds, each beside its [`RENDER_PATH`].
+const RENDERS: &str = "renders";
+const RENDER_PATH: &str = "path";
 /// What a call that has not started waits on, `null` once it waits no more.
 pub(crate) const STAGE: &str = "stage";
 /// The text a call's card shows beside its header.
@@ -176,9 +181,10 @@ fn handle(text: &str) -> String {
     format!("{:016x}", hash.finish())
 }
 
-pub(crate) fn bounded(
-    value: &impl Serialize,
-) -> Result<(Value, Option<Arc<str>>), serde_json::Error> {
+/// A payload as a client is sent it, and the whole text when that payload only stands in for it.
+pub(crate) type Bounded = Result<(Value, Option<Arc<str>>), serde_json::Error>;
+
+pub(crate) fn bounded(value: &impl Serialize) -> Bounded {
     let text = serde_json::to_string(value)?;
     if text.len() <= INLINE_BYTES {
         return Ok((serde_json::from_str(&text)?, None));
@@ -187,6 +193,48 @@ pub(crate) fn bounded(
         json!({ "deferred": true, "bytes": text.len(), "handle": handle(&text) }),
         Some(text.into()),
     ))
+}
+
+/// [`bounded`] for a tool's output. A deferred output still lists the renders it holds, so a
+/// client shows them without reading the output's pages.
+pub(crate) fn bounded_output(output: &ToolOutput) -> Bounded {
+    let (mut value, text) = bounded(output)?;
+    if text.is_some() {
+        let mut found = Vec::new();
+        renders(output, &mut Vec::new(), &mut found);
+        if !found.is_empty() {
+            value[RENDERS] = Value::Array(found);
+        }
+    }
+    Ok((value, text))
+}
+
+/// The renders `output` holds, each with its `path` from `output`: the index of a batch's entry
+/// or of a `code` run's call, outermost first.
+fn renders(output: &ToolOutput, path: &mut Vec<usize>, found: &mut Vec<Value>) {
+    let nested: Vec<(usize, &ToolOutput)> = match output {
+        ToolOutput::HtmlRender { .. } | ToolOutput::SvgRender { .. } => {
+            found.push(json!({ RENDER_PATH: path, OUTPUT: output }));
+            return;
+        }
+        ToolOutput::Batch { entries, .. } => entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| Some((index, entry.output.as_ref()?)))
+            .collect(),
+        ToolOutput::Code(run) => run
+            .calls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, call)| Some((index, call.hosted.as_ref()?.output.as_ref()?)))
+            .collect(),
+        _ => return,
+    };
+    for (index, output) in nested {
+        path.push(index);
+        renders(output, path, found);
+        path.pop();
+    }
 }
 
 #[derive(Default)]
@@ -452,10 +500,10 @@ pub(crate) fn replay(
                 let Some((name, effect, title)) = calls.get(&id) else {
                     continue;
                 };
-                let Some(output) = outputs.get(&id) else {
+                let Some(stored) = outputs.get(&id) else {
                     continue;
                 };
-                let Ok((output, _)) = bounded(output) else {
+                let Ok((output, _)) = bounded_output(stored) else {
                     continue;
                 };
                 let record = records.get(&id);
@@ -469,6 +517,9 @@ pub(crate) fn replay(
                 };
                 let mut fields = json!({ OUTPUT: Value::Null, ANNOTATION: Value::Null, CARD: policy.hints(name, *effect, title, tense, false) });
                 fields[OUTPUT] = output;
+                if let Some(snippets) = laid_out(None, Some(stored)) {
+                    fields[LAID_OUT] = snippets;
+                }
                 if let Some(documents) = documents.get(&id) {
                     fields["documents"] = json!(documents);
                 }
@@ -944,7 +995,7 @@ impl Stream {
     ) -> Option<Value> {
         let notice = self::event(event)?;
         let id = CallId::generate().to_string();
-        let notice = self.payload(&id, &notice, outbound);
+        let notice = self.payload(&id, bounded(&notice), outbound);
         Some(json!({ "sessionId": session, "runId": run, "eventId": id, "event": notice }))
     }
 
@@ -1019,7 +1070,13 @@ impl Stream {
                     fields.insert(PROVENANCE.into(), json!(Provenance::Early));
                 }
                 if let Some(output) = &start.output {
-                    fields.insert(OUTPUT.into(), self.payload(&start.id, output, outbound));
+                    fields.insert(
+                        OUTPUT.into(),
+                        self.payload(&start.id, bounded_output(output), outbound),
+                    );
+                }
+                if let Some(snippets) = laid_out(start.input.as_ref(), start.output.as_ref()) {
+                    fields.insert(LAID_OUT.into(), snippets);
                 }
                 fields.insert(ANNOTATION.into(), json!(start.annotation));
                 fields.insert(
@@ -1043,8 +1100,11 @@ impl Stream {
                     .unwrap_or_else(|| (effect(registry, &done.tool, None), done.tool.to_string()));
                 fields.insert(
                     OUTPUT.into(),
-                    self.payload(&done.id, &done.output, outbound),
+                    self.payload(&done.id, bounded_output(&done.output), outbound),
                 );
+                if let Some(snippets) = laid_out(None, Some(&done.output)) {
+                    fields.insert(LAID_OUT.into(), snippets);
+                }
                 fields.insert(ANNOTATION.into(), json!(done.annotation));
                 fields.insert(STAGE.into(), Value::Null);
                 fields.insert(
@@ -1070,7 +1130,10 @@ impl Stream {
                 ..
             } => {
                 if let Some(preview) = preview(event) {
-                    fields.insert("preview".into(), self.payload(id, &preview, outbound));
+                    fields.insert(
+                        "preview".into(),
+                        self.payload(id, bounded(&preview), outbound),
+                    );
                 }
                 let (effect, tense, drafting) = match self.calls.get(id) {
                     Some((effect, _)) => (*effect, Tense::Present, false),
@@ -1096,8 +1159,8 @@ impl Stream {
         fields.into()
     }
 
-    fn payload(&self, id: &str, value: &impl Serialize, outbound: &Outbound) -> Value {
-        match bounded(value) {
+    fn payload(&self, id: &str, serialized: Bounded, outbound: &Outbound) -> Value {
+        match serialized {
             Ok((value, text)) => {
                 if let Some(text) = text {
                     outbound.keep_output(id, text);

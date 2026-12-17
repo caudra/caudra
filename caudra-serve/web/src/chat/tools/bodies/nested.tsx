@@ -5,6 +5,8 @@ import { nestedScope } from "@/chat/child-calls"
 import { DelegatedCall } from "#web/chat/children/delegated-call"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CodeBlock } from "#web/chat/code-block"
+import { CommandBlock, SnippetBlock } from "#web/chat/command-block"
+import { isShellLanguage } from "@/chat/tools/output"
 import { RowDetails, useRowDetailsKey } from "#web/chat/row-details"
 import { CopyMenuItem } from "#web/chat/row-menu"
 import { STICKY_SCOPE } from "#web/chat/sticky"
@@ -13,7 +15,7 @@ import { FallbackBody, OutputBody } from "#web/chat/tools/bodies/output"
 import { ToolHeader } from "#web/chat/tools/header"
 import { DecisionAnswerBody } from "#web/chat/tools/bodies/decision-answer"
 import { copyValue, rowName, toolDetails } from "@/chat/tools/model"
-import { nestedHeader, nestedOpened, parsedOutput, type NestedCall } from "@/chat/tools/nested"
+import { nestedHeader, nestedOpened, parsedOutput, SNIPPET_LANGUAGE, type NestedCall } from "@/chat/tools/nested"
 import { Nest } from "#web/chat/tools/nesting"
 import { NestedOutputBox, useOutputBox } from "#web/chat/tools/output-box"
 import { boxedHeader } from "@/chat/output-box"
@@ -25,6 +27,13 @@ import { OpenShell, useShellOf } from "#web/chat/shells/open-shell"
 import { toolIcons } from "#web/chat/tools/icons"
 import { toolEntry } from "@/chat/tools/registry"
 import { ServicesContext } from "@/chat/transcript"
+
+/** A nested call's command or snippet, laid out as the same source is at the top level. */
+function NestedSource({ source }: { source: NonNullable<NestedCall["source"]> }) {
+  if (isShellLanguage(source.language)) return <CommandBlock command={source.code} />
+  if (source.language === SNIPPET_LANGUAGE) return <SnippetBlock source={source.code} />
+  return <CodeBlock text={source.code} language={source.language} />
+}
 
 /** One call inside another, drawn by the same header and the same bodies as a
  * call of the turn's own, its pin kept under its parent's `scope`. While it
@@ -56,7 +65,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
       <Nest>
         {open && (
           <div className="tool-body">
-            {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+            {call.source && <NestedSource source={call.source} />}
             {box.held ? (
               <NestedOutputBox ref={box.ref} call={call} output={output} />
             ) : (

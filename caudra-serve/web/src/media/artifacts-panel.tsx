@@ -10,8 +10,8 @@ import { DRAWING_LIMITS } from "@/drawing/limits"
 import { MAX_IMAGE_BYTES, MAX_TEXT_BYTES, imageRefusal, textAttachment, type Attachment } from "@/composer/draft"
 import { toBase64 } from "@/lib/base64"
 import { randomId } from "@/lib/random-id"
-import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtifact, sessionArtifacts, versionChoice, type Artifact } from "@/media/artifacts"
-import { MEDIA_CAPABILITIES, previewKind, type MediaItem, type MediaSource } from "@/media/model"
+import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactFileName, selectArtifact, sessionArtifacts, shownChoice, versionChoice, type Artifact, type ArtifactChoice } from "@/media/artifacts"
+import { MEDIA_CAPABILITIES, isInline, previewKind, type MediaItem, type MediaSource } from "@/media/model"
 import { mediaUrl } from "@/media/schema"
 import { liveSheet, previewText } from "@/media/sheet"
 import type { Made } from "@/sessions/send-to"
@@ -56,7 +56,17 @@ export default function ArtifactsPanel() {
   const entities = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).entities)
   const turns = useApp((state) => ((sessionId ? state.sessions[sessionId] : null) ?? EMPTY_TRANSCRIPT).turns)
   const artifacts = useMemo(() => sessionArtifacts(itemsOf({ entities, turns })), [entities, turns])
-  const selection = selectArtifact(artifacts, search)
+  // An unpinned panel normally follows new work. Inline publications update the list only.
+  const [following, setFollowing] = useState<{ route: string; choice: ArtifactChoice } | null>(null)
+  const route = JSON.stringify([sessionId, search.artifact])
+  const latest = selectArtifact(artifacts, search)
+  const current = latest?.artifact.versions[latest.version]
+  const hold = current && !latest?.pinned && isInline(current.item) && following?.route === route
+  const selection = (hold && following ? selectArtifact(artifacts, following.choice) : null) ?? latest
+  useEffect(() => {
+    if (!current || latest?.pinned) setFollowing(null)
+    else if (!hold) setFollowing({ route, choice: shownChoice(current.item, current.origins[0]) })
+  }, [route, current, latest?.pinned, hold])
   const stray = useStrayMedia(selection === null ? search.media : undefined, node)
   const [listing, setListing] = useState(false)
   if (!signedIn) return <p className="media-placeholder">Sign in to view media.</p>
@@ -68,6 +78,7 @@ export default function ArtifactsPanel() {
   const onDisk = item?.kind === "sheet" ? liveSheet(item, worktree()) : null
   const live = selection?.pinned === false ? onDisk : null
   const show = (artifact: Artifact) => {
+    setFollowing(null)
     setListing(false)
     setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: artifact.id })
   }
@@ -85,7 +96,10 @@ export default function ArtifactsPanel() {
                 aria-label="Version"
                 className="h-8 rounded-md border bg-background px-2 text-xs"
                 value={selection.version}
-                onChange={(event) => setPanel(ARTIFACTS_PANEL, versionChoice(selection.artifact, Number(event.target.value)))}
+                onChange={(event) => {
+                  setFollowing(null)
+                  setPanel(ARTIFACTS_PANEL, versionChoice(selection.artifact, Number(event.target.value)))
+                }}
               >
                 {selection.artifact.versions.map((_, index) => (
                   <option key={index} value={index}>

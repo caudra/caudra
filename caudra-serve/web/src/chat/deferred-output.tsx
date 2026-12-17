@@ -12,7 +12,7 @@ import { Button } from "#web/components/ui/button"
 /** A stored output too large to send with its call: a preview read from its
  * first page, and the whole of it, parsed and drawn by its body, once the
  * reader asks for it. */
-export function DeferredBody({ id, deferred }: { id: string; deferred: DeferredOutput }) {
+export function DeferredBody({ id, scope, deferred }: { id: string; scope?: string; deferred: DeferredOutput }) {
   const { outputPage } = useContext(ServicesContext)
   const pages = useRef<string[]>([])
   const busy = useRef(false)
@@ -61,7 +61,7 @@ export function DeferredBody({ id, deferred }: { id: string; deferred: DeferredO
     <div className="flex flex-col gap-2 text-xs" data-testid="deferred-output">
       {parsed.success ? (
         <ExitInHeader value={false}>
-          <OutputBody output={parsed.data} scope={`${id}:${deferred.handle}`} />
+          <OutputBody output={parsed.data} scope={scope ?? `${id}:${deferred.handle}`} />
         </ExitInHeader>
       ) : previewed.success ? (
         <BoundedText text={previewed.data.body ?? previewed.data.preview ?? "Preview loaded."} className="tool-text" />

@@ -26,6 +26,7 @@ mod estimate;
 mod fork;
 mod goal_state;
 mod implement;
+mod laid_out;
 mod lifecycle;
 mod listing;
 mod mcp_resources;

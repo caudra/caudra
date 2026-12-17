@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
+import { nestedScope } from "@/chat/child-calls"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import { matchingRows, turnStops } from "@/chat/navigation"
@@ -29,6 +30,48 @@ function session(...events: ChatEvent[]): ChatSession {
 }
 
 const shape = (derived: DerivedRows) => derived.rows.map((row) => ("ids" in row ? [row.kind, row.ids] : [row.kind, row.id]))
+
+const render = (id: string, output: Record<string, unknown>): ChatEvent => says({
+  sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", _meta: { caudra: { output } }
+})
+const visual = (digit: string, title: string | null = "Diagram") => ({
+  SvgRender: { title, bytes: 1, media: { sha256: digit.repeat(64), bytes: 1 }, display: "inline", view_box: [0, 0, 40, 30] }
+})
+
+test("the last revision per format follows work, precedes the streaming reply, and stays in its turn", () => {
+  const current = session(
+    prompt("u1"), reply("a1", "Looking"), call("1"), render("1", visual("a")),
+    call("2"), render("2", { HtmlRender: { title: "Diagram", bytes: 1, media: { sha256: "b".repeat(64), bytes: 1 }, display: "inline" } }),
+    call("3"), render("3", visual("c")), call("4"), done("4")
+  )
+  const rows = rowDeriver()
+  const before = rows(current)
+  expect(before.map((row) => row.kind)).toEqual(["prompt", "reply", "work-group", "visual", "visual"])
+  expect(before.at(-1)).toMatchObject({ footer: "u1", media: { kind: "svg", source: { sha256: "c".repeat(64) } } })
+  const streaming = reduce(current, [reply("a2", "Here")])
+  const during = rows(streaming)
+  expect(during.at(-2)?.key).toBe(before.at(-1)?.key)
+  expect(during.at(-1)).toMatchObject({ kind: "reply", footer: "u1" })
+  expect(rows(reduce(streaming, [reply("a2", " it is.")]))).toBe(during)
+  const later = reduce(streaming, [prompt("u2"), call("5"), render("5", visual("d"))])
+  const replay = deriveRows(null, later).rows
+  expect(replay.filter((row) => row.kind === "visual").map(({ media }) => media.render.media.sha256[0])).toEqual(["b", "c", "d"])
+})
+
+test("cancelling later work leaves the published card at turn end without a final reply", () => {
+  const cancelled = session(prompt("u"), call("1"), render("1", visual("a")), call("2"),
+    { type: "turn-ended", promptId: "u", stopReason: "cancelled", error: null })
+  expect(deriveRows(null, cancelled).rows.at(-1)).toMatchObject({ kind: "visual", footer: "u" })
+})
+
+test("deferred render references retain nested scopes and separate untitled cards without reading the full output", () => {
+  const output = { deferred: true, bytes: 500000, handle: "opaque", renders: [
+    { path: [0, 1], output: visual("a", null) }, { path: [1], output: visual("b", null) }
+  ] }
+  const { rows } = deriveRows(null, session(prompt("u"), call("1"), render("1", output)))
+  const [tool] = rowIds(rows[1])
+  expect(rows.filter((row) => row.kind === "visual").map(({ id }) => id)).toEqual([nestedScope(nestedScope(tool, 0), 1), nestedScope(tool, 1)])
+})
 
 let noticeCount = 0
 /** An observation, quiet unless `fields` give it a tone or decisions. */

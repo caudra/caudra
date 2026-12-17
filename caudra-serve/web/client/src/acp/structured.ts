@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { documentSchema, drawingOutputSchema, graphOutputSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema } from "../media/schema"
+import { documentSchema, drawingOutputSchema, graphOutputSchema, htmlRenderSchema, sheetOutputSchema, storedMediaSchema, svgRenderSchema } from "../media/schema"
 import { commissionStateSchema } from "@/inbox/api"
 import { taskOutputSchema } from "@/acp/tasks"
 
@@ -166,6 +166,7 @@ const docsOutputSchema = z.strictObject({
   changes: count.optional(), cut: z.boolean().optional(), text: z.string(),
 })
 
+const renderOutput = z.union([z.strictObject({ HtmlRender: htmlRenderSchema }), z.strictObject({ SvgRender: svgRenderSchema })])
 export const toolOutputSchema = z.union([
   z.strictObject({ Plain: textOutput }), z.strictObject({ Markdown: textOutput }), z.strictObject({ ReadDir: textOutput }),
   z.strictObject({ ReadCode: z.strictObject({ path: z.string(), start_line: count, lines: strings, total_lines: count, instructions: instructions.nullable() }) }),
@@ -187,7 +188,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Instructions: z.strictObject({ blocks: instructions }) }),
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),
   z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), media: storedMediaSchema.optional(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
-  z.strictObject({ HtmlRender: htmlRenderSchema }),
+  ...renderOutput.options,
   z.strictObject({ Sheet: sheetOutputSchema }),
   z.strictObject({ Drawing: drawingOutputSchema }),
   z.strictObject({ Graph: graphOutputSchema }),
@@ -198,7 +199,10 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])
 
-export const deferredOutputSchema = z.strictObject({ deferred: z.literal(true), bytes: count, handle: z.string() })
+export const deferredOutputSchema = z.strictObject({
+  deferred: z.literal(true), bytes: count, handle: z.string(),
+  renders: z.array(z.strictObject({ path: z.array(count), output: renderOutput })).optional(),
+})
 const verbsSchema = z.strictObject({ plain: z.string(), present: z.string(), past: z.string() })
 export const cardHintsSchema = z.strictObject({
   collapsed: z.boolean(), compact: z.boolean(), write: z.boolean(), row: z.boolean(),
@@ -225,6 +229,7 @@ export const structuredToolSchema = z.looseObject({
   durationMs: count.optional().catch(undefined), resultTokens: count.optional().catch(undefined),
   provenance: provenanceSchema.nullable().optional().catch(undefined), revised: z.literal(true).optional().catch(undefined),
   abandoned: abandonedSchema.nullable().optional().catch(undefined),
+  laidOut: z.record(z.string(), z.string()).optional().catch(undefined),
 })
 export const outputPageSchema = z.strictObject({
   handle: z.string(), bytes: count, offset: count, nextOffset: count.nullable(), text: z.string(),

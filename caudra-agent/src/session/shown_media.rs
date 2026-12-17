@@ -142,6 +142,7 @@ impl ShownMedia {
                 self.pages.insert(media.sha256.clone());
                 self.file(media);
             }
+            ToolOutput::SvgRender { media, .. } => self.file(media),
             ToolOutput::Image { source, .. } => self.image(source),
             ToolOutput::SavedImage { media, .. } => media.iter().for_each(|media| self.file(media)),
             ToolOutput::Sheet(sheet) => {

@@ -157,7 +157,7 @@ export function resultHolds(annotation: string | null, resultTokens: number | nu
 
 /** States worth a word beside the target; a running or settled call says it with its verb. */
 const STATE_QUALIFIED: ReadonlySet<Execution> = new Set(["drafting", "queued", "awaitingApproval", "cancelling", "cancelled", "unknown"])
-const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode", "Image", "SavedImage", "HtmlRender", "Answers"])
+const CARD_OUTPUTS: ReadonlySet<string> = new Set(["Diff", "Patch", "WriteCode", "Image", "SavedImage", "HtmlRender", "SvgRender", "Answers"])
 const REPORT_FAMILY = "report_to_parent"
 /** What a search that found nothing answers with, as `caudra-agent` spells it. */
 const NO_FILES_FOUND = "No files found"

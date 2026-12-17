@@ -6,7 +6,7 @@ import pageReply from "./page-reply.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"
 import { testNodeId } from "@/test/ids"
-import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, pageReplySchema, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
+import { documentSchema, downloadTicketSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, pageReplySchema, playTicketSchema, promptMediaSchema, svgFrameTicketSchema, svgRenderSchema } from "./schema"
 
 const LINKED = testNodeId("linked")
 /** Ids no node has: too short, too long, a character outside base64url, and
@@ -16,6 +16,17 @@ const MALFORMED_NODES = ["a".repeat(42), "a".repeat(44), `${"a".repeat(42)}=`, "
 function onNode(url: string, node: string): string {
   return url.replace("/f/self/", `/f/${node}/`)
 }
+
+test("render outputs validate display, byte counts and finite SVG geometry", () => {
+  const page = { ...fixture.output.HtmlRender, display: "inline" as const }
+  const svg = { ...page, view_box: [-10, -5, 600, 300] as [number, number, number, number] }
+  expect(htmlRenderSchema.parse(page)).toEqual(page)
+  expect(svgRenderSchema.parse(svg)).toEqual(svg)
+  expect(svgRenderSchema.safeParse(page).success).toBe(false)
+  expect(htmlRenderSchema.safeParse(svg).success).toBe(false)
+  for (const bad of [{ display: "popup" }, { bytes: svg.bytes + 1 }, { view_box: [0, 0, 1, 0] }, { view_box: [0, Infinity, 4, 4] }])
+    expect(svgRenderSchema.safeParse({ ...svg, ...bad }).success).toBe(false)
+})
 
 test("parses the Rust HTML render fixture", () => {
   const page = htmlRenderSchema.parse(fixture.output.HtmlRender)

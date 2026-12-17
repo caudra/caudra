@@ -97,6 +97,19 @@ describe("an approval card", () => {
     }
   })
 
+  test.each<[string, string | null, string]>([
+    ["a shell command laid out", "shell", "cd web &amp;&amp;\n  bun install &amp;&amp;\n  bun run build"],
+    ["another tool's command as written", "terminal_send", "cd web &amp;&amp; bun install &amp;&amp; bun run build"],
+  ])("shows %s", (_name, toolName, shown) => {
+    const ask: Extract<Ask, { kind: "permission" }> = {
+      kind: "permission",
+      requestId: 1,
+      toolCall: { toolCallId: "call", title: "Run", rawInput: { command: "cd web && bun install && bun run build" }, _meta: { caudra: { toolName } } },
+      options: [],
+    }
+    expect(render(ask)).toContain(`>${shown}</`)
+  })
+
   test("opens the raw input of a call it has no preview for", async () => {
     const ask: Extract<Ask, { kind: "permission" }> = {
       kind: "permission",

@@ -156,6 +156,17 @@ test("the panel follows the artifact changed last at its latest version", async 
   expect(buttonNamed(SHOW_LATEST)).toBeUndefined()
 })
 
+test("inline publications leave an open panel on its current artifact and version", async () => {
+  const { store, router } = await mount("")
+  const revised = tool("4", { HtmlRender: { title: REPORT, display: "inline", media: { sha256: FIRST, bytes: 1 }, bytes: 1 } })
+  const other = tool("5", { SvgRender: { title: REPORT, view_box: [0, 0, 10, 10], display: "inline", media: { sha256: SECOND, bytes: 1 }, bytes: 1 } })
+  await act(async () => showItems(store, [...ITEMS, revised, other]))
+  expect(version()?.value).toBe("1")
+  expect(router.state.location.search).not.toHaveProperty("artifact")
+  await click(SHOW_LATEST)
+  await settled(() => version()?.value === "2")
+})
+
 test("a chat card's hash pins its version until Show latest", async () => {
   const { router } = await mount(`&media=${FIRST}`)
   expect(version()?.value).toBe("0")
