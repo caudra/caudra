@@ -128,7 +128,11 @@ impl Desktop for FakeDesktop {
         for input in inputs {
             let recorded = {
                 let _standing = match &fence {
-                    Some(fence) => Some(fence.standing().ok_or(DesktopError::TookControl)?),
+                    Some(fence) => {
+                        let standing = fence.standing().ok_or(DesktopError::TookControl)?;
+                        fence.wrote(&input);
+                        Some(standing)
+                    }
                     None => None,
                 };
                 let mut recorded = lock(&self.inputs);

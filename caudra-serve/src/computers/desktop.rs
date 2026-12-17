@@ -2,6 +2,7 @@
 //! input over the computer's VNC session, which take screenshot pixels and refuse a screenshot
 //! the screen no longer matches, and the clipboard through `xclip` as the image's user.
 
+use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use caudra_agent::tools::native::computer::wire::{
     AgentRequest, ClipboardReply, HoldState, MAX_CLIPBOARD_BYTES, PointerButton, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::control::{AgentCursor, HoldEnd, HoldError};
+use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError};
 use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::{DesktopError, DesktopTarget, keys};
 use caudra_computer::registry::{Computers, RegistryError};
@@ -94,7 +95,12 @@ pub(super) async fn answer(
                 .claim(target.computer, control)
                 .map_err(DesktopError::from)?;
             let answer = match text {
-                Some(text) => set_clipboard(computers, &name, &target, expected, text).await?,
+                Some(text) => {
+                    let write = claim.guest_write().map_err(DesktopError::from)?;
+                    set_clipboard(computers, &name, &target, expected, text, &write).await?
+                }
+                // A read the user took the desktop during still ran `xclip -o` in the guest,
+                // and its text is dropped below.
                 None => json!(read_clipboard(computers, &name, &target, expected).await?),
             };
             return match claim.lost() {
@@ -254,13 +260,15 @@ fn not_a_desktop_call(request: &AgentRequest) -> ComputerRefusal {
     }
 }
 
-/// Sets the clipboard of the desktop to `text` with `xclip` as the image's user.
+/// Sets the clipboard of the desktop to `text` with `xclip` as the image's user, killing it once
+/// the user's input stops waiting for `write`.
 async fn set_clipboard(
     computers: Arc<Computers>,
     name: &str,
     target: &DesktopTarget,
     expected: Option<ComputerId>,
     text: String,
+    write: &GuestWrite,
 ) -> Result<Value, ComputerRefusal> {
     if text.len() > MAX_CLIPBOARD_BYTES {
         return Err(ComputerRefusal::ClipboardTooLarge(text.len()));
@@ -275,7 +283,7 @@ async fn set_clipboard(
     spec.process
         .env
         .push((CLIPBOARD_VAR.to_owned(), text.clone()));
-    let (_, code) = bounded_run(computers, name.to_owned(), spec, expected).await?;
+    let (_, code) = bounded_run(computers, name.to_owned(), spec, expected, Some(write)).await?;
     match code {
         Some(0) => Ok(json!({ "bytes": text.len() })),
         Some(code) => Err(ComputerRefusal::Clipboard(format!(
@@ -295,7 +303,7 @@ async fn read_clipboard(
     expected: Option<ComputerId>,
 ) -> Result<ClipboardReply, ComputerRefusal> {
     let spec = xclip(target, GET_CLIPBOARD);
-    let (stdout, _) = bounded_run(computers, name.to_owned(), spec, expected).await?;
+    let (stdout, _) = bounded_run(computers, name.to_owned(), spec, expected, None).await?;
     Ok(clipboard_text(&stdout))
 }
 
@@ -355,17 +363,25 @@ fn clipboard_text(read: &[u8]) -> ClipboardReply {
 }
 
 /// Runs `spec` for at most [`CLIPBOARD_TIMEOUT`], keeping at most one byte more of its output
-/// than a clipboard answers, and killing it once it wrote that much.
+/// than a clipboard answers, and killing it once it wrote that much or the user's input stopped
+/// waiting for `write`.
 async fn bounded_run(
     computers: Arc<Computers>,
     name: String,
     spec: ExecSpec,
     expected: Option<ComputerId>,
+    write: Option<&GuestWrite>,
 ) -> Result<(Vec<u8>, Option<i32>), ComputerRefusal> {
     let mut run = Running(Some(started_run(computers, name, spec, expected).await?));
     let mut stdout = Vec::new();
     let mut code = None;
-    let read = time::timeout(CLIPBOARD_TIMEOUT, async {
+    let cut = async {
+        match write {
+            Some(write) => write.cut().await,
+            None => pending().await,
+        }
+    };
+    let reading = time::timeout(CLIPBOARD_TIMEOUT, async {
         while stdout.len() <= MAX_CLIPBOARD_BYTES
             && let Some(event) = run.next().await.map_err(RegistryError::Backend)?
         {
@@ -379,8 +395,16 @@ async fn bounded_run(
             }
         }
         Ok::<_, ComputerRefusal>(())
-    })
-    .await;
+    });
+    let read = tokio::select! {
+        biased;
+        () = cut => None,
+        read = reading => Some(read),
+    };
+    let Some(read) = read else {
+        run.kill().await;
+        return Err(DesktopError::TookControl.into());
+    };
     let Ok(read) = read else {
         run.kill().await;
         return Err(ComputerRefusal::Clipboard(format!(

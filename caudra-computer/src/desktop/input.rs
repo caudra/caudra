@@ -114,36 +114,53 @@ pub fn scroll(point: Point, dx: i32, dy: i32) -> Vec<Input> {
     inputs
 }
 
-/// What lets go of the keys and buttons `batch` may have left pressed: those still down at its
-/// end once it `finished`, else every one it pressed, as it may have stopped anywhere.
-pub fn releases(batch: &[Input], finished: bool) -> Vec<Input> {
-    let mut keys: Vec<u32> = Vec::new();
-    let mut pointer = None;
-    let mut pressed = false;
-    for input in batch {
+/// The keys and buttons that input written to a desktop left down.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pressed {
+    keys: Vec<u32>,
+    buttons: u8,
+}
+
+impl Pressed {
+    /// Follows `input`, once it was written to the desktop.
+    pub fn wrote(&mut self, input: &Input) {
         match *input {
-            Input::Key { keysym, down } => {
-                if down && !keys.contains(&keysym) {
-                    keys.push(keysym);
-                } else if !down && finished {
-                    keys.retain(|held| *held != keysym);
-                }
+            Input::Key { keysym, down: true } if !self.keys.contains(&keysym) => {
+                self.keys.push(keysym);
             }
-            Input::Pointer { x, y, buttons } => {
-                pointer = Some((x, y));
-                pressed = buttons != 0 || (pressed && !finished);
-            }
+            Input::Key {
+                keysym,
+                down: false,
+            } => self.keys.retain(|held| *held != keysym),
+            Input::Key { .. } => {}
+            Input::Pointer { buttons, .. } => self.buttons = buttons,
         }
     }
-    let mut releases: Vec<Input> = keys
-        .into_iter()
-        .map(|keysym| Input::Key {
-            keysym,
-            down: false,
-        })
-        .collect();
-    releases.extend(pointer.filter(|_| pressed).map(|point| at(point, 0)));
-    releases
+
+    /// What lets go of these before `batch` is sent: every key comes up, and the buttons come up
+    /// at the place of `batch`'s first pointer input, never anywhere else. Buttons stay down,
+    /// and pressed, while `batch` has no pointer input.
+    pub fn release_before(&mut self, batch: &[Input]) -> Vec<Input> {
+        let mut releases: Vec<Input> = self
+            .keys
+            .drain(..)
+            .map(|keysym| Input::Key {
+                keysym,
+                down: false,
+            })
+            .collect();
+        let pointer = batch.iter().find_map(|input| match *input {
+            Input::Pointer { x, y, buttons } => Some(((x, y), buttons)),
+            Input::Key { .. } => None,
+        });
+        if let Some((point, buttons)) = pointer.filter(|_| self.buttons != 0) {
+            self.buttons = 0;
+            if buttons != 0 {
+                releases.push(at(point, 0));
+            }
+        }
+        releases
+    }
 }
 
 #[cfg(test)]
@@ -151,7 +168,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Button, Input, MAX_SCROLL_NOTCHES, Point, click, dom_buttons, drag, releases, scroll,
+        Button, Input, MAX_SCROLL_NOTCHES, Point, Pressed, click, dom_buttons, drag, scroll,
     };
 
     const POINT: Point = (10, 20);
@@ -169,17 +186,39 @@ mod tests {
         }
     }
 
-    #[test_case(vec![key(true), key(false)], true, Vec::new() ; "a_finished_key_press")]
-    #[test_case(vec![key(true), key(false)], false, vec![key(false)] ; "a_key_press_cut_short")]
-    #[test_case(vec![key(true)], true, vec![key(false)] ; "a_key_left_down")]
-    #[test_case(drag(POINT, ELSEWHERE, Button::Left), true, Vec::new() ; "a_finished_drag")]
-    #[test_case(drag(POINT, ELSEWHERE, Button::Left), false, vec![pointer(ELSEWHERE, 0)] ; "a_drag_cut_short")]
-    fn a_batch_releases_what_it_may_have_left_pressed(
-        batch: Vec<Input>,
-        finished: bool,
-        expected: Vec<Input>,
+    const DRAG_PRESSED: usize = 3;
+
+    #[test_case(&[key(true), key(false)], &[pointer(POINT, 1)], &[] ; "a_finished_key_press")]
+    #[test_case(&[key(true)], &[], &[key(false)] ; "a_key_left_down")]
+    #[test_case(&drag(POINT, ELSEWHERE, Button::Left), &[pointer(POINT, 0)], &[] ; "a_finished_drag")]
+    #[test_case(&drag(POINT, ELSEWHERE, Button::Left)[..DRAG_PRESSED], &[key(true)], &[] ; "a_drag_cut_short_before_keys_alone")]
+    #[test_case(&drag(POINT, ELSEWHERE, Button::Left)[..DRAG_PRESSED], &[pointer(POINT, 0)], &[] ; "a_drag_cut_short_before_the_users_move")]
+    #[test_case(&drag(POINT, ELSEWHERE, Button::Left)[..DRAG_PRESSED], &[pointer(POINT, 1)], &[pointer(POINT, 0)] ; "a_drag_cut_short_before_the_users_press")]
+    #[test_case(&[key(true), pointer(ELSEWHERE, 4)], &[key(false), pointer(POINT, 4)], &[key(false), pointer(POINT, 0)] ; "a_key_and_a_button_left_down")]
+    fn what_was_written_comes_up_before_the_next_batch_never_at_the_old_place(
+        written: &[Input],
+        batch: &[Input],
+        expected: &[Input],
     ) {
-        assert_eq!(releases(&batch, finished), expected);
+        let mut pressed = Pressed::default();
+        for input in written {
+            pressed.wrote(input);
+        }
+
+        assert_eq!(pressed.release_before(batch), expected);
+    }
+
+    #[test]
+    fn buttons_stay_pressed_until_a_batch_moves_the_pointer() {
+        let mut pressed = Pressed::default();
+        pressed.wrote(&pointer(ELSEWHERE, 1));
+
+        assert!(pressed.release_before(&[key(true)]).is_empty());
+        assert_eq!(
+            pressed.release_before(&[pointer(POINT, 1)]),
+            [pointer(POINT, 0)]
+        );
+        assert!(pressed.release_before(&[pointer(POINT, 1)]).is_empty());
     }
 
     fn held(inputs: &[Input]) -> Vec<u8> {

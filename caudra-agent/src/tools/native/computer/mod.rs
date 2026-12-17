@@ -1318,20 +1318,27 @@ async fn handoff(
     approved: Option<&String>,
 ) -> Result<Value, String> {
     let name = request.computer().unwrap_or_default().to_owned();
-    let fresh = matches!(request, AgentRequest::Handoff { hold: None, .. });
-    let mut state: HoldState = read_state(ask(ctx, request, approved).await)?;
-    if let (true, HoldState::Waiting { .. }, Some(session)) = (fresh, &state, &ctx.session_id) {
-        app_tabs::open(session.id(), Opening::Desktop { computer: &name });
-    }
-    while let HoldState::Waiting { hold } = state {
-        let Ok(left) = ctx.deadline.remaining() else {
-            break;
-        };
+    let resumed = match request {
+        AgentRequest::Handoff { hold, .. } => hold,
+        _ => None,
+    };
+    let forget = |hold| {
         let forget = AgentRequest::ForgetWait {
             name: name.clone(),
             hold,
         };
-        let mut abandoned = Abandoned(Some(call(ctx, forget, approved, None)));
+        Some(call(ctx, forget, approved, None))
+    };
+    let mut abandoned = Abandoned(forget(resumed));
+    let mut state: HoldState = read_state(ask(ctx, request, approved).await)?;
+    if let (None, HoldState::Waiting { .. }, Some(session)) = (resumed, &state, &ctx.session_id) {
+        app_tabs::open(session.id(), Opening::Desktop { computer: &name });
+    }
+    while let HoldState::Waiting { hold } = state {
+        abandoned.0 = forget(Some(hold));
+        let Ok(left) = ctx.deadline.remaining() else {
+            break;
+        };
         let waiting = AgentRequest::AwaitHandBack {
             name: name.clone(),
             hold,
@@ -1340,13 +1347,11 @@ async fn handoff(
             Timer::after(left.unwrap_or(Duration::MAX)).await;
             None
         });
-        let raced = ctx.cancel.race(waited).await;
-        let forget = abandoned.0.take();
-        match raced {
+        match ctx.cancel.race(waited).await {
             Ok(Some(answer)) => state = read_state(answer)?,
             Ok(None) => break,
             Err(_) => {
-                if let (Some(forget), Some(reach)) = (forget, reach()) {
+                if let (Some(forget), Some(reach)) = (abandoned.0.take(), reach()) {
                     future::or(
                         async {
                             reach.call(forget).await;
@@ -1361,19 +1366,18 @@ async fn handoff(
             }
         }
     }
+    abandoned.0 = None;
     Ok(json!(state))
 }
 
-/// Tells the server the session stopped waiting on a hold when the wait goes without an answer.
+/// Tells the server the session stopped waiting on a hold when the wait goes without an answer,
+/// by the session alone while the hold's id never arrived.
 struct Abandoned(Option<AgentCall>);
 
 impl Drop for Abandoned {
     fn drop(&mut self) {
         if let (Some(forget), Some(reach)) = (self.0.take(), reach()) {
-            smol::spawn(async move {
-                reach.call(forget).await;
-            })
-            .detach();
+            smol::spawn(reach.call(forget)).detach();
         }
     }
 }
@@ -1812,6 +1816,8 @@ async fn download(
 #[cfg(test)]
 pub(crate) mod testing {
     use std::collections::VecDeque;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use async_lock::{Mutex as TurnLock, MutexGuard};
@@ -1823,16 +1829,21 @@ pub(crate) mod testing {
     static SLOT: TurnLock<()> = TurnLock::new(());
     const NO_REPLY: &str = "the fake server has no reply left";
 
-    /// A server that answers each call with the next of `replies`.
+    /// A server that answers each call with the next of `replies`, and never answers the next
+    /// call while `hang` is set.
     pub(crate) struct Fake {
         reason: Option<&'static str>,
         replies: Mutex<VecDeque<AgentReply>>,
         pub calls: Mutex<Vec<AgentCall>>,
+        pub hang: AtomicBool,
     }
 
     impl ComputerReach for Fake {
         fn call(&self, call: AgentCall) -> Answer {
             self.calls.lock().unwrap().push(call);
+            if self.hang.swap(false, Ordering::SeqCst) {
+                return Box::pin(pending());
+            }
             let reply = self
                 .replies
                 .lock()
@@ -1869,6 +1880,7 @@ pub(crate) mod testing {
             reason,
             replies: Mutex::new(replies.into()),
             calls: Mutex::default(),
+            hang: AtomicBool::default(),
         });
         install(Arc::clone(&fake) as Arc<dyn ComputerReach>);
         (fake, turn)
@@ -1884,6 +1896,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -3725,10 +3738,45 @@ mod tests {
             requests[1..],
             [AgentRequest::ForgetWait {
                 name: BOX.to_owned(),
-                hold: HOLD
+                hold: Some(HOLD)
             }]
         );
         assert!(failed);
+    }
+
+    #[test]
+    fn a_handoff_dropped_before_its_answer_tells_the_server_to_forget_by_session() {
+        let mut ctx = session_ctx();
+        ctx.hosted = Some(HostedCall::new(NAME, HANDOFF_CALLED_AS.to_owned()));
+        let (fake, _turn) = installed(None, Vec::new());
+        fake.hang.store(true, Ordering::SeqCst);
+        let invocation = ComputerTool.parse(&handoff_of(None)).unwrap();
+        let mut handing = Box::pin(invocation.execute(&ctx));
+
+        assert!(smol::block_on(future::poll_once(&mut handing)).is_none());
+        drop(handing);
+
+        let requests: Vec<_> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.request.clone())
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                AgentRequest::Handoff {
+                    name: BOX.to_owned(),
+                    reason: None,
+                    hold: None
+                },
+                AgentRequest::ForgetWait {
+                    name: BOX.to_owned(),
+                    hold: None
+                }
+            ]
+        );
     }
 
     /// Takes a screenshot the server answers with `screenshot_id`, and returns the tool's answer.

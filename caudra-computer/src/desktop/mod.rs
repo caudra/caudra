@@ -154,9 +154,6 @@ pub struct Desktops {
     shots: Mutex<Shots>,
     encodes: Arc<Semaphore>,
     controls: Controls,
-    /// What lets go of the keys and buttons the agent's last batch may have left pressed, sent
-    /// before the user's input once they took the desktop.
-    releases: Mutex<HashMap<ComputerId, Vec<Input>>>,
 }
 
 impl Desktops {
@@ -167,7 +164,6 @@ impl Desktops {
             shots: Mutex::default(),
             encodes: Arc::new(Semaphore::new(CONCURRENT_ENCODES)),
             controls: Controls::default(),
-            releases: Mutex::default(),
         }
     }
 
@@ -246,7 +242,6 @@ impl Desktops {
         let mut sessions = lock(&self.sessions);
         let closed = sessions.remove(&computer);
         lock(&self.shots).forget(computer);
-        lock(&self.releases).remove(&computer);
         drop(sessions);
         self.controls.close(computer);
         if let Some((_, closed)) = closed {
@@ -324,48 +319,16 @@ impl Desktops {
             .open(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
         let claim = self.controls.claim(target.computer, ticket)?;
-        let computer = target.computer;
-        let before = lock(&self.releases)
-            .get(&computer)
-            .cloned()
-            .unwrap_or_default();
-        let finished = input::releases(&inputs, true);
-        let cut = before
-            .iter()
-            .cloned()
-            .chain(input::releases(&inputs, false));
-        self.keep_releases(computer, cut);
         desktop.send(inputs, aimed, Some(claim.fence())).await?;
-        self.keep_releases(computer, before.into_iter().chain(finished));
         if let Some(cursor) = cursor {
             claim.point(cursor);
         }
         Ok(())
     }
 
-    /// Keeps `releases` for `computer`, each key once and the pointer at its last place.
-    fn keep_releases(&self, computer: ComputerId, releases: impl Iterator<Item = Input>) {
-        let mut kept: Vec<Input> = Vec::new();
-        for release in releases {
-            kept.retain(|held| {
-                *held != release
-                    && !matches!(
-                        (held, &release),
-                        (Input::Pointer { .. }, Input::Pointer { .. })
-                    )
-            });
-            kept.push(release);
-        }
-        let mut pending = lock(&self.releases);
-        match kept.is_empty() {
-            true => pending.remove(&computer),
-            false => pending.insert(computer, kept),
-        };
-    }
-
     /// Sends the user's `inputs` from the viewer behind `fence`, the one
-    /// [`Controls::user_input`] let them through with, after letting go of what the agent may
-    /// have left pressed.
+    /// [`Controls::user_input`] let them through with. The agent's clipboard writes into the
+    /// guest end first, and the keys and buttons its written input left down come up.
     pub async fn send_user(
         &self,
         target: &DesktopTarget,
@@ -375,9 +338,8 @@ impl Desktops {
         let session = self
             .viewed(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
-        let mut batch = lock(&self.releases)
-            .remove(&target.computer)
-            .unwrap_or_default();
+        self.controls.settle(target.computer).await;
+        let mut batch = self.controls.release_before(target.computer, &inputs);
         batch.extend(inputs);
         if batch.is_empty() {
             return Ok(());
@@ -416,6 +378,7 @@ mod tests {
     const GUEST_PORT: u16 = 5901;
     const PASSWORD_FILE: &str = "/nonexistent/password";
     const KEYSYM: u32 = 0x61;
+    const CONTROL: u32 = 0xffe3;
     const FROM: (u16, u16) = (10, 10);
     const TO: (u16, u16) = (200, 120);
     const TYPED: &str = "hello world";
@@ -597,37 +560,103 @@ mod tests {
         assert!(fake.inputs().is_empty());
     }
 
-    #[tokio::test]
-    async fn the_users_first_input_lets_go_of_what_the_agent_left_pressed() {
+    fn pointer((x, y): (u16, u16), buttons: u8) -> Input {
+        Input::Pointer { x, y, buttons }
+    }
+
+    fn key(keysym: u32, down: bool) -> Input {
+        Input::Key { keysym, down }
+    }
+
+    /// Sends the agent's `inputs` and takes the desktop over once `written` of them reached it,
+    /// then sends the user's `batches`, and returns the agent's answer and what reached the desktop
+    /// after the takeover.
+    async fn taken_over_after(
+        inputs: Vec<Input>,
+        written: usize,
+        batches: Vec<Vec<Input>>,
+    ) -> (Result<(), DesktopError>, Vec<Input>) {
         let (desktops, target, fake) = opened();
-        let pause = fake.pause_after(FIRST_INPUTS + 1);
-        let sending = desktops.send(
-            &target,
-            input::drag(FROM, TO, Button::Left),
-            None,
-            None,
-            None,
-        );
+        let pause = fake.pause_after(written);
+        let sending = desktops.send(&target, inputs, None, None, None);
         let taking = async {
             pause.reached().await;
             desktops.controls().take_over(target.computer);
             pause.resume();
         };
         let (sent, ()) = tokio::join!(sending, taking);
-        let fence = desktops
-            .controls()
-            .user_input(target.computer, true)
-            .unwrap();
+        for batch in batches {
+            let fence = desktops
+                .controls()
+                .user_input(target.computer, true)
+                .unwrap();
+            desktops.send_user(&target, batch, fence).await.unwrap();
+        }
+        (sent, fake.inputs()[written..].to_vec())
+    }
 
-        desktops
-            .send_user(&target, input::moved(FROM), fence)
-            .await
-            .unwrap();
+    #[test_case(input::drag(FROM, TO, Button::Left), FIRST_INPUTS, vec![pointer(FROM, 1)], &[pointer(FROM, 0), pointer(FROM, 1)] ; "a_drag_cut_after_its_press_lets_go_where_the_user_presses")]
+    #[test_case(input::drag(FROM, TO, Button::Left), FIRST_INPUTS, vec![pointer(FROM, 0)], &[pointer(FROM, 0)] ; "a_drag_cut_after_its_press_lets_go_where_the_user_moves")]
+    #[test_case(input::click(FROM, Button::Left, 1), FIRST_INPUTS, vec![pointer(TO, 0)], &[pointer(TO, 0)] ; "a_click_cut_after_its_press_lets_go_where_the_user_moves")]
+    #[test_case(vec![key(KEYSYM, true), key(KEYSYM, false)], 1, Vec::new(), &[key(KEYSYM, false)] ; "a_takeover_alone_lets_go_of_the_keys")]
+    #[tokio::test]
+    async fn a_takeover_lets_go_of_what_the_agent_pressed_never_at_its_target(
+        inputs: Vec<Input>,
+        written: usize,
+        batch: Vec<Input>,
+        expected: &[Input],
+    ) {
+        let (sent, after) = taken_over_after(inputs, written, vec![batch]).await;
 
         assert!(matches!(sent, Err(DesktopError::TookControl)));
+        assert_eq!(after, expected);
+    }
+
+    #[tokio::test]
+    async fn the_agents_keys_come_up_once_before_the_users_own() {
+        let combo = vec![
+            key(CONTROL, true),
+            key(KEYSYM, true),
+            key(KEYSYM, false),
+            key(CONTROL, false),
+        ];
+        let batches = vec![vec![key(CONTROL, true)], vec![key(KEYSYM, true)]];
+
+        let (_, after) = taken_over_after(combo, 1, batches).await;
+
         assert_eq!(
-            fake.inputs()[FIRST_INPUTS + 1..],
-            [input::moved(TO), input::moved(FROM)].concat()
+            after,
+            [key(CONTROL, false), key(CONTROL, true), key(KEYSYM, true)]
         );
+    }
+
+    #[tokio::test]
+    async fn keys_the_agent_queued_but_never_wrote_never_come_up_under_the_user() {
+        let (desktops, target, fake) = opened();
+        let claim = desktops.controls().claim(target.computer, None).unwrap();
+        let session = desktops.open(&target).unwrap();
+        desktops.controls().take_over(target.computer);
+        let (desktops, target) = (&desktops, &target);
+        let user = move |batch: Vec<Input>| {
+            let fence = desktops
+                .controls()
+                .user_input(target.computer, true)
+                .unwrap();
+            desktops.send_user(target, batch, fence)
+        };
+
+        user(vec![key(CONTROL, true)]).await.unwrap();
+        let refused = session
+            .send(
+                vec![key(CONTROL, true), key(CONTROL, false)],
+                None,
+                Some(claim.fence()),
+            )
+            .await;
+        drop(claim);
+        user(vec![key(KEYSYM, true)]).await.unwrap();
+
+        assert!(matches!(refused, Err(DesktopError::TookControl)));
+        assert_eq!(fake.inputs(), [key(CONTROL, true), key(KEYSYM, true)]);
     }
 }

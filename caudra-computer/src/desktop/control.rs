@@ -3,7 +3,8 @@
 //! approved, queued or aimed at a screenshot before it.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_storage::id::ComputerId;
@@ -12,10 +13,24 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use super::input::{Input, Pressed};
 use super::lock;
 
 /// How many ended holds a desktop remembers, for a session that asks how its hold ended.
 const ENDED_KEPT: usize = 16;
+/// How long the user's input waits for the agent's clipboard writes that started before the
+/// takeover to end, before they are killed.
+pub const WRITE_GRACE: Duration = Duration::from_secs(2);
+/// How long the user's input then waits for those writes to be killed.
+const CUT_WAIT: Duration = Duration::from_secs(10);
+/// Keeps the first generation below 2^52, so it and the generations after it stay exact as
+/// JavaScript numbers.
+const GENERATION_SHIFT: u32 = 12;
+
+/// Where every desktop's generations start in this process, random so a ticket an earlier
+/// server gave never matches a generation of this one.
+static FIRST_GENERATION: LazyLock<u64> =
+    LazyLock::new(|| RandomState::new().hash_one(()) >> GENERATION_SHIFT);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +93,10 @@ pub struct Control {
     holds: u64,
     /// The agent's claims at this generation not yet done.
     claims: usize,
+    /// The agent's clipboard writes running in the guest.
+    writes: usize,
+    /// Whether the user's input stopped waiting for those writes, which are killed.
+    cut: bool,
 }
 
 impl Control {
@@ -146,9 +165,18 @@ pub enum Refusal {
 pub struct Fence {
     generation: u64,
     control: watch::Receiver<Control>,
+    /// What the agent's written input left down, for the agent's fences.
+    pressed: Option<Arc<Mutex<Pressed>>>,
 }
 
 impl Fence {
+    /// Notes that `input` was written behind this fence, while it stands.
+    pub fn wrote(&self, input: &Input) {
+        if let Some(pressed) = &self.pressed {
+            lock(pressed).wrote(input);
+        }
+    }
+
     pub fn lost(&self) -> bool {
         self.control.borrow().generation != self.generation
     }
@@ -178,13 +206,32 @@ pub struct Claim {
 }
 
 impl Claim {
-    fn new(generation: u64, control: &watch::Sender<Control>) -> Self {
+    fn new(generation: u64, desk: Desk) -> Self {
         Self {
             fence: Fence {
                 generation,
-                control: control.subscribe(),
+                control: desk.control.subscribe(),
+                pressed: Some(desk.pressed),
             },
-            control: control.clone(),
+            control: desk.control,
+        }
+    }
+
+    /// Counts a write into the guest the user's input waits on, refused once the user took the
+    /// desktop.
+    pub fn guest_write(&self) -> Result<GuestWrite, Refusal> {
+        let generation = self.fence.generation;
+        let mut counted = false;
+        self.control.send_if_modified(|control| {
+            counted = control.generation == generation;
+            control.writes += usize::from(counted);
+            false
+        });
+        match counted {
+            true => Ok(GuestWrite {
+                control: self.control.clone(),
+            }),
+            false => Err(Refusal::TookControl),
         }
     }
 
@@ -226,15 +273,68 @@ impl Drop for Claim {
     }
 }
 
+/// An agent's clipboard write running in the guest, which the user's input waits on once they
+/// take the desktop. It ends when this drops, once the write ended or was killed.
+pub struct GuestWrite {
+    control: watch::Sender<Control>,
+}
+
+impl GuestWrite {
+    /// Resolves once the user's input stopped waiting for the write, which must be killed.
+    pub async fn cut(&self) {
+        let _ = self
+            .control
+            .subscribe()
+            .wait_for(|control| control.cut)
+            .await;
+    }
+}
+
+impl Drop for GuestWrite {
+    fn drop(&mut self) {
+        self.control.send_if_modified(|control| {
+            control.writes = control.writes.saturating_sub(1);
+            let none = control.writes == 0;
+            if none {
+                control.cut = false;
+            }
+            none
+        });
+    }
+}
+
+/// One desktop's control, and what the agent's written input left down on it.
+#[derive(Clone)]
+struct Desk {
+    control: watch::Sender<Control>,
+    pressed: Arc<Mutex<Pressed>>,
+}
+
+impl Default for Desk {
+    fn default() -> Self {
+        Self {
+            control: watch::Sender::new(Control {
+                generation: *FIRST_GENERATION,
+                ..Control::default()
+            }),
+            pressed: Arc::default(),
+        }
+    }
+}
+
 /// The control of every desktop the server knows.
 #[derive(Default)]
 pub struct Controls {
-    controls: Mutex<HashMap<ComputerId, watch::Sender<Control>>>,
+    desks: Mutex<HashMap<ComputerId, Desk>>,
 }
 
 impl Controls {
+    fn desk(&self, computer: ComputerId) -> Desk {
+        lock(&self.desks).entry(computer).or_default().clone()
+    }
+
     fn sender(&self, computer: ComputerId) -> watch::Sender<Control> {
-        lock(&self.controls).entry(computer).or_default().clone()
+        self.desk(computer).control
     }
 
     pub fn watch(&self, computer: ComputerId) -> watch::Receiver<Control> {
@@ -248,14 +348,43 @@ impl Controls {
     /// The agent's claim on the desktop for one batch, refused while the user holds it and once
     /// the generation moved past `ticket`, the one its call was checked at.
     pub fn claim(&self, computer: ComputerId, ticket: Option<u64>) -> Result<Claim, Refusal> {
-        let sender = self.sender(computer);
+        let desk = self.desk(computer);
         let mut granted = Err(Refusal::UserHolds);
-        sender.send_if_modified(|control| {
+        desk.control.send_if_modified(|control| {
             let owner = control.owner;
             granted = control.claim(ticket);
             owner != control.owner
         });
-        Ok(Claim::new(granted?, &sender))
+        Ok(Claim::new(granted?, desk))
+    }
+
+    /// What lets go, before the user's `batch`, of the keys and buttons the agent's written input
+    /// left down, as [`Pressed::release_before`] does.
+    pub fn release_before(&self, computer: ComputerId, batch: &[Input]) -> Vec<Input> {
+        lock(&self.desk(computer).pressed).release_before(batch)
+    }
+
+    /// Waits until the agent's clipboard writes into the guest end, at most [`WRITE_GRACE`],
+    /// then has those still running killed and waits for that. A takeover refuses new ones, so
+    /// once this returns, none can still complete.
+    pub async fn settle(&self, computer: ComputerId) {
+        self.settle_within(computer, WRITE_GRACE).await;
+    }
+
+    async fn settle_within(&self, computer: ComputerId, grace: Duration) {
+        let sender = self.sender(computer);
+        let mut control = sender.subscribe();
+        let ended = |control: &Control| control.writes == 0;
+        if timeout(grace, control.wait_for(ended)).await.is_ok() {
+            return;
+        }
+        sender.send_if_modified(|control| {
+            control.cut = control.writes > 0;
+            control.cut
+        });
+        if timeout(CUT_WAIT, control.wait_for(ended)).await.is_err() {
+            tracing::warn!(%computer, wait_secs = CUT_WAIT.as_secs(), "the agent's clipboard write into the desktop was not killed in time");
+        }
     }
 
     /// The fence the viewer's input is sent behind: while the user holds the desktop, never while
@@ -276,6 +405,7 @@ impl Controls {
         allowed.map(|generation| Fence {
             generation,
             control: sender.subscribe(),
+            pressed: None,
         })
     }
 
@@ -373,16 +503,26 @@ impl Controls {
     }
 
     /// Ends `session`'s hold `id` once it stopped waiting for it, leaving the user in control.
+    /// Without `id`, as when the session never heard which hold it asked for, ends the
+    /// session's pending hold if it has one.
     pub fn forget_wait(
         &self,
         computer: ComputerId,
         session: &str,
-        id: u64,
+        id: Option<u64>,
     ) -> Result<(), HoldError> {
         let mut answer = Ok(());
         self.sender(computer).send_if_modified(|control| {
-            answer = control.outcome(session, id).map(drop);
-            let pending = answer.is_ok() && control.hold.as_ref().is_some_and(|hold| hold.id == id);
+            let pending = match id {
+                Some(id) => {
+                    answer = control.outcome(session, id).map(drop);
+                    answer.is_ok() && control.hold.as_ref().is_some_and(|hold| hold.id == id)
+                }
+                None => control
+                    .hold
+                    .as_ref()
+                    .is_some_and(|hold| hold.session == session),
+            };
             if pending {
                 control.end_hold(HoldEnd::Forgotten);
             }
@@ -393,7 +533,9 @@ impl Controls {
 
     /// Frees the desktop of a computer that stopped, ending its hold.
     pub fn close(&self, computer: ComputerId) {
-        self.sender(computer).send_modify(|control| {
+        let desk = self.desk(computer);
+        *lock(&desk.pressed) = Pressed::default();
+        desk.control.send_modify(|control| {
             control.owner = Owner::Unclaimed;
             control.cursor = None;
             control.end_hold(HoldEnd::Closed);
@@ -414,12 +556,16 @@ pub fn epoch_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use caudra_storage::id::ComputerId;
     use test_case::test_case;
 
-    use super::{AgentCursor, Claim, Controls, HoldEnd, HoldError, Owner, Refusal};
+    use super::{
+        AgentCursor, Claim, Controls, FIRST_GENERATION, GENERATION_SHIFT, HoldEnd, HoldError,
+        Owner, Refusal,
+    };
 
     const SESSION: &str = "session";
     const OTHER_SESSION: &str = "other";
@@ -461,12 +607,13 @@ mod tests {
     fn a_takeover_between_granting_a_claim_and_making_it_loses_it() {
         let controls = Controls::default();
         let computer = ComputerId::generate();
-        let sender = controls.sender(computer);
+        let desk = controls.desk(computer);
         let mut granted = None;
-        sender.send_modify(|control| granted = Some(control.claim(None)));
+        desk.control
+            .send_modify(|control| granted = Some(control.claim(None)));
 
         controls.take_over(computer);
-        let claim = Claim::new(granted.unwrap().unwrap(), &sender);
+        let claim = Claim::new(granted.unwrap().unwrap(), desk);
 
         assert!(claim.lost());
         assert!(claim.fence().standing().is_none());
@@ -575,9 +722,10 @@ mod tests {
             Err(HoldError::OtherSession)
         );
         assert_eq!(
-            controls.forget_wait(computer, OTHER_SESSION, first),
+            controls.forget_wait(computer, OTHER_SESSION, Some(first)),
             Err(HoldError::OtherSession)
         );
+        assert_eq!(controls.forget_wait(computer, OTHER_SESSION, None), Ok(()));
         assert_eq!(
             controls
                 .watch(computer)
@@ -600,7 +748,7 @@ mod tests {
 
         match end {
             HoldEnd::Stopped => assert!(controls.stop_waiting(computer, hold)),
-            HoldEnd::Forgotten => controls.forget_wait(computer, SESSION, hold).unwrap(),
+            HoldEnd::Forgotten => controls.forget_wait(computer, SESSION, Some(hold)).unwrap(),
             _ => controls.close(computer),
         }
 
@@ -616,5 +764,83 @@ mod tests {
                 .await,
             Err(HoldError::Unknown(hold))
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_never_heard_its_hold_forgets_it_by_session() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let hold = controls.handoff(computer, SESSION, None, None).unwrap();
+
+        controls.forget_wait(computer, SESSION, None).unwrap();
+
+        assert_eq!(
+            controls
+                .await_hand_back(computer, SESSION, hold, NO_WAIT)
+                .await,
+            Ok(Some(HoldEnd::Forgotten))
+        );
+        assert_eq!(owner(&controls, computer), Owner::User);
+    }
+
+    #[test]
+    fn generations_start_where_no_earlier_server_counted() {
+        let computer = ComputerId::generate();
+
+        assert_eq!(Controls::default().generation(computer), *FIRST_GENERATION);
+        assert!(*FIRST_GENERATION < 1 << (u64::BITS - GENERATION_SHIFT));
+    }
+
+    #[test]
+    fn a_clipboard_write_is_refused_once_the_user_took_the_desktop() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+
+        controls.take_over(computer);
+
+        assert_eq!(claim.guest_write().err(), Some(Refusal::TookControl));
+    }
+
+    #[tokio::test]
+    async fn the_users_input_waits_for_a_clipboard_write_that_ends_in_time() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        let write = claim.guest_write().unwrap();
+        controls.take_over(computer);
+
+        let settling = controls.settle_within(computer, Duration::MAX);
+        let ending = async {
+            tokio::task::yield_now().await;
+            drop(write);
+        };
+        tokio::join!(settling, ending);
+
+        assert!(!controls.watch(computer).borrow().cut);
+    }
+
+    #[tokio::test]
+    async fn the_users_input_cuts_a_clipboard_write_past_the_grace_and_waits_for_its_kill() {
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        let write = claim.guest_write().unwrap();
+        let killed = AtomicBool::new(false);
+        controls.take_over(computer);
+
+        let settling = async {
+            controls.settle_within(computer, NO_WAIT).await;
+            killed.load(Ordering::Relaxed)
+        };
+        let killing = async {
+            write.cut().await;
+            killed.store(true, Ordering::Relaxed);
+            drop(write);
+        };
+        let (settled_after_the_kill, ()) = tokio::join!(settling, killing);
+
+        assert!(settled_after_the_kill);
+        assert!(!controls.watch(computer).borrow().cut);
     }
 }

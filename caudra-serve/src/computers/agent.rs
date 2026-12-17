@@ -752,6 +752,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::io::{DuplexStream, duplex};
+    use tokio::runtime::Handle;
     use tokio::time::{self, Instant};
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::Message;
@@ -1443,6 +1444,53 @@ mod tests {
 
         assert_eq!(held, Err(DesktopError::UserHolds.to_string()));
         assert_eq!(stale, Err(DesktopError::TookControl.to_string()));
+    }
+
+    #[test]
+    fn a_clipboard_write_the_user_takes_the_desktop_during_is_killed_before_their_input() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (id, ticket) = rig.checked();
+        rig.backend().on_exec(
+            Command::Shell(SET_CLIPBOARD.to_owned()),
+            CannedExec {
+                hangs: true,
+                ..CannedExec::default()
+            },
+        );
+        let call = AgentCall {
+            version: PROTOCOL_VERSION,
+            session: Some(SESSION.to_owned()),
+            computer: None,
+            control: Some(ticket),
+            request: AgentRequest::Clipboard {
+                name: NAME.to_owned(),
+                text: Some(CLIPBOARD_TEXT.to_owned()),
+            },
+        };
+        let request = rig
+            .server
+            .request(Method::POST, &self_path(AGENT_PATH))
+            .bearer_auth(rig.secret())
+            .json(&call);
+        let (execs, kills) = (rig.backend().execs(), rig.backend().kills());
+        let calling = rig
+            .server
+            .block_on(async { Handle::current() })
+            .spawn(async move { request.send().await.unwrap().text().await.unwrap() });
+        let started = rig.until(|| rig.backend().execs() == execs + 1);
+
+        rig.controls().take_over(id);
+        rig.server.block_on(rig.controls().settle(id));
+        let killed = rig.backend().kills() - kills;
+        let answer: Result<Value, String> =
+            serde_json::from_str::<AgentReply>(&rig.server.block_on(calling).unwrap())
+                .unwrap()
+                .into();
+
+        assert!(started);
+        assert_eq!(killed, 1);
+        assert_eq!(answer, Err(DesktopError::TookControl.to_string()));
     }
 
     #[test]

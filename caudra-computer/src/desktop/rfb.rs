@@ -6,6 +6,7 @@
 //! over reconnects. Each connection is a new epoch, unique in the process: nothing drawn in an
 //! earlier one is shown, and no input aimed at it is sent.
 
+use std::collections::VecDeque;
 use std::future::pending;
 use std::io;
 use std::pin::Pin;
@@ -101,6 +102,9 @@ struct Inputs {
     deadline: Instant,
     reply: oneshot::Sender<Result<(), DesktopError>>,
 }
+
+/// The inputs queued and not yet written whole, each with the count of bytes written once it is.
+type Unwritten = VecDeque<(u64, Input)>;
 
 /// What the connection may write to the guest now.
 enum Gate {
@@ -572,6 +576,7 @@ where
 {
     let (written, delivered) = watch::channel(0);
     let gate = Arc::new(Mutex::new(Gate::Open));
+    let unwritten = Arc::default();
     let stream = Metered {
         stream,
         reads: Arc::clone(&spent.bytes),
@@ -579,6 +584,7 @@ where
         handshake: task::try_id(),
         written,
         gate: Arc::clone(&gate),
+        unwritten: Arc::clone(&unwritten),
     };
     let client = timeout(CONNECT_TIMEOUT, handshake(stream, password))
         .await
@@ -591,6 +597,7 @@ where
         queued: UPDATE_REQUEST_BYTES,
         delivered,
         gate,
+        unwritten,
     };
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -629,6 +636,7 @@ struct Session<'a> {
     /// The bytes vnc-rs's connection loop wrote into the socket so far.
     delivered: watch::Receiver<u64>,
     gate: Arc<Mutex<Gate>>,
+    unwritten: Arc<Mutex<Unwritten>>,
 }
 
 impl Session<'_> {
@@ -765,7 +773,8 @@ impl Session<'_> {
             if index > 0 && (reply.is_closed() || Instant::now() >= deadline) {
                 return Ok(Some(DesktopError::Expired(INPUT_DEADLINE)));
             }
-            let (event, bytes) = event_of(input);
+            let (event, bytes) = event_of(input.clone());
+            lock(&self.unwritten).push_back((self.queued + bytes, input));
             tokio::select! {
                 biased;
                 () = moved(fence) => return Ok(Some(DesktopError::TookControl)),
@@ -865,7 +874,8 @@ where
 /// budget. It buffers nothing of its own: the bytes go straight into vnc-rs's buffer, and a read
 /// dropped while it waits loses none. Writes pass straight through while the gate lets them, and
 /// those of vnc-rs's connection loop, which runs in a task of its own after the handshake, are
-/// counted.
+/// counted. Each input written whole behind a fence is noted on it while the fence still stands,
+/// so a takeover lets go of exactly what the agent's written input pressed.
 struct Metered<S> {
     stream: S,
     reads: Arc<Mutex<ByteBudget>>,
@@ -874,6 +884,7 @@ struct Metered<S> {
     handshake: Option<task::Id>,
     written: watch::Sender<u64>,
     gate: Arc<Mutex<Gate>>,
+    unwritten: Arc<Mutex<Unwritten>>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Metered<S> {
@@ -918,14 +929,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Metered<S> {
         let this = self.get_mut();
         let revoked = || io::Error::new(io::ErrorKind::PermissionDenied, WRITE_REVOKED);
         let gate = lock(&this.gate);
-        let _standing = match &*gate {
+        let fence = match &*gate {
             Gate::Open => None,
-            Gate::Fenced(fence) => Some(fence.standing().ok_or_else(revoked)?),
+            Gate::Fenced(fence) => Some(fence),
             Gate::Shut => return Poll::Ready(Err(revoked())),
+        };
+        let _standing = match fence {
+            Some(fence) => Some(fence.standing().ok_or_else(revoked)?),
+            None => None,
         };
         let written = ready!(Pin::new(&mut this.stream).poll_write(context, data))?;
         if task::try_id() != this.handshake {
-            this.written.send_modify(|total| *total += written as u64);
+            let mut total = 0;
+            this.written.send_modify(|sent| {
+                *sent += written as u64;
+                total = *sent;
+            });
+            let mut unwritten = lock(&this.unwritten);
+            while unwritten.front().is_some_and(|(end, _)| *end <= total) {
+                if let (Some((_, input)), Some(fence)) = (unwritten.pop_front(), fence) {
+                    fence.wrote(&input);
+                }
+            }
         }
         Poll::Ready(Ok(written))
     }
@@ -960,8 +985,8 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::{
-        Command, Ended, Gate, INPUT_DEADLINE, Inputs, Limits, Metered, REFUSED, RfbDesktop, Shared,
-        Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
+        Command, Ended, Gate, INPUT_DEADLINE, Inputs, KEY_EVENT_BYTES, Limits, Metered, REFUSED,
+        RfbDesktop, Shared, Spent, UNDECODABLE, UNKNOWN_MESSAGE, Wanted, session, settled_frame,
     };
     use crate::desktop::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND};
     use crate::desktop::control::{Controls, Fence};
@@ -1030,7 +1055,12 @@ mod tests {
     const STALLED_PIPE_BYTES: usize = 1;
     /// The SetPixelFormat and SetEncodings the client sends as it ends its handshake.
     const CLIENT_SETUP_BYTES: usize = 40;
-    const QUEUED_KEYS: usize = 8;
+    /// How many messages vnc-rs's input channel holds.
+    const VNC_INPUT_SLOTS: usize = 4096;
+    /// Past what the stalled connection loop holds and its channel takes, so the last of them
+    /// waits for room.
+    const QUEUED_KEYS: usize = VNC_INPUT_SLOTS + 2;
+    const HALF_A_KEY_EVENT: usize = 4;
 
     struct Guest {
         writes: WriteHalf<DuplexStream>,
@@ -1604,8 +1634,42 @@ mod tests {
             handshake: task::try_id(),
             written,
             gate: Arc::new(Mutex::new(Gate::Open)),
+            unwritten: Arc::default(),
         };
         (metered, delivered)
+    }
+
+    #[tokio::test]
+    async fn only_input_written_whole_behind_the_fence_counts_as_pressed() {
+        let (client, _server) = duplex(PIPE_BYTES);
+        let (mut metered, _) = metered(client, BYTES_PER_SECOND);
+        let controls = Controls::default();
+        let computer = ComputerId::generate();
+        let claim = controls.claim(computer, None).unwrap();
+        *lock(&metered.gate) = Gate::Fenced(claim.fence());
+        lock(&metered.unwritten).extend([
+            (KEY_EVENT_BYTES, key(KEYSYM_A)),
+            (2 * KEY_EVENT_BYTES, key(KEYSYM_B)),
+        ]);
+
+        task::spawn(async move {
+            metered.write_all(&key_event(KEYSYM_A)).await.unwrap();
+            metered
+                .write_all(&key_event(KEYSYM_B)[..HALF_A_KEY_EVENT])
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        controls.take_over(computer);
+
+        assert_eq!(
+            controls.release_before(computer, &[]),
+            [Input::Key {
+                keysym: KEYSYM_A,
+                down: false
+            }]
+        );
     }
 
     #[tokio::test]

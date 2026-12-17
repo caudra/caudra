@@ -226,10 +226,12 @@ pub enum AgentRequest {
         name: String,
         hold: u64,
     },
-    /// Stops waiting for `hold`, leaving the user in control.
+    /// Stops waiting for `hold`, leaving the user in control. Without `hold`, stops waiting for
+    /// the session's own pending hold, whose answer never arrived.
     ForgetWait {
         name: String,
-        hold: u64,
+        #[serde(default)]
+        hold: Option<u64>,
     },
 }
 
