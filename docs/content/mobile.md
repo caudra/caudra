@@ -132,6 +132,10 @@ A chat streams replies, reasoning, and tool calls as they run.
 
 A long session opens on its latest messages. Scroll to the top to load earlier ones, including those from before a compaction, below a `Context compacted` divider.
 
+### Check Git history from chat
+
+For a session in a Git worktree, tap `Git Graph` in the chat header to inspect the checkout's history. Press Back to return to the chat with your draft still in the composer.
+
 ### Tool output
 
 Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.
