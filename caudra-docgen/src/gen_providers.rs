@@ -871,7 +871,30 @@ fn decision_price_row(entry: &DecisionModelEntry) -> String {
         .map(|prefix| format!("`{prefix}`"))
         .collect::<Vec<_>>()
         .join(", ");
-    let tiers = pricing
+    let tiers = match period {
+        Some(period) if period.pricing.tiers != pricing.tiers => scheduled(
+            decision_tiers(pricing),
+            decision_tiers(&period.pricing),
+            period.during.from,
+            period.during.until,
+        ),
+        _ => decision_tiers(pricing),
+    };
+    format!(
+        "| `{}` | {models} | {} | {} | {} | {} | {tiers} |\n",
+        entry.protocol.as_str(),
+        rate(|pricing| pricing.input),
+        rate(|pricing| pricing.cache_read),
+        rate(|pricing| pricing.cache_write),
+        rate(|pricing| pricing.output),
+    )
+}
+
+fn decision_tiers(pricing: &ModelPricing) -> String {
+    if pricing.tiers.is_empty() {
+        return "same rates".into();
+    }
+    pricing
         .tiers
         .iter()
         .map(|tier| {
@@ -883,20 +906,8 @@ fn decision_price_row(entry: &DecisionModelEntry) -> String {
                 format_rate(tier.cache_write)
             )
         })
-        .collect::<Vec<_>>();
-    format!(
-        "| `{}` | {models} | {} | {} | {} | {} | {} |\n",
-        entry.protocol.as_str(),
-        rate(|pricing| pricing.input),
-        rate(|pricing| pricing.cache_read),
-        rate(|pricing| pricing.cache_write),
-        rate(|pricing| pricing.output),
-        if tiers.is_empty() {
-            "same rates".into()
-        } else {
-            tiers.join(", and ")
-        },
-    )
+        .collect::<Vec<_>>()
+        .join(", and ")
 }
 
 fn image_backends_table() -> String {
@@ -1433,7 +1444,7 @@ mod tests {
     use caudra_config::migration;
     use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
     use caudra_providers::manifest::{Availability, ProviderManifest};
-    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing};
+    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing, PricingTier};
     use caudra_providers::pricing::{Period, PricePeriod};
     use jiff::civil::{Date, date};
     use test_case::test_case;
@@ -1542,6 +1553,46 @@ mod tests {
             source: "fixture",
         };
         assert_eq!(decision_price_row(&entry), JEV_ROW);
+    }
+
+    #[test_case(Some(0.06), "past 200K tokens: $0.084 input, free cache read, free cache write, then past 200K tokens: $0.06 input, free cache read, free cache write from 2027-01-01 |\n" ; "a_changed_long_context_rate")]
+    #[test_case(None, "past 200K tokens: $0.084 input, free cache read, free cache write, then same rates from 2027-01-01 |\n" ; "tiers_removed")]
+    fn a_decision_period_that_changes_only_tiers_shows_them_dated(
+        scheduled_tier: Option<f64>,
+        tiers: &str,
+    ) {
+        let tier = |input: f64| PricingTier {
+            above: 200_000,
+            input,
+            output: 0.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+            fast: None,
+        };
+        let base = ModelPricing {
+            input: 0.042,
+            tiers: vec![tier(0.084)].into(),
+            ..ModelPricing::ZERO
+        };
+        let periods = Box::leak(Box::new([EntryPricePeriod {
+            during: Period::from(JANUARY).into(),
+            pricing: ModelPricing {
+                tiers: scheduled_tier.map(tier).into_iter().collect(),
+                ..base.clone()
+            },
+            note: None,
+            source: None,
+        }]));
+        let entry = DecisionModelEntry {
+            protocol: DecisionProtocol::TypeSafe,
+            prefixes: &["jev-1.16"],
+            pricing: base,
+            price_periods: periods,
+            source: "fixture",
+        };
+        let row = decision_price_row(&entry);
+        assert!(row.contains("| $0.042 | free | free | free | "), "{row}");
+        assert!(row.ends_with(tiers), "{row}");
     }
 
     #[test_case(Period::until(DECEMBER), Some("retires 2026-12-01")                                   ; "a_shutdown")]
