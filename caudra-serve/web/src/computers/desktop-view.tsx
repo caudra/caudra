@@ -3,7 +3,15 @@ import { MonitorIcon, Undo2Icon } from "lucide-react"
 
 import type { ClientMessage } from "@/browser/schema"
 import { ownerControl, reachingForPage } from "@/browser/take-over"
-import { forDesktop, type DesktopClientMessage, type DesktopControl, type DesktopCursor, type DesktopMessage } from "@/computers/desktop"
+import {
+  forDesktop,
+  guestCursorCss,
+  type DesktopClientMessage,
+  type DesktopControl,
+  type DesktopCursor,
+  type DesktopMessage,
+  type GuestCursor,
+} from "@/computers/desktop"
 import { DESKTOP_LABEL } from "@/computers/text"
 import { signedIn } from "@/lib/api"
 import type { NodeId } from "@/lib/node"
@@ -43,6 +51,7 @@ function useDesktop(node: NodeId, name: string) {
   const [error, setError] = useState<string | null>(null)
   const [control, setControl] = useState<DesktopControl | null>(null)
   const [cursor, setCursor] = useState<DesktopCursor | null>(null)
+  const [guestCursor, setGuestCursor] = useState<GuestCursor | null>(null)
   const viewer = useRef<{ send: (message: DesktopClientMessage) => void } | null>(null)
   const shown = useRef<DesktopControl | null>(null)
   const listener = useRef<Listener | null>(null)
@@ -68,7 +77,10 @@ function useDesktop(node: NodeId, name: string) {
       (events) => connectDesktop(signedIn(fetch, localStorage), node, name, events),
       {
         state: (state, reason) => {
-          if (state !== "live") waiting.current = []
+          if (state !== "live") {
+            waiting.current = []
+            setGuestCursor(null)
+          }
           setConnection(state)
           setError(reason ?? null)
         },
@@ -86,6 +98,9 @@ function useDesktop(node: NodeId, name: string) {
             case "agentCursor":
               setCursor({ x: message.x, y: message.y, action: message.action })
               break
+            case "cursor":
+              setGuestCursor({ png: message.png, x: message.x, y: message.y })
+              break
             case "error":
               setError(message.message)
               break
@@ -102,12 +117,12 @@ function useDesktop(node: NodeId, name: string) {
     }
   }, [node, name, visible])
 
-  return { connection, error, control, cursor, send, refresh, subscribe }
+  return { connection, error, control, cursor, guestCursor, send, refresh, subscribe }
 }
 
 /** Computer `name`'s desktop, which the user watches, takes over from the agent, and hands back. */
 export function DesktopView({ node, name }: { node: NodeId; name: string }) {
-  const { connection, error, control, cursor, send, refresh, subscribe } = useDesktop(node, name)
+  const { connection, error, control, cursor, guestCursor, send, refresh, subscribe } = useDesktop(node, name)
   const [reaching] = useState(reachingForPage)
   const [asked, setAsked] = useState(false)
   const driven = control?.owner === "agent"
@@ -172,6 +187,8 @@ export function DesktopView({ node, name }: { node: NodeId; name: string }) {
             ack={send}
             enabled
             cursor={cursor}
+            pageCursor={control?.owner === "user" ? guestCursorCss(guestCursor) : null}
+            marksCursor
             selection=""
             label={DESKTOP_LABEL}
             touchAsMouse

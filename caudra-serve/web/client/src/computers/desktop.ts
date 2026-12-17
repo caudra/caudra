@@ -3,7 +3,7 @@ import { z } from "zod"
 import { holdSchema, ownerSchema, statsMessageSchema, type ClientMessage } from "@/browser/schema"
 
 /** The desktop viewer socket protocol this client speaks: `STREAM_PROTOCOL_VERSION` in `caudra-serve/src/computers/viewer.rs`. */
-export const DESKTOP_PROTOCOL_VERSION = 2
+export const DESKTOP_PROTOCOL_VERSION = 3
 
 const natural = z.number().int().nonnegative()
 
@@ -15,6 +15,7 @@ export const desktopMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural }),
   z.strictObject({ type: z.literal("control"), owner: ownerSchema, generation: natural, hold: desktopHoldSchema.nullable() }),
   z.strictObject({ type: z.literal("agentCursor"), x: natural, y: natural, action: z.string() }),
+  z.strictObject({ type: z.literal("cursor"), png: z.string().nullable(), x: natural, y: natural }),
   statsMessageSchema,
   z.strictObject({ type: z.literal("pong"), t: z.number() }),
   z.strictObject({ type: z.literal("error"), message: z.string() }),
@@ -30,6 +31,12 @@ export type DesktopMessage = z.infer<typeof desktopMessageSchema>
 export type DesktopFrameHeader = z.infer<typeof desktopFrameHeaderSchema>
 export type DesktopControl = Omit<Extract<DesktopMessage, { type: "control" }>, "type">
 export type DesktopCursor = Omit<Extract<DesktopMessage, { type: "agentCursor" }>, "type">
+export type GuestCursor = Omit<Extract<DesktopMessage, { type: "cursor" }>, "type">
+
+/** The CSS cursor that draws `cursor`, the pointer the guest draws, or null when it draws none. */
+export function guestCursorCss(cursor: GuestCursor | null): string | null {
+  return cursor?.png ? `url("data:image/png;base64,${cursor.png}") ${cursor.x} ${cursor.y}, default` : null
+}
 
 /** What a desktop viewer sends: `DesktopMessage` and the browser input it takes in `caudra-serve/src/computers/viewer.rs`. */
 export type DesktopClientMessage =

@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 use axum::Extension;
 use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use caudra_browser::ladder::{Ladder, SETTLE, STATS_INTERVAL, STILL_QUALITY};
 use caudra_browser::wire::{
     ClientMessage, FRAME_FORMAT_VERSION, KeyEvent, MouseEvent, TouchEvent, encode_frame,
 };
 use caudra_computer::desktop::control::{Control, Owner, epoch_millis};
 use caudra_computer::desktop::input::{self, Input};
-use caudra_computer::desktop::screen::Rect;
+use caudra_computer::desktop::screen::{Cursor, Rect};
 use caudra_computer::desktop::{DesktopTarget, Desktops, keys, stream};
 use caudra_config::LinkService;
 use caudra_storage::id::ComputerId;
@@ -51,7 +53,7 @@ const HANDSHAKE: Handshake = Handshake {
     ticket_refused: "Request a fresh ticket for this computer's desktop",
 };
 /// Raised whenever a message of the desktop viewer changes shape.
-const STREAM_PROTOCOL_VERSION: u32 = 2;
+const STREAM_PROTOCOL_VERSION: u32 = 3;
 /// How often the viewer looks for bands to send while the ladder has room for a frame.
 const POLL: Duration = Duration::from_millis(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -109,6 +111,13 @@ enum Outgoing<'a> {
         x: u16,
         y: u16,
         action: &'static str,
+    },
+    /// The pointer the guest draws, a PNG in base64 with its hotspot at (`x`, `y`), which the
+    /// screen's frames leave out. No PNG when the guest draws none.
+    Cursor {
+        png: Option<String>,
+        x: u16,
+        y: u16,
     },
     Pong {
         t: f64,
@@ -228,6 +237,8 @@ struct Viewer {
     changed: Option<Instant>,
     still_due: bool,
     pressed: Pressed,
+    /// The guest's pointer as the viewer was last told it.
+    cursor: Option<Arc<Cursor>>,
 }
 
 /// What the user holds on the desktop: keys down, and the wheel turned short of a notch.
@@ -291,9 +302,17 @@ pub(super) async fn view<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             }
-            _ = poll.tick(), if viewer.ladder.open() => {
+            _ = poll.tick() => {
                 let Ok(tick) = stream.latest() else { return };
                 let Some(tick) = tick else { continue };
+                if let Some(cursor) = viewer.cursor_change(&tick, stream, service.desktops())
+                    && !tell(&mut sink, &cursor).await
+                {
+                    return;
+                }
+                if !viewer.ladder.open() {
+                    continue;
+                }
                 for frame in viewer.next_frames(&tick, stream, service.desktops()).await {
                     if !send(&mut sink, Message::Binary(frame.into()), SEND_TIMEOUT).await {
                         return;
@@ -438,6 +457,36 @@ impl Viewer {
                 sent(desktops, stream, computer, inputs, claims).await
             }
         }
+    }
+
+    /// The guest's pointer when it changed since the viewer was told it, once the computer's
+    /// viewers may be sent its pixels.
+    fn cursor_change(
+        &mut self,
+        tick: &Tick,
+        stream: &Stream,
+        desktops: &Desktops,
+    ) -> Option<Outgoing<'static>> {
+        let now = desktops
+            .viewed(&tick.target)
+            .and_then(|desktop| desktop.cursor());
+        let unchanged = match (&now, &self.cursor) {
+            (Some(now), Some(told)) => Arc::ptr_eq(now, told),
+            (now, told) => now.is_none() && told.is_none(),
+        };
+        if unchanged
+            || now.as_ref().is_some_and(|cursor| {
+                !stream.charge(u64::from(cursor.width) * u64::from(cursor.height))
+            })
+        {
+            return None;
+        }
+        self.cursor.clone_from(&now);
+        let (png, (x, y)) = match now {
+            Some(cursor) => (Some(STANDARD.encode(&cursor.png)), cursor.hotspot),
+            None => (None, (0, 0)),
+        };
+        Some(Outgoing::Cursor { png, x, y })
     }
 
     /// The frames to send of `tick`: the bands that changed since the viewer was sent them, as

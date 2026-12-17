@@ -2,7 +2,7 @@
 //! calls run in tests without a VM.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -11,11 +11,13 @@ use tokio::sync::Notify;
 
 use super::control::Fence;
 use super::input::Input;
-use super::screen::{Frame, Geometry};
+use super::patch::TargetCheck;
+use super::screen::{BYTES_PER_PIXEL, Cursor, Frame, Geometry, Rect};
 use super::{Connector, Desktop, DesktopError, DesktopTarget, lock};
 
 pub const FAKE_WIDTH: u16 = 1280;
 pub const FAKE_HEIGHT: u16 = 800;
+const PAINTED: u8 = u8::MAX;
 
 /// A desktop whose picture changes with every input it receives, unless it was told to stay
 /// still.
@@ -26,6 +28,13 @@ pub struct FakeDesktop {
     still: AtomicBool,
     closed: AtomicBool,
     pause: Mutex<Option<(usize, Arc<Pause>)>>,
+    /// Blocks painted over the picture, and whether each blinks: shown on every other look.
+    blocks: Mutex<Vec<(Rect, bool)>>,
+    looks: AtomicUsize,
+    /// Whether the look after the next input fails as though the guest never drew again.
+    unsettle: AtomicBool,
+    unsettled: AtomicBool,
+    cursor: Mutex<Option<Arc<Cursor>>>,
 }
 
 /// Where a fake stops mid-batch until the test lets it go on.
@@ -59,6 +68,11 @@ impl Default for FakeDesktop {
             still: AtomicBool::default(),
             closed: AtomicBool::default(),
             pause: Mutex::default(),
+            blocks: Mutex::default(),
+            looks: AtomicUsize::default(),
+            unsettle: AtomicBool::default(),
+            unsettled: AtomicBool::default(),
+            cursor: Mutex::default(),
         }
     }
 }
@@ -75,6 +89,11 @@ impl FakeDesktop {
         };
     }
 
+    /// Draws its pointer as `cursor`, as a guest that sets the cursor shape does.
+    pub fn set_cursor(&self, cursor: Option<Cursor>) {
+        *lock(&self.cursor) = cursor.map(Arc::new);
+    }
+
     /// Connects again, as after the guest dropped the session.
     pub fn reconnect(&self) {
         lock(&self.geometry).epoch += 1;
@@ -88,6 +107,48 @@ impl FakeDesktop {
     /// Draws a new picture without any input, as an application changing on its own.
     pub fn repaint(&self) {
         self.shade.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Paints `rect` white, on every look or, `blinking`, on every other one.
+    pub fn paint(&self, rect: Rect, blinking: bool) {
+        lock(&self.blocks).push((rect, blinking));
+    }
+
+    /// Makes the first look after the next input fail, as when the guest does not draw again
+    /// in time.
+    pub fn unsettle_after_input(&self) {
+        self.unsettle.store(true, Ordering::Relaxed);
+    }
+
+    /// The picture as it stands, `shown` telling whether blinking blocks are on.
+    fn draw(&self, shown: bool) -> Frame {
+        let geometry = lock(&self.geometry).clone();
+        let shade = self.shade.load(Ordering::Relaxed);
+        let width = usize::from(geometry.width);
+        let mut pixels = (0..usize::from(geometry.height))
+            .flat_map(|y| (0..width).map(move |x| [x as u8, y as u8, shade, 0]))
+            .flatten()
+            .collect::<Vec<u8>>();
+        for (rect, blinking) in lock(&self.blocks).iter() {
+            if *blinking && !shown {
+                continue;
+            }
+            for row in rect.y..rect.y + rect.height {
+                let start = (usize::from(row) * width + usize::from(rect.x)) * BYTES_PER_PIXEL;
+                let end = start + usize::from(rect.width) * BYTES_PER_PIXEL;
+                pixels[start..end].fill(PAINTED);
+            }
+        }
+        Frame {
+            geometry,
+            pixels: Arc::new(pixels),
+        }
+    }
+
+    /// The picture on this look, which flips the blinking blocks for the next.
+    fn look(&self) -> Frame {
+        let looks = self.looks.fetch_add(1, Ordering::Relaxed);
+        self.draw(looks.is_multiple_of(2))
     }
 
     pub fn inputs(&self) -> Vec<Input> {
@@ -109,36 +170,41 @@ impl FakeDesktop {
 #[async_trait]
 impl Desktop for FakeDesktop {
     async fn frame(&self) -> Result<Frame, DesktopError> {
-        let geometry = lock(&self.geometry).clone();
-        let shade = self.shade.load(Ordering::Relaxed);
-        let pixels = (0..usize::from(geometry.height))
-            .flat_map(|y| {
-                (0..usize::from(geometry.width)).map(move |x| [x as u8, y as u8, shade, 0])
-            })
-            .flatten()
-            .collect::<Vec<u8>>();
-        Ok(Frame {
-            geometry,
-            pixels: Arc::new(pixels),
-        })
+        match self.unsettled.swap(false, Ordering::Relaxed) {
+            true => Err(DesktopError::Unsettled),
+            false => Ok(self.look()),
+        }
     }
 
     fn geometry(&self) -> Option<Geometry> {
         Some(lock(&self.geometry).clone())
     }
 
+    fn cursor(&self) -> Option<Arc<Cursor>> {
+        lock(&self.cursor).clone()
+    }
+
     async fn picture(&self) -> Option<Frame> {
-        self.frame().await.ok()
+        Some(self.look())
     }
 
     async fn send(
         &self,
         inputs: Vec<Input>,
-        aimed: Option<Geometry>,
+        check: Option<TargetCheck>,
         fence: Option<Fence>,
     ) -> Result<(), DesktopError> {
-        if aimed.is_some_and(|aimed| aimed != *lock(&self.geometry)) {
-            return Err(DesktopError::ScreenChanged);
+        if let Some(check) = check {
+            if *check.aimed() != *lock(&self.geometry) {
+                return Err(DesktopError::ScreenChanged);
+            }
+            let shown = self.looks.load(Ordering::Relaxed).is_multiple_of(2);
+            if check.changed(&self.draw(shown)) {
+                return Err(DesktopError::TargetChanged(check.id));
+            }
+        }
+        if self.unsettle.swap(false, Ordering::Relaxed) {
+            self.unsettled.store(true, Ordering::Relaxed);
         }
         for input in inputs {
             let recorded = {

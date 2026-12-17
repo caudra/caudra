@@ -47,8 +47,10 @@ export type BrowserViewProps = {
   enabled: boolean
   cursor: Cursor | null
   /** The page's own mouse cursor under the pointer, which the screencast's canvas takes while input
-   * reaches the page and grab mode is off. */
-  pageCursor?: PageCursor | null
+   * reaches the page and grab mode is off: a keyword, or a desktop guest's pointer image. */
+  pageCursor?: PageCursor | string | null
+  /** Marks where `cursor` points on the screen, for a screen whose frames draw no pointer. */
+  marksCursor?: boolean
   selection: string
   grab?: GrabControl
   /** Adds text from the page to the composer, null without a session. */
@@ -94,6 +96,7 @@ export default function Screencast({
   enabled,
   cursor,
   pageCursor,
+  marksCursor = false,
   selection,
   grab,
   area,
@@ -111,6 +114,8 @@ export default function Screencast({
   const [mobileKeyboard, setMobileKeyboard] = useState(false)
   const [frameError, setFrameError] = useState(false)
   const viewport = useRef({ width: 1, height: 1 })
+  /** CSS pixels per screen pixel on the canvas as shown. */
+  const [scale, setScale] = useState(0)
   const composing = useRef(false)
   const heldKeys = useRef(new Map<string, ReturnType<typeof keyMessage>>())
   const escape = useRef(0)
@@ -132,8 +137,10 @@ export default function Screencast({
             bitmap.close()
             return true
           }
+          const resized = viewport.current.width !== header.width
           viewport.current = { width: header.width, height: header.height }
           paint(element, bitmap, header)
+          if (resized) setScale(element.getBoundingClientRect().width / header.width)
           setFrameError(false)
           return true
         })
@@ -153,6 +160,16 @@ export default function Screencast({
       unsubscribe()
     }
   }, [subscribe, ack, refresh])
+
+  useEffect(() => {
+    if (!marksCursor) return
+    const element = canvas.current!
+    const observer = new ResizeObserver(() =>
+      setScale(element.getBoundingClientRect().width / viewport.current.width),
+    )
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [marksCursor])
 
   useEffect(() => {
     const element = stage.current!
@@ -399,6 +416,13 @@ export default function Screencast({
             <KeyboardIcon />
             Keyboard
           </button>
+        )}
+        {marksCursor && cursor && scale > 0 && (
+          <span
+            className="browser-agent-pointer"
+            data-testid="agent-pointer"
+            style={{ left: cursor.x * scale, top: cursor.y * scale }}
+          />
         )}
         {cursor && (
           <div className="browser-agent-action" role="status">

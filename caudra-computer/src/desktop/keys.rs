@@ -183,8 +183,10 @@ pub fn spelled_combos(keys: &str) -> Result<String, KeyError> {
 }
 
 /// `text` as the approval card shows it: quoted runs of what prints, with line ends and tabs as
-/// the keys they press and anything that prints nothing as its code point.
-pub fn spelled_text(text: &str) -> String {
+/// the keys they press and anything that prints nothing as its code point, refused as `type`
+/// refuses it.
+pub fn spelled_text(text: &str) -> Result<String, KeyError> {
+    typed(text)?;
     let mut parts: Vec<String> = Vec::new();
     let mut run = String::new();
     for character in text.replace(CRLF, "\n").chars() {
@@ -211,7 +213,7 @@ pub fn spelled_text(text: &str) -> String {
     if !run.is_empty() || parts.is_empty() {
         parts.push(format!("\"{run}\""));
     }
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
 /// Whether `character` prints nothing a reader would see, or could hide what follows it.
@@ -355,7 +357,13 @@ mod tests {
     #[test_case("日本🙂", r#""日本🙂""# ; "text_beyond_ascii")]
     #[test_case("", r#""""# ; "nothing")]
     fn typed_text_shows_what_prints_nothing(text: &str, expected: &str) {
-        assert_eq!(spelled_text(text), expected);
+        assert_eq!(spelled_text(text).as_deref(), Ok(expected));
+    }
+
+    #[test_case(&"a".repeat(MAX_TYPED_CHARS + 1), KeyError::TextTooLong ; "too_long")]
+    #[test_case("a\u{7}b", KeyError::Control(7) ; "a_control_character")]
+    fn text_type_refuses_is_not_spelled(text: &str, expected: KeyError) {
+        assert_eq!(spelled_text(text), Err(expected));
     }
 
     fn downs(inputs: &[Input]) -> Vec<u32> {

@@ -1156,6 +1156,8 @@ mod tests {
         "In computer `web-test` (desktop-ubuntu · isolated VM · network: public · no host folders)";
     const MCP_SERVER: &str = "deploys";
     const PREVIEW_PNG: &str = "iVBORw0KGgo=";
+    const PREVIEW_PATH: &str = "/tmp/caudra/computer-screenshots/preview-0123456789abcdef.png";
+    const REQUEST_CARD: &str = "call-1";
     const MCP_URL: &str = "https://example.com/authorize";
     const MCP_ELICITATION_ID: &str = "server-elicitation-1";
     const OTHER_MCP_SERVER: &str = "billing";
@@ -1322,11 +1324,18 @@ mod tests {
         let mut request = advisory_request(EngineFlag::Deletes, f64::NAN);
         request.presentation.preview = Some(PermissionPreview {
             png: png.map(str::to_owned),
-            path: None,
+            path: Some(PREVIEW_PATH.to_owned()),
             keys: keys.map(str::to_owned),
         });
 
         let content = serde_json::to_value(permission_content(&request)).unwrap();
+        let asked = serde_json::to_string(&permission_request(
+            &SessionId::from(SessionRef::generate().to_string()),
+            REQUEST_CARD.to_owned(),
+            &request,
+            None,
+        ))
+        .unwrap();
 
         let blocks: Vec<Value> = content.as_array().unwrap()[1..]
             .iter()
@@ -1337,6 +1346,7 @@ mod tests {
             content[0]["content"]["text"],
             permission_scope_summary(&request.scopes)
         );
+        assert!(!asked.contains(PREVIEW_PATH), "{asked}");
     }
 
     #[test]

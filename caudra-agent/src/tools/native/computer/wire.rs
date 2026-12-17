@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -143,11 +143,14 @@ pub enum AgentRequest {
     Describe {
         terminal: u64,
     },
-    /// A PNG of computer `name`'s desktop whose longer edge is at most `max_dimension`.
+    /// A PNG of computer `name`'s desktop whose longer edge is at most `max_dimension`. Without
+    /// `fresh`, a note naming the session's newest screenshot when the screen looks the same.
     Screenshot {
         name: String,
         #[serde(default)]
         max_dimension: Option<u32>,
+        #[serde(default)]
+        fresh: bool,
     },
     /// The pointer calls take (`x`, `y`) in the pixels of screenshot `screenshot_id`.
     Click {
@@ -457,6 +460,9 @@ pub struct ScreenshotReply {
 
 /// What pointer and key calls answer: the events sent, whether the screen changed once it
 /// settled, anywhere and around a pointer call's target, and the screenshot the call asked for.
+/// `settled` is false when the desktop did not draw its screen again after the input, which
+/// leaves what changed unknown, and `screenshot_error` tells why a screenshot asked for is
+/// missing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputReply {
     pub sent: usize,
@@ -464,8 +470,20 @@ pub struct InputReply {
     pub changed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_near: Option<bool>,
+    #[serde(default = "settled_default", skip_serializing_if = "is_settled")]
+    pub settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<ScreenshotReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_error: Option<String>,
+}
+
+fn settled_default() -> bool {
+    true
+}
+
+fn is_settled(settled: &bool) -> bool {
+    *settled
 }
 
 /// What `preview` answers: the screen around the target with a marker, as a PNG in base64, and
@@ -478,8 +496,8 @@ pub struct PreviewReply {
     pub keys: Option<String>,
 }
 
-/// What `await_control` answers: why the agent's input is refused once the user took the
-/// desktop, `None` while they have not.
+/// What `await_control` answers: why the agent's call is refused once the user took the desktop
+/// or it stopped, `None` while neither happened.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ControlReply {
     #[serde(default)]

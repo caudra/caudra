@@ -21,7 +21,9 @@ use caudra_computer::backend::{
 use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
 use caudra_computer::desktop::shots::{Aim, ShotError};
-use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Screenshot, keys, rfb};
+use caudra_computer::desktop::{
+    Act, Desktop, DesktopError, DesktopTarget, Desktops, Screenshot, keys, rfb,
+};
 use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
@@ -78,6 +80,9 @@ const SMALL_DIMENSION: u32 = 640;
 const BOOT_WAIT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_millis(200);
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Makes xfce4-terminal blink its cursor, so the screen around it animates.
+const BLINKING_CURSOR: &str =
+    "xfconf-query -c xfce4-terminal -p /misc-cursor-blinks -n -t bool -s true";
 const OPEN_TERMINAL: &str = "setsid -f xfce4-terminal >/dev/null 2>&1";
 /// Waits for the terminal's window and prints its place as `X=`, `Y=`, `WIDTH=` and `HEIGHT=`
 /// lines.
@@ -92,6 +97,15 @@ const XAUTHORITY_FILE: &str = ".Xauthority";
 const KILL_VNC_SERVER: &str = "pkill -x 'Xvnc|Xtigervnc'";
 const ROOT: &str = "root";
 const BYTES_PER_PIXEL: usize = 4;
+const SESSION: &str = "kvm-session";
+/// How long the test watches the terminal for its cursor to blink.
+const BLINK_WAIT: Duration = Duration::from_secs(5);
+/// The longest edge of a change between two frames that the test takes for the cursor.
+const MAX_CURSOR_EDGE: u32 = 48;
+/// How far right of the blinking cursor the test clicks, in desktop pixels.
+const BESIDE_CURSOR: u32 = 16;
+/// Clicks beside the blinking cursor, each through the screenshot the last one returned.
+const CLICKS_BESIDE_CURSOR: usize = 3;
 const WHOLE_FILE: FileRead = FileRead {
     offset: 0,
     length: KEPT.len(),
@@ -185,8 +199,14 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     eprintln!("booted to a ready desktop in {:?}", booting.elapsed());
 
     let desktops = Desktops::rfb();
-    let first = timed("took a screenshot", desktops.screenshot(&target, None)).await?;
+    let first = timed(
+        "took a screenshot",
+        desktops.screenshot(&target, SESSION, None, false),
+    )
+    .await?;
     ensure!(is_png(&first), "the screenshot is not a PNG");
+    let blinking = desktop_command(computers, name, &target, BLINKING_CURSOR).await?;
+    ensure!(blinking.code == 0, "{blinking:?}");
     let opened = desktop_command(computers, name, &target, OPEN_TERMINAL).await?;
     ensure!(opened.code == 0, "{opened:?}");
     let window = timed(
@@ -195,21 +215,23 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     )
     .await?;
 
-    let shot = desktops.screenshot(&target, None).await?;
+    let shot = desktops.screenshot(&target, SESSION, None, false).await?;
     let (x, y) = window.centre();
-    let point = desktops.aim(&target, &shot.id)?.point(x, y)?;
+    let point = desktops.aim(&target, SESSION, &shot.id)?.point(x, y)?;
     ensure!(
         point == (x as u16, y as u16),
         "a full-size screenshot moved the point to {point:?}"
     );
-    let small = desktops.screenshot(&target, Some(SMALL_DIMENSION)).await?;
+    let small = desktops
+        .screenshot(&target, SESSION, Some(SMALL_DIMENSION), false)
+        .await?;
     ensure!(
         small.width.max(small.height) == SMALL_DIMENSION,
         "a {SMALL_DIMENSION} screenshot is {}x{}",
         small.width,
         small.height
     );
-    let aim = desktops.aim(&target, &small.id)?;
+    let aim = desktops.aim(&target, SESSION, &small.id)?;
     let point = aim.point(x * small.width / shot.width, y * small.height / shot.height)?;
     ensure!(
         window.contains(point),
@@ -217,13 +239,25 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     );
     let ticket = Some(aim.control());
     desktops
-        .send(&target, aimed_click(aim, point, Button::Left), ticket, None)
+        .send(
+            &target,
+            SESSION,
+            aimed_click(aim, point, Button::Left),
+            ticket,
+            None,
+        )
         .await?;
     let session = &desktops.session(&target);
     let before = &session.frame().await?;
     let typing = Instant::now();
     desktops
-        .send(&target, Act::untargeted(keys::typed(TYPED)?), None, None)
+        .send(
+            &target,
+            SESSION,
+            Act::untargeted(keys::typed(TYPED)?),
+            None,
+            None,
+        )
         .await?;
     let window = &window;
     let changed = until(|| async move {
@@ -232,9 +266,11 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     })
     .await?;
     ensure!(changed, "the terminal looks the same after typing");
+    click_beside_cursor(&desktops, &target, session, window).await?;
     desktops
         .send(
             &target,
+            SESSION,
             Act::untargeted(keys::combos(SELECT_ALL_AND_COPY)?),
             None,
             None,
@@ -250,14 +286,17 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     ensure!(copied, "the clipboard never held {ECHOED}");
     eprintln!("typed and read back {ECHOED} in {:?}", typing.elapsed());
 
-    let menu = desktops.screenshot(&target, Some(SMALL_DIMENSION)).await?;
-    let aim = desktops.aim(&target, &menu.id)?;
+    let menu = desktops
+        .screenshot(&target, SESSION, Some(SMALL_DIMENSION), true)
+        .await?;
+    let aim = desktops.aim(&target, SESSION, &menu.id)?;
     let point = aim.point(x * menu.width / shot.width, y * menu.height / shot.height)?;
     let ticket = Some(aim.control());
     let opening = Instant::now();
     let opened = desktops
         .send(
             &target,
+            SESSION,
             aimed_click(aim, point, Button::Right),
             ticket,
             None,
@@ -274,6 +313,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     desktops
         .send(
             &target,
+            SESSION,
             Act::untargeted(keys::combos(CLOSE_MENU)?),
             None,
             None,
@@ -287,11 +327,11 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     eprintln!("restarted to a ready desktop in {:?}", restarting.elapsed());
     let fresh = timed(
         "took a screenshot after the restart",
-        desktops.screenshot(&target, None),
+        desktops.screenshot(&target, SESSION, None, false),
     )
     .await?;
-    desktops.aim(&target, &fresh.id)?;
-    let stale = desktops.aim(&target, &shot.id).err();
+    desktops.aim(&target, SESSION, &fresh.id)?;
+    let stale = desktops.aim(&target, SESSION, &shot.id).err();
     ensure!(
         matches!(stale, Some(DesktopError::Shot(ShotError::Unknown(_)))),
         "a screenshot from before the restart was not refused: {stale:?}"
@@ -312,10 +352,78 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     eprintln!("brought the VNC server back in {:?}", killing.elapsed());
     let revived = timed(
         "took a screenshot after the VNC server came back",
-        desktops.screenshot(&target, None),
+        desktops.screenshot(&target, SESSION, None, false),
     )
     .await?;
     ensure!(is_png(&revived), "the screenshot is not a PNG");
+    Ok(())
+}
+
+/// Finds the terminal's blinking cursor in `window`, then clicks just right of it a few times, each
+/// through the screenshot the click before returned, so the cursor blinks between a screenshot and
+/// the click that aims through it.
+async fn click_beside_cursor(
+    desktops: &Desktops,
+    target: &DesktopTarget,
+    session: &Arc<dyn Desktop>,
+    window: &Window,
+) -> Result<()> {
+    let watching = Instant::now();
+    let mut before = session.frame().await?;
+    let cursor = loop {
+        ensure!(
+            watching.elapsed() < BLINK_WAIT,
+            "the terminal's cursor never blinked"
+        );
+        tokio::time::sleep(RETRY).await;
+        let after = session.frame().await?;
+        if let Some(cursor) = window
+            .changed(&before, &after)
+            .filter(|cursor| cursor.width.max(cursor.height) <= MAX_CURSOR_EDGE)
+        {
+            break cursor;
+        }
+        before = after;
+    };
+    let (x, y) = (
+        cursor.x + cursor.width + BESIDE_CURSOR,
+        cursor.y + cursor.height / 2,
+    );
+    let desktop_width = u32::from(before.geometry.width);
+    let desktop_height = u32::from(before.geometry.height);
+    let clicking = Instant::now();
+    let mut shot = desktops.screenshot(target, SESSION, None, true).await?;
+    for _ in 0..CLICKS_BESIDE_CURSOR {
+        let aim = desktops.aim(target, SESSION, &shot.id)?;
+        let point = aim.point(
+            x * shot.width / desktop_width,
+            y * shot.height / desktop_height,
+        )?;
+        let ticket = Some(aim.control());
+        let effect = desktops
+            .send(
+                target,
+                SESSION,
+                aimed_click(aim, point, Button::Left),
+                ticket,
+                Some(SMALL_DIMENSION),
+            )
+            .await?;
+        shot = effect.screenshot.ok_or_else(|| {
+            eyre!(
+                "a click that asked for a screenshot got none: {:?}",
+                effect.screenshot_error
+            )
+        })?;
+        ensure!(
+            is_png(&shot) || shot.unchanged_since.is_some(),
+            "the screenshot after a click is neither a PNG nor unchanged"
+        );
+    }
+    eprintln!(
+        "clicked beside the blinking cursor at {cursor:?} {CLICKS_BESIDE_CURSOR} times in {:?}",
+        clicking.elapsed()
+    );
     Ok(())
 }
 
@@ -410,6 +518,7 @@ async fn desktop_command(
 }
 
 /// A window's place on the screen.
+#[derive(Debug)]
 struct Window {
     x: u32,
     y: u32,
@@ -433,6 +542,34 @@ impl Window {
             y: field("Y")?,
             width: field("WIDTH")?,
             height: field("HEIGHT")?,
+        })
+    }
+
+    /// The smallest box holding every pixel inside the window that differs between two frames of
+    /// the same size.
+    fn changed(&self, before: &Frame, after: &Frame) -> Option<Window> {
+        if before.geometry != after.geometry {
+            return None;
+        }
+        let stride = usize::from(before.geometry.width) * BYTES_PER_PIXEL;
+        let pixel = |x: u32, y: u32| {
+            let at = y as usize * stride + x as usize * BYTES_PER_PIXEL;
+            at..at + BYTES_PER_PIXEL
+        };
+        let mut changed: Option<(u32, u32, u32, u32)> = None;
+        for y in self.y..self.y + self.height {
+            for x in self.x..self.x + self.width {
+                if before.pixels.get(pixel(x, y)) != after.pixels.get(pixel(x, y)) {
+                    let (left, top, right, bottom) = changed.unwrap_or((x, y, x, y));
+                    changed = Some((left.min(x), top.min(y), right.max(x), bottom.max(y)));
+                }
+            }
+        }
+        changed.map(|(left, top, right, bottom)| Window {
+            x: left,
+            y: top,
+            width: right - left + 1,
+            height: bottom - top + 1,
         })
     }
 

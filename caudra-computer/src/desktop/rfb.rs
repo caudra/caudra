@@ -33,7 +33,8 @@ use super::budget::{BYTES_PER_SECOND, ByteBudget, MIN_CHARGE, PIXELS_PER_SECOND,
 use super::control::Fence;
 use super::input::Input;
 use super::listener::{self, Holder};
-use super::screen::{Frame, Geometry, Rect, Screen};
+use super::patch::TargetCheck;
+use super::screen::{Cursor, Frame, Geometry, Rect, Screen};
 use super::shots::SHOT_LIFETIME;
 use super::{Desktop, DesktopError, DesktopTarget, lock, secret};
 
@@ -50,7 +51,8 @@ const FIRST_SCREEN_WAIT: Duration = Duration::from_secs(10);
 /// A screenshot is taken once the guest sent nothing for this long, or after the longest wait.
 const QUIET: Duration = Duration::from_millis(120);
 const LONGEST_SETTLE: Duration = Duration::from_millis(1500);
-/// How long a screenshot waits for the session task to hand over the screen.
+/// How long a screenshot waits for the session task to hand over the screen, or to take its
+/// request for a redraw.
 const SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
 /// How long one input call may wait for the desktop, queued and written, before it is dropped.
 pub const INPUT_DEADLINE: Duration = Duration::from_secs(10);
@@ -88,6 +90,9 @@ static EPOCHS: AtomicU64 = AtomicU64::new(0);
 enum Command {
     /// Asks the guest for what changed, and wakes a session that went idle.
     Refresh,
+    /// Asks the guest to draw the whole screen again, answering the session's epoch and the
+    /// number of the request, which [`Status::redrawn`] reaches once the guest drew it whole.
+    Redraw(oneshot::Sender<(u64, u64)>),
     Inputs(Inputs),
     /// Asks for the screen of the session connected now, once the guest drew on it.
     Snapshot(oneshot::Sender<Option<Frame>>),
@@ -95,8 +100,9 @@ enum Command {
 
 struct Inputs {
     inputs: Vec<Input>,
-    /// The screen the inputs' coordinates point into, which must still be the one shown.
-    aimed: Option<Geometry>,
+    /// The screen the inputs' coordinates point into, which must still be the one shown and
+    /// still look as it did around their targets.
+    check: Option<TargetCheck>,
     /// The generation the batch was let through at, which a takeover moves past mid-batch.
     fence: Option<Fence>,
     deadline: Instant,
@@ -135,6 +141,8 @@ struct Status {
     geometry: Option<Geometry>,
     /// How many rectangles the guest drew at this size in this session.
     updates: u64,
+    /// The last request to draw the whole screen again that the guest drew whole.
+    redrawn: u64,
 }
 
 impl Status {
@@ -153,6 +161,9 @@ impl Status {
 struct Shared {
     status: watch::Sender<Status>,
     wanted: AtomicUsize,
+    /// The pointer image of the session connected now, kept apart from the status so that a
+    /// pointer moving over a still screen keeps no screenshot waiting.
+    cursor: Mutex<Option<Arc<Cursor>>>,
 }
 
 impl Shared {
@@ -164,7 +175,9 @@ impl Shared {
             status.link = Link::Connected;
             status.geometry = None;
             status.updates = 0;
+            status.redrawn = 0;
         });
+        *lock(&self.cursor) = None;
         epoch
     }
 
@@ -332,6 +345,10 @@ impl Desktop for RfbDesktop {
         self.shared.status.borrow().shown().cloned()
     }
 
+    fn cursor(&self) -> Option<Arc<Cursor>> {
+        lock(&self.shared.cursor).clone()
+    }
+
     async fn picture(&self) -> Option<Frame> {
         let _ = self.commands.try_send(Command::Refresh);
         let (reply, answer) = oneshot::channel();
@@ -342,7 +359,7 @@ impl Desktop for RfbDesktop {
     async fn send(
         &self,
         inputs: Vec<Input>,
-        aimed: Option<Geometry>,
+        check: Option<TargetCheck>,
         fence: Option<Fence>,
     ) -> Result<(), DesktopError> {
         if matches!(
@@ -355,7 +372,7 @@ impl Desktop for RfbDesktop {
         let (reply, answer) = oneshot::channel();
         let command = Command::Inputs(Inputs {
             inputs,
-            aimed,
+            check,
             fence,
             deadline,
             reply,
@@ -376,27 +393,49 @@ impl Desktop for RfbDesktop {
     }
 }
 
-/// The screen of the session connected now, once the guest drew on it and then sent nothing for
-/// a moment.
+/// The screen of the session connected now, once the guest drew all of it again after this call
+/// asked and then sent nothing for a moment. [`DesktopError::Unsettled`] when the guest did not
+/// draw it whole within [`LONGEST_SETTLE`] of a screen it had already shown.
 async fn settled_frame(
     shared: &Shared,
     commands: &mpsc::Sender<Command>,
 ) -> Result<Frame, DesktopError> {
     let _wanted = Wanted::hold(&shared.wanted);
     let mut status = shared.status.subscribe();
-    let _ = commands.try_send(Command::Refresh);
-    let epoch = match timeout(
-        FIRST_SCREEN_WAIT,
-        status.wait_for(|status| status.shown().is_some()),
-    )
-    .await
-    {
-        Ok(Ok(shown)) => shown.epoch,
+    let started = Instant::now();
+    let shown = status.borrow().shown().is_some();
+    let (reply, answer) = oneshot::channel();
+    timeout(SNAPSHOT_WAIT, commands.send(Command::Redraw(reply)))
+        .await
+        .map_err(|_| DesktopError::Stalled(SNAPSHOT_WAIT))?
+        .map_err(|_| shared.unreachable())?;
+    let (epoch, request) = match timeout(FIRST_SCREEN_WAIT, answer).await {
+        Ok(Ok(asked)) => asked,
         _ => return Err(shared.unreachable()),
     };
-    let settle_until = Instant::now() + LONGEST_SETTLE;
-    while Instant::now() < settle_until
-        && let Ok(Ok(())) = timeout(QUIET, status.changed()).await
+    let wait = match shown {
+        true => LONGEST_SETTLE,
+        false => FIRST_SCREEN_WAIT,
+    };
+    let redrawn = timeout(
+        wait,
+        status.wait_for(|status| {
+            status.epoch != epoch || (status.redrawn >= request && status.shown().is_some())
+        }),
+    )
+    .await;
+    match redrawn.map(|waited| waited.map(|status| status.epoch == epoch)) {
+        Ok(Ok(true)) => {}
+        Ok(_) => return Err(shared.unreachable()),
+        Err(_) if shared.status.borrow().epoch == epoch => return Err(DesktopError::Unsettled),
+        Err(_) => return Err(shared.unreachable()),
+    }
+    let settle_until = match shown {
+        true => started,
+        false => Instant::now(),
+    } + LONGEST_SETTLE;
+    while let Ok(Ok(())) = timeout(QUIET, status.changed()).await
+        && Instant::now() < settle_until
     {}
     let (reply, answer) = oneshot::channel();
     let snapshot = timeout(SNAPSHOT_WAIT, async {
@@ -539,7 +578,7 @@ async fn refuse_inputs(
                     Some(Command::Snapshot(reply)) => {
                         let _ = reply.send(None);
                     }
-                    Some(Command::Refresh) => {}
+                    Some(Command::Refresh | Command::Redraw(_)) => {}
                     None => return false,
                 }
             }
@@ -598,6 +637,8 @@ where
         delivered,
         gate,
         unwritten,
+        redraws: 0,
+        redrawing: None,
     };
     let mut refresh = interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -637,6 +678,11 @@ struct Session<'a> {
     delivered: watch::Receiver<u64>,
     gate: Arc<Mutex<Gate>>,
     unwritten: Arc<Mutex<Unwritten>>,
+    /// The requests to draw the whole screen again asked so far.
+    redraws: u64,
+    /// The latest of them while the guest has not drawn it whole yet, with the pixels it drew
+    /// since.
+    redrawing: Option<(u64, u64)>,
 }
 
 impl Session<'_> {
@@ -653,19 +699,19 @@ impl Session<'_> {
                         true
                     }
                 };
-                (false, resized)
+                (None, resized)
             }
             VncEvent::RawImage(rect, pixels) => {
                 let rect = Rect::from(rect);
                 budget.charge(rect.pixels(), now)?;
                 self.drawn()?.paint(&rect, &pixels)?;
-                (true, false)
+                (Some(rect.pixels()), false)
             }
             VncEvent::Copy(to, from) => {
                 let to = Rect::from(to);
                 budget.charge(to.pixels(), now)?;
                 self.drawn()?.copy(&to, &from.into())?;
-                (true, false)
+                (Some(to.pixels()), false)
             }
             VncEvent::JpegImage(..) => {
                 return Err(DesktopError::Malformed(JPEG_NEVER_OFFERED.to_owned()));
@@ -674,18 +720,34 @@ impl Session<'_> {
             VncEvent::Text(text) => {
                 return budget.charge(MIN_CHARGE.saturating_add(text.len() as u64), now);
             }
-            VncEvent::SetCursor(rect, _) => {
-                return budget.charge(MIN_CHARGE.max(Rect::from(rect).pixels()), now);
+            VncEvent::SetCursor(rect, image) => {
+                let rect = Rect::from(rect);
+                budget.charge(MIN_CHARGE.max(rect.pixels()), now)?;
+                *lock(&self.shared.cursor) = Cursor::from_rgba(&rect, image).map(Arc::new);
+                return Ok(());
             }
             _ => return budget.charge(MIN_CHARGE, now),
         };
         let geometry = self.screen.as_ref().map(Screen::geometry);
+        let redrawn = match (&mut self.redrawing, drew, &geometry) {
+            (Some((request, covered)), Some(pixels), Some(geometry)) => {
+                *covered += pixels;
+                (*covered >= geometry.pixels()).then_some(*request)
+            }
+            _ => None,
+        };
+        if redrawn.is_some() {
+            self.redrawing = None;
+        }
         self.shared.status.send_modify(|status| {
             status.geometry = geometry;
             if resized {
                 status.updates = 0;
             }
-            status.updates += u64::from(drew);
+            status.updates += u64::from(drew.is_some());
+            if let Some(request) = redrawn {
+                status.redrawn = request;
+            }
         });
         Ok(())
     }
@@ -697,12 +759,21 @@ impl Session<'_> {
     }
 
     /// Carries out `command`. Inputs whose caller left, whose deadline passed, whose claim the
-    /// user took, or whose screen is no longer the one shown are dropped unsent. Some when the
+    /// user took, whose screen is no longer the one shown, or whose targets no longer look as
+    /// their screenshot showed them on the screen as drawn now, are dropped unsent. Some when the
     /// session ended for it.
     async fn obey(&mut self, command: Command) -> Result<Option<Ended>, DesktopError> {
         let job = match command {
             Command::Refresh => {
                 self.queue(X11Event::Refresh, UPDATE_REQUEST_BYTES).await?;
+                return Ok(None);
+            }
+            Command::Redraw(reply) => {
+                self.queue(X11Event::FullRefresh, UPDATE_REQUEST_BYTES)
+                    .await?;
+                self.redraws += 1;
+                self.redrawing = Some((self.redraws, 0));
+                let _ = reply.send((self.epoch, self.redraws));
                 return Ok(None);
             }
             Command::Snapshot(reply) => {
@@ -719,10 +790,22 @@ impl Session<'_> {
             let _ = job.reply.send(Err(DesktopError::TookControl));
             return Ok(None);
         }
-        let shown = self.shared.status.borrow().shown().cloned();
-        if job.aimed.is_some() && job.aimed != shown {
-            let _ = job.reply.send(Err(DesktopError::ScreenChanged));
-            return Ok(None);
+        if let Some(check) = &job.check {
+            let shown = self.shared.status.borrow().shown().cloned();
+            if shown.as_ref() != Some(check.aimed()) {
+                let _ = job.reply.send(Err(DesktopError::ScreenChanged));
+                return Ok(None);
+            }
+            if self
+                .screen
+                .as_ref()
+                .is_none_or(|screen| check.changed(&screen.frame()))
+            {
+                let _ = job
+                    .reply
+                    .send(Err(DesktopError::TargetChanged(check.id.clone())));
+                return Ok(None);
+            }
         }
         self.send_inputs(job).await
     }
@@ -996,7 +1079,9 @@ mod tests {
     use crate::desktop::control::{Controls, Fence};
     use crate::desktop::input::Input;
     use crate::desktop::lock;
-    use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, MAX_PIXELS};
+    use crate::desktop::patch::{Animated, TargetCheck};
+    use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, MAX_CURSOR_EDGE, MAX_PIXELS};
+    use crate::desktop::stream;
     use crate::desktop::{Desktop, DesktopError, DesktopTarget};
 
     const PASSWORD: &str = "Rfb-Pw.1";
@@ -1023,6 +1108,10 @@ mod tests {
     const TIGHT: i32 = 7;
     const ZRLE: i32 = 16;
     const DESKTOP_SIZE: i32 = -223;
+    const CURSOR: i32 = -239;
+    const UPDATE_REQUEST: u8 = 3;
+    const SHOT: &str = "shot";
+    const PNG_MAGIC: &[u8] = b"\x89PNG";
     const ZRLE_SOLID_TILE: u8 = 1;
     const ZRLE_TILE: u16 = 64;
     const KEY_EVENT: u8 = 4;
@@ -1240,18 +1329,18 @@ mod tests {
         [&[KEY_EVENT, 1, 0, 0][..], &keysym.to_be_bytes()].concat()
     }
 
-    /// Sends `inputs` aimed at `aimed`, due by `deadline`, and returns the answer to wait for.
+    /// Sends `inputs` checked by `check`, due by `deadline`, and returns the answer to wait for.
     async fn send(
         running: &Running,
         inputs: Vec<Input>,
-        aimed: Option<Geometry>,
+        check: Option<TargetCheck>,
         fence: Option<Fence>,
         deadline: Instant,
     ) -> oneshot::Receiver<Result<(), DesktopError>> {
         let (reply, answer) = oneshot::channel();
         let command = Command::Inputs(Inputs {
             inputs,
-            aimed,
+            check,
             fence,
             deadline,
             reply,
@@ -1262,11 +1351,58 @@ mod tests {
 
     /// Reads what the guest received until it holds `needle`.
     async fn received_until(guest: &mut Guest, needle: &[u8]) -> Vec<u8> {
+        received_times(guest, needle, 1).await
+    }
+
+    /// Reads what the guest received until it holds `needle` `times` times.
+    async fn received_times(guest: &mut Guest, needle: &[u8], times: usize) -> Vec<u8> {
         let mut received = Vec::new();
-        while !contains(&received, needle) {
+        while received
+            .windows(needle.len())
+            .filter(|window| *window == needle)
+            .count()
+            < times
+        {
             received.extend(timeout(WAIT, guest.received.recv()).await.unwrap().unwrap());
         }
         received
+    }
+
+    /// A check that the whole of the screen still looks as `reference`.
+    fn whole_check(reference: Frame) -> TargetCheck {
+        TargetCheck {
+            id: SHOT.to_owned(),
+            regions: vec![stream::whole(&reference)],
+            reference,
+            animated: Animated::default(),
+        }
+    }
+
+    /// The request to draw the whole `WIDTH` by `HEIGHT` screen again.
+    fn whole_redraw_request() -> Vec<u8> {
+        [
+            &[UPDATE_REQUEST, 0, 0, 0, 0, 0][..],
+            &WIDTH.to_be_bytes(),
+            &HEIGHT.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    /// A cursor pseudo-rectangle of `width` by `height` opaque `color` pixels pointing at `hotspot`.
+    fn cursor(
+        hotspot: (u16, u16),
+        width: u16,
+        height: u16,
+        [red, green, blue]: [u8; 3],
+    ) -> Vec<u8> {
+        let mut message = rect(hotspot.0, hotspot.1, width, height, CURSOR);
+        let pixels = usize::from(width) * usize::from(height);
+        message.extend([red, green, blue, 0].repeat(pixels));
+        message.extend(vec![
+            u8::MAX;
+            usize::from(width.div_ceil(8)) * usize::from(height)
+        ]);
+        message
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1343,8 +1479,8 @@ mod tests {
                 buttons: 1,
             },
         ];
-        let aimed = Some(shown(&running.shared));
-        let answer = send(&running, inputs, aimed, None, Instant::now() + WAIT).await;
+        let check = Some(whole_check(snapshot(&running).await.unwrap()));
+        let answer = send(&running, inputs, check, None, Instant::now() + WAIT).await;
         timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
         let received = received_until(&mut guest, &pointer).await;
 
@@ -1354,15 +1490,19 @@ mod tests {
     #[tokio::test]
     async fn inputs_aimed_at_a_screen_no_longer_shown_are_refused() {
         let (_guest, running) = drawn().await;
-        let resized = Geometry {
-            generation: shown(&running.shared).generation + 1,
-            ..shown(&running.shared)
+        let shown = snapshot(&running).await.unwrap();
+        let resized = Frame {
+            geometry: Geometry {
+                generation: shown.geometry.generation + 1,
+                ..shown.geometry.clone()
+            },
+            ..shown
         };
 
         let answer = send(
             &running,
             vec![key(KEYSYM_A)],
-            Some(resized),
+            Some(whole_check(resized)),
             None,
             Instant::now() + WAIT,
         )
@@ -1372,6 +1512,52 @@ mod tests {
             timeout(WAIT, answer).await.unwrap().unwrap(),
             Err(DesktopError::ScreenChanged)
         ));
+    }
+
+    #[tokio::test]
+    async fn inputs_whose_target_no_longer_looks_as_shown_write_nothing() {
+        let (mut guest, running) = drawn().await;
+        let shown = snapshot(&running).await.unwrap();
+        guest
+            .writes
+            .write_all(&update(&[raw(0, 0, 1, 1, GREEN)]))
+            .await
+            .unwrap();
+        let mut status = running.shared.status.subscribe();
+        timeout(WAIT, status.wait_for(|status| status.updates >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        let pointer = Input::Pointer {
+            x: 0,
+            y: 0,
+            buttons: 1,
+        };
+
+        let refused = send(
+            &running,
+            vec![pointer],
+            Some(whole_check(shown)),
+            None,
+            Instant::now() + WAIT,
+        )
+        .await;
+        let answer = send(
+            &running,
+            vec![key(KEYSYM_B)],
+            None,
+            None,
+            Instant::now() + WAIT,
+        )
+        .await;
+        timeout(WAIT, answer).await.unwrap().unwrap().unwrap();
+        let received = received_until(&mut guest, &key_event(KEYSYM_B)).await;
+
+        assert!(matches!(
+            timeout(WAIT, refused).await.unwrap().unwrap(),
+            Err(DesktopError::TargetChanged(id)) if id == SHOT
+        ));
+        assert!(!contains(&received, &[POINTER_EVENT, 1, 0, 0, 0, 0]));
     }
 
     #[tokio::test]
@@ -1500,21 +1686,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_frame_waits_for_the_guest_to_draw() {
-        let (mut guest, running) = connected(PASSWORD, (WIDTH, HEIGHT), LIMITS).await;
+    async fn a_frame_waits_for_the_guest_to_draw_the_whole_screen_again() {
+        let (mut guest, running) = drawn().await;
         let shared = Arc::clone(&running.shared);
         let commands = running.commands.clone();
         let frame = tokio::spawn(async move { settled_frame(&shared, &commands).await });
 
+        received_times(&mut guest, &whole_redraw_request(), 2).await;
         guest
             .writes
-            .write_all(&update(&[raw(0, 0, WIDTH, HEIGHT, RED)]))
+            .write_all(&update(&[raw(0, 0, WIDTH, 1, GREEN)]))
+            .await
+            .unwrap();
+        let mut status = running.shared.status.subscribe();
+        timeout(WAIT, status.wait_for(|status| status.updates >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        let halfway = running.shared.status.borrow().redrawn;
+        guest
+            .writes
+            .write_all(&update(&[raw(0, 1, WIDTH, 1, GREEN)]))
             .await
             .unwrap();
         let frame = timeout(WAIT, frame).await.unwrap().unwrap().unwrap();
 
-        assert_eq!(frame.pixels[..3], RED);
+        assert_eq!(halfway, 0);
+        assert_eq!(pixel(&frame, 0, 1), GREEN);
         assert_eq!(frame.geometry.epoch, running.shared.status.borrow().epoch);
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_never_draws_again_leaves_the_frame_unsettled() {
+        let (_guest, running) = drawn().await;
+
+        let frame = settled_frame(&running.shared, &running.commands).await;
+
+        assert!(matches!(frame, Err(DesktopError::Unsettled)));
+    }
+
+    #[test_case((1, 1), 2, 2, true ; "a_small_cursor")]
+    #[test_case((0, 0), MAX_CURSOR_EDGE + 1, 1, false ; "one_wider_than_the_bound")]
+    #[tokio::test]
+    async fn the_guests_cursor_image_is_kept_for_viewers_within_the_bound(
+        hotspot: (u16, u16),
+        width: u16,
+        height: u16,
+        kept: bool,
+    ) {
+        let (mut guest, running) = drawn().await;
+        let mut status = running.shared.status.subscribe();
+
+        let message = update(&[cursor(hotspot, width, height, GREEN), raw(0, 0, 1, 1, RED)]);
+        guest.writes.write_all(&message).await.unwrap();
+        timeout(WAIT, status.wait_for(|status| status.updates >= 2))
+            .await
+            .unwrap()
+            .unwrap();
+        let cursor = lock(&running.shared.cursor).clone();
+
+        assert_eq!(
+            cursor.as_ref().map(|cursor| cursor.hotspot),
+            kept.then_some(hotspot)
+        );
+        assert!(cursor.is_none_or(|cursor| cursor.png.starts_with(PNG_MAGIC)));
     }
 
     #[tokio::test]

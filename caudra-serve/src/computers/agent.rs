@@ -286,9 +286,13 @@ async fn answer(state: &Arc<NodeState>, call: AgentCall) -> Result<Value, Comput
         | AgentRequest::Key { .. }
         | AgentRequest::Clipboard { .. }
         | AgentRequest::Desktop { .. }) => {
-            desktop::answer(service, request, expected, call.control).await?
+            let session = session.as_deref().unwrap_or_default();
+            desktop::answer(service, request, expected, call.control, session).await?
         }
-        AgentRequest::Preview { request } => desktop::preview(service, *request, expected).await?,
+        AgentRequest::Preview { request } => {
+            let session = session.as_deref().unwrap_or_default();
+            desktop::preview(service, *request, expected, session).await?
+        }
         AgentRequest::AwaitControl { name, control } => {
             desktop::await_control(service, &name, expected, control).await?
         }
@@ -743,6 +747,7 @@ mod tests {
     use caudra_computer::desktop::fake::{FAKE_HEIGHT, FAKE_WIDTH, FakeDesktop};
     use caudra_computer::desktop::input::{self, Button, Input};
     use caudra_computer::desktop::keys::{self, KeyError};
+    use caudra_computer::desktop::screen::Cursor;
     use caudra_computer::desktop::shots::ShotError;
     use caudra_computer::desktop::{DesktopError, NO_SESSION};
     use caudra_computer::fake::{CannedExec, FakeBackend, FakeFile};
@@ -764,7 +769,9 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use workcell_shell::{OUTPUT_LIMIT_BYTES, OutputCapture, ShellStream};
 
-    use super::super::desktop::{CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD};
+    use super::super::desktop::{
+        CLIPBOARD_NUL, GET_CLIPBOARD, SET_CLIPBOARD, WITHDRAWN_TOOK_CONTROL, WITHDRAWN_USER_HOLDS,
+    };
     use super::super::viewer::view;
     use super::{Capture, ComputerRefusal, NEWLINE, since};
     use crate::link::{ChannelPolicy, LiveNodePolicy, NodePolicy, POLICY_CHANGED, PolicyAdmission};
@@ -777,6 +784,7 @@ mod tests {
     const OTHER_NAME: &str = "other";
     const IMAGE: &str = "docker.io/library/debian:stable";
     const SESSION: &str = "session-1";
+    const OTHER_SESSION: &str = "session-2";
     const COMMAND: &str = "cargo build";
     const HANGING: &str = "sleep infinity";
     const STDOUT: &str = "   Compiling app v0.1.0\n    Finished `dev` profile\n";
@@ -813,6 +821,9 @@ mod tests {
     const TYPE: &str = "type";
     const HELLO: &str = "hello";
     const PONG: &str = "pong";
+    const CURSOR_MESSAGE: &str = "cursor";
+    const CURSOR_HOTSPOT: (u16, u16) = (3, 5);
+    const CURSOR_EDGE: u16 = 16;
 
     struct Rig {
         server: TestServer,
@@ -959,11 +970,23 @@ mod tests {
 
         /// A screenshot of [`NAME`] at half the screen's size.
         fn half_screenshot(&self) -> ScreenshotReply {
-            let shot = self.call(AgentRequest::Screenshot {
-                name: NAME.to_owned(),
-                max_dimension: Some(HALF_WIDTH),
-            });
+            self.half_screenshot_as(SESSION)
+        }
+
+        fn half_screenshot_as(&self, session: &str) -> ScreenshotReply {
+            let shot = self.call_as(Some(session), half_shot());
             serde_json::from_value(shot.unwrap()).unwrap()
+        }
+
+        /// What `await_control` answers for a prompt checked at control generation `control`.
+        fn awaited(&self, control: u64) -> Option<String> {
+            let heard = self.call(AgentRequest::AwaitControl {
+                name: NAME.to_owned(),
+                control,
+            });
+            serde_json::from_value::<ControlReply>(heard.unwrap())
+                .unwrap()
+                .took_control
         }
 
         /// Computer [`NAME`]'s ID and the control generation its `get` answers.
@@ -1081,6 +1104,14 @@ mod tests {
             code,
             hangs: false,
             chunk: None,
+        }
+    }
+
+    fn half_shot() -> AgentRequest {
+        AgentRequest::Screenshot {
+            name: NAME.to_owned(),
+            max_dimension: Some(HALF_WIDTH),
+            fresh: false,
         }
     }
 
@@ -1252,23 +1283,78 @@ mod tests {
         assert!(desktop.inputs().is_empty());
     }
 
-    #[test]
-    fn a_waiting_prompt_hears_the_user_take_the_desktop() {
+    #[test_case(false, WITHDRAWN_TOOK_CONTROL ; "taken_after_the_check")]
+    #[test_case(true, WITHDRAWN_USER_HOLDS ; "held_at_the_check")]
+    fn a_waiting_prompt_hears_the_user_take_the_desktop(held_first: bool, expected: &str) {
         let rig = Rig::start();
         rig.desktop();
-        let (id, control) = rig.checked();
+        let (id, _) = rig.checked();
+        if held_first {
+            rig.controls().take_over(id);
+        }
+        let (_, control) = rig.checked();
 
         rig.controls().take_over(id);
-        let heard = rig.call(AgentRequest::AwaitControl {
+        let heard = rig.awaited(control);
+
+        assert_eq!(heard.as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn a_waiting_prompt_of_a_stopped_computer_hears_why_its_call_cannot_run() {
+        let rig = Rig::start();
+        rig.desktop();
+        let (_, control) = rig.checked();
+
+        rig.call(AgentRequest::Stop {
             name: NAME.to_owned(),
-            control,
+        })
+        .unwrap();
+        let heard = rig.awaited(control);
+
+        assert_eq!(heard, rig.call(half_shot()).err());
+        assert!(heard.is_some());
+    }
+
+    #[test]
+    fn another_sessions_screenshot_cannot_be_pointed_into_or_previewed() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let theirs = rig.half_screenshot_as(OTHER_SESSION);
+        let ours = rig.half_screenshot();
+        let unknown = Err(ShotError::Unknown(theirs.screenshot_id.clone()).to_string());
+
+        let clicked = rig.call(click(&theirs.screenshot_id, 0, 0));
+        let previewed = rig.call(AgentRequest::Preview {
+            request: Box::new(click(&theirs.screenshot_id, 0, 0)),
         });
 
-        let reply: ControlReply = serde_json::from_value(heard.unwrap()).unwrap();
-        assert_eq!(
-            reply.took_control,
-            Some(DesktopError::TookControl.to_string())
-        );
+        assert!(ours.png.is_some());
+        assert_eq!(ours.unchanged_since, None);
+        assert_eq!(clicked, unknown);
+        assert_eq!(previewed, unknown);
+        assert!(desktop.inputs().is_empty());
+    }
+
+    #[test_case(false, true ; "a_note_on_an_unchanged_screen")]
+    #[test_case(true, false ; "a_png_when_fresh")]
+    fn a_second_screenshot_of_the_same_screen_is(fresh: bool, noted: bool) {
+        let rig = Rig::start();
+        rig.desktop();
+        let first = rig.half_screenshot();
+
+        let second: ScreenshotReply = serde_json::from_value(
+            rig.call(AgentRequest::Screenshot {
+                name: NAME.to_owned(),
+                max_dimension: Some(HALF_WIDTH),
+                fresh,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(second.png.is_none(), noted);
+        assert_eq!(second.unchanged_since, noted.then_some(first.screenshot_id));
     }
 
     #[test]
@@ -1288,9 +1374,13 @@ mod tests {
         assert!(desktop.inputs().is_empty());
     }
 
-    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: "hi\n".to_owned(), screenshot: false }, r#""hi" Enter"# ; "typed_text")]
-    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+c".to_owned(), screenshot: false }, "Ctrl+C" ; "key_combos")]
-    fn the_preview_of_keyboard_input_spells_its_keys(request: AgentRequest, spelled: &str) {
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: "hi\n".to_owned(), screenshot: false }, Ok(r#""hi" Enter"#) ; "typed_text")]
+    #[test_case(AgentRequest::Key { name: NAME.to_owned(), keys: "ctrl+c".to_owned(), screenshot: false }, Ok("Ctrl+C") ; "key_combos")]
+    #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: "a\u{7}".to_owned(), screenshot: false }, Err(KeyError::Control(7)) ; "text_type_refuses")]
+    fn the_preview_of_keyboard_input_spells_its_keys(
+        request: AgentRequest,
+        spelled: Result<&str, KeyError>,
+    ) {
         let rig = Rig::start();
         let desktop = rig.desktop();
 
@@ -1298,8 +1388,16 @@ mod tests {
             request: Box::new(request),
         });
 
-        let reply: PreviewReply = serde_json::from_value(previewed.unwrap()).unwrap();
-        assert_eq!(reply.keys.as_deref(), Some(spelled));
+        let keys = previewed.map(|previewed| {
+            serde_json::from_value::<PreviewReply>(previewed)
+                .unwrap()
+                .keys
+                .unwrap()
+        });
+        let expected = spelled
+            .map(str::to_owned)
+            .map_err(|error| DesktopError::Key(error).to_string());
+        assert_eq!(keys, expected);
         assert!(desktop.inputs().is_empty());
     }
 
@@ -1430,6 +1528,34 @@ mod tests {
             desktop.inputs(),
             input::click(doubled(0, 0), Button::Left, 1)
         );
+    }
+
+    #[test]
+    fn a_viewer_is_told_the_pointer_the_guest_draws() {
+        let rig = Rig::start();
+        let desktop = rig.desktop();
+        let mut viewer = rig.viewer(None);
+
+        desktop.set_cursor(Some(Cursor {
+            png: PNG_SIGNATURE.to_vec(),
+            hotspot: CURSOR_HOTSPOT,
+            width: CURSOR_EDGE,
+            height: CURSOR_EDGE,
+        }));
+        let drawn = rig.server.block_on(told(&mut viewer, CURSOR_MESSAGE));
+        desktop.set_cursor(None);
+        let hidden = rig.server.block_on(told(&mut viewer, CURSOR_MESSAGE));
+
+        assert_eq!(
+            drawn,
+            json!({
+                "type": CURSOR_MESSAGE,
+                "png": STANDARD.encode(PNG_SIGNATURE),
+                "x": CURSOR_HOTSPOT.0,
+                "y": CURSOR_HOTSPOT.1,
+            })
+        );
+        assert_eq!(hidden["png"], Value::Null);
     }
 
     #[test]
@@ -1620,7 +1746,7 @@ mod tests {
         assert_eq!(refused, Err(DesktopError::Key(unknown).to_string()));
     }
 
-    #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None } ; "screenshot")]
+    #[test_case(AgentRequest::Screenshot { name: NAME.to_owned(), max_dimension: None, fresh: false } ; "screenshot")]
     #[test_case(click(UNKNOWN_SHOT, 0, 0) ; "click")]
     #[test_case(AgentRequest::Type { name: NAME.to_owned(), text: TYPED.to_owned(), screenshot: false } ; "type")]
     #[test_case(AgentRequest::Clipboard { name: NAME.to_owned(), text: None } ; "clipboard")]

@@ -13,7 +13,7 @@ use caudra_agent::tools::native::computer::wire::{
     PointerButton, PreviewReply, ScreenshotReply,
 };
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
-use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError};
+use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError, Owner};
 use caudra_computer::desktop::input::{self, Button, Input, Point};
 use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
 use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Screenshot, keys};
@@ -41,6 +41,12 @@ const HAND_BACK_SLICE: Duration = Duration::from_secs(30);
 /// How long one `await_control` call waits before answering that the user has not taken the
 /// desktop.
 const CONTROL_SLICE: Duration = Duration::from_secs(30);
+/// Why a desktop call waiting for approval was withdrawn.
+pub(super) const WITHDRAWN_USER_HOLDS: &str =
+    "The user holds the desktop. Ask for it with handoff, which waits until they hand it back.";
+pub(super) const WITHDRAWN_TOOK_CONTROL: &str = "The user took control of the desktop while this call waited for approval, so it was not made. Take a new screenshot once they hand it back.";
+pub(super) const WITHDRAWN_STOPPED: &str =
+    "The computer stopped while this call waited for approval, so it was not made.";
 const CLICK: &str = "click";
 const DOUBLE_CLICK: &str = "doubleClick";
 const MOVE: &str = "move";
@@ -48,13 +54,14 @@ const DRAG: &str = "drag";
 const SCROLL: &str = "scroll";
 pub(super) const CLIPBOARD_NUL: &str = "clipboard text cannot hold a NUL character";
 
-/// Answers one of the desktop calls, whose input the user taking the desktop since `control`
-/// refuses.
+/// Answers one of the desktop calls of agent `session`, whose input the user taking the desktop
+/// since `control` refuses.
 pub(super) async fn answer(
     service: &ComputerService,
     request: AgentRequest,
     expected: Option<ComputerId>,
     control: Option<u64>,
+    session: &str,
 ) -> Result<Value, ComputerRefusal> {
     let name = match request.computer() {
         Some(name) => name.to_owned(),
@@ -64,8 +71,14 @@ pub(super) async fn answer(
     let target = computers.desktop(&name, expected.as_ref()).await?;
     let desktops = service.desktops();
     match request {
-        AgentRequest::Screenshot { max_dimension, .. } => {
-            let shot = desktops.screenshot(&target, max_dimension).await?;
+        AgentRequest::Screenshot {
+            max_dimension,
+            fresh,
+            ..
+        } => {
+            let shot = desktops
+                .screenshot(&target, session, max_dimension, fresh)
+                .await?;
             Ok(json!(screenshot_reply(shot)))
         }
         AgentRequest::Desktop { .. } => {
@@ -96,32 +109,35 @@ pub(super) async fn answer(
             }
         }
         request => {
-            let (act, screenshot) = act(desktops, &target, &request)?;
+            let (act, screenshot) = act(desktops, &target, session, &request)?;
             let sent = act.inputs.len();
             let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
-            let effect = desktops.send(&target, act, control, max).await?;
+            let effect = desktops.send(&target, session, act, control, max).await?;
             Ok(json!(InputReply {
                 sent,
                 changed: effect.changed,
                 changed_near: effect.changed_near,
+                settled: effect.settled,
                 screenshot: effect.screenshot.map(screenshot_reply),
+                screenshot_error: effect.screenshot_error,
             }))
         }
     }
 }
 
-/// The input pointer or key call `request` sends, aimed into its screenshot, and whether it asks
-/// for a screenshot once the input settled.
+/// The input pointer or key call `request` of agent `session` sends, aimed into its screenshot,
+/// and whether it asks for a screenshot once the input settled.
 fn act(
     desktops: &Desktops,
     target: &DesktopTarget,
+    session: &str,
     request: &AgentRequest,
 ) -> Result<(Act, bool), ComputerRefusal> {
     let aimed = |id: &str,
                  points: &[(u32, u32)],
                  action: &'static str,
                  inputs: &dyn Fn(&[Point]) -> Vec<Input>| {
-        let aim = desktops.aim(target, id)?;
+        let aim = desktops.aim(target, session, id)?;
         let targets = points
             .iter()
             .map(|&(x, y)| aim.point(x, y))
@@ -222,17 +238,18 @@ fn act(
     })
 }
 
-/// Answers what the approval card of desktop input `request` shows: the screen around its
-/// target in its screenshot, with a marker, or the keys it presses.
+/// Answers what the approval card of agent `session`'s desktop input `request` shows: the screen
+/// around its target in its screenshot, with a marker, or the keys it presses.
 pub(super) async fn preview(
     service: &ComputerService,
     request: AgentRequest,
     expected: Option<ComputerId>,
+    session: &str,
 ) -> Result<Value, ComputerRefusal> {
     let reply = match &request {
         AgentRequest::Type { text, .. } => PreviewReply {
             png: None,
-            keys: Some(keys::spelled_text(text)),
+            keys: Some(keys::spelled_text(text).map_err(desktop_error)?),
         },
         AgentRequest::Key { keys: pressed, .. } => PreviewReply {
             png: None,
@@ -248,7 +265,7 @@ pub(super) async fn preview(
                 .desktop(name, expected.as_ref())
                 .await?;
             let desktops = service.desktops();
-            let (act, _) = act(desktops, &target, pointed)?;
+            let (act, _) = act(desktops, &target, session, pointed)?;
             let aim = act.aim.ok_or_else(|| not_a_desktop_call(pointed))?;
             let png = desktops.preview(&aim, act.targets).await?;
             PreviewReply {
@@ -260,28 +277,49 @@ pub(super) async fn preview(
     Ok(json!(reply))
 }
 
-/// Answers once the user took computer `name`'s desktop past control generation `control`, or
-/// after [`CONTROL_SLICE`] that they have not.
+/// Answers at once when the user holds computer `name`'s desktop or it no longer runs, else once
+/// the user took it past control generation `control` or it stopped, or after [`CONTROL_SLICE`]
+/// that neither happened.
 pub(super) async fn await_control(
     service: &ComputerService,
     name: &str,
     expected: Option<ComputerId>,
     control: u64,
 ) -> Result<Value, ComputerRefusal> {
-    let computer = service
-        .computers()
-        .await?
-        .desktop(name, expected.as_ref())
-        .await?
-        .computer;
+    let found = match service.computers().await {
+        Ok(computers) => computers
+            .desktop(name, expected.as_ref())
+            .await
+            .map_err(ComputerRefusal::from),
+        Err(refusal) => Err(refusal),
+    };
+    let computer = match found {
+        Ok(target) => target.computer,
+        Err(refusal) => {
+            return Ok(json!(ControlReply {
+                took_control: Some(refusal.to_string()),
+            }));
+        }
+    };
     let mut watched = service.desktops().controls().watch(computer);
+    let closed = watched.borrow().closed;
     let moved = time::timeout(
         CONTROL_SLICE,
-        watched.wait_for(|now| now.generation != control),
+        watched.wait_for(|now| {
+            now.generation != control || now.owner == Owner::User || now.closed != closed
+        }),
     )
     .await;
-    let took_control = matches!(moved, Ok(Ok(_))).then(|| DesktopError::TookControl.to_string());
-    Ok(json!(ControlReply { took_control }))
+    let took_control = match moved {
+        Ok(Ok(now)) if now.closed != closed => Some(WITHDRAWN_STOPPED),
+        Ok(Ok(now)) if now.generation == control => Some(WITHDRAWN_USER_HOLDS),
+        Ok(Ok(_)) => Some(WITHDRAWN_TOOK_CONTROL),
+        Ok(Err(_)) => Some(WITHDRAWN_STOPPED),
+        Err(_) => None,
+    };
+    Ok(json!(ControlReply {
+        took_control: took_control.map(str::to_owned),
+    }))
 }
 
 fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {

@@ -2,6 +2,7 @@
 //! whose target moved since its screenshot, and after it, to tell the agent what changed, and
 //! cropped from the screenshot with a marker for the approval card.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use caudra_config::computers::MAX_PREVIEW_PNG_BYTES;
@@ -14,10 +15,10 @@ use super::shots::{self, Encoded, ShotError};
 /// The screen around a target that must still look as its screenshot showed it.
 pub const PATCH_WIDTH: u16 = 240;
 pub const PATCH_HEIGHT: u16 = 108;
-/// A change no wider and no taller than this, in desktop pixels, is a blinking caret, not a
-/// change.
-pub const CARET_WIDTH: u16 = 3;
-pub const CARET_HEIGHT: u16 = 48;
+/// A patch more than this share of which animates on its own is refused, as too busy to tell
+/// whether its target is still there.
+const MOST_ANIMATED_NUMERATOR: u64 = 1;
+const MOST_ANIMATED_DENOMINATOR: u64 = 4;
 /// The approval card shows twice the patch around each target.
 const PREVIEW_SPAN: u16 = 2;
 pub const PREVIEW_MAX_DIMENSION: u32 = 960;
@@ -29,6 +30,67 @@ const MARKER: Rgb<u8> = Rgb([255, 32, 96]);
 const OUTLINE: Rgb<u8> = Rgb([255, 255, 255]);
 const RGB_BYTES: usize = 3;
 const PIXEL_CENTRE: f32 = 0.5;
+const NO_TARGET: &str = "a preview needs a target";
+
+/// The pixels around a call's targets that changed between two looks at the screen with
+/// nothing sent in between, like a blinking caret, which comparisons around the targets skip.
+#[derive(Debug, Clone, Default)]
+pub struct Animated(HashSet<usize>);
+
+impl Animated {
+    /// Adds the pixels within `regions` that differ between `one` and `other`.
+    pub fn add(&mut self, one: &Frame, other: &Frame, regions: &[Rect]) {
+        if size(one) != size(other) {
+            return;
+        }
+        for region in regions {
+            each_change(one, other, region, |index| {
+                self.0.insert(index);
+                false
+            });
+        }
+    }
+
+    /// Whether more than a quarter of any of `regions` of a screen `width` pixels wide animates.
+    pub fn exceeds(&self, width: u16, regions: &[Rect]) -> bool {
+        regions.iter().any(|region| {
+            let animated = (region.y..region.y.saturating_add(region.height))
+                .flat_map(|row| {
+                    let start = usize::from(row) * usize::from(width) + usize::from(region.x);
+                    start..start + usize::from(region.width)
+                })
+                .filter(|index| self.0.contains(index))
+                .count() as u64;
+            animated * MOST_ANIMATED_DENOMINATOR > region.pixels() * MOST_ANIMATED_NUMERATOR
+        })
+    }
+}
+
+/// What the screen around a pointer call's targets must still look like as its input goes out.
+#[derive(Debug, Clone)]
+pub struct TargetCheck {
+    /// The screenshot the call aims into.
+    pub id: String,
+    /// The screen that screenshot shows.
+    pub reference: Frame,
+    /// The patch around each target.
+    pub regions: Vec<Rect>,
+    pub animated: Animated,
+}
+
+impl TargetCheck {
+    /// The screen the call's coordinates point into.
+    pub fn aimed(&self) -> &Geometry {
+        &self.reference.geometry
+    }
+
+    /// Whether `current` no longer looks as the screenshot showed it around a target.
+    pub fn changed(&self, current: &Frame) -> bool {
+        self.regions
+            .iter()
+            .any(|region| differs(&self.reference, current, Some(region), &self.animated))
+    }
+}
 
 /// The patch of `geometry` centred on `point`, moved inside the screen at its edges.
 pub fn patch_around(geometry: &Geometry, point: Point) -> Rect {
@@ -47,27 +109,58 @@ fn around(geometry: &Geometry, (x, y): Point, width: u16, height: u16) -> Rect {
     }
 }
 
-/// Whether `after` looks different from `before` within `region`, or anywhere without one, by
-/// more than a blinking caret. Screens of different sizes differ.
-pub fn differs(before: &Frame, after: &Frame, region: Option<&Rect>) -> bool {
-    let size = |frame: &Frame| (frame.geometry.width, frame.geometry.height);
+fn size(frame: &Frame) -> (u16, u16) {
+    (frame.geometry.width, frame.geometry.height)
+}
+
+fn whole(frame: &Frame) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width: frame.geometry.width,
+        height: frame.geometry.height,
+    }
+}
+
+/// Whether `after` looks different from `before` within `region`, or anywhere without one, in
+/// any pixel `animated` leaves out. Screens of different sizes differ.
+pub fn differs(before: &Frame, after: &Frame, region: Option<&Rect>, animated: &Animated) -> bool {
     if size(before) != size(after) {
         return true;
     }
     if Arc::ptr_eq(&before.pixels, &after.pixels) {
         return false;
     }
-    let whole = Rect {
-        x: 0,
-        y: 0,
-        width: before.geometry.width,
-        height: before.geometry.height,
-    };
-    let region = region.unwrap_or(&whole);
-    let stride = usize::from(before.geometry.width) * BYTES_PER_PIXEL;
-    let mut changed: Option<(u16, u16, u16, u16)> = None;
+    let whole = whole(before);
+    each_change(before, after, region.unwrap_or(&whole), |index| {
+        !animated.0.contains(&index)
+    })
+}
+
+/// Whether more of a region than may animate differs between `before` and `after`, so that no
+/// animation can explain the change.
+pub fn mostly_changed(before: &Frame, after: &Frame, regions: &[Rect]) -> bool {
+    if size(before) != size(after) {
+        return true;
+    }
+    let mut changed = Animated::default();
+    changed.add(before, after, regions);
+    changed.exceeds(before.geometry.width, regions)
+}
+
+/// Calls `found` with the index of each pixel within `region` whose colour differs between
+/// `before` and `after`, two screens of the same size, until it answers true. True when it did,
+/// or when a row of `region` lies outside either screen.
+fn each_change(
+    before: &Frame,
+    after: &Frame,
+    region: &Rect,
+    mut found: impl FnMut(usize) -> bool,
+) -> bool {
+    let width = usize::from(before.geometry.width);
     for row in region.y..region.y.saturating_add(region.height) {
-        let start = usize::from(row) * stride + usize::from(region.x) * BYTES_PER_PIXEL;
+        let first = usize::from(row) * width + usize::from(region.x);
+        let start = first * BYTES_PER_PIXEL;
         let end = start + usize::from(region.width) * BYTES_PER_PIXEL;
         let (Some(was), Some(is)) = (before.pixels.get(start..end), after.pixels.get(start..end))
         else {
@@ -78,16 +171,9 @@ pub fn differs(before: &Frame, after: &Frame, region: Option<&Rect>) -> bool {
         }
         let pixels = was.as_chunks::<BYTES_PER_PIXEL>().0.iter();
         for (column, (was, is)) in pixels.zip(is.as_chunks::<BYTES_PER_PIXEL>().0).enumerate() {
-            if was[..RGB_BYTES] == is[..RGB_BYTES] {
-                continue;
-            }
-            let x = region.x + column as u16;
-            let (left, top, right, bottom) = changed.unwrap_or((x, row, x, row));
-            let bounds = (left.min(x), top, right.max(x), row.max(bottom));
-            if bounds.2 - bounds.0 >= CARET_WIDTH || bounds.3 - bounds.1 >= CARET_HEIGHT {
+            if was[..RGB_BYTES] != is[..RGB_BYTES] && found(first + column) {
                 return true;
             }
-            changed = Some(bounds);
         }
     }
     false
@@ -107,7 +193,7 @@ pub fn preview(frame: &Frame, points: &[Point]) -> Result<Encoded, ShotError> {
             )
         })
         .reduce(|one, other| union(&one, &other))
-        .ok_or_else(|| ShotError::Encode("a preview needs a target".to_owned()))?;
+        .ok_or_else(|| ShotError::Encode(NO_TARGET.to_owned()))?;
     let mut image = shots::rgb(frame, &region)?;
     for (x, y) in points {
         mark(
@@ -162,9 +248,7 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{
-        CARET_HEIGHT, CARET_WIDTH, PATCH_HEIGHT, PATCH_WIDTH, differs, patch_around, preview,
-    };
+    use super::{Animated, PATCH_HEIGHT, PATCH_WIDTH, TargetCheck, differs, patch_around, preview};
     use crate::desktop::input::Point;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
@@ -174,6 +258,17 @@ mod tests {
     const MIDDLE: Point = (320, 200);
     const CORNER: Point = (WIDTH - 1, HEIGHT - 1);
     const FAR: Point = (20, 20);
+    const SHOT: &str = "shot";
+    /// A block cursor beside the target.
+    const CURSOR: Point = (330, 190);
+    const CURSOR_WIDTH: u16 = 8;
+    const CURSOR_HEIGHT: u16 = 16;
+    const PROGRESS_STEP: u16 = 4;
+    const PROGRESS_HEIGHT: u16 = 2;
+    /// A dialog drawn over the target, the size of the button that was there.
+    const DIALOG: Point = (280, 185);
+    const DIALOG_WIDTH: u16 = 80;
+    const DIALOG_HEIGHT: u16 = 30;
 
     fn geometry() -> Geometry {
         Geometry {
@@ -212,6 +307,31 @@ mod tests {
         }
     }
 
+    fn caret(shown: bool) -> Frame {
+        match shown {
+            true => painted(&blank(), CURSOR, CURSOR_WIDTH, CURSOR_HEIGHT),
+            false => blank(),
+        }
+    }
+
+    fn progress() -> Frame {
+        painted(&blank(), MIDDLE, PROGRESS_STEP, PROGRESS_HEIGHT)
+    }
+
+    fn dialog() -> Frame {
+        painted(&blank(), DIALOG, DIALOG_WIDTH, DIALOG_HEIGHT)
+    }
+
+    /// A patch whose every other row repaints between two looks.
+    fn busy(phase: u16) -> Frame {
+        let patch = patch_around(&geometry(), MIDDLE);
+        (patch.y..patch.y + patch.height)
+            .filter(|row| (row + phase).is_multiple_of(2))
+            .fold(blank(), |frame, row| {
+                painted(&frame, (patch.x, row), patch.width, 1)
+            })
+    }
+
     #[test_case(MIDDLE, Rect { x: 200, y: 146, width: PATCH_WIDTH, height: PATCH_HEIGHT } ; "in_the_middle")]
     #[test_case((0, 0), Rect { x: 0, y: 0, width: PATCH_WIDTH, height: PATCH_HEIGHT } ; "at_the_top_left")]
     #[test_case(CORNER, Rect { x: WIDTH - PATCH_WIDTH, y: HEIGHT - PATCH_HEIGHT, width: PATCH_WIDTH, height: PATCH_HEIGHT } ; "at_the_bottom_right")]
@@ -219,24 +339,54 @@ mod tests {
         assert_eq!(patch_around(&geometry(), point), expected);
     }
 
-    #[test_case(MIDDLE, CARET_WIDTH, CARET_HEIGHT, false ; "a_blinking_caret")]
-    #[test_case(MIDDLE, CARET_WIDTH + 1, 1, true ; "a_wider_change")]
-    #[test_case(MIDDLE, 1, CARET_HEIGHT + 1, true ; "a_taller_change")]
+    #[test_case(MIDDLE, 1, 1, true ; "one_pixel")]
+    #[test_case(MIDDLE, PROGRESS_STEP, PROGRESS_HEIGHT, true ; "a_thin_progress_bar_step")]
     #[test_case(FAR, PATCH_WIDTH, PATCH_HEIGHT, false ; "a_change_outside_the_patch")]
-    fn the_patch_differs_by_more_than_a_caret(at: Point, width: u16, height: u16, expected: bool) {
+    fn the_patch_differs_in_any_pixel(at: Point, width: u16, height: u16, expected: bool) {
         let before = blank();
         let after = painted(&before, at, width, height);
         let patch = patch_around(&geometry(), MIDDLE);
 
-        assert_eq!(differs(&before, &after, Some(&patch)), expected);
+        assert_eq!(
+            differs(&before, &after, Some(&patch), &Animated::default()),
+            expected
+        );
+    }
+
+    /// The screenshot, the screen as a call is about to go out, and a second look a moment later
+    /// with nothing sent: whether the patch around `MIDDLE` still counts as changed once what
+    /// animated between the two looks is left out, and whether too much of it animated.
+    #[test_case(caret(true), caret(false), caret(true), false, false ; "a_blinking_block_cursor")]
+    #[test_case(blank(), progress(), progress(), true, false ; "a_progress_bar_that_moved_on")]
+    #[test_case(blank(), dialog(), dialog(), true, false ; "a_dialog_the_size_of_the_button_it_replaced")]
+    #[test_case(blank(), busy(1), busy(2), false, true ; "a_patch_that_mostly_animates")]
+    fn what_animates_between_two_looks_is_left_out(
+        shot: Frame,
+        now: Frame,
+        later: Frame,
+        changed: bool,
+        too_busy: bool,
+    ) {
+        let regions = vec![patch_around(&geometry(), MIDDLE)];
+        let mut animated = Animated::default();
+        animated.add(&now, &later, &regions);
+        let check = TargetCheck {
+            id: SHOT.to_owned(),
+            reference: shot,
+            regions: regions.clone(),
+            animated: animated.clone(),
+        };
+
+        assert_eq!(check.changed(&later), changed);
+        assert_eq!(animated.exceeds(WIDTH, &regions), too_busy);
     }
 
     #[test]
-    fn two_carets_far_apart_are_a_change() {
+    fn two_specks_far_apart_are_a_change() {
         let before = blank();
         let after = painted(&painted(&before, MIDDLE, 1, 1), FAR, 1, 1);
 
-        assert!(differs(&before, &after, None));
+        assert!(differs(&before, &after, None, &Animated::default()));
     }
 
     #[test]
@@ -253,7 +403,7 @@ mod tests {
             pixels: Arc::new(pixels),
         };
 
-        assert!(!differs(&before, &after, None));
+        assert!(!differs(&before, &after, None, &Animated::default()));
     }
 
     #[test]

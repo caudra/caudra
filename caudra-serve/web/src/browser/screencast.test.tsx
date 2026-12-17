@@ -125,6 +125,28 @@ test("the canvas drops the page's cursor once a new tab has none", () => {
   expect(view.canvas.style.cursor).toBe("")
 })
 
+const AGENT_CURSOR = { x: 640, y: 400, action: "click" }
+const SHOWN_WIDTH = 640
+
+test.each([
+  ["marks where the agent points on a screen that draws no pointer", true, { left: "320px", top: "200px" }],
+  ["leaves a page that draws its own pointer unmarked", false, null],
+] as const)("the stage %s", async (_name, marksCursor, shown) => {
+  const rect = spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, SHOWN_WIDTH, SHOWN_WIDTH / 2),
+  )
+  try {
+    const view = mount(true, { cursor: AGENT_CURSOR, marksCursor })
+    view.frame()
+    await act(async () => {})
+    const marker = view.container.querySelector<HTMLElement>("[data-testid=agent-pointer]")
+
+    expect(marker && { left: marker.style.left, top: marker.style.top }).toEqual(shown)
+  } finally {
+    rect.mockRestore()
+  }
+})
+
 test("keeps the canvas backing store across frames of the same size", async () => {
   const view = mount()
   view.frame()

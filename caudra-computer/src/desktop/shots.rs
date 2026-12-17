@@ -1,12 +1,13 @@
 //! Screenshots the agent took, so the pixels it points at in one are turned into the desktop's
-//! own once, and refused when the screen changed size or the desktop reconnected since.
+//! own once, and refused when the screen changed size or the desktop reconnected since. Each
+//! belongs to the agent session that took it: no other session can aim into it, see it in a
+//! preview, or have its screenshots measured against it.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasher, RandomState};
 use std::io::Cursor;
 use std::time::{Duration, Instant};
 
-use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, SCREENSHOT_ID_PREFIX, screenshot_id};
+use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, screenshot_id};
 use caudra_storage::id::ComputerId;
 use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
@@ -27,9 +28,13 @@ pub const SHOT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const SHOT_LIFETIME_MINUTES: u64 = SHOT_LIFETIME.as_secs() / 60;
 /// The screenshots kept for one computer, oldest forgotten first.
 const MAX_SHOTS_PER_COMPUTER: usize = 32;
-/// The newest screenshots of one computer that keep the screen they show, which the pointer
-/// calls aimed into them compare the screen around their target with.
+/// The newest screenshots of one session in one computer that keep the screen they show, which
+/// the pointer calls aimed into them compare the screen around their target with.
 pub const KEPT_FRAMES: usize = 3;
+/// The screens kept across every session's screenshots of one computer, the oldest dropped first,
+/// so a 4K desktop holds at most this many full frames whatever the number of sessions.
+pub const MAX_FRAMES_PER_COMPUTER: usize = 8;
+const RANDOM_BYTES: usize = 16;
 const RGB_BYTES: usize = 3;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -43,7 +48,7 @@ pub enum ShotError {
     )]
     Stale(String),
     #[error(
-        "screenshot `{0}` is older than the last {KEPT_FRAMES} of this computer, so the screen around its target is no longer known. Take a new one."
+        "screenshot `{0}` is older than the last {KEPT_FRAMES} this session took of this computer, so the screen around its target is no longer known. Take a new one."
     )]
     Superseded(String),
     #[error("({x}, {y}) is outside screenshot `{id}`, which is {width}x{height}")]
@@ -60,6 +65,8 @@ pub enum ShotError {
     Encode(String),
     #[error("the screen is too busy for a screenshot of at most {MAX_SCREENSHOT_PNG_BYTES} bytes")]
     TooLarge,
+    #[error("the screenshot could not be named: {0}")]
+    Unnamed(String),
 }
 
 /// A screenshot as a PNG, the size it was scaled to.
@@ -72,12 +79,14 @@ pub struct Encoded {
 #[derive(Clone)]
 struct Shot {
     id: String,
-    /// The screenshot whose PNG the agent saw this screen in: this one, or an earlier one it
-    /// looked the same as.
+    /// The screenshot whose PNG the agent saw this screen in: this one, or an earlier one that
+    /// showed exactly the same pixels.
     shown: String,
     computer: ComputerId,
+    /// The agent session that took it.
+    session: String,
     geometry: Geometry,
-    /// The screen it shows, kept for the newest [`KEPT_FRAMES`] of the computer.
+    /// The screen it shows, kept for the newest [`KEPT_FRAMES`] of its session.
     frame: Option<Frame>,
     /// The longest edge the agent asked for.
     max: u32,
@@ -91,18 +100,21 @@ struct Shot {
 /// A screenshot as it was taken.
 pub struct Taken {
     pub frame: Frame,
+    /// The agent session that took it.
+    pub session: String,
     /// The longest edge the agent asked for.
     pub max: u32,
     /// The size it was scaled to.
     pub size: (u32, u32),
     /// The desktop's control generation when it was taken.
     pub control: u64,
-    /// The earlier screenshot whose PNG the agent got instead of this one's, which looked the
-    /// same.
+    /// The earlier screenshot whose PNG the agent got instead of this one's, which showed exactly
+    /// the same pixels.
     pub shown: Option<String>,
 }
 
-/// The newest screenshot of a computer, which a new one that looks the same refers to.
+/// The newest screenshot a session took of a computer, which a new one with the same pixels
+/// refers to.
 pub struct Newest {
     /// The screenshot whose PNG the agent saw the screen in.
     pub shown: String,
@@ -163,37 +175,35 @@ impl Aim {
     }
 }
 
-/// The screenshots taken since the server started, named with a nonce of this start so no name
-/// repeats one an earlier server gave.
+/// The screenshots taken since the server started, each named with random bits, and each
+/// session's last pointer call that changed nothing.
+#[derive(Default)]
 pub struct Shots {
     taken: VecDeque<Shot>,
-    /// Each computer's last pointer call that changed nothing, until its next screenshot.
-    unfelt: HashMap<ComputerId, Unfelt>,
-    nonce: u64,
-    next: u64,
-}
-
-impl Default for Shots {
-    fn default() -> Self {
-        Self {
-            taken: VecDeque::new(),
-            unfelt: HashMap::new(),
-            nonce: RandomState::new().hash_one(SCREENSHOT_ID_PREFIX),
-            next: 0,
-        }
-    }
+    /// Each session's last pointer call in each computer that changed nothing, until its next
+    /// screenshot there.
+    unfelt: HashMap<(ComputerId, String), Unfelt>,
 }
 
 impl Shots {
     /// Remembers screenshot `taken` of `computer` and names it.
-    pub fn record(&mut self, computer: ComputerId, taken: Taken, now: Instant) -> String {
+    pub fn record(
+        &mut self,
+        computer: ComputerId,
+        taken: Taken,
+        now: Instant,
+    ) -> Result<String, ShotError> {
         let Taken {
             frame,
+            session,
             max,
             size: (width, height),
             control,
             shown,
         } = taken;
+        let mut random = [0; RANDOM_BYTES];
+        getrandom::fill(&mut random).map_err(|error| ShotError::Unnamed(error.to_string()))?;
+        let id = screenshot_id(u128::from_be_bytes(random));
         self.taken
             .retain(|shot| now.duration_since(shot.taken) < SHOT_LIFETIME);
         let mut of_computer = self.taken.iter().filter(|shot| shot.computer == computer);
@@ -206,18 +216,26 @@ impl Shots {
             .taken
             .iter_mut()
             .rev()
-            .filter(|shot| shot.computer == computer)
+            .filter(|shot| shot.computer == computer && shot.session == session)
             .skip(KEPT_FRAMES - 1)
         {
             older.frame = None;
         }
-        self.unfelt.remove(&computer);
-        self.next += 1;
-        let id = screenshot_id(self.nonce, self.next);
+        for oldest in self
+            .taken
+            .iter_mut()
+            .rev()
+            .filter(|shot| shot.computer == computer && shot.frame.is_some())
+            .skip(MAX_FRAMES_PER_COMPUTER - 1)
+        {
+            oldest.frame = None;
+        }
+        self.unfelt.remove(&(computer, session.clone()));
         self.taken.push_back(Shot {
             shown: shown.unwrap_or_else(|| id.clone()),
             id: id.clone(),
             computer,
+            session,
             geometry: frame.geometry.clone(),
             frame: Some(frame),
             max,
@@ -226,15 +244,16 @@ impl Shots {
             control,
             taken: now,
         });
-        id
+        Ok(id)
     }
 
-    /// The newest screenshot of `computer`, when it was taken for a longer edge of at most `max`.
-    pub fn newest(&self, computer: ComputerId, max: u32) -> Option<Newest> {
+    /// The newest screenshot `session` took of `computer`, when it was taken for a longer edge of
+    /// at most `max`. Its pixels are those of the PNG it names in `shown`, which the session got.
+    pub fn newest(&self, computer: ComputerId, session: &str, max: u32) -> Option<Newest> {
         let shot = self
             .taken
             .iter()
-            .rfind(|shot| shot.computer == computer)
+            .rfind(|shot| shot.computer == computer && shot.session == session)
             .filter(|shot| shot.max == max)?;
         Some(Newest {
             shown: shot.shown.clone(),
@@ -244,11 +263,13 @@ impl Shots {
         })
     }
 
-    /// Screenshot `id` to point into, refused when the screen, now `current`, changed size or the
-    /// desktop reconnected since it was taken, and once newer ones made it drop its frame.
+    /// Screenshot `id` that `session` took, to point into. Refused when the screen, now `current`,
+    /// changed size or the desktop reconnected since it was taken, and once newer ones made it
+    /// drop its frame. Another session's screenshot is unknown.
     pub fn aim(
         &self,
         computer: ComputerId,
+        session: &str,
         id: &str,
         current: Option<&Geometry>,
         now: Instant,
@@ -256,7 +277,7 @@ impl Shots {
         let shot = self
             .taken
             .iter()
-            .find(|shot| shot.id == id && shot.computer == computer)
+            .find(|shot| shot.id == id && shot.computer == computer && shot.session == session)
             .ok_or_else(|| ShotError::Unknown(id.to_owned()))?;
         if now.duration_since(shot.taken) >= SHOT_LIFETIME {
             return Err(ShotError::Expired(id.to_owned()));
@@ -271,26 +292,28 @@ impl Shots {
         Ok(Aim(shot.clone(), frame))
     }
 
-    /// Remembers `computer`'s pointer call that changed nothing, or forgets it with `None`.
-    pub fn felt(&mut self, computer: ComputerId, unfelt: Option<Unfelt>) {
+    /// Remembers `session`'s pointer call in `computer` that changed nothing, or forgets it with
+    /// `None`.
+    pub fn felt(&mut self, computer: ComputerId, session: &str, unfelt: Option<Unfelt>) {
+        let key = (computer, session.to_owned());
         match unfelt {
-            Some(unfelt) => self.unfelt.insert(computer, unfelt),
-            None => self.unfelt.remove(&computer),
+            Some(unfelt) => self.unfelt.insert(key, unfelt),
+            None => self.unfelt.remove(&key),
         };
     }
 
-    /// The screen after `computer`'s last pointer call that changed nothing, when `inputs`
-    /// repeats it.
-    pub fn repeated(&self, computer: ComputerId, inputs: &[Input]) -> Option<Frame> {
+    /// The screen after `session`'s last pointer call in `computer` that changed nothing, when
+    /// `inputs` repeats it.
+    pub fn repeated(&self, computer: ComputerId, session: &str, inputs: &[Input]) -> Option<Frame> {
         self.unfelt
-            .get(&computer)
+            .get(&(computer, session.to_owned()))
             .filter(|unfelt| input::repeats(&unfelt.inputs, inputs))
             .map(|unfelt| unfelt.after.clone())
     }
 
     pub fn forget(&mut self, computer: ComputerId) {
         self.taken.retain(|shot| shot.computer != computer);
-        self.unfelt.remove(&computer);
+        self.unfelt.retain(|(of, _), _| *of != computer);
     }
 }
 
@@ -403,10 +426,13 @@ mod tests {
     use caudra_storage::id::ComputerId;
     use test_case::test_case;
 
+    use caudra_config::computers::is_screenshot_id;
+
     use super::{
-        DEFAULT_MAX_DIMENSION, KEPT_FRAMES, MAX_MAX_DIMENSION, SHOT_LIFETIME, ShotError, Shots,
-        Taken, encode, max_dimension, scaled,
+        DEFAULT_MAX_DIMENSION, KEPT_FRAMES, MAX_FRAMES_PER_COMPUTER, MAX_MAX_DIMENSION,
+        SHOT_LIFETIME, ShotError, Shots, Taken, Unfelt, encode, max_dimension, scaled,
     };
+    use crate::desktop::input::moved;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 
     const DESKTOP_WIDTH: u16 = 2560;
@@ -422,6 +448,8 @@ mod tests {
     const XORSHIFT_LEFT: u32 = 13;
     const XORSHIFT_RIGHT: u32 = 17;
     const XORSHIFT_LEFT_AGAIN: u32 = 5;
+    const SESSION: &str = "session";
+    const OTHER_SESSION: &str = "other-session";
 
     fn geometry(width: u16, height: u16, generation: u64, epoch: u64) -> Geometry {
         Geometry {
@@ -444,12 +472,13 @@ mod tests {
     }
 
     /// A screenshot of the desktop, whose pixels recording it never reads.
-    fn taken_as(shown: Option<String>) -> Taken {
+    fn taken_as(session: &str, shown: Option<String>) -> Taken {
         Taken {
             frame: Frame {
                 geometry: desktop(),
                 pixels: Arc::default(),
             },
+            session: session.to_owned(),
             max: SHOT_WIDTH,
             size: (SHOT_WIDTH, SHOT_HEIGHT),
             control: 0,
@@ -457,9 +486,15 @@ mod tests {
         }
     }
 
+    fn record(shots: &mut Shots, computer: ComputerId, session: &str, now: Instant) -> String {
+        shots
+            .record(computer, taken_as(session, None), now)
+            .unwrap()
+    }
+
     fn taken(computer: ComputerId, now: Instant) -> (Shots, String) {
         let mut shots = Shots::default();
-        let id = shots.record(computer, taken_as(None), now);
+        let id = record(&mut shots, computer, SESSION, now);
         (shots, id)
     }
 
@@ -469,13 +504,90 @@ mod tests {
         let now = Instant::now();
         let (mut shots, first) = taken(computer, now);
         let newer: Vec<String> = (0..KEPT_FRAMES)
-            .map(|_| shots.record(computer, taken_as(None), now))
+            .map(|_| record(&mut shots, computer, SESSION, now))
             .collect();
 
-        let aimed = |id: &str| shots.aim(computer, id, Some(&desktop()), now).err();
+        let aimed = |id: &str| {
+            shots
+                .aim(computer, SESSION, id, Some(&desktop()), now)
+                .err()
+        };
 
         assert_eq!(aimed(&first), Some(ShotError::Superseded(first.clone())));
         assert!(newer.iter().all(|id| aimed(id).is_none()));
+    }
+
+    #[test]
+    fn another_sessions_screenshots_leave_a_sessions_frames_alone() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let (mut shots, first) = taken(computer, now);
+        for _ in 0..KEPT_FRAMES {
+            record(&mut shots, computer, OTHER_SESSION, now);
+        }
+
+        assert!(
+            shots
+                .aim(computer, SESSION, &first, Some(&desktop()), now)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_computer_keeps_at_most_its_frame_cap_dropping_the_oldest() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let mut shots = Shots::default();
+        let sessions: Vec<String> = (0..MAX_FRAMES_PER_COMPUTER)
+            .map(|session| format!("session-{session}"))
+            .collect();
+        let ids: Vec<String> = sessions
+            .iter()
+            .map(|session| record(&mut shots, computer, session, now))
+            .collect();
+        let newest = record(&mut shots, computer, OTHER_SESSION, now);
+
+        let aimed = |session: &str, id: &str| {
+            shots
+                .aim(computer, session, id, Some(&desktop()), now)
+                .err()
+        };
+
+        assert_eq!(
+            aimed(&sessions[0], &ids[0]),
+            Some(ShotError::Superseded(ids[0].clone()))
+        );
+        assert!(
+            sessions
+                .iter()
+                .zip(&ids)
+                .skip(1)
+                .all(|(session, id)| aimed(session, id).is_none())
+        );
+        assert!(aimed(OTHER_SESSION, &newest).is_none());
+    }
+
+    #[test]
+    fn another_sessions_screenshot_is_unknown_and_never_its_newest() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let (shots, id) = taken(computer, now);
+
+        let aimed = shots.aim(computer, OTHER_SESSION, &id, Some(&desktop()), now);
+
+        assert_eq!(aimed.err(), Some(ShotError::Unknown(id)));
+        assert!(shots.newest(computer, OTHER_SESSION, SHOT_WIDTH).is_none());
+    }
+
+    #[test]
+    fn screenshot_ids_are_random_and_unguessable() {
+        let computer = ComputerId::generate();
+        let now = Instant::now();
+        let (mut shots, first) = taken(computer, now);
+        let second = record(&mut shots, computer, SESSION, now);
+
+        assert!(is_screenshot_id(&first));
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -483,15 +595,39 @@ mod tests {
         let computer = ComputerId::generate();
         let now = Instant::now();
         let (mut shots, first) = taken(computer, now);
-        shots.record(computer, taken_as(Some(first.clone())), now);
+        shots
+            .record(computer, taken_as(SESSION, Some(first.clone())), now)
+            .unwrap();
 
         let newest = shots
-            .newest(computer, SHOT_WIDTH)
+            .newest(computer, SESSION, SHOT_WIDTH)
             .map(|newest| newest.shown);
-        let smaller = shots.newest(computer, SHOT_WIDTH / 2);
+        let smaller = shots.newest(computer, SESSION, SHOT_WIDTH / 2);
 
         assert_eq!(newest, Some(first));
         assert!(smaller.is_none());
+    }
+
+    #[test]
+    fn a_sessions_unfelt_call_is_not_another_sessions() {
+        let computer = ComputerId::generate();
+        let mut shots = Shots::default();
+        let inputs = moved((1, 1));
+        let after = Frame {
+            geometry: desktop(),
+            pixels: Arc::default(),
+        };
+        shots.felt(
+            computer,
+            SESSION,
+            Some(Unfelt {
+                inputs: inputs.clone(),
+                after,
+            }),
+        );
+
+        assert!(shots.repeated(computer, SESSION, &inputs).is_some());
+        assert!(shots.repeated(computer, OTHER_SESSION, &inputs).is_none());
     }
 
     #[test_case(0, 0, (1, 1) ; "the_first_pixel_lands_in_the_middle_of_the_two_it_covers")]
@@ -502,7 +638,9 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let aim = shots.aim(computer, &id, Some(&desktop()), now).unwrap();
+        let aim = shots
+            .aim(computer, SESSION, &id, Some(&desktop()), now)
+            .unwrap();
 
         assert_eq!(aim.point(x, y), Ok(expected));
     }
@@ -520,7 +658,7 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let aimed = shots.aim(computer, &id, current.as_ref(), now + later);
+        let aimed = shots.aim(computer, SESSION, &id, current.as_ref(), now + later);
 
         assert_eq!(aimed.err(), Some(refusal(id)));
     }
@@ -531,7 +669,7 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let aimed = shots.aim(ComputerId::generate(), &id, Some(&desktop()), now);
+        let aimed = shots.aim(ComputerId::generate(), SESSION, &id, Some(&desktop()), now);
 
         assert_eq!(aimed.err(), Some(ShotError::Unknown(id)));
     }
@@ -543,7 +681,9 @@ mod tests {
         let now = Instant::now();
         let (shots, id) = taken(computer, now);
 
-        let aim = shots.aim(computer, &id, Some(&desktop()), now).unwrap();
+        let aim = shots
+            .aim(computer, SESSION, &id, Some(&desktop()), now)
+            .unwrap();
 
         assert!(matches!(aim.point(x, y), Err(ShotError::Outside { .. })));
     }

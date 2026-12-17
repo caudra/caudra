@@ -1,7 +1,10 @@
 //! The desktop's picture as the guest last drew it, kept in memory, with every rectangle the guest
 //! sends checked against it before it lands.
 
+use std::io::Cursor as Written;
 use std::sync::Arc;
+
+use image::{ImageFormat, RgbaImage};
 
 use super::DesktopError;
 
@@ -11,6 +14,9 @@ pub const MAX_DIMENSION: u16 = 8192;
 pub const MAX_PIXELS: usize = 3840 * 2160;
 /// Red, green, blue and one unused byte.
 pub const BYTES_PER_PIXEL: usize = 4;
+/// The widest and tallest pointer image viewers are shown, the most browsers draw as a cursor.
+pub const MAX_CURSOR_EDGE: u16 = 128;
+const ALPHA: usize = 3;
 
 /// The screen's size, how many times it changed in this session, and which session drew it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,38 @@ pub struct Rect {
 impl Rect {
     pub fn pixels(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
+    }
+}
+
+/// The pointer's image as the guest gives it, which viewers show over the screen and screenshots
+/// leave out, as a PNG with the pixel of it that points.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub png: Vec<u8>,
+    pub hotspot: (u16, u16),
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Cursor {
+    /// The guest's RGBA `image` of `rect`'s size, pointing at its `x` and `y`. None for an empty or
+    /// hidden one, one larger than [`MAX_CURSOR_EDGE`] on an edge, or one that does not encode.
+    pub fn from_rgba(rect: &Rect, image: Vec<u8>) -> Option<Self> {
+        if rect.width > MAX_CURSOR_EDGE || rect.height > MAX_CURSOR_EDGE {
+            return None;
+        }
+        let image = RgbaImage::from_raw(u32::from(rect.width), u32::from(rect.height), image)?;
+        if image.pixels().all(|pixel| pixel[ALPHA] == 0) {
+            return None;
+        }
+        let mut png = Written::new(Vec::new());
+        image.write_to(&mut png, ImageFormat::Png).ok()?;
+        Some(Self {
+            png: png.into_inner(),
+            hotspot: (rect.x, rect.y),
+            width: rect.width,
+            height: rect.height,
+        })
     }
 }
 

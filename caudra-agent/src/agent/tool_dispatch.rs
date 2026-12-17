@@ -25,7 +25,7 @@ use crate::decisions::{
 };
 use crate::mcp::McpSession;
 use crate::mcp::call::CallScope;
-use crate::permissions::{PermissionError, canonical_json, guard_tool_call};
+use crate::permissions::{PermissionError, UnaskedStanding, canonical_json, guard_tool_call};
 use crate::shell_eta::{Forecast, ShellEta, eta_label};
 use crate::shell_slots::{self, ShellSlot};
 use crate::task_set::TaskSet;
@@ -2131,6 +2131,30 @@ async fn enforce_permission(
                 .await
                 .map_err(|error| permission_refusal(ctx, &error));
         }
+        let previewed;
+        let intent = match inv.prompt_preview(ctx) {
+            Some(preview)
+                if matches!(
+                    ctx.permissions.standing_unasked(
+                        &tool_key,
+                        intent,
+                        input,
+                        identity.clone(),
+                        include_builtin_allows,
+                    ),
+                    UnaskedStanding::Asks(_) | UnaskedStanding::Unsettled
+                ) =>
+            {
+                match preview.await {
+                    Some(preview) => {
+                        previewed = intent.clone().with_preview(preview);
+                        &previewed
+                    }
+                    None => intent,
+                }
+            }
+            _ => intent,
+        };
         ctx.permissions
             .enforce_with_intent(
                 &tool_key,

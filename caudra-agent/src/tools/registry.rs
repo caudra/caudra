@@ -685,6 +685,14 @@ pub trait ToolInvocation: Send + Sync {
     fn permission_input(&self) -> Option<&Value> {
         None
     }
+    /// What the call's prompt shows of it beyond its intent, built only once dispatch knows the
+    /// call asks, since building it costs more than the check.
+    fn prompt_preview<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> Option<BoxFuture<'a, Option<PermissionPreview>>> {
+        None
+    }
     /// Resolves, with why, once the call may no longer run whatever the user answers, as a
     /// desktop call does once the user took the desktop. Dispatch then withdraws its prompt and
     /// fails the call with that.
