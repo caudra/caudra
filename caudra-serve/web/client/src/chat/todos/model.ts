@@ -43,9 +43,10 @@ function mayWrite(item: ChatItem | undefined): boolean {
 }
 
 /** The list a batch child set, once it succeeded. Its output passed the schema as a nested ToolOutput. */
-function entryList({ status, output }: BatchEntry): readonly Todo[] | null {
-  const nested = output as ToolOutput | undefined
-  return status === "Success" && nested !== undefined && "TodoList" in nested ? nested.TodoList : null
+function entryList(entry: BatchEntry | undefined): readonly Todo[] | null {
+  if (entry?.status !== "Success") return null
+  const nested = entry.output as ToolOutput | undefined
+  return nested !== undefined && "TodoList" in nested ? nested.TodoList : null
 }
 
 /** The list a call wrote, or, for a batch, the last list its children set. */
