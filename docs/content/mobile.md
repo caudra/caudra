@@ -291,11 +291,11 @@ The message box takes your prompt, attachments, and mentions. Type `/` for comma
 - Each attachment shows above the message box with an estimate of the tokens it adds, and its `×` removes it.
 - Tap a quote or text attachment to read and edit it before you send. Tap a file mention to see its path, or a PDF to see its size.
 
-The row above the message box shows the model, effort, mode (`Plan` or `Build`), and [permission mode](/docs/permissions/). Tap a setting to choose a value for the next prompt. While a turn runs, the model and effort sheet stays open after a choice. Where supported, `Switch now` applies it to the running turn's next request.
+The row above the message box shows the mode (`Plan` or `Build`), model, effort, and [permission mode](/docs/permissions/). Tap a setting to choose a value for the next prompt. While a turn runs, the model and effort sheet stays open after a choice. Where supported, `Switch now` applies it to the running turn's next request.
 
 - `Goal` shows the session's goal and status and lets you set, replace, or clear the goal.
 - `Autopilot` turns autopilot on or off.
-- Scroll sideways for more controls. The row shows only supported controls. Held or closed chats show only [Usage](#usage).
+- Scroll sideways for more controls. [Usage](#usage) stays visible on the right. Held or closed chats show only usage.
 
 ### Devices and archived sessions
 

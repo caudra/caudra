@@ -85,6 +85,13 @@ async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, item?: Chat
   return open
 }
 
+test.each([[ROOT, "Caudra"], [IN_CHILD, "Subagent"]] as const)("a reply names the speaker and the model that wrote it in %j", async (scope, name) => {
+  const model = "provider/previous-model"
+  await renderRow(row("reply", REPLY.key), scope, { ...REPLY, model })
+  expect(screen.getByRole("header", { name })).toBeOnTheScreen()
+  expect(screen.getByTestId("agent-message")).toHaveTextContent(model, { exact: false })
+})
+
 test("a prompt shows compiled notes between the surrounding paragraphs", async () => {
   const review = compileReview([{ label: "tool result", quote: "Result", comment: "Check the count" }])
   await renderRow(row("prompt", PROMPT.key), ROOT, { ...PROMPT, text: `Before\n${review}\nAfter` })

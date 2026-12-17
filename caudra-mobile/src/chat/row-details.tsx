@@ -15,8 +15,8 @@ export function PromptText({ id }: { id: string }) {
       <Text accessibilityRole="header" className="font-semibold text-foreground">Review · {noteCount(part.notes.length)}</Text>
       {part.notes.map((note, i) => <View key={i} className="gap-1">
         {note.label !== ASSISTANT_LABEL && <Text className="text-xs text-muted-foreground">{REVIEW_DISPLAY_NAMES[note.label]}</Text>}
-        <Text selectable className="border-l-2 border-border pl-2 text-muted-foreground">{note.quote}</Text>
-        <Text selectable className="text-foreground">{note.comment}</Text>
+        <Text selectable className="border-l-2 border-border pl-2 text-sm leading-5 text-muted-foreground">{note.quote}</Text>
+        <Text selectable className="text-base leading-6 text-foreground">{note.comment}</Text>
       </View>)}
     </View>
   ) : <Markdown key={index} text={part.text} />)
@@ -33,7 +33,7 @@ export function NoticeLine({ item, children }: { item: NoticeItem; children: Rea
 
 export function HeaderNotes({ parts }: { parts: HeaderParts }) {
   return <>
-    {parts.annotation && <Text numberOfLines={2} className="max-w-32 text-xs text-muted-foreground">{parts.annotation}</Text>}
+    {parts.annotation && <Text numberOfLines={2} className="shrink text-xs text-muted-foreground">{parts.annotation}</Text>}
     {parts.chips.map(chip => <Text key={chip} className="rounded bg-muted px-1 text-xs text-muted-foreground">{PROVENANCE_LABELS[chip]}</Text>)}
   </>
 }

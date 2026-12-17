@@ -375,10 +375,15 @@ test("autopilot engages with the typed goal and stops from the same switch", asy
   expect(screen.getByText(AUTOPILOT_STOPPED_TEXT)).toBeOnTheScreen()
 })
 
-test("the usage chip shows how full the context is and opens Usage", async () => {
-  const { store, session } = setup({ options: [] })
+test("mode and model lead the settings strip while usage stays outside the scroll", async () => {
+  const { store, session } = setup()
   store.setState({ sessions: { [SESSION]: { ...session, usage: { used: 50_000, size: 200_000 } } } })
   await renderToolbar(store, session)
+  const strip = within(screen.getByTestId("composer-settings"))
+  const [mode, model] = strip.getAllByRole("button")
+  expect(mode).toHaveTextContent("Build")
+  expect(model).toHaveTextContent("Fast model")
+  expect(strip.queryByTestId("usage-chip")).toBeNull()
   await fireEvent.press(screen.getByRole("button", { name: usageLabel(25, null) }))
   expect(router.push).toHaveBeenCalledWith({ pathname: "/usage", params: { session: SESSION } })
 })

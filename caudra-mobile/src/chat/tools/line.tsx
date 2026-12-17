@@ -27,10 +27,6 @@ const TONE_CLASSES: Record<NonNullable<HeaderParts["tone"]>, string> = {
   attention: "text-primary",
 }
 
-/** A line that opens to more on a tap, and offers its row's actions on a long press where it has any. A chat
- * row's line says by its state and icon that it opens, so only a fold inside a body, `marked`, draws a chevron.
- * `action` stands beside the line, apart from what a tap on the line does. A `headless` fold draws only what it
- * holds, in the same place, so what it holds stays as it is when the line comes. */
 export function Fold({
   line,
   open,
@@ -62,10 +58,11 @@ export function Fold({
       accessibilityState={toggle === null ? undefined : { expanded: open }}
       onPress={toggle ?? undefined}
       onLongPress={onLongPress}
-      className={`${actionable ? "min-h-11" : "min-h-8"} ${action ? "min-w-0 flex-1" : ""} flex-row items-center gap-2`}
+      className={`${actionable ? "min-h-11 active:bg-accent" : "min-h-8"} ${action ? "min-w-0 flex-1" : ""} flex-row items-center gap-1.5 rounded-lg`}
     >
       {marked && <FoldMark open={toggle === null ? undefined : open} />}
       {line}
+      {!marked && toggle && <FoldMark open={open} />}
     </Pressable>
   )
   return (
@@ -104,23 +101,25 @@ function LineClock({ clock }: { clock: HeaderClock }) {
 /** A call's header: how it stands, its verb and target, which take the width, what qualifies its state, and its time. */
 export function ToolLine({ parts, icon, stateless = false }: { parts: HeaderParts; icon: LucideIcon; stateless?: boolean }) {
   return (
-    <View accessibilityLabel={stateless ? rowName(parts) : `${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
+    <View accessibilityLabel={stateless ? rowName(parts) : `${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-1.5">
       {!stateless && <StateMark parts={parts} />}
       <Icon icon={icon} size="sm" className="text-muted-foreground" />
-      <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground">
-        <Text className="font-medium">{parts.verb}</Text>
-        {parts.target !== "" && (
-          <Text style={parts.literal ? MONO : undefined} className="text-muted-foreground">
-            {` ${parts.target}`}
-          </Text>
+      <View className="min-w-0 flex-1">
+        <Text numberOfLines={1} ellipsizeMode="middle" className="text-sm text-foreground">
+          <Text className="font-medium">{parts.verb}</Text>
+          {parts.target !== "" && <Text style={parts.literal ? MONO : undefined} className="text-muted-foreground">{` ${parts.target}`}</Text>}
+        </Text>
+        {(parts.annotation || parts.chips.length > 0) && (
+          <View className="flex-row items-center gap-1">
+            <HeaderNotes parts={parts} />
+          </View>
         )}
-      </Text>
+      </View>
       {parts.qualifier !== null && parts.qualifier !== parts.state && (
-        <Text numberOfLines={1} className={`max-w-24 text-xs ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>
+        <Text numberOfLines={1} className={`max-w-20 text-xs ${parts.tone === null ? "text-muted-foreground" : TONE_CLASSES[parts.tone]}`}>
           {parts.qualifier}
         </Text>
       )}
-      <HeaderNotes parts={parts} />
       <LineClock clock={parts.clock} />
     </View>
   )
