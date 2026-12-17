@@ -4,6 +4,7 @@ import { Pressable, Text, View } from "react-native"
 
 import { ABOUT_FORM, aboutTask, askedFrom, NEW_THREAD } from "@/btw/words"
 import { brief } from "@/chat/budget"
+import { runsCalls } from "@/chat/child-calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { formatElapsed } from "@/chat/clock"
 import { headerDecisions, loudDecisions } from "@/chat/decisions"
@@ -190,7 +191,7 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   return (
     <RowActions target={{ kind: "item", key: id }} label={rowName(parts)}>
       {(actions) => (
-        <View testID="tool-row" className={open ? "mb-1 gap-1 rounded-xl border border-border bg-muted/50 px-2 pb-2" : "gap-1"}>
+        <View testID="tool-row" className={open && !runsCalls(tool.call) ? "mb-1 gap-1 rounded-xl border border-border bg-muted/50 px-2 pb-2" : "gap-1"}>
           <Fold line={<ToolLine parts={parts} icon={icon} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <ToolBody item={tool} box={box} qualifier={header.qualifier} />
             <OpenFileAction call={tool.call} />
@@ -227,7 +228,7 @@ const WorkGroupRow = memo(function WorkGroupRow({ row }: { row: GroupRow }) {
   return (
     <View testID={single ? undefined : "work-group"}>
       <Fold line={line} open={single || open} toggle={single ? null : () => setOpen(!open)} headless={single}>
-        <View className={single ? undefined : "ml-1 border-l-2 border-border pl-2"}>
+        <View className={single ? undefined : "border-l border-border pl-1"}>
           {ids.map((id) => (
             <ToolRow key={id} id={id} />
           ))}

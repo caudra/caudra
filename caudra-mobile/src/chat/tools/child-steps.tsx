@@ -1,4 +1,4 @@
-import { memo } from "react"
+import { memo, useState, type ReactNode } from "react"
 import { Text, View } from "react-native"
 
 import { runsCalls } from "@/chat/child-calls"
@@ -12,7 +12,7 @@ import { MAX_NESTING, TOO_DEEP } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
 import type { ToolItem } from "@/chat/types"
 import { useApp } from "@/store"
-import { ActivityIcon, ToolLine } from "~/chat/tools/line"
+import { ActivityIcon, Fold, ToolLine } from "~/chat/tools/line"
 import { icons, toolIcons } from "~/ui/icons"
 
 const SHOWN_STEPS = 10
@@ -29,16 +29,26 @@ function DelegatedSteps({ sessionId, childId, depth, callId }: Place & { callId:
   return <ChildSteps sessionId={sessionId} childId={nested} depth={depth + 1} />
 }
 
-function InnerSteps({ calls, place, level = 0 }: { calls: NestedCall[]; place: Place; level?: number }) {
-  if (!calls.length) return null
+function StepLine({ line, calls, place, level = 0 }: { line: ReactNode; calls: NestedCall[]; place: Place; level?: number }) {
+  const [open, setOpen] = useState(false)
+  if (!calls.length) return <View className="min-h-6 flex-row">{line}</View>
+  const failed = calls.filter(call => call.execution === "failed").length
+  const summary = <View className="min-w-0 flex-1 flex-row items-center gap-1">
+    {line}
+    <Text className="text-xs text-muted-foreground">{`${calls.length} ${calls.length === 1 ? "call" : "calls"}`}</Text>
+    {failed > 0 && <Text className="text-xs text-destructive">{`${failed} failed`}</Text>}
+  </View>
+  return <Fold line={summary} open={open} toggle={() => setOpen(!open)}>
+    <InnerSteps calls={calls} place={place} level={level} />
+  </Fold>
+}
+
+function InnerSteps({ calls, place, level }: { calls: NestedCall[]; place: Place; level: number }) {
   if (level >= MAX_NESTING) return <Text className="text-xs text-muted-foreground">{TOO_DEEP}</Text>
-  return <View className="gap-1 border-l border-border pl-2">
+  return <View className={level === 0 && place.depth === 0 ? "gap-1 border-l border-border pl-1" : "gap-1"}>
     {calls.map((call, index) => (
-      <View key={index} className="gap-1">
-        <View className="min-h-6 flex-row">
-          <ToolLine parts={nestedHeader(call, parsedOutput(call.output))} icon={toolIcons[toolEntry(null, call.tool).icon]} />
-        </View>
-        <InnerSteps calls={innerCalls(call)} place={place} level={level + 1} />
+      <View key={call.ranBy?.id ?? index} className="gap-1">
+        <StepLine line={<ToolLine parts={nestedHeader(call, parsedOutput(call.output))} icon={toolIcons[toolEntry(null, call.tool).icon]} />} calls={innerCalls(call)} place={place} level={level + 1} />
         {call.tool === DELEGATING_TOOL && call.ranBy && <DelegatedSteps {...place} callId={call.ranBy.id} />}
       </View>
     ))}
@@ -51,10 +61,7 @@ const CallStep = memo(function CallStep({ item, current, ...place }: Place & { i
   const displaced = isDisplaced(call, parts, current)
   const icon = toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]
   return <View className="gap-1">
-    <View className="min-h-6 flex-row">
-      <ToolLine parts={displaced ? displacedHeader(call, parts) : parts} icon={icon} stateless={displaced} />
-    </View>
-    {runsCalls(call) && <InnerSteps calls={rowCalls(item)} place={place} />}
+    <StepLine line={<ToolLine parts={displaced ? displacedHeader(call, parts) : parts} icon={icon} stateless={displaced} />} calls={runsCalls(call) ? rowCalls(item) : []} place={place} />
     {call.toolName === DELEGATING_TOOL && <DelegatedSteps {...place} callId={item.id} />}
   </View>
 })
@@ -69,7 +76,7 @@ export function ChildSteps({ sessionId, childId, depth = 0 }: { sessionId: strin
     return <Text className="text-xs text-muted-foreground">{shown ? empty : "Open the full transcript to see steps."}</Text>
   }
   const current = currentStep(shown, working)
-  return <View className={depth ? "gap-1 border-l border-border pl-2" : "gap-1"}>
+  return <View className={depth === 1 ? "gap-1 border-l border-border pl-1" : "gap-1"}>
     {keys.length > SHOWN_STEPS && <Text className="text-xs text-muted-foreground">{earlierSteps(keys.length - SHOWN_STEPS)}</Text>}
     {keys.slice(-SHOWN_STEPS).map(key => {
       const item = shown.entities[key]

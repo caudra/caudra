@@ -197,6 +197,8 @@ test("the activity preview shows batch calls and the steps of the child they sta
   const store = openStore(reduceChildren(reduce(base, events), events, null, true), [])
   await renderChat(store)
   const card = within(screen.getByTestId("delegated"))
+  expect(card.queryByText(/cargo build/)).toBeNull()
+  await fireEvent.press(card.getByText("3 calls"))
   expect(card.getByText(/cargo build/)).toBeOnTheScreen()
   expect(card.getByText(/src\/lexer.rs/)).toBeOnTheScreen()
   expect(card.getByText("Inspect grammar")).toBeOnTheScreen()

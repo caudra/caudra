@@ -214,6 +214,21 @@ async function runningCard(events: ChatEvent[] = []) {
   return { load, open, finish }
 }
 
+test("a batch in subagent Activity takes one row until expanded", async () => {
+  const id = "batch-1"
+  const summary = "src/lexer.rs"
+  const child = (event: ChatEvent): ChatEvent => ({ type: "child", subagentId: LIVE_CHILD, event })
+  await runningCard([
+    child({ type: "update", update: { sessionUpdate: "tool_call", toolCallId: id, title: "batch", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } }),
+    child({ type: "structured", notification: { sessionId: `${SESSION}/${LIVE_CHILD}`, runId: 1, event: { type: "batch_progress", id, index: 0, entry: { tool: "file_read", effect: "read_only", summary, status: "Error" } } } as never }),
+  ])
+  expect(screen.queryByText(new RegExp(summary))).toBeNull()
+  await fireEvent.press(screen.getByText("1 failed"))
+  expect(screen.getByText(new RegExp(summary))).toBeOnTheScreen()
+  await fireEvent.press(screen.getByText("1 call"))
+  expect(screen.queryByText(new RegExp(summary))).toBeNull()
+})
+
 test("the last ten steps give way to a rendered result without losing history", async () => {
   const events = Array.from({ length: 11 }, (_, i): ChatEvent => ({
     type: "child", subagentId: LIVE_CHILD, event: { type: "update", update: { sessionUpdate: "tool_call", toolCallId: `read-${i}`, title: `path-${i}.rs`, status: "completed", _meta: { caudra: { toolName: "file_read" } } } },
