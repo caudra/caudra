@@ -1,4 +1,4 @@
-import { useRef, type HTMLAttributes, type MouseEvent, type ReactNode } from "react"
+import { isValidElement, useRef, type HTMLAttributes, type MouseEvent, type ReactElement, type ReactNode } from "react"
 import { cn } from "cn"
 import { EllipsisIcon, type LucideIcon } from "lucide-react"
 
@@ -45,7 +45,7 @@ export function RowMenu({ label, actions, testId }: { label: string; actions: Ro
 interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
   /** A `div` for a card that stands alone rather than in a list. */
   as?: "li" | "div"
-  icon: LucideIcon
+  icon: LucideIcon | ReactElement
   title: ReactNode
   /** Short statuses beside the title. */
   pills?: ReactNode
@@ -64,20 +64,23 @@ interface ListCardProps extends Omit<HTMLAttributes<HTMLElement>, "title"> {
   menu?: ReactNode
 }
 
+export function pressedOutsideControls(event: MouseEvent<HTMLElement>) {
+  const row = event.currentTarget
+  if (!(event.target instanceof Element) || !row.contains(event.target)) return false
+  const control = event.target.closest(INTERACTIVE)
+  return !(control && row.contains(control)) && document.getSelection()?.isCollapsed !== false
+}
+
 /** One item of a list as a card: an icon, its title and statuses, one line about it, and a menu. Anything more goes in `children`, under the line. */
 export function ListCard({ as: Root = "li", icon: Icon, title, pills, meta, onOpen, wholeCard = false, leading, aside, menu, children, className, ...props }: ListCardProps) {
   const openCard = wholeCard && onOpen ? (event: MouseEvent<HTMLElement>) => {
-    const card = event.currentTarget
-    if (!(event.target instanceof Element) || !card.contains(event.target)) return
-    const control = event.target.closest(INTERACTIVE)
-    if ((control && card.contains(control)) || document.getSelection()?.isCollapsed === false) return
-    onOpen()
+    if (pressedOutsideControls(event)) onOpen()
   } : undefined
   return (
     <Root className={cn("flex min-w-0 items-start gap-2 rounded-lg border bg-card p-2.5 text-card-foreground focus-within:border-ring", openCard && "cursor-pointer hover:bg-accent/40", className)} onClick={openCard} {...props}>
       {leading}
       <span aria-hidden className="flex h-8 w-6 shrink-0 items-center justify-center text-muted-foreground">
-        <Icon className="size-4" />
+        {isValidElement(Icon) ? Icon : <Icon className="size-4" />}
       </span>
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1">

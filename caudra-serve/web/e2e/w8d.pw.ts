@@ -15,7 +15,7 @@ import { sideCommandRefusal } from "../client/src/btw/commands"
 import { BTW_STOPPED, CATCHUP_QUESTION } from "../client/src/btw/reducer"
 import { RESULT_ACTIONS, SUMMARY_ACTIONS } from "../client/src/btw/words"
 import { thoughtHeader } from "../client/src/chat/reasoning-summary"
-import { ABOUT_CHANGES, unreportedEditsExplanation } from "../src/changes/tree"
+import { unreportedEditsExplanation } from "../src/changes/tree"
 import { startSession } from "./actions"
 
 const exec = promisify(execFile)
@@ -215,28 +215,22 @@ test("each turn lists the files it changed and opens their diffs", async ({ page
   test.setTimeout(120_000)
   const { errors } = await start(page, info, "w8d-changes")
   await prompt(page, W8D_PROMPT, W8D_REPLY)
-  const changes = page.getByTestId("turn-changes")
-  const changed = changes.getByRole("button", { name: /^2 files changed \(\+4 −0\)$/ })
-  await expect(changed).toBeVisible()
-  const notice = changes.getByRole("button", { name: ABOUT_CHANGES })
-  const explanation = page.getByRole("dialog", { name: ABOUT_CHANGES })
+  await expect(page.getByTestId("turn-changes")).toHaveCount(0)
+  await expect(page.getByRole("button", { name: /files changed/ })).toHaveCount(0)
+  const infoButton = page.getByTestId("turn-facts").first()
+  const changes = page.getByTestId("turn-facts-details")
   const explanationText = unreportedEditsExplanation([{ tool: "shell", count: 1 }])
-  await expect(notice).toBeVisible()
-  await expect(explanation).toHaveCount(0)
   await dark(page, false)
   await shot(page, `${info.project.name}-g5-footer`)
   if (info.project.name === "desktop") {
-    await notice.focus()
-    await notice.press("Enter")
+    await infoButton.focus()
+    await infoButton.press("Enter")
   } else {
-    await notice.tap()
+    await infoButton.tap()
   }
-  await expect(explanation).toHaveText(explanationText)
-  await expect(changed).toHaveAttribute("aria-expanded", "false")
+  await expect(changes).toContainText("2 files changed (+4 −0)")
+  await expect(changes).toContainText(explanationText)
   await shot(page, `${info.project.name}-g5-popover`)
-  await page.keyboard.press("Escape")
-  await expect(explanation).toHaveCount(0)
-  await changed.click()
   const files = changes.getByRole("list", { name: "Changed files" })
   await expect(files.getByRole("button", { name: /^w8d/ })).toBeVisible()
   await files.getByRole("button", { name: /second\.ts/ }).click()
@@ -244,17 +238,14 @@ test("each turn lists the files it changed and opens their diffs", async ({ page
   await expect(files.getByRole("button", { name: /second\.ts/ }), "an open file's row stays in sight over its diff").toHaveCSS("position", "sticky")
   await expect(changes.getByRole("link", { name: "Open in Files" })).toBeVisible()
   await shot(page, `${info.project.name}-w8d-changes`)
+  await page.keyboard.press("Escape")
+  await expect(changes).toHaveCount(0)
 
   await prompt(page, W8D_SHELL_PROMPT, W8D_SHELL_REPLY)
-  await expect(changes).toHaveCount(1)
   await page.reload()
-  await expect(changed).toBeVisible()
-  await expect(changes).toHaveCount(1)
-  await notice.click()
-  await expect(explanation).toHaveText(explanationText)
-  await page.keyboard.press("Escape")
+  await infoButton.click()
+  await expect(changes).toContainText(explanationText)
   await dark(page, true)
-  await changed.click()
   await expect(files).toBeVisible()
   await shot(page, `${info.project.name}-w8d-changes-dark`)
   await dark(page, false)

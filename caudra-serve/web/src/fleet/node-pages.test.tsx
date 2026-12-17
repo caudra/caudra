@@ -126,6 +126,7 @@ test("a node's pages name it and mark the section shown", async () => {
   expect(document.querySelector("h1")?.textContent).toBe("Providers")
   expect(document.querySelector('[data-testid="node-picker"]')?.textContent).toContain(NODE.label)
   const tabs = [...document.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Node pages"] a')]
+  expect(tabs.every((tab) => tab.querySelector('svg[aria-hidden="true"]') && tab.textContent)).toBe(true)
   expect(tabs.map((tab) => [tab.getAttribute("href"), tab.getAttribute("aria-current")])).toEqual([
     [`/nodes/${GPU}/overview`, null],
     [`/nodes/${GPU}/usage`, null],

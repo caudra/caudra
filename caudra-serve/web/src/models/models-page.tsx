@@ -6,6 +6,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
@@ -224,7 +225,10 @@ export function ModelsPage({ node }: { node: NodeId }) {
   const { view } = models
   return (
     <section aria-label="Models" className="flex flex-col gap-6" data-testid="node-models">
-      <p className="text-sm text-muted-foreground">{MODELS_DETAIL}</p>
+      <ResourceHeader description={MODELS_DETAIL}>
+        <RefreshButton refresh={models.reread} busy={models.busy || view.state === "loading"} testId="models-refresh" />
+      </ResourceHeader>
+      {view.state === "ready" && !models.canWrite && <Notice tone="info" data-testid="models-read-only">This node allows viewing model endpoints but not changing them.</Notice>}
       {models.notice && <Notice tone="info" role="status" data-testid="models-notice">{models.notice}</Notice>}
       {models.failure && <Notice tone="danger" role="alert" data-testid="models-failed">{models.failure}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MODELS}</p>}

@@ -74,6 +74,7 @@ interface ServerCardProps {
   turn?: (enabled: boolean) => void
   /** More statuses after the card's own. */
   pills?: ReactNode
+  headerActions?: (toggle: ReactNode, signIn: ReactNode, menu: ReactNode) => ReactNode
   /** Whether to show Signed in, when the page knows better than the node's list. */
   showSignedIn?: boolean
   /** The URL to show, when the page knows it as written better than the node's list. */
@@ -88,7 +89,7 @@ interface ServerCardProps {
 
 /** One of a node's own servers: what it runs and where sessions stand with it, a switch that turns it on or off, and a
  * menu of the rest. */
-export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, showSignedIn, shownUrl, switchText, offLabel = OFF, testId = "mcp-server", children }: ServerCardProps) {
+export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled) => void mcp.toggle(server.name, enabled), pills, headerActions, showSignedIn, shownUrl, switchText, offLabel = OFF, testId = "mcp-server", children }: ServerCardProps) {
   const signedIn = server.sign_in?.signed_in === true
   const start = () => void signIn.start(server.name)
   const actions: RowAction[] = [
@@ -102,6 +103,16 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
     ...(mcp.canAuth && signedIn ? [{ label: SIGN_OUT, icon: LogOutIcon, onSelect: () => void mcp.signOut(server.name), disabled: mcp.busy, testId: "mcp-sign-out" }] : []),
     ...(mcp.canWrite ? [{ label: REMOVE, icon: Trash2Icon, onSelect: remove, destructive: true, movesFocus: true, testId: "mcp-remove" }] : []),
   ]
+  const toggle = mcp.canWrite && (
+    <label className="mx-2 flex items-center gap-2 text-xs text-muted-foreground">
+      {switchText?.shown}
+      <Switch checked={server.enabled} disabled={mcp.busy} onCheckedChange={turn} aria-label={switchText?.label ?? switchLabel(server.name)} data-testid="mcp-switch" />
+    </label>
+  )
+  const menu = actions.length > 0 && <RowMenu label={actionsFor(server.name)} actions={actions} testId="mcp-menu" />
+  const login = asksSignIn(server, mcp) && (
+    <Button size="sm" variant="outline" className={cn("pointer-coarse:min-h-11", !headerActions && "mt-2 self-end")} disabled={signIn.busy} onClick={start} data-testid="mcp-sign-in"><LogInIcon />{SIGN_IN}</Button>
+  )
   const allPills = (
     <>
       <StatusPill size="sm" label={TRANSPORT_LABELS[server.transport]} />
@@ -109,6 +120,7 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
       {server.enabled && <LivePill live={server.live} />}
       {(showSignedIn ?? signedIn) && <StatusPill size="sm" tone="ok" label={SIGNED_IN} data-testid="mcp-signed-in" />}
       {pills}
+      {headerActions?.(toggle, login, menu)}
     </>
   )
   const meta = (
@@ -126,20 +138,13 @@ export function ServerCard({ server, mcp, signIn, edit, remove, turn = (enabled)
       title={server.name}
       pills={allPills}
       meta={meta}
-      aside={mcp.canWrite && (
-        <label className="mx-2 flex items-center gap-2 text-xs text-muted-foreground">
-          {switchText?.shown}
-          <Switch checked={server.enabled} disabled={mcp.busy} onCheckedChange={turn} aria-label={switchText?.label ?? switchLabel(server.name)} data-testid="mcp-switch" />
-        </label>
-      )}
-      menu={actions.length > 0 && <RowMenu label={actionsFor(server.name)} actions={actions} testId="mcp-menu" />}
+      aside={!headerActions && toggle}
+      menu={!headerActions && menu}
       data-testid={testId}
       data-server={server.name}
     >
       {server.enabled && <p className="mt-1 text-xs text-muted-foreground" data-testid="mcp-live-text">{liveText(server.live)}</p>}
-      {asksSignIn(server, mcp) && (
-        <Button size="sm" variant="outline" className="mt-2 self-start pointer-coarse:min-h-11" disabled={signIn.busy} onClick={start} data-testid="mcp-sign-in">{SIGN_IN}</Button>
-      )}
+      {!headerActions && login}
       {asksSignInOnMachine(server, mcp) && <p className="mt-1 text-xs text-muted-foreground" data-testid="mcp-sign-in-on-machine">{signInOnMachine(server.name)}</p>}
       {children}
     </ListCard>
@@ -164,7 +169,7 @@ export type ServerEditor = ReturnType<typeof useServerEditor>
 export function AddServer({ editor, mcp, className, testId = "mcp-add" }: { editor: ServerEditor; mcp: NodeMcp; className?: string; testId?: string }) {
   if (!mcp.canWrite) return null
   return (
-    <Button size="sm" variant="outline" className={cn("pointer-coarse:min-h-11", className)} disabled={editor.editing !== null} onClick={() => editor.setEditing({ kind: "new" })} data-testid={testId}>
+    <Button size="sm" className={cn("pointer-coarse:min-h-11", className)} disabled={mcp.busy || editor.editing !== null} onClick={() => editor.setEditing({ kind: "new" })} data-testid={testId}>
       <PlusIcon />
       {ADD_SERVER}
     </Button>

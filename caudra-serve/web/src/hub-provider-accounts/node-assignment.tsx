@@ -1,4 +1,5 @@
 import { useId } from "react"
+import { RotateCcwIcon, SaveIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -107,11 +108,11 @@ export function SaveBar({ form, lent }: { form: LendingForm; lent: string }) {
       {form.failure && <Notice tone="danger" role="alert" data-testid={`node-${lent}-failure`} action={<Button size="sm" variant="outline" onClick={form.reload}>{RELOAD_ASSIGNMENT}</Button>}>{form.failure}</Notice>}
       {form.notice && <Notice tone="info" role="status" data-testid={`node-${lent}-saved`}>{form.notice}</Notice>}
       {form.changed > 0 && (
-        <div className="flex items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
           <span className="text-sm font-medium" role="status">{unsaved(form.changed)}</span>
-          <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11">{DISCARD}</Button>
+          <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11"><RotateCcwIcon />{DISCARD}</Button>
           <Button size="sm" disabled={form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid={`save-${lent}`}>
-            {SAVE_ASSIGNMENT}
+            <SaveIcon />{SAVE_ASSIGNMENT}
             <Badge variant="secondary">{form.changed}</Badge>
           </Button>
         </div>

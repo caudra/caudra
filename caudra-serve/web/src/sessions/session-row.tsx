@@ -300,12 +300,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const selection = useContext(SelectionContext)
   const archive = useArchive(session)
   const [card, setCard] = useHoverCard(session.id)
-  const cardHold = useHeldCard(button, card, () => setCard(false))
-  const dismissed = useRef(false)
-  const dismissCard = () => {
-    dismissed.current = true
-    setCard(false)
-  }
+  const { hold, openChange, dismiss: dismissCard } = useHeldCard(button, card, setCard)
   const showMenu = (shown: boolean) => {
     if (shown) {
       dismissCard()
@@ -404,22 +399,8 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const row = touch ? (
     content
   ) : (
-    <HoverCard
-      open={card}
-      onOpenChange={(next) => setCard(next && !dismissed.current)}
-      openDelay={ROW_CARD_DELAY_MS}
-      closeDelay={0}
-    >
-      <HoverCardTrigger
-        asChild
-        {...cardHold}
-        onPointerEnter={() => {
-          dismissed.current = false
-        }}
-        onPointerLeave={() => {
-          dismissed.current = false
-        }}
-      >
+    <HoverCard open={card} onOpenChange={openChange} openDelay={ROW_CARD_DELAY_MS} closeDelay={0}>
+      <HoverCardTrigger asChild {...hold}>
         {content}
       </HoverCardTrigger>
       <HoverCardContent side="right" align="start" sideOffset={0} className="w-72 data-closed:animate-none">

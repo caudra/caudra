@@ -155,7 +155,7 @@ function ServiceGroup({ descriptor, connections, checks }: { descriptor: Descrip
       <h2 className="font-medium">{descriptor.name}</h2>
       {help && <HelpButton topic={help} label={descriptor.name} className="pointer-coarse:size-11" />}
       {connections.length === 0 && <span className="text-sm text-muted-foreground">{NOT_CONNECTED}</span>}
-      {!adding && <Button size="sm" variant="ghost" className="ml-auto pointer-coarse:min-h-11 pointer-coarse:min-w-11" title={ADD_CONNECTION} onClick={() => setAdding(true)}><PlusIcon /><span className="max-sm:sr-only">{ADD_CONNECTION}</span></Button>}
+      {!adding && <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" onClick={() => setAdding(true)}><PlusIcon />{ADD_CONNECTION}</Button>}
     </div>
     {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} check={checks[connection.id]} />)}</ul>}
     {adding && <div className="animate-in border-t bg-muted/30 p-3 fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none"><ConnectForm descriptor={descriptor} onDone={() => setAdding(false)} /></div>}

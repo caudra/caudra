@@ -11,7 +11,8 @@ import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, Dial
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { DialogHelpTitle } from "#web/docs/help-button"
-import { BACK, CANCEL, DONE, REVIEW, SEARCH_NODES } from "#web/hub-provider-accounts/manage-nodes"
+import { BACK, CANCEL, DONE, INLINE_MARK, REVIEW, SEARCH_NODES } from "#web/hub-provider-accounts/manage-nodes"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { GroupedChoices, SearchBox, type ChoiceGroup } from "#web/bulk/grouped-choices"
 import { writeReceipt } from "#web/bulk/receipt"
 import type { ProviderAccounts } from "@/provider-accounts/api"
@@ -277,7 +278,7 @@ function Choose({ kind, preset, pick }: { kind: BulkOperation["kind"]; preset: r
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {sources.map((node) => <SelectItem key={node.id} value={node.id}>{node.label}</SelectItem>)}
+              {sources.map((node) => <SelectItem key={node.id} value={node.id}><MachineMark node={node.id} />{node.label}</SelectItem>)}
             </SelectContent>
           </Select>
         </div>
@@ -347,7 +348,7 @@ function Targets({ flow }: { flow: BulkFlow }) {
             <Checkbox id={`${id}-${row.id}`} checked={flow.chosen.has(row.id)} onCheckedChange={(checked) => flow.choose(row, checked === true)} aria-describedby={row.skip ? `${id}-${row.id}-detail` : undefined} className="mt-0.5 pointer-coarse:mt-0" />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words">{row.label}</Label>
+                <Label htmlFor={`${id}-${row.id}`} className="font-medium break-words"><MachineMark node={row.id} />{row.label}</Label>
                 <Reach online={row.online} />
               </div>
               {row.skip && <p id={`${id}-${row.id}-detail`} className="text-xs text-muted-foreground">{row.skip}</p>}
@@ -398,7 +399,7 @@ function Review({ flow }: { flow: BulkFlow }) {
         render={(entry) =>
           "reason" in entry ? (
             <li key={entry.row.id} className="flex flex-col gap-0.5 py-2" data-testid="bulk-apply-planned" data-node={entry.row.id}>
-              <span className="font-medium break-words">{entry.row.label}</span>
+              <span className="font-medium break-words"><MachineMark node={entry.row.id} className={INLINE_MARK} />{entry.row.label}</span>
               <span className="text-xs text-muted-foreground">{entry.reason}</span>
             </li>
           ) : planned(entry)
@@ -428,7 +429,7 @@ function PlannedRow({ row, read, replace }: { row: TargetRow; read: ReadyRead; r
   return (
     <li className="flex flex-col gap-1.5 py-2" data-testid="bulk-apply-planned" data-node={row.id} data-fit={single?.state === "ready" ? single.fit : undefined}>
       <span className="flex flex-wrap items-center gap-2 font-medium break-words">
-        {row.label}
+        <span><MachineMark node={row.id} className={INLINE_MARK} />{row.label}</span>
         {single?.state === "ready" && <AppliesBadge applies={single.view.applies} />}
       </span>
       {read.items.map((item) => <ItemPlan key={item.key} item={item} named={single === undefined} replace={replace} />)}
@@ -507,7 +508,7 @@ function ResultRow({ result }: { result: NodeResult }) {
   return (
     <li className="flex flex-col gap-1 py-2.5" data-testid="bulk-apply-result" data-node={result.node} data-outcome={result.outcome}>
       <div className="flex flex-wrap items-center gap-2">
-        <span className="font-medium break-words">{result.label}</span>
+        <span className="font-medium break-words"><MachineMark node={result.node} className={INLINE_MARK} />{result.label}</span>
         <StatusPill size="sm" tone={OUTCOME_TONES[result.outcome]} label={OUTCOME_LABELS[result.outcome]} />
         <AppliesBadge applies={result.applies} />
       </div>

@@ -1,8 +1,9 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, test } from "bun:test"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { HOVER_DELAY_MS } from "#web/hooks/use-hover"
 import { Action } from "./parts"
 
 declare global {
@@ -19,6 +20,7 @@ const mounted: Root[] = []
 afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
+  jest.useRealTimers()
 })
 
 function render(reason: string | null = null, click = () => undefined) {
@@ -38,11 +40,27 @@ test("an action no one reached renders its button without the tooltip", () => {
   expect(document.querySelector(TRIGGER)).toBeNull()
 })
 
-test("a mouse reaching the action shows the tooltip around it, and a click acts", async () => {
+test("an action waits for a sustained hover and cancels on leave or loss of window focus", async () => {
+  jest.useFakeTimers()
   const click = mock(() => undefined)
   const button = render(null, click)
 
   await act(async () => void button().parentElement!.dispatchEvent(new PointerEvent("pointerover", { pointerType: "mouse", bubbles: true })))
+  expect(document.querySelector(TRIGGER)).toBeNull()
+  const point = (type: string) => act(() => void button().dispatchEvent(new PointerEvent(type, { pointerType: "mouse", bubbles: true })))
+  point("pointermove")
+  act(() => jest.advanceTimersByTime(HOVER_DELAY_MS - 1))
+  expect(tooltip()).toBeNull()
+  point("pointerout")
+  act(() => jest.advanceTimersByTime(HOVER_DELAY_MS))
+  expect(tooltip()).toBeNull()
+  point("pointerover")
+  window.dispatchEvent(new Event("blur"))
+  act(() => jest.advanceTimersByTime(HOVER_DELAY_MS))
+  expect(tooltip()).toBeNull()
+  point("pointerout")
+  point("pointerover")
+  await act(async () => jest.advanceTimersByTime(HOVER_DELAY_MS))
   expect(document.querySelector(TRIGGER)).toBe(button().parentElement)
   expect(tooltip()).toContain(LABEL)
   act(() => button().click())

@@ -9,8 +9,10 @@ import { HEALTH, lastRunText, reasonText } from "@/apps/text"
 import { HOME_TAB, tabId, type CenterTab, type WorktreeRef } from "@/center/model"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import type { OpenTarget } from "@/chat/machine/messages"
-import { ALL_APPS, APPS } from "#web/home/apps"
+import { APPS } from "#web/apps/apps-list"
+import { ALL_APPS } from "#web/home/apps"
 import Home, { MACHINES } from "#web/home/home"
+import { SHOW_ALL } from "#web/home/section"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
@@ -174,9 +176,23 @@ test("the newest session is the one to resume, and opens in a tab of its own", a
   expect(open.mock.calls).toEqual([[expect.objectContaining({ id: "s1", cwd: MAIN.root }), "tab"]])
 })
 
-test("recent files list those in scope, and one opens in a tab beside Home", async () => {
-  const store = await mountHome([], [APP], undefined, [PLAN, ELSEWHERE])
+test("running sessions list without unfolding, and Resume shows the newest three until asked for all", async () => {
+  const sessions = ["s1", "s2", "s3", "s4", "s5"].map((id, index) => ({ id, title: id, cwd: MAIN.root, updated_at: 100 + index }))
+  const store = await mountHome([], [{ ...APP, worktrees: [{ ...MAIN, sessions }] }])
+  act(() => store.setState({ statuses: { s5: { session: "s5", state: "working", subagents: [], more: 0, holder: "server" } } }))
+  const ids = (testId: string) => [...document.querySelectorAll<HTMLElement>(`[data-testid="${testId}"] [data-testid="home-session"]`)].map((row) => row.dataset.sessionId)
 
+  expect(ids("home-working")).toEqual(["s5"])
+  expect(ids("home-resume")).toEqual(["s4", "s3", "s2"])
+  act(() => [...document.querySelectorAll<HTMLButtonElement>('[data-testid="home-resume"] button')].find((button) => button.textContent === SHOW_ALL)!.click())
+  expect(ids("home-resume")).toEqual(["s4", "s3", "s2", "s1"])
+})
+
+test("recent files fold to those in scope, and one opens in a tab beside Home", async () => {
+  const store = await mountHome([], [APP], undefined, [PLAN, ELSEWHERE])
+  expect(document.querySelector('[data-testid="home-files"] [data-testid="home-summary"]')!.textContent).toBe("1 file")
+
+  await unfold("home-files")
   const files = [...document.querySelectorAll<HTMLElement>('[data-testid="home-file"]')]
   expect(files.map((file) => file.dataset.path)).toEqual([PLAN.path])
   click('[data-testid="home-file"]')
@@ -198,12 +214,11 @@ test("board cards fold to their count and open on their board", async () => {
   expect(openBoardCard.mock.calls).toEqual([[MAIN_REF, CARD.card]])
 })
 
-test("the commit graph reads its commits once unfolded, and a commit opens in a tab beside Home", async () => {
+test("a lone checkout shows its commit graph unfolded, and a commit opens in a tab beside Home", async () => {
   const store = await mountHome()
   const graphReads = () => (globalThis.fetch as unknown as ReturnType<typeof mock>).mock.calls.filter(([path]) => String(path).includes("/git/graph"))
-  expect(graphReads()).toEqual([])
 
-  await unfold("home-commits")
+  expect(document.querySelector("details[data-testid=\"home-commits\"]")).toBeNull()
   await act(async () => document.querySelector<HTMLElement>('[data-testid="home-commit"]')!.click())
 
   expect(graphReads()).toHaveLength(1)
@@ -234,7 +249,9 @@ test("machines show only once another machine is paired", async () => {
 
   const section = await unfold("home-machines")
   expect(section.getAttribute("aria-label")).toBe(MACHINES)
-  expect(section.querySelector('[data-testid="home-machine"]')!.textContent).toContain(REMOTE.label)
+  const row = section.querySelector('[data-testid="home-machine"]')!
+  expect(row.textContent).toContain(REMOTE.label)
+  expect(row.querySelector<SVGElement>('[data-testid="machine-mark"]')!.dataset.machine).toBe("remote")
 })
 
 test("an unhealthy app needs the user and opens its page, while one the user paused does not", async () => {

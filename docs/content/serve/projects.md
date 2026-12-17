@@ -16,7 +16,12 @@ Branch switches and worktrees added or removed through Git or `/worktree` appear
 
 ## The projects list
 
-Open the project button below sidebar search to see projects and worktrees. Each row has a button to start a session there. At widths of 768 pixels or more, hover or focus the row to show its buttons.
+Open `Projects` in the sidebar to see the main checkout and linked worktrees of each project. When two projects share a name, each row adds the name of the folder that holds it.
+
+- Pick a row to list its [sessions](/docs/serve/chat/#pick-a-project-or-worktree). As you scroll, the machine, project and parent worktrees stay at the top as space allows.
+- Pick `Sessions` to return to the session list without changing projects.
+- `New chat`, `Graph`, and `Overview` use the picked row, as [Layout](/docs/serve/web-ui/#layout) describes.
+- Each row has a button to start a session there. At widths of 768 pixels or more, hover or focus the row to show its buttons.
 
 Open `⋯`, right-click, or touch and hold for row commands.
 
@@ -32,7 +37,13 @@ A refusal stays on the row until dismissed. Select a link in the refusal or remo
 
 ### Session status and worktree groups
 
-Project rows count sessions across all checkouts, and worktree rows count their own. Use the arrow to hide nested worktrees and include their sessions in the parent counts. This browser remembers the choice. Selecting a hidden worktree expands the group.
+Project rows count sessions across all checkouts, and worktree rows count their own.
+
+The arrow before a row's name hides the rows under it: a project's checkouts, or the worktrees under a worktree. This browser remembers the choice.
+
+- The arrow only folds, and never picks the row.
+- While its worktrees are hidden, a worktree row's marks count their sessions too.
+- A row stays highlighted while the picked row is hidden under it. Picking a hidden worktree shows it again.
 
 | Mark | Meaning |
 | --- | --- |
@@ -40,7 +51,7 @@ Project rows count sessions across all checkouts, and worktree rows count their 
 | Robot and count | Running subagents |
 | Dot | Running shell commands |
 
-The project button shows these marks for sessions outside the selection that need you or are working. In the collapsed sidebar, look at the corner of the folder button for the highest-priority status.
+`Sessions` under the list shows these marks for sessions outside the picked row that need you or are working. In the [collapsed sidebar](/docs/serve/web-ui/#collapsed-sidebar), the corner of the folder button shows the most pressing status.
 
 When a session runs `git worktree add` in its shell, the new worktree's row has a chip with that session's status icon. Click the chip to open the session. The same Git hook [credits commits](/docs/serve/changes/#session-marks-and-commit-credit) to sessions.
 
@@ -51,7 +62,7 @@ When a session runs `git worktree add` in its shell, the new worktree's row has 
 
 ### Add a project
 
-Open the folder browser beside `Projects`, or choose `Add project` in an empty sidebar.
+Select `+` beside `All projects`, or beside a machine's name once a node is paired, to open the folder browser. In an empty sidebar, choose `Add project`.
 
 1. Start at home or, if excluded, the machine's first allowed root. Buttons above the list jump to home, allowed roots, and folders containing projects.
 2. Open a folder or type a path. A branch icon marks repositories and `Project` marks listed folders.

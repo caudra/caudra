@@ -1,5 +1,7 @@
-import { useState, type FormEvent } from "react"
-import { CircleAlertIcon, CloudOffIcon, CopyIcon, FingerprintIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, ServerIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
+import { useId, useRef, useState, type FormEvent } from "react"
+import { PaletteIcon } from "lucide-react"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { CircleAlertIcon, CloudOffIcon, CopyIcon, FingerprintIcon, InfoIcon, NetworkIcon, OctagonXIcon, PauseIcon, PencilIcon, RotateCcwIcon, Trash2Icon, UnlinkIcon } from "lucide-react"
 
 import { NODE_INCOMPATIBLE, type NodeProviderAccounts } from "@/provider-accounts/fleet"
 import { ConfirmAction, type ConfirmActionProps } from "#web/components/surfaces/confirm-action"
@@ -19,6 +21,7 @@ import { SELF_NODE, type NodeId } from "@/lib/node"
 import { pageOf, usePage } from "@/lib/pages"
 import { NO_LINKING, NODE_SCOPES, PROCESS_KINDS, type LinkedNode, type NodeInstance, type NodePolicy, type NodeScope } from "@/nodes/api"
 import { NodeLimits } from "#web/nodes/limits-panel"
+import { MachineMark, MarkGlyph, MACHINE_COLORS, MACHINE_SHAPES, saveMark, useMachineMark, type MarkChoice } from "#web/nodes/machine-mark"
 import { attention, management, MANAGEMENT_TEXT, matchingNodes, NEEDS_ATTENTION, NODE_PAGES, quotaSummary, selectNode } from "@/nodes/fleet"
 import { routeDetail, routeLabel, TRANSPORTS, type Route } from "@/lib/route"
 import { hubName, listedNodes, localProcesses, OFFLINE, ONLINE, PAUSED, sessionCount, useApp } from "@/store"
@@ -261,6 +264,83 @@ function AttentionPill({ reasons }: { reasons: string[] }) {
   return <StatusPill size="sm" tone="warn" icon={CircleAlertIcon} label={NEEDS_ATTENTION} title={reasons.join(". ")} data-testid="node-attention" />
 }
 
+const CUSTOMIZE = "Icon and color…"
+const AUTOMATIC = "Automatic"
+const SWATCH = "flex min-h-11 min-w-11 cursor-pointer items-center justify-center rounded-md border px-2 text-sm hover:bg-accent has-checked:border-primary has-checked:bg-accent has-focus-visible:ring-2 has-focus-visible:ring-ring"
+
+function Appearance({ node, name, close, restore }: { node: NodeId; name: string; close: () => void; restore: () => void }) {
+  const { id, choice, automatic } = useMachineMark(node)
+  const [draft, setDraft] = useState<MarkChoice>(choice)
+  const [failed, setFailed] = useState(false)
+  const group = useId()
+  const shape = draft.shape ?? automatic.shape
+  const hue = draft.color ? MACHINE_COLORS[draft.color] : automatic.hue
+  const save = () => {
+    try {
+      saveMark(id, draft)
+      close()
+    } catch {
+      setFailed(true)
+    }
+  }
+  return (
+    <Dialog open onOpenChange={open => { if (!open) close() }}>
+      <DialogContent className="sm:max-w-md" onCloseAutoFocus={event => {
+        event.preventDefault()
+        restore()
+      }}>
+        <DialogHeader>
+          <DialogTitle>Machine icon and color</DialogTitle>
+          <DialogDescription>Only this browser uses these choices.</DialogDescription>
+        </DialogHeader>
+        <DialogBody className="space-y-4">
+          <div className="flex items-center gap-2 font-medium wrap-anywhere"><MarkGlyph shape={shape} hue={hue} className="size-5" />{name}</div>
+          <fieldset>
+            <legend className="mb-1 text-sm font-medium">Icon</legend>
+            <div className="flex flex-wrap gap-1">
+              {[undefined, ...MACHINE_SHAPES].map(icon => (
+                <label key={icon ?? AUTOMATIC} className={SWATCH} title={icon ?? AUTOMATIC}>
+                  <input type="radio" name={`${group}-icon`} className="sr-only" aria-label={icon ?? AUTOMATIC} checked={draft.shape === icon} onChange={() => setDraft({ ...draft, shape: icon })} />
+                  {icon ? <MarkGlyph shape={icon} hue={hue} className="size-5" /> : AUTOMATIC}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <fieldset>
+            <legend className="mb-1 text-sm font-medium">Color</legend>
+            <div className="flex flex-wrap gap-1">
+              {[undefined, ...Object.keys(MACHINE_COLORS) as (keyof typeof MACHINE_COLORS)[]].map(color => (
+                <label key={color ?? AUTOMATIC} className={SWATCH} title={color ?? AUTOMATIC}>
+                  <input type="radio" name={`${group}-color`} className="sr-only" aria-label={color ?? AUTOMATIC} checked={draft.color === color} onChange={() => setDraft({ ...draft, color })} />
+                  {color ? <MarkGlyph shape="circle" hue={MACHINE_COLORS[color]} className="size-6" /> : AUTOMATIC}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          {failed && <p role="alert">This browser could not save the machine icon and color.</p>}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => setDraft({})}>Reset to automatic</Button>
+          <Button variant="outline" onClick={close}>Cancel</Button>
+          <Button onClick={save}>Save</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function MachineMenu({ node, name, actions }: { node: NodeId; name: string; actions: RowAction[] }) {
+  const [editing, setEditing] = useState(false)
+  const trigger = useRef<HTMLDivElement>(null)
+  const customize = { label: CUSTOMIZE, icon: PaletteIcon, testId: "customize-machine", movesFocus: true, onSelect: () => setEditing(true) }
+  return (
+    <div ref={trigger}>
+      <RowMenu label={nodeActions(name)} actions={[actions[0], customize, ...actions.slice(1)]} />
+      {editing && <Appearance node={node} name={name} close={() => setEditing(false)} restore={() => trigger.current?.querySelector("button")?.focus()} />}
+    </div>
+  )
+}
+
 /** The server itself, by the name every device shows for it, with the
  * processes of its machine that link to it. */
 function HubCard({ locals, providerAccounts, onOpen, selection }: { locals: LinkedNode[]; providerAccounts: NodeProviderAccounts | undefined; onOpen: () => void; selection?: NodeSelection }) {
@@ -283,7 +363,7 @@ function HubCard({ locals, providerAccounts, onOpen, selection }: { locals: Link
   ]
   return (
     <ListCard
-      icon={ServerIcon}
+      icon={<MachineMark node={SELF_NODE} className="size-4" />}
       title={<span data-testid="hub-label">{name}</span>}
       onOpen={onOpen}
       leading={<SelectBox node={SELF_NODE} label={name} selection={selection} />}
@@ -305,7 +385,7 @@ function HubCard({ locals, providerAccounts, onOpen, selection }: { locals: Link
           {summary && <span className="basis-full" data-testid="node-quota">{summary}</span>}
         </>
       }
-      menu={<RowMenu label={nodeActions(name)} actions={actions} />}
+      menu={<MachineMenu node={SELF_NODE} name={name} actions={actions} />}
     >
       {renaming && <Rename initial={name} field="Server name" testId="rename-hub-form" save={renameHub} done={() => setRenaming(false)} />}
     </ListCard>
@@ -332,7 +412,7 @@ function NodeCard({ node, providerAccounts, onOpen, selection }: { node: LinkedN
   ]
   return (
     <ListCard
-      icon={NetworkIcon}
+      icon={<MachineMark node={node.id} local={node.kind === "local"} className="size-4" />}
       title={<span data-testid="node-label">{node.label}</span>}
       onOpen={onOpen}
       leading={paired(node) && <SelectBox node={node.id} label={node.label} selection={selection} />}
@@ -357,7 +437,7 @@ function NodeCard({ node, providerAccounts, onOpen, selection }: { node: LinkedN
           {summary && <span className="basis-full" data-testid="node-quota">{summary}</span>}
         </>
       }
-      menu={<RowMenu label={nodeActions(node.label)} actions={actions} />}
+      menu={<MachineMenu node={node.id} name={node.label} actions={actions} />}
     >
       {renaming && <Rename initial={node.label} field="Node name" testId="rename-node-form" save={(label) => renameNode(node.id, label)} done={() => setRenaming(false)} />}
       <RemoveNode node={node} open={removing} onOpenChange={setRemoving} />

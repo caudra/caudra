@@ -1,4 +1,4 @@
-import { test, expect, type Locator } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "@playwright/test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -57,6 +57,15 @@ async function paste(input: Locator, png: string, name: string) {
   )
 }
 
+/** Checks that each of `parts` sits inside the message box, left to right, none covering the next. */
+async function inMessageBox(page: Page, parts: Locator[]) {
+  const box = page.getByTestId("composer").locator(".composer-editor")
+  for (const part of parts) expect(await insideBox(part, box)).toBe(true)
+  const bounds = await Promise.all(parts.map(async (part) => (await part.boundingBox())!))
+  for (const [index, next] of bounds.slice(1).entries())
+    expect(bounds[index].x + bounds[index].width).toBeLessThanOrEqual(next.x + EDGE_SLACK_PX)
+}
+
 test("composer shares its server queue, favourites, file context and rewind across tabs", async ({
   page,
   context
@@ -102,6 +111,8 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await page.reload()
   await expect(input).toHaveValue(UNSENT)
   await expect(page.getByTestId("send")).toBeEnabled()
+  const attach = page.getByRole("button", { name: ATTACH_LABEL, exact: true })
+  await inMessageBox(page, [attach, input, page.getByTestId("send")])
 
   const phone = info.project.name === "phone"
   const statusLine = page.getByTestId("composer").getByTestId("status-strip")
@@ -282,6 +293,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
   await expect(page.getByTestId("send")).toHaveText(NEXT_LABEL)
   await input.fill(QUEUED_EDIT)
+  await inMessageBox(page, [attach, input, page.getByTestId("stop"), page.getByTestId("send"), page.getByTestId("send-menu")])
   await page.getByTestId("send-menu").click()
   await expect(page.getByRole("menuitem")).toHaveText([new RegExp(`^${MENU_LABELS.guide}`), new RegExp(`^${MENU_LABELS.replace}`)])
   await shot("send-menu")

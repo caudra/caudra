@@ -76,9 +76,9 @@ export function SendButton({
 }) {
   if (!defers)
     return (
-      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard aria-keyshortcuts={SEND_SHORTCUTS.next}>
+      <Button type="submit" className="h-8 shrink-0 pointer-coarse:h-11" disabled={disabled} data-testid="send" data-keeps-keyboard title={SEND_LABEL} aria-keyshortcuts={SEND_SHORTCUTS.next}>
         <ArrowUpIcon />
-        <span>{SEND_LABEL}</span>
+        <span data-label>{SEND_LABEL}</span>
       </Button>
     )
   return (
@@ -97,7 +97,7 @@ export function SendButton({
           aria-label="Send next"
           aria-keyshortcuts={SEND_SHORTCUTS.next}
         >
-          <ArrowUpIcon />
+          <ArrowUpIcon className="hidden @[30rem]:block" />
           <span>{NEXT_LABEL}</span>
         </Button>
       }

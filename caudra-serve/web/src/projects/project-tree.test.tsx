@@ -204,7 +204,7 @@ function mount(store: AppStore, router: AppRouter = routerAt(HOME)): HTMLElement
       <RouterContextProvider router={router}>
         <StoreContext.Provider value={store}>
           <SidebarProvider>
-            <ProjectTree />
+            <nav className="project-nav"><ProjectTree /></nav>
           </SidebarProvider>
         </StoreContext.Provider>
       </RouterContextProvider>
@@ -903,6 +903,37 @@ test("a worktree a session added sits under the linked worktree the session work
     `${MADE_BY} ${MAKER_TITLE}`,
     `${MADE_BY} ${MAKER_TITLE}`,
   ])
+})
+
+test.each([[32, 400, 3], [44, 400, 3], [44, 240, 2]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i", async (height, viewport, pinned) => {
+  const { store, container } = await shown([NESTING])
+  const nav = container.querySelector<HTMLElement>(".project-nav")!
+  const header = nav.querySelector<HTMLElement>(".project-pin")!
+  const target = rowOf(container, NESTED).querySelector<HTMLElement>(`button[title="${NESTED}"]`)!
+  Object.defineProperty(nav, "clientHeight", { value: viewport })
+  nav.getBoundingClientRect = () => new DOMRect(0, 100, 300, viewport)
+  header.getBoundingClientRect = () => new DOMRect(0, 100, 300, height)
+  target.getBoundingClientRect = () => new DOMRect(0, 110, 300, height)
+  nav.scrollTop = 500
+  act(() => store.getState().pickProject(worktreeGroup(NESTING.worktrees![2]!)))
+  expect(nav.scrollTop).toBe(510 - pinned * height)
+  expect(nav.querySelectorAll(".project-pin")).toHaveLength(3)
+  expect(header.contains(nav.querySelector('[data-testid="add-project"]'))).toBe(true)
+  expect(rowOf(container, FROM_MAIN).querySelector(".project-pin")).toBeNull()
+})
+
+test("folding a pinned branch keeps the fold control in place and releases its slot", async () => {
+  const { container } = await shown([NESTING])
+  const nav = container.querySelector<HTMLElement>(".project-nav")!
+  const item = rowOf(container, LINKED)
+  const pin = item.querySelector<HTMLElement>(".project-pin")!
+  nav.scrollTop = 300
+  item.getBoundingClientRect = () => new DOMRect(0, -80, 300, 240)
+  pin.getBoundingClientRect = () => new DOMRect(0, 64, 300, 32)
+  click(container, FOLD)
+  expect(nav.scrollTop).toBe(156)
+  expect(item.querySelector(".project-pin")).toBeNull()
+  expect(item.querySelector(UNDER)).toBeNull()
 })
 
 test("folding either ancestor and reselecting a worktree keep its chat, list and layout intact", async () => {

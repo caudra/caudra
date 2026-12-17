@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 
 import { UNSCRIPTED_REPLY } from "./model"
 import { chooseTab, closeTabList, tabsOf } from "./tabs"
-import { startSession } from "./actions"
+import { showProjectsTab, startSession } from "./actions"
 
 const DEFAULT_LANES = ["Backlog", "Todo", "In progress", "Review", "Done"]
 const FIRST = "Fix the login form"
@@ -479,7 +479,7 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
 
   const openBoardFromSidebar = async () => {
     if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
-    const project = page.getByTestId("scope-projects").getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
+    const project = (await showProjectsTab(page)).getByTestId("project-item").filter({ has: page.getByTestId("project").filter({ hasText: basename(root) }) })
     await project.getByTestId("worktree").filter({ hasText: BRANCH }).getByRole("button").first().click({ button: "right" })
     await page.getByRole("menuitem", { name: "Open board", exact: true }).click()
     await expect(page.getByTestId("scope-projects")).toBeVisible({ visible: !phone })

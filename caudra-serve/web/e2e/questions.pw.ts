@@ -133,7 +133,8 @@ test("a form of several questions counts the answered ones, goes to the next, an
 test("Later lets a browser session's agent carry on, and the question put off is answered after", async ({ page }) => {
   const shown = await ask(page, WEB_ASK_LATER_PROMPT)
 
-  await shown.getByTestId("ask-later").click()
+  await shown.getByRole("button", { name: MORE_ASK_ACTIONS, exact: true }).click()
+  await page.getByRole("menu").getByTestId("ask-later").click()
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("attention-seat").getByText(DEFERRED_QUESTION, { exact: true })).toBeVisible()
   await shown.getByRole("radio").nth(1).check()
@@ -165,11 +166,10 @@ test("F2 and Ask about this open a side question that reads the browser session'
   const shown = await ask(page, WEB_ASK_ABOUT_PROMPT)
   const panel = page.getByTestId("btw-panel")
 
-  const more = shown.getByRole("button", { name: MORE_ASK_ACTIONS, exact: true })
-  if (info.project.name === "phone") {
-    await more.click()
-    await page.getByRole("menu").getByTestId("ask-about").click()
-  } else await page.keyboard.press("F2")
+  const about = shown.getByTestId("ask-about")
+  await expect(about).toBeVisible()
+  if (info.project.name === "phone") await about.click()
+  else await page.keyboard.press("F2")
   await expect(panel).toBeVisible()
   await panel.getByTestId("btw-input").fill(WEB_ASK_SIDE_QUESTION)
   await panel.getByTestId("btw-input").press("Enter")
@@ -183,7 +183,7 @@ test("F2 and Ask about this open a side question that reads the browser session'
   await panel.getByRole("button", { name: RESULT_ACTIONS.question, exact: true }).click()
   await expect(panel).toHaveCount(0)
   await expect(page.getByText(filledAnswers(1), { exact: true })).toBeVisible()
-  if (info.project.name === "phone") await expect(more).toBeFocused()
+  if (info.project.name === "phone") await expect(about).toBeFocused()
   await expect(shown.getByRole("radio").nth(1)).toBeChecked()
   await shown.getByRole("button", { name: "Answer", exact: true }).click()
   await expect(page.getByText(WEB_ASK_REPLY, { exact: true })).toBeVisible()

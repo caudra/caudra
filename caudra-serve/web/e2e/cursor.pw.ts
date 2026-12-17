@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { openPlacePicker, startSession } from "./actions"
+import { expectSessionsTab, openPlacePicker, showProjectsTab, startSession } from "./actions"
 
 const COMMIT = "test: cursor fixture"
 const FILE = "README.md"
@@ -52,9 +52,10 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
 
-  const project = page.getByTestId("scope-projects").getByTestId("project").filter({ hasText: name, visible: true })
+  const project = (await showProjectsTab(page)).getByTestId("project").filter({ hasText: name, visible: true })
   await expect(project).toHaveCSS("cursor", POINTER)
   await project.click()
+  await expectSessionsTab(page)
   const row = page.locator(`[data-testid="session-row"][data-session-id="${id}"]`).filter({ visible: true })
   await expect(row).toHaveCSS("cursor", POINTER)
   await row.locator("..").getByRole("button", { name: /^Actions for / }).click()

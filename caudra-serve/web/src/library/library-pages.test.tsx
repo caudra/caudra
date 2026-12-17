@@ -36,6 +36,7 @@ import {
   LIBRARY_UNSUPPORTED,
   NAME_IN_BATCH,
   NAME_IN_TARGET,
+  newEntryTitle,
   NO_MATCH,
   problemWords,
   refusalWords,
@@ -136,8 +137,8 @@ async function type(input: HTMLInputElement, value: string) {
   })
 }
 
-async function openMenu(row: HTMLElement) {
-  await act(async () => void testId("library-menu", row)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+async function openMenu(row: HTMLElement, menu = "library-menu") {
+  await act(async () => void testId(menu, row)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
 }
 
 interface Answers {
@@ -201,6 +202,9 @@ const mountHub = (answers?: Answers) => mount(<HubLibraryPage />, answers)
 test("each kind lists the node's own, the hub's copies linked to the hub library, and the builtin names, under one search", async () => {
   await mountNode()
   const skills = testId("library-skills")!
+  expect(testId("library-new-skills", skills)?.textContent).toBe(newEntryTitle("skills"))
+  expect(testId("library-add-all-to-hub")).toBeNull()
+  expect(testId("library-upload-open")).not.toBeNull()
   expect(names('[data-testid="library-skills"] [data-testid="library-own"]')).toEqual(["review", "deploy"])
   expect(names('[data-testid="library-skills"] [data-testid="library-hub"]')).toEqual(["hub:review"])
   expect(testId("library-hub-link", skills)!.getAttribute("href")).toBe("/hub/library#entry-lib_review")
@@ -219,6 +223,7 @@ test.each([
   await mountNode({ operations })
   expect(testId(shown)!.textContent).toBe(words)
   expect(document.querySelector('[data-testid="library-new-skills"]')).toBeNull()
+  expect(testId("library-upload-open")).toBeNull()
 })
 
 test("the first skill warns that saving makes the node's skills folder", async () => {
@@ -352,7 +357,13 @@ test("hub entries group by kind and name, each holder a badge of how far it is",
 test("deleting a hub entry names who loses it, then deletes at its revision", async () => {
   const sent = await mountHub({ write: (request) => (request.method === "DELETE" ? Response.json({ withdrawn: [GPU] }) : null) })
   const review = document.querySelector<HTMLElement>('[data-testid="hub-library-entry"][data-name="review"]')!
-  await click(testId("hub-library-delete", review))
+  const header = testId("hub-library-entry-name", review)!.parentElement!
+  const manage = testId("manage-nodes", header)!
+  expect(manage.querySelector("svg")).not.toBeNull()
+  expect(manage.parentElement).toBe(testId("hub-library-edit", header)!.parentElement)
+  expect(testId("hub-library-delete")).toBeNull()
+  await openMenu(review, "hub-library-menu")
+  await click(testId("hub-library-delete"))
   expect(document.body.textContent).toContain(deleteHubDetail([THIS_HUB, "gpu"]))
   await click(testId("hub-library-delete-confirm"))
   expect(sent).toEqual([{ path: hubLibraryEntryPath("lib_review"), method: "DELETE", ifMatch: '"5"', body: null }])

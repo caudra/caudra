@@ -5,6 +5,7 @@ import { GlobeIcon, LockIcon, ServerCogIcon } from "lucide-react"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { HelpButton } from "#web/docs/help-button"
@@ -151,7 +152,9 @@ export function McpServersPage({ node }: { node: NodeId }) {
   const { view } = mcp
   return (
     <section aria-label="MCP servers" className="flex flex-col gap-6" data-testid="node-mcp">
-      <p className="text-sm text-muted-foreground">{MCP_DETAIL}</p>
+      <ResourceHeader description={MCP_DETAIL}>
+        <RefreshButton refresh={mcp.refresh} busy={mcp.busy || view.state === "loading"} testId="mcp-refresh" />
+      </ResourceHeader>
       <McpNotices mcp={mcp} signIn={signIn} />
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MCP}</p>}
       {view.state === "unsupported" && <Notice tone="info" data-testid="mcp-unsupported">{MCP_UNSUPPORTED}</Notice>}

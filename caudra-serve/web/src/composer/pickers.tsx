@@ -1,12 +1,21 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
-import { ChevronDownIcon, ShieldAlertIcon, StarIcon } from "lucide-react"
+import {
+  ChevronDownIcon,
+  ClipboardListIcon,
+  HammerIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  StarIcon,
+  WorkflowIcon,
+  type LucideIcon
+} from "lucide-react"
 import { useId, useState } from "react"
 import { toast } from "sonner"
 import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
-import { CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
+import { choiceName, CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -34,10 +43,10 @@ function choicesOf(option: SelectOption): Choice[] {
   return option.options.flatMap((entry) => ("group" in entry ? entry.options : [entry]))
 }
 
-export function raisedOption(option: SelectOption): string | undefined {
+export function raisedOption(option: SelectOption, value = option.currentValue): string | undefined {
   if (!RAISING_OPTIONS.has(option.id)) return undefined
   const first = choicesOf(option)[0]
-  return first !== undefined && first.value !== option.currentValue ? option.id : undefined
+  return first !== undefined && first.value !== value ? option.id : undefined
 }
 
 function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) {
@@ -57,10 +66,38 @@ interface PickerProps {
   ready: boolean
 }
 
+function modeIcon(value: string): LucideIcon {
+  if (value === "build") return HammerIcon
+  if (value === "plan") return ClipboardListIcon
+  return WorkflowIcon
+}
+
+function optionIcon(option: SelectOption, value: string): LucideIcon | undefined {
+  if (option.id === MODE_OPTION) return modeIcon(value)
+  if (option.id === PERMISSIONS_OPTION) return raisedOption(option, value) ? ShieldAlertIcon : ShieldCheckIcon
+  return undefined
+}
+
+export function pickerTip(option: SelectOption): string {
+  const chosen = choicesOf(option).find((choice) => choice.value === option.currentValue)
+  if (!chosen) return option.name
+  const named = `${option.name}: ${chosen.name}`
+  return chosen.description ? `${named}\n${chosen.description}` : named
+}
+
 function Picker({ sessionId, option, ready }: PickerProps) {
   const setOption = useApp((state) => state.setOption)
   const raised = raisedOption(option)
-  const chosen = choicesOf(option).find((choice) => choice.value === option.currentValue)
+  const Icon = optionIcon(option, option.currentValue)
+  const item = (choice: Choice) => {
+    const ChoiceIcon = optionIcon(option, choice.value)
+    return (
+      <SelectItem key={choice.value} value={choice.value}>
+        {ChoiceIcon && <ChoiceIcon aria-hidden />}
+        {choice.name}
+      </SelectItem>
+    )
+  }
   return (
     <Select
       value={option.currentValue}
@@ -70,29 +107,22 @@ function Picker({ sessionId, option, ready }: PickerProps) {
       <SelectTrigger
         className="composer-picker"
         aria-label={option.name}
-        title={chosen?.description ?? option.name}
+        title={pickerTip(option)}
         data-raised={raised}
+        data-shortens={Icon && raised !== PERMISSIONS_OPTION ? "" : undefined}
         data-testid={`picker-${option.id}`}
       >
-        {raised === PERMISSIONS_OPTION && <ShieldAlertIcon aria-hidden />}
-        <SelectValue />
+        {Icon && <Icon aria-hidden />}
+        <SelectValue>{Icon ? choiceName(option) : undefined}</SelectValue>
       </SelectTrigger>
       <SelectContent>
         {option.options.map((entry) =>
           "group" in entry ? (
             <SelectGroup key={entry.group}>
-              {entry.options.map((choice) => (
-                <SelectItem key={choice.value} value={choice.value}>
-                  {choice.name}
-                </SelectItem>
-              ))}
+              {entry.options.map(item)}
               <Omitted meta={entry._meta} />
             </SelectGroup>
-          ) : (
-            <SelectItem key={entry.value} value={entry.value}>
-              {entry.name}
-            </SelectItem>
-          )
+          ) : item(entry)
         )}
         {omittedCount(option._meta) !== null && (
           <SelectGroup>

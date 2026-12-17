@@ -16,7 +16,7 @@ import { escapeCloses, sheetKeepsEscape, type SideViewMode } from "#web/componen
 import { AncestorSteps, ChildView } from "./child-view"
 import { ParentContext } from "./source"
 import { UnreadGuidance } from "./unread-guidance"
-import { DOCK_REASONS, MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, TRY_AGAIN, UNREAD_GUIDANCE } from "@/chat/children/words"
+import { CHILD_STATES, DOCK_REASONS, MOVE_TO_COMPOSER, STOP_CHILD, STOP_FAILED, tokensText, TRY_AGAIN, UNREAD_GUIDANCE } from "@/chat/children/words"
 import { ASK_ABOUT_TASK } from "#web/controls/task-controls"
 import { Guide } from "#web/orchestration/guide"
 
@@ -93,7 +93,7 @@ function child(stopped: () => Promise<void>, guided: () => Promise<{ guidance: "
   const open = (menu: string) => act(async () => void byTestId(menu).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
   const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
   const alert = () => container.querySelector('[role="alert"]')?.textContent ?? null
-  return { button, byTestId, field, type, open, items, alert, stops, guides }
+  return { store, button, byTestId, field, type, open, items, alert, stops, guides }
 }
 
 /** A chat pane with a parent lane and a child's conversation, each holding a button and a field. */
@@ -133,6 +133,26 @@ function placeOf(place: Place, { lane, view }: ReturnType<typeof pane>): Element
 }
 
 describe("a child's head and composer", () => {
+  test("the state opens live subagent details without disturbing the guidance draft", async () => {
+    const { store, byTestId, field, type } = child(() => Promise.resolve())
+    const details = byTestId("child-details")
+    const model = "test-model"
+    const tokens = 123
+    type(GUIDANCE)
+    expect(byTestId("child-state").textContent).toBe(CHILD_STATES.working)
+    expect(details.getAttribute("aria-expanded")).toBe("false")
+    await act(async () => details.click())
+    const panel = document.getElementById(details.getAttribute("aria-controls")!)!
+    expect(panel.textContent).toContain(CHILD.label)
+    const parent = store.getState().sessions[PARENT]
+    act(() => store.setState({ sessions: { [PARENT]: { ...parent, subagents: [{ ...CHILD, model, tokens }] } } }))
+    expect(panel.textContent).toContain(model)
+    expect(panel.textContent).toContain(tokensText(tokens))
+    await act(async () => details.click())
+    expect(details.getAttribute("aria-expanded")).toBe("false")
+    expect(field.value).toBe(GUIDANCE)
+  })
+
   test("Stop asks first, then stops the child on its parent's session, and a refused stop says so and sends nothing else", async () => {
     const { byTestId, open, alert, stops, guides } = child(() => Promise.reject(new Error(REFUSED)))
 
@@ -458,6 +478,9 @@ describe("a child's turn footer", () => {
     const shown = footer(ended)
 
     expect(shown?.dataset.running).toBe(running)
-    expect(shown?.textContent).toBe(said)
+    expect(shown?.textContent).toBe("")
+    const details = shown?.querySelector('[data-testid="turn-facts"]')
+    if (ended) expect(details?.getAttribute("aria-label")).toContain(said)
+    else expect(details).toBeNull()
   })
 })

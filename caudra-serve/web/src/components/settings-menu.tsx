@@ -232,7 +232,7 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
           <Button
             variant="ghost"
             aria-label={SETTINGS}
-            className="h-10 w-full justify-start rounded-none px-3 font-normal"
+            className="h-10 min-w-0 flex-1 justify-start rounded-none px-3 font-normal pointer-coarse:min-h-11"
             data-testid="settings"
           >
             <SettingsIcon />

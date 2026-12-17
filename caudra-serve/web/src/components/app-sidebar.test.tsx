@@ -13,7 +13,8 @@ import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
 import { ALL_PROJECTS } from "#web/projects/project-tree"
-import { ELSEWHERE, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
+import { ELSEWHERE, NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
+import { linkedNode, listing } from "@/chat/machine/fixtures"
 import { PLACE_SEPARATOR, projectGroup, worktreeGroup, type Project } from "@/projects/api"
 import { activeTab, HOME_TAB, tabId } from "@/center/model"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
@@ -33,6 +34,11 @@ const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
 const SCOPE = '[data-testid="scope"]'
 const SCOPE_LABEL = '[data-testid="scope-label"]'
 const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
+const PROJECTS_TAB = '[data-testid="sidebar-projects"]'
+const SESSIONS_TAB = '[data-testid="sidebar-sessions"]'
+const GRAPH = '[data-testid="scope-graph"]'
+const CHOICE = '[data-testid="graph-worktree"]'
+const NEW_CHAT = '[data-testid="scope-new-chat"]'
 const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
@@ -161,6 +167,11 @@ function click(container: HTMLElement, selector: string) {
   act(() => (element as HTMLElement).click())
 }
 
+async function graphChoices(container: HTMLElement) {
+  await act(async () => void container.querySelector(GRAPH)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  return [...document.querySelectorAll<HTMLElement>(CHOICE)]
+}
+
 const rowIds = (container: HTMLElement) =>
   [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
 
@@ -231,7 +242,7 @@ test("the phone sidebar keeps its brand and close button outside the list, and t
   const media = spyOn(window, "matchMedia").mockImplementation(query => ({ matches: true, media: query, addEventListener: () => {}, removeEventListener: () => {} }) as unknown as MediaQueryList)
   try {
     const store = onlineStore()
-    store.setState({ listSessions: paged([LISTED]) })
+    store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT] })
     const container = mountSidebar(store, true, <DrawerToggle />, true)
     await settle()
     click(container, DRAWER_TOGGLE)
@@ -251,6 +262,16 @@ test("the phone sidebar keeps its brand and close button outside the list, and t
     click(sheet, CLOSE_SIDEBAR)
     await settle()
     expect(document.querySelector(MOBILE_SIDEBAR)).toBeNull()
+    click(container, DRAWER_TOGGLE)
+    await settle()
+    const drawer = document.querySelector<HTMLElement>(MOBILE_SIDEBAR)!
+    const choices = await graphChoices(drawer)
+    expect(choices).toHaveLength(1)
+    expect(drawer.isConnected).toBe(true)
+    await act(async () => choices[0]!.click())
+    expect(document.querySelector(MOBILE_SIDEBAR)).toBeNull()
+    expect(activeTab(store.getState().center)).toBe(tabId({ kind: "graph", ...worktreeRefOf(PROJECT.worktrees![0]!) }))
+    expect(store.getState().group).toBeNull()
   } finally {
     media.mockRestore()
   }
@@ -500,7 +521,13 @@ test("folding a busy project keeps the open graph and pages only the selected wo
   expect(rowIds(container)).toEqual(ids(sessions.slice(0, size)))
   click(container, SHOW_MORE_BUTTON)
   await settle()
-  click(container, '[data-testid="scope-graph"]')
+  expect(container.querySelector(SESSIONS_TAB)?.getAttribute("aria-selected")).toBe("true")
+  expect(container.querySelector(SCOPE_PROJECTS)?.closest("[hidden]")).not.toBeNull()
+  expect(container.querySelector(SCOPE_LABEL)?.textContent).toContain(selected.branch)
+  click(container, GRAPH)
+  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
+  expect(container.querySelector(PROJECTS_TAB)?.getAttribute("aria-selected")).toBe("true")
+  expect(first?.closest("[hidden]")).not.toBeNull()
   const layout = store.getState().center
   expect(activeTab(layout)).toBe(tabId({ kind: "graph", ...worktreeRefOf(selected) }))
   click(container, '[data-testid="fold-project"]')
@@ -516,6 +543,43 @@ test("folding a busy project keeps the open graph and pages only the selected wo
   expect(requests).toEqual([group.sessions, `${group.sessions}?cursor=${size}`])
 })
 
+test("All projects offers New chat and distinguishes matching worktrees without fetching or picking a project", async () => {
+  const requests: string[] = []
+  const store = onlineStore("open", async path => {
+    requests.push(path)
+    return Response.json([])
+  })
+  const machine = linkedNode()
+  const tree = { ...PROJECT.worktrees![0]!, node: machine.id }
+  const remote = { ...PROJECT, node: machine.id, worktrees: [tree] }
+  store.setState({ listSessions: paged([]), projectTree: [PROJECT], refreshNodes: async () => {}, nodeListing: listing(machine), nodeProjects: { [machine.id]: [remote] } })
+  const container = mountSidebar(store)
+  await settle()
+  click(container, NEW_CHAT)
+  expect(SHELL.newSession).toHaveBeenCalledTimes(1)
+  const choices = await graphChoices(container)
+  expect(choices).toHaveLength(2)
+  expect(choices[1]?.textContent).toContain(machine.label)
+  act(() => store.setState({ nodeListing: listing({ ...machine, online: false }) }))
+  expect(choices[1]?.getAttribute("aria-disabled")).toBe("true")
+  act(() => store.setState({ nodeListing: listing(machine) }))
+  await act(async () => choices[1]!.click())
+  expect(activeTab(store.getState().center)).toBe(tabId({ kind: "graph", ...worktreeRefOf(tree) }))
+  expect(store.getState().group).toBeNull()
+  expect(requests.filter(path => path.endsWith("/projects"))).toEqual([])
+})
+
+test("Graph explains an empty list and keeps both actions visible offline", async () => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([]), projectTree: [] })
+  const container = mountSidebar(store)
+  await settle()
+  expect(await graphChoices(container)).toHaveLength(0)
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain(NO_WORKTREES)
+  act(() => store.setState({ connection: "unreachable" }))
+  for (const action of [GRAPH, NEW_CHAT]) expect(container.querySelector<HTMLButtonElement>(action)?.disabled).toBe(true)
+})
+
 test("the inline navigator keeps one scoped list, and Graph and Overview reuse the selected worktree's tabs", async () => {
   const store = onlineStore()
   const linked = { id: "linked", root: DOCS, main: false, branch: "docs", sessions: [] }
@@ -524,25 +588,32 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
   store.setState({ listSessions: paged([LISTED]), projectTree: [project], chatIn, pickProject: group => store.setState({ group }) })
   const container = mountSidebar(store)
   await settle()
-  expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(ALL_PROJECTS)
-  const graph = '[data-testid="scope-graph"]'
-  expect(container.querySelector(graph)).toBeNull()
+  expect(container.querySelector(SCOPE_LABEL)).toBeNull()
+  expect(container.querySelector(GRAPH)?.textContent).toBe("Graph")
+  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
   click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  expect(document.activeElement).toBe(container.querySelector(SESSIONS_TAB)!)
   await settle()
   expect(store.getState().group).toEqual(projectGroup(PROJECT))
-  expect(container.querySelector(graph)).toBeNull()
+  const choices = await graphChoices(container)
+  expect(choices).toHaveLength(2)
+  await act(async () => choices[1]!.click())
+  const graphId = tabId({ kind: "graph", ...worktreeRefOf(linked) })
+  expect(activeTab(store.getState().center)).toBe(graphId)
+  expect(store.getState().group).toEqual(projectGroup(PROJECT))
+  act(() => container.querySelector<HTMLElement>(PROJECTS_TAB)!.focus())
   click(container, `${SCOPE_PROJECTS} [data-testid="worktree"] button[title="${DOCS}"]`)
+  expect(container.querySelector(SESSIONS_TAB)?.getAttribute("aria-selected")).toBe("true")
   await settle()
   expect(container.querySelectorAll(SIDEBAR_CONTENT)).toHaveLength(1)
   expect(container.querySelector(SCOPE_LABEL)?.textContent).toBe(`${PROJECT.name}${PLACE_SEPARATOR}${linked.branch}`)
-  click(container, '[data-testid="scope-new-chat"]')
+  click(container, NEW_CHAT)
   expect(chatIn).toHaveBeenCalledWith(worktreeGroup(linked))
-  click(container, graph)
-  const graphId = tabId({ kind: "graph", ...worktreeRefOf(linked) })
+  click(container, GRAPH)
   expect(activeTab(store.getState().center)).toBe(graphId)
   click(container, '[data-testid="scope-overview"]')
   expect(activeTab(store.getState().center)).toBe(HOME_TAB)
-  click(container, graph)
+  click(container, GRAPH)
   expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, graphId].sort())
 })
 

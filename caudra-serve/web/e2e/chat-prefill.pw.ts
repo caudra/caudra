@@ -176,7 +176,7 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   await main.nextRequest()
   await expect(strip.locator(".status-usage")).toBeVisible()
   const compact = info.project.use.isMobile === true
-  await (compact ? expect(clock).toBeHidden() : expect(clock).toBeVisible())
+  await expect(clock).toBeVisible()
   const resting = { strip: await box(strip), clock: await anchor(clock) }
   await main.progress(CACHED)
   await expect(bar).toHaveAttribute("aria-valuenow", String(percentOf(CACHED, TOTAL)))
@@ -195,7 +195,7 @@ test("a request's prefill shows in the strip with its cached share, its rate aft
   const label = rateLabel(((READ - CACHED) * MS_PER_SECOND) / SAMPLE_MS)
   await expect(rate).toHaveText(label)
   const counts = meter.getByTestId("prefill-counts")
-  await (compact ? expect(counts).toBeHidden() : expect(counts).toBeVisible())
+  await expect(counts).toBeVisible()
   expect((await box(meter.getByTestId("prefill-read"))).width).toBeGreaterThan(0)
   await clearOfClock(meter, clock)
   expect(await box(strip)).toEqual(resting.strip)

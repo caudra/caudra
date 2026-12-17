@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { Link, Outlet, useNavigate, useParams } from "@tanstack/react-router"
-import { MessagesSquareIcon, NetworkIcon, SearchIcon } from "lucide-react"
+import { BrainIcon, ChartColumnIcon, CpuIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, NetworkIcon, SearchIcon, ServerCogIcon, ServerIcon, SettingsIcon, Share2Icon, VariableIcon, type LucideIcon } from "lucide-react"
 
 import { BulkApply } from "#web/bulk/bulk-apply"
 import { BulkReceipt } from "#web/bulk/receipt"
@@ -21,6 +21,7 @@ import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { MEMORY_READ_OPERATION } from "@/memory/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, selectAll, type NodeSection } from "@/nodes/fleet"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -33,7 +34,8 @@ export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
 export const MESSAGING_ON_NODE = "Show in Messaging"
 const SECTION_LINK =
-  "flex min-h-9 shrink-0 items-center border-b-2 border-transparent px-3 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+  "flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 border-transparent px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+const LOADING_SECTION = <p role="status" className="text-sm text-muted-foreground">Loading…</p>
 const ModelsPage = lazy(() => import("#web/models/models-page").then((module) => ({ default: module.ModelsPage })))
 const McpServersPage = lazy(() => import("#web/mcp-servers/servers-page").then((module) => ({ default: module.McpServersPage })))
 const EnvPage = lazy(() => import("#web/env/node-env-page").then((module) => ({ default: module.NodeEnvPage })))
@@ -44,6 +46,7 @@ const MemoryCollection = lazy(() => import("#web/memory/collection-page").then((
 const MemoryNote = lazy(() => import("#web/memory/note-page").then((module) => ({ default: module.NoteView })))
 const ProvidersPage = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.ProvidersPage })))
 const SECTION_HELP: Record<NodeSection, HelpTopic> = { overview: "node", usage: "node-usage", models: "node-models", providers: "node-providers", mcp: "node-mcp", env: "node-env", library: "node-library", memory: "node-memory", settings: "node-settings" }
+const SECTION_ICONS: Record<NodeSection, LucideIcon> = { overview: ServerIcon, usage: ChartColumnIcon, models: CpuIcon, providers: KeyRoundIcon, mcp: ServerCogIcon, env: VariableIcon, library: LibraryBigIcon, memory: BrainIcon, settings: SettingsIcon }
 
 /** The operation a node lists for each section that only some nodes answer. */
 const SECTION_OPERATIONS: Partial<Record<NodeSection, string>> = { library: LIBRARY_READ_OPERATION, memory: MEMORY_READ_OPERATION }
@@ -132,8 +135,8 @@ export function NodesPage() {
             <span role="status" className="text-sm font-medium">{selectedCount(chosen.size)}</span>
             <Button size="sm" variant="ghost" onClick={() => setChosen(new Set())} className="pointer-coarse:min-h-11" data-testid="nodes-clear-selection">{CLEAR_SELECTION}</Button>
             <div className="ml-auto flex flex-wrap gap-2">
-              <Button size="sm" variant="outline" onClick={(event) => start("setting", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-setting">{APPLY_SETTING}</Button>
-              <Button size="sm" variant="outline" onClick={(event) => start("strategy", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-strategy">{APPLY_STRATEGY}</Button>
+              <Button size="sm" variant="outline" onClick={(event) => start("setting", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-setting"><SettingsIcon />{APPLY_SETTING}</Button>
+              <Button size="sm" variant="outline" onClick={(event) => start("strategy", event.currentTarget)} className="pointer-coarse:min-h-11" data-testid="nodes-apply-strategy"><Share2Icon />{APPLY_STRATEGY}</Button>
             </div>
           </div>
         </div>
@@ -160,9 +163,10 @@ function NodePicker({ current, section }: { current: NodeId; section: NodeSectio
         <SelectValue className="min-w-0 truncate" />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value={SELF_NODE}>{hub}</SelectItem>
+        <SelectItem value={SELF_NODE}><MachineMark node={SELF_NODE} />{hub}</SelectItem>
         {paired.map((node) => (
           <SelectItem key={node.id} value={node.id}>
+            <MachineMark node={node.id} />
             {node.label}
           </SelectItem>
         ))}
@@ -199,15 +203,18 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
       header={
         <>
           <PageHeader title={NODE_SECTION_LABELS[section]} topic={SECTION_HELP[section]} actions={<>
-            {node?.kind === "remote" && !node.online && <span className="text-sm text-muted-foreground">Offline</span>}
+            {node?.kind === "remote" && (node.revoked_at !== null || !node.online) && <span className="text-sm text-muted-foreground">{node.revoked_at !== null ? "Revoked" : "Offline"}</span>}
             <NodePicker current={id} section={section} />
           </>} />
-          <nav ref={nav} aria-label="Node pages" className="flex gap-1 overflow-x-auto border-b">
-            {shownSections.map((shown) => (
-              <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
-                {NODE_SECTION_LABELS[shown]}
-              </Link>
-            ))}
+          <nav ref={nav} aria-label="Node pages" className="@container flex overflow-x-auto border-b">
+            {shownSections.map((shown) => {
+              const Icon = SECTION_ICONS[shown]
+              return (
+                <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
+                  <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{NODE_SECTION_LABELS[shown]}
+                </Link>
+              )
+            })}
           </nav>
         </>
       }
@@ -255,14 +262,14 @@ export function NodeSettingsPage() {
 
 export function NodeModelsPage() {
   const { id } = useRoutedNode()
-  return id === null ? null : <Suspense fallback={null}><ModelsPage key={id} node={id} /></Suspense>
+  return id === null ? null : <Suspense fallback={LOADING_SECTION}><ModelsPage key={id} node={id} /></Suspense>
 }
 
 export function NodeProvidersPage() {
   const { id } = useRoutedNode()
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <ProvidersPage key={id} node={id} />
     </Suspense>
   )
@@ -272,7 +279,7 @@ export function NodeEnvPage() {
   const { id } = useRoutedNode()
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <EnvPage key={id} node={id} />
     </Suspense>
   )
@@ -282,7 +289,7 @@ export function NodeLibraryPage() {
   const { id } = useRoutedNode()
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <LibraryPage key={id} node={id} />
     </Suspense>
   )
@@ -292,7 +299,7 @@ export function NodeMcpPage() {
   const { id } = useRoutedNode()
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <McpServersPage key={id} node={id} />
     </Suspense>
   )
@@ -302,7 +309,7 @@ export function NodeMemoryPage() {
   const { id } = useRoutedNode()
   if (id === null) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <MemoryPage key={id} node={id} />
     </Suspense>
   )
@@ -313,7 +320,7 @@ export function NodeMemoryCollectionPage() {
   const { collection } = useParams({ strict: false })
   if (id === null || collection === undefined) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <MemoryCollection key={`${id}/${collection}`} owner={id} id={collection} />
     </Suspense>
   )
@@ -324,7 +331,7 @@ export function NodeMemoryNotePage() {
   const { collection, name } = useParams({ strict: false })
   if (id === null || collection === undefined || name === undefined) return null
   return (
-    <Suspense fallback={null}>
+    <Suspense fallback={LOADING_SECTION}>
       <MemoryNote key={`${id}/${collection}/${name}`} owner={id} collection={collection} name={name} />
     </Suspense>
   )

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Link, useBlocker, useNavigate } from "@tanstack/react-router"
-import { LockIcon, MessageSquarePlusIcon, PlusIcon, RotateCcwIcon, RotateCwIcon, SettingsIcon, Share2Icon, XIcon, type LucideIcon } from "lucide-react"
+import { LockIcon, MessageSquarePlusIcon, PlusIcon, RotateCcwIcon, RotateCwIcon, SaveIcon, SettingsIcon, Share2Icon, XIcon, type LucideIcon } from "lucide-react"
 
 import type { SettingSeed } from "#web/bulk/apply-dialog"
 import { BulkApply } from "#web/bulk/bulk-apply"
@@ -171,10 +171,11 @@ function ProjectPicker({ node, form }: { node: NodeId; form: SettingsForm }) {
   const projects = useApp((state) => projectsOf(state, node)) ?? []
   const { project } = form
   const labelId = useId()
+  if (!project && projects.length === 0) return null
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-sm" id={labelId}>Compare project overrides</span>
-      <span className="text-xs text-muted-foreground">Read-only</span>
+      <span className="flex items-center gap-1 text-xs text-muted-foreground"><LockIcon aria-hidden className="size-3" />Read-only</span>
       <Select value={project?.root ?? NO_PROJECT_VALUE} onValueChange={(root) => form.chooseProject(root === NO_PROJECT_VALUE ? null : root)}>
         <SelectTrigger size="sm" aria-labelledby={labelId} className="min-w-36 max-w-full pointer-coarse:min-h-11" data-testid="settings-project">
           <SelectValue />
@@ -208,10 +209,10 @@ function SaveBar({ form }: { form: SettingsForm }) {
         <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
           <span className="text-sm font-medium" role="status">{form.saving ? "Saving caudra.toml…" : `${unsaved(changed)} in caudra.toml`}</span>
           <Button size="sm" variant="ghost" disabled={form.saving} onClick={form.reload} className="ml-auto pointer-coarse:min-h-11" data-testid="settings-discard">
-            {DISCARD}
+            <RotateCcwIcon />{DISCARD}
           </Button>
-          <Button size="sm" disabled={form.saving} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid="settings-save">
-            {SAVE}
+          <Button size="sm" disabled={form.saving || form.failure?.kind === "stale"} onClick={() => void form.save()} className="pointer-coarse:min-h-11" data-testid="settings-save">
+            <SaveIcon />{SAVE}
             <Badge variant="secondary">{changed}</Badge>
           </Button>
         </div>

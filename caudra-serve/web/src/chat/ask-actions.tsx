@@ -1,4 +1,4 @@
-import { EllipsisIcon, MessageSquareIcon, NotebookPenIcon, SquareIcon, type LucideIcon } from "lucide-react"
+import { ClockIcon, EllipsisIcon, MessageSquareIcon, NotebookPenIcon, SquareIcon, XIcon, type LucideIcon } from "lucide-react"
 import { useRef, type ComponentProps, type ReactNode } from "react"
 
 import { BTW_CLARIFY_FEATURE, BTW_TASKS_FEATURE } from "@/acp/controls"
@@ -20,7 +20,7 @@ import {
 } from "@/chat/ask-words"
 import { actionKey, ASK_KEYS, NOTE_BOX, type AskAction } from "#web/chat/attention"
 import { clarification, clarifiedTask, suggestable } from "#web/chat/clarify"
-import type { AskDraft } from "@/chat/question"
+import { isDeferred, type AskDraft } from "@/chat/question"
 import type { Ask } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { CardFooter } from "#web/components/ui/card"
@@ -139,10 +139,6 @@ function MoreActions({ actions }: { actions: MenuAction[] }) {
   )
 }
 
-/** An ask's footer: anything `above` its buttons, its answers, then Later
- * and Dismiss, and at the end the note, then a menu with a side question about
- * the form and Stop, with a row naming their keys where a keyboard has them.
- * An ask that offers no note or no Later passes null. */
 export function AskFooter({
   children,
   ask,
@@ -170,19 +166,36 @@ export function AskFooter({
     dismiss && `${ASK_KEYS.dismiss.label} ${dismiss.hint}`,
   ].filter(Boolean)
   const menu: MenuAction[] = []
-  if (about) menu.push({ action: "about", label: ASK_ABOUT, tip: TIP_ASK_ABOUT, icon: MessageSquareIcon, run: about, testId: "ask-about" })
+  const deferred = isDeferred(ask)
+  if (!deferred && later) menu.push({ ...later, action: "later", icon: ClockIcon, testId: "ask-later" })
+  if (!deferred && dismiss) menu.push({ ...dismiss, action: "dismiss", icon: XIcon, testId: "ask-dismiss" })
   if (stop) menu.push({ action: "stop", label: STOP_AGENT, tip: TIP_STOP, icon: SquareIcon, run: stop, testId: "ask-stop" })
   return (
     <CardFooter className="flex flex-col items-stretch gap-1">
       {above}
       <div className="flex flex-wrap items-center gap-2">
         {children}
-        {later !== null && (
+        {about && (
+          <KeyedButton
+            action="about"
+            tip={TIP_ASK_ABOUT}
+            variant="outline"
+            data-testid="ask-about"
+            onClick={(event) => {
+              if (event.detail > 0) event.currentTarget.focus()
+              about()
+            }}
+          >
+            <MessageSquareIcon aria-hidden />
+            {ASK_ABOUT}
+          </KeyedButton>
+        )}
+        {deferred && later !== null && (
           <KeyedButton action="later" tip={later.tip} onClick={later.run} variant="outline" data-testid="ask-later">
             {later.label}
           </KeyedButton>
         )}
-        {dismiss !== null && (
+        {deferred && dismiss !== null && (
           <KeyedButton action="dismiss" tip={dismiss.tip} onClick={dismiss.run} variant="outline">
             {dismiss.label}
           </KeyedButton>

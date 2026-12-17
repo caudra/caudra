@@ -154,6 +154,7 @@ test("the vault shows an account lent to several nodes with only the newest node
   expect(readings[0]).toContain("70% used")
   expect(readings[0]).not.toContain("40% used")
   expect(testId("hub-provider-account")?.textContent).toContain(usedBy(null, ["gpu", shortNodeId(NAS)]))
+  expect(testId("hub-provider-account")!.querySelector('[data-testid="manage-nodes"]')!.parentElement!.parentElement!.textContent).toContain(account.provider_account)
 })
 
 test("the vault shows the hub's own quota reading alone when it is newer than every node's", async () => {
@@ -192,6 +193,7 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
 
   const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
   expect(card("decisions/judge").textContent).toContain(usedBy(false, ["gpu"]))
+  expect(card("decisions/judge").querySelector('[data-testid="manage-nodes"]')!.parentElement!.parentElement!.textContent).toContain("judge")
   expect(testId("hub-model-base-url")?.textContent).toContain(sendsTo("https://judge.example/v1"))
   const kept = card("embeddings/secret-embed")
   expect(kept.textContent).toContain(NEVER_LENT)

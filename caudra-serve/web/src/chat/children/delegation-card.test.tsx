@@ -15,7 +15,8 @@ import { toolEntry } from "@/chat/tools/registry"
 import type { Ask, ChatEvent, ChatSession, Subagent, ToolItem } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
-import { DelegationCard, RETURNING_LINES, SHOWN_STEPS } from "./delegation-card"
+import { DelegationCard, OPENS_CHILD, RETURNING_LINES, SHOWN_STEPS } from "./delegation-card"
+import { Nest } from "#web/chat/tools/nesting"
 import { applyLive, newConversation, type ChildConversation } from "@/chat/children/reconcile"
 import { ParentContext } from "./source"
 import { delegationKey } from "@/chat/children/session"
@@ -180,7 +181,6 @@ function facts(child: Subagent, conversations: Record<string, ChildConversation>
   unfold(shown)
   return [...shown.querySelectorAll(":scope > .delegation-body .child-facts > span")].map((fact) => fact.textContent)
 }
-const summaryFacts = (root: HTMLElement) => root.querySelector(".delegation-summary > .child-facts")?.textContent ?? null
 const standing = (root: HTMLElement) => root.querySelector('.delegation-head [data-testid="delegation-status"]')!.textContent
 const activity = (root: HTMLElement) => root.querySelector('[data-testid="delegation-activity"]')?.textContent ?? null
 const permission = (childSessionId?: string): Ask => ({
@@ -204,15 +204,15 @@ const returningSteps = [resultUpdate({ stage: "drafting" }, "tool_call"), result
 const returned = resultUpdate({ stage: null, output: { Plain: { text: "Result recorded." } } }, "tool_call_update", "completed")
 
 describe("a delegation card", () => {
-  test("a running child says its state, a clock, and what it does now, and folds its model, thinking, calls and tokens with a row per call naming what it worked on", () => {
+  test("a running child shows state, clock, model and recent calls, folding thinking and usage", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) })
 
     expect(shown.dataset.state).toBe("working")
     expect(standing(shown)).toBe(CHILD_STATES.working)
     expect(shown.querySelector('[data-testid="clock"]')).not.toBeNull()
-    expect(steps(shown)).toEqual([])
-    expect(facts(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) })).toEqual([MODEL, thinkingText(THINKING), toolCountText(2), tokensText(TOKENS)])
-    unfold(shown)
+    expect(shown.querySelector(".delegation-model")!.textContent).toBe(MODEL)
+    expect(shown.querySelector(".child-facts")).toBeNull()
+    expect(facts(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) })).toEqual([thinkingText(THINKING), toolCountText(2), tokensText(TOKENS)])
     expect(steps(shown).map((step) => step.querySelector(".tool-target")!.textContent)).toEqual(["file-1.ts", "file-2.ts"])
   })
 
@@ -223,30 +223,40 @@ describe("a delegation card", () => {
     expect(activity(card(subagent(overrides), { [CHILD]: conversation(CHILD, [readFile(1)]) }))).toBe(said)
   })
 
-  test.each<[string, Partial<Subagent>, boolean]>([
-    ["a running child folds what it runs on and used", {}, false],
-    ["an ended child says what it ran on and used in place of what it did", { state: "completed", durationMs: 2_000 }, true],
-  ])("%s", (_, overrides, said) => {
-    const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, [readFile(1)]) })
-
-    expect(summaryFacts(shown) !== null).toBe(said)
+  test("a nested card shows a batch and its calls by default and folds independently of Details", () => {
+    const shown = mounted(<Nest>{cardTree(appStore(), subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })}</Nest>)
+    const toggle = shown.querySelector<HTMLButtonElement>(".delegation-toggle")!
+    expect(shown.dataset.nested).toBe("true")
+    expect(toggle.getAttribute("aria-expanded")).toBe("true")
+    expect(nestedSteps(steps(shown)[0])).toHaveLength(BATCH_ENTRIES.length)
+    expect(activity(shown)).toBeNull()
+    act(() => toggle.click())
+    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    expect(activity(shown)).toContain(BATCH_VERBS.present)
+    const details = unfold(shown)
+    expect(steps(shown)).toEqual([])
+    act(() => toggle.click())
+    expect(steps(shown)).toHaveLength(1)
+    expect(details.hasAttribute("open")).toBe(true)
   })
 
-  test("a running child that says nothing of what it does names its latest call", () => {
-    expect(activity(card(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) }))).toEndWith("file-2.ts")
-  })
-
-  test("what it does now and the way to the conversation lead the card, and the rest stays folded", () => {
-    const { shown } = liveCard(subagent(), { [CHILD]: conversation(CHILD, [readFile(1)]) })
-    const body = [...shown.querySelector(".delegation-body")!.children].map((part) => part.className.split(" ")[0])
-
-    expect(body).toEqual(["delegation-summary", "tool-details"])
-    expect(shown.querySelector(".delegation-summary button")!.textContent).toBe(OPEN_CONVERSATION)
-    expect(shown.querySelector(".child-facts")).toBeNull()
+  test("the focusable task name opens its conversation without unfolding Details", () => {
+    const store = appStore()
+    const child = subagent()
+    const shown = mounted(cardTree(store, child, {}))
+    const title = shown.querySelector<HTMLButtonElement>(`button[${OPENS_CHILD}="${CHILD}"]`)!
+    expect(title.textContent).toBe(child.label)
+    expect(title.getAttribute("aria-label")).toBe(OPEN_CONVERSATION)
+    title.focus()
+    expect(document.activeElement).toBe(title)
+    expect(shown.hasAttribute("aria-current")).toBe(false)
+    act(() => title.click())
+    expect(shown.getAttribute("aria-current")).toBe("true")
+    expect(shown.querySelector("details[open]")).toBeNull()
   })
 
   test.each(["off", "none"])("a child whose thinking is %s leaves thinking unsaid", (thinking) => {
-    expect(facts(subagent({ thinking }))).toEqual([MODEL, tokensText(TOKENS)])
+    expect(facts(subagent({ thinking }))).toEqual([tokensText(TOKENS)])
   })
 
   test("a running child whose start the page never learned shows no time rather than a clock from zero", () => {
@@ -257,7 +267,7 @@ describe("a delegation card", () => {
   })
 
   test("the brief folds under its name", () => {
-    const brief = unfold(card(subagent({ prompt: BRIEF_TEXT }), {})).querySelector(".delegation-brief details")!
+    const brief = card(subagent({ prompt: BRIEF_TEXT }), {}).querySelector(".delegation-brief details")!
 
     expect(brief.querySelector("summary")!.textContent).toBe(BRIEF)
     expect(brief.hasAttribute("open")).toBe(false)
@@ -319,6 +329,8 @@ describe("a delegation card", () => {
     const shown = card(subagent({ state: "completed", output: RESULT, durationMs: 2_000 }), {})
 
     expect(standing(shown)).toBe(CHILD_STATES.completed)
+    expect(shown.querySelector(".delegation-result")!.textContent).toBe(RESULT)
+    expect(shown.querySelector(".delegation-model")!.textContent).toBe(MODEL)
     expect(shown.querySelector('[data-testid="delegation-ending"]')).toBeNull()
     const ending = unfold(shown).querySelector('[data-testid="delegation-ending"]')!
     expect(ending.getAttribute("data-ending")).toBe(ENDINGS.result)
@@ -328,7 +340,8 @@ describe("a delegation card", () => {
   })
 
   test("a child that ended on a blocker says so in a warning, its blocker open above the fold", () => {
-    const shown = card(subagent({ state: "completed", blocked: true, output: RESULT }), {})
+    const shown = card(subagent({ state: "completed", blocked: true, output: RESULT }), { [CHILD]: conversation(CHILD, [readFile(1)]) })
+    act(() => shown.querySelector<HTMLButtonElement>(".delegation-toggle")!.click())
 
     expect(standing(shown)).toBe(ENDINGS.blocked)
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("warning")
@@ -342,7 +355,8 @@ describe("a delegation card", () => {
   })
 
   test("a failed child reads as failed and shows its error without unfolding", () => {
-    const shown = card(subagent({ state: "failed", error: ERROR, durationMs: 2_000 }), {})
+    const shown = card(subagent({ state: "failed", error: ERROR, durationMs: 2_000 }), { [CHILD]: conversation(CHILD, [readFile(1)]) })
+    act(() => shown.querySelector<HTMLButtonElement>(".delegation-toggle")!.click())
 
     expect(standing(shown)).toBe(CHILD_STATES.failed)
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("failed")
@@ -360,9 +374,7 @@ describe("a delegation card", () => {
   test.each([SHOWN_STEPS + 2, LONG_CHILD_STEPS])("of %d steps, lists only the latest and counts the earlier ones", (count) => {
     const calls = Array.from({ length: count }, (_, index) => readFile(index))
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, calls) })
-    unfold(shown)
-
-    expect(steps(shown)).toHaveLength(SHOWN_STEPS)
+    expect(steps(shown)).toHaveLength(10)
     expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(count - SHOWN_STEPS))
     expect(steps(shown)[0].querySelector(".tool-target")!.textContent).toBe(`file-${count - SHOWN_STEPS}.ts`)
   })
@@ -373,8 +385,6 @@ describe("a delegation card", () => {
   ])("%s, after its thoughts, calls and replies in order", (_, overrides, last) => {
     const history = [thought("first", THOUGHT_TITLE), readFile(1), said("agent_message_chunk", "reply", RESULT), thought("second")]
     const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, history) })
-    unfold(shown)
-
     const rows = steps(shown).map((step) => [step.dataset.phase ?? null, step.querySelector(".tool-verb")!.textContent, step.querySelector(".tool-target")!.textContent])
     expect(rows.map(([kind]) => kind)).toEqual(["thought", null, "reply", "thought"])
     expect(rows.map(([, verb]) => verb).filter((_, index) => index !== 1)).toEqual([PHASE_WORDS.thought.done, PHASE_WORDS.reply.done, last])
@@ -384,8 +394,6 @@ describe("a delegation card", () => {
 
   test("a batch lists each call it runs under it, with how each stands", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })
-    unfold(shown)
-
     const [row] = steps(shown)
     expect(row.dataset.displaced).toBeUndefined()
     expect(row.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.present)
@@ -398,8 +406,6 @@ describe("a delegation card", () => {
 
   test("an open batch a thought took the place of says it in the past with no state, and its calls keep theirs", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, [...batchRun(BATCH_ENTRIES), thought("after")]) })
-    unfold(shown)
-
     const [batch, latest] = steps(shown)
     expect(batch.dataset.displaced).toBe("true")
     expect(batch.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.past)
@@ -413,8 +419,6 @@ describe("a delegation card", () => {
     ["kept with changed arguments says so, and that how it ended is not known", { ...BATCH_ENTRIES[1], provenance: "adopted", revised: true }, ["unknown", null, ARGUMENTS_CHANGED]],
   ])("a call of a batch %s", (_, entry, said) => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun([entry])) })
-    unfold(shown)
-
     const [nested] = nestedSteps(steps(shown)[0])
     expect([nested.dataset.status ?? null, nested.querySelector('[data-chip="early"]')?.textContent ?? null, nested.querySelector(".tool-qualifier")?.textContent ?? null]).toEqual(said)
   })
@@ -425,8 +429,6 @@ describe("a delegation card", () => {
   ])("a child that %s started lists its steps under the call that started it", (_, entry, startedBy) => {
     const conversations = { [CHILD]: conversation(CHILD, batchRun([entry, BATCH_ENTRIES[0]])), [GRANDCHILD]: conversation(GRANDCHILD, [readFile(1)]) }
     const shown = card(subagent(), conversations, [subagent({ id: GRANDCHILD, label: "Read the tests" })], { [startedBy]: GRANDCHILD })
-    unfold(shown)
-
     const [delegating, sibling] = nestedSteps(steps(shown)[0])
     const starter = entry.tool === "task" ? delegating : nestedSteps(delegating)[0]
     expect(starter.querySelector(':scope > ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
@@ -436,8 +438,6 @@ describe("a delegation card", () => {
   test("a reply and a compaction draw no icon of their own, as in the TUI", () => {
     const compacted: ChatEvent = { type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "compaction_done" } } as never }
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, [thought("first"), said("agent_message_chunk", "reply", RESULT), compacted]) })
-    unfold(shown)
-
     expect(steps(shown).map((step) => [step.dataset.phase, step.querySelector(".tool-icon")!.tagName.toLowerCase()])).toEqual([["thought", "svg"], ["reply", "span"], ["compaction", "span"]])
   })
 
@@ -445,8 +445,6 @@ describe("a delegation card", () => {
     const history = Array.from({ length: SHOWN_STEPS }, (_, index) => [thought(`thought-${index}`), readFile(index)]).flat()
     const conversations = { [CHILD]: conversation(CHILD, history) }
     const shown = card(subagent(), conversations)
-    unfold(shown)
-
     expect(steps(shown)).toHaveLength(SHOWN_STEPS)
     expect(shown.querySelector(".delegation-earlier")!.textContent).toBe(earlierSteps(SHOWN_STEPS))
     expect(facts(subagent(), conversations)).toContain(toolCountText(SHOWN_STEPS))
@@ -456,8 +454,6 @@ describe("a delegation card", () => {
     const nested = call(NESTED_CALL, "task", { description: "Read the tests" })
     const conversations = { [CHILD]: conversation(CHILD, [nested]), [GRANDCHILD]: conversation(GRANDCHILD, [readFile(1)]) }
     const shown = card(subagent(), conversations, [subagent({ id: GRANDCHILD, label: "Read the tests" })], { [NESTED_CALL]: GRANDCHILD })
-    unfold(shown)
-
     const [delegating] = steps(shown)
     expect(delegating.querySelector('ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
   })
@@ -469,7 +465,7 @@ describe("a delegation card", () => {
   ])("%s", async (_, overrides, offered) => {
     const { shown } = liveCard(subagent(overrides))
 
-    expect(shown.querySelector(".delegation-actions > button")!.textContent).toBe(OPEN_CONVERSATION)
+    expect(shown.querySelector(`button[${OPENS_CHILD}]`)!.getAttribute("aria-label")).toBe(OPEN_CONVERSATION)
     expect(await menuItems(shown)).toEqual(offered)
   })
 
@@ -499,9 +495,11 @@ describe("a delegation card", () => {
   ])("%s", (_, input, returns) => {
     const { shown } = liveCard(subagent(), {}, delegation(input))
 
-    expect(shown.querySelector(`.delegation-head [data-chip="${STRUCTURED}"]`)?.textContent ?? null).toBe(returns && STRUCTURED)
-    expect(shown.querySelector('[data-testid="delegation-returns"]')?.textContent ?? null).toBe(returns)
-    expect(unfold(shown).querySelector('[data-testid="output-schema"] summary')?.textContent ?? null).toBe(returns && OUTPUT_SCHEMA)
+    expect(shown.querySelector('[data-testid="delegation-returns"]')).toBeNull()
+    const details = unfold(shown)
+    expect(details.querySelector(`[data-chip="${STRUCTURED}"]`)?.textContent ?? null).toBe(returns && STRUCTURED)
+    expect(details.querySelector('[data-testid="delegation-returns"]')?.textContent ?? null).toBe(returns)
+    expect(details.querySelector('[data-testid="output-schema"] summary')?.textContent ?? null).toBe(returns && OUTPUT_SCHEMA)
   })
 
   test.each<[string, Partial<Subagent>, readonly SessionUpdate[], string | null]>([
@@ -511,7 +509,8 @@ describe("a delegation card", () => {
   ])("%s", (_, overrides, steps, tail) => {
     const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, steps) })
 
-    expect(shown.querySelector('[data-testid="delegation-returning"] code')?.textContent ?? null).toBe(tail)
+    expect(shown.querySelector('[data-testid="delegation-returning"]')).toBeNull()
+    expect(unfold(shown).querySelector('[data-testid="delegation-returning"] code')?.textContent ?? null).toBe(tail)
   })
 
   test("a call that is not a delegation never nests a child, even one sharing its id", () => {

@@ -138,6 +138,7 @@ test("a refused renewal asks to sign in again, and a command server says why it 
   await mount()
 
   expect(testId("hub-mcp-sign-in", card("tickets"))?.textContent).toBe(SIGN_IN_AGAIN)
+  expect(testId("manage-nodes", card("tickets"))!.parentElement).toBe(testId("hub-mcp-sign-in", card("tickets"))!.parentElement)
   expect(card("tickets").textContent).toContain(REFUSED_DETAIL)
   expect(testId("hub-mcp-unlendable", card("shell"))?.textContent).toBe(unlendableText("stdio", undefined))
 })
@@ -161,8 +162,11 @@ test("a hub server of its own carries its switch and menu beside what the hub le
   await mount()
 
   expect(testId("mcp-switch", card("manuals"))?.getAttribute("aria-checked")).toBe("true")
-  expect(testId("mcp-menu", card("manuals"))).not.toBeNull()
-  expect(testId("manage-nodes", card("manuals"))).not.toBeNull()
+  const actions = testId("manage-nodes", card("manuals"))!.parentElement!
+  expect(actions.classList.contains("flex-wrap")).toBe(true)
+  expect(testId("mcp-switch", actions)).not.toBeNull()
+  expect(testId("mcp-menu", actions)).not.toBeNull()
+  expect(actions.parentElement!.textContent).toContain("manuals")
   expect(testId("mcp-switch", card("shell"))).not.toBeNull()
   expect(testId("hub-mcp-unlendable", card("shell"))?.textContent).toBe(unlendableText("stdio", undefined))
   expect(testId("mcp-switch", card("tickets"))).toBeNull()

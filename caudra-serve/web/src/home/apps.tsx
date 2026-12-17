@@ -1,25 +1,16 @@
 import { useNavigate } from "@tanstack/react-router"
-import { cn } from "cn"
 import { useMemo } from "react"
 
-import type { AppHealth, AppSummary } from "@/apps/api"
+import type { AppSummary } from "@/apps/api"
 import { byHealth } from "@/apps/attention"
 import { HEALTH, lastRunText, nextTriggerText, reasonText } from "@/apps/text"
 import { useAppsListing } from "@/headless/use-apps"
-import type { PillTone } from "@/lib/state-tone"
-import { useApp } from "@/store"
+import { APPS, HealthDot, useOpenApp } from "#web/apps/apps-list"
 import { Disclosure, Row, Rows, useSectionOpen } from "#web/home/section"
 
-export const APPS = "Apps"
 export const ALL_APPS = "All apps"
 const NO_APPS: AppSummary[] = []
-const DOT_TONES: Record<PillTone, string> = {
-  muted: "bg-muted-foreground",
-  busy: "bg-primary",
-  ok: "bg-emerald-500",
-  warn: "bg-amber-500",
-  error: "bg-destructive",
-}
+const HEALTH_TEST_ID = "home-app-health"
 
 /** The server's apps, the least healthy first, listed again as they change while `shown`. */
 export function useHomeApps(shown: boolean): AppSummary[] {
@@ -27,44 +18,33 @@ export function useHomeApps(shown: boolean): AppSummary[] {
   return useMemo(() => (listing ? byHealth(listing) : NO_APPS), [listing])
 }
 
-function useOpenAppPage(): (app: string) => void {
-  const navigate = useNavigate()
-  return (app) => void navigate({ to: "/hub/apps/$name", params: { name: app } })
-}
-
-function HealthDot({ health }: { health: AppHealth }) {
-  const { label, tone } = HEALTH[health]
-  return <span aria-hidden title={label} className={cn("size-2 shrink-0 rounded-full", DOT_TONES[tone])} data-testid="home-app-health" data-health={health} />
-}
-
 /** An app that needs the user: its health and the weightiest reason behind it. Opens the app's page. */
 export function AppAttentionItem({ app }: { app: AppSummary }) {
-  const openPage = useOpenAppPage()
+  const navigate = useNavigate()
   const reason = app.reasons[0]
   return (
     <Row
       testId="home-app-attention"
       data-app={app.name}
       title={app.name}
-      icon={<HealthDot health={app.health} />}
+      icon={<HealthDot health={app.health} testId={HEALTH_TEST_ID} />}
       details={[HEALTH[app.health].label, reason === undefined ? null : reasonText(reason).title]}
-      onOpen={() => openPage(app.name)}
+      onOpen={() => void navigate({ to: "/hub/apps/$name", params: { name: app.name } })}
     />
   )
 }
 
 /** An app with its health, last run and next trigger. Opens the app's UI in a tab beside Home when it has one, else its page. */
 function AppItem({ app, group, now }: { app: AppSummary; group: string | undefined; now: number }) {
-  const openPage = useOpenAppPage()
-  const openCenterTab = useApp((state) => state.openCenterTab)
+  const openApp = useOpenApp()
   return (
     <Row
       testId="home-app"
       data-app={app.name}
       title={app.name}
-      icon={<HealthDot health={app.health} />}
+      icon={<HealthDot health={app.health} testId={HEALTH_TEST_ID} />}
       details={[app.health === "ok" ? null : HEALTH[app.health].label, lastRunText(app, now), app.next_fire === null ? null : nextTriggerText(app.next_fire, now)]}
-      onOpen={() => (app.ui ? openCenterTab({ kind: "app", app: app.name }, { group, focus: true }) : openPage(app.name))}
+      onOpen={() => openApp(app, group)}
     />
   )
 }

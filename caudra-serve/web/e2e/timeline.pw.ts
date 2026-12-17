@@ -62,6 +62,7 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   await page.getByTestId("agent-message").filter({ hasText: TIMELINE_DONE }).getByTestId("row-details").click()
   const replyDetails = page.getByTestId("row-details-panel")
+  await expect(replyDetails.getByRole("menuitem", { name: "Copy response", exact: true })).toBeVisible()
   await expect(replyDetails.locator("dt")).toContainText([TURN_LABELS.model])
   await expect(replyDetails.locator("dd")).toContainText([SCRIPTED_MODEL])
   await page.keyboard.press("Escape")

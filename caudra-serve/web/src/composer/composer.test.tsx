@@ -194,6 +194,17 @@ test("the control line ends in the element it hands for the chat's status, and t
   expect([line.querySelector(SUMMARY)?.textContent, container.querySelector(SUMMARY)]).toEqual([queuedText(1), null])
 })
 
+test("the message box holds Attach before the prompt and Send after it", async () => {
+  const [container] = await composer([])
+  const inside = [...container.querySelector(".composer-editor")!.querySelectorAll("*")]
+  const order = [`[aria-label="${ATTACH_LABEL}"]`, '[data-testid="prompt"]', '[data-testid="send"]'].map((selector) =>
+    inside.findIndex((element) => element.matches(selector))
+  )
+
+  expect(order[0]).toBeGreaterThanOrEqual(0)
+  expect(order).toEqual([...order].sort((first, second) => first - second))
+})
+
 async function attachMenu(container: HTMLElement) {
   const trigger = container.querySelector<HTMLElement>(`[aria-label="${ATTACH_LABEL}"]`)!
   await act(async () => void trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))

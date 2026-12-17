@@ -86,7 +86,7 @@ function AppCard({ app }: { app: AppSummary }) {
       aside={
         app.ui && (
           <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => openTab(app.name)} data-testid="app-open">
-            {OPEN_APP}
+            <AppWindowIcon />{OPEN_APP}
           </Button>
         )
       }

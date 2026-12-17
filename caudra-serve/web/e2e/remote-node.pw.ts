@@ -6,7 +6,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { LIMITS_SAVED } from "../client/src/limits/form"
-import { openPlacePicker } from "./actions"
+import { openPlacePicker, showProjectsTab } from "./actions"
 import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 import { checkMachineChip } from "./menus"
 import { openManage } from "./settings"
@@ -137,7 +137,7 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
   }
   const showProjects = async () => {
     await showSidebar()
-    await expect(page.getByTestId("scope-projects")).toBeVisible()
+    await showProjectsTab(page)
   }
   const hideProjects = async () => {
     await expect(page.getByTestId("scope-projects")).toBeVisible()

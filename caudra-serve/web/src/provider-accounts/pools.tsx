@@ -1,5 +1,5 @@
 import { useId, useRef, useState, type ReactNode } from "react"
-import { ArrowRightIcon, LockIcon, PencilIcon, PinIcon, Share2Icon } from "lucide-react"
+import { ArrowRightIcon, LockIcon, PencilIcon, PinIcon, RotateCcwIcon, SaveIcon, Share2Icon } from "lucide-react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 
@@ -401,13 +401,13 @@ function SaveBar({ node, editor }: { node: NodeId; editor: ProviderAccountsEdito
         ))}
       {notice && <Notice tone="info" data-testid="provider-accounts-saved">{notice}</Notice>}
       {changes > 0 && (
-        <div className="flex items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border bg-card p-2 pl-3 shadow-sm">
           <span className="text-sm font-medium" role="status">{unsaved(changes)}</span>
           <Button size="sm" variant="ghost" disabled={saving} onClick={editor.discard} className="ml-auto pointer-coarse:min-h-11" data-testid="provider-accounts-discard">
-            {DISCARD}
+            <RotateCcwIcon />{DISCARD}
           </Button>
           <Button size="sm" disabled={saving || editor.invalid} onClick={() => void editor.save()} className="pointer-coarse:min-h-11" data-testid="provider-accounts-save">
-            {SAVE}
+            <SaveIcon />{SAVE}
             <Badge variant="secondary">{changes}</Badge>
           </Button>
         </div>

@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { SAVE_BUTTON, addScreenshot, canvasClick, grabFixture, openBrowserTab, shot, showScreencast } from "./grab-page"
 import { CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { CITE_LABEL, CITE_REPLY as CITE_REPLY_LABEL } from "../client/src/chat/cite-words"
-import { startSession } from "./actions"
+import { showProjectsTab, startSession } from "./actions"
 
 const exec = promisify(execFile)
 /** What the terminal's program reads after its copy, with focus reporting on. */
@@ -58,7 +58,7 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await expect(page.getByTestId("attachment-chip").filter({ hasText: "Screenshot of" })).toHaveCount(1)
     await shot(page, `${info.project.name}-plain-http-chips`)
 
-    await page.getByTestId("scope-projects").getByTestId("project").filter({ hasText: /^plain-http$/ }).click({ button: "right" })
+    await (await showProjectsTab(page)).getByTestId("project").filter({ hasText: /^plain-http$/ }).click({ button: "right" })
     await page.getByRole("menuitem", { name: "Copy path", exact: true }).click()
     await expect(page.locator("[data-sonner-toast]").filter({ hasText: "Path copied" })).toBeVisible()
     await input.fill("")

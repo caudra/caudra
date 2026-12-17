@@ -1,14 +1,28 @@
-import { describe, expect, test } from "bun:test"
-import type { ReactNode } from "react"
+import { afterEach, describe, expect, test } from "bun:test"
+import { act, type ReactNode } from "react"
+import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import type { ThemedTokenWithVariants } from "shiki"
 
-import { CodeBlock, grownLines } from "#web/chat/code-block"
+import { CodeBlock, grownLines, WRAP_LINES } from "#web/chat/code-block"
 import { COMMAND_LANGUAGE, PLAIN } from "@/chat/tools/output"
+import { WORD_WRAP_KEY } from "#web/workbench/word-wrap-setting"
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 const LANGUAGE = '[data-testid="code-language"]'
 const LINES = "code"
 const SHELL_NAME = "shell"
+const WRAPPING = "whitespace-pre-wrap"
+const WRAP_BUTTON = `button[aria-label="${WRAP_LINES}"]`
+
+let root: Root | null = null
+
+afterEach(() => {
+  act(() => root?.unmount())
+  root = null
+  localStorage.removeItem(WORD_WRAP_KEY)
+})
 
 function shown(node: ReactNode): HTMLElement {
   const host = document.createElement("div")
@@ -23,6 +37,28 @@ describe("a code block's language", () => {
     ["rust", "rust", "rust"],
   ])("%s (%s) is labelled %p", (_name, language, name) => {
     expect(shown(<CodeBlock text="x" language={language} />).querySelector(LANGUAGE)?.textContent ?? null).toBe(name)
+  })
+})
+
+describe("a code block's line wrap", () => {
+  test.each<[string | null, boolean]>([
+    [null, false],
+    ["off", false],
+    ["on", true],
+  ])("follows the browser's word wrap setting %p", (stored, wraps) => {
+    if (stored !== null) localStorage.setItem(WORD_WRAP_KEY, stored)
+    const block = shown(<CodeBlock text="ls" />)
+    expect(block.querySelector("pre")!.classList.contains(WRAPPING)).toBe(wraps)
+    expect(block.querySelector(WRAP_BUTTON)!.getAttribute("aria-pressed")).toBe(String(wraps))
+  })
+
+  test("turned over in one block, wraps every block and is remembered", () => {
+    const host = document.body.appendChild(document.createElement("div"))
+    root = createRoot(host)
+    act(() => root!.render(<><CodeBlock text="ls" /><CodeBlock text="pwd" language={COMMAND_LANGUAGE} /></>))
+    act(() => host.querySelector<HTMLButtonElement>(WRAP_BUTTON)!.click())
+    expect([...host.querySelectorAll("pre")].map((pre) => pre.classList.contains(WRAPPING))).toEqual([true, true])
+    expect(localStorage.getItem(WORD_WRAP_KEY)).toBe("on")
   })
 })
 

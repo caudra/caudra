@@ -131,7 +131,7 @@ test.each(["end_turn", "cancelled"])("a local prompt answered with %s offers its
 
 test.each<[MessageItem | ToolItem, string[]]>([
   [PROMPT, ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Edit", "Retry", "Fork before this prompt", "Revert…"]],
-  [REPLY, ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork here", "Revert…"]],
+  [REPLY, ["Copy response", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork here", "Revert…"]],
   [THOUGHT, ["Copy", "Review passages", "Fork here", "Revert…"]],
   [TOOL, [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages", "Fork here", "Revert…"]],
 ])("renders supported actions on %o", async (item, actions) => {
@@ -143,20 +143,20 @@ test.each<[MessageItem | ToolItem, string[]]>([
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("without revertAt, only prompts retain the old fork on %o", async (item) => {
   const [store] = await opened(listing([FORK_FEATURE]))
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy response", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("nested %o offers copy and review", async (item) => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, item, { nested: true })
-  expect(menuItems()).toEqual(item.type === "message" ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item.type === "message" ? [item === REPLY ? "Copy response" : "Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([PROMPT, REPLY, THOUGHT, TOOL])("a running session allows only prompt forks on %o", async (item) => {
   const [store] = await opened(listing(FEATURES))
   store.setState({ sessions: { ...store.getState().sessions, [SESSION]: { ...store.getState().sessions[SESSION], turn: { promptId: "running" } } } })
   await mount(store, item)
-  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
+  expect(menuItems()).toEqual(item === PROMPT ? ["Copy", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE, "Fork before this prompt"] : item === REPLY ? ["Copy response", "Review passages", CITE_LABEL, QUOTE_ELSEWHERE] : item === THOUGHT ? ["Copy", "Review passages"] : [OPEN_OUTPUT, "Copy command", "Copy output", "Review passages"])
 })
 
 test.each([FORK_FEATURE, REVERT_FEATURE, UNREVERT_FEATURE])("revertAt does not imply %s", async (withheld) => {
@@ -189,6 +189,29 @@ test("the revert dialog and result do not promise Undo when unsupported", async 
   await act(async () => confirm.click())
   const notice = shown().find((entry) => "title" in entry && entry.title === restoreText("applied"))!
   expect("action" in notice ? notice.action : null).toBeFalsy()
+})
+
+test.each([["Copy response", `First\n\n${TEXT}`], ["Copy this message", TEXT]])("%s in a multipart reply", async (label, expected) => {
+  const [store] = await opened(listing(FEATURES))
+  const transcript = reduce(emptySession(SESSION, null), [
+    { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "prompt", content: { type: "text", text: "Go" } } },
+    { type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: "first", content: { type: "text", text: "First" } } },
+    { type: "update", update: { sessionUpdate: "agent_message_chunk", messageId: MESSAGE, content: { type: "text", text: TEXT } } },
+  ])
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+  const writeText = mock(async (_text: string) => undefined)
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } })
+  try {
+    const container = document.body.appendChild(document.createElement("div"))
+    root = createRoot(container)
+    await act(async () => root!.render(<StoreContext value={store}><TranscriptContext value={fixedTranscript(transcript)}><ChatRowMenu rowKey={REPLY.key} facts={[]} label="reply" placement="gutter" open /></TranscriptContext></StoreContext>))
+    const button = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent === label)!
+    await act(async () => button.click())
+    expect(writeText).toHaveBeenCalledWith(expected)
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original)
+    else Reflect.deleteProperty(navigator, "clipboard")
+  }
 })
 
 test.each(["raw", "content", "structured"])("Copy output prefers %s in the available output chain", async (source) => {
@@ -313,7 +336,7 @@ test("a shell in a side thread opens no output", async () => {
 test("a child's own session id does not enable main-chat actions", async () => {
   const [store] = await opened(listing(FEATURES))
   await mount(store, REPLY, { childConversation: true })
-  expect(menuItems()).toEqual(["Copy", "Review passages"])
+  expect(menuItems()).toEqual(["Copy response", "Review passages"])
 })
 
 test("a side thread's prompt copies, reviews and cites, but never edits, forks or reverts", async () => {

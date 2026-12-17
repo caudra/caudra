@@ -1,10 +1,11 @@
 import { Children, isValidElement, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode, type SyntheticEvent } from "react"
 import { cn } from "cn"
+import { HOVER_DELAY_MS, useHover } from "#web/hooks/use-hover"
 
 import "#web/components/badge-stack.css"
 
 /** How long, in milliseconds, the mouse rests on a stack before it fans out, so sweeping across rows fans out none. */
-export const OPEN_DELAY = 150
+export const OPEN_DELAY = HOVER_DELAY_MS
 /** How many layers peek out behind a stack's front badge at most. */
 export const MAX_LAYERS = 2
 const NAME_SEPARATOR = ", "
@@ -60,13 +61,11 @@ function fit(fan: HTMLElement) {
  * until Escape, a click elsewhere or focus leaving folds them again. */
 export function BadgeStack({ label, front, back, more, shape, onContextMenu, className, children }: BadgeStackProps) {
   const [pinned, setPinned] = useState(false)
-  const [hovered, setHovered] = useState(false)
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const { hovered, cancel, events } = useHover()
   const stack = useRef<HTMLSpanElement>(null)
   const fan = useRef<HTMLSpanElement>(null)
   const open = pinned || hovered
-  const close = () => { clearTimeout(timer.current); setPinned(false); setHovered(false) }
-  useEffect(() => () => clearTimeout(timer.current), [])
+  const close = () => { cancel(); setPinned(false) }
   useLayoutEffect(() => { if (open) fit(fan.current!) }, [open])
   useEffect(() => {
     if (!open) return
@@ -80,8 +79,7 @@ export function BadgeStack({ label, front, back, more, shape, onContextMenu, cla
   return <span ref={stack} className={cn("badge-stack", className)} data-open={open} data-shape={shape} style={{ "--layers": layers.length } as CSSProperties}
     onClick={stop} onDoubleClick={stop} onAuxClick={stop} onContextMenu={onContextMenu}
     onKeyDown={event => { if (event.key === "Enter" || event.key === " ") event.stopPropagation() }}
-    onPointerEnter={event => { if (event.pointerType === "mouse") timer.current = setTimeout(() => setHovered(true), OPEN_DELAY) }}
-    onPointerLeave={() => { clearTimeout(timer.current); setHovered(false) }}
+    {...events}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPinned(false) }}>
     <button type="button" className="badge-stack-pile" aria-expanded={open} aria-label={label} onClick={() => { if (pinned) close(); else setPinned(true) }}>
       <span className="badge-stack-card">

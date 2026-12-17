@@ -110,9 +110,19 @@ Click an expanded badge for its menu. Right-click a lone badge or stack for all 
 
 ### Graph tab
 
-Choose `Open Graph` in the graph header or `More Actions` for a [center tab](/docs/serve/web-ui/#center-tabs). `Show in Graph` in a commit menu opens it at that commit.
+The graph tab shows a worktree's graph in a [center tab](/docs/serve/web-ui/#center-tabs). Each worktree has one graph tab, so opening the graph again brings that tab to the front.
 
-The toolbar offers the panel's filter and `Sync` menu, `Go to Current History Item`, and `Toggle Details`. Drag column edges to resize or right-click the header to show or hide columns. The browser remembers both. Narrow tabs keep the graph and at least 240 pixels for the message, dropping author, date, and hash as needed.
+| To open it | Use |
+| --- | --- |
+| From the panel | `Open Graph` in the graph header or `More Actions` |
+| At a commit | `Show in Graph` in a commit menu |
+| From the sidebar | `Graph` under the projects, as [Layout](/docs/serve/web-ui/#layout) describes. For a project with several checkouts, or `All projects`, it asks which checkout first |
+
+The toolbar offers the panel's filter and `Sync` menu, `Toggle Details`, and the current branch, which selects the commit `HEAD` points at (`Go to Current History Item`). A wide tab also says when the repository last fetched.
+
+The list keeps its place while you read. Scrolled away from the newest commit, it holds its rows still when commits arrive or you switch tabs and come back, and `Jump to latest` counts the new commits, such as `Jump to latest · 2 new`. Select it to go back to the newest commit. At the newest commit, the list shows new commits as they arrive.
+
+Drag column edges to resize or right-click the header to show or hide columns. The browser remembers both. Narrow tabs keep the graph and at least 240 pixels for the message, dropping author, date, and hash as needed.
 
 | Key or gesture | Action |
 | --- | --- |
@@ -127,7 +137,7 @@ The toolbar offers the panel's filter and `Sync` menu, `Go to Current History It
 
 ### Graph details
 
-Select a commit in the graph tab to show details beside the list or below it on small screens. Drag the divider to resize. This browser remembers the size.
+Select a commit in the graph tab to show details beside the list, or below it in a narrow tab. Drag the divider to resize. This browser remembers the size.
 
 - The header identifies the commit, author, age, short hash, and refs. `Commit actions` opens the host page, copies the ID, or selects a parent.
 - Scroll through the linked message, `Details`, and changed files with file counts in view. Select a parent to visit it. Missing parents show plain hashes marked `(not in this shallow clone)`.

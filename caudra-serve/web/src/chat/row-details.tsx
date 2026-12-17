@@ -3,6 +3,7 @@ import { useId, useRef, useState, type KeyboardEvent, type MouseEvent, type Reac
 
 import { EDGE_PX, FactList } from "#web/chat/count-details"
 import type { RowFacts } from "@/chat/count-facts"
+import { DETAIL_LABELS } from "@/chat/tools/model"
 import { detailsLabel, DETAILS_TITLE } from "@/chat/row-actions"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
@@ -90,7 +91,9 @@ export function RowDetails({
 }) {
   const title = useId()
   const description = useId()
-  if (!children && !saysAnything({ facts, notes })) return null
+  const shown = facts.filter(fact => fact.label !== DETAIL_LABELS.call)
+  const described = saysAnything({ facts: shown, notes })
+  if (!children && !described) return null
   return (
     <DropdownMenu open={open} onOpenChange={onOpenChange} modal={false}>
       <DropdownMenuTrigger asChild>
@@ -106,19 +109,20 @@ export function RowDetails({
         className="row-menu w-72 text-xs"
         data-testid="row-details-panel"
         aria-labelledby={title}
-        aria-describedby={saysAnything({ facts, notes }) ? description : undefined}
+        aria-describedby={described ? description : undefined}
         onCloseAutoFocus={(event) => { if (!restoreFocus) event.preventDefault() }}
       >
-        <DropdownMenuLabel id={title}>{DETAILS_TITLE}</DropdownMenuLabel>
-        <div id={description} className="space-y-2 px-2 py-1.5">
-          {facts.length > 0 && <FactList facts={facts} />}
+        <DropdownMenuLabel id={title} className="sr-only">{DETAILS_TITLE}</DropdownMenuLabel>
+        {described && <div id={description} className="space-y-2 px-2 py-1.5">
+          {shown.length > 0 && <FactList facts={shown} />}
           {notes.map((note) => (
             <p key={note} className="text-muted-foreground">
               {note}
             </p>
           ))}
-        </div>
-        {children && <><DropdownMenuSeparator />{children}</>}
+        </div>}
+        {described && children && <DropdownMenuSeparator />}
+        {children}
       </DropdownMenuContent>
     </DropdownMenu>
   )

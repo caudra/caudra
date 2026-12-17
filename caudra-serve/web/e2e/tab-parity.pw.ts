@@ -30,7 +30,7 @@ import {
 import { trayRows } from "./queue"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
-import { asideText, DEFERRED_QUESTION, EDIT_NOTE, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../client/src/chat/ask-words"
+import { asideText, DEFERRED_QUESTION, EDIT_NOTE, MORE_ASK_ACTIONS, NEXT, PUT_ASIDE, SHOW_ASIDE } from "../client/src/chat/ask-words"
 import { ACTION_LABELS, ROW_MENU_LABEL } from "../client/src/composer/lanes"
 
 const exec = promisify(execFile)
@@ -332,7 +332,8 @@ test("Later puts a TUI tab's question off, keeping its pick, and Next and Put as
     const aside = page.getByTestId("asks-aside")
     await expect(seat.getByText(ASK_REGION.question, { exact: true })).toBeVisible()
     await seat.getByRole("radio").nth(1).check()
-    await seat.getByTestId("ask-later").click()
+    await shown.getByRole("button", { name: MORE_ASK_ACTIONS, exact: true }).click()
+    await page.getByRole("menu").getByTestId("ask-later").click()
     await expect(page.getByText(ASK_LATER_REPLY, { exact: true })).toBeVisible()
     await expect(shown.getByText(ASK_RELEASE.question, { exact: true })).toBeVisible()
     await expect(seat.getByText(DEFERRED_QUESTION, { exact: true })).toBeVisible()

@@ -101,6 +101,7 @@ const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const UNREADABLE_FILE = "Could not read the file."
+const STOP_LABEL = "Stop"
 
 /** The files that read as attachments, each failure told in a toast. */
 async function readAttachments(files: File[], pdf: boolean): Promise<Attachment[]> {
@@ -445,6 +446,99 @@ export const Composer = memo(function Composer({
         }}
       >
         <div className="composer-editor">
+          <input
+            ref={upload}
+            type="file"
+            accept={IMAGE_TYPES.join(",")}
+            multiple
+            className="hidden"
+            aria-label={ATTACH_IMAGES}
+            onChange={(event) => {
+              void readFiles([...(event.target.files ?? [])])
+              event.target.value = ""
+            }}
+          />
+          <input
+            ref={uploadPdf}
+            type="file"
+            accept="application/pdf"
+            multiple
+            hidden
+            disabled={!pdf}
+            onChange={(event) => {
+              void readFiles([...(event.target.files ?? [])])
+              event.target.value = ""
+            }}
+          />
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                ref={attachTrigger}
+                type="button"
+                variant="ghost"
+                className="composer-attach size-8 shrink-0 text-muted-foreground pointer-coarse:size-11"
+                disabled={locked !== null}
+                aria-label={ATTACH_LABEL}
+                title={ATTACH_LABEL}
+              >
+                <PaperclipIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              side="top"
+              align="start"
+              className="max-w-72"
+              onCloseAutoFocus={(event) => {
+                const picked = attachPick.current
+                attachPick.current = null
+                if (picked === "files") returnFocus(event)
+                else if (picked === "mcp") event.preventDefault()
+              }}
+            >
+              <DropdownMenuItem
+                onSelect={() => {
+                  attachPick.current = "files"
+                  upload.current?.click()
+                }}
+              >
+                <ImageIcon />
+                {ATTACH_ITEMS.images}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={!pdf}
+                onSelect={() => {
+                  attachPick.current = "files"
+                  uploadPdf.current?.click()
+                }}
+              >
+                <FileTextIcon />
+                {pdf ? ATTACH_ITEMS.pdf : (
+                  <span className="flex flex-col">
+                    {ATTACH_ITEMS.pdf}
+                    <span className="text-xs text-muted-foreground">{NEWER_SERVER}</span>
+                  </span>
+                )}
+              </DropdownMenuItem>
+              {mcp && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    attachPick.current = "mcp"
+                    setMcpOpen(true)
+                  }}
+                >
+                  <PlugIcon />
+                  {ATTACH_ITEMS.mcp}
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <McpPicker
+            open={mcpOpen}
+            onOpenChange={setMcpOpen}
+            listing={resources}
+            pick={(target) => void attachResource(target)}
+            onCloseAutoFocus={returnFocus}
+          />
           <div className="composer-field">
             <Highlights ref={backdrop} text={draft.text} tokens={tokens} caret={chips.caret} />
             <Textarea
@@ -504,7 +598,8 @@ export const Composer = memo(function Composer({
                 disabled={!ready}
                 data-testid="stop"
                 data-keeps-keyboard
-                aria-label="Stop"
+                aria-label={STOP_LABEL}
+                title={STOP_LABEL}
               >
                 <SquareIcon className="size-3 fill-current" />
               </Button>
@@ -536,101 +631,7 @@ export const Composer = memo(function Composer({
         </div>
         {dropParts}
         <div className="composer-bar">
-          <div className="composer-settings">
-            <input
-              ref={upload}
-              type="file"
-              accept={IMAGE_TYPES.join(",")}
-              multiple
-              className="hidden"
-              aria-label={ATTACH_IMAGES}
-              onChange={(event) => {
-                void readFiles([...(event.target.files ?? [])])
-                event.target.value = ""
-              }}
-            />
-            <input
-              ref={uploadPdf}
-              type="file"
-              accept="application/pdf"
-              multiple
-              hidden
-              disabled={!pdf}
-              onChange={(event) => {
-                void readFiles([...(event.target.files ?? [])])
-                event.target.value = ""
-              }}
-            />
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  ref={attachTrigger}
-                  type="button"
-                  variant="ghost"
-                  className="size-7 shrink-0 pointer-coarse:size-11"
-                  disabled={locked !== null}
-                  aria-label={ATTACH_LABEL}
-                  title={ATTACH_LABEL}
-                >
-                  <PaperclipIcon />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                side="top"
-                className="max-w-72"
-                onCloseAutoFocus={(event) => {
-                  const picked = attachPick.current
-                  attachPick.current = null
-                  if (picked === "files") returnFocus(event)
-                  else if (picked === "mcp") event.preventDefault()
-                }}
-              >
-                <DropdownMenuItem
-                  onSelect={() => {
-                    attachPick.current = "files"
-                    upload.current?.click()
-                  }}
-                >
-                  <ImageIcon />
-                  {ATTACH_ITEMS.images}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  disabled={!pdf}
-                  onSelect={() => {
-                    attachPick.current = "files"
-                    uploadPdf.current?.click()
-                  }}
-                >
-                  <FileTextIcon />
-                  {pdf ? ATTACH_ITEMS.pdf : (
-                    <span className="flex flex-col">
-                      {ATTACH_ITEMS.pdf}
-                      <span className="text-xs text-muted-foreground">{NEWER_SERVER}</span>
-                    </span>
-                  )}
-                </DropdownMenuItem>
-                {mcp && (
-                  <DropdownMenuItem
-                    onSelect={() => {
-                      attachPick.current = "mcp"
-                      setMcpOpen(true)
-                    }}
-                  >
-                    <PlugIcon />
-                    {ATTACH_ITEMS.mcp}
-                  </DropdownMenuItem>
-                )}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            <McpPicker
-              open={mcpOpen}
-              onOpenChange={setMcpOpen}
-              listing={resources}
-              pick={(target) => void attachResource(target)}
-              onCloseAutoFocus={returnFocus}
-            />
-            <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
-          </div>
+          <Pickers sessionId={session.id} options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {statusRef && <div ref={statusRef} className="composer-status" />}
         </div>
         {pending && (

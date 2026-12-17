@@ -18,7 +18,7 @@ function PatchText({ patch }: { patch: string }) {
   const { shown, hidden, uncounted } = clipText(patch, pages)
   const scroller = useStickToEnd<HTMLPreElement>(shown, useContext(LiveOutput))
   return (
-    <div className="flex flex-col">
+    <>
       <pre {...scroller} className="tool-text tool-patch">
         {shown.split("\n").map((line, index) => (
           <div key={index} data-kind={LINE_KINDS[line[0]]}>
@@ -27,7 +27,7 @@ function PatchText({ patch }: { patch: string }) {
         ))}
       </pre>
       <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />
-    </div>
+    </>
   )
 }
 
@@ -36,7 +36,7 @@ function PatchText({ patch }: { patch: string }) {
  * proposed patch stays until the server's view of the applied change arrives,
  * so the card never empties or flashes in between. A change that did not land
  * stays proposed and says so. */
-function FileChange({ edit }: { edit: FileEdit }) {
+function FileChange({ edit, multiple }: { edit: FileEdit; multiple: boolean }) {
   const { editDiff } = useContext(ServicesContext)
   const live = useContext(LiveOutput)
   const notApplied = useContext(NotApplied)
@@ -49,7 +49,7 @@ function FileChange({ edit }: { edit: FileEdit }) {
   const landed = !live && !notApplied
   const view = useEditView(editDiff, oversized || !landed ? null : patch === undefined ? { path, before, after } : { patch })
   return (
-    <section className="tool-change" data-state={landed ? "applied" : "proposed"}>
+    <div className="tool-change" data-state={landed ? "applied" : "proposed"} {...(multiple && { role: "group", "aria-label": named })}>
       <p className="tool-change-roster">
         <FileLink path={named} />
         {edit.additions !== undefined && <span className="text-emerald-700 dark:text-emerald-300">+{edit.additions}</span>}
@@ -57,24 +57,22 @@ function FileChange({ edit }: { edit: FileEdit }) {
         {edit.truncated && <span>Partial patch</span>}
         {!landed && <span className="tool-change-state">{notApplied ? NOT_APPLIED : PROPOSED}</span>}
       </p>
-      <div className="tool-change-body">
-        {view ? (
-          <ChangeDiff path={path} view={view} />
-        ) : view === undefined ? (
-          proposed === null ? (
-            <DiffPending compact />
-          ) : (
-            <PatchText patch={proposed} />
-          )
-        ) : patch !== undefined ? (
-          <PatchText patch={patch} />
-        ) : oversized ? (
-          <Text text={after} />
+      {view ? (
+        <ChangeDiff path={path} view={view} />
+      ) : view === undefined ? (
+        proposed === null ? (
+          <DiffPending compact />
         ) : (
-          <ChangeDiff path={path} view={{ before, after }} />
-        )}
-      </div>
-    </section>
+          <PatchText patch={proposed} />
+        )
+      ) : patch !== undefined ? (
+        <PatchText patch={patch} />
+      ) : oversized ? (
+        <Text text={after} />
+      ) : (
+        <ChangeDiff path={path} view={{ before, after }} />
+      )}
+    </div>
   )
 }
 
@@ -97,7 +95,7 @@ export function EditBody({ value }: BodyProps<Edit>) {
           ))}
         </>
       )}
-      <Entries entries={files}>{(file, index) => <FileChange key={index} edit={file} />}</Entries>
+      <Entries entries={files}>{(file, index) => <FileChange key={index} edit={file} multiple={files.length > 1} />}</Entries>
     </NotApplied>
   )
 }

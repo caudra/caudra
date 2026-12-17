@@ -52,7 +52,7 @@ Right after you turn Connect off, enabling it again can fail with `caudra connec
 
 ### Connect in the web UI
 
-The `caudra connect` [server page](/docs/serve/web-ui/#server-pages) beside `Devices` shows the address and setup progress.
+Open `Settings` > `Manage` > `caudra connect` to see the address and setup progress on the [server page](/docs/serve/web-ui/#server-pages).
 
 - The badge reads `Off`, `Registering`, `Connecting`, `Waiting for address`, `Waiting for certificate`, `Online`, `Error`, or `Suspended`.
 - During setup, icons mark `Register with the relay`, `Open the tunnel`, `Get a public address`, `Get an HTTPS certificate`, and `Reachable from anywhere`.

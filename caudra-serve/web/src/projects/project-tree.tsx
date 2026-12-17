@@ -12,7 +12,7 @@ import {
   XIcon,
 } from "lucide-react"
 import { cn } from "cn"
-import { Fragment, useContext, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
+import { createContext, Fragment, useContext, useLayoutEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react"
 import { useShallow } from "zustand/react/shallow"
 
 import { UNTITLED } from "@/sessions/send-to"
@@ -43,6 +43,7 @@ import { copy } from "#web/lib/clipboard"
 import { HOLD_FOR_MENU } from "#web/lib/long-press"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { REACH_TEXT } from "#web/nodes/machine"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { baseName, parentPath } from "@/lib/paths"
 import { NO_PROJECTS, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Blocker, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import { JumpLink, useFollowLayout, type Jump } from "#web/projects/jump"
@@ -55,6 +56,7 @@ import { ActivityMark } from "#web/sessions/activity-mark"
 import { Note } from "#web/sessions/session-list"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
+import { maxStickyRows } from "#web/workbench/sticky-rows"
 import {
   ADDING,
   machineOf,
@@ -70,6 +72,7 @@ import {
 } from "@/store"
 
 export const PROJECTS_LABEL = "Projects"
+export const ScopePickedContext = createContext<() => void>(() => undefined)
 export const ALL_PROJECTS = "All projects"
 export { ADD_PROJECT }
 export const NEW_WORKTREE = "New worktree"
@@ -105,12 +108,15 @@ function usePicked(row: SessionGroup): boolean {
 
 export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
+  const picked = useContext(ScopePickedContext)
   const follow = useFollowLayout()
   return (group) => {
     const state = store.getState()
-    if (scopeKey(state.group) === scopeKey(group)) return
-    state.pickProject(group)
-    follow()
+    if (scopeKey(state.group) !== scopeKey(group)) {
+      state.pickProject(group)
+      follow()
+    }
+    picked()
   }
 }
 
@@ -144,12 +150,14 @@ function RowButton({
 
 /** A row, its buttons, and a ⋯ menu of its `actions`, which a right click or a held finger also opens after `newChat`. */
 function RowMenus({
+  pin,
   label,
   testId,
   newChat,
   actions,
   children,
 }: {
+  pin: number | null
   label: string
   testId: string
   newChat: RowAction
@@ -159,7 +167,7 @@ function RowMenus({
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
-        <div className={cn("group/row flex items-center", HOLD_FOR_MENU)}>
+        <div className={cn("group/row flex items-center", HOLD_FOR_MENU, pin !== null && "project-pin")} style={pin === null ? undefined : { top: `var(--project-pin-${pin}, auto)` }}>
           {children}
           <div className={cn("flex shrink-0", ON_ROW, MENU_OPEN)}>
             <RowMenu label={label} actions={actions} testId={testId} />
@@ -326,7 +334,12 @@ function FoldButton({ name, folded, fold, project }: { name: string; folded: boo
       aria-label={label}
       title={label}
       data-testid={project ? "fold-project" : "fold-worktrees"}
-      onClick={() => fold(!folded)}
+      onClick={event => {
+        const row = event.currentTarget.closest(".project-pin")
+        const nav = row?.closest<HTMLElement>(".project-nav")
+        if (row && nav) nav.scrollTop += row.parentElement!.getBoundingClientRect().top - row.getBoundingClientRect().top
+        fold(!folded)
+      }}
     >
       <ChevronRightIcon className={cn("size-4 motion-safe:transition-transform", !folded && "rotate-90")} />
     </Button>
@@ -356,6 +369,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   return (
     <SidebarMenuSubItem data-testid="worktree" data-worktree-id={worktree.id}>
       <RowMenus
+        pin={children.length > 0 && !folded ? node.depth + 2 : null}
         label={`${ACTIONS_FOR} ${name}`}
         testId="worktree-actions"
         newChat={{ label: NEW_CHAT, icon: MessageSquarePlusIcon, disabled: !reachable, onSelect: newChat }}
@@ -377,7 +391,7 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
       {removing && reachable && <RemoveWorktreeDialog worktree={worktree} close={() => setRemoving(false)} />}
       <Refusal row={refusalRow(worktree.id, nodeOf(worktree))} at={{ node: nodeOf(worktree), root: worktree.root, worktree: worktreeRefOf(worktree) }} />
       {children.length > 0 && !folded && (
-        <SidebarMenuSub data-testid="worktrees-under" className={cn("mr-0 ml-2 gap-0 pr-0 pl-1", node.depth + 1 >= MAX_INDENT_DEPTH && "ml-0 translate-x-0 border-l-0 pl-0")}>
+        <SidebarMenuSub data-project-level={node.depth + 3} data-testid="worktrees-under" className={cn("mr-0 ml-2 gap-0 pr-0 pl-1", node.depth + 1 >= MAX_INDENT_DEPTH && "ml-0 translate-x-0 border-l-0 pl-0")}>
           {children.map((child) => (
             <WorktreeRow key={child.worktree.id} node={child} reachable={reachable} />
           ))}
@@ -405,6 +419,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
   const destinations = usePublishDestinations(publishable)
   const activity = useProjectActivity(project)
   const forming = creating && reachable
+  const expanded = !folded && (main !== undefined || linked.length > 0 || forming)
   const newChat = () => void chatIn(projectGroup(project))
   const startCreating = () => {
     fold(false)
@@ -427,6 +442,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
   return (
     <SidebarMenuItem data-testid="project-item">
       <RowMenus
+        pin={expanded ? 1 : null}
         label={`${ACTIONS_FOR} ${project.name}`}
         testId="project-actions"
         newChat={{ label: NEW_CHAT, icon: MessageSquarePlusIcon, disabled: !reachable, onSelect: newChat }}
@@ -454,8 +470,8 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
         </RowButton>
       </RowMenus>
       {removing && reachable && <RemoveProjectDialog project={project} close={() => setRemoving(false)} />}
-      {!folded && (main || linked.length > 0 || forming) && (
-        <SidebarMenuSub data-testid="worktrees" className="mr-0 ml-3 gap-0 pr-0 pl-1">
+      {expanded && (
+        <SidebarMenuSub data-project-level={2} data-testid="worktrees" className="mr-0 ml-3 gap-0 pr-0 pl-1">
           {main && <MainCheckout tree={main} />}
           {linked.map((node) => (
             <WorktreeRow key={node.worktree.id} node={node} reachable={reachable} />
@@ -522,16 +538,25 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const [cloning, setCloning] = useState<string | null>(null)
   const own = node === SELF_NODE
   const addingRow = refusalRow(ADDING, node)
+  const allProjects = own && all && (
+    <SidebarMenuButton isActive={allPicked} aria-current={allPicked || undefined} onClick={() => pick(null)} data-testid="all-projects" className="pointer-coarse:h-10">
+      <span>{ALL_PROJECTS}</span>
+    </SidebarMenuButton>
+  )
   return (
     <SidebarGroup data-testid="machine-projects" data-node={node}>
-      <SidebarGroupLabel>{heading}</SidebarGroupLabel>
-      {reachable && (
-        <SidebarGroupAction title={ADD_PROJECT} onClick={() => setAdding(true)} data-testid="add-project">
-          <PlusIcon />
-          <span className="sr-only">{own ? ADD_PROJECT : `${ADD_PROJECT} on ${heading}`}</span>
-        </SidebarGroupAction>
-      )}
-      <SidebarGroupContent>
+      <div className="project-pin flex items-center gap-1" style={{ top: "var(--project-pin-0, auto)" }}>
+        {alone && all ? <div className="min-w-0 flex-1">{allProjects}</div> : (
+          <SidebarGroupLabel className="min-w-0 flex-1 gap-1.5">{!alone && <MachineMark node={node} />}<span className="truncate">{heading}</span></SidebarGroupLabel>
+        )}
+        {reachable && (
+          <SidebarGroupAction className="static shrink-0" title={ADD_PROJECT} onClick={() => setAdding(true)} data-testid="add-project">
+            <PlusIcon />
+            <span className="sr-only">{own ? ADD_PROJECT : `${ADD_PROJECT} on ${heading}`}</span>
+          </SidebarGroupAction>
+        )}
+      </div>
+      <SidebarGroupContent data-project-level={1}>
         {adding && reachable && (
           <AddProjectPicker
             node={node}
@@ -550,11 +575,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         {cloning !== null && <CloneForm node={node} parent={cloning} close={() => setCloning(null)} />}
         <CloningProjects node={node} />
         <Refusal row={addingRow} />
-        {own && all && (
-          <SidebarMenuButton isActive={allPicked} aria-current={allPicked || undefined} onClick={() => pick(null)} data-testid="all-projects" className="pointer-coarse:h-10">
-            <span>{ALL_PROJECTS}</span>
-          </SidebarMenuButton>
-        )}
+        {!alone && allProjects}
         {projectsError !== null ? (
           <Note text={projectsError} testId="projects-error" />
         ) : projects === null ? (
@@ -581,18 +602,65 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   )
 }
 
+function useProjectPins() {
+  const tree = useRef<HTMLDivElement>(null)
+  const group = useApp(state => state.group)
+  const listed = useApp(state => projectsOf(state, nodeOf(state.group)) !== null)
+  useLayoutEffect(() => {
+    const root = tree.current!
+    const nav = root.closest<HTMLElement>(".project-nav")
+    if (!nav) return
+    const header = root.querySelector<HTMLElement>(".project-pin")!
+    let pins = 0
+    let height = 0
+    const reveal = (target: Element) => {
+      const level = Number(target.closest<HTMLElement>("[data-project-level]")?.dataset.projectLevel ?? 0)
+      const top = nav.getBoundingClientRect().top + Math.min(level, pins) * height
+      const delta = target.getBoundingClientRect().top - top
+      if (delta < 0) nav.scrollTop += delta
+    }
+    const measure = () => {
+      const showing = height === 0
+      height = header.getBoundingClientRect().height
+      const count = height ? maxStickyRows(nav.clientHeight, height) : 0
+      for (let i = count; i < pins; i++) root.style.removeProperty(`--project-pin-${i}`)
+      for (let i = 0; i < count; i++) root.style.setProperty(`--project-pin-${i}`, `${i * height}px`)
+      pins = count
+      if (showing && height) {
+        const current = root.querySelector('[aria-current="true"], [aria-current="location"]')
+        if (current) reveal(current)
+      }
+    }
+    const focus = (event: FocusEvent) => {
+      if (event.target instanceof Element && event.target.matches(":focus-visible")) reveal(event.target)
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(nav)
+    observer.observe(header)
+    root.addEventListener("focusin", focus)
+    return () => {
+      observer.disconnect()
+      root.removeEventListener("focusin", focus)
+      for (let i = 0; i < pins; i++) root.style.removeProperty(`--project-pin-${i}`)
+    }
+  }, [group, listed])
+  return tree
+}
+
 /** Every machine's projects, the server's own first, then each paired
  * machine's. Picking a row lists every session it groups, in its
  * directory or any below it. `all` offers the row that lists every
  * project. */
 export function ProjectTree({ all = true }: { all?: boolean }) {
   const machines = useApp(useShallow((state) => remoteMachines(state).map((node) => node.id)))
+  const tree = useProjectPins()
   return (
-    <>
+    <div ref={tree}>
       <MachineProjects node={SELF_NODE} alone={machines.length === 0} all={all} />
       {machines.map((node) => (
         <MachineProjects key={node} node={node} alone={false} all={all} />
       ))}
-    </>
+    </div>
   )
 }

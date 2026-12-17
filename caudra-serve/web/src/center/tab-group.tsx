@@ -31,6 +31,7 @@ import { PanelToggle } from "#web/center/panel-toggle"
 import { placeTab } from "#web/center/place-tab"
 import { HOME_LABEL, NEW_CHAT, TabActionItems, usePreview } from "#web/center/tab-menu"
 import { useMachineNotes, useNewTabItems, type NewTabItem } from "#web/center/new-tab-items"
+import { MachineMark } from "#web/nodes/machine-mark"
 import { draggedItem, dropZone, endDrag, insertionIndex, startTabDrag, useDragged, type DropZone } from "#web/center/dnd"
 import {
   activeTab,
@@ -398,6 +399,7 @@ function OpenInMenu({ item }: { item: NewTabItem }) {
               return (
                 <DropdownMenuItem key={place.key} disabled={refusal != null} onSelect={place.open} data-testid="open-in">
                   <span className="min-w-0 flex-1 truncate">{place.label}</span>
+                  {names[place.node] && <MachineMark node={place.node} />}
                   {note && <span className="max-w-1/2 truncate text-xs text-muted-foreground">{note}</span>}
                 </DropdownMenuItem>
               )
@@ -493,9 +495,10 @@ function TabButton({ id, group, shown, distinguish, insertBefore = false, layout
   const unpin = useApp((state) => state.unpinCenterTab)
   const close = useCloseTabs()
   const [coarse] = useState(() => matchMedia(COARSE_POINTER).matches)
+  const dragging = useDragged() !== null
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild>
+      <ContextMenuTrigger asChild disabled={dragging} onContextMenu={dragging ? (event) => event.preventDefault() : undefined}>
         <div
           data-tab-id={id}
           className={cn(

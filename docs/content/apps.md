@@ -116,7 +116,7 @@ Publishing compiles each file and refuses a UI that imports anything else.
 
 ### Open an app UI
 
-Open a UI from the `Apps` list in the sidebar, which lists the apps that have one, or from the [Apps page](/docs/apps/page/). The agent opens it with `apps.open(name)`:
+Open an app from `Apps` on [Home](/docs/serve/web-ui/#home) or the [Apps page](/docs/apps/page/). The `Apps` button beside `Settings` in the sidebar lists apps with a UI. The agent opens a UI with `apps.open(name)`:
 
 - `apps.open` opens a tab in every web page connected to the session. It brings the tab to the front only in a page that shows that session.
 - A second `apps.open` of the same app within 5 seconds opens nothing.

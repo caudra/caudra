@@ -22,6 +22,7 @@ import { placeOf } from "#web/chat/tools/bodies/registry"
 import { callFile, copyValue, shownCommand, toolOutputText } from "@/chat/tools/model"
 import { ServicesContext, TranscriptContext, useItem } from "@/chat/transcript"
 import { lastPrompt } from "@/chat/turns"
+import { COPY_RESPONSE, turnReply } from "@/chat/turn/facts"
 import type { ToolItem } from "@/chat/types"
 import type { Context } from "@/composer/draft"
 import { canFork as forkable, COPY_LABELS, forkPoint, idle, NESTED_NOTE, OPEN_FULL_OUTPUT, OPEN_SUBAGENT, PROMPT_ACTION_LABELS, promptLabel, rowActions, rowAnchor, rowTime, type RowItem } from "@/chat/row-actions"
@@ -47,6 +48,14 @@ export function CopyMenuItem({ text, kind = "copy", noun }: { text: string; kind
 }
 
 function CopyItems({ item }: { item: RowItem }) {
+  const source = useContext(TranscriptContext)
+  if (item.type === "message" && item.role === "agent") {
+    const response = () => turnReply(source.get(), item.key) || item.text
+    return <>
+      <DropdownMenuItem onSelect={() => void copy(response(), COPY_NOUNS.agent, true)}><CopyIcon />{COPY_RESPONSE}</DropdownMenuItem>
+      {response() !== item.text && <DropdownMenuItem onSelect={() => void copy(item.text, "Message", true)}><CopyIcon />Copy this message</DropdownMenuItem>}
+    </>
+  }
   if (item.type === "message") return <CopyMenuItem text={item.text} noun={COPY_NOUNS[item.role]} />
   const { call } = item
   const command = call.toolName === "shell" ? shownCommand(call) : null
