@@ -5,7 +5,7 @@ description: "Send and read agent messages, and manage groups, tokens, agents, a
 
 ## caudra message
 
-Send and read [agent messages](/docs/messaging/programs/#messages-from-scripts) from scripts without starting an agent:
+`caudra message` sends and reads [agent messages](/docs/messaging/programs/#messages-from-scripts) from scripts without starting an agent.
 
 ```bash
 caudra message publish --topic ci.failures "Build 1042 failed"
@@ -15,9 +15,17 @@ caudra message send --to-session "$CAUDRA_SESSION_ID" "Release build finished"
 caudra message log --topic 'ci.*' --limit 50 --json
 ```
 
-Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this machine's mail. That is the `caudra serve` running on this machine, unless `[link] mail_hub` names a paired hub. Otherwise the command opens a link of its own to the paired hub that `mail_hub` names, or to the only paired hub. Without a hub, it fails with `Messaging needs a running hub`. With several paired hubs, no local server, and no `mail_hub`, it fails and names the key to set.
+| Command | Sends to |
+|---------|----------|
+| `publish --topic <TOPIC>` | The live sessions subscribed to one concrete topic |
+| `broadcast` | The live sessions that opted in to broadcasts |
+| `send --to <NAME>` | The live session that holds a [messaging name](/docs/messaging/#messaging-names), with or without its `@` |
+| `send --to-session <ID>` | One session by its id, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/programs/#notify-the-session-that-started-a-script) |
 
-`publish` sends to the live sessions subscribed to one concrete topic. `broadcast` sends to the live sessions that opted in to broadcasts. Both reach at most `max_fanout` sessions, and the receipt counts the rest as skipped. `send` sends to the live session that holds a [messaging name](/docs/messaging/#messaging-names), given to `--to` with or without its `@`. `--to-session <ID>` names the session by its id instead, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message then reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/programs/#notify-the-session-that-started-a-script). The text is the last argument. Without it, the command reads stdin, which must not be a terminal. The text must be UTF-8 within 32 KiB, and one trailing line ending on stdin is dropped.
+- `publish` and `broadcast` reach at most `max_fanout` sessions, and the receipt counts the rest as skipped.
+- The text is the last argument. Without it, the command reads stdin, which must not be a terminal.
+- The text must be UTF-8 within 32 KiB. One trailing line ending on stdin is dropped.
+- `caudra message` rejects `--ephemeral`.
 
 | Flag | Description |
 |------|-------------|
@@ -26,9 +34,40 @@ Every subcommand runs on the [hub](/docs/messaging/#the-hub) that holds this mac
 | `--quiet` | The message needs nothing from its readers. It goes to their message history and [starts no turn](/docs/messaging/#quiet-messages) |
 | `--json` | Print the receipt as one JSON object |
 
-Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). `publish` and `broadcast` exit 0 once the message is recorded, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 1 unless the recipient queued or held the message. Usage errors exit 2, an invalid `--key` among them. Other failures exit 1, such as a disabled experiment, no hub, an unknown name, a session that is not live and saved no name, a history that cannot record the message, or a `--key` already used for another message.
+Each send prints a receipt with one line per recipient and its [delivery status](/docs/messaging/#delivery-receipts-and-lifetime). A topic publication that feeds [consumer groups](/docs/messaging/topics/#consumer-groups) also lists the work item it queued for each group, which the `--json` receipt holds in `queued`.
 
-`log` prints recorded messages oldest first, the newest 20 by default:
+| Exit code | When |
+|-----------|------|
+| 0 | `publish` or `broadcast` recorded the message, even when no live session receives it. A recorded topic message remains available for catch-up. `send` exits 0 once the recipient queued or held the message |
+| 1 | `send` was not queued or held, or another failure: a disabled experiment, no hub, an unknown name, a session that is not live and saved no name, a history that cannot record the message, or a `--key` already used for another message |
+| 2 | A usage error, such as an invalid `--key` |
+
+### Which hub runs the command
+
+`caudra message` uses this machine's [mail hub](/docs/messaging/#the-hub) for `send`, `publish`, `broadcast`, `log`, `group`, and `work`.
+
+```mermaid
+flowchart TD
+  named{"[link] mail_hub set?"} -->|yes| match{"Matching hubs?"}
+  match -->|one| link[Connect to that hub]
+  match -->|none or several| error[Check mail_hub]
+  named -->|no| local{"Local server running and auto_local on?"}
+  local -->|yes| localhub[Use the local server]
+  local -->|no| paired{Paired hubs?}
+  paired -->|one| link
+  paired -->|none| nohub[No hub error]
+  paired -->|several| error
+```
+
+Under [`[link]`](/docs/configuration/#link), `mail_hub` selects a paired hub by id or unique label. Otherwise, `auto_local` lets a running local `caudra serve` take precedence over paired hubs. Without a local choice, the command connects to the only paired hub.
+
+- Without a hub, the command fails with ``Messaging needs a running hub. Start `caudra serve` on this machine, or pair this machine with one using `caudra link`.``
+- If several hubs qualify, set `mail_hub` to the id from `caudra link list`.
+- `tokens`, `subscriptions`, `pause`, and `resume` require the local server. `check` inspects this machine's setup.
+
+### Read the message log
+
+`caudra message log` prints recorded messages oldest first, the newest 20 by default.
 
 | Flag | Description |
 |------|-------------|
@@ -38,13 +77,12 @@ Each send prints a receipt with one line per recipient and its [delivery status]
 | `-n`, `--limit <COUNT>` | How many of the newest messages to print, from 1 to 1000 |
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/topics/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
-The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included. `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids. `caudra message` rejects `--ephemeral`.
-
-A topic publication that feeds [consumer groups](/docs/messaging/topics/#consumer-groups) also lists the work item it queued for each group. Its `--json` receipt holds them in `queued`.
+- The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included.
+- `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids.
 
 ### Consumer groups from the shell
 
-`caudra message group` creates and changes consumer groups, and `caudra message work` inspects and manages their work. Sessions join a group with `--group` or `/groups`, and nothing else creates one:
+`caudra message group` creates and changes consumer groups, and `caudra message work` inspects and manages their work. Sessions join a group with `--group` or `/groups`, and only `group create` makes one.
 
 ```bash
 caudra message group create build-fixes --topic ci.failures --topic 'ci.flaky.*' --concurrency 2
@@ -73,11 +111,13 @@ caudra message work retry bright-calm-river
 | `--backlog <N>` | Unfinished items the group holds before publications to it fail, at most 1000, which is also the default |
 | `--json` | One JSON object per group or work item, without session ids |
 
-A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed`, or `cancelled`. `work retry` warns on stderr when the item already ran, because its earlier attempts may have had effects. A refused change, such as deleting a group with unfinished work, exits 1 with the reason.
+- A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed`, or `cancelled`.
+- `work retry` warns on stderr when the item already ran, because its earlier attempts may have had effects.
+- A refused change, such as deleting a group with unfinished work, exits 1 with the reason.
 
 ### Ingress tokens from the shell
 
-`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine. On a machine without one, they fail and say to run the command on the hub's machine:
+`caudra message tokens` manages the ingress tokens that let a webhook post messages to the hub. Tokens live on the hub, so these commands need `caudra serve` running on this machine. On a machine without one, they fail and say to run the command on the hub's machine.
 
 ```bash
 caudra message tokens create --label home-assistant --to @house-agent --topic 'home.*'
@@ -107,11 +147,12 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | `--subscribe` | With `create`, make a token that only [streams the hub's events](/docs/messaging/programs/#stream-events-to-a-program) and can never send. It takes no `--to`, `--topic`, or `--signed` |
 | `--json` | Print each token as one JSON object. With `create`, the object holds the secret and any signing key |
 
-`create` prints the secret, and with `--signed` the signing key, only this once, and warns on stderr to store them. The hub keeps only a hash of the secret, so a lost secret means a new token. A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
+- `create` warns on stderr to save the secret and any signing key. If you lose the secret, create a new token.
+- A token's message reaches the recipient from `<LABEL> (webhook)`, with no reply target.
 
 ### Event subscriptions from the shell
 
-`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/programs/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine:
+`caudra message subscriptions` manages the subscriptions through which a subscribe token [streams the hub's events](/docs/messaging/programs/#stream-events-to-a-program). Like tokens, they live on the hub and need `caudra serve` running on this machine.
 
 ```bash
 caudra message subscriptions create mtk_01m74j70wseejvse8rx38arjz7 --kind held --kind undelivered
@@ -136,19 +177,21 @@ A refused command, such as a subscription for a token that can send, exits 1 wit
 
 ### Pause the hub
 
-`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents. It keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine.
+`caudra message pause` stops the hub of this machine's server from delivering queued mail and waking agents, and the hub keeps queueing what arrives. `caudra message resume` delivers what waited. Both need `caudra serve` running on this machine.
 
 ### Check the setup
 
-`caudra message check` checks what messaging needs on this machine and prints one line for each check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it. It exits 1 when any line is an error, else 0. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks:
+`caudra message check` checks what messaging needs on this machine and prints one line per check, starting with `ok`, `note`, `warning`, or `error`. A line that fails says how to fix it.
 
 ```bash
 caudra message check
 ```
 
+The command exits 1 when any line is an error, else 0. [Check your setup](/docs/messaging/#check-your-setup) lists what it checks.
+
 ## caudra agents
 
-`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name:
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name.
 
 ```bash
 caudra agents create --alias release --cwd /home/me/src/app --inbound hold
@@ -187,7 +230,7 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 
 ## caudra commissions
 
-`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/commissions/) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine:
+`caudra commissions` reads and acts on the hub's [commissions](/docs/messaging/commissions/) as you, never as an agent. Commissions live on the hub, so these commands need `caudra serve` running on this machine.
 
 ```bash
 caudra commissions list --awaiting-approval
@@ -198,11 +241,13 @@ caudra commissions guide com_01m74j70wseejvse8rx38arjz7 "Deploy to staging first
 
 | Command | Action |
 |---|---|
-| `list` | Show commissions, newest request first, the newest 20 by default. `--state`, `--awaiting-approval`, and `--agent` filter them, and `-n` prints up to 200 |
+| `list` | Show commissions, newest request first. Filter with `--state`, `--awaiting-approval`, or `--agent`. `-n`, `--limit <COUNT>` takes 1 to 200, default 20 |
 | `show <ID>` | Show one commission, the text of its request, and its latest notes |
 | `approve <ID>` | Approve a request that waits for your approval. The assignee still accepts it |
 | `reject <ID> --reason <TEXT>` | Reject a request that waits for your approval. Its requester reads why |
-| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/commissions/#guidance). With `--interrupt`, also stop the step it works on |
+| `guide <ID> <TEXT>` | Send the assignee of an accepted or running commission your [guidance](/docs/messaging/commissions/#guidance), at most 4 KiB. With `--interrupt`, also stop the step it works on |
 | `cancel <ID> --reason <TEXT>` | Cancel an unfinished commission, which stops the assignee's work on it. Its requester reads why |
 
-`approve`, `reject`, `guide`, and `cancel` act on the current revision, or on the one `--revision <N>` names, and fail when another change replaced it. `--json` prints each commission as one JSON object.
+- `--state` takes `requested`, `accepted`, `in-progress`, `completed`, `failed`, `declined`, or `cancelled`.
+- `approve`, `reject`, `guide`, and `cancel` act on the current revision, or on the one `--revision <N>` names, and fail when another change replaced it.
+- `--json` prints each commission as one JSON object.

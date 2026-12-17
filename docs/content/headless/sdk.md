@@ -19,7 +19,7 @@ Caudra then reads NDJSON from stdin and writes NDJSON to stdout, one JSON object
 - Inbound messages drive the agent. Outbound messages match the Claude Code SDK shape.
 - Sessions, tools, and tool-call permissions follow the same policy as the TUI and the ACP server.
 - Approve project MCP startup trust through `/mcp` in the TUI before a headless run.
-- The [CLI flag matrix](/docs/cli/#flags-by-run-path) lists the SDK-only flags, such as `--system-prompt`, `--max-turns`, `--session-id`, `--fork-session`, `--permission-mode`, and `--include-partial-messages`.
+- The [CLI flag matrix](/docs/cli/#flags-by-run-path) lists the SDK-only flags, such as `--system-prompt`, `--session-id`, `--fork-session`, `--permission-mode`, and `--include-partial-messages`.
 - A headless run reads the active [decision endpoint](/docs/providers/#decision-endpoints) when it starts and keeps it until it exits. A switch made in the TUI or with `caudra decisions use` applies to the next run.
 - Auto mode works without a decision endpoint, and then prompts for every line that needs screening. See [SDK permission modes](/docs/cli/#permission-modes-sdk).
 
