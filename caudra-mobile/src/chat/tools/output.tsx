@@ -7,13 +7,14 @@ import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { boxedHeader } from "@/chat/output-box"
 import { rowName } from "@/chat/tools/model"
 import { batchCalls, nestedHeader, nestedOpened, parsedOutput, PRINTED, RETURNED, SNIPPET_LANGUAGE, snippetCalls, snippetEnding, snippetSource, type NestedCall, type Runner } from "@/chat/tools/nested"
-import { kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
+import { isShellLanguage, kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
 import { mediaKey, outputMedia } from "@/media/model"
 import { CallDecisions, DecisionChips } from "~/chat/decisions"
 import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { RowActions } from "~/chat/row-sheet"
+import { CommandBlock } from "~/chat/tools/command"
 import { useFoldKey } from "~/chat/services"
 import { DecisionAnswerBody } from "~/chat/tools/decision-answer"
 import { Delegated } from "~/chat/tools/delegated"
@@ -114,7 +115,12 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
           <Fold line={<ToolLine parts={parts} icon={toolIcons[entry.icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <BodyFold value={scope}>
               <View className="ml-5 gap-1">
-                {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+                {call.source &&
+                  (isShellLanguage(call.source.language) ? (
+                    <CommandBlock command={call.source.code} drafting={call.execution === "drafting"} />
+                  ) : (
+                    <CodeBlock text={call.source.code} language={call.source.language} />
+                  ))}
                 {box.held ? (
                   <NestedOutputBox call={call} output={output} />
                 ) : (

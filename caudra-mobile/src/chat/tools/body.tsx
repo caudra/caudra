@@ -12,6 +12,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { useLiveTail } from "@/chat/transcript"
 import type { ToolItem } from "@/chat/types"
 import { CallDecisions } from "~/chat/decisions"
+import { CommandBlock } from "~/chat/tools/command"
 import { DeferredBody, type Loaded } from "~/chat/tools/deferred"
 import { ContentDiff } from "~/chat/tools/edit"
 import { BodyFold, LiveOutput, NotApplied, TextBlock } from "~/chat/tools/kit"
@@ -93,7 +94,12 @@ export function ToolBody({ item, box, qualifier }: { item: ToolItem; box: Output
   return (
     <BodyFold value={item.id}>
       <View className="ml-5 gap-1">
-        {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
+        {command !== null &&
+          (toolEntry(structured?.card?.family, toolName).drafts === "command" ? (
+            <CommandBlock command={command} drafting={call.execution === "drafting"} />
+          ) : (
+            <CodeBlock text={command} language={COMMAND_LANGUAGE} />
+          ))}
         {box.held ? (
           <CallOutputBox item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />
         ) : (

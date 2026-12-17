@@ -72,6 +72,8 @@ const MANY_FILES = 60
 const LINES_PER_FILE = 100
 const PRINTED = "Compiling caudra\n"
 const RAW_OUT = "test result: ok"
+const CHAINED_COMMAND = "cd web && bun install && bun run build"
+const LAID_OUT_COMMAND = "cd web &&\n  bun install &&\n  bun run build"
 const WARNING = "warning: unused import"
 const FILTERED = "1 passed"
 const UPDATE_TEXT = "the whole log so far"
@@ -307,6 +309,14 @@ test("a finished shell is a line that opens to its command and what the model re
   await fireEvent.press(screen.getByRole("button", { name: SHOW_RAW }))
   expect(screen.getByText(RAW_OUT)).toBeOnTheScreen()
   expect(within(screen.getByLabelText(STDERR)).getByText(WARNING)).toBeOnTheScreen()
+})
+
+test("a shell's command shows laid out for reading and copies as written", async () => {
+  await renderAfter([started("shell", CARD, { rawInput: { command: CHAINED_COMMAND } }), ended({ Shell: SHELL })])
+  await fireEvent.press(rowFold())
+  expect(screen.getByText(LAID_OUT_COMMAND, { normalizer: (text) => text })).toBeOnTheScreen()
+  await fireEvent.press(screen.getByRole("button", { name: COPY_CODE }))
+  expect(setStringAsync).toHaveBeenCalledWith(CHAINED_COMMAND)
 })
 
 test("a running shell opens on its own to one box of what it prints, never the text its updates carry, and keeps that box once it ends", async () => {
