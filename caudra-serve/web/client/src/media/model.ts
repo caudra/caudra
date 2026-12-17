@@ -197,6 +197,12 @@ export function isInline(item: MediaItem): item is InlineMedia {
   return item.kind === "svg" && !!item.render && item.render.display !== "artifact"
 }
 
+export function renderScreenshot(image: { text: string; media?: StoredMedia }): string | null {
+  if (image.media) return null
+  const size = /^Saved a (\d+)x(\d+) screenshot of the page to /.exec(image.text)
+  return size ? `${size[1]} × ${size[2]} px` : null
+}
+
 export function outputMedia(output: ToolOutput | DeferredOutput): MediaItem[] {
   return shownMedia(output, "").map(({ media }) => media)
 }
@@ -235,6 +241,7 @@ function ownMedia(output: ToolOutput): MediaItem[] {
     return item ? [item] : []
   }
   if ("SavedImage" in output) {
+    if (renderScreenshot(output.SavedImage)) return []
     const { media, path, text } = output.SavedImage
     return [
       {

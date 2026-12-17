@@ -12,7 +12,7 @@ import {
 
 import { usePanel } from "#web/router"
 import { FollowOutput } from "#web/chat/follow-output"
-import { useMediaTarget } from "./context"
+import { useMediaSession, useMediaTarget } from "./context"
 import { frameTicket, mediaError, mediaRequest, UNAVAILABLE } from "./client"
 import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
 import { previewLink, type HtmlMedia, type StoredSource } from "@/media/model"
@@ -42,6 +42,7 @@ export default function HtmlPreview({
 function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; panel: boolean; inlineActions?: ReactNode }) {
   const { setPanel, sessionId } = usePanel()
   const target = useMediaTarget(sessionId)
+  const session = useMediaSession()
   const node = item.source.node ?? target.node
   const frame = useRef<HTMLIFrameElement>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -84,7 +85,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
     manualHeight.current = false
     setHeight(FRAME_DEFAULT_HEIGHT)
     if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
-    void frameTicket(hash, controller.signal, mediaRequest, node)
+    void frameTicket(hash, controller.signal, mediaRequest, node, session)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
       })
@@ -92,7 +93,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
         if (!controller.signal.aborted) setState({ status: "failed", message: mediaError(error) })
       })
     return () => controller.abort()
-  }, [hash, generation, node])
+  }, [hash, generation, node, session])
   const askAgainIfUnavailable = useEffectEvent(() => {
     if (state.status === "failed" && state.message === UNAVAILABLE) setGeneration((value) => value + 1)
   })

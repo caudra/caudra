@@ -49,7 +49,7 @@ test("an inline SVG waits for the viewport and expands the exact stored version"
     const host = document.createElement("div")
     const root = createRoot(host)
     mounted.push(root)
-    await act(async () => root.render(<RouterContextProvider router={router}><InlineVisual item={item} scope="tool:1" /></RouterContextProvider>))
+    await act(async () => root.render(<RouterContextProvider router={router}><InlineVisual item={item} scope="tool:1" rowKey="visual:tool:1" /></RouterContextProvider>))
     expect(fetch).not.toHaveBeenCalled()
     await act(async () => {
       enter()

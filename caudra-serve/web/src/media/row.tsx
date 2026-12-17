@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -10,7 +11,7 @@ import {
 } from "react"
 import { ExpandIcon, FileTextIcon, ImageIcon } from "lucide-react"
 
-import { useNear } from "#web/chat/near"
+import { RecentVisuals, useNear } from "#web/chat/near"
 import { COPY_MARKDOWN } from "#web/chat/selection-markdown"
 import { useShowPanel } from "#web/router"
 import { ARTIFACTS_PANEL, artifactFileName, shownChoice } from "@/media/artifacts"
@@ -24,6 +25,7 @@ import { MEDIA_CAPABILITIES, mediaKey, type ImageMedia, type InlineMedia, type M
 const HtmlPreview = lazy(() => import("./html-preview"))
 const SvgPreview = lazy(() => import("./svg-preview"))
 const DEFAULT_ASPECT = 4 / 3
+const VISUAL_MARGIN = "120px"
 export const OPEN_IMAGE = "Open image: "
 
 /** The width over height an image's box keeps before and after it loads. */
@@ -89,11 +91,15 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
   )
 }
 
-export function InlineVisual({ item, scope }: { item: InlineMedia; scope: string }) {
-  const { ref, near } = useNear()
+export function InlineVisual({ item, scope, rowKey }: { item: InlineMedia; scope: string; rowKey: string }) {
+  const { ref, near } = useNear(VISUAL_MARGIN)
+  const recent = useContext(RecentVisuals)
+  const retain = recent?.retain
   const show = useShowPanel()
-  const [mounted, setMounted] = useState(false)
-  if (near && !mounted) setMounted(true)
+  const mounted = near || recent?.keys.includes(rowKey)
+  useEffect(() => {
+    if (near) retain?.(rowKey)
+  }, [near, retain, rowKey])
   const actions = (
     <>
       <Download source={item.source} title={artifactFileName(item)} />

@@ -3,7 +3,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { Refused } from "@/lib/api"
 import { clip } from "@/lib/clip"
 import { SignedOut } from "@/store/shell"
-import { changedSince, downloadFile, frameTicket, MAX_ERROR_CHARS, MAX_REFUSAL_BYTES, mediaError, mediaRequest, rangedUrl, UNAVAILABLE } from "./client"
+import { changedSince, downloadFile, frameTicket, MAX_ERROR_CHARS, MAX_REFUSAL_BYTES, mediaError, mediaRequest, rangedUrl, svgFrameTicket, UNAVAILABLE } from "./client"
 import { framePath } from "@/lib/node"
 import type { FileSource } from "@/media/model"
 import { frameTicketUrl, mediaUrl } from "@/media/schema"
@@ -17,6 +17,19 @@ const SERVER_ERROR = 500
 const SERVER_ERROR_TEXT = "Internal Server Error"
 
 afterEach(() => mock.restore())
+
+test.each(["frame", "svg-frame"])("%s checks the presenting session first on both requests", async kind => {
+  const path = `${mediaUrl(HASH)}/${kind}`
+  const url = `${framePath(path)}?ticket=${"x".repeat(43)}`
+  const send = async (target: string) => {
+    expect(target).toBe(`${path}-ticket?in_session=example`)
+    return Response.json({ url })
+  }
+  const signal = new AbortController().signal
+  const frame = kind === "frame" ? await frameTicket(HASH, signal, send, undefined, "example") :
+    await svgFrameTicket({ type: "media", sha256: HASH, bytes: 42 }, signal, null, send, undefined, "example")
+  expect(frame).toBe(`${url}&in_session=example`)
+})
 
 test("every frame mount and reload obtains a new ticket", async () => {
   const requests: RequestInit[] = []

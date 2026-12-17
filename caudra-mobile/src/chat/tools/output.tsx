@@ -10,7 +10,7 @@ import { batchCalls, nestedHeader, nestedOpened, parsedOutput, PRINTED, RETURNED
 import { isShellLanguage, kindOf, MAX_NESTING, TOO_DEEP, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { useOpen } from "@/chat/tools/pins"
 import { toolEntry } from "@/chat/tools/registry"
-import { mediaKey, outputMedia } from "@/media/model"
+import { mediaKey, outputMedia, renderScreenshot } from "@/media/model"
 import { CallDecisions, DecisionChips } from "~/chat/decisions"
 import { OpenOutputButton, useOpenOutput } from "~/chat/open-output"
 import { RowActions } from "~/chat/row-sheet"
@@ -85,6 +85,10 @@ export function FallbackBody({ value }: { value: unknown }) {
 export function OutputView({ output, depth, runner, input }: { output: ToolOutput; depth: number; runner?: Runner; input?: unknown }) {
   if (depth >= MAX_NESTING) return <Text className="text-xs text-muted-foreground">{TOO_DEEP}</Text>
   const kind = kindOf(output)
+  if ("SavedImage" in output) {
+    const dimensions = renderScreenshot(output.SavedImage)
+    if (dimensions) return <Caption>{dimensions}</Caption>
+  }
   if (MEDIA.has(kind)) return outputMedia(output).map((item) => <Caption key={mediaKey(item)}>{item.title}</Caption>)
   const value = (output as Record<string, unknown>)[kind]
   if (!Object.hasOwn(BODIES, kind)) return <FallbackBody value={value} />
