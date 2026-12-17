@@ -59,7 +59,7 @@ After sign-in, the app learns the [server addresses](/docs/mobile/addresses/) an
 
 ## Use the app
 
-Use `Home` to check the selected server, `Workspace` to find a session, and `Apps` to manage [Caudra Apps](/docs/apps/). Tap a session to open its chat.
+Use `Home` to check the selected server, `Workspace` to find a session, and `Apps` to open [Caudra Apps](/docs/apps/). Tap a session to open its chat.
 
 ### Home screen
 
@@ -98,7 +98,9 @@ When the phone stops the app, or you swipe it away, the app opens again on the c
 
 ### Check Apps on the phone
 
-`Apps` lists the selected server's apps, with those that need attention first. Tap an app to check its latest runs, inspect its tools and connections, or pause and resume triggers. To use an app's custom interface, open it on the web.
+`Apps` lists the selected server's apps, with those that need attention first. On Android, tap an app to use its interface. Apps without an interface open their tools. On iOS, every app opens its tools.
+
+Tap the gear beside an app to check recent runs, inspect tools and connections, or pause and resume triggers.
 
 To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{}` for a tool that takes no input. Tap `Review call`, check the input, then tap `Run tool`. If the server asks for confirmation, review the connections and permissions before you choose `Allow once` or `Decline`.
 

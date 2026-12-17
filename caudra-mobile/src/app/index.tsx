@@ -70,7 +70,7 @@ export default function Home() {
         <Activity mode={page === "workspace" ? "visible" : "hidden"}>
           <Workspace key={target?.key} connection={active} initialFilter={target?.server === active.id ? target.filter : undefined} />
         </Activity>
-        <Activity mode={page === "apps" ? "visible" : "hidden"}><Apps /></Activity>
+        <Activity mode={page === "apps" ? "visible" : "hidden"}><Apps media={active.media} /></Activity>
       </View>
       <View className="flex-row border-t border-border bg-background px-2 pt-1" style={{ paddingBottom: bottom }} accessibilityRole="tablist">
         {DESTINATIONS.map(({ key, label, icon }) => {

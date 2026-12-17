@@ -7,6 +7,9 @@ import { HEALTH, lastRunText, nextTriggerText } from "@/apps/text"
 import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { APP_ICON, AppSheet, RETRY } from "~/apps/app-sheet"
+import { AppWindow } from "~/apps/app-frame"
+import { NativeAppFrame } from "../../modules/app-frame"
+import type { ServerConnection } from "~/servers/connection"
 import { Button } from "~/ui/button"
 import { EmptyState } from "~/ui/empty-state"
 import { Icon } from "~/ui/icon"
@@ -39,31 +42,35 @@ function activityText(app: AppSummary): string {
   return [lastRunText(app), app.next_fire !== null && nextTriggerText(app.next_fire)].filter(Boolean).join(" · ")
 }
 
-function AppRow({ app, onPress }: { app: AppSummary; onPress: () => void }) {
+function AppRow({ app, onPress, settings }: { app: AppSummary; onPress: () => void; settings: () => void }) {
   const { label, tone } = HEALTH[app.health]
   return (
-    <Pressable testID={`app-${app.name}`} accessibilityRole="button" accessibilityHint={label} onPress={onPress} className="flex-row items-center gap-3 border-b border-border px-4 py-3 active:bg-accent">
-      <Icon icon={APP_ICON} size="sm" className="text-muted-foreground" />
-      <View className="min-w-0 flex-1 gap-0.5">
-        <View className="flex-row flex-wrap items-center gap-1.5">
-          <Text className="shrink text-sm font-medium text-foreground">{app.name}</Text>
-          <StatusPill testID={`app-health-${app.name}`} label={label} tone={tone} />
-          {app.ui && <StatusPill label={HAS_UI} tone="muted" />}
+    <View className="flex-row items-center border-b border-border pr-2">
+      <Pressable testID={`app-${app.name}`} accessibilityRole="button" accessibilityLabel={`Open ${app.name}`} accessibilityHint={label} onPress={onPress} className="min-w-0 flex-1 flex-row items-center gap-3 px-4 py-3 active:bg-accent">
+        <Icon icon={APP_ICON} size="sm" className="text-muted-foreground" />
+        <View className="min-w-0 flex-1 gap-0.5">
+          <View className="flex-row flex-wrap items-center gap-1.5">
+            <Text className="shrink text-sm font-medium text-foreground">{app.name}</Text>
+            <StatusPill testID={`app-health-${app.name}`} label={label} tone={tone} />
+            {app.ui && <StatusPill label={HAS_UI} tone="muted" />}
+          </View>
+          {app.description !== "" && <Text numberOfLines={2} className="text-sm text-muted-foreground">{app.description}</Text>}
+          <Text numberOfLines={1} className="text-xs text-muted-foreground">{activityText(app)}</Text>
         </View>
-        {app.description !== "" && <Text numberOfLines={2} className="text-sm text-muted-foreground">{app.description}</Text>}
-        <Text numberOfLines={1} className="text-xs text-muted-foreground">{activityText(app)}</Text>
-      </View>
-      <Icon icon={icons.forward} size="sm" className="text-muted-foreground" />
-    </Pressable>
+      </Pressable>
+      <IconButton testID={`app-settings-${app.name}`} label={`Settings for ${app.name}`} icon={icons.settings} size="sm" onPress={settings} />
+    </View>
   )
 }
 
-/** The apps the shown server runs, the least healthy first, searchable, each opening its details. */
-export function Apps() {
-  const { listing, error } = useAppsListing(useVisible())
+export function Apps({ media }: { media: ServerConnection["media"] }) {
+  const visible = useVisible()
+  const { listing, error } = useAppsListing(visible)
   const refresh = useApp((state) => state.refreshApps)
   const [words, setWords] = useState("")
-  const [open, setOpen] = useState<string | null>(null)
+  const [open, setOpen] = useState<{ name: string; settings: boolean } | null>(null)
+  const selected = listing?.find(app => app.name === open?.name)
+  const close = () => setOpen(null)
   const [refreshing, setRefreshing] = useState(false)
   const shown = useMemo(() => byHealth(listing ?? []).filter((app) => matchesApp(app, words)), [listing, words])
 
@@ -95,13 +102,15 @@ export function Apps() {
       <FlatList
         data={shown}
         keyExtractor={(app) => app.name}
-        renderItem={({ item }) => <AppRow app={item} onPress={() => setOpen(item.name)} />}
+        renderItem={({ item }) => <AppRow app={item} onPress={() => setOpen({ name: item.name, settings: false })} settings={() => setOpen({ name: item.name, settings: true })} />}
         ListEmptyComponent={empty || undefined}
         keyboardShouldPersistTaps="handled"
         contentContainerClassName="pb-4"
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void pull()} />}
       />
-      {open !== null && <AppSheet name={open} onClose={() => setOpen(null)} />}
+      {open && (!open.settings && selected?.ui && NativeAppFrame
+        ? visible && <AppWindow app={selected} media={media} close={close} settings={() => setOpen({ ...open, settings: true })} />
+        : <AppSheet name={open.name} toolsOnly={!open.settings} onClose={close} />)}
     </View>
   )
 }

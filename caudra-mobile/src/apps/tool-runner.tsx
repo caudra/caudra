@@ -31,7 +31,7 @@ export type ToolSelection = { api: AppsApi; app: string; revision: string; tool:
 type Review = { stage: "review"; input: unknown; request?: ConfirmRequest; round: number }
 type Step = { stage: "edit"; error?: string } | Review | { stage: "running" } | { stage: "result"; outcome: CallOutcome } | { stage: "failed"; message: string }
 
-function orderedJson(value: unknown): string {
+export function orderedJson(value: unknown): string {
   return JSON.stringify(value, (_, item: unknown) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) return item
     return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
@@ -43,7 +43,7 @@ function Json({ value }: { value: unknown }) {
   return <Text selectable className="rounded-lg border border-border p-3 font-mono text-sm text-foreground">{text}</Text>
 }
 
-function ReviewCall({ review, tool, run, cancel }: { review: Review; tool: AppTool; run: () => void; cancel: () => void }) {
+export function ReviewCall({ review, tool, run, cancel }: { review: Review; tool: AppTool; run: () => void; cancel: () => void }) {
   const [seen, setSeen] = useState(false)
   const sent = useRef(false)
   const { request } = review

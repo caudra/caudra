@@ -48,11 +48,22 @@ appId: ${APP_ID}
 - tapOn:
     id: app-${APPS_TALLY}
 - extendedWaitUntil:
+    visible: "Count: 0"
+    timeout: 35000
+- tapOn: Add one
+- tapOn: Decline
+- tapOn: Add one
+- tapOn: Allow once
+- extendedWaitUntil:
+    visible: "Count: 1"
+    timeout: 15000
+- back
+- tapOn:
+    id: app-settings-${APPS_TALLY}
+- extendedWaitUntil:
     visible:
       id: app-detail-health
     timeout: 10000
-- assertVisible:
-    id: app-ui-note
 - assertVisible:
     id: app-tool-${APPS_READ_TOOL}
 - tapOn: Open ${APPS_READ_TOOL}
@@ -61,7 +72,7 @@ appId: ${APP_ID}
 - extendedWaitUntil:
     visible: Result
     timeout: 15000
-- assertVisible: "0"
+- assertVisible: "1"
 - tapOn: Back to app
 - scrollUntilVisible:
     element:
@@ -76,10 +87,10 @@ appId: ${APP_ID}
     id: app-${APPS_LEDGER}
 - extendedWaitUntil:
     visible:
-      id: app-detail-health
+      id: app-tool-${APPS_READ_TOOL}
     timeout: 10000
 - assertNotVisible:
-    id: app-ui-note
+    id: app-detail-health
 - back
 - extendedWaitUntil:
     notVisible:

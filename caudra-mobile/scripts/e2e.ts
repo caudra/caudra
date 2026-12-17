@@ -55,7 +55,16 @@ const FIXTURE_APPS = [
 const APPS_SEARCH = "ledger"
 const APPS_MISS = "zzz"
 const READ_TOOL = "count"
-const APP_UI_SOURCE = `import { Text } from "@caudra/app-ui";\n\nexport default function Tally() {\n  return <Text>Tally</Text>;\n}\n`
+const APP_UI_SOURCE = `import { Button, Stack, Text, useTool } from "@caudra/app-ui";
+
+export default function Tally() {
+  const { data } = useTool<number>("count");
+  return <Stack gap={2} className="p-4">
+    <Text>Count: {data ?? "…"}</Text>
+    <Button onClick={() => window.caudra.call("bump").catch(() => {})}>Add one</Button>
+  </Stack>;
+}
+`
 const PERMISSION_REQUEST = "session/request_permission"
 const ALLOW_ONCE = "allow_once"
 /** "1" when the image must promote the live card to a status bar chip, "0" when it must not; unset only reports it. */

@@ -21,7 +21,6 @@ export const APP_ICON = icons.apps
 export const LOADING_APP = "Loading app…"
 export const RETRY = "Retry"
 export const NOTHING_NEEDS_ATTENTION = "Nothing needs attention."
-export const UI_ON_WEB = "This app has a UI. Open it from the web page."
 export const NO_TOOLS = "This app has no tools."
 export const NO_TRIGGERS = "This app has no triggers. Its tools run only when something calls them."
 export const NO_CONNECTIONS = "This app uses no connections."
@@ -178,7 +177,11 @@ function Runs({ name }: { name: string }) {
   )
 }
 
-function Detail({ detail, setPaused, open }: { detail: AppDetail; setPaused: (paused: boolean, trigger?: string) => Promise<void>; open: (tool: AppTool) => void }) {
+function Detail({ detail, setPaused, open, toolsOnly }: { detail: AppDetail; setPaused: (paused: boolean, trigger?: string) => Promise<void>; open: (tool: AppTool) => void; toolsOnly: boolean }) {
+  const tools = <Section title={TOOLS}>
+    {detail.tools.length === 0 ? <Muted text={NO_TOOLS} /> : detail.tools.map((tool) => <ToolCard key={tool.name} tool={tool} open={() => open(tool)} />)}
+  </Section>
+  if (toolsOnly) return tools
   const health = HEALTH[detail.health]
   return (
     <>
@@ -187,7 +190,6 @@ function Detail({ detail, setPaused, open }: { detail: AppDetail; setPaused: (pa
           <StatusPill testID="app-detail-health" label={health.label} tone={health.tone} />
         </View>
         {detail.description !== "" && <Text selectable className="text-sm text-foreground">{detail.description}</Text>}
-        {detail.ui && <Muted testID="app-ui-note" text={UI_ON_WEB} />}
       </View>
       <Section title={HEALTH_TITLE}>
         {detail.reasons.length === 0 ? <Muted text={NOTHING_NEEDS_ATTENTION} /> : detail.reasons.map((reason, index) => {
@@ -201,9 +203,7 @@ function Detail({ detail, setPaused, open }: { detail: AppDetail; setPaused: (pa
         })}
         {detail.running && <DetailRow label={RUNNING} value={`${detail.running.tool}, started ${relativeTime(detail.running.started_at)}`} />}
       </Section>
-      <Section title={TOOLS}>
-        {detail.tools.length === 0 ? <Muted text={NO_TOOLS} /> : detail.tools.map((tool) => <ToolCard key={tool.name} tool={tool} open={() => open(tool)} />)}
-      </Section>
+      {tools}
       <Section title={TRIGGERS}>
         <Triggers name={detail.name} triggers={detail.triggers} setPaused={setPaused} />
       </Section>
@@ -224,7 +224,7 @@ function Detail({ detail, setPaused, open }: { detail: AppDetail; setPaused: (pa
 }
 
 /** App `name`'s health, tools, triggers, connections, recent runs and revision, read fresh as the app moves. */
-export function AppSheet({ name, onClose }: { name: string; onClose: () => void }) {
+export function AppSheet({ name, onClose, toolsOnly = false }: { name: string; onClose: () => void; toolsOnly?: boolean }) {
   const { view, reload, setPaused } = useAppDetail(name)
   const api = useApp((state) => state.appsApi)
   const revision = useApp((state) => state.appChanges[name]?.revision)
@@ -240,7 +240,7 @@ export function AppSheet({ name, onClose }: { name: string; onClose: () => void 
         {view.state === "loading" && <ActivityIndicator testID="app-loading" accessibilityLabel={LOADING_APP} />}
         {view.state === "missing" && <Notice testID="app-missing" tone="warning" text={noApp(name)} />}
         {view.state === "failed" && <Notice testID="app-failed" tone="danger" text={view.message} action={<Button testID="app-retry" icon={icons.retry} label={RETRY} onPress={reload} />} />}
-        {detail && <Detail detail={detail} setPaused={setPaused} open={(tool) => select({ api, app: name, revision: detail.revision, tool })} />}
+        {detail && <Detail detail={detail} toolsOnly={toolsOnly} setPaused={setPaused} open={(tool) => select({ api, app: name, revision: detail.revision, tool })} />}
       </SheetContent>}
     </SheetFrame>
   )
