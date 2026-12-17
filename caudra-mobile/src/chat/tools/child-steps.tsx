@@ -1,0 +1,81 @@
+import { memo } from "react"
+import { Text, View } from "react-native"
+
+import { runsCalls } from "@/chat/child-calls"
+import { currentStep, displacedHeader, historyOf, isDisplaced, phaseOf } from "@/chat/children/history"
+import { childSessionOf, delegatedAt } from "@/chat/children/session"
+import { DELEGATING_TOOL } from "@/chat/children/standing"
+import { earlierSteps } from "@/chat/children/words"
+import { headerOf } from "@/chat/tools/model"
+import { innerCalls, nestedHeader, parsedOutput, rowCalls, type NestedCall } from "@/chat/tools/nested"
+import { MAX_NESTING, TOO_DEEP } from "@/chat/tools/output"
+import { toolEntry } from "@/chat/tools/registry"
+import type { ToolItem } from "@/chat/types"
+import { useApp } from "@/store"
+import { ToolLine } from "~/chat/tools/line"
+import { toolIcons } from "~/ui/icons"
+
+const SHOWN_STEPS = 10
+const NESTED_DEPTH = 2
+
+type Place = { sessionId: string; childId: string; depth: number }
+
+function DelegatedSteps({ sessionId, childId, depth, callId }: Place & { callId: string }) {
+  const nested = useApp(state => {
+    const session = state.sessions[sessionId]
+    return session && delegatedAt(session, childSessionOf(session, childId), callId)
+  })
+  if (!nested || nested === childId || depth >= NESTED_DEPTH) return null
+  return <ChildSteps sessionId={sessionId} childId={nested} depth={depth + 1} />
+}
+
+function InnerSteps({ calls, place, level = 0 }: { calls: NestedCall[]; place: Place; level?: number }) {
+  if (!calls.length) return null
+  if (level >= MAX_NESTING) return <Text className="text-xs text-muted-foreground">{TOO_DEEP}</Text>
+  return <View className="gap-1 border-l border-border pl-2">
+    {calls.map((call, index) => (
+      <View key={index} className="gap-1">
+        <View className="min-h-6 flex-row">
+          <ToolLine parts={nestedHeader(call, parsedOutput(call.output))} icon={toolIcons[toolEntry(null, call.tool).icon]} />
+        </View>
+        <InnerSteps calls={innerCalls(call)} place={place} level={level + 1} />
+        {call.tool === DELEGATING_TOOL && call.ranBy && <DelegatedSteps {...place} callId={call.ranBy.id} />}
+      </View>
+    ))}
+  </View>
+}
+
+const CallStep = memo(function CallStep({ item, current, ...place }: Place & { item: ToolItem; current: boolean }) {
+  const { call } = item
+  const parts = headerOf(call)
+  const displaced = isDisplaced(call, parts, current)
+  const icon = toolIcons[toolEntry(call.structured?.card?.family, call.toolName).icon]
+  return <View className="gap-1">
+    <View className="min-h-6 flex-row">
+      <ToolLine parts={displaced ? displacedHeader(call, parts) : parts} icon={icon} stateless={displaced} />
+    </View>
+    {runsCalls(call) && <InnerSteps calls={rowCalls(item)} place={place} />}
+    {call.toolName === DELEGATING_TOOL && <DelegatedSteps {...place} callId={item.id} />}
+  </View>
+})
+
+export function ChildSteps({ sessionId, childId, depth = 0 }: { sessionId: string; childId: string; depth?: number }) {
+  const shown = useApp(state => state.sessions[sessionId]?.childConversations[childId]?.shown)
+  const working = useApp(state => (state.sessions[sessionId]?.subagents.find(row => row.id === childId)?.state ?? "working") === "working")
+  const { keys } = historyOf(shown)
+  if (!shown || !keys.length) {
+    if (depth) return null
+    const empty = working ? "No steps yet." : "No steps recorded."
+    return <Text className="text-xs text-muted-foreground">{shown ? empty : "Open the full transcript to see steps."}</Text>
+  }
+  const current = currentStep(shown, working)
+  return <View className={depth ? "gap-1 border-l border-border pl-2" : "gap-1"}>
+    {keys.length > SHOWN_STEPS && <Text className="text-xs text-muted-foreground">{earlierSteps(keys.length - SHOWN_STEPS)}</Text>}
+    {keys.slice(-SHOWN_STEPS).map(key => {
+      const item = shown.entities[key]
+      if (item?.type === "tool") return <CallStep key={key} item={item} current={key === current} sessionId={sessionId} childId={childId} depth={depth} />
+      const phase = phaseOf(shown, key, key === current)
+      return phase && <Text key={key} numberOfLines={1} className="text-sm text-muted-foreground">{phase.verb} {phase.target}</Text>
+    })}
+  </View>
+}

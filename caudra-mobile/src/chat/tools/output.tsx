@@ -136,7 +136,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
             </BodyFold>
           </Fold>
           <DecisionChips decisions={call.decisions} />
-          {call.tool === DELEGATING_TOOL && call.ranBy && <Delegated callId={call.ranBy.id} />}
+          {call.tool === DELEGATING_TOOL && call.ranBy && <Delegated callId={call.ranBy.id} input={call.input} />}
         </View>
       )}
     </RowActions>

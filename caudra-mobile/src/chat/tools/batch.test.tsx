@@ -187,6 +187,22 @@ test("a failed child the reader closed stays closed as the batch moves on", asyn
   expect(screen.queryByText(MISSING)).toBeNull()
 })
 
+test("the activity preview shows batch calls and the steps of the child they started", async () => {
+  const session = sessionAfter(RUNNING, true)
+  const events: ChatEvent[] = [
+    started("outer", DELEGATING_TOOL),
+    { type: "child", subagentId: GRANDCHILD.id, event: started("deep", "inspect_grammar") },
+  ]
+  const base = { ...session, delegations: { ...session.delegations, outer: CHILD.id } }
+  const store = openStore(reduceChildren(reduce(base, events), events, null, true), [])
+  await renderChat(store)
+  const card = within(screen.getByTestId("delegated"))
+  expect(card.getByText(/cargo build/)).toBeOnTheScreen()
+  expect(card.getByText(/src\/lexer.rs/)).toBeOnTheScreen()
+  expect(card.getByText("Inspect grammar")).toBeOnTheScreen()
+  expect(screen.getAllByTestId("tool-row")).toHaveLength(1)
+})
+
 test("a batch in a child's conversation opens the subagent that child started", async () => {
   const store = storeAfter(RUNNING, true)
   const open = jest.fn()

@@ -205,7 +205,7 @@ function guideBlock(state: AppState, sessionId: string, subagent: Subagent | und
  * Replace behind a confirmation in its menu. It stays in place while the
  * child takes no guidance, and says why. It says whether what was sent
  * waits for the child or the child took it. */
-function ChildGuide({ sessionId, subagentId, subagent, past, ready, waiting }: { sessionId: string; subagentId: string; subagent: Subagent | undefined; past: boolean; ready: boolean; waiting: number }) {
+function ChildGuide({ sessionId, subagentId, subagent, past, ready, waiting, focusGuide }: { sessionId: string; subagentId: string; subagent: Subagent | undefined; past: boolean; ready: boolean; waiting: number; focusGuide: boolean }) {
   const store = useContext(StoreContext)!
   const reason = useApp((state) => guideBlock(state, sessionId, subagent, past, ready))
   const returned = useApp((state) => returnedOf(state, sessionId, subagentId))
@@ -268,6 +268,7 @@ function ChildGuide({ sessionId, subagentId, subagent, past, ready, waiting }: {
       )}
       <TextInput
         testID="guide-input"
+        autoFocus={focusGuide && !unavailable}
         placeholderTextColorClassName="accent-muted-foreground"
         accessibilityLabel={GUIDE_FIELD}
         placeholder={GUIDE_PLACEHOLDER}
@@ -323,7 +324,7 @@ function useListedTask(sessionId: string, initial: Task | undefined, past: boole
  * offers its actions in a menu. Scrolling to the top reads earlier pages. For a
  * child the session drew no row for, as one in the background, the header
  * reads its listed `task`. Back closes it. */
-export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { sessionId: string; subagentId: string; task?: Task; ready: boolean; onClose: () => void }) {
+export function ChildSheet({ sessionId, subagentId, task, ready, focusGuide = false, onClose }: { sessionId: string; subagentId: string; task?: Task; ready: boolean; focusGuide?: boolean; onClose: () => void }) {
   const store = useContext(StoreContext)!
   const insets = useSafeAreaInsets()
   const openSheet = useContext(OpenSheet)
@@ -414,7 +415,7 @@ export function ChildSheet({ sessionId, subagentId, task, ready, onClose }: { se
             <UnreadGuidance sessionId={sessionId} subagentId={subagentId} />
             <ChildStrip key={subagentId} sessionId={sessionId} subagentId={subagentId} label={label} working={working} />
           </View>
-          <ChildGuide sessionId={sessionId} subagentId={subagentId} subagent={subagent} past={run !== undefined} ready={ready} waiting={waiting.length} />
+          <ChildGuide sessionId={sessionId} subagentId={subagentId} subagent={subagent} past={run !== undefined} ready={ready} waiting={waiting.length} focusGuide={focusGuide} />
         </View>
       </KeyboardAvoidingView>
       {menu && <ActionMenu title={label} testID="child-actions" visible onClose={() => setMenu(false)} actions={actions} />}

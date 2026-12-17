@@ -181,7 +181,7 @@ export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
             <OpenFileAction call={tool.call} />
           </Fold>
           <DecisionChips decisions={headerDecisions(tool)} />
-          {tool.call.toolName === DELEGATING_TOOL && <Delegated callId={tool.id} />}
+          {tool.call.toolName === DELEGATING_TOOL && <Delegated callId={tool.id} input={tool.call.rawInput} />}
           <MediaList items={settledMedia(tool.call)} />
         </View>
       )}

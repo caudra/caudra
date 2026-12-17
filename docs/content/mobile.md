@@ -251,9 +251,9 @@ The `Tasks` sheet, which `Controls` opens, lists the session's background work.
 
 In `Hooks`, arm or disarm a hook, or pause and resume them all.
 
-A subagent's card in chat shows its label, status, elapsed time, one line of its latest activity, and `Open conversation`. `Details` holds its brief, steps, how it ended, and its report. A background shell's card offers `Open in Tasks`.
+A running subagent's `Activity` tab shows up to ten recent steps. When the subagent finishes, the card switches to `Results` unless you are reading `Brief` or `Details`. Tap `Guide` to write a follow-up to a running subagent. A background shell's card offers `Open in Tasks`.
 
-Tap `Open conversation`, or a subagent's row in `Tasks`, to open the subagent's conversation. Its header holds:
+Tap `Full transcript`, or a subagent's row in `Tasks`, to open the subagent's conversation. Its header holds:
 
 - Above the subagent's name, `Main`, which returns to the session, and the name of each subagent that started this one, which opens that conversation.
 - Below the name, the subagent's status, model, tool calls, and elapsed time.

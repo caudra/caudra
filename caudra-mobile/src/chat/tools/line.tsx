@@ -102,10 +102,10 @@ function LineClock({ clock }: { clock: HeaderClock }) {
 }
 
 /** A call's header: how it stands, its verb and target, which take the width, what qualifies its state, and its time. */
-export function ToolLine({ parts, icon }: { parts: HeaderParts; icon: LucideIcon }) {
+export function ToolLine({ parts, icon, stateless = false }: { parts: HeaderParts; icon: LucideIcon; stateless?: boolean }) {
   return (
-    <View accessibilityLabel={`${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
-      <StateMark parts={parts} />
+    <View accessibilityLabel={stateless ? rowName(parts) : `${rowName(parts)}, ${parts.state}`} className="min-w-0 flex-1 flex-row items-center gap-2">
+      {!stateless && <StateMark parts={parts} />}
       <Icon icon={icon} size="sm" className="text-muted-foreground" />
       <Text numberOfLines={1} className="min-w-0 flex-1 text-sm text-foreground">
         <Text className="font-medium">{parts.verb}</Text>

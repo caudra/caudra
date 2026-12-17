@@ -22,7 +22,8 @@ appId: ${APP_ID}
         containsDescendants:
           - "Delegating ${CHILD_B_LABEL}"
     timeout: 10000
-- assertVisible: "Open conversation"
+- assertVisible:
+    id: open-child
 # The activity chip counts both children, and its sheet opens the one tapped.
 - tapOn:
     id: activity-chip
