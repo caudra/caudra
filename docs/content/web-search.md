@@ -141,4 +141,4 @@ While the terminal UI runs, a saved edit to `[websearch]` applies at once, in ev
 - A save that changes no setting keeps searches already waiting for your approval valid. A save that changes a setting makes them fail, and the model searches again.
 - `caudra prompt`, other headless runs, and ACP sessions read the settings once, at startup. Restart an ACP session for an edit to apply there. See [Hot reload](/docs/configuration/#hot-reload).
 
-Every result passes through content screening like any other web output, whichever backend returned it. See [the decision engine](/docs/permissions/auto-mode/#decision-engine-advice).
+Every result passes through content screening like any other web output, whichever backend returned it. See [Content screening](/docs/permissions/auto-mode/#content-screening).

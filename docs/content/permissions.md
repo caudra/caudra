@@ -105,7 +105,7 @@ The prompt title names the action, such as `Allow fetching a web page?`.
 | Right edge of the title | The requesting subagent, queue position such as `1 of 3`, and number of batch commands that need an answer |
 | Request | Caudra masks likely secrets and URL query values. It highlights commands as [shell code](/docs/markdown/#shell-code) and heredoc bodies in the receiving program's language. |
 | Working directory | The starting folder appears if it differs from the project root. `⚠ Outside this project` marks an external path. |
-| Warnings above the answers | `⚠` marks protected paths, lines Caudra cannot check command by command, broad scopes, and [decision engine cautions](/docs/permissions/auto-mode/#decision-engine-advice) such as `⚠ May delete files (88%)`. |
+| Warnings above the answers | `⚠` marks protected paths, lines Caudra cannot check command by command, broad scopes, and [decision engine cautions](/docs/permissions/auto-mode/#permission-warnings) such as `⚠ May delete files (88%)`. |
 | Muted text | An unusual reason for asking, such as `Plan mode asks before anything it can't prove read-only.` or a line starting with `Auto asked:`. [Details](#details) gives the usual reason. |
 
 ### Prompt keys and mouse controls
@@ -258,7 +258,7 @@ Press `?` on a permission prompt to see why Caudra asks and what each answer wou
 | `Why Caudra is asking` | The reason, including `Auto asked:` when Auto needs your decision |
 | `Already allowed` | Each covered command and the rule that covers it |
 | `What choices 2 and 3 allow` | What each answer would save for each scope |
-| `Decision engine` | Every [caution](/docs/permissions/auto-mode/#decision-engine-advice) and its likelihood |
+| `Decision engine` | Every [caution](/docs/permissions/auto-mode/#permission-warnings) and its likelihood |
 | `Tool` | The tool and its source, such as `shell (built-in)` |
 | `Input` | The input as the tool receives it, with likely secrets masked |
 

@@ -381,7 +381,7 @@ const ranked = await ctx.decisions.rerank("reports of a crash at startup", title
 - Calls go to the decision endpoint active in your global config, whichever session or server runs the app.
 - The publish prompt shows `+ decisions` with the engine's host, or with `(not configured)`, for a revision that adds the declaration.
 - [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under the `app` purpose.
-- When the [decision log](/docs/permissions/auto-mode/#decision-engine-advice) is on, it records each call with the app and the tool or trigger that asked.
+- When the [decision log](/docs/permissions/auto-mode/#decision-log) is on, it records each call with the app and the tool or trigger that asked.
 - The run log records each call and how many questions or candidates it held, never what was judged.
 
 | Limit or error | What happens |

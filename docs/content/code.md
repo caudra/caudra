@@ -342,7 +342,7 @@ Reranking limits and results:
 - The engine judges up to 64 keyword matches, at most 8 per session across sessions. `sort: "newest"` selects the newest 64.
 - It receives the query and each match's kind, tool, date, session title, and redacted excerpt of up to 600 bytes. The request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) per 16 matches, so a full pool waits up to four times that setting.
 - `judged_unrelated` counts matches below `thresholds.relevance_floor`. `more` means more kept matches remain. If the engine rejects all matches, `hits` is empty and `note` suggests another query or `rerank: false`.
-- Failure or timeout restores keyword order with an explanation in `note`. In `shadow` mode the engine still judges matches for the [decision log](/docs/permissions/auto-mode/#decision-engine-advice), but results stay in keyword order.
+- Failure or timeout restores keyword order with an explanation in `note`. In `shadow` mode the engine still judges matches for the [decision log](/docs/permissions/auto-mode/#decision-log), but results stay in keyword order.
 
 The card summarises the result, for example `reranked 64 keyword matches, kept 12, showing 10` or `keyword order: 20 of 143`.
 
@@ -398,7 +398,7 @@ For `rerank()`:
 - `index` points to the original candidate. `score` gives its relevance probability. `threshold` drops lower scores and `top_k` caps the count.
 - Candidates go out up to 64 to a request, with up to 4 requests at once. Each request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) per 16 candidates it holds, unless the call passes a shorter `timeout_ms`.
 
-Both calls work in plan mode without approval. Answers never grant permission. The optional [decision log](/docs/permissions/auto-mode/#decision-engine-advice) records calls under `code`.
+Both calls work in plan mode without approval. Answers never grant permission. The optional [decision log](/docs/permissions/auto-mode/#decision-log) records calls under `code`.
 
 - Invalid arguments or questions throw `TypeError` or `RangeError` before sending.
 - An unreachable engine, timeout, refusal, or invalid answer throws `Error`. One failed request fails the entire `rerank()`.

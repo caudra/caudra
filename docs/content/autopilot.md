@@ -109,7 +109,7 @@ In [Auto mode](/docs/permissions/auto-mode/), Auto screens calls first. The dele
 
 For permission prompts, the delegate sees your words, the assistant's own text and calls, and the request. The request includes the tool input, resources, reason for asking, and any engine advice. The delegate sees no tool results. See [Safety](#safety) for the limits of this protection.
 
-Content screening tightens the session when it flags a result, or when enforced screening withholds a result it could not screen in full. [Content screening](/docs/permissions/auto-mode/#decision-engine-advice) needs the decision engine. Without the decision engine, nothing tightens the session this way.
+Content screening tightens the session when it flags a result, or when enforced screening withholds a result it could not screen in full. [Content screening](/docs/permissions/auto-mode/#content-screening) needs the decision engine. Without the decision engine, nothing tightens the session this way.
 
 ### Questions
 

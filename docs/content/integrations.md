@@ -310,7 +310,7 @@ deny = ["integration:jira:*"]
 - A write never runs again when a session resumes.
 - When a write times out after Caudra sent it, the error says it may have taken effect. Check the service before the agent tries again.
 
-Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/auto-mode/#decision-engine-advice) like any other.
+Answers hold the service's data, such as issue text other people wrote. Caudra treats the `code` tool's result as untrusted and [screens it](/docs/permissions/auto-mode/#content-screening) like any other.
 
 ## GitHub
 
