@@ -20,7 +20,8 @@ const MIN_DISK_GIB: u32 = 1;
 /// How `caudra serve` names a screenshot: this prefix, then 128 random bits in 32 lowercase hex
 /// digits, so no session can guess the name of another's.
 pub const SCREENSHOT_ID_PREFIX: &str = "shot-";
-const SCREENSHOT_ID_DIGITS: usize = 32;
+pub const OBSERVATION_ID_PREFIX: &str = "obs-";
+const ID_DIGITS: usize = 32;
 /// The largest PNG a screenshot answers with.
 pub const MAX_SCREENSHOT_PNG_BYTES: usize = 4 * 1024 * 1024;
 /// The largest PNG of the screen around a desktop call's target that its approval card shows.
@@ -134,10 +135,24 @@ pub fn screenshot_id(random: u128) -> String {
     format!("{SCREENSHOT_ID_PREFIX}{random:032x}")
 }
 
+/// The name of the desktop observation that drew `random`.
+pub fn observation_id(random: u128) -> String {
+    format!("{OBSERVATION_ID_PREFIX}{random:032x}")
+}
+
 /// Whether `id` is exactly a name [`screenshot_id`] gives, which is safe as a file name.
 pub fn is_screenshot_id(id: &str) -> bool {
-    id.strip_prefix(SCREENSHOT_ID_PREFIX).is_some_and(|random| {
-        random.len() == SCREENSHOT_ID_DIGITS
+    is_named(id, SCREENSHOT_ID_PREFIX)
+}
+
+/// Whether `id` is exactly a name [`observation_id`] gives, which is safe as a file name.
+pub fn is_observation_id(id: &str) -> bool {
+    is_named(id, OBSERVATION_ID_PREFIX)
+}
+
+fn is_named(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|random| {
+        random.len() == ID_DIGITS
             && random
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -148,7 +163,10 @@ pub fn is_screenshot_id(id: &str) -> bool {
 mod tests {
     use test_case::test_case;
 
-    use super::{ComputerNetwork, ComputersConfig, is_screenshot_id, screenshot_id};
+    use super::{
+        ComputerNetwork, ComputersConfig, is_observation_id, is_screenshot_id, observation_id,
+        screenshot_id,
+    };
     use crate::ConfigError;
 
     fn parse(text: &str) -> Result<ComputersConfig, ConfigError> {
@@ -201,5 +219,12 @@ mod tests {
     #[test_case("png-000000000000000000000000000000ff", false ; "another_prefix")]
     fn only_exact_screenshot_names_are_accepted(id: &str, expected: bool) {
         assert_eq!(is_screenshot_id(id), expected);
+    }
+
+    #[test_case(&observation_id(1), true ; "a_name_the_server_gives")]
+    #[test_case(&screenshot_id(1), false ; "a_screenshot_name")]
+    #[test_case("obs-../../0000000000000000000000000000", false ; "a_path")]
+    fn only_exact_observation_names_are_accepted(id: &str, expected: bool) {
+        assert_eq!(is_observation_id(id), expected);
     }
 }

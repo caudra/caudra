@@ -1974,6 +1974,7 @@ mod tests {
             guest_port: 5901,
             password_file: PathBuf::from("/nonexistent/password"),
             home: None,
+            a11y: None,
             readiness: None,
         });
 

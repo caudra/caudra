@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::time;
 
 use super::agent::{Running, started_run};
+use super::observe;
 use super::{ComputerRefusal, ComputerService};
 
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -247,6 +248,7 @@ pub(super) async fn preview(
     session: &str,
 ) -> Result<Value, ComputerRefusal> {
     let reply = match &request {
+        AgentRequest::Act { .. } => observe::preview(service, &request, expected, session).await?,
         AgentRequest::Type { text, .. } => PreviewReply {
             png: None,
             keys: Some(keys::spelled_text(text).map_err(desktop_error)?),
@@ -322,7 +324,7 @@ pub(super) async fn await_control(
     }))
 }
 
-fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {
+pub(super) fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {
     ScreenshotReply {
         png: shot.png.map(|png| STANDARD.encode(png)),
         unchanged_since: shot.unchanged_since,
@@ -432,7 +434,7 @@ async fn set_clipboard(
     spec.process
         .env
         .push((CLIPBOARD_VAR.to_owned(), text.clone()));
-    let (_, code) = bounded_run(computers, name.to_owned(), spec, expected, Some(write)).await?;
+    let (_, code) = xclip_ran(computers, name, spec, expected, Some(write)).await?;
     match code {
         Some(0) => Ok(json!({ "bytes": text.len() })),
         Some(code) => Err(ComputerRefusal::Clipboard(format!(
@@ -452,7 +454,7 @@ async fn read_clipboard(
     expected: Option<ComputerId>,
 ) -> Result<ClipboardReply, ComputerRefusal> {
     let spec = xclip(target, GET_CLIPBOARD);
-    let (stdout, _) = bounded_run(computers, name.to_owned(), spec, expected, None).await?;
+    let (stdout, _) = xclip_ran(computers, name, spec, expected, None).await?;
     Ok(clipboard_text(&stdout))
 }
 
@@ -474,6 +476,39 @@ pub async fn desktop_clipboard(
 
 /// Runs `script` on the desktop's display for at most [`CLIPBOARD_TIMEOUT`].
 fn xclip(target: &DesktopTarget, script: &str) -> ExecSpec {
+    on_display(target, Command::Shell(script.to_owned()), CLIPBOARD_TIMEOUT)
+}
+
+/// Runs `spec` as [`bounded_run`] does for the clipboard, failing once it runs past
+/// [`CLIPBOARD_TIMEOUT`].
+async fn xclip_ran(
+    computers: Arc<Computers>,
+    name: &str,
+    spec: ExecSpec,
+    expected: Option<ComputerId>,
+    write: Option<&GuestWrite>,
+) -> Result<(Vec<u8>, Option<i32>), ComputerRefusal> {
+    let limit = MAX_CLIPBOARD_BYTES;
+    bounded_run(
+        computers,
+        name,
+        spec,
+        expected,
+        write,
+        limit,
+        CLIPBOARD_TIMEOUT,
+    )
+    .await?
+    .ok_or_else(|| {
+        ComputerRefusal::Clipboard(format!(
+            "xclip did not finish in {} seconds",
+            CLIPBOARD_TIMEOUT.as_secs()
+        ))
+    })
+}
+
+/// Runs `command` as the image's user on the desktop's display, for at most `timeout`.
+pub(super) fn on_display(target: &DesktopTarget, command: Command, timeout: Duration) -> ExecSpec {
     let mut env = vec![(DISPLAY_VAR.to_owned(), target.display())];
     if let Some(home) = &target.home {
         env.push((
@@ -482,13 +517,13 @@ fn xclip(target: &DesktopTarget, script: &str) -> ExecSpec {
         ));
     }
     ExecSpec {
-        command: Command::Shell(script.to_owned()),
+        command,
         process: ProcessSpec {
             cwd: None,
             env,
             user: None,
         },
-        timeout: Some(CLIPBOARD_TIMEOUT),
+        timeout: Some(timeout),
     }
 }
 
@@ -511,17 +546,20 @@ fn clipboard_text(read: &[u8]) -> ClipboardReply {
     ClipboardReply { text, truncated }
 }
 
-/// Runs `spec` for at most [`CLIPBOARD_TIMEOUT`], keeping at most one byte more of its output
-/// than a clipboard answers, and killing it once it wrote that much or the user's input stopped
-/// waiting for `write`.
-async fn bounded_run(
+/// Runs `spec` for at most `timeout`, keeping at most one byte more of its output than `limit`,
+/// and killing it once it wrote that much or the user's input stopped waiting for `write`.
+/// `None` when it ran past `timeout`.
+pub(super) async fn bounded_run(
     computers: Arc<Computers>,
-    name: String,
+    name: &str,
     spec: ExecSpec,
     expected: Option<ComputerId>,
     write: Option<&GuestWrite>,
-) -> Result<(Vec<u8>, Option<i32>), ComputerRefusal> {
-    let mut run = Running(Some(started_run(computers, name, spec, expected).await?));
+    limit: usize,
+    timeout: Duration,
+) -> Result<Option<(Vec<u8>, Option<i32>)>, ComputerRefusal> {
+    let started = started_run(computers, name.to_owned(), spec, expected).await?;
+    let mut run = Running(Some(started));
     let mut stdout = Vec::new();
     let mut code = None;
     let cut = async {
@@ -530,13 +568,13 @@ async fn bounded_run(
             None => pending().await,
         }
     };
-    let reading = time::timeout(CLIPBOARD_TIMEOUT, async {
-        while stdout.len() <= MAX_CLIPBOARD_BYTES
+    let reading = time::timeout(timeout, async {
+        while stdout.len() <= limit
             && let Some(event) = run.next().await.map_err(RegistryError::Backend)?
         {
             match event {
                 ExecEvent::Stdout(chunk) => {
-                    let room = MAX_CLIPBOARD_BYTES + 1 - stdout.len();
+                    let room = limit + 1 - stdout.len();
                     stdout.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 }
                 ExecEvent::Stderr(_) => {}
@@ -556,15 +594,12 @@ async fn bounded_run(
     };
     let Ok(read) = read else {
         run.kill().await;
-        return Err(ComputerRefusal::Clipboard(format!(
-            "xclip did not finish in {} seconds",
-            CLIPBOARD_TIMEOUT.as_secs()
-        )));
+        return Ok(None);
     };
     read?;
-    match stdout.len() > MAX_CLIPBOARD_BYTES {
+    match stdout.len() > limit {
         true => run.kill().await,
         false => run.ended(),
     }
-    Ok((stdout, code))
+    Ok(Some((stdout, code)))
 }

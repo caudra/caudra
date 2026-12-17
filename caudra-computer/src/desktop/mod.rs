@@ -1,6 +1,7 @@
 //! Computer desktops: one VNC session per running desktop computer, kept by the server, which
 //! takes the screenshots agents point into and sends their pointer and keyboard input.
 
+pub mod a11y;
 pub mod budget;
 pub mod control;
 #[cfg(debug_assertions)]
@@ -28,6 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
+use self::a11y::{A11yError, Made, Observation, Observations, Shown, Tree};
 use self::control::{AgentCursor, Controls, Fence, HoldError, Refusal};
 use self::input::{Input, Point};
 use self::keys::KeyError;
@@ -103,6 +105,8 @@ pub enum DesktopError {
     Shot(#[from] ShotError),
     #[error(transparent)]
     Key(#[from] KeyError),
+    #[error(transparent)]
+    A11y(#[from] A11yError),
 }
 
 impl From<Refusal> for DesktopError {
@@ -125,6 +129,8 @@ pub struct DesktopTarget {
     pub password_file: PathBuf,
     /// The home of the image's user, whose X authority the desktop's server reads.
     pub home: Option<String>,
+    /// The image's accessibility helper, which reads the active window's elements.
+    pub a11y: Option<String>,
     /// The boot of the desktop, which a session that fails marks not ready.
     pub readiness: Option<Readiness>,
 }
@@ -176,6 +182,15 @@ pub struct Screenshot {
     pub unchanged_since: Option<String>,
     pub width: u32,
     pub height: u32,
+}
+
+/// An observation of a desktop's active window: its elements as the agent is shown them, and the
+/// screenshot their centers count in.
+#[derive(Debug)]
+pub struct Observed {
+    pub id: String,
+    pub screenshot: Screenshot,
+    pub elements: Vec<Shown>,
 }
 
 /// Input the agent sends, and for a pointer call, the screenshot it aims into and the desktop
@@ -242,6 +257,7 @@ pub struct Desktops {
     connect: Connector,
     sessions: Mutex<HashMap<ComputerId, Session>>,
     shots: Mutex<Shots>,
+    observations: Mutex<Observations>,
     encodes: Arc<Semaphore>,
     controls: Controls,
     /// One agent call's input at a time per desktop, from checking its target to reading what it
@@ -255,6 +271,7 @@ impl Desktops {
             connect,
             sessions: Mutex::default(),
             shots: Mutex::default(),
+            observations: Mutex::default(),
             encodes: Arc::new(Semaphore::new(CONCURRENT_ENCODES)),
             controls: Controls::default(),
             serial: Mutex::default(),
@@ -290,6 +307,7 @@ impl Desktops {
         let desktop = (self.connect)(target);
         let replaced = sessions.insert(target.computer, (target.clone(), Arc::clone(&desktop)));
         lock(&self.shots).forget(target.computer);
+        lock(&self.observations).forget(target.computer);
         drop(sessions);
         if let Some((_, replaced)) = replaced {
             replaced.close();
@@ -336,6 +354,7 @@ impl Desktops {
         let mut sessions = lock(&self.sessions);
         let closed = sessions.remove(&computer);
         lock(&self.shots).forget(computer);
+        lock(&self.observations).forget(computer);
         drop(sessions);
         lock(&self.serial).remove(&computer);
         self.controls.close(computer);
@@ -446,6 +465,54 @@ impl Desktops {
             return Err(DesktopError::TookControl);
         }
         Ok(aim)
+    }
+
+    /// Observes `target`'s active window for agent `session`: the elements of `tree`, which the
+    /// helper read just before, and a screenshot they point into, as [`Self::screenshot`] takes
+    /// one, remembered so an `act` can resolve one of its elements again.
+    pub async fn observe(
+        &self,
+        target: &DesktopTarget,
+        session: &str,
+        max_dimension: Option<u32>,
+        fresh: bool,
+        tree: &Tree,
+    ) -> Result<Observed, DesktopError> {
+        let screenshot = self
+            .screenshot(target, session, max_dimension, fresh)
+            .await?;
+        let aim = self.aim(target, session, &screenshot.id)?;
+        let (elements, guards) =
+            a11y::project(tree, aim.geometry(), (screenshot.width, screenshot.height));
+        let made = Made {
+            session: session.to_owned(),
+            screenshot: screenshot.id.clone(),
+            control: aim.control(),
+            window: tree.window.as_ref().map(|window| window.xid),
+            guards,
+        };
+        let id = lock(&self.observations).record(target.computer, made, Instant::now())?;
+        Ok(Observed {
+            id,
+            screenshot,
+            elements,
+        })
+    }
+
+    /// Observation `id` that agent `session` made of `target`, while the user has not taken the
+    /// desktop since.
+    pub fn observation(
+        &self,
+        target: &DesktopTarget,
+        session: &str,
+        id: &str,
+    ) -> Result<Observation, DesktopError> {
+        let observation =
+            lock(&self.observations).find(target.computer, session, id, Instant::now())?;
+        if observation.control != self.controls.generation(target.computer) {
+            return Err(DesktopError::TookControl);
+        }
+        Ok(observation)
     }
 
     /// The screen `aim` shows around `targets`, with a marker on each, as a PNG for the approval
@@ -695,6 +762,7 @@ mod tests {
             guest_port: GUEST_PORT,
             password_file: PathBuf::from(PASSWORD_FILE),
             home: None,
+            a11y: None,
             readiness: None,
         }
     }

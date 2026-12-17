@@ -194,7 +194,7 @@ pub use browser::{
 pub use caudra_link::{CloseCode, LinkError};
 pub use computer_reach::computer_reach;
 #[cfg(all(target_os = "linux", debug_assertions))]
-pub use computers::desktop_clipboard;
+pub use computers::{desktop_clipboard, desktop_element_call};
 #[cfg(debug_assertions)]
 pub use connect::{CA_FILE_VAR, RELAY_ADDRESS_VAR, RELAY_UDP_ADDRESS_VAR};
 pub use connect::{

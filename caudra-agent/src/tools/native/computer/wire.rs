@@ -9,7 +9,7 @@ use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/computers/agent";
@@ -30,6 +30,10 @@ pub const MIN_EXEC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_EXEC_TIMEOUT_SECS: u64 = 600;
 /// The most text one `clipboard` call sets or answers.
 pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+/// How long a `wait_for` waits when the call names no `timeout_sec`.
+pub const DEFAULT_WAIT_SECS: u64 = 10;
+pub const MIN_WAIT_SECS: u64 = 1;
+pub const MAX_WAIT_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCall {
@@ -232,6 +236,38 @@ pub enum AgentRequest {
         #[serde(default)]
         text: Option<String>,
     },
+    /// The elements of computer `name`'s active window, with a screenshot whose pixels their
+    /// centers count in. `marks` draws each element's number on a copy of it.
+    Observe {
+        name: String,
+        #[serde(default)]
+        max_dimension: Option<u32>,
+        #[serde(default)]
+        marks: bool,
+    },
+    /// Sends `op` to the center of element `element` of observation `observation`, once the
+    /// element is found again as it was observed.
+    Act {
+        name: String,
+        observation: String,
+        element: String,
+        op: ElementOp,
+        /// For `type`, the text typed once the element is clicked.
+        #[serde(default)]
+        text: Option<String>,
+        /// Answers a screenshot of the screen once the input settled.
+        #[serde(default)]
+        screenshot: bool,
+    },
+    /// Waits up to `timeout_sec` for exactly one element of role `role` named `label` in the
+    /// active window.
+    WaitFor {
+        name: String,
+        role: String,
+        label: String,
+        #[serde(default)]
+        timeout_sec: Option<u64>,
+    },
     /// Checks that computer `name` has a desktop to show, and answers its size.
     Desktop {
         name: String,
@@ -297,6 +333,17 @@ pub enum PointerButton {
     Right,
 }
 
+/// What an `act` does at an element's center.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ElementOp {
+    Click,
+    DoubleClick,
+    RightClick,
+    /// Clicks, then types the call's text.
+    Type,
+}
+
 impl AgentRequest {
     /// The computer the request acts on, `None` for one about all of them or a terminal, which
     /// the server knows the computer of.
@@ -322,6 +369,9 @@ impl AgentRequest {
             | Self::Type { name, .. }
             | Self::Key { name, .. }
             | Self::Clipboard { name, .. }
+            | Self::Observe { name, .. }
+            | Self::Act { name, .. }
+            | Self::WaitFor { name, .. }
             | Self::Desktop { name }
             | Self::Handoff { name, .. }
             | Self::AwaitHandBack { name, .. }
@@ -370,6 +420,9 @@ impl AgentRequest {
             | Self::Type { .. }
             | Self::Key { .. }
             | Self::Clipboard { .. }
+            | Self::Observe { .. }
+            | Self::Act { .. }
+            | Self::WaitFor { .. }
             | Self::Desktop { .. }
             | Self::Handoff { .. }
             | Self::AwaitHandBack { .. }
@@ -509,4 +562,86 @@ pub struct ControlReply {
 pub struct ClipboardReply {
     pub text: String,
     pub truncated: bool,
+}
+
+/// What `observe` answers: the observation's id, which `act` names, the active window's title,
+/// its elements, the foreground first, and the screenshot their centers count in.
+/// `screenshot_only` is true when the window shows no element, as for an application without
+/// an accessibility tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObserveReply {
+    pub observation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub elements: Vec<ElementReply>,
+    pub truncated: bool,
+    pub screenshot_only: bool,
+    pub screenshot: ScreenshotReply,
+    /// The screenshot with each element's number drawn on it, when the call asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks: Option<MarksReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks_error: Option<String>,
+}
+
+/// An element as the agent is shown it, its center in the pixels of the observation's
+/// screenshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementReply {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub center: [u32; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub states: Vec<String>,
+    /// A terminal's text, its newest characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// An image in base64, a PNG or a JPEG as `mime` says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarksReply {
+    pub mime: String,
+    pub data: String,
+}
+
+/// How an `act` ended. Only `stale_before_input` sent nothing, so only it is safe to retry after
+/// a new observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActResult {
+    StaleBeforeInput,
+    SentEffectUnknown,
+    Changed,
+    Unchanged,
+}
+
+/// What `act` answers: how it ended, why when the input was not sent or its effect is unknown,
+/// and the input's report once it was sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActReply {
+    pub result: ActResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputReply>,
+}
+
+/// What `wait_for` answers: the element found, or why none was, and how long it waited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitForReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<FoundReply>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub waited_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundReply {
+    pub role: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
 }

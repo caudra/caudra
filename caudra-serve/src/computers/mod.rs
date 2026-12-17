@@ -6,6 +6,7 @@
 
 mod agent;
 mod desktop;
+mod observe;
 #[cfg(test)]
 mod parity;
 mod service;
@@ -27,6 +28,7 @@ use caudra_agent::tools::native::computer::wire::{
 use caudra_computer::backend::BackendError;
 use caudra_computer::catalog::{Catalog, CatalogError, CatalogImage};
 use caudra_computer::desktop::DesktopError;
+use caudra_computer::desktop::a11y::A11yError;
 use caudra_computer::desktop::control::HoldError;
 use caudra_computer::desktop::shots::ShotError;
 use caudra_computer::microsandbox::OpenError;
@@ -51,6 +53,8 @@ use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
 #[cfg(debug_assertions)]
 pub use desktop::desktop_clipboard;
+#[cfg(debug_assertions)]
+pub use observe::desktop_element_call;
 pub(crate) use service::ComputerService;
 use service::RuntimeStatus;
 pub(crate) use unavailable::COMPUTERS_PATH;
@@ -165,6 +169,12 @@ impl From<ShotError> for ComputerRefusal {
     }
 }
 
+impl From<A11yError> for ComputerRefusal {
+    fn from(error: A11yError) -> Self {
+        Self::Desktop(error.into())
+    }
+}
+
 impl From<QueryRejection> for ComputerRefusal {
     fn from(rejection: QueryRejection) -> Self {
         Self::Request {
@@ -201,7 +211,14 @@ impl ComputerRefusal {
                 | DesktopError::Key(_)
                 | DesktopError::ScreenChanged
                 | DesktopError::ShotOutdated
-                | DesktopError::Hold(HoldError::NeedsSession | HoldError::Unknown(_)),
+                | DesktopError::Hold(HoldError::NeedsSession | HoldError::Unknown(_))
+                | DesktopError::A11y(
+                    A11yError::Unknown(_)
+                    | A11yError::Expired(_)
+                    | A11yError::Superseded(_)
+                    | A11yError::NoElement { .. }
+                    | A11yError::NoHelper,
+                ),
             ) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::Desktop(DesktopError::Hold(HoldError::OtherSession)) => {
                 (StatusCode::CONFLICT, REASON_USER_CONTROLS)

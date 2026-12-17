@@ -14,10 +14,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use caudra_agent::tools::native::computer::wire::{
+    ActReply, ActResult, AgentRequest, ElementOp, ElementReply, ObserveReply, WaitForReply,
+};
 use caudra_computer::backend::{
     BackendError, Command, ComputerState, ExecEvent, ExecOutput, ExecSpec, FileRead, ProcessSpec,
     PtyAttachment, PtyEvent, PtySize, PtySpec, collect,
 };
+use caudra_computer::desktop::a11y::TERMINAL_ROLE;
 use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
 use caudra_computer::desktop::shots::{Aim, ShotError};
@@ -29,12 +33,13 @@ use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, 
 use caudra_computer::runtime::home::MAX_HOME_BYTES;
 use caudra_computer::runtime::kernel::{self, KernelStatus};
 use caudra_config::ComputersConfig;
-use caudra_serve::desktop_clipboard;
+use caudra_serve::{desktop_clipboard, desktop_element_call};
 use caudra_storage::StateDir;
 use caudra_storage::computers::ComputerStore;
 use color_eyre::Result;
 use color_eyre::eyre::{ensure, eyre};
 use microsandbox::config::set_sdk_msb_path;
+use serde::de::DeserializeOwned;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
 const GATE_ENV: &str = "CAUDRA_COMPUTER_KVM";
@@ -106,6 +111,16 @@ const MAX_CURSOR_EDGE: u32 = 48;
 const BESIDE_CURSOR: u32 = 16;
 /// Clicks beside the blinking cursor, each through the screenshot the last one returned.
 const CLICKS_BESIDE_CURSOR: usize = 3;
+const OPEN_EDITOR: &str = "setsid -f mousepad >/dev/null 2>&1";
+const EDITOR_WINDOW: &str = "xdotool search --sync --onlyvisible --class mousepad";
+const EDITOR_TITLE_END: &str = "Mousepad";
+const MENU_ROLE: &str = "menu";
+const MENU_ITEM_ROLE: &str = "menu item";
+const FILE_MENU: &str = "File";
+const OPEN_ITEM: &str = "Open...";
+const FILE_CHOOSER_ROLE: &str = "file chooser";
+const FILE_CHOOSER: &str = "File Chooser Widget";
+const DIALOG_WAIT_SECS: u64 = 20;
 const WHOLE_FILE: FileRead = FileRead {
     offset: 0,
     length: KEPT.len(),
@@ -136,6 +151,8 @@ fn caudra_runs_computers_as_its_own_runtime() {
 /// Boots `desktop-ubuntu`, clicks into a terminal on its desktop through a scaled screenshot, types
 /// a command over VNC, and reads its output back through the clipboard call the server answers.
 /// Then restarts the computer and checks that the desktop comes back and refuses the old screenshot.
+/// It reads the terminal's text over AT-SPI, opens the editor's Open dialog through its menus
+/// with `act`, and waits for the dialog with `wait_for`.
 /// Last, kills the VNC server in the guest and checks that a start brings the desktop back.
 #[test]
 fn caudra_drives_a_desktop_computer() {
@@ -319,6 +336,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
             None,
         )
         .await?;
+    act_on_the_editor(computers, &desktops, name, &target).await?;
 
     let restarting = Instant::now();
     timed("stopped the desktop computer", computers.stop(name, None)).await?;
@@ -357,6 +375,154 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     .await?;
     ensure!(is_png(&revived), "the screenshot is not a PNG");
     Ok(())
+}
+
+/// Observes the terminal's text, then opens the editor, clicks its File menu and its Open item
+/// as observed elements, and waits for the file chooser. An act on the menu from before the
+/// dialog opened must then send nothing.
+async fn act_on_the_editor(
+    computers: &Arc<Computers>,
+    desktops: &Desktops,
+    name: &str,
+    target: &DesktopTarget,
+) -> Result<()> {
+    let observing = Instant::now();
+    let terminal: ObserveReply = element_call(computers, desktops, observe(name)).await?;
+    eprintln!("observed the terminal in {:?}", observing.elapsed());
+    let text = element_of(&terminal, TERMINAL_ROLE, None)
+        .and_then(|terminal| terminal.text.as_deref())
+        .ok_or_else(|| eyre!("the terminal shows no text: {terminal:?}"))?;
+    ensure!(
+        text.contains(ECHOED),
+        "the terminal's text misses {ECHOED}: {text:?}"
+    );
+
+    let opened = desktop_command(computers, name, target, OPEN_EDITOR).await?;
+    ensure!(opened.code == 0, "{opened:?}");
+    let shown = desktop_command(computers, name, target, EDITOR_WINDOW).await?;
+    ensure!(shown.code == 0, "{shown:?}");
+    let started = Instant::now();
+    let editor = loop {
+        let observed: ObserveReply = element_call(computers, desktops, observe(name)).await?;
+        let active = observed
+            .window
+            .as_deref()
+            .is_some_and(|title| title.ends_with(EDITOR_TITLE_END));
+        if active && element_of(&observed, MENU_ROLE, Some(FILE_MENU)).is_some() {
+            break observed;
+        }
+        ensure!(
+            started.elapsed() < BOOT_WAIT,
+            "the editor never showed its File menu: {observed:?}"
+        );
+        tokio::time::sleep(RETRY).await;
+    };
+    let acting = Instant::now();
+    let menu: ActReply = element_call(
+        computers,
+        desktops,
+        click_on(name, &editor, MENU_ROLE, FILE_MENU)?,
+    )
+    .await?;
+    ensure!(menu.result == ActResult::Changed, "{menu:?}");
+    eprintln!("opened the File menu with act in {:?}", acting.elapsed());
+
+    let menu_open: ObserveReply = element_call(computers, desktops, observe(name)).await?;
+    let open: ActReply = element_call(
+        computers,
+        desktops,
+        click_on(name, &menu_open, MENU_ITEM_ROLE, OPEN_ITEM)?,
+    )
+    .await?;
+    ensure!(
+        matches!(open.result, ActResult::Changed | ActResult::Unchanged),
+        "{open:?}"
+    );
+    let waiting = Instant::now();
+    let dialog: WaitForReply = element_call(
+        computers,
+        desktops,
+        AgentRequest::WaitFor {
+            name: name.to_owned(),
+            role: FILE_CHOOSER_ROLE.to_owned(),
+            label: FILE_CHOOSER.to_owned(),
+            timeout_sec: Some(DIALOG_WAIT_SECS),
+        },
+    )
+    .await?;
+    ensure!(dialog.found.is_some(), "{dialog:?}");
+    eprintln!(
+        "waited {} ms for the file chooser, {:?} in all",
+        dialog.waited_ms,
+        waiting.elapsed()
+    );
+
+    let stale: ActReply = element_call(
+        computers,
+        desktops,
+        click_on(name, &editor, MENU_ROLE, FILE_MENU)?,
+    )
+    .await?;
+    ensure!(
+        stale.result == ActResult::StaleBeforeInput && stale.input.is_none(),
+        "an act on the menu behind the dialog was not refused: {stale:?}"
+    );
+    desktops
+        .send(
+            target,
+            SESSION,
+            Act::untargeted(keys::combos(CLOSE_MENU)?),
+            None,
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Answers `request` as the agent's element calls do, read as `T`.
+async fn element_call<T: DeserializeOwned>(
+    computers: &Arc<Computers>,
+    desktops: &Desktops,
+    request: AgentRequest,
+) -> Result<T> {
+    let answered = desktop_element_call(Arc::clone(computers), desktops, SESSION, request)
+        .await
+        .map_err(|error| eyre!(error))?;
+    Ok(serde_json::from_value(answered)?)
+}
+
+fn observe(name: &str) -> AgentRequest {
+    AgentRequest::Observe {
+        name: name.to_owned(),
+        max_dimension: None,
+        marks: false,
+    }
+}
+
+/// The element of `observed` with `role`, and `label` when one is given.
+fn element_of<'a>(
+    observed: &'a ObserveReply,
+    role: &str,
+    label: Option<&str>,
+) -> Option<&'a ElementReply> {
+    observed
+        .elements
+        .iter()
+        .find(|element| element.role == role && label.is_none_or(|label| element.label == label))
+}
+
+/// A click on the element of `observed` with `role` and `label`.
+fn click_on(name: &str, observed: &ObserveReply, role: &str, label: &str) -> Result<AgentRequest> {
+    let element = element_of(observed, role, Some(label))
+        .ok_or_else(|| eyre!("no {role} {label} in {observed:?}"))?;
+    Ok(AgentRequest::Act {
+        name: name.to_owned(),
+        observation: observed.observation.clone(),
+        element: element.id.clone(),
+        op: ElementOp::Click,
+        text: None,
+        screenshot: false,
+    })
 }
 
 /// Finds the terminal's blinking cursor in `window`, then clicks just right of it a few times, each

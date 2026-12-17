@@ -7,7 +7,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     xfce4 xfce4-terminal dbus dbus-x11 dbus-daemon dbus-system-bus-common libglib2.0-bin \
     gsettings-desktop-schemas tigervnc-standalone-server tigervnc-tools \
     xdotool xclip xauth x11-xserver-utils xfonts-base mousepad procps \
-    at-spi2-core python3-pyatspi gir1.2-atspi-2.0 libatk-adaptor libgail-common \
+    at-spi2-core python3-pyatspi python3-xlib gir1.2-atspi-2.0 libatk-adaptor libgail-common \
     fonts-noto-core fonts-noto-color-emoji ca-certificates curl unzip \
     libasound2t64 libgbm1 libnss3 libgtk-3-0t64 libxss1 libxshmfence1 libvulkan1 \
     && rm -rf /var/lib/apt/lists/* \

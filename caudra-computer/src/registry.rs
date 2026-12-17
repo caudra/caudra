@@ -723,6 +723,7 @@ impl Computers {
             guest_port,
             password_file: secret::password_path(&self.secrets_dir()?, record.id)?,
             home: settings.home(),
+            a11y: settings.capabilities.a11y.clone(),
             readiness: self
                 .desktops
                 .borrow()

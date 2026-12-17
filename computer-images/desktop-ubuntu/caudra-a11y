@@ -1,14 +1,40 @@
 #!/usr/bin/python3
 import json
+import signal
+import sys
 import time
-import pyatspi as spi
-from gi.repository import GLib
 
-MAX_NODES, MAX_DEPTH = 2000, 32
+import pyatspi as spi
+from gi.repository import Atspi, GLib
+from Xlib import X, display
+from Xlib.error import XError
+
+VERSION = 1
+CALL_TIMEOUT_MS = 1500
+PROCESS_TIMEOUT_S = 8
+WALK_BUDGET_S = 5.0
+MAX_VISITED, MAX_KEPT, MAX_DEPTH = 4000, 400, 40
+MAX_OUTPUT = 512 * 1024
+MAX_NAME, MAX_TITLE, MAX_TEXT, MAX_ACTIONS = 512, 512, 4096, 16
+EDGE = 2
+TERMINAL = 'terminal'
+CONTAINERS = {'filler', 'panel', 'scroll pane', 'viewport', 'layered pane', 'split pane',
+              'internal frame', 'root pane', 'glass pane', 'option pane', 'redundant object',
+              'unknown', 'section', 'grouping', 'form', 'scroll bar', 'separator', 'tool bar',
+              'menu bar', 'page tab list', 'tree table', 'table', 'list', 'tree', 'image'}
 STATES = {s: getattr(spi, 'STATE_' + s.upper()) for s in
-          ('focused', 'enabled', 'visible', 'showing', 'editable', 'checked')}
-ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError, AttributeError)
-result = dict(apps=[], visited=0, nodes=0, truncated=False, errors=0)
+          ('focused', 'focusable', 'enabled', 'sensitive', 'editable', 'checked', 'selected',
+           'expanded', 'pressed')}
+ERRORS = (GLib.Error, LookupError, NotImplementedError, RuntimeError, TypeError, AttributeError,
+          ValueError)
+
+
+class Expired(Exception):
+    pass
+
+
+def expire(*_):
+    raise Expired
 
 
 def optional(fn, default=None):
@@ -18,48 +44,258 @@ def optional(fn, default=None):
         return default
 
 
-def bounds(obj):
-    r = obj.queryComponent().getExtents(spi.DESKTOP_COORDS)
-    if r.width > 0 and r.height > 0 and min(r.x, r.y) > -2**30:
-        return dict(x=r.x, y=r.y, w=r.width, h=r.height)
+def contains(outer, inner, edge=0):
+    ox, oy, ow, oh = outer
+    ix, iy, iw, ih = inner
+    return ix >= ox - edge and iy >= oy - edge and ix + iw <= ox + ow + edge and iy + ih <= oy + oh + edge
 
 
-def actions(obj):
-    a = obj.queryAction()
-    return [a.getName(i) for i in range(min(32, a.nActions))]
+def inside(rect, x, y):
+    rx, ry, rw, rh = rect
+    return rx <= x < rx + rw and ry <= y < ry + rh
 
 
-def children(parent, prefix='', depth=0):
-    output = []
-    for i in range(parent.childCount):
-        if result['visited'] >= MAX_NODES or depth > MAX_DEPTH:
-            result['truncated'] = True
-            break
-        result['visited'] += 1
+def prop(win, atom, kind=X.AnyPropertyType):
+    try:
+        p = win.get_full_property(atom, kind)
+    except XError:
+        return None
+    return p.value if p else None
+
+
+class Screen:
+    def __init__(self):
+        self.d = display.Display()
+        self.root = self.d.screen().root
+        self.atom = {n: self.d.intern_atom(n) for n in
+                     ('_NET_ACTIVE_WINDOW', '_NET_WM_PID', '_NET_WM_NAME', 'UTF8_STRING')}
+        geometry = self.root.get_geometry()
+        self.size = (geometry.width, geometry.height)
+        self.stack = []
+        for win in self.root.query_tree().children:
+            try:
+                attrs = win.get_attributes()
+                if attrs.map_state != X.IsViewable:
+                    continue
+                g = win.get_geometry()
+                border = g.border_width
+                rect = (g.x, g.y, g.width + 2 * border, g.height + 2 * border)
+                self.stack.append((win.id, rect, bool(attrs.override_redirect), self.pid(win)))
+            except XError:
+                continue
+
+    def pid(self, win, depth=2):
+        value = prop(win, self.atom['_NET_WM_PID'])
+        if value is not None and len(value):
+            return int(value[0])
+        if depth:
+            try:
+                kids = win.query_tree().children
+            except XError:
+                return None
+            for kid in kids:
+                found = self.pid(kid, depth - 1)
+                if found is not None:
+                    return found
+        return None
+
+    def active(self):
+        value = prop(self.root, self.atom['_NET_ACTIVE_WINDOW'])
+        if value is None or not len(value) or not value[0]:
+            return None
+        win = self.d.create_resource_object('window', int(value[0]))
+        pid = self.pid(win, 0)
+        title = prop(win, self.atom['_NET_WM_NAME'], self.atom['UTF8_STRING'])
         try:
-            obj = parent[i]
-            role = obj.getRoleName()
-            st = obj.getState()
-            states = [s for s, flag in STATES.items() if st.contains(flag)]
-            path = f'{prefix}/{i}' if depth else f'pid:{obj.get_process_id()}'
-            if role in ('frame', 'dialog', 'window') and st.contains(spi.STATE_ICONIFIED):
-                continue
-            kids = children(obj, path, depth+1)
-            if not kids and not ('focused' in states or 'showing' in states and 'visible' in states):
-                continue
-            node = dict(id=path, role=role, name=(obj.name or '')[:512], states=states,
-                        bounds=optional(lambda: bounds(obj)), actions=optional(lambda: actions(obj), []),
-                        children=kids)
-            if 'editable' in states and role != 'password text':
-                node['value'] = optional(lambda: obj.queryText().getText(0, 2048))
-            result['nodes'] += 1
-            output.append(node)
-        except ERRORS:
-            result['errors'] += 1
-    return output
+            g = win.get_geometry()
+            origin = win.translate_coords(self.root, 0, 0)
+            bounds = [-origin.x, -origin.y, g.width, g.height]
+        except XError:
+            return None
+        if isinstance(title, bytes):
+            title = title.decode('utf-8', 'replace')
+        return dict(xid=win.id, pid=pid, title=(title or '')[:MAX_TITLE], bounds=bounds)
+
+    def top(self, x, y):
+        for layer in range(len(self.stack) - 1, -1, -1):
+            if inside(self.stack[layer][1], x, y):
+                return layer
+        return None
 
 
-start = time.monotonic()
-result['apps'] = children(spi.Registry.getDesktop(0))
-result['walk_ms'] = round((time.monotonic()-start)*1000, 1)
-print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+def extents(obj):
+    r = obj.queryComponent().getExtents(spi.DESKTOP_COORDS)
+    if r.width > 0 and r.height > 0 and min(r.x, r.y) > -2 ** 30:
+        return (r.x, r.y, r.width, r.height)
+    return None
+
+
+def native(obj):
+    return obj.app.bus_name, obj.path
+
+
+class Walk:
+    def __init__(self, screen, window, deadline):
+        self.screen, self.window, self.deadline = screen, window, deadline
+        self.visited = self.errors = 0
+        self.truncated = False
+        self.found = []
+
+    def stop(self):
+        if self.visited >= MAX_VISITED or len(self.found) >= MAX_KEPT or time.monotonic() > self.deadline:
+            self.truncated = True
+            return True
+        return False
+
+    def toplevel(self, top):
+        states = top.getState()
+        if states.contains(spi.STATE_ICONIFIED) or not states.contains(spi.STATE_SHOWING):
+            return
+        box = optional(lambda: extents(top))
+        if box is None:
+            return
+        self.consider(top, states, box, (top,))
+        self.node(top, box, (top,), 0)
+
+    def node(self, obj, top_box, ancestors, depth):
+        for i in range(obj.childCount):
+            if self.stop() or depth >= MAX_DEPTH:
+                self.truncated = self.truncated or depth >= MAX_DEPTH
+                return
+            self.visited += 1
+            try:
+                child = obj[i]
+                if child is None:
+                    continue
+                states = child.getState()
+                if not states.contains(spi.STATE_SHOWING):
+                    continue
+                chain = ancestors + (child,)
+                self.consider(child, states, top_box, chain)
+                self.node(child, top_box, chain, depth + 1)
+            except ERRORS:
+                self.errors += 1
+
+    def consider(self, obj, states, top_box, chain):
+        role = obj.getRoleName()
+        flags = [s for s, flag in STATES.items() if states.contains(flag)]
+        if not states.contains(spi.STATE_VISIBLE):
+            return
+        box = optional(lambda: extents(obj))
+        if box is None:
+            return
+        name = (obj.name or '')[:MAX_NAME]
+        actions = optional(lambda: names(obj.queryAction()), [])
+        wanted = (role == TERMINAL or 'focused' in flags or 'editable' in flags
+                  or (name.strip() and (actions or role not in CONTAINERS)))
+        if not wanted:
+            return
+        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
+        width, height = self.screen.size
+        layer = self.screen.top(cx, cy) if 0 <= cx < width and 0 <= cy < height else None
+        covered = layer is None or not self.visible(layer, top_box, chain, cx, cy)
+        bus, path = native(obj)
+        element = dict(bus=bus, path=path, role=role, name=name, states=flags, bounds=list(box),
+                       actions=actions, covered=covered, layer=-1 if covered else layer)
+        if role == TERMINAL:
+            element['text'] = optional(lambda: tail(obj.queryText()), '')
+        self.found.append(element)
+
+    def visible(self, layer, top_box, chain, x, y):
+        _, rect, override, pid = self.screen.stack[layer]
+        if pid != self.window['pid']:
+            return False
+        if override:
+            start = max((i for i in range(len(chain) - 1) if not covers(chain[i], x, y)), default=0)
+            return hit(chain[start:], x, y)
+        return contains(rect, top_box, EDGE) and contains(top_box, rect, EDGE) and hit(chain, x, y)
+
+
+def names(action):
+    return [action.getName(i)[:MAX_NAME] for i in range(min(MAX_ACTIONS, action.nActions))]
+
+
+def tail(text):
+    count = text.characterCount
+    return text.getText(max(0, count - 4 * MAX_TEXT), count).rstrip()[-MAX_TEXT:]
+
+
+def covers(obj, x, y):
+    box = optional(lambda: extents(obj))
+    return box is not None and inside(box, x, y)
+
+
+def hit(chain, x, y):
+    keys = [native(obj) for obj in chain]
+    step = 0
+    while step < len(chain) - 1:
+        current = chain[step]
+        child = optional(lambda: current.queryComponent().getAccessibleAtPoint(x, y, spi.DESKTOP_COORDS))
+        if child is None:
+            step = next((i for i in range(step + 1, len(chain)) if covers(chain[i], x, y)), None)
+            if step is None:
+                return False
+            continue
+        key = native(child)
+        if key not in keys[step + 1:]:
+            return False
+        step = keys.index(key, step + 1)
+    return True
+
+
+def application(pid):
+    desktop = spi.Registry.getDesktop(0)
+    for i in range(desktop.childCount):
+        app = optional(lambda: desktop[i])
+        if app is not None and optional(app.get_process_id) == pid:
+            return app
+    return None
+
+
+def emit(result):
+    elements = result['elements']
+    while True:
+        text = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
+        if len(text.encode()) <= MAX_OUTPUT or not elements:
+            break
+        del elements[len(elements) // 2:]
+        result['truncated'] = True
+    sys.stdout.write(text + '\n')
+
+
+def main():
+    signal.signal(signal.SIGALRM, expire)
+    signal.alarm(PROCESS_TIMEOUT_S)
+    Atspi.set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS * 2)
+    start = time.monotonic()
+    result = dict(version=VERSION, window=None, app=None, elements=[], visited=0, kept=0,
+                  truncated=False, errors=0, walk_ms=0)
+    walk = None
+    try:
+        screen = Screen()
+        window = screen.active()
+        if window is not None and window['pid'] is not None:
+            result['window'] = window
+            app = application(window['pid'])
+            if app is not None:
+                result['app'] = (app.name or '')[:MAX_NAME]
+                walk = Walk(screen, window, start + WALK_BUDGET_S)
+                for i in range(app.childCount):
+                    if walk.stop():
+                        break
+                    try:
+                        walk.toplevel(app[i])
+                    except ERRORS:
+                        walk.errors += 1
+    except Expired:
+        result['truncated'] = True
+    signal.alarm(0)
+    if walk is not None:
+        walk.found.sort(key=lambda e: -e['layer'])
+        result.update(elements=walk.found, visited=walk.visited, kept=len(walk.found),
+                      errors=walk.errors, truncated=result['truncated'] or walk.truncated)
+    result['walk_ms'] = round((time.monotonic() - start) * 1000)
+    emit(result)
+
+
+main()
