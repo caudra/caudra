@@ -32,7 +32,7 @@ import { isSecretAsk, secretQuestion } from "@/chat/question"
 import { RUNNING_TASK, TASK_EXECUTIONS } from "@/chat/shell-view"
 import { OpenShell } from "#web/chat/shells/open-shell"
 import type { Ask, MessageItem, NoticeItem, ToolCallState, Transcript } from "@/chat/types"
-import { CodeBlock } from "#web/chat/code-block"
+import { CommandBlock } from "#web/chat/command-block"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Details } from "#web/chat/tools/bodies/kit"
 import { stateTone } from "#web/components/surfaces/status-pill"
@@ -53,7 +53,6 @@ const COMPACTING = "Compacting context…"
 export const EVENT_DETAILS = "Additional event details"
 export const ASK_KINDS: Record<Ask["kind"], string> = { permission: "Permission", form: "Question", question: "Question" }
 export const SECRET_ASK = "Secret"
-const COMMAND_LANGUAGE = "shellscript"
 /** The way to a background task in Tasks, drawn as the button a child's card opens its conversation with. */
 const TASKS_BUTTON = cn(buttonVariants({ variant: "outline", size: "xs" }), "min-h-0 no-underline max-md:min-h-11 pointer-coarse:min-h-11")
 
@@ -196,7 +195,7 @@ function BackgroundTaskRow({ task }: { task: TaskReport }) {
         </TaskLink>
       </ChildSummary>
       <Details title={CHILD_DETAILS}>
-        {task.command && <CodeBlock text={task.command} language={COMMAND_LANGUAGE} numbered />}
+        {task.command && <CommandBlock command={task.command} numbered />}
         {task.output && <BoundedText text={task.output} className="tool-tail" live={isOpen(execution)} />}
         <Facts
           facts={[

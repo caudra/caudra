@@ -5,6 +5,8 @@ import { nestedScope } from "@/chat/child-calls"
 import { DelegatedCall } from "#web/chat/children/delegated-call"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
 import { CodeBlock } from "#web/chat/code-block"
+import { CommandBlock } from "#web/chat/command-block"
+import { isShellLanguage } from "@/chat/tools/output"
 import { RowDetails, useRowDetailsKey } from "#web/chat/row-details"
 import { CopyMenuItem } from "#web/chat/row-menu"
 import { STICKY_SCOPE } from "#web/chat/sticky"
@@ -56,7 +58,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
       <Nest>
         {open && (
           <div className="tool-body">
-            {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
+            {call.source && (isShellLanguage(call.source.language) ? <CommandBlock command={call.source.code} /> : <CodeBlock text={call.source.code} language={call.source.language} />)}
             {box.held ? (
               <NestedOutputBox ref={box.ref} call={call} output={output} />
             ) : (

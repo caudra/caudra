@@ -10,10 +10,14 @@ import { backToLatest, revealEarlier, shoot } from "./timeline"
 import { startSession } from "./actions"
 import { AT_END_PX } from "../client/src/chat/follow"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../client/src/chat/reasoning-summary"
+import { COMMAND_FORMAT_KEY } from "../src/chat/command-format-setting"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
 const SHELL_ID = "chat-tools-shell"
 const DEFERRED_PREFIX = "chat-tools-deferred"
+const LAID_OUT_PREFIX = "chat-tools-laid-out"
+const CHAINED_COMMAND = "cd web && bun install --frozen-lockfile && bun run build"
+const LAID_OUT_COMMAND = "cd web &&\n  bun install --frozen-lockfile &&\n  bun run build"
 const WINDOW_LINES = 10
 const MORE_LINES = 20
 const SIDE_PARAGRAPHS = 30
@@ -206,6 +210,29 @@ test("a shell command grows as the model writes it and never loses what it showe
   const seen = await page.evaluate(() => (window as unknown as ToolsWindow).draftedTexts)
   expect(seen.at(-1)).toBe(DRAFT_COMMAND)
   for (const [at, text] of seen.slice(1).entries()) expect(text.startsWith(seen[at]!)).toBe(true)
+})
+
+test("a shell command shows laid out until the reader turns that off, for every command after it", async ({ page }) => {
+  await start(page)
+  const { card, output } = fixture("shell")
+  const commandOf = async (id: string) => {
+    await call(page, id, "completed", { toolName: "shell", card, output }, { rawInput: { command: CHAINED_COMMAND } })
+    const row = toolRow(page, id)
+    const toggle = row.locator(".tool-toggle").first()
+    if ((await toggle.getAttribute("aria-expanded")) === "false") await toggle.click()
+    return row.getByTestId("code-block").first()
+  }
+
+  const first = await commandOf(`${LAID_OUT_PREFIX}-1`)
+  await expect(first.locator("code")).toHaveText(LAID_OUT_COMMAND, { useInnerText: true })
+  await first.getByTestId("code-block-format").click()
+  await expect(first.locator("code")).toHaveText(CHAINED_COMMAND, { useInnerText: true })
+  expect(await page.evaluate((key) => localStorage.getItem(key), COMMAND_FORMAT_KEY)).toBe("off")
+
+  const second = await commandOf(`${LAID_OUT_PREFIX}-2`)
+  await expect(second.locator("code")).toHaveText(CHAINED_COMMAND, { useInnerText: true })
+  await expect(second.getByTestId("code-block-format")).toHaveAttribute("aria-pressed", "false")
+  await page.getByTestId("stop").click()
 })
 
 test("a shell that ends a followed timeline keeps its place and height when it settles shorter, and folds once passed", async ({ page }) => {

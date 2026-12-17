@@ -2,6 +2,7 @@ import { useMemo } from "react"
 
 import { isOpen, isUnstarted } from "@/chat/calls"
 import { CodeBlock } from "#web/chat/code-block"
+import { CommandBlock } from "#web/chat/command-block"
 import { DeferredBody } from "#web/chat/deferred-output"
 import { Streaming } from "@/chat/streaming"
 import { ToolContent } from "#web/chat/tool-content"
@@ -40,7 +41,7 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
     <CallDecisionContext value={item}>
       {command && (
         <Streaming value={drafting}>
-          <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />
+          {entry.drafts === "command" ? <CommandBlock command={command} numbered /> : <CodeBlock text={command} language={COMMAND_LANGUAGE} numbered />}
         </Streaming>
       )}
       {box.held ? (
