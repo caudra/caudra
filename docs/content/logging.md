@@ -1,51 +1,42 @@
 ---
 title: "Logging"
-description: "The structured log every run writes, and the two ways to read it."
+description: "Read and filter the local log, set its level, and check what it records."
 ---
 
-Caudra writes one structured JSON record per line to a rotating file. It is on by
-default, stays on your machine, and is the first thing to read when a run does
-something you did not expect.
+Caudra logs each run by default to a rotating file on your machine.
 
-You can read the log in three ways:
+| Reader | Use |
+| --- | --- |
+| `/logs` in the TUI | Follow live records, expand them, and filter with fuzzy matches |
+| `caudra logs` in a shell | Pipe records to `jq` or copy them into a bug report after [checking for private data](#privacy) |
+| Any file reader | Read one JSON record per line |
 
-- `/logs` in the TUI, for a live view with fuzzy filtering and expansion.
-- `caudra logs` in a shell, for piping into `jq` or pasting into a bug report.
-- Any file reader, since each line is plain JSON.
+In `/logs`, the hint row shows the available [keys](/docs/commands/#logs).
 
-In `/logs`, the wheel scrolls the page and clicking the level in the footer
-cycles it. `/` opens a filter field where each term matches as a subsequence
-against the message, the target, the level, and each field on its own. Space
-separates terms and a record has to match all of them, so `provider retry` finds
-a retry from the provider.
-
-A record shows every field it carries, so a wide one runs past the right margin.
-`w` wraps it onto as many rows as it needs and the arrow keys scroll horizontally,
-as in the [Workbench](/docs/workbench/) editor.
-The arrow hint appears only when some content is outside the visible area.
-
-`Tab` on a selected record keeps only the records sharing its narrowest id, so
-you can follow one turn or tool call. A hint row lists the rest. See
-[Commands](/docs/commands/#logs) for the keys.
+| Control | Action |
+| --- | --- |
+| Mouse wheel | Scroll the page |
+| Click the level in the footer | Cycle through levels |
+| `/` | Filter by space-separated terms. Each term must match in order within the message, target, level, or an individual field. Letters need not be adjacent. For example, `provider retry` finds provider retries |
+| `Tab` | Show only records that share the selected record's most specific ID, such as a tool call or turn ID |
+| `w` | Wrap wide records to show all fields |
+| Arrow keys | Scroll horizontally as in the [workbench editor](/docs/workbench/). The hint appears only when content extends beyond the view |
 
 ## Where the file lives
 
-| Platform | Path |
-|----------|------|
+Caudra processes share a log file, so use `session_id` to distinguish records from concurrent sessions.
+
+| Platform | Default path |
+| --- | --- |
 | Linux | `~/.local/state/caudra/logs/caudra.log` |
 | macOS | `~/Library/Application Support/caudra/logs/caudra.log` |
 | Windows | `%APPDATA%\caudra\logs\caudra.log` |
 
-Rotated files sit next to it as `caudra.1.log`, `caudra.2.log`, and so on, with
-the highest number being the oldest. `storage.max_log_bytes_mb` sets when
-rotation happens and `storage.max_log_files` sets how many to keep. Both are in
-[Configuration](/docs/configuration/#storage).
-
-Every Caudra process on the machine appends to the same file, so a record from a
-background session can appear between two records from the one in front of you.
-The `session_id` field tells them apart.
+Rotated files sit alongside `caudra.log` as `caudra.1.log`, `caudra.2.log`, and so on. The highest number is the oldest. In [Configuration](/docs/configuration/#storage), `storage.max_log_bytes_mb` sets the rotation threshold and `storage.max_log_files` sets the file count to keep.
 
 ## What a record looks like
+
+A log record identifies the source of an event and the work it belongs to.
 
 ```json
 {
@@ -63,74 +54,47 @@ The `session_id` field tells them apart.
 }
 ```
 
-`target` identifies which part of Caudra wrote the record. Events that Caudra
-explicitly logs use one of `caudra::agent`, `caudra::provider`, `caudra::tool`, `caudra::mcp`,
-`caudra::permission`, or `caudra::session`, and those are the ones worth
-filtering on. Anything else, including records from dependencies, carries the
-Rust module path it came from, such as `reqwest::connect`.
+| Field | What to look for |
+| --- | --- |
+| `target` | Filter Caudra events by `caudra::agent`, `caudra::provider`, `caudra::tool`, `caudra::mcp`, `caudra::permission`, or `caudra::session`. Other records, including dependency logs, carry the module path that wrote them, such as `reqwest::connect` |
+| `fields.event` | What happened |
+| `fields.outcome` | `ok`, `error`, `cancelled`, or `timeout` |
+| `spans` | During a turn, `session_id` and `turn_id`. Tool calls add `tool` and `tool_use_id`. Filter by `tool_use_id` to follow one call through to its result |
 
-`fields.event` names what happened, and `fields.outcome` is
-one of `ok`, `error`, `cancelled`, or `timeout`.
-
-`spans` carries the correlation ids. A record produced while a turn was running
-has `session_id` and `turn_id`, and a record produced inside a tool call adds
-`tool` and `tool_use_id`. To follow one tool call from dispatch to result, filter
-on its `tool_use_id`.
-
-A line that is not valid JSON, such as a panic backtrace from a dependency, is
-kept as written and treated as an error, so a level filter never hides it.
+Invalid JSON lines, such as a dependency's panic backtrace, appear unchanged as errors at every level.
 
 ## Level
 
-The default level is `info`. Set `storage.log_level` in `caudra.toml` to
-`trace`, `debug`, `info`, `warn`, or `error`.
+`storage.log_level` in `caudra.toml` sets the file log level to `trace`, `debug`, `info` (default), `warn`, or `error`.
 
 ```toml
 [storage]
 log_level = "debug"
 ```
 
-`RUST_LOG` overrides the config for one run, and takes the full
-[`tracing` filter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html),
-so you can raise one target without raising the rest:
+`RUST_LOG` overrides the setting for one run. It accepts the full [`tracing` filter syntax](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html) to select individual targets:
 
 ```bash
 RUST_LOG=caudra::provider=debug caudra
 ```
 
-`RUST_LOG` cannot lower these HTTP targets below `info`: `hyper`,
-`hyper_util`, `reqwest`, `h2`, `h3`, `h3_quinn`, `quinn`, `quinn_proto`, and
-`rustls`. Their `debug` and `trace` lines name the addresses they dial, which
-can include an MCP server address the hub hides.
+Limits:
 
-`RUST_LOG` never affects telemetry export, which has its own filter. See
-[Telemetry](/docs/telemetry/).
+- Even with `RUST_LOG`, Caudra excludes `debug` and `trace` for `hyper`, `hyper_util`, `reqwest`, `h2`, `h3`, `h3_quinn`, `quinn`, `quinn_proto`, and `rustls`. These lines can expose addresses the hub hides, including MCP servers.
+- [Telemetry](/docs/telemetry/) ignores `RUST_LOG`.
 
 ## Privacy
 
-Caudra does not write prompt text, model output, or tool input. It records a prompt
-as `prompt_length` and a tool call as its name, its source, and how long it took.
+By default, Caudra logs prompt length (`prompt_length`) and tool name, source, and duration. It omits prompt text, model output, and tool input.
 
-Caudra writes provider error messages in full, because they are usually the only
-explanation for a failed run and they stay on your machine. A provider that
-echoes the request back in an error body puts that body in the log, so read the
-file before pasting it into an issue. The collector receives only the status
-code.
+Check the log before sharing it. The file includes full provider errors to explain failures, and a provider can echo your request in the error body. The collector gets only the status code.
 
-The opt-ins live under `telemetry`: `log_user_prompts` adds the prompt and
-`log_tool_details` adds the tool input, to the log file and to the collector
-together. Both require `telemetry.enabled`, so with telemetry off the text is
-never written anywhere. Turn them on while debugging and off afterwards.
-[Telemetry](/docs/telemetry/#what-does-not) lists what each one adds.
+With `telemetry.enabled` on, [telemetry opt-ins](/docs/telemetry/#what-does-not) add prompt text (`log_user_prompts`) or tool input (`log_tool_details`) to both the file and the collector. Use these only while debugging.
 
 ## Writing
 
-The writer runs on its own thread and the agent never waits for it. When records
-arrive faster than the disk can write them, the writer drops the newest records
-and logs a warning with the count. This keeps a slow disk from slowing a run.
-Caudra flushes the queue on a clean exit and on a panic, so the record that
-explains a crash reaches the file.
+A slow disk does not stall the agent.
 
-Lua plugins write to the same file through `caudra.log.info|warn|error`. They
-run only when `experimental.lua_plugins` is on. See
-[Plugins](/docs/plugins/#development-loop).
+- If the disk falls behind, Caudra drops the newest records. The `log records dropped` warning gives the count in `dropped`.
+- Caudra writes pending records on clean exit and on panic.
+- With `experimental.lua_plugins` on, experimental [Lua plugins](/docs/plugins/#development-loop) write to the same file with `caudra.log.info`, `caudra.log.warn`, and `caudra.log.error`.
