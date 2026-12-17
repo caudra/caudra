@@ -19,6 +19,11 @@ use crate::types::{
     SourceCodeRefsOutput,
 };
 
+/// Joins an owner to a member's name in a row, in the spelling `source_code_refs` accepts back.
+const OWNER_SEPARATOR: &str = "::";
+/// Definitions an ambiguous selector's header locates before it counts the rest.
+const MAX_LOCATED_MATCHES: usize = 8;
+
 /// Renders the content block for a tool result.
 pub trait ModelText {
     fn model_text(&self) -> Cow<'_, str>;
@@ -70,11 +75,16 @@ fn footer(summary: &GraphSummary) -> String {
     format!("[{}]", parts.join("; "))
 }
 
-/// `name  kind  path:start-end  callers/calls`, one per line.
+/// `Owner::name  kind  path:start-end  callers/calls`, one per line.
 fn symbol_line(symbol: &RankedSymbol) -> String {
     let test = if symbol.test_scope { " [test]" } else { "" };
+    let owner = symbol
+        .owner
+        .as_deref()
+        .map(|owner| format!("{owner}{OWNER_SEPARATOR}"))
+        .unwrap_or_default();
     format!(
-        "{} {} {}:{}-{} in={} out={}{}",
+        "{owner}{} {} {}:{}-{} in={} out={}{}",
         symbol.name,
         symbol.kind,
         symbol.path,
@@ -109,22 +119,23 @@ const SYMBOL_LEGEND: &str = "name kind path:lines in=referencing out=referenced 
      miss dynamic dispatch, callbacks and macros; 0 means none found)";
 const SITES_LEGEND: &str = "at=call-site lines, path:line in another file";
 const NAME_ONLY_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen";
+const NAME_ONLY_WALK_LEGEND: &str = "~name=linked by name alone, the receiver's type was never seen; \
+     past hop 1, every path from the row crosses such a link";
 
 impl ModelText for SourceCodeContextOutput {
     fn model_text(&self) -> Cow<'_, str> {
-        let mut lines = vec![
-            format!(
-                "read as {} ({}); confidence {} at {}% separation",
-                self.shape, self.shape_reason, self.confidence, self.margin_percent
-            ),
-            SYMBOL_LEGEND.to_owned(),
-        ];
+        let mut lines = vec![format!(
+            "read as {} ({}); confidence {} at {}% separation",
+            self.shape, self.shape_reason, self.confidence, self.margin_percent
+        )];
         if self.results.is_empty() {
             lines.push(
                 "no symbol matched this task; nothing is returned rather than the repository's \
                  busiest symbols, which would answer a question that was not asked"
                     .to_owned(),
             );
+        } else {
+            lines.push(SYMBOL_LEGEND.to_owned());
         }
         lines.extend(self.results.iter().map(symbol_line));
         if self.truncated {
@@ -143,10 +154,26 @@ impl ModelText for SourceCodeRefsOutput {
         let walked = self.depth > 1;
         let mut lines = Vec::new();
         if self.matched.len() > 1 {
+            let mut located: Vec<String> = self
+                .matched
+                .iter()
+                .take(MAX_LOCATED_MATCHES)
+                .map(|definition| format!("{}:{}", definition.path, definition.line_start))
+                .collect();
+            if self.matched.len() > MAX_LOCATED_MATCHES {
+                located.push(format!(
+                    "+{} more",
+                    self.matched.len() - MAX_LOCATED_MATCHES
+                ));
+            }
             lines.push(format!(
-                "`{}` names {} definitions; this is their union",
+                "`{}` names {} definitions ({}); this is their union. Select one as `Owner::{}` \
+                 or `path::{}`",
                 self.symbol,
-                self.matched.len()
+                self.matched.len(),
+                located.join(", "),
+                self.matched[0].name,
+                self.matched[0].name
             ));
         }
         if walked {
@@ -156,18 +183,25 @@ impl ModelText for SourceCodeRefsOutput {
                 .enumerate()
                 .map(|(hop, count)| format!("hop {}: {count}", hop + 1))
                 .collect();
-            lines.push(format!(
+            let mut summary = format!(
                 "{} symbols reach {} within {} hops ({}); {} of them are tests",
                 self.total,
                 self.symbol,
                 self.depth,
                 hops.join(", "),
                 self.tests_reaching.unwrap_or_default()
-            ));
-            if self.tests_reaching == Some(0) && !self.references.is_empty() {
+            );
+            if self.tests_possibly_reaching > 0 {
+                summary.push_str(&format!(
+                    ", and {} more tests reach it only through a ~name link",
+                    self.tests_possibly_reaching
+                ));
+            }
+            lines.push(summary);
+            if self.tests_reaching == Some(0) && self.total > 0 {
                 lines.push(
-                    "no test reaches this symbol within the walked depth, so the change has no \
-                     existing coverage this map can see"
+                    "no test reaches this symbol through proven calls within the walked depth, so \
+                     the change has no existing coverage this map can confirm"
                         .to_owned(),
                 );
             }
@@ -184,12 +218,23 @@ impl ModelText for SourceCodeRefsOutput {
                 self.declined, self.symbol
             ));
         }
-        lines.push(SYMBOL_LEGEND.to_owned());
+        if !self.references.is_empty() {
+            lines.push(SYMBOL_LEGEND.to_owned());
+        }
         if self.references.iter().any(|row| !row.sites.is_empty()) {
             lines.push(SITES_LEGEND.to_owned());
         }
         if self.references.iter().any(|row| row.name_only) {
-            lines.push(NAME_ONLY_LEGEND.to_owned());
+            let legend = if self
+                .references
+                .iter()
+                .any(|row| row.name_only && row.hops > 1)
+            {
+                NAME_ONLY_WALK_LEGEND
+            } else {
+                NAME_ONLY_LEGEND
+            };
+            lines.push(legend.to_owned());
         }
         if self.references.is_empty() {
             lines.push(format!(
@@ -199,8 +244,9 @@ impl ModelText for SourceCodeRefsOutput {
         }
         lines.extend(self.references.iter().map(|row| reference_line(self, row)));
         if self.truncated {
+            let narrower = if walked { "a lower `depth`" } else { "`path`" };
             lines.push(format!(
-                "[truncated: showing {} of {}]",
+                "[truncated: showing {} of {}; a higher `limit` shows more, {narrower} fewer]",
                 self.shown, self.total
             ));
         }
@@ -244,6 +290,7 @@ mod tests {
     fn symbol(name: &str) -> RankedSymbol {
         RankedSymbol {
             name: name.to_owned(),
+            owner: None,
             kind: "function".to_owned(),
             path: "src/a.rs".to_owned(),
             line_start: 1,
@@ -298,6 +345,7 @@ mod tests {
                 Vec::new()
             },
             tests_reaching: (depth > 1).then_some(0),
+            tests_possibly_reaching: 0,
             references,
             declined: 0,
             truncated: false,
@@ -395,6 +443,18 @@ mod tests {
     }
 
     #[test]
+    fn tests_reached_only_through_a_guess_are_counted_apart() {
+        let mut guessed = row("beta", &[], 0, true);
+        guessed.hops = 2;
+        let mut output = refs(vec![guessed], 3);
+        output.tests_possibly_reaching = 2;
+        let text = output.model_text().into_owned();
+        assert!(text.contains("0 of them are tests, and 2 more tests reach it only through"));
+        assert!(text.contains("hop 2 beta function"));
+        assert!(text.contains(NAME_ONLY_WALK_LEGEND), "{text}");
+    }
+
+    #[test]
     fn declined_calls_are_disclosed() {
         let mut output = refs(Vec::new(), 1);
         output.declined = 12;
@@ -411,6 +471,56 @@ mod tests {
         let text = refusal.model_text();
         assert!(text.contains("did you mean: alpha"));
         assert!(text.contains("refusal, not a count of zero"));
+    }
+
+    #[test]
+    fn an_ambiguous_selector_locates_every_definition_it_unites() {
+        let mut output = refs(Vec::new(), 1);
+        output.matched = (1..=MAX_LOCATED_MATCHES + 2)
+            .map(|line| SymbolRef {
+                line_start: line,
+                ..seed()
+            })
+            .collect();
+        let text = output.model_text().into_owned();
+        assert!(
+            text.contains("(src/a.rs:1, src/a.rs:2, src/a.rs:3, src/a.rs:4, src/a.rs:5, src/a.rs:6, src/a.rs:7, src/a.rs:8, +2 more)"),
+            "{text}"
+        );
+        assert!(text.contains("`Owner::alpha` or `path::alpha`"), "{text}");
+    }
+
+    #[test_case(1, "a higher `limit` shows more, `path` fewer" ; "one hop")]
+    #[test_case(3, "a higher `limit` shows more, a lower `depth` fewer" ; "a walk")]
+    fn a_truncated_reference_page_names_the_parameter_to_change(depth: usize, expected: &str) {
+        let mut output = refs(vec![row("beta", &[], 0, false)], depth);
+        output.total = 5;
+        output.truncated = true;
+        let text = output.model_text().into_owned();
+        assert!(text.contains(expected), "{text}");
+    }
+
+    #[test]
+    fn a_page_without_rows_carries_no_row_legend() {
+        assert!(!refs(Vec::new(), 1).model_text().contains(SYMBOL_LEGEND));
+        assert!(
+            !context(Vec::new(), summary())
+                .model_text()
+                .contains(SYMBOL_LEGEND)
+        );
+    }
+
+    #[test]
+    fn an_external_refusal_names_the_files_using_it() {
+        let refusal = SelectorRefusal::external(
+            "to_string".to_owned(),
+            5,
+            &["src/a.rs", "src/b.rs", "src/c.rs"],
+            42,
+        );
+        let text = refusal.model_text();
+        assert!(text.contains("5 files use it (src/a.rs, src/b.rs, src/c.rs and 2 more)"));
+        assert!(!text.contains("did you mean"));
     }
 
     #[test]

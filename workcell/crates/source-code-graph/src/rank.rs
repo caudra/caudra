@@ -273,6 +273,33 @@ pub fn reaching_hops(
     hops: usize,
     limit: usize,
 ) -> Vec<(NodeId, usize)> {
+    walk_back(graph, seeds, hops, limit, |_| true)
+}
+
+/// The symbols that reach a seed within `hops` along a path made only of proven edges, ascending.
+///
+/// A name-only edge is a guess, so a symbol reached through one is only possibly affected by a
+/// change. A longer proven path still makes it a proven reacher, which is why this is a walk of its
+/// own rather than a flag carried along the shortest path [`reaching_hops`] reports.
+#[must_use]
+pub fn proven_reaching(graph: &Graph, seeds: &[NodeId], hops: usize) -> Vec<NodeId> {
+    let mut reached: Vec<NodeId> = walk_back(graph, seeds, hops, graph.node_count(), |weight| {
+        weight > 0.0
+    })
+    .into_iter()
+    .map(|(node, _)| node)
+    .collect();
+    reached.sort_unstable();
+    reached
+}
+
+fn walk_back(
+    graph: &Graph,
+    seeds: &[NodeId],
+    hops: usize,
+    limit: usize,
+    follows: impl Fn(f64) -> bool,
+) -> Vec<(NodeId, usize)> {
     let nodes = graph.node_count();
     if nodes == 0 || hops == 0 {
         return Vec::new();
@@ -295,7 +322,10 @@ pub fn reaching_hops(
         // not depend on the order the seeds happened to arrive in.
         frontier.sort_unstable();
         for &target in &frontier {
-            for (source, _) in graph.in_edges(target) {
+            for (source, weight) in graph.in_edges(target) {
+                if !follows(weight) {
+                    continue;
+                }
                 if let Some(slot) = seen.get_mut(source as usize)
                     && !*slot
                 {
@@ -660,6 +690,38 @@ mod tests {
         let mut sorted = reached.clone();
         sorted.sort_unstable();
         assert_eq!(reached, sorted);
+    }
+
+    #[test]
+    fn a_proven_reacher_needs_a_path_of_proven_edges_however_long() {
+        // `guess` reaches `render` only through a call whose receiver nothing types, and `top`
+        // only through `guess`. `both` reaches it through `guess` and, one hop further, through
+        // `sure`'s typed call, so a longer proven path still proves it.
+        let (facts, graph) = build(&[
+            (
+                "src/w.rs",
+                "pub struct Widget;\nimpl Widget { pub fn render(&self) {} }",
+            ),
+            (
+                "src/g.rs",
+                "fn guess(x: Thing) { x.render(); }\nfn top() { guess(); }",
+            ),
+            (
+                "src/s.rs",
+                "fn sure(w: &Widget) { w.render(); }\nfn both() { guess(); sure(); }",
+            ),
+        ]);
+        let render = facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == "render")
+            .expect("render")
+            .node;
+        let proven = proven_reaching(&graph, &[render], 3);
+        let mut expected = vec![node(&facts, "sure"), node(&facts, "both")];
+        expected.sort_unstable();
+        assert_eq!(proven, expected);
+        assert_eq!(reaching(&graph, &[render], 3, 100).len(), 4);
     }
 
     #[test]

@@ -280,7 +280,7 @@ fn section_notes(section: &str) -> &'static [&'static str] {
     match section {
         CODE_INTELLIGENCE => &[
             "The code tools and `file_index` read 39 languages and formats: Rust, Python, TypeScript, JavaScript, Gleam, Go, HTML, Java, C, C++, CUDA, Objective-C, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown, Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake, Protobuf, XML, and TLA+.",
-            "Every count and reach set is a lower bound. A call made through dynamic dispatch, a callback, or a macro adds no edge, so a count of zero means that none was found. A symbol name that matches nothing is refused with up to five close matches to try.",
+            "Every count and reach set is a lower bound. A call made through dynamic dispatch, a callback, or a macro adds no edge, so a count of zero means that none was found. A symbol name that matches nothing is refused with up to five close matches to try. A name that files use but the tree never defines, such as a library function, is refused as external, with a few of the files that use it.",
         ],
         _ => &[],
     }

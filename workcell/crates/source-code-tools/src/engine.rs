@@ -1,17 +1,19 @@
 //! Building one graph and answering the two questions against it.
 //!
-//! Each tool call builds a graph, answers, and drops it. The group is stateless between calls
-//! except for the extraction cache, which is a cost decision that cannot change an answer: the
-//! engine's warm==cold gate is what makes that claim checkable rather than aspirational.
+//! A graph is built from one crawl and answers every call whose crawl matches it. The group keeps
+//! the last few graphs and the extraction cache between calls, both cost decisions that cannot
+//! change an answer: the warm==cold gate is what makes that claim checkable rather than
+//! aspirational.
 
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, HashMap},
+    sync::OnceLock,
 };
 
 use workcell_source_code_graph::{
-    CallSite, Facts, FactsCache, Graph, NodeId, Ranking, SymbolKind, Teleport, ingest_cached,
-    pagerank, reaching_hops, resolve, retrieve,
+    CallSite, Definition, Facts, FactsCache, Graph, LexicalIndex, NodeId, Ranking, SymbolKind,
+    Teleport, ingest_cached, pagerank, proven_reaching, reaching_hops, resolve, retrieve,
 };
 
 use crate::{
@@ -34,6 +36,11 @@ const BYTES_PER_TOKEN: usize = 4;
 /// Call sites listed on one row. Past this the row says how many more there are, so a symbol called
 /// from one loop body a hundred times does not crowd out every other caller.
 const MAX_SITES_PER_ROW: usize = 16;
+const OWNER_SEPARATOR: &str = "::";
+/// `Owner.name`, the member spelling of languages other than Rust.
+const MEMBER_SEPARATOR: char = '.';
+/// Files an external answer names before it counts the rest.
+const MAX_EXTERNAL_SAMPLE: usize = 3;
 
 /// A calibrated token estimate for a byte count.
 #[must_use]
@@ -71,12 +78,25 @@ fn edit_distance(left: &str, right: &str, ceiling: usize) -> usize {
     previous[right.len()]
 }
 
+/// Every row a references walk reached, with counts taken over all of them.
+#[derive(Debug)]
+pub struct Reach {
+    pub rows: Vec<ReferenceRow>,
+    pub by_depth: Vec<usize>,
+    /// Test-scope rows joined to the seed by a path of proven edges.
+    pub tests_proven: usize,
+    /// Test-scope rows every path from which crosses a name-only link.
+    pub tests_possible: usize,
+}
+
 /// A built graph over one crawl.
 pub struct SourceCodeGraph {
     pub facts: Facts,
     pub graph: Graph,
     pub ranking: Ranking,
     out_adjacency: Vec<Vec<NodeId>>,
+    /// Built by the first retrieval, since a graph that only answers references never needs it.
+    lexical: OnceLock<LexicalIndex>,
     pub summary: GraphSummary,
 }
 
@@ -153,6 +173,7 @@ impl SourceCodeGraph {
             graph,
             ranking,
             out_adjacency,
+            lexical: OnceLock::new(),
             summary,
         }
     }
@@ -184,6 +205,7 @@ impl SourceCodeGraph {
         let definition = self.facts.definition(node)?;
         Some(RankedSymbol {
             name: definition.name.clone(),
+            owner: definition.owner.clone(),
             kind: kind_name(definition.kind).to_owned(),
             path: self.facts.path_of(node).unwrap_or_default().to_owned(),
             line_start: definition.lines.start,
@@ -215,8 +237,9 @@ impl SourceCodeGraph {
 
     /// Resolves a selector to every definition it names.
     ///
-    /// A selector may be a bare name or `path::name`, where `path` is any suffix of the defining
-    /// file's path. Matching every definition rather than picking one is deliberate: two symbols
+    /// A selector may be a bare name, `Owner::name` or `Owner.name` for a member of a type, or
+    /// `path::name`, where `path` is any suffix of the defining file's path. An owner is tried
+    /// before a path. Matching every definition rather than picking one is deliberate: two symbols
     /// can legitimately share a name, and choosing between them silently would answer a question
     /// about one while the caller was asking about the other.
     pub fn select(
@@ -224,30 +247,90 @@ impl SourceCodeGraph {
         selector: &str,
         limits: &SourceCodeGraphLimits,
     ) -> Result<Vec<NodeId>, SelectorRefusal> {
-        let (path_hint, name) = split_selector(selector);
-        let matched: Vec<NodeId> = self
-            .facts
-            .definitions
-            .iter()
-            .filter(|definition| definition.name == name)
-            .filter(|definition| {
-                path_hint.is_none_or(|hint| {
-                    self.facts
-                        .path_of(definition.node)
-                        .is_some_and(|path| path_matches(path, hint))
-                })
-            })
-            .map(|definition| definition.node)
-            .collect();
-
+        let (hint, name) = split_selector(selector);
+        let named = |name: &str| -> Vec<&Definition> {
+            self.facts
+                .definitions
+                .iter()
+                .filter(|definition| definition.name == name)
+                .collect()
+        };
+        let owned_by = |candidates: &[&Definition], hint: &str| -> Vec<NodeId> {
+            let owner = hint.rsplit(OWNER_SEPARATOR).next().unwrap_or(hint);
+            candidates
+                .iter()
+                .filter(|definition| definition.owner.as_deref() == Some(owner))
+                .map(|definition| definition.node)
+                .collect()
+        };
+        let candidates = named(name);
+        let matched: Vec<NodeId> = match hint {
+            None => candidates
+                .iter()
+                .map(|definition| definition.node)
+                .collect(),
+            Some(hint) => {
+                let owned = owned_by(&candidates, hint);
+                if owned.is_empty() {
+                    candidates
+                        .iter()
+                        .filter(|definition| {
+                            self.facts
+                                .path_of(definition.node)
+                                .is_some_and(|path| path_matches(path, hint))
+                        })
+                        .map(|definition| definition.node)
+                        .collect()
+                } else {
+                    owned
+                }
+            }
+        };
         if !matched.is_empty() {
             return Ok(matched);
+        }
+        if hint.is_none()
+            && let Some((owner, member)) = selector.rsplit_once(MEMBER_SEPARATOR)
+            && !owner.is_empty()
+        {
+            let owned = owned_by(&named(member), owner);
+            if !owned.is_empty() {
+                return Ok(owned);
+            }
+        }
+        if candidates.is_empty() {
+            let using = self.files_using(name);
+            if !using.is_empty() {
+                let sample: Vec<&str> = using.iter().take(MAX_EXTERNAL_SAMPLE).copied().collect();
+                return Err(SelectorRefusal::external(
+                    selector.to_owned(),
+                    using.len(),
+                    &sample,
+                    self.facts.definitions.len(),
+                ));
+            }
         }
         Err(SelectorRefusal::new(
             selector.to_owned(),
             self.suggest(name, limits.max_suggestions),
             self.facts.definitions.len(),
         ))
+    }
+
+    /// Paths of the files that reference or mention `name`, sorted.
+    fn files_using(&self, name: &str) -> Vec<&str> {
+        let referencing = self
+            .facts
+            .references
+            .iter()
+            .filter(|reference| reference.name == name)
+            .filter_map(|reference| self.facts.file(reference.file));
+        let mentioning = self.facts.files.iter().filter(|file| file.mentions(name));
+        let paths: BTreeSet<&str> = referencing
+            .chain(mentioning)
+            .map(|file| file.path.as_str())
+            .collect();
+        paths.into_iter().collect()
     }
 
     /// Known names nearest `name` by edit distance, deduplicated and ordered.
@@ -281,15 +364,16 @@ impl SourceCodeGraph {
     /// caller wants. Callees keep the order the body calls them in: ranking a body's calls by global
     /// importance floats the utilities every body calls to the top and buries what this one does.
     #[must_use]
-    pub fn references(
-        &self,
-        seeds: &[NodeId],
-        direction: Direction,
-        depth: usize,
-    ) -> (Vec<ReferenceRow>, Vec<usize>) {
+    pub fn references(&self, seeds: &[NodeId], direction: Direction, depth: usize) -> Reach {
         let seed_set: BTreeSet<NodeId> = seeds.iter().copied().collect();
+        let walked = direction == Direction::Callers && depth > 1;
+        let proven = if walked {
+            proven_reaching(&self.graph, seeds, depth)
+        } else {
+            Vec::new()
+        };
         let reached: Vec<(NodeId, usize)> = match direction {
-            Direction::Callers if depth > 1 => {
+            Direction::Callers if walked => {
                 reaching_hops(&self.graph, seeds, depth, self.graph.node_count())
             }
             Direction::Callers => seeds
@@ -310,6 +394,7 @@ impl SourceCodeGraph {
         nodes.dedup_by_key(|(node, _)| *node);
 
         let mut by_depth = vec![0_usize; depth];
+        let (mut tests_proven, mut tests_possible) = (0, 0);
         let mut rows: Vec<(ReferenceRow, Option<(u32, usize)>)> = nodes
             .into_iter()
             .filter_map(|(node, hops)| {
@@ -320,8 +405,20 @@ impl SourceCodeGraph {
                 let (sites, name_only) = if hops == 1 {
                     self.sites_between(seeds, node, direction)
                 } else {
-                    (Vec::new(), false)
+                    (Vec::new(), proven.binary_search(&node).is_err())
                 };
+                if symbol.test_scope {
+                    let proven_reacher = if walked {
+                        proven.binary_search(&node).is_ok()
+                    } else {
+                        !name_only
+                    };
+                    if proven_reacher {
+                        tests_proven += 1;
+                    } else {
+                        tests_possible += 1;
+                    }
+                }
                 let first = sites.first().map(|site| (site.file, site.byte));
                 let sites_total = sites.len();
                 let sites = sites
@@ -357,7 +454,12 @@ impl SourceCodeGraph {
         if depth == 1 {
             by_depth.clear();
         }
-        (rows.into_iter().map(|(row, _)| row).collect(), by_depth)
+        Reach {
+            rows: rows.into_iter().map(|(row, _)| row).collect(),
+            by_depth,
+            tests_proven,
+            tests_possible,
+        }
     }
 
     /// The call sites joining `node` to any seed, in source order, and whether every edge between
@@ -408,7 +510,10 @@ impl SourceCodeGraph {
     /// Task-shaped retrieval over the built graph.
     #[must_use]
     pub fn retrieve(&self, task: &str, limit: usize) -> retrieve::Retrieval {
-        retrieve::retrieve(&self.facts, &self.ranking, task, limit)
+        let index = self
+            .lexical
+            .get_or_init(|| LexicalIndex::build(&self.facts));
+        retrieve::retrieve(&self.facts, &self.ranking, index, task, limit)
     }
 }
 

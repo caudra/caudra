@@ -68,3 +68,21 @@
         object: (_) @receiver
         attribute: (identifier) @name)
   ]) @reference.call
+
+(class_definition
+  superclasses: (argument_list
+    [
+      (identifier) @name
+      (attribute attribute: (identifier) @name)
+    ] @reference.extends))
+
+; ---- mentions ----
+; Names the file imports, calls bare (a class it constructs among them) or spells as an annotation:
+; the evidence that a member call on an untyped receiver may reach a method of that type.
+
+(import_statement name: (dotted_name (identifier) @mention))
+(import_statement name: (aliased_import alias: (identifier) @mention))
+(import_from_statement name: (dotted_name (identifier) @mention))
+(import_from_statement name: (aliased_import alias: (identifier) @mention))
+(call function: (identifier) @mention)
+(type (identifier) @mention)

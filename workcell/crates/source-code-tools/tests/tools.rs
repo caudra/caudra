@@ -35,8 +35,12 @@ const TREE: &[(&str, &str)] = &[
 ];
 
 async fn group() -> (TempDir, SourceCodeGraphToolGroup) {
+    group_of(TREE).await
+}
+
+async fn group_of(files: &[(&str, &str)]) -> (TempDir, SourceCodeGraphToolGroup) {
     let directory = TempDir::new().expect("temp dir");
-    for (path, contents) in TREE {
+    for (path, contents) in files {
         let full = directory.path().join(path);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).expect("mkdir");
@@ -384,6 +388,25 @@ async fn an_unknown_symbol_is_refused_with_candidates_not_answered_with_zero() {
 }
 
 #[tokio::test]
+async fn a_name_the_tree_uses_but_never_defines_is_answered_as_external() {
+    let directory = TempDir::new().expect("temp dir");
+    std::fs::write(
+        directory.path().join("lib.rs"),
+        "use serde::Serialize;\npub fn save() { serde_json::to_string(&1); }\n",
+    )
+    .expect("write");
+    let group = SourceCodeGraphToolGroup::new(directory.path(), None)
+        .await
+        .expect("group");
+    let refusal = refs(&group, refs_input("to_string", Direction::Callers, None))
+        .await
+        .expect_err("nothing in the tree defines to_string");
+    assert!(refusal.reason.contains("is external"), "{}", refusal.reason);
+    assert!(refusal.reason.contains("lib.rs"), "{}", refusal.reason);
+    assert!(refusal.did_you_mean.is_empty());
+}
+
+#[tokio::test]
 async fn a_symbol_that_exists_with_no_callers_is_a_zero_not_a_refusal() {
     // The distinction the refusal type exists to preserve.
     let (_directory, group) = group().await;
@@ -431,6 +454,59 @@ async fn a_walk_reports_hop_distance_and_the_tests_that_reach_it() {
     );
 }
 
+#[test_case::test_case(1 ; "one row shown")]
+#[test_case::test_case(2 ; "two rows shown")]
+#[test_case::test_case(200 ; "every row shown")]
+#[tokio::test]
+async fn tests_reaching_counts_the_whole_walk_not_the_page(limit: usize) {
+    let (_directory, group) = group().await;
+    let output = refs(
+        &group,
+        SourceCodeRefsInput {
+            limit: Some(limit),
+            ..refs_input(NORMALIZE, Direction::Callers, Some(3))
+        },
+    )
+    .await
+    .expect("resolved");
+    assert_eq!(output.tests_reaching, Some(1));
+    assert_eq!(output.total, 4);
+}
+
+#[tokio::test]
+async fn a_test_reached_only_through_a_guess_is_counted_apart() {
+    let directory = TempDir::new().expect("temp dir");
+    for (path, contents) in [
+        (
+            "src/w.rs",
+            "pub struct Widget;\nimpl Widget { pub fn render(&self) {} }\n",
+        ),
+        ("src/g.rs", "pub fn guess(x: Thing) { x.render(); }\n"),
+        (
+            "tests/g_test.rs",
+            "#[test]\nfn covers_guess() { guess(); }\n",
+        ),
+    ] {
+        let full = directory.path().join(path);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(full, contents).expect("write");
+    }
+    let group = SourceCodeGraphToolGroup::new(directory.path(), None)
+        .await
+        .expect("group");
+    let output = refs(&group, refs_input("render", Direction::Callers, Some(2)))
+        .await
+        .expect("resolved");
+    assert_eq!(output.tests_reaching, Some(0));
+    assert_eq!(output.tests_possibly_reaching, 1);
+    let test = output
+        .references
+        .iter()
+        .find(|row| row.symbol.name == "covers_guess")
+        .expect("the test sits two hops out");
+    assert!(test.name_only, "its only path crosses the guessed call");
+}
+
 #[tokio::test]
 async fn a_qualified_selector_picks_between_same_named_definitions() {
     let directory = TempDir::new().expect("temp dir");
@@ -461,6 +537,37 @@ async fn a_qualified_selector_picks_between_same_named_definitions() {
     assert_eq!(one.matched[0].path, "src/beta.rs");
 }
 
+#[test_case::test_case("Store::save", "src/store.ts" ; "an owner path in a typescript file")]
+#[test_case::test_case("Store.save", "src/store.ts" ; "an owner member in a typescript file")]
+#[test_case::test_case("Shelf::save", "src/shelf.rs" ; "an owner path in a rust file")]
+#[tokio::test]
+async fn an_owner_selector_picks_that_types_member(selector: &str, path: &str) {
+    let (_directory, group) = group_of(&[
+        ("src/store.ts", "export class Store { save() {} }\n"),
+        ("src/cache.ts", "export class Cache { save() {} }\n"),
+        (
+            "src/shelf.rs",
+            "pub struct Shelf;\nimpl Shelf { pub fn save(&self) {} }\n",
+        ),
+    ])
+    .await;
+
+    let selected = refs(&group, refs_input(selector, Direction::Callers, None))
+        .await
+        .expect("resolved");
+    assert_eq!(selected.matched.len(), 1, "{selector}");
+    assert_eq!(selected.matched[0].path, path);
+}
+
+#[tokio::test]
+async fn a_member_row_names_its_owner() {
+    let (_directory, group) =
+        group_of(&[("src/store.ts", "export class Store { save() {} }\n")]).await;
+    let output = context(&group, context_input("save", None, None)).await;
+    assert_eq!(output.results[0].owner.as_deref(), Some("Store"));
+    assert!(output.model_text().contains("Store::save method"));
+}
+
 #[tokio::test]
 async fn repeated_calls_return_byte_identical_results() {
     // The cache is shared across calls. If it could change an answer, this is where it would show.
@@ -478,6 +585,50 @@ async fn repeated_calls_return_byte_identical_results() {
     assert_eq!(first.model_text(), second.model_text());
 }
 
+enum TreeChange {
+    Edit,
+    Add,
+    Move,
+    Delete,
+}
+
+#[test_case::test_case(TreeChange::Edit ; "an edited file")]
+#[test_case::test_case(TreeChange::Add ; "an added file")]
+#[test_case::test_case(TreeChange::Move ; "a moved file")]
+#[test_case::test_case(TreeChange::Delete ; "a deleted file")]
+#[tokio::test]
+async fn a_reused_group_answers_a_changed_tree_like_a_fresh_one(change: TreeChange) {
+    let (directory, group) = group().await;
+    let walk = || refs_input(NORMALIZE, Direction::Callers, Some(3));
+    let _ = refs(&group, walk()).await.expect("resolved");
+    let _ = context(&group, context_input(NORMALIZE_TASK, None, None)).await;
+
+    let root = directory.path();
+    match change {
+        TreeChange::Edit => std::fs::write(
+            root.join("src/cache.rs"),
+            "pub fn invalidate_cache_entry(key: &str) { crate::normalize::normalize_sku(key); }\n",
+        ),
+        TreeChange::Add => std::fs::write(
+            root.join("src/export.rs"),
+            "pub fn export_row(sku: &str) { crate::normalize::normalize_sku(sku); }\n",
+        ),
+        TreeChange::Move => std::fs::rename(root.join("src/import.rs"), root.join("src/ingest.rs")),
+        TreeChange::Delete => std::fs::remove_file(root.join("src/catalog.rs")),
+    }
+    .expect("change the tree");
+
+    let fresh = SourceCodeGraphToolGroup::new(root, None)
+        .await
+        .expect("group");
+    let reused_refs = refs(&group, walk()).await.expect("resolved");
+    let fresh_refs = refs(&fresh, walk()).await.expect("resolved");
+    assert_eq!(reused_refs.model_text(), fresh_refs.model_text());
+    let reused_context = context(&group, context_input(NORMALIZE_TASK, None, None)).await;
+    let fresh_context = context(&fresh, context_input(NORMALIZE_TASK, None, None)).await;
+    assert_eq!(reused_context.model_text(), fresh_context.model_text());
+}
+
 #[tokio::test]
 async fn a_limit_narrows_the_result_and_the_truncation_is_disclosed() {
     let (_directory, group) = group().await;
@@ -493,7 +644,7 @@ async fn a_limit_narrows_the_result_and_the_truncation_is_disclosed() {
     assert_eq!(output.references.len(), 2);
     assert!(output.truncated);
     assert_eq!(output.total, 3);
-    assert!(output.model_text().contains("[truncated: showing 2 of 3]"));
+    assert!(output.model_text().contains("[truncated: showing 2 of 3;"));
 }
 
 #[tokio::test]

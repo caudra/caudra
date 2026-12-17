@@ -26,7 +26,7 @@ pub mod rank;
 pub mod resolve;
 pub mod retrieve;
 
-pub use cache::{CacheLimits, CacheStats, FactsCache};
+pub use cache::{CacheLimits, CacheStats, FactsCache, fingerprint};
 pub use extract::{ExtractLimits, FileFacts, extract, extract_from_tree};
 pub use ingest::{
     FactsInput, IngestLimits, IngestTruncation, Ingested, SourceInput, ingest, ingest_cached,
@@ -36,10 +36,14 @@ pub use model::{
     ByteSpan, CallForm, Definition, Facts, FileId, LineSpan, Metrics, NodeId, Reference,
     SkipReason, SkippedFile, SourceFile, SyntaxError, SyntaxErrorKind,
 };
-pub use rank::{Ranking, Teleport, pagerank, reaching, reaching_hops, teleport_for_paths};
+pub use rank::{
+    Ranking, Teleport, pagerank, proven_reaching, reaching, reaching_hops, teleport_for_paths,
+};
 pub use resolve::{
     CallSite, Edge, Graph, ReferenceMatch, Resolution, ResolutionDiagnostics, ResolutionTier,
     Resolver, resolve,
 };
-pub use retrieve::{Confidence, QueryShape, Retrieval, Scored, retrieve, route, subtokens};
+pub use retrieve::{
+    Confidence, LexicalIndex, QueryShape, Retrieval, Scored, retrieve, route, subtokens,
+};
 pub use workcell_source_languages::{Language, LanguageFamily, ReferenceKind, SymbolKind};

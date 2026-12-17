@@ -4,7 +4,7 @@
 ; ripwire Rust tags — vendored from tree-sitter-rust v0.23.2 queries/tags.scm.
 ; Kept verbatim except: (1) the @reference.implementation patterns are dropped (impl blocks are
 ; not calls; they'd inflate edges without modeling call flow — calls drive edges, not declarations);
-; (2) H4 W3 adds the two `::`-path / turbofish call patterns below (upstream has neither, so
+; (2) H4 W3 adds the `::`-path and turbofish call patterns below (upstream has neither, so
 ; upstream loses the dominant Rust call form too); (3) H4 W3 moves the @definition.method capture
 ; from the `declaration_list` wrapper onto the `function_item` — see the note at that pattern.
 
@@ -118,14 +118,28 @@
         path: (_) @qualifier
         name: (identifier) @name)) @reference.call
 
-; H4: turbofish on a BARE function — `generic::<u32>(1)` — contains no `::`-PATH at all; its `function:`
-; child is a distinct node kind, `generic_function(function: identifier)`. VERIFIED that the scoped
-; variant `generic_function(function: (scoped_identifier))` does NOT occur (0 hits on the fixture:
-; `Vec::<u32>::new` parses as scoped_identifier-over-generic_type, covered above), so this one nesting
-; is the whole form. No cast trap here — Rust has no `static_cast<T>(x)` call-shaped keyword.
+; Turbofish on the callee itself — `generic::<u32>(1)`, `W::assoc::<u8>(2)`, `crate::m::f::<T>(x)`,
+; `w.meth::<u32>(4)` — wraps the callee in `generic_function(function: <callee>, type_arguments: …)`.
+; One pattern per callee kind, the same three the plain call patterns above take, so the @name node
+; and the @qualifier/@receiver beside it are the ones the call written without the turbofish has.
+; `Vec::<u32>::new()` puts the turbofish on the type instead (scoped_identifier over generic_type) and
+; is covered by the qualified pattern above. Ripwire v0.7.1 (RUST-TURBOFISH) found the scoped and
+; method forms missing half of zed's caller files for some symbols.
 (call_expression
     function: (generic_function
         function: (identifier) @name)) @reference.call
+
+(call_expression
+    function: (generic_function
+        function: (scoped_identifier
+            path: (_) @qualifier
+            name: (identifier) @name))) @reference.call
+
+(call_expression
+    function: (generic_function
+        function: (field_expression
+            value: (_) @receiver
+            field: (field_identifier) @name))) @reference.call
 
 (macro_invocation
     macro: (identifier) @name) @reference.call

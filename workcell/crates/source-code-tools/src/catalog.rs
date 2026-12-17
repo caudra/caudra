@@ -27,8 +27,8 @@ const REFS_DESCRIPTION: &str = r#"List what calls a symbol and from which lines,
 - `direction` is `callers` (default) or `callees`. Callers come most important first; callees in the order the body calls them.
 - Each direct row lists its call sites as `at=` lines, so one call finds every place a change must touch.
 - `depth` walks callers further back (default 1, host-capped). Rows report their hop, nearest first, with a count per hop and how many of them are tests.
-- `symbol` may be a bare name or `path::name` to disambiguate. A name matching several definitions returns their union and says so, rather than silently picking one.
-- An unknown symbol is REFUSED with did-you-mean candidates, not answered with zero. A symbol that exists and has no callers returns zero.
+- `symbol` may be a bare name, `Owner::name`, or `path::name`. A name matching several definitions returns their union, lists where each is, and says so, rather than silently picking one.
+- An unknown symbol is REFUSED with did-you-mean candidates, not answered with zero. A name that files use but the tree never defines is refused as external. A symbol that exists and has no callers returns zero.
 - Counts are FLOORS: dynamic dispatch, callbacks, trait objects and macro-generated calls contribute no edge, so 0 means none was found, never that none exists. A call whose receiver or path names a type outside the tree is never linked by name, and a link made by name alone is marked."#;
 
 /// The neutral specs, in catalog order.
@@ -136,7 +136,7 @@ fn symbol_property() -> Value {
     json!({
         "type": "string",
         "minLength": 1,
-        "description": "A symbol name, optionally qualified as `path::name` to disambiguate."
+        "description": "A symbol name, optionally qualified as `Owner::name` or `path::name` to disambiguate."
     })
 }
 

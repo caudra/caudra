@@ -166,7 +166,7 @@ Only models that accept images are offered `view_image`.
 
 The code tools and `file_index` read 39 languages and formats: Rust, Python, TypeScript, JavaScript, Gleam, Go, HTML, Java, C, C++, CUDA, Objective-C, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown, Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake, Protobuf, XML, and TLA+.
 
-Every count and reach set is a lower bound. A call made through dynamic dispatch, a callback, or a macro adds no edge, so a count of zero means that none was found. A symbol name that matches nothing is refused with up to five close matches to try.
+Every count and reach set is a lower bound. A call made through dynamic dispatch, a callback, or a macro adds no edge, so a count of zero means that none was found. A symbol name that matches nothing is refused with up to five close matches to try. A name that files use but the tree never defines, such as a library function, is refused as external, with a few of the files that use it.
 
 ### `source_code_context` {#source_code_context}
 
@@ -184,7 +184,7 @@ List what calls a symbol and from which lines, or what it calls. With `depth`, s
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `symbol` | string | yes | A symbol name, optionally qualified as `path::name` to disambiguate. |
+| `symbol` | string | yes | A symbol name, optionally qualified as `Owner::name` or `path::name` to disambiguate. |
 | `direction` | string | no | `callers` lists symbols referencing this one; `callees` lists the ones it references. |
 | `depth` | integer | no | Hops to walk back along call edges, callers only. Above 1 the result is what a change could reach. Beyond a few hops a reachability set describes the repository rather than a blast radius. |
 | `path` | string | no | Root-relative subdirectory to scope the graph to. Absent means the whole configured root, and an empty string is the same as absent. |

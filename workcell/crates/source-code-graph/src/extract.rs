@@ -30,6 +30,8 @@ pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
 const PATH_SEPARATOR: &str = "::";
 /// The grammar field most languages use to separate a definition's head from its body.
 const BODY_FIELD: &str = "body";
+/// Rust's `name!(..)`, the one call form only a macro definition answers.
+const MACRO_INVOCATION_KIND: &str = "macro_invocation";
 const PARAMETERS_FIELD: &str = "parameters";
 const PARAMETER_LIST_FIELD: &str = "parameter_list";
 /// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
@@ -452,7 +454,9 @@ pub fn extract_from_tree<'tree>(
                 if kind == ReferenceKind::Import {
                     mention(&name);
                 }
-                let call_form = if receiver_node.is_some() {
+                let call_form = if node.kind() == MACRO_INVOCATION_KIND {
+                    CallForm::Macro
+                } else if receiver_node.is_some() {
                     CallForm::Member
                 } else if qualifier_node.is_some() {
                     CallForm::Qualified
@@ -478,7 +482,10 @@ pub fn extract_from_tree<'tree>(
         }
     }
 
-    let definitions = dedup(definitions);
+    let mut definitions = dedup(definitions);
+    if language != Language::Rust {
+        adopt_enclosing_owners(&mut definitions);
+    }
     attribute(&definitions, &mut references);
     facts.definitions = definitions
         .into_iter()
@@ -613,6 +620,32 @@ fn dedup(mut captured: Vec<(RawDefinition, ByteSpan)>) -> Vec<(RawDefinition, By
 
     merged.sort_by_key(|(definition, _)| (definition.span.start, definition.name_span.start));
     merged
+}
+
+/// Gives a definition without an owner the class or interface whose body directly holds it.
+///
+/// Rust's query captures the `impl` type, which no span can recover. Elsewhere a member sits inside
+/// its type's span, so the innermost enclosing definition names the owner when it is a type. One
+/// nested in a function belongs to the function, not to the type around it, and gets none.
+fn adopt_enclosing_owners(definitions: &mut [(RawDefinition, ByteSpan)]) {
+    let mut open: Vec<usize> = Vec::new();
+    for index in 0..definitions.len() {
+        let span = definitions[index].0.span;
+        open.retain(|&outer| {
+            let outer = definitions[outer].0.span;
+            outer.start <= span.start && span.end <= outer.end && outer != span
+        });
+        if definitions[index].0.owner.is_none()
+            && let Some(&outer) = open.last()
+            && matches!(
+                definitions[outer].0.kind,
+                SymbolKind::Class | SymbolKind::Interface
+            )
+        {
+            definitions[index].0.owner = Some(definitions[outer].0.name.clone());
+        }
+        open.push(index);
+    }
 }
 
 /// Assigns each reference the innermost definition whose span contains it.
@@ -1632,6 +1665,10 @@ fn branchy(value: u32) -> u32 {
     #[test_case("fn c() { Self::helper(); }", "helper", CallForm::Qualified, Some("Self") ; "the self type")]
     #[test_case("fn c(v: u8) { std::mem::take(v); }", "take", CallForm::Qualified, Some("std") ; "a std path")]
     #[test_case("fn c() { <W as Shape>::area(); }", "area", CallForm::Qualified, None ; "a qualified self type")]
+    #[test_case("fn c() { generic::<u32>(1); }", "generic", CallForm::Bare, None ; "a turbofish on a bare function")]
+    #[test_case("fn c() { W::assoc::<u8>(2); }", "assoc", CallForm::Qualified, Some("W") ; "a turbofish on an associated function")]
+    #[test_case("fn c(x: u8) { crate::m::f::<T>(x); }", "f", CallForm::Qualified, Some("m") ; "a turbofish on a module path")]
+    #[test_case("fn c(w: W) { w.meth::<u32>(4); }", "meth", CallForm::Member, None ; "a turbofish on a method")]
     fn a_rust_call_records_its_form_and_its_normalized_qualifier(
         source: &str,
         name: &str,
@@ -1639,13 +1676,14 @@ fn branchy(value: u32) -> u32 {
         qualifier: Option<&str>,
     ) {
         let facts = facts(source, Language::Rust);
-        let call = facts
+        let calls: Vec<_> = facts
             .references
             .iter()
-            .find(|reference| reference.name == name)
-            .expect("call");
-        assert_eq!(call.call_form, form);
-        assert_eq!(call.qualifier.as_deref(), qualifier);
+            .filter(|reference| reference.name == name)
+            .collect();
+        assert_eq!(calls.len(), 1, "one reference per call: {calls:?}");
+        assert_eq!(calls[0].call_form, form);
+        assert_eq!(calls[0].qualifier.as_deref(), qualifier);
     }
 
     #[test_case("impl<T> Foo<T> { fn a(&self) {} }", Some("Foo") ; "a generic impl")]
@@ -1656,6 +1694,29 @@ fn branchy(value: u32) -> u32 {
     #[test_case("fn a() {}", None ; "a free function")]
     fn a_rust_definition_records_the_type_that_owns_it(source: &str, owner: Option<&str>) {
         let facts = facts(source, Language::Rust);
+        let definition = facts
+            .definitions
+            .iter()
+            .find(|definition| definition.name == "a")
+            .expect("a");
+        assert_eq!(definition.owner.as_deref(), owner);
+    }
+
+    #[test_case("class Foo { a() {} }", Language::TypeScript, Some("Foo") ; "a typescript method")]
+    #[test_case("interface Shape { a(): void; }", Language::TypeScript, Some("Shape") ; "a typescript interface member")]
+    #[test_case("function f() { function a() {} }", Language::TypeScript, None ; "a typescript local function")]
+    #[test_case("class Foo:\n    def a(self):\n        pass\n", Language::Python, Some("Foo") ; "a python method")]
+    #[test_case("class Foo:\n    def m(self):\n        def a():\n            pass\n", Language::Python, None ; "a python function inside a method")]
+    #[test_case("def a():\n    pass\n", Language::Python, None ; "a python function")]
+    #[test_case("package p\nfunc (s *Store) a() {}\n", Language::Go, Some("Store") ; "a go pointer receiver")]
+    #[test_case("package p\nfunc (s Store[T]) a() {}\n", Language::Go, Some("Store") ; "a go generic receiver")]
+    #[test_case("package p\nfunc a() {}\n", Language::Go, None ; "a go function")]
+    fn a_member_records_the_type_that_holds_it(
+        source: &str,
+        language: Language,
+        owner: Option<&str>,
+    ) {
+        let facts = facts(source, language);
         let definition = facts
             .definitions
             .iter()
@@ -1836,6 +1897,31 @@ fn branchy(value: u32) -> u32 {
             .expect("definition")
             .documentation
             .clone()
+    }
+
+    #[test_case(Language::TypeScript, "function outer() { const gen = function* () { yield 1; }; }\n", SymbolKind::Function ; "typescript_generator")]
+    #[test_case(Language::TypeScript, "function outer() { const gen = async function* () { yield 1; }; }\n", SymbolKind::Function ; "typescript_async_generator")]
+    #[test_case(Language::JavaScript, "function outer() { const gen = function* () { yield 1; }; }\n", SymbolKind::Function ; "javascript_generator")]
+    #[test_case(Language::TypeScript, "function outer() { const gen = (function* () { yield 1; }) as Gen; }\n", SymbolKind::Function ; "typescript_cast_generator")]
+    #[test_case(Language::TypeScript, "export const gen = function* () { yield 1; };\n", SymbolKind::Constant ; "typescript_module_generator_like_a_module_arrow")]
+    fn a_generator_function_value_is_indexed_like_an_arrow(
+        language: Language,
+        source: &str,
+        expected: SymbolKind,
+    ) {
+        let kinds = |source: &str| -> Vec<SymbolKind> {
+            facts(source, language)
+                .definitions
+                .iter()
+                .filter(|definition| definition.name == "gen")
+                .map(|definition| definition.kind)
+                .collect()
+        };
+        let arrow = source
+            .replace("async function* () { yield 1; }", "async () => 1")
+            .replace("function* () { yield 1; }", "() => 1");
+        assert_eq!(kinds(source), [expected]);
+        assert_eq!(kinds(source), kinds(&arrow));
     }
 
     #[test_case(Language::Rust, "/// Adds two numbers.\n///\n/// Returns the sum.\n#[inline]\n#[must_use]\npub fn add(a: u32, b: u32) -> u32 { a + b }\n", "add", Some("Adds two numbers.\n\nReturns the sum.") ; "rust_line_doc_over_attributes")]
