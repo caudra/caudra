@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react"
-import { ActivityIndicator, Text, View, type ColorValue, type TextInputInstance } from "react-native"
+import { ActivityIndicator, Modal, Text, View, type ColorValue, type TextInputInstance } from "react-native"
 import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router"
 import { useHeaderHeight } from "expo-router/react-navigation"
 import { KeyboardAvoidingView } from "react-native-keyboard-controller"
@@ -16,6 +16,8 @@ import { linkedPrompt, linkedServer } from "@/navigation/prompt-link"
 import { sessionLabel } from "@/sessions/api"
 import { projectsOf, sessionWritable, StoreContext, useApp, type AppState } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
+import type { Worktree } from "@/projects/api"
+import { GitGraph, type GitGraphHandle } from "~/git-graph/git-graph"
 import { AttentionSeat } from "~/asks/attention"
 import { ActivityLine } from "~/chat/activity"
 import { BtwSheet } from "~/chat/btw-sheet"
@@ -50,15 +52,18 @@ const LOADING = "Loading…"
 const READY = "ready"
 const FILL = { flex: 1 }
 const SCREEN_KIND = "chat"
+const GIT_GRAPH = "Git Graph"
 
 function Conversation({
   session,
+  tree,
   sheet,
   setSheet,
   onFullScreen,
   closeFind,
 }: {
   session: ChatSession
+  tree: Worktree | null
   sheet: ChatSheet | null
   setSheet: (sheet: ChatSheet | null) => void
   onFullScreen: () => void
@@ -71,10 +76,7 @@ function Conversation({
   const insets = useSafeAreaInsets()
   const messageBox = useRef<TextInputInstance>(null)
   useTurnEndRefresh(session.id, lastPrompt(session.turns), running)
-  const projects = useApp(state => projectsOf(state, session.node))
-  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, cwd: session.cwd,
-    tree: selectedWorktree(projects, session.id, session.cwd),
-  }), [projects, session.id, session.node, session.cwd])
+  const media = useMemo<MediaScope>(() => ({ session: session.id, node: session.node, cwd: session.cwd, tree }), [tree, session.id, session.node, session.cwd])
   const scope = useMemo<RowScope>(() => ({ sessionId: session.id, callSessionId: session.id, nested: false }), [session.id])
   const reveal = useChatReveal(session.id, null)
   const showCall = useShowCall(session.id, setSheet)
@@ -131,6 +133,11 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   const headerHeight = useHeaderHeight()
   const [sheet, setSheet] = useState<ChatSheet | null>(null)
   const [finding, setFinding] = useState(false)
+  const projects = useApp(state => projectsOf(state, node))
+  const tree = useMemo(() => selectedWorktree(projects, sessionId, session?.cwd ?? null), [projects, sessionId, session?.cwd])
+  const [graph, setGraph] = useState<Worktree | null>(null)
+  const graphRef = useRef<GitGraphHandle>(null)
+  const closeGraph = useCallback(() => setGraph(null), [])
   const closeFind = useCallback(() => setFinding(false), [])
   const fullScreen = useFullScreen(SCREEN_KIND)
   const keepAwake = useKeepScreenOn(SCREEN_KIND)
@@ -138,7 +145,12 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
   useFocusEffect(
     useCallback(() => {
       connection.show(sessionId, node)
-      return () => connection.leave(sessionId)
+      const state = connection.store.getState()
+      if (state.connection === "online" && !projectsOf(state, node)) void state.refreshProjects()
+      return () => {
+        setGraph(null)
+        connection.leave(sessionId)
+      }
     }, [connection, node, sessionId])
   )
 
@@ -153,6 +165,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       <Stack.Screen options={{ title, headerShown: !fullScreen.full, headerTitle: ({ tintColor }) => <ChatTitle connection={connection} title={title} tint={tintColor} />, headerRight: ({ tintColor }) => (
         <StoreContext.Provider value={connection.store}>
           <View className="flex-row">
+            {tree && !tree.folder && <HeaderAction testID="chat-graph" label={GIT_GRAPH} icon={icons.changes} tint={tintColor} onPress={() => setGraph(tree)} />}
             <HeaderAction testID="chat-find" label={FIND} icon={icons.search} tint={tintColor} disabled={!session} onPress={() => setFinding(!finding)} />
             <FollowAction server={connection.id} node={node} session={sessionId} tint={tintColor} />
             <HeaderAction testID="chat-controls" label={SESSION_CONTROLS} icon={icons.controls} tint={tintColor} onPress={() => setSheet({ kind: "controls" })} />
@@ -164,7 +177,7 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
       {savedAt !== null && <SavedCopyNote savedAt={savedAt} />}
       {failure !== null && <LoadFailure failure={failure} sessionId={sessionId} node={node} />}
       {session !== undefined ? (
-        <Conversation session={session} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} closeFind={finding ? closeFind : undefined} />
+        <Conversation session={session} tree={tree} sheet={sheet} setSheet={setSheet} onFullScreen={fullScreen.enter} closeFind={finding ? closeFind : undefined} />
       ) : (
         failure === null && (
           <View testID="chat-loading" className="flex-row items-center gap-2 p-4">
@@ -174,6 +187,11 @@ function SessionChat({ connection, node, sessionId, prompt }: { connection: Serv
         )
       )}
       {fullScreen.full && <FullScreenExit onExit={fullScreen.exit} onBack={fullScreen.leave} actions={<KeepAwakeButton action={keepAwake} />} />}
+      {graph && <Modal visible onRequestClose={() => { if (!graphRef.current?.back()) closeGraph() }} statusBarTranslucent navigationBarTranslucent>
+        <View className="flex-1 bg-background" style={{ paddingTop: insets.top, paddingBottom: insets.bottom }}>
+          <GitGraph ref={graphRef} connection={connection} tree={graph} node={node} onClose={closeGraph} />
+        </View>
+      </Modal>}
     </KeyboardAvoidingView>
   )
 }

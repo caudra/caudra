@@ -1,7 +1,7 @@
 const fs = require("node:fs")
 const path = require("node:path")
 
-const WEB_CSS = path.resolve(__dirname, "../caudra-serve/web/src/index.css")
+const WEB_CSS = path.resolve(__dirname, "../caudra-serve/web/src/theme.css")
 const OUTPUT = path.resolve(__dirname, "src/theme/web-tokens.css")
 const TOP_LEVEL_BLOCK = /^(@theme inline|:root|\.dark)\s*\{([^{}]*)\}/gm
 const DECLARATION = /(--[\w-]+)\s*:\s*([^;]+);/g
@@ -27,10 +27,13 @@ function writeWebTheme() {
       blocks[selector].set(name, value)
     }
   }
+  if (!blocks["@theme inline"].has("--color-background") || !blocks[":root"].has("--background") || !blocks[".dark"].has("--background")) {
+    throw new Error(`Missing mobile theme colors in ${WEB_CSS}`)
+  }
   const dark = new Map([...blocks[":root"], ...blocks[".dark"]])
   const theme = [...blocks["@theme inline"]].map(([name, value]) => `  ${name}: ${value};`)
   const generated = [
-    `/* Generated from caudra-serve/web/src/index.css by web-theme.js. Do not edit. */`,
+    `/* Generated from caudra-serve/web/src/theme.css by web-theme.js. Do not edit. */`,
     `@theme inline {\n${theme.join("\n")}\n}`,
     `@layer theme {\n  :root {\n${block("@variant light", blocks[":root"])}\n${block("@variant dark", dark)}\n  }\n}\n`,
   ].join("\n\n")

@@ -16,7 +16,6 @@ const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ["hour", HOUR_MS],
   ["minute", MINUTE_MS],
 ]
-const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 const WEEKDAYS_RANGE = "1-5"
 const EVERY = "*"
@@ -185,7 +184,11 @@ export function needsIntegrations(reason: HealthReason): boolean {
 export function relativeTime(at: number, now = Date.now()): string {
   const elapsed = at - now
   const [unit, size] = RELATIVE_UNITS.find(([, size]) => Math.abs(elapsed) >= size) ?? ["second", SECOND_MS]
-  return relative.format(Math.trunc(elapsed / size), unit)
+  const count = Math.trunc(Math.abs(elapsed) / size)
+  if (!count) return "now"
+  if (unit === "day" && count === 1) return elapsed < 0 ? "yesterday" : "tomorrow"
+  const duration = `${count.toLocaleString("en")} ${unit}${count === 1 ? "" : "s"}`
+  return elapsed < 0 ? `${duration} ago` : `in ${duration}`
 }
 
 /** How `app`'s newest run went and when, such as "Failed 2 hours ago", or since when it runs. */

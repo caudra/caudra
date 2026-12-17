@@ -48,6 +48,8 @@ const INDENTS = ["", "ml-4", "ml-8", "ml-12"]
 export const PROJECT_QUEUE = "Project queue"
 export const HANDOFF_NOTE = "It waits unsent in the new chat's composer, where you can edit it."
 export const CHECKOUT_GONE = "This checkout is no longer on that machine."
+const MACHINE_GONE = "This machine is unavailable. Choose another machine."
+const PROJECT_GONE = "This project is unavailable. Choose another project."
 export const HANDOFF_INTERRUPTED = "The connection dropped before the session started. Start again."
 const TRY_AGAIN = "Try again"
 const CHOOSE_ONE = "Choose one"
@@ -143,6 +145,8 @@ export interface NewSessionStart {
   draft: Draft
   node?: NodeId
   project?: string
+  projectId?: string
+  checkout?: string
   /** A board card or an issue to start from, whose checkout is offered first. */
   handoff?: HandoffSource
   /** Opened for what another app shared: it offers the project the last share's new session
@@ -219,26 +223,28 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const pinned = source?.kind === "card"
   const lastShare = useApp((state) => (opening.share ? state.lastProject : null))
   const [chosenNode, setNode] = useState<NodeId>(source?.place.node ?? opening.node ?? lastShare?.node ?? SELF_NODE)
-  const node = chosenNode === SELF_NODE || chosenNode === source?.place.node || remotes.some((remote) => remote.id === chosenNode) ? chosenNode : SELF_NODE
+  const node = chosenNode === lastShare?.node && !remotes.some((remote) => remote.id === chosenNode) ? SELF_NODE : chosenNode
   const machine = remotes.find((remote) => remote.id === node)
-  const refusal = machine === undefined ? null : newSessionRefusal(machine)
+  const missingMachine = node !== SELF_NODE && machine === undefined
+  const refusal = machine ? newSessionRefusal(machine) : missingMachine ? MACHINE_GONE : null
   const { projects, roots } = placeOptions(machine, useApp((state) => projectsOf(state, node)))
   const places: Place[] = [
     ...(projects ?? []).map((project) => ({ key: project.id, label: project.name, cwd: project.root, project })),
     ...roots.map((root) => ({ key: `${ROOT}${root}`, label: root, cwd: root })),
   ]
-  const [chosenPlace, setPlace] = useState<string>()
+  const [chosenPlace, setPlace] = useState(opening.projectId)
   const handed = projects?.find((project) => project.worktrees?.some((tree) => tree.id === source?.place.worktree))
   const linked = handed ?? linkedPlace(projects ?? [], opening.project ?? lastShare?.root)
   const place = pinned
     ? places.find((candidate) => candidate.key === handed?.id)
-    : (places.find((candidate) => candidate.key === chosenPlace) ?? places.find((candidate) => candidate.key === linked?.id) ?? places[0])
+    : chosenPlace !== undefined ? places.find((candidate) => candidate.key === chosenPlace)
+    : places.find((candidate) => candidate.key === linked?.id) ?? places[0]
+  const missingProject = !pinned && chosenPlace !== undefined && !place && projects !== undefined
   const worktrees = place?.project?.worktrees ?? []
-  const [chosenWorktree, setWorktree] = useState(source?.place.worktree)
-  const onSource = source !== undefined && chosenWorktree === source.place.worktree
-  const worktree = worktrees.find((tree) => tree.id === chosenWorktree) ?? (onSource ? undefined : worktrees.find((tree) => tree.main))
-  const cwd = onSource ? worktree?.root : (worktree?.root ?? place?.cwd)
-  const checkoutGone = onSource && worktree === undefined && projects !== undefined
+  const [chosenWorktree, setWorktree] = useState(source?.place.worktree ?? opening.checkout)
+  const worktree = worktrees.find((tree) => chosenWorktree === undefined ? tree.main : tree.id === chosenWorktree)
+  const cwd = worktree?.root ?? (chosenWorktree === undefined ? place?.cwd : undefined)
+  const checkoutGone = chosenWorktree !== undefined && worktree === undefined && projects !== undefined
   const catalog = useApp((state) => startModels(state, node))
   const [model, setModel] = useState<string>()
   const [busy, setBusy] = useState(false)
@@ -285,7 +291,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
   const toggle = (kind: Picking) => setPicking(picking === kind ? null : kind)
 
   async function start() {
-    if (cwd === undefined || starting.current) return
+    if (!reachable || cwd === undefined || starting.current) return
     starting.current = true
     setBusy(true)
     setError(null)
@@ -329,8 +335,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
       <ScrollView testID="new-session-form" className="flex-1" contentContainerClassName="gap-4 p-4" keyboardShouldPersistTaps="handled">
         {source === undefined ? <Carried draft={opening.draft} /> : <HandedOver handoff={handoff} />}
         <View className="gap-1">
-          {remotes.length > 0 && !pinned && (
-            <Pick kind="machine" title={MACHINE} icon={icons.server} value={machine?.label ?? serverName} open={picking === "machine"} onPress={() => toggle("machine")}>
+          {(remotes.length > 0 || missingMachine) && !pinned && (
+            <Pick kind="machine" title={MACHINE} icon={icons.server} value={missingMachine ? CHOOSE_ONE : machine?.label ?? serverName} open={picking === "machine"} onPress={() => toggle("machine")}>
               <ChoiceRow testID="machine-self" label={serverName} selected={node === SELF_NODE} onPress={() => chooseNode(SELF_NODE)} />
               {remotes.map((remote) => {
                 const why = newSessionRefusal(remote)
@@ -340,7 +346,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
             </Pick>
           )}
           {refusal === null && !pinned && (
-            <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : NO_PROJECTS)} loading={loadingPlaces}
+            <Pick kind="project" title={PROJECT} icon={icons.folder} value={place?.label ?? (loadingPlaces ? LOADING : places.length ? CHOOSE_ONE : NO_PROJECTS)} loading={loadingPlaces}
               open={picking === "project"} onPress={() => toggle("project")}>
               {places.map((candidate) => (
                 <ChoiceRow key={candidate.key} testID={`place-${candidate.key}`} label={candidate.label} detail={candidate.project === undefined ? undefined : candidate.cwd}
@@ -353,7 +359,7 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
               ))}
             </Pick>
           )}
-          {worktrees.length > 1 && place?.project !== undefined && (
+          {(worktrees.length > 1 || (checkoutGone && worktrees.length > 0)) && place?.project !== undefined && (
             <Pick kind="worktree" title={WORKTREE} icon={icons.changes} value={worktree === undefined ? CHOOSE_ONE : (worktree.branch ?? DETACHED)}
               open={picking === "worktree"} onPress={() => toggle("worktree")}>
               {worktreeOutline(place.project).map(({ worktree: tree, depth }) => (
@@ -382,7 +388,8 @@ export function NewSession({ start: opening = BLANK_START }: { start?: NewSessio
       </ScrollView>
       <View className="gap-2 border-t border-border bg-background px-4 pt-3" style={{ paddingBottom: insets.bottom + FOOTER_GAP_PX }}>
         {refusal !== null && <Notice testID="new-session-refusal" tone="danger" text={refusal} />}
-        {checkoutGone && <Notice testID="checkout-gone" tone="danger" text={CHECKOUT_GONE} />}
+        {refusal === null && missingProject && <Notice testID="project-gone" tone="danger" text={PROJECT_GONE} />}
+        {refusal === null && !missingProject && checkoutGone && <Notice testID="checkout-gone" tone="danger" text={CHECKOUT_GONE} />}
         {error !== null && <Notice testID="new-session-error" tone="danger" text={error} />}
         {note !== null && <Notice testID="handoff-note" text={note} />}
         <Button testID="start-session" tone="primary" icon={icons.newSession} label={START} busy={busy} disabled={!ready} onPress={() => void start()} />

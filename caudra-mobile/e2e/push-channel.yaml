@@ -4,11 +4,14 @@ appId: ${APP_ID}
 # registered through Google push, and Settings offers it as the selected push service.
 - tapOn:
     id: settings
+- tapOn:
+    id: settings-notifications
 - extendedWaitUntil:
     visible:
       id: push-channel-google
       checked: true
     timeout: 10000
+- back
 - back
 - assertVisible:
     id: sessions

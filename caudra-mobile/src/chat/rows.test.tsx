@@ -1,5 +1,5 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
-import { fireEvent, render, screen, within } from "@testing-library/react-native"
+import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
 import { setStringAsync } from "expo-clipboard"
 
 import { subagentReport } from "@/acp/meta"
@@ -8,7 +8,7 @@ import { PROVENANCE_LABELS } from "@/chat/tools/model"
 import { delegationKey, reduceChildren } from "@/chat/children/session"
 import { childUsage } from "@/chat/children/facts"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
-import { CHILD_DETAILS, CHILD_STATES, conversationLabel } from "@/chat/children/words"
+import { BRIEF, CHILD_DETAILS, CHILD_STATES, conversationLabel, earlierSteps, OUTPUT_SCHEMA, PHASE_WORDS } from "@/chat/children/words"
 import { formatElapsed } from "@/chat/clock"
 import { toolKey } from "@/chat/draft"
 import { NOTICES_NOUN, TITLE_SEPARATOR } from "@/chat/observation"
@@ -17,6 +17,7 @@ import { OPEN_OUTPUT } from "@/chat/shell-view"
 import type { TimelineRow } from "@/chat/timeline"
 import { fixedTranscript, TranscriptContext } from "@/chat/transcript"
 import type { ChatEvent, ChatItem, ChatSession, Subagent, ToolItem } from "@/chat/types"
+import { GUIDE_FEATURE, GUIDE_FIELD } from "@/orchestration/model"
 import { StoreContext } from "@/store"
 import { TimelineItem } from "~/chat/rows"
 import { OpenSheet, RowScopeContext, type RowScope } from "~/chat/sheets"
@@ -83,6 +84,13 @@ async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, item?: Chat
   )
   return open
 }
+
+test.each([[ROOT, "Caudra"], [IN_CHILD, "Subagent"]] as const)("a reply names the speaker and the model that wrote it in %j", async (scope, name) => {
+  const model = "provider/previous-model"
+  await renderRow(row("reply", REPLY.key), scope, { ...REPLY, model })
+  expect(screen.getByRole("header", { name })).toBeOnTheScreen()
+  expect(screen.getByTestId("agent-message")).toHaveTextContent(model, { exact: false })
+})
 
 test("a prompt shows compiled notes between the surrounding paragraphs", async () => {
   const review = compileReview([{ label: "tool result", quote: "Result", comment: "Check the count" }])
@@ -152,7 +160,7 @@ test("a delegating call's card says how its child stands, and what it used and h
   const card = within(screen.getByTestId("delegated"))
   expect(card.getByTestId("child-standing")).toHaveTextContent(CHILD_STATES.completed)
   expect(card.queryByText(formatElapsed(done.durationMs!))).toBeNull()
-  await fireEvent.press(card.getByRole("button", { name: CHILD_DETAILS }))
+  await fireEvent.press(card.getByRole("tab", { name: CHILD_DETAILS }))
   expect(card.getByText(childUsage(done, undefined)[0]!)).toBeOnTheScreen()
   expect(card.getByText(formatElapsed(done.durationMs!))).toBeOnTheScreen()
 })
@@ -177,10 +185,10 @@ function liveSession(events: readonly ChatEvent[]): ChatSession {
   return reduceChildren(reduce(base, events, null), events, null, true)
 }
 
-async function renderLive(session: ChatSession) {
+async function renderLive(session: ChatSession, store = openStore(session, [])) {
   const open = jest.fn()
   await render(
-    <StoreContext value={openStore(session, [])}>
+    <StoreContext value={store}>
       <TranscriptContext value={fixedTranscript(session)}>
         <RowScopeContext value={ROOT}>
           <OpenSheet value={open}>
@@ -192,6 +200,64 @@ async function renderLive(session: ChatSession) {
   )
   return open
 }
+
+async function runningCard(events: ChatEvent[] = []) {
+  const session = liveSession([LIVE_DELEGATION, { type: "subagent", report: subagentReport({ ...LIVE_SPAWNED, prompt: "**Find callers**" })! }, ...events])
+  const store = openStore(session, [GUIDE_FEATURE])
+  const load = jest.fn()
+  store.setState({ openChild: load })
+  const open = await renderLive(session, store)
+  const finish = async () => {
+    const subagents = session.subagents.map(child => ({ ...child, state: "completed" as const, output: "**Caller found**" }))
+    await act(async () => store.setState({ sessions: { [SESSION]: { ...session, subagents } } }))
+  }
+  return { load, open, finish }
+}
+
+test("the last ten steps give way to a rendered result without losing history", async () => {
+  const events = Array.from({ length: 11 }, (_, i): ChatEvent => ({
+    type: "child", subagentId: LIVE_CHILD, event: { type: "update", update: { sessionUpdate: "tool_call", toolCallId: `read-${i}`, title: `path-${i}.rs`, status: "completed", _meta: { caudra: { toolName: "file_read" } } } },
+  }))
+  events.push({ type: "child", subagentId: LIVE_CHILD, event: { type: "update", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Progress" } } } })
+  const { finish } = await runningCard(events)
+  expect(screen.getByText(earlierSteps(2))).toBeOnTheScreen()
+  expect(screen.getAllByText(/path-\d+\.rs/)).toHaveLength(9)
+  expect(screen.queryByText(/path-1\.rs/)).toBeNull()
+  await fireEvent.press(screen.getByText(BRIEF))
+  await fireEvent.press(screen.getByText("Activity"))
+  await finish()
+  expect(screen.getByText("Caller found")).toBeOnTheScreen()
+  expect(screen.queryByText(earlierSteps(2))).toBeNull()
+  await fireEvent.press(screen.getByText("Activity"))
+  expect(screen.getByText(PHASE_WORDS.reply.done)).toBeOnTheScreen()
+  expect(screen.getByText(earlierSteps(2))).toBeOnTheScreen()
+})
+
+test.each([BRIEF, CHILD_DETAILS])("finishing keeps the selected %s without fetching the child", async name => {
+  const { load, open, finish } = await runningCard()
+  await fireEvent.press(screen.getByRole("tab", { name }))
+  expect(load).not.toHaveBeenCalled()
+  expect(open).not.toHaveBeenCalled()
+  await fireEvent.press(screen.getByRole("button", { name: GUIDE_FIELD }))
+  expect(open).toHaveBeenCalledWith({ kind: "child", subagentId: LIVE_CHILD, focusGuide: true })
+  await finish()
+  expect(screen.getByRole("tab", { name, selected: true })).toBeOnTheScreen()
+  expect(screen.getByText(name === BRIEF ? "Find callers" : LIVE_SPAWNED.model)).toBeOnTheScreen()
+  expect(screen.queryByText("Guide")).toBeNull()
+  await fireEvent.press(screen.getByText("Results"))
+  expect(screen.getByText("Caller found")).toBeOnTheScreen()
+  await fireEvent.press(screen.getByText("Full transcript"))
+  expect(open).toHaveBeenLastCalledWith({ kind: "child", subagentId: LIVE_CHILD })
+  expect(load).not.toHaveBeenCalled()
+})
+
+test("Details shows the requested output schema", async () => {
+  const rawInput = { output_schema: { properties: { callers: { type: "array" } } } }
+  await renderRow(row("tool", DELEGATION.key), ROOT, { ...DELEGATION, call: { ...DELEGATION.call, rawInput } })
+  await fireEvent.press(screen.getByText(CHILD_DETAILS))
+  expect(screen.getByText(OUTPUT_SCHEMA)).toBeOnTheScreen()
+  expect(screen.getByText(/callers\[\]/)).toBeOnTheScreen()
+})
 
 test("a delegating call links its child once the server announces it with a session of its own", async () => {
   const open = await renderLive(liveSession([LIVE_DELEGATION, { type: "subagent", report: subagentReport(LIVE_SPAWNED)! }]))

@@ -1,6 +1,6 @@
 import type { LucideIcon } from "lucide-react-native"
 import { useContext, useState } from "react"
-import { ScrollView, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native"
+import { Pressable, ScrollView, Text, View, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native"
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg"
 import { useResolveClassNames } from "uniwind"
 
@@ -14,6 +14,7 @@ import { controlsOf, modelsOf, sessionFeatures, useApp } from "@/store"
 import { OpenSheet } from "~/chat/sheets"
 import { GoalSheet } from "~/composer/goal-sheet"
 import { OptionSheet } from "~/composer/option-sheet"
+import { Icon } from "~/ui/icon"
 import { IconButton } from "~/ui/icon-button"
 import { icons } from "~/ui/icons"
 import { UsageChip } from "~/usage/gauge"
@@ -25,9 +26,7 @@ const PICKER_ICONS: Record<string, LucideIcon> = {
 }
 const PLAN: (typeof QUEUED_MODES)[number] = "plan"
 const GOAL_SHEET = "goal"
-/** Below this width the chips drop their visible labels and keep only their icons. */
-const COMPACT_WIDTH_DP = 340
-const FADE_WIDTH_DP = 24
+const FADE_WIDTH_DP = 16
 const SCROLL_EVENTS_MS = 32
 const EDGE_SLACK_DP = 1
 
@@ -56,10 +55,6 @@ function EdgeFade({ side }: { side: "start" | "end" }) {
   )
 }
 
-/** The session's settings, goal, autopilot and usage as a row of chips above
- * the message box, each shown only where the session offers it and opening a
- * sheet of its own, with the todo list's progress where it has one. Without
- * `settings`, as in a held or closed chat, only todos and usage show. */
 export function ComposerToolbar({ session, ready, settings }: { session: ChatSession; ready: boolean; settings: boolean }) {
   const features = useApp((state) => sessionFeatures(state, session.id))
   const goalState = useApp((state) => controlsOf(state, session.id).goalState)
@@ -77,10 +72,8 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
   const shownGoal = synced ? (goalState ?? NO_GOAL_STATE) : null
   const pursued = shownGoal && pursuedGoal(shownGoal)
   const engaged = shownGoal?.autopilot.engaged ?? autopilotEvent
-  const options = settings ? pickerOptions(session.configOptions) : []
+  const options = settings ? pickerOptions(session.configOptions).sort((a, b) => Number(b.id === MODE_OPTION) - Number(a.id === MODE_OPTION)) : []
   const waiting = settings && pendingMode(session.configOptions, session.inForce)
-  const compact = width > 0 && width < COMPACT_WIDTH_DP
-  const label = (text: string) => (compact ? undefined : text)
   const goalText = pursued ? `${pursued.condition} · ${goalStatus(pursued)}` : GOAL_LABEL
   const close = () => setOpen(null)
   const openOption = options.find((option) => option.id === open)
@@ -89,59 +82,66 @@ export function ComposerToolbar({ session, ready, settings }: { session: ChatSes
 
   return (
     <View testID="composer-toolbar" className="gap-1">
-      <View onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}>
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          keyboardShouldPersistTaps="handled"
-          scrollEventThrottle={SCROLL_EVENTS_MS}
-          onScroll={(event: NativeSyntheticEvent<NativeScrollEvent>) => setScrolled(event.nativeEvent.contentOffset.x)}
-          onContentSizeChange={setContentWidth}
-          contentContainerClassName="gap-2"
-          className="grow-0"
-        >
-          {options.map((option) => {
-            const name = option.id === MODEL_OPTION ? (catalog?.models.find((entry) => entry.id === option.currentValue)?.name ?? choiceName(option)) : choiceName(option)
-            return (
+      <View className="flex-row items-center">
+        <View className="min-w-0 flex-1" onLayout={(event: LayoutChangeEvent) => setWidth(event.nativeEvent.layout.width)}>
+          <ScrollView
+            testID="composer-settings"
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
+            scrollEventThrottle={SCROLL_EVENTS_MS}
+            onScroll={(event: NativeSyntheticEvent<NativeScrollEvent>) => setScrolled(event.nativeEvent.contentOffset.x)}
+            onContentSizeChange={setContentWidth}
+            contentContainerClassName="items-center gap-1"
+            className="grow-0"
+          >
+            {options.map((option) => {
+              const name = option.id === MODEL_OPTION ? (catalog?.models.find((entry) => entry.id === option.currentValue)?.name ?? choiceName(option)) : choiceName(option)
+              return (
+                <Pressable
+                  key={option.id}
+                  testID={`chip-${option.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${option.name}: ${name}`}
+                  accessibilityState={{ disabled: !ready }}
+                  disabled={!ready}
+                  onPress={() => setOpen(option.id)}
+                  className={`min-h-11 max-w-52 flex-row items-center gap-1 rounded-xl px-2 ${ready ? "active:bg-accent" : "opacity-50"}`}
+                >
+                  <Icon icon={iconOf(option)} size="sm" className="text-muted-foreground" />
+                  <Text numberOfLines={3} className="shrink text-xs font-medium text-foreground">{name}</Text>
+                  <Icon icon={icons.down} size="sm" className="text-muted-foreground" />
+                </Pressable>
+              )
+            })}
+            {goal && (
               <IconButton
-                key={option.id}
-                testID={`chip-${option.id}`}
-                icon={iconOf(option)}
-                label={`${option.name}: ${name}`}
-                chipLabel={label(name)}
-                chevron={!compact}
+                testID="chip-goal"
+                icon={icons.goal}
+                label={pursued ? `${GOAL_LABEL}: ${goalText}` : GOAL_LABEL}
+                chipLabel={goalText}
                 disabled={!ready}
-                onPress={() => setOpen(option.id)}
+                onPress={() => setOpen(GOAL_SHEET)}
               />
-            )
-          })}
-          {goal && (
-            <IconButton
-              testID="chip-goal"
-              icon={icons.goal}
-              label={pursued ? `${GOAL_LABEL}: ${goalText}` : GOAL_LABEL}
-              chipLabel={label(goalText)}
-              disabled={!ready}
-              onPress={() => setOpen(GOAL_SHEET)}
-            />
-          )}
-          {autopilot && (
-            <IconButton
-              testID="chip-autopilot"
-              icon={icons.autopilot}
-              label={autopilotText}
-              chipLabel={label(autopilotText)}
-              disabled={!ready}
-              onPress={() => setOpen(GOAL_SHEET)}
-            />
-          )}
-          {todos.length > 0 && (
-            <IconButton testID="chip-todos" icon={icons.todos} label={panelTitle(todos, null)} chipLabel={label(progressText(todos))} onPress={() => openSheet({ kind: "todos" })} />
-          )}
-          <UsageChip sessionId={session.id} />
-        </ScrollView>
-        {scrolled > EDGE_SLACK_DP && <EdgeFade side="start" />}
-        {width > 0 && scrolled + width < contentWidth - EDGE_SLACK_DP && <EdgeFade side="end" />}
+            )}
+            {autopilot && (
+              <IconButton
+                testID="chip-autopilot"
+                icon={icons.autopilot}
+                label={autopilotText}
+                chipLabel={autopilotText}
+                disabled={!ready}
+                onPress={() => setOpen(GOAL_SHEET)}
+              />
+            )}
+            {todos.length > 0 && (
+              <IconButton testID="chip-todos" icon={icons.todos} label={panelTitle(todos, null)} chipLabel={progressText(todos)} onPress={() => openSheet({ kind: "todos" })} />
+            )}
+          </ScrollView>
+          {scrolled > EDGE_SLACK_DP && <EdgeFade side="start" />}
+          {width > 0 && scrolled + width < contentWidth - EDGE_SLACK_DP && <EdgeFade side="end" />}
+        </View>
+        <View className="max-w-[44%]"><UsageChip sessionId={session.id} /></View>
       </View>
       {waiting && <Text testID="mode-pending" className="px-1 text-xs text-muted-foreground">{pendingModeText(waiting)}</Text>}
       {openOption && <OptionSheet sessionId={session.id} option={openOption} ready={ready} onClose={close} />}

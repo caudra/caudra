@@ -41,7 +41,7 @@ export function ChatSheets({
     case "todos":
       return <TodoSheet items={todosOf(session, null)} task={null} onClose={close} />
     case "child":
-      return <ChildSheet key={sheet.subagentId} sessionId={sessionId} subagentId={sheet.subagentId} task={sheet.task} ready={ready} onClose={close} />
+      return <ChildSheet key={sheet.subagentId} sessionId={sessionId} subagentId={sheet.subagentId} task={sheet.task} focusGuide={sheet.focusGuide} ready={ready} onClose={close} />
     case "shell":
       return <ShellSheet key={`${sheet.shell.lane ?? ""}:${sheet.shell.callId}`} sessionId={sessionId} shell={sheet.shell} ready={ready} onClose={close} />
     case "prompt":

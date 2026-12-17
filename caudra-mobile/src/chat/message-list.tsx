@@ -34,6 +34,12 @@ const REVEAL_FADE_MS = 1600
 const rowKey = (row: TimelineRow) => row.key
 const rowSize = (row: TimelineRow) => row.size
 
+function rowSpacing({ kind }: TimelineRow) {
+  if (kind === "prompt" || kind === "reply") return "py-2"
+  if (kind === "tool" || kind === "work-group" || kind === "thinking") return ""
+  return "py-1.5"
+}
+
 /** The row a reveal landed on, until its highlight fades or the reader scrolls, and how to let it go. */
 const RevealedRow = createContext<{ key: string | null; settle: () => void }>({ key: null, settle: () => undefined })
 
@@ -166,7 +172,7 @@ export const MessageList = memo(function MessageList({ sessionId, running, sourc
   )
   const revealing = useRowReveal(rows, reveal, onRevealed, lastRowOf, land, onStartReached, loadingEarlier)
   const renderRow = useCallback(({ item }: { item: TimelineRow }) => (
-    <View testID={`timeline-${item.key}`} accessibilityState={{ selected: item.key === active }} className={`px-4 py-1.5 ${item.key === active ? "bg-accent border-l-2 border-primary" : ""}`}>
+    <View testID={`timeline-${item.key}`} accessibilityState={{ selected: item.key === active }} className={`px-4 ${rowSpacing(item)} ${item.key === active ? "bg-accent border-l-2 border-primary" : ""}`}>
       <TimelineItem row={item} />
       {footers && item.footer !== null && <TurnFooter messageId={item.footer} />}
       <RevealMark rowKey={item.key} />

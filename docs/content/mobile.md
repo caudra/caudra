@@ -34,11 +34,11 @@ The app keeps its sign-in in the phone's encrypted storage. [Devices](/docs/serv
 
 | To | Do |
 | --- | --- |
-| Sign the phone out and forget the server | In `Settings`, choose `Sign out` in the server's `⋮` menu |
+| Sign the phone out and forget the server | In `Settings`, tap the server, then `Sign out` |
 | Sign the phone out from another device | Sign it out in [Devices](/docs/serve/sign-in/#devices). The app then asks for a new link |
 | Switch between paired servers | Tap the server's name at the top of the home screen |
 | Pair another server | Tap `Add server` in the same list |
-| Give a server a name only this phone uses | Choose `Rename…` in the server's `⋮` menu in `Settings` |
+| Give a server a name only this phone uses | In `Settings`, tap the server, then `Rename…` |
 | Go back to the server's own name | Choose `Use the server's name` in the same sheet |
 
 By default, the app uses the server's own name. This is its host name until someone renames it for all devices in [Nodes](/docs/serve/nodes/) or `Linked machines`.
@@ -50,7 +50,7 @@ The app keeps one entry per server, whichever address you paired it at.
 - When you pair a server the app already has, for example first over Tailscale and then at its connect address, the app keeps the new sign-in. It adds the old entry's addresses, waiting messages, and drafts to it.
 - The app then signs the old device out of the server, so notifications arrive once. When the server cannot confirm that sign-out, the app says so, and you can sign the old device out in [Devices](/docs/serve/sign-in/#devices).
 - The app matches a server too old to send its ID at sign-in only by host name.
-- When two entries you paired earlier reach one server, `Paired servers` in `Settings` says so. `Merge` keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts.
+- When two entries you paired earlier reach one server, `Settings` says so. `Merge` keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts.
 - A merge preserves the name you gave the retained entry. If you did not name it, the app uses the other entry's custom name.
 
 ## Addresses
@@ -59,11 +59,17 @@ After sign-in, the app learns the [server addresses](/docs/mobile/addresses/) an
 
 ## Use the app
 
-The home screen lists the server's sessions, and a chat follows and steers one session. Tap a session to open its chat.
+Use `Home` to check the selected server, `Workspace` to find a session, and `Apps` to open [Caudra Apps](/docs/apps/). Tap a session to open its chat.
 
 ### Home screen
 
-The home screen opens on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.
+`Home` puts sessions that need a response first. Below them, you can reopen terminals, check running work and recent finishes, or pick up a chat under `Resume`. Each session section shows up to three rows. Tap `Show all` to open the full list in `Workspace`.
+
+### Find sessions in Workspace
+
+`Projects` lists projects and worktrees by machine. Search by machine, project, branch, or path. Tap a project or worktree to see its sessions, then tap `New session here` to start one there. Choose `All projects` to remove the selection.
+
+`Sessions` lets you search across projects and filter by status. When you open `Sessions` directly, it starts on `Needs you` if a session waits for you, otherwise on `All`. Tap the active filter again to return to `All`.
 
 | Filter | Sessions |
 | --- | --- |
@@ -88,7 +94,15 @@ Each row shows:
 
 Reconnecting checks nearby addresses first, reopens connections, and reloads the lists. A banner warns while live status may be out of date.
 
-When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with the session list behind it. A link or a share opens its own page instead.
+When the phone stops the app, or you swipe it away, the app opens again on the chat or terminal it showed last, with `Home` behind it. A link or a share opens its own page instead.
+
+### Check Apps on the phone
+
+`Apps` lists the selected server's apps, with those that need attention first. On Android, tap an app to use its interface. Apps without an interface open their tools. On iOS, every app opens its tools.
+
+Tap the gear beside an app to check recent runs, inspect tools and connections, or pause and resume triggers.
+
+To run a tool on the phone, open it under `Tools`. Enter JSON input, or leave `{}` for a tool that takes no input. Tap `Review call`, check the input, then tap `Run tool`. If the server asks for confirmation, review the connections and permissions before you choose `Allow once` or `Decline`.
 
 ### Start a session
 
@@ -119,6 +133,10 @@ A chat streams replies, reasoning, and tool calls as they run.
 | Pinned bar | Returns to the expanded row's header after you scroll past it. `Collapse` closes the row |
 
 A long session opens on its latest messages. Scroll to the top to load earlier ones, including those from before a compaction, below a `Context compacted` divider.
+
+### Check Git history from chat
+
+For a session in a Git worktree, tap `Git Graph` in the chat header to inspect the checkout's history. Press Back to return to the chat with your draft still in the composer.
 
 ### Tool output
 
@@ -239,9 +257,9 @@ The `Tasks` sheet, which `Controls` opens, lists the session's background work.
 
 In `Hooks`, arm or disarm a hook, or pause and resume them all.
 
-A subagent's card in chat shows its label, status, elapsed time, one line of its latest activity, and `Open conversation`. `Details` holds its brief, steps, how it ended, and its report. A background shell's card offers `Open in Tasks`.
+A running subagent's `Activity` tab shows up to ten recent steps. When the subagent finishes, the card switches to `Results` unless you are reading `Brief` or `Details`. Tap `Guide` to write a follow-up to a running subagent. A background shell's card offers `Open in Tasks`.
 
-Tap `Open conversation`, or a subagent's row in `Tasks`, to open the subagent's conversation. Its header holds:
+Tap `Full transcript`, or a subagent's row in `Tasks`, to open the subagent's conversation. Its header holds:
 
 - Above the subagent's name, `Main`, which returns to the session, and the name of each subagent that started this one, which opens that conversation.
 - Below the name, the subagent's status, model, tool calls, and elapsed time.
@@ -275,15 +293,17 @@ The message box takes your prompt, attachments, and mentions. Type `/` for comma
 - Each attachment shows above the message box with an estimate of the tokens it adds, and its `×` removes it.
 - Tap a quote or text attachment to read and edit it before you send. Tap a file mention to see its path, or a PDF to see its size.
 
-The row above the message box shows the model, effort, mode (`Plan` or `Build`), and [permission mode](/docs/permissions/). Tap a setting to choose a value for the next prompt. While a turn runs, the model and effort sheet stays open after a choice. Where supported, `Switch now` applies it to the running turn's next request.
+The row above the message box shows the mode (`Plan` or `Build`), model, effort, and [permission mode](/docs/permissions/). Tap a setting to choose a value for the next prompt. While a turn runs, the model and effort sheet stays open after a choice. Where supported, `Switch now` applies it to the running turn's next request.
 
 - `Goal` shows the session's goal and status and lets you set, replace, or clear the goal.
 - `Autopilot` turns autopilot on or off.
-- Scroll sideways for more controls. The row shows only supported controls. Held or closed chats show only [Usage](#usage).
+- Scroll sideways for more controls. [Usage](#usage) stays visible on the right. Held or closed chats show only usage.
 
 ### Devices and archived sessions
 
-`Settings` opens [`Usage`](#usage), [`Terminals`](#terminals), `Archived sessions`, and `Devices` for the server on the home screen.
+Search `Settings` by name or tap a group under `This phone` to change notifications, terminal controls or chat preferences. Tap a server to see its addresses and notification status.
+
+`This server` also opens [`Usage`](#usage), [`Terminals`](#terminals), `Archived sessions`, and `Devices` for the server on the home screen.
 
 - `Devices` shows how each signed-in device reaches the server, as in the [web UI](/docs/serve/sign-in/#devices). In another device's `⋮` menu, `Details` shows sign-in, last use, and expiry times. `Sign out` asks for confirmation. That device then needs a new link.
 - `Linked machines` below `Devices` marks the server as `Hub` and counts linked processes on its machine. It lists paired [nodes](/docs/serve/nodes/), their online status, and how each process connects. The rename button on a server or machine changes its name for every device.

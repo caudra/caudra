@@ -12,8 +12,8 @@ import { NO_STATUS, StoreContext, terminalKey, type AppState } from "@/store"
 import { NO_TERMINALS_REFUSAL } from "@/store/terminals"
 import type { TerminalInfo } from "@/terminal/api"
 import Home from "~/app/index"
+import type { ServerConnection } from "~/servers/connection"
 import { terminalHref, TERMINALS_ROUTE } from "~/navigation/routes"
-import { SESSIONS } from "~/sessions/session-list"
 import { OFFLINE } from "~/terminal/new-terminal"
 import { RUNNING_TERMINALS } from "~/terminal/running"
 import { ALL_TERMINALS, NEW_TERMINAL } from "~/terminal/switcher"
@@ -44,7 +44,8 @@ jest.mock("expo-router", () => ({
   useFocusEffect: (effect: () => void) => require("react").useEffect(effect, [effect]),
 }))
 jest.mock("react-native-safe-area-context", () => require("react-native-safe-area-context/jest/mock").default)
-jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID, reconnect: async () => undefined } }) }))
+const mockGrouped = jest.fn<ServerConnection["groupedSessions"]>(async () => ({ sessions: [SESSION], nextCursor: null }))
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ registry: { state: mockRegistry }, active: { id: SERVER_ID, reconnect: async () => undefined, groupedSessions: mockGrouped } }) }))
 jest.mock("~/navigation/remember-screen", () => ({ useLastScreen: () => undefined }))
 jest.mock("~/servers/connection-note", () => ({ ConnectionNote: () => null }))
 // Home mounts the same VirtualizedList as the session-list suite.
@@ -108,6 +109,23 @@ test("a machine with no terminal service shows its refusal instead of directorie
   expect(sheet.queryByTestId("shell-directory")).toBeNull()
 })
 
+test("Workspace opens a specific checkout and keeps its machine when starting a session", async () => {
+  const tree = { id: "feature", branch: "feature", main: false, root: "/feature", sessions: [{ id: SESSION.id, cwd: "/feature", title: "A feature", updated_at: 1 }] }
+  await setup({ projectTree: [{ id: "app", name: "App", root: ROOT, worktrees: [tree], sessions: [] }] })
+  await fireEvent.press(screen.getByTestId("nav-workspace"))
+  await fireEvent.press(screen.getByText("Projects"))
+  await fireEvent.press(screen.getByText(tree.branch))
+  expect(screen.getByTestId(`session-${SESSION.id}`)).toBeTruthy()
+  expect(screen.queryByText(tree.sessions[0].title)).toBeNull()
+  expect(mockGrouped).toHaveBeenCalledWith(expect.objectContaining({ root: tree.root, node: SELF_NODE }), undefined)
+  await fireEvent.press(screen.getByLabelText("New session here"))
+  expect(router.push).toHaveBeenCalledWith({ pathname: "/new", params: { node: SELF_NODE, projectId: "app", checkout: tree.id } })
+  await fireEvent.press(screen.getByTestId("nav-home"))
+  expect(screen.getByTestId("nav-home")).toBeSelected()
+  await fireEvent.press(screen.getByTestId("nav-workspace"))
+  expect(screen.getByTestId(`session-${SESSION.id}`)).toBeTruthy()
+})
+
 test("offline, the picker says so and offers no directory", async () => {
   await setup({ connection: "unreachable" })
   const sheet = await pickTerminal()
@@ -118,7 +136,7 @@ test("offline, the picker says so and offers no directory", async () => {
 test("home lists every machine's running terminals with their titles, and a tap opens one", async () => {
   await setup({ listed: [SESSION], terminals: [OWN, EXITED, REMOTE_SHELL], terminalStatus: { [terminalKey(OWN.id, SELF_NODE)]: { ...NO_STATUS, title: OSC_TITLE } } })
   const section = within(screen.getByTestId("home-terminals"))
-  expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual([RUNNING_TERMINALS, SESSIONS])
+  expect(screen.getAllByRole("header").map((header) => header.props.children)).toEqual([RUNNING_TERMINALS, "Resume"])
   expect(screen.getByTestId(`home-terminal-${terminalKey(OWN.id, SELF_NODE)}`)).toHaveTextContent(`${OSC_TITLE}Running${HUB} · Login shell · ${OWN.cwd}`)
   expect(screen.getByTestId(`home-terminal-${terminalKey(REMOTE_SHELL.id, NODE)}`)).toHaveTextContent(`${REMOTE.label} · Login shell · ${REMOTE_SHELL.cwd}`, { exact: false })
   expect(screen.queryByTestId(`home-terminal-${terminalKey(EXITED.id, SELF_NODE)}`)).toBeNull()

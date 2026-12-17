@@ -1,0 +1,109 @@
+appId: ${APP_ID}
+---
+- runFlow: dismiss-warning.yaml
+- tapOn:
+    id: nav-workspace
+- assertVisible:
+    id: session-search
+- tapOn: Projects
+- extendedWaitUntil:
+    visible: All projects
+    timeout: 10000
+- tapOn:
+    id: nav-apps
+- extendedWaitUntil:
+    visible:
+      id: app-${APPS_TALLY}
+    timeout: 10000
+- assertVisible:
+    id: app-${APPS_LEDGER}
+- assertVisible:
+    id: apps-count
+    text: "2 apps.*"
+- tapOn:
+    id: apps-search
+- inputText: ${APPS_SEARCH}
+- extendedWaitUntil:
+    notVisible:
+      id: app-${APPS_TALLY}
+    timeout: 5000
+- assertVisible:
+    id: app-${APPS_LEDGER}
+- eraseText
+- inputText: ${APPS_MISS}
+- extendedWaitUntil:
+    visible:
+      id: apps-empty
+    timeout: 5000
+- assertNotVisible:
+    id: app-${APPS_LEDGER}
+- tapOn: Clear search
+- extendedWaitUntil:
+    visible:
+      id: app-${APPS_TALLY}
+    timeout: 5000
+- assertVisible:
+    id: app-${APPS_LEDGER}
+- hideKeyboard
+- tapOn:
+    id: app-${APPS_TALLY}
+- extendedWaitUntil:
+    visible: "Count: 0"
+    timeout: 35000
+- tapOn: Add one
+- tapOn: Decline
+- tapOn: Add one
+- tapOn: Allow once
+- extendedWaitUntil:
+    visible: "Count: 1"
+    timeout: 15000
+- back
+- tapOn:
+    id: app-settings-${APPS_TALLY}
+- extendedWaitUntil:
+    visible:
+      id: app-detail-health
+    timeout: 10000
+- assertVisible:
+    id: app-tool-${APPS_READ_TOOL}
+- tapOn: Open ${APPS_READ_TOOL}
+- tapOn: Review call
+- tapOn: Run tool
+- extendedWaitUntil:
+    visible: Result
+    timeout: 15000
+- assertVisible: "1"
+- tapOn: Back to app
+- scrollUntilVisible:
+    element:
+      id: app-run-${APPS_RUN}
+    centerElement: true
+- back
+- extendedWaitUntil:
+    notVisible:
+      id: app-sheet
+    timeout: 5000
+- tapOn:
+    id: app-${APPS_LEDGER}
+- extendedWaitUntil:
+    visible:
+      id: app-tool-${APPS_READ_TOOL}
+    timeout: 10000
+- assertNotVisible:
+    id: app-detail-health
+- back
+- extendedWaitUntil:
+    notVisible:
+      id: app-sheet
+    timeout: 5000
+- tapOn:
+    id: nav-workspace
+- assertVisible: All projects
+- tapOn: All projects
+- assertVisible:
+    id: session-search
+- back
+- assertVisible:
+    id: session-${SESSION_ID}
+- assertNotVisible:
+    id: session-search

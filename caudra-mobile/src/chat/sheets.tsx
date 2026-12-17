@@ -18,7 +18,7 @@ export type ChatSheet =
   | { kind: "activity" }
   | { kind: "background"; at?: BackgroundAt }
   | { kind: "todos" }
-  | { kind: "child"; subagentId: string; task?: Task }
+  | { kind: "child"; subagentId: string; task?: Task; focusGuide?: boolean }
   | { kind: "shell"; shell: ShellTarget }
   | { kind: "prompt"; key: string }
 

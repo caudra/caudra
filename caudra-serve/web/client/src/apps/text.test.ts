@@ -40,6 +40,10 @@ test.each([
 test.each([
   [NOW - 3 * MINUTE_MS, "3 minutes ago"],
   [NOW + 5 * MINUTE_MS, "in 5 minutes"],
+  [NOW - HOUR_MS, "1 hour ago"],
+  [NOW + 24 * HOUR_MS, "tomorrow"],
+  [NOW - 24 * HOUR_MS, "yesterday"],
+  [NOW + 1, "now"],
   [NOW, "now"],
 ])("%p from now reads %p", (at, text) => {
   expect(relativeTime(at, NOW)).toBe(text)
