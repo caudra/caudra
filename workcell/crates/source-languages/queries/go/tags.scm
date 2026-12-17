@@ -14,6 +14,18 @@
 (method_declaration
   name: (field_identifier) @name) @definition.method
 
+; the receiver's type owns the method: `func (s *Store) Get()` belongs to Store
+(method_declaration
+  receiver: (parameter_list
+    (parameter_declaration
+      type: [
+        (type_identifier) @owner
+        (pointer_type (type_identifier) @owner)
+        (generic_type type: (type_identifier) @owner)
+        (pointer_type (generic_type type: (type_identifier) @owner))
+      ]))
+  name: (field_identifier) @name) @definition.method
+
 ; interface method requirements — the contract a Go interface declares (parity with Swift protocol
 ; func requirements and Go impl methods). tree-sitter-go models each requirement inside an
 ; interface_type as a `method_elem` with a `name: (field_identifier)` field (distinct from

@@ -3,22 +3,20 @@ title: "Code"
 description: "Run JavaScript and TypeScript snippets to compute and access past conversations, MCP servers, images, and the decision engine through modules."
 ---
 
-The model has one tool for running JavaScript and TypeScript, `code`. A snippet computes, reshapes data, and reaches what the session connects it to through [modules](#modules): the [stored history](#search-past-conversations) of your conversations, your [MCP servers](/docs/mcp/#code-mode), [image generation and the host description](#tools-reached-from-code), the session's [hooks](/docs/hooks/), and the [decision engine](#decisions-and-reranking). It filters and summarises before anything reaches the model, so a search over hundreds of results can come back as three lines.
+The `code` tool runs JavaScript and TypeScript in every session. The model can use [modules](#modules) to search [past conversations](#search-past-conversations), call [MCP servers](/docs/mcp/#code-mode), or ask the [decision engine](#decisions-and-reranking) to rank results. A snippet can filter hundreds of matches before returning three to the model.
 
 ```ts
 const { hits } = await history.search("flaky retry test", { since: "2026-09-01" });
 return hits.slice(0, 3).map((hit) => [hit.when, hit.title, hit.snippet]);
 ```
 
-`code` is offered in every session and cannot be turned off. Its definition never changes, so connecting a server, signing in, switching decision endpoints, or switching to plan mode leaves the [prompt cache](/docs/configuration/#the-prompt-cache) intact. The [Tools](/docs/tools/#code) page lists its parameters.
+Connecting a server, signing in, switching decision endpoints, or entering plan mode leaves the [prompt cache](/docs/configuration/#the-prompt-cache) intact. See [tool parameters](/docs/tools/#code) and [permissions](#permissions).
 
 ## Snippets
 
-A snippet is the body of an async function. `return` gives the result, and the model receives it together with anything the snippet printed with `console.log` or `console.error`. `await` works anywhere in the snippet. Caudra [type-checks](#type-checking) every snippet before it runs.
+A snippet is the body of an async function. Caudra [checks its types](#type-checking) before it runs. The model receives the `return` value and printed output.
 
-A snippet that calls nothing outside the runtime runs without a permission prompt. Each call it makes to a module is [reviewed on its own](#permissions).
-
-A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. The returned value is captured when the snippet returns, so a call that finishes later cannot change it. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
+Use `await` anywhere in the snippet and `Promise.all` for independent calls:
 
 ```ts
 const [here, everywhere] = await Promise.all([
@@ -28,17 +26,28 @@ const [here, everywhere] = await Promise.all([
 return [here.hits.length, everywhere.hits.length];
 ```
 
-Up to 8 calls run at once, and later ones wait their turn. One run makes at most 100 calls, excluding `help()`. A call beyond that limit throws an `Error` with the code `call_limit` where it was made, so the snippet can keep what it gathered with [`store()`](#variables-between-runs) and continue in the next run. A [resumed run](#runs-that-caudra-stopped) counts the calls it made before Caudra stopped, so a resume never raises the limit.
+Calls follow these rules:
 
-Values cross between the snippet and Caudra as JSON. An integer above 2^53 - 1, which a JavaScript number cannot hold exactly, arrives as a decimal string. A call refuses a `BigInt` argument, so convert it with `String()` or `Number()` first. A call and `store()` also refuse a Promise or a function anywhere in the values they take, with a `TypeError` that names the argument or key. A Promise there usually means a missing `await`. A Promise in the returned value fails the run, and a function there is left out.
+- A call starts even without `await`. Up to 8 run at once. Later calls wait.
+- `return` fixes the result. The run waits for outstanding calls, but their answers cannot change that value. If `timeoutSec` expires during this wait, Caudra keeps the result and stops those calls.
+- One run allows 100 calls excluding `help()`, including calls before a [restart](#runs-that-caudra-stopped). The extra call throws `call_limit` where the snippet made it, so the snippet can [store](#variables-between-runs) what it gathered and continue in another run.
 
-A run keeps the first 256 KiB that the snippet prints with `console.log` and the first 256 KiB of `console.error` and `console.warn`. When the snippet prints more, Caudra cuts the rest, and the model reads that the output was cut and that it should print less or return a summary.
+Values pass between Caudra and the snippet as JSON.
+
+| Value | Rule |
+| --- | --- |
+| Integer above 2^53 - 1 | Arrives as a decimal string to preserve precision |
+| `BigInt` argument | Convert with `String()` or `Number()` before calling |
+| Promise or function anywhere in arguments or stored values | `TypeError` names the argument or key. Check for a missing `await` |
+| Promise or function inside a returned value | A Promise fails the run. Caudra omits a function |
+| `console.log` | First 256 KiB |
+| `console.error` and `console.warn` | First 256 KiB combined |
+
+When Caudra cuts printed output, it tells the model to print less or return a summary.
 
 ### Errors
 
-A failed call throws an `Error` and a refused one a `PermissionError`. The snippet can catch either and continue. Calls that ran before a failure keep their effects.
-
-The error's `code` says why the call failed:
+A failed module call throws an `Error`, and a refused call throws a `PermissionError`. A snippet can catch either and continue. Earlier calls keep their effects.
 
 | `code` | The call |
 |---|---|
@@ -54,7 +63,7 @@ The error's `code` says why the call failed:
 | `read_first` | Needs its [reference](#modules) read first. The error carries the reference, and repeating the call runs it |
 | `other` | Failed for any other reason |
 
-When the snippet names a tool, server, or `help` topic that does not exist, `suggestions` lists the names it may have meant. The `HostError` type declares `code` and `suggestions`. An error the runtime throws on its own, such as the `TypeError` for a Promise argument, has no `code`:
+`HostError` declares `code` and `suggestions`. For an unknown tool, server, or `help` topic, `suggestions` lists similar names. Runtime errors such as a `TypeError` for a Promise argument lack `code`.
 
 ```ts
 try {
@@ -65,13 +74,14 @@ try {
 }
 ```
 
-A snippet that does not catch an error ends with it, and the model reads the error's name, code, message, and suggestions.
+How errors reach the model:
 
-A promise that rejects while nothing awaits or catches it, such as a call the snippet started and never awaited, does not end the run. The model reads these rejections after the result, or after a failed run's error, each with its error's name, code, and message. It reads up to 32 and a count of the rest. The card counts them and shows the first.
+- An uncaught exception ends the run. The model gets the name, code, message, and suggestions.
+- A rejection with no `await` or handler leaves the run going. After the result or error, the model gets the name, code, and message for up to 32 rejections and a count of the rest. The card counts rejections and shows the first.
 
 ## Modules
 
-A module is a namespace of async calls that reach beyond the runtime. `await` each call.
+A module groups async calls that reach outside the runtime. Use `await` with the required arguments in order, then one options object, as in `await history.search("flaky test", { scope: "all" })`.
 
 | Module | Calls |
 |---|---|
@@ -82,10 +92,12 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `render` | `html`, `screenshot`: an HTML page shown in the chat, as [HTML previews](/docs/serve/previews/) describes |
-| `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks, computed by IronCalc |
+| `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks |
 | `drawing` | `create`, `read`, `add`, `update`, `delete`, `slides`, `diff`, `render`, `export`: Excalidraw `.excalidraw` drawings and slide decks, as the [`slide-decks` skill](/docs/skills/#slide-decks) teaches |
 | `graph` | `create`, `find`, `neighbors`, `paths`, `query`, `patch`, `propose`, `review`, and more: [graph documents](#graphs) |
 | `typst` | `check`, `compile`, `preview`, `templates`, `new`: Typst documents compiled to PDF, PNG, or SVG, as [Typst](#typst) describes |
+| `pdf` | `info`, `text`, `render`, `images`, `diff`: [PDF files](#pdf) |
+| `docs` | `read`, `info`, `convert`: [Office files](#docs) |
 | `host` | `environment`: the capabilities of the machine that runs commands |
 | `hooks` | `arm`, `list`, `disarm`, `history`: [hooks](/docs/hooks/) this session runs on its events and schedules |
 | `apps` | `list`, `checkout`, `validate`, `test`, `try`, `publish`, `rollback`, `logs`, `call`: [apps](/docs/apps/). Each published app is also a namespace of its own, such as `standup` |
@@ -94,26 +106,36 @@ A module is a namespace of async calls that reach beyond the runtime. `await` ea
 | `integrations` | `list`, `request`, `issue`, `search`: your saved [integration connections](/docs/integrations/#agent-access) |
 | `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
-A call takes its required arguments in order, then one object of options, as in `history.search("flaky test", { scope: "all" })`.
+The `code` description gives each module's purpose and when to use it. Snippets have `help` alongside [`withTimeout`](#run-time), `store`, `load`, and `console`. Print or return the help text to read it, for example `return await help("history")`.
 
-`help` is available alongside [`withTimeout`](#run-time), `store`, `load`, and `console`. The `code` description has one line per module that names what the module is for and the words that call for it. `help` returns how to use it as text when the model needs it:
+| Call | Reference |
+| --- | --- |
+| `await help()` | All modules, availability, and reasons for missing access |
+| `await help("history")` | Module page with every signature |
+| `await help("image.generate")` | One call in full |
+| `await help("github")` | MCP server tools and signatures |
 
-- `await help()` lists every module, and whether this session can reach it now.
-- `await help("history")` returns a module's page with every call's signature.
-- `await help("image.generate")` returns one call's full reference.
-- `await help("github")` returns an MCP server's tools and their signatures.
+Access rules:
 
-The snippet returns or prints the page to read it, as in `return await help("history")`.
-
-A module the session cannot reach still exists, so snippets use the same names in every session. Its calls throw an `Error` with the code `unavailable` and the fix, such as signing in or enabling a tool group, and `help()` lists the same reason.
-
-Some calls require the model to read their reference first, including `history.search`, `history.read`, and `image.generate`. The `code` description marks them. Without that reference, the first such call in a conversation does not run. It throws an `Error` with the code `read_first` carrying the full reference, with no transcript row, prompt, or spend. Repeating the call then runs it. Reading `help` for the call or its module first lets the first call run at once. After a compaction, or in a resumed or forked session, the next call asks again because the reference is no longer in the context. A subagent keeps its own record. Calls without this mark run without a reference check.
+- Unavailable modules keep their names. Calls throw `unavailable` with a fix, such as signing in or enabling a tool group.
+- The description marks calls that require their reference first, including `history.search`, `history.read`, and `image.generate`. Read `help` for the module or call to run it on the first attempt. Unmarked calls skip this check.
+- Otherwise the first attempt throws `read_first` with the reference, without running, prompting, adding a transcript row, or spending money. Repeat the call to run it.
+- After compaction, resume, or a fork, read the reference again. Each subagent must read its own references.
 
 ## Run time
 
-A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for long-running calls, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made but loses its printed output. The [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
+`timeoutSec` covers elapsed time for the whole `code` run, including calls. Press `Esc` to stop immediately, even before the first call.
 
-`withTimeout(seconds, start)` gives single calls a shorter limit. It calls `start` at once and returns what `start` returns. A call that `start` makes is cancelled when it runs longer than `seconds`, and it throws an `Error` with the code `timeout`. Calls outside `start` keep running, and so does the run:
+| Limit | Value |
+| --- | --- |
+| `timeoutSec` | 1 to 3600 seconds, default 120. Allow enough time for long calls such as `pstack.watch_pr` |
+| Computation | About a billion operations |
+| Memory | 256 MiB |
+| Arguments of outstanding calls | 64 MiB total |
+
+Waiting for calls uses neither computation nor runtime memory. Excessive recursion or reaching a limit stops the run immediately with a message naming the limit. On timeout, the model sees the timeout and call rows remain, but printed output is lost and the [store](#variables-between-runs) stays unchanged.
+
+`withTimeout(seconds, start)` invokes `start` immediately and returns its result. A covered call that exceeds its limit stops with `timeout`. Other calls and the run can continue.
 
 ```ts
 const found = await withTimeout(10, () => github.search_issues({ q: "flaky retry test" })).catch(
@@ -124,15 +146,15 @@ const found = await withTimeout(10, () => github.search_issues({ q: "flaky retry
 );
 ```
 
-The limit covers only the calls `start` makes before its first `await`. A call it makes after an `await` has no limit, and a `start` that makes no call before its first `await` throws a `TypeError`. `seconds` can be a fraction such as `0.5`, and it must be greater than 0. A `withTimeout` inside another gives its calls the smaller limit, and no limit goes past the run's `timeoutSec`.
+Rules for `withTimeout`:
 
-Each call's time starts when Caudra lets the call through, so a permission prompt does not use it up. A call that timed out before Caudra stopped keeps its `timeout` error in a resumed run and is not made again. A wait that a resumed run takes up again, such as a [commission wait](#runs-that-caudra-stopped), gets its whole limit again from the resume.
-
-Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once, even one that computes before its first call.
+- Use a positive number of seconds, including fractions like `0.5`. Nested limits use the smaller value. The run deadline always applies.
+- Only calls made before the first `await` in `start` get this limit. Starting none before that point throws `TypeError`.
+- Each call's time starts after permission approval. A [resumed run](#runs-that-caudra-stopped) keeps earlier `timeout` errors without repeating those calls. A wait that a resumed run takes up again, such as a [commission wait](#runs-that-caudra-stopped), gets its whole `withTimeout` limit again from the resume.
 
 ## Variables between runs
 
-Variables last for one run. To carry a value to a later run, the snippet stores it:
+Variables last one run. Use `store()` and `load()` to reuse a result in a later snippet.
 
 ```ts
 const page = await history.search("release checklist", { scope: "all", limit: 50 });
@@ -147,65 +169,93 @@ const hits = load<{ title: string; ref: string }[]>("checklist") ?? [];
 return hits.filter((hit) => hit.title.includes("preview")).map((hit) => hit.ref);
 ```
 
-`store(key, value)` keeps a JSON value under a string key, and storing `undefined` removes the key. `load(key)` returns the value, or `undefined` when the key holds nothing. Its type is `any` unless the snippet names one, as in `load<string[]>(key)`. `load` sees what the same run stored before it. The store holds up to 256 keys and 1 MiB in all.
+| Operation | Effect |
+| --- | --- |
+| `store(key, value)` | Keep a JSON value under a string key, up to 256 keys and 1 MiB total |
+| `store(key, undefined)` | Remove the key |
+| `load(key)` | Read the value, including changes earlier in this run, or `undefined` if absent. The type defaults to `any`. Specify one with `load<string[]>(key)` |
+| `reset: true` | Start the run with an empty store |
 
-A run saves its stored values for later runs only when it returns. A run that throws, times out, or is stopped leaves the store unchanged.
+Store lifetime:
 
-The main agent and each subagent have their own store. In a saved session it lives in the session database, so it outlasts a restart of Caudra. Each run starts from the store of the newest finished run whose call is still in the conversation, so rewinding the conversation drops what later runs stored. A forked conversation starts with an empty store. In a session that is not saved, such as an `--ephemeral` one, the store lives in memory and ends with the process. The model can pass `reset: true` to start a run with an empty store. When stored values are lost, the result says so.
+- Each agent and subagent has a separate store. Only a run that returns saves changes. Errors, timeouts, and stops leave earlier values intact.
+- Saved sessions keep values across restarts. Unsaved sessions such as `--ephemeral` lose them on exit. The result reports lost values.
+- Rewinding restores the store from the latest finished run still in the conversation. A fork starts empty.
 
 ## Runs that Caudra stopped
 
-Caudra writes each call a snippet makes to the session database before it makes the call, and the answer when it arrives. When Caudra stops during a run, such as on a crash or a kill, the next load of the session resumes the run from that journal:
+After a crash or kill, reopening a saved session resumes an interrupted snippet without repeating finished calls.
 
-1. The snippet runs again from the start, with the same random seed, clock, and store.
-2. The run sees the modules and MCP servers it started with. A server connected since then is not defined in the run. A call to a server removed or rebound since then throws an `Error` with the code `unavailable`, as does an `mcp.*` helper call that names such a server or one connected since.
-3. Each call that had finished gets its recorded answer and is not made again.
-4. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` with the code `interrupted`, where the snippet awaits it.
-5. After the last recorded answer, the run continues as a normal run.
+```mermaid
+flowchart TD
+  A{Call finished?} -->|yes| B[Use recorded answer]
+  A -->|no| C{Commission wait recorded?}
+  C -->|yes| D[Resume the same wait]
+  C -->|no| E{Safe to repeat?}
+  E -->|yes| F[Repeat the call]
+  E -->|no| G[Throw interrupted]
+```
 
-The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.
+The original card shows an interruption. The snippet restarts with the same clock, random values, and store. The card shows progress such as `replaying 3 of 7` until normal execution resumes. The model receives the result as a conversation report, on the next load if Caudra stops again before delivery.
 
-Some calls start work that goes on outside the run and then wait for it. `messaging.commission(target, text, { wait: true })` requests a commission and waits for its outcome. Caudra records the commission before the snippet goes on. A resumed run does not request it again or ask for permission. It waits on the same commission, and the call's row reads `messaging.commission(...), resumed`. When Caudra stopped before it recorded the commission, the resumed call throws an `Error` with the code `interrupted` and requests nothing. `messaging.commissions()` shows whether the hub got the first request. A [`withTimeout()`](#run-time) around the call limits only the wait. When the wait times out or the run is stopped, the commission goes on.
+Resume rules:
 
-Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it. A resumed run keeps its deadline, so the time Caudra was stopped counts toward its `timeoutSec`.
+- The original `timeoutSec` includes downtime. An expired deadline, unreadable run history, or a subagent run leaves the run interrupted and the store unchanged.
+- The original modules and MCP servers stay in scope. New servers are undefined. Removed or rebound servers throw `unavailable`. An `mcp.*` helper naming a new, removed, or rebound server also throws `unavailable`.
+- Repeatable reads include `history.search`, `help`, `mcp.search`, `host.environment`, and MCP tools marked read-only by their server. For other unfinished calls without a recorded wait, `interrupted` appears at `await`.
+
+`messaging.commission(target, text, { wait: true })` requests work and waits for its outcome. A recorded commission resumes without a new request or approval. Its row reads `messaging.commission(...), resumed`. If Caudra stopped before recording it, the resumed call throws `interrupted` and requests nothing. `messaging.commissions()` shows whether the hub got the first request. A [`withTimeout()`](#run-time) around the call limits only the wait, and the commission goes on when the wait times out or the run is stopped.
 
 ## The JavaScript runtime
 
-Snippets run on QuickJS, compiled to WebAssembly and built into Caudra. The language is ES2022 with its standard built-ins, such as `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, and `Promise`. There is no Node.js or browser API: no `require`, `import`, `fetch`, `setTimeout`, `Intl`, file system, or network.
+Snippets use ES2022 built-ins such as `JSON`, `Math`, `Date`, `Map`, `Set`, `RegExp`, and `Promise`.
 
-A snippet cannot sleep or wait for time to pass.
-
-`Date.now()` and `new Date()` read a clock that starts at the time the run started and moves forward only when a call's answer arrives. A loop that reads the clock never sees it advance. The time zone is UTC. `Math.random()` is seeded for each run. Caudra records the seed and the time each answer arrived, so a [resumed run](#runs-that-caudra-stopped) sees the same values.
+- Node.js and browser APIs are unavailable, including `require`, `import`, `fetch`, `setTimeout`, and `Intl`.
+- `Date.now()` and `new Date()` start at the run's start time in UTC and advance only on a call's answer. A snippet cannot sleep or advance time by looping.
+- Each run has its own `Math.random()` sequence. A [resumed run](#runs-that-caudra-stopped) sees the same times and random values.
 
 ### Type checking
 
-Before a snippet runs, Caudra checks it as TypeScript against declarations of every module and MCP server the session reaches: each call's arguments, its options, and its result where the module or server describes it. A misspelt call, a missing argument, or an option of the wrong type stops the snippet before any call is made, and the model reads each error with its line and column. Type annotations are optional, so plain JavaScript passes when its calls match.
+Caudra checks JavaScript and TypeScript against available module and MCP signatures before any call runs. Type annotations are optional.
 
-A snippet written in Python does not run. The model reads one line on how to write it in JavaScript.
+- Checks cover arguments, options, and declared result types. Misspelt calls, missing arguments, or incorrect option types stop the snippet. The model sees each error's line and column.
+- Python snippets fail with one line explaining how to use JavaScript.
 
 ## Where snippets run
 
-Snippets always run on this machine, where your MCP servers and your stored history are.
+Snippets run locally as your user, inside Caudra on the machine with your MCP servers and saved history. The runtime provides no operating-system boundary.
 
-> **Note**
->
-> **Snippets run in a WebAssembly runtime inside the Caudra process.** The runtime has no file system, network, subprocess, or environment access. A snippet reaches the outside only through the calls Caudra answers, and each call passes a permission check. Each run starts in a fresh runtime, and a run that reaches a limit or fails inside the runtime ends only itself. The runtime is not an operating-system boundary: it runs inside Caudra, as your user.
-
-Each agent runs one snippet at a time. To run work in parallel, the model starts several calls in one snippet. A `code` call also waits until the model's response is complete before it starts, even when other tools start while the response streams. A response that is retried or abandoned therefore cannot leave a snippet running.
+- Each run starts fresh. A failure or limit ends only that run.
+- Snippets have no direct file, network, subprocess, or environment access. External access goes through [permission checks](#permissions).
+- Each agent runs one snippet at a time. For parallel work, [start multiple calls](#snippets) in one snippet.
+- Unlike tools that can start during streaming, `code` waits for the complete model response. Retried or abandoned responses leave no running snippet.
 
 ## In the transcript
 
-A `code` card shows the snippet, numbered and highlighted as TypeScript. Like a `shell` card, its header counts the time while the snippet runs and then shows how long the run took. While the snippet runs, the header also notes what the run is doing: `initializing runtime` the first time in a process, `loading checker` the first time a snippet is checked, `type-checking`, `stripping types`, `running`, `waiting on 2 calls`, or `replaying 3 of 7` in a [resumed run](#runs-that-caudra-stopped).
+A `code` card shows the numbered snippet with TypeScript highlighting, elapsed time like a `shell` card, and the final duration.
 
-Below the snippet comes a row for each call the snippet made, labelled like `history › search` or `github › list_issues` with its status, then what the snippet printed, the value it returned, and why it stopped when it did not finish. The rows fill in while the snippet runs. A [Home Assistant](/docs/mcp/#home-assistant) or [Executor](/docs/mcp/#executor) row shows its call's card without a click, and a click folds it. Opening any other row shows that call's own card. A row for a [tool reached from `code`](#tools-reached-from-code) opens to the card the tool draws on its own, such as the image thumbnail of `image.generate`.
+| Header | Meaning |
+| --- | --- |
+| `initializing runtime`, `loading checker` | First run in this process and first type check, respectively |
+| `type-checking`, `stripping types`, `running` | Checking, preparing, or executing the snippet |
+| `waiting on 2 calls` | Calls still outstanding |
+| `replaying 3 of 7` | [Resuming interrupted work](#runs-that-caudra-stopped) |
 
-An object or an array that the snippet returned, or printed with `console.log` on a line of its own or as all it printed, shows as a folded tree: one row such as `▸ {…} 7 keys`. A click on that row opens the whole tree, a click on any `{` or `[` row inside folds or opens that part, and a click on the first row folds the tree again. The [raw view](/docs/mcp/#results-in-the-transcript) of an MCP call's card draws an object or an array the same way, open. Any other output, such as `console.log(hits.length)` or a formatted line, shows as text. When the tree is only what a call answered, such as `return await host.environment()`, that call's card also shows without a click, and a click folds it. The model still reads everything the snippet printed, as text. Output that runs long scrolls in a window of [`ui.scroll_card_lines`](/docs/configuration/#ui) rows, like a `shell` card. When the output holds a tree, the card instead draws it whole, opened trees included, and holds back only long text. MCP call cards are described in [Results in the transcript](/docs/mcp/#results-in-the-transcript).
+Rows appear as the snippet runs. Each call shows its status beside a label like `history › search` or `github › list_issues`. Printed output, the return value, and any reason for stopping follow the calls. The model reads printed output as text.
 
-A running task card lists each step its subagent has taken, newest last. A subagent's `code` run shows there as the calls it makes: `code 3 calls`, with the 8 newest beneath it, each written as the snippet made it, such as `history.search("flaky test", { scope: "all" })`, and marked by its status. A run that makes no calls shows its snippet instead: a one-line snippet shows that line, and a longer one shows its first statement and how many lines it has.
+| Row | What you see |
+| --- | --- |
+| Module call | Click for the call's card. [Built-in tools](#tools-reached-from-code) show their usual cards, such as the `image.generate` thumbnail |
+| [Home Assistant](/docs/mcp/#home-assistant), [Executor](/docs/mcp/#executor), or a call whose answer alone makes up the output tree, such as `return await host.environment()` | Card opens automatically. Click to fold |
+| Returned object or array, or one printed alone or on its own line with `console.log` | Folded tree such as `▸ {…} 7 keys`. Click the first row to open or fold the whole tree, or a `{` or `[` row for one part |
+| [MCP raw view](/docs/mcp/#results-in-the-transcript) | Object or array tree starts open |
+| Other output such as `console.log(hits.length)` or a formatted line | Long text scrolls within [`ui.scroll_card_lines`](/docs/configuration/#ui) rows. With trees, the card shows even expanded trees in full and limits only long text |
+
+A running task card lists subagent steps newest last. A row like `code 3 calls` shows up to 8 newest calls beneath it, each as written with its status, for example `history.search("flaky test", { scope: "all" })`. With no calls, the card shows a single-line snippet in full or the first statement and line count of a longer one.
 
 ## Search past conversations
 
-The `history` module searches the conversations stored on this machine: what you wrote, what the model answered and reasoned, the tools it called, and what they returned. It includes the parts of a conversation that compaction removed from view, and the transcripts of its subagents. The model uses it to find an earlier decision, a command that worked, or the session where a bug was last seen.
+The `history` module searches saved conversations on this machine, including compacted items and subagent transcripts. The model can find an earlier decision, a working command, or the last session that mentioned a bug.
 
 ```ts
 const found = await history.search("why we pinned the sqlite version", { scope: "all" });
@@ -214,28 +264,38 @@ return await history.read(found.hits[0].ref, { around: 2 });
 
 ### Functions
 
+Use `history.search()` to find matches, `history.read()` to inspect one, and `history.sessions()` to list conversations. [Read the reference](#modules) before searching or reading.
+
 | Function | What it returns |
 |---|---|
 | `await history.search(query, { scope, kinds, tools, since, until, sort, rerank, limit, offset })` | `{ hits, ranking, judged_unrelated, more, unindexed_sessions, note }` |
 | `await history.read(ref, { offset, limit, around })` | One item's full text, from byte `offset` (0 by default) and up to `limit` bytes (8000 by default), with up to `around` neighbouring items on each side (0 by default) |
 | `await history.sessions({ scope, title, limit, offset })` | Sessions in scope, most recently updated first, each with `session`, `title`, `project`, `updated`, `items`, and `subagent_items`. `title` keeps sessions whose title contains it, in any letter case. `limit` defaults to 20 and stops at 100 |
 
-All `search()` options are optional. Its arguments are:
+`history.search()` takes a free-text query followed by optional settings.
 
-- `query` is free text. Each word is matched on its own, and `"a quoted phrase"` is matched whole. Only the first 16 words or phrases count.
-- `scope` picks the sessions to search, `"project"` by default, as [Scopes](#scopes) lists.
-- `kinds` keeps only `user`, `assistant`, `summary`, `reasoning`, `tool_call`, or `tool_result` items. A `summary` is a compaction summary.
-- `tools` keeps only calls and results of the named tools, such as `["shell"]`.
-- `since` and `until` take an ISO date or datetime, such as `2026-10-16` or `2026-10-16T09:30:00Z`. A time without an offset is UTC.
-- `sort: "newest"` orders matches by time instead of relevance.
-- `rerank: false` skips [reranking](#ranking) for this call.
-- `limit` defaults to 10 after reranking and 20 without, and stops at 50. `offset` pages through the rest.
+| Argument | Meaning |
+| --- | --- |
+| `query` | Matches words separately and `"a quoted phrase"` as a unit. Only the first 16 words or phrases count |
+| `scope` | [Sessions to search](#scopes), default `"project"` |
+| `kinds` | Keep `user`, `assistant`, `summary` (compaction summary), `reasoning`, `tool_call`, or `tool_result` |
+| `tools` | Keep calls and results of named tools, such as `["shell"]` |
+| `since`, `until` | ISO date or datetime, such as `2026-10-16` or `2026-10-16T09:30:00Z`. Times without offsets use UTC |
+| `sort: "newest"` | Order by time instead of relevance |
+| `rerank: false` | Skip [reranking](#ranking) for this call |
+| `limit`, `offset` | Page size and starting position. Default size 10 after reranking, 20 otherwise. Maximum 50 |
 
-Each hit has `ref`, `session`, `title`, `project`, `when`, `kind`, `tool`, `agent`, `snippet`, and `score`. `ref` is an opaque string to pass to `read()`. `agent` names the subagent whose transcript holds the item, and is `null` for the main conversation. `snippet` is up to 320 bytes around the densest cluster of matched words, each match marked as `«match»`. `when` is UTC.
+Each hit includes `session`, `title`, `project`, `when` (UTC), `kind`, `tool`, `score`, and these fields:
 
-`read()` returns the item's `text` with `offset`, `total_bytes`, and `next_offset` for the next page, up to 64 KiB at a time. `before` and `after` preview up to 20 neighbouring items each, 200 bytes apiece.
+- `ref` identifies the item. Pass it unchanged to `read()`.
+- `agent` names the subagent or is `null` for the main conversation.
+- `snippet` shows up to 320 bytes around the closest group of matches, marked `«match»`.
+
+`read()` returns `text` in pages of up to 64 KiB with `offset`, `total_bytes`, and `next_offset`. Each of `before` and `after` previews up to 20 items of 200 bytes each.
 
 ### Scopes
+
+`scope` selects the sessions for history searches and lists.
 
 | `scope` | Searches |
 |---|---|
@@ -244,11 +304,11 @@ Each hit has `ref`, `session`, `title`, `project`, `when`, `kind`, `tool`, `agen
 | `"all"` | Every stored session on this machine |
 | A path | The project at that path, with its checkout and linked worktrees. A relative path starts at the current project directory |
 
-A conversation that was forked appears in both sessions. Search keeps each item once, from the session updated most recently.
+For items shared by a fork and its parent, search returns one copy from the most recently updated session.
 
 ### What is indexed
 
-Search runs on a full-text [index](/docs/sessions/#search-index) in the session database, `caudra.db` in your [state directory](/docs/configuration/#directory-layout). The index stores no copy of the text, so snippets and `read()` come from the stored conversation itself.
+The [history index](/docs/sessions/#search-index) covers saved conversations in your [state directory](/docs/configuration/#directory-layout). Snippets and `read()` show the saved text.
 
 | Item | Indexed text |
 |---|---|
@@ -258,40 +318,43 @@ Search runs on a full-text [index](/docs/sessions/#search-index) in the session 
 | Tool calls | The tool name and the string values of its input, up to 4 KiB |
 | Tool results | The first 12 KiB and the last 4 KiB of the result text |
 
-Words are stemmed and accents are folded, so `retrying` finds `retry` and `café` finds `cafe`.
+Search matches word forms and ignores accents. For example, `retrying` finds `retry` and `café` finds `cafe`.
 
-Before each query, Caudra indexes what changed in the query's scope for up to 1.5 seconds. What is still not indexed after that counts in `unindexed_sessions`, and a later query finds it. The first search over a large history can therefore report unindexed sessions while the TUI's background indexing catches up.
+Before each query, Caudra indexes what changed in the query's scope for up to 1.5 seconds. `unindexed_sessions` counts what is still not indexed, which a later query finds. The first search over a large history can report unindexed sessions while the TUI's background indexing catches up.
 
 ### Ranking
 
-Without reranking, matches come back in keyword order. Items that contain every word come first, and items that contain some of them fill any shortfall. Within each tier, the BM25 score orders them, weighted by kind: your messages and compaction summaries count most, then assistant text, reasoning, tool calls, and tool results. `score` is that weighted BM25 score, and `ranking` is `"keyword"`.
+`history.search()` returns keyword matches unless an active [decision endpoint](/docs/providers/#decision-endpoints) reranks them.
 
-With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `history_search` feature set to `enforce`, Caudra reranks:
+| `ranking` | Order and `score` |
+| --- | --- |
+| `"keyword"` | All words first, then partial matches. Scores favour user messages and summaries, then assistant text, reasoning, tool calls, and results |
+| `"reranked"` | Probability of relevance, highest first. `sort: "newest"` keeps time order |
 
-1. Keyword search picks a pool of up to 64 matches, at most 8 from any one session when the scope spans sessions. With `sort: "newest"`, the pool is the 64 newest matches.
-2. The engine judges each match against the query: does this excerpt help answer it? The whole pool goes in one request, so the engine reads the query once. The request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) for every 16 matches, so a full pool waits up to four budgets.
-3. Matches below `thresholds.relevance_floor` are dropped. The rest come back best first, or in time order with `sort: "newest"`, 10 to a page by default.
-
-After reranking, `ranking` is `"reranked"`, `score` is the probability of relevance, `judged_unrelated` counts the dropped matches, and `more` says whether kept matches remain in the pool. When every match was judged unrelated, `hits` is empty and `note` suggests a new query or `rerank: false`.
-
-The engine receives the query and, for each match, its kind, tool, date, session title, and an excerpt of up to 600 bytes, redacted and cut before it is sent. When the engine fails or times out, the search returns keyword order and `note` says so. In `shadow` the engine is still asked and its answer goes to the [decision log](/docs/permissions/auto-mode/#decision-engine-advice), and the search returns keyword order.
+Set `history_search` to `"enforce"` for reranking:
 
 ```toml
 [decisions.features]
 history_search = "enforce"
 ```
 
-The card's row summarises what happened, such as `reranked 64 keyword matches, kept 12, showing 10` or `keyword order: 20 of 143`.
+Reranking limits and results:
+
+- The engine judges up to 64 keyword matches, at most 8 per session across sessions. `sort: "newest"` selects the newest 64.
+- It receives the query and each match's kind, tool, date, session title, and redacted excerpt of up to 600 bytes. The request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) per 16 matches, so a full pool waits up to four times that setting.
+- `judged_unrelated` counts matches below `thresholds.relevance_floor`. `more` means more kept matches remain. If the engine rejects all matches, `hits` is empty and `note` suggests another query or `rerank: false`.
+- Failure or timeout restores keyword order with an explanation in `note`. In `shadow` mode the engine still judges matches for the [decision log](/docs/permissions/auto-mode/#decision-log), but results stay in keyword order.
+
+The card summarises the result, for example `reranked 64 keyword matches, kept 12, showing 10` or `keyword order: 20 of 143`.
 
 ### Privacy and permissions
 
-The current project's history needs no approval: its checkout and linked worktrees. `/cd` moves the current project with it. Another project and `scope: "all"` ask first, and so does a `read()` of an item from another project. The prompt shows the call as the snippet made it, such as `history.read("…", { limit: 5000 })`, and what it reads: which session, or which project's history it searches. Choices 2 and 3 remember reading that project's history, or the history of all projects, rather than the one call. [Session history](/docs/permissions/#session-history) lists the rules.
+History results can expose tokens printed by tools. Only excerpts sent for [reranking](#ranking) get redacted.
 
-History calls only read, so they work in [plan mode](/docs/permissions/#plan-mode) and in [read-only agents](/docs/permissions/#read-only-agents). Where no one can answer a prompt, a read of another project's history is denied unless a rule allows it. A session that is not saved, such as an `--ephemeral` one, has no history to search, and every call throws an `Error`.
-
-> **Note**
->
-> **Results are not redacted.** A tool result that printed a token can come back in a snippet or a `read()`. Other projects ask first for this reason. Only the excerpts sent to the decision engine for reranking are redacted.
+- The current project includes its checkout and linked worktrees. `/cd` changes the current project. Reads here need no approval.
+- Another project, `scope: "all"`, and `read()` of another project's item ask first. Without someone to answer, a rule must allow the read.
+- The prompt names the session or project and shows the call as written, such as `history.read("…", { limit: 5000 })`. Choices `2` and `3` remember access to that project's history or all projects, beyond one call. See [Session history](/docs/permissions/#session-history).
+- History calls work in [plan mode](/docs/permissions/#plan-mode) and for [read-only agents](/docs/permissions/#read-only-agents). Unsaved sessions such as `--ephemeral` have no searchable history. Each call throws an `Error`.
 
 ## MCP servers
 
@@ -306,7 +369,7 @@ The model learns the servers and their tools from a `# MCP servers` reminder, an
 
 ## Decisions and reranking
 
-With a [decision endpoint](/docs/providers/#decision-endpoints) active, the `decisions` module answers `decisions.decide()` and `decisions.rerank()`. They work on what a snippet gathered: a snippet calls a server or searches history, then judges, filters, or sorts the result before any of it reaches the model, or branches on a judgement without another round trip.
+An active [decision endpoint](/docs/providers/#decision-endpoints) lets snippets judge, filter, sort, or branch on data from history or a server before returning results to the model.
 
 ```ts
 const issues = await github.list_issues({ owner: "caudra", repo: "caudra", state: "open" });
@@ -320,28 +383,37 @@ return ranked.map((entry) => issues[entry.index].number);
 | `await decisions.decide(input, questions, { model, timeout_ms })` | `{ model, answers, by_name }`: typed answers about `input` |
 | `await decisions.rerank(query, candidates, { threshold, top_k, model, timeout_ms })` | `[{ index, score }]`: the candidates relevant to `query`, best first |
 
-`decide()` takes a list of `predicate`, `choice`, and `score` questions in the shape of OpenAI Decisions, each with a `name`. `input` is the state the questions are about, and it must stay within 1,500 bytes as JSON. Read an answer by its question's name, as in `result.by_name.urgent.probability`.
+The `# MCP servers` reminder describes both calls whenever an endpoint is active, even without servers. Without an endpoint, calls throw an `Error` naming `/decisions model`.
 
-`rerank()` judges up to 256 candidates, each a string or a small object. `index` is a candidate's position in `candidates`, and `score` is the probability that it is relevant. `threshold` drops candidates below it, and `top_k` keeps at most that many. Candidates go out 64 to a request, with up to 4 requests at once. Each request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) for every 16 candidates it holds, like Caudra's own reranking, unless the call passes a shorter `timeout_ms`. A `decide()` call waits up to `timeout_ms` from the configuration. An empty list returns `[]` without a request.
+For `decide()`:
 
-The model learns how to use both from the `# MCP servers` reminder, which describes them while an endpoint is active, with or without servers. Without an endpoint, a call throws an `Error` that names `/decisions model`.
+- Use one call per item with all its questions. Give each OpenAI Decisions question (`predicate`, `choice`, or `score`) a `name`. Each question gets one answer for the entire `input`. Read it by name, for example `result.by_name.urgent.probability`.
+- Keep JSON input within 1,500 bytes. Include only fields under review and name them in the questions, for example "Does `body` report a crash?"
+- For edge cases, give `instructions` as `{"question": "...", "focus": "what counts and what does not"}`. Give each choice or level a distinct `description`.
+- Act on predicates at about 0.85 or higher. Below 0.6 the result is a guess.
+- A call waits up to [`timeout_ms`](/docs/configuration/#decisions) from the configuration. A local engine answers overlapping calls one at a time, so a snippet that runs many calls with `Promise.all` passes a larger `timeout_ms`.
 
-The reminder also tells the model how to get reliable answers, following the habits of Caudra's own question sets:
+For `rerank()`:
 
-- Keep `input` to the fields the questions judge, and name the field in each question: "Does `body` report a crash?".
-- Write `instructions` as a map when a question has edge cases: `{"question": "...", "focus": "what counts and what does not"}`.
-- Give each choice and level a `description` that sets it apart from the others.
-- Write the rerank `query` as the need rather than keywords, and send each candidate as a short label and summary. `index` maps back to the full item.
-- Act on a predicate at about 0.85 or more. Below 0.6 the answer is a guess.
-- Judge one item per call. `decide()` answers each question once for the whole `input`, so a list of items gets one call per item, with every question about that item in the call. A local engine answers overlapping calls one at a time, and each call waits only `timeout_ms`, so a snippet that runs many calls with `Promise.all` passes a larger `timeout_ms`.
+- Describe the need in `query`. Send up to 256 strings or small objects with short labels and summaries. An empty list returns `[]` without a request.
+- `index` points to the original candidate. `score` gives its relevance probability. `threshold` drops lower scores and `top_k` caps the count.
+- Candidates go out up to 64 to a request, with up to 4 requests at once. Each request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) per 16 candidates it holds, unless the call passes a shorter `timeout_ms`.
 
-A call needs no approval and works in plan mode, since it only reads. A malformed question or argument throws a `TypeError` or a `RangeError` before anything is sent. An unreachable engine, a timeout, a refusal, or an invalid answer throws an `Error`, and one failed request fails the whole `rerank()`. The opt-in [decision log](/docs/permissions/auto-mode/#decision-engine-advice) records each call under the feature `code`. Answers are data for the snippet: they never grant a permission.
+Both calls work in plan mode without approval. Answers never grant permission. The optional [decision log](/docs/permissions/auto-mode/#decision-log) records calls under `code`.
 
-The card shows each call as a row. A `decide()` row lists its verdicts, such as `severity high 82.4% · parser_bug yes 91.0%`, and a `rerank()` row says how many candidates it kept and names the best one. Both rows always show in full: a `decide()` row shows each question with a bar for every option. The likeliest option is highlighted, and a winner below 60% is marked uncertain alongside the runner-up. A `rerank()` row shows the candidates it kept, best first, each with its score and the label it was given. Click the row's footer to switch to the JSON the snippet received, and click it again to go back. Selecting any part of either view copies that JSON whole. The [web UI](/docs/serve/chat/) opens both rows with the same verdicts, bars, and kept candidates, without the JSON view.
+- Invalid arguments or questions throw `TypeError` or `RangeError` before sending.
+- An unreachable engine, timeout, refusal, or invalid answer throws `Error`. One failed request fails the entire `rerank()`.
+
+| Card row | Full view |
+| --- | --- |
+| `decide()` | Verdicts such as `severity high 82.4% · parser_bug yes 91.0%`. Each question has a bar per option and highlights the likeliest one. Below 60%, the winner appears as uncertain beside the runner-up |
+| `rerank()` | Count kept and best candidate, followed by kept labels and scores, best first |
+
+Both rows open in full. Click the footer to switch to the returned JSON or back. Selecting any part of either view copies all the JSON. The [web UI](/docs/serve/chat/) shows the same results without the JSON view.
 
 ## Tools reached from `code`
 
-These built-in tools are not offered to the model on their own. The model calls them as module calls, which keeps them out of every request until they are needed:
+The model calls these built-in tools only through modules. A direct call, even in `batch`, fails with the module call to use.
 
 | Call | Runs the tool |
 |---|---|
@@ -363,54 +435,97 @@ These built-in tools are not offered to the model on their own. The model calls 
 | `await messaging.work()`, `messaging.<action>_work(work, ...)` | `work_assignment` |
 | `await messaging.commission(target, text, { key, deadline, wait })`, `messaging.<action>_commission(commission, ...)` | `commission` |
 
-A module call runs its tool exactly as a direct call did. The tool keeps its permission rules, its [tool group](/docs/system-prompts/#tool-groups), plan mode and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and its card. `host.environment()` describes the machine the session's commands run on. The snippet receives an object: the saved `path` of an image, the host's facts and commands, or the peer tools' answers.
-
-A direct call of one of these tools, on its own or inside `batch`, fails with the module call to use instead.
+Each tool keeps its permission rules, [tool group](/docs/system-prompts/#tool-groups), plan and read-only checks, change records, [usage](/docs/context/#inspect-the-active-window) under its own name, and card. Snippets get objects such as a saved image's `path`, peer responses, or the command host's facts and available commands from `host.environment()`.
 
 ### Image generation
 
-`image.generate()` draws with the image model picked on the Images page of `/model`. With no pick and no [`[images] model`](/docs/configuration/#images), it uses the first backend you are signed in to. [Image endpoints](/docs/providers/#image-endpoints) lists the backends, how each signs in, and their prices.
+`image.generate()` uses the image model selected on the `Images` page of `/model`. Without a selection or [`[images] model`](/docs/configuration/#images), Caudra uses the first backend you are signed in to. See [Image endpoints](/docs/providers/#image-endpoints) for sign-in and prices and `help("image.generate")` for sizes, quality, and reference images.
 
-Each call saves one PNG and never overwrites a local file, so read the returned `path`. The object also holds `model`, the `<backend>/<model>` that drew the image, and `cost` in US dollars. `cost` is `null` when a subscription paid or the price is unknown. The card header shows both, and the cost counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose and toward run budgets. `help("image.generate")` lists the size rules, the quality levels, and how to pass reference images.
+| Result | Meaning |
+| --- | --- |
+| `path` | One saved PNG. Check this path because Caudra never overwrites a local file |
+| `model` | `<backend>/<model>` in the card header |
+| `cost` | US dollars in the header, or `null` for a subscription or unknown price. Counts toward run budgets and [`/usage`](/docs/token-economy/#lifetime-spend) under `image` |
 
 ### Typst
 
-The `typst` calls work on Typst 0.15.1 documents in the project. `typst.check(path)` compiles a document, makes no PDF or images, and writes nothing. `typst.compile(path)` writes a PDF beside the main file, and `{ format: "png" }` or `"svg"` writes one file per page. `typst.preview(path, { pages })` renders up to 8 pages as images that the model sees after the `code` result, so it can check the layout. Every call returns the document's `errors` and `warnings`, each with its file, line, and column. `typst.templates()` lists the built-in, user, and project [templates](/docs/documents/#templates), and `typst.new(path, { template })` starts a document from one, never over a file.
+The `typst` module works with Typst 0.15.1 documents in the project.
 
-Each call compiles the whole document in a separate process that gets 60 seconds and 2 GiB of memory. A document reads files only inside the project directory. New Computer Modern, Libertinus Serif, and DejaVu Sans Mono are built in. Fonts installed on the system or for the user, and fonts in the project's `fonts/` folder, work too. Every call asks as a file read of the main file does, and `compile` also as a file write for its output. Importing a Typst Universe package that is not in Caudra's cache asks permission to download it from packages.typst.org. In read-only or plan mode nothing is downloaded. The [typst skill](/docs/skills/#typst) teaches the model the syntax and has templates for common documents. [Documents](/docs/documents/) covers templates, packages, and the web preview.
+| Call | Result |
+| --- | --- |
+| `typst.check(path)` | Compile without writing files |
+| `typst.compile(path)` | PDF beside the main file. `{ format: "png" }` or `{ format: "svg" }` writes one file per page |
+| `typst.preview(path, { pages })` | Up to 8 page images for the model after the `code` result |
+| `typst.templates()` | List built-in, user, and project [templates](/docs/documents/#templates). Requires permission to list project templates |
+| `typst.new(path, { template })` | Create from a template without overwriting files. Requires permission to read user or project template files and write new files |
+
+`check`, `compile`, and `preview` compile the whole document and return `errors` and `warnings` with file, line, and column.
+
+- Each compilation has 60 seconds and 2 GiB. Reading the main file and writing `compile` output use normal file permissions.
+- Documents read only project files. Uncached Typst Universe packages require download approval for `packages.typst.org`. Plan and read-only modes prevent downloads.
+- Built-in fonts are New Computer Modern, Libertinus Serif, and DejaVu Sans Mono. System, user, and project `fonts/` fonts also work.
+
+The [typst skill](/docs/skills/#typst) provides syntax and common templates. [Documents](/docs/documents/) covers packages and web preview.
 
 ### PDF
 
-The `pdf` calls read PDF files in the project. `pdf.info(path)` returns the page count, metadata, bookmarks, and each page's size, fonts, and a `scanned` hint. `pdf.text(path, { pages, positions, blocks })` returns each page's text in drawing order. `positions` adds the box of each text run, the glyphs that follow each other on one baseline, and a line can hold several runs. `blocks` adds paragraphs and headings with their font, size, bold, and italic. `pdf.render(path, { pages, ppi })` draws up to 8 pages as images that the model sees after the `code` result, and writes nothing. `pdf.images(path, { page, out })` writes a page's images into the folder `out`, never over a file. `pdf.diff(a, b, { pages })` pairs the pages of two PDFs by their text and returns each changed pair's word changes, the boxes of the areas that differ, and the share of the area that changed. Positions are in points from the page's top left corner.
+The `pdf` module reads PDF files in the project. A PDF that needs a password cannot be read. Positions are in points from the top left corner of the page.
 
-Each call reads its PDFs in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of each PDF does. `pdf.images` also asks as a file write of each image, and is refused in plan mode. Page images count toward the 20 images a `code` run shows. A PDF that needs a password cannot be read. `help("pdf")` lists what each call returns, and [Documents](/docs/documents/#read-and-compare-pdfs) shows what to ask for.
+| Call | Result |
+| --- | --- |
+| `pdf.info(path)` | Page count, metadata, bookmarks, and each page's size, fonts, and `scanned` hint |
+| `pdf.text(path, { pages, positions, blocks })` | Text in drawing order per page. `positions` adds boxes for runs of consecutive glyphs on one baseline. One line can have multiple runs. `blocks` adds paragraphs and headings with font, size, bold, and italic |
+| `pdf.render(path, { pages, ppi })` | Up to 8 page images for the model after the `code` result. Writes nothing. Pages count toward the 20 images per run |
+| `pdf.images(path, { page, out })` | Extract page images into `out` without overwriting files. Each image needs write permission. Plan mode refuses this call |
+| `pdf.diff(a, b, { pages })` | Pair pages by text and report word changes, changed boxes, and the share of area changed per differing pair |
+
+Each call has 60 seconds and 2 GiB and requires read permission for each PDF. See `help("pdf")` for results and [Documents](/docs/documents/#read-and-compare-pdfs) for example requests.
 
 ### Docs
 
-The `docs` calls read Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`) and Excel (`.xlsx`, `.xls`) files in the project. `docs.read(path, { format })` returns `{ text, format, cut }`, the document as `"markdown"` or `"text"`, up to 2 MiB. In a `.docx` file, tracked changes and comments show in [CriticMarkup](/docs/documents/#tracked-changes-and-comments). `docs.info(path)` returns the format, the page, slide or sheet count, the title, author and dates, and for a `.docx` file the number of comments, insertions, deletions and formatting changes. `docs.convert(path, { to, out })` writes the document as `"markdown"` or `"pdf"`, beside it unless `out` names another path in the project, and never over a file.
+The `docs` module reads project files from Word (`.docx`, `.doc`), PowerPoint (`.pptx`, `.ppt`), and Excel (`.xlsx`, `.xls`). The format comes from the file's contents, so a misnamed file still reads. A document that needs a password cannot be read.
 
-Each call reads the document in a separate process that gets 60 seconds and 2 GiB of memory, and asks as a file read of the document does. `docs.convert` also asks as a file write, and is refused in plan mode. The format comes from the file's contents, so a misnamed file still reads. A document that needs a password cannot be read. `help("docs")` lists what each call returns.
+| Call | Result |
+| --- | --- |
+| `docs.read(path, { format })` | `{ text, format, cut }` in `"markdown"` or `"text"`, up to 2 MiB. `.docx` tracked changes and comments use [CriticMarkup](/docs/documents/#tracked-changes-and-comments) |
+| `docs.info(path)` | Format, page, slide or sheet count, title, author, and dates. For `.docx`, counts of comments, insertions, deletions, and formatting changes |
+| `docs.convert(path, { to, out })` | Write `"markdown"` or `"pdf"` beside the original or to `out` in the project. Requires write permission and never overwrites files. Plan mode refuses conversion |
+
+Each call has 60 seconds and 2 GiB and requires read permission. See `help("docs")` for results.
 
 ### Graphs
 
-The `graph` calls build and read graph documents, `.cgraph` files of objects, the links between them, and the claims, sources, and notes behind them.
+The `graph` module reads and writes `.cgraph` documents of objects, links, claims, sources, and notes.
 
-A graph is a text file with one JSON record per line, sorted by id, so git shows a change to one record as a change to its line. It lives in the project at any path ending in `.cgraph`, or in the project's private folder in Caudra's state directory as `private:<name>.cgraph`, which never reaches the repository. A file holds at most 20 MB.
+| Path | Location |
+| --- | --- |
+| Any project path ending in `.cgraph` | In the project. Git shows a changed record on its own line |
+| `private:<name>.cgraph` | In the project's private folder in Caudra's state directory, outside the repository |
 
-- `graph.create(path, { preset })` starts a graph from a preset's schema: `blank`, `research` for web research, or `software` for dependencies. `graph.open(path)` returns the handle that the other calls take.
-- `schema`, `get`, `find`, `neighbors`, `paths`, `evidence`, `claims`, and `facts` read the graph. Each page holds at most 200 items and returns the `total` and whether it was `truncated`. `query` runs one read-only GQL statement.
-- A `view` with `valid_at` reads the facts that held at that time, and one with `known_at` reads what the file had recorded by then. `include_proposed` adds proposed records.
-- `patch` writes records. It names the version it was made against, so a patch against a file that changed since writes nothing. The engine validates the result first and refuses a patch that breaks the schema, saying what to fix.
-- `propose` writes objects, links, and claims as `proposed`, which keeps them out of reads until `review` accepts them. `queue` lists what waits. `resolve` names an object only when exactly one object has the label as its label, alias, or identifier.
-- `validate` lists the file's problems, and `diff` compares two versions record by record.
+| Call or option | Effect |
+| --- | --- |
+| `graph.create(path, { preset })` | Start with the schema for `blank`, `research` (web research), or `software` (dependencies) |
+| `graph.open(path)` | Get a handle for later calls |
+| `schema`, `get`, `find`, `neighbors`, `paths`, `evidence`, `claims`, `facts` | Read up to 200 items per page with `total` and `truncated` |
+| `query` | Run one read-only GQL statement |
+| `view` | `valid_at` selects facts true at that time. `known_at` selects what the file recorded by then. `include_proposed` includes proposals |
+| `patch` | Write against a named version. A changed file or schema violation prevents the write. Schema errors explain the fix |
+| `propose`, `queue`, `review` | Write objects, links, and claims as `proposed`, list pending entries, and review them. Normal reads omit proposals until acceptance |
+| `resolve` | Identify an object only for a unique match by label, alias, or identifier |
+| `validate`, `diff` | List file problems or compare versions record by record |
 
-When the session has a [decision endpoint](/docs/providers/#decision-endpoints), `propose` asks it about each new entry, such as whether a quote supports its claim, and keeps the answer as a suggestion beside the entry. A suggestion never accepts or rejects anything.
+An active [decision endpoint](/docs/providers/#decision-endpoints) suggests a judgement beside each new proposal, such as whether a quotation supports a claim. Suggestions never accept or reject entries.
 
-Reads ask as a file read does, and `create`, `patch`, `propose`, and `review` ask as a file write does and are refused in plan mode. A graph opens in a separate process that gets at most 60 seconds to load and memory sized to the file, up to 1 GiB. Open graphs share 2 GiB, and a graph unused for 10 minutes closes. Each call's card names the file, counts what it holds, and lists what a write changed. The web UI opens a project's graph in a [graph tab](/docs/serve/files/#graph-documents). `help("graph")` lists the record shapes and what each call returns.
+Limits and permissions:
+
+- A file holds up to 20 MB. Loading has 60 seconds. Each graph gets up to 1 GiB, with 2 GiB shared across open graphs. An idle graph closes after 10 minutes.
+- Reads use file read permissions. `create`, `patch`, `propose`, and `review` require write permission and fail in plan mode.
+
+Each card names the file, counts its contents, and lists changes. Open project graphs in the web UI's [graph tab](/docs/serve/files/#graph-documents). `help("graph")` lists record shapes and results.
 
 ## pstack scripts
 
-With the [pstack skill](/docs/skills/#pstack) on, its scripts are available as calls in the `pstack` module. Upstream wrote them for Bun and Bash. Caudra includes Rust ports that run without either. Each call takes the same arguments as the upstream command line, as strings, and returns `{ code, stdout, stderr }`. A nonzero `code` is the script's own result, such as a plan that fails its checks, and the snippet decides what to do with it.
+Enabling the [pstack skill](/docs/skills/#pstack) makes its scripts available locally without Bun or Bash. Pass upstream command-line arguments as strings. Each call returns `{ code, stdout, stderr }`. A nonzero `code` is a script result the snippet can handle, such as a failed plan check.
 
 ```ts
 const checked = await pstack.check_plan("plans/feature.md");
@@ -423,18 +538,20 @@ return checked.code === 0 ? "plan passes" : checked.stdout;
 | `pstack.check_plan(plan_md)` | `check-plan.mjs` | Checks a plan's structure and its verification boxes. `pstack.check_plan("--plan")` checks the [session plan](/docs/permissions/#plan-mode) instead, the one the `plan` tool writes |
 | `pstack.worktree_audit("-b", "origin/main", repo)` | `worktree-audit.sh` | Fetches the base branch, best effort, then lists every worktree with its branch state. `LAST_CHAT` names the newest Caudra session that worked there |
 | `pstack.watch_pr("--pr", "123", "--status-only")` | `watch-pr` | Reports a pull request's checks and reviews through the GitHub CLI, `gh`. Without `--status-only` it polls until a verdict, so give the run a `timeoutSec` that covers the wait |
-| `pstack.orch("--store", dir, ...)` | `orch.ts` | Reads and writes the orchestrate store in the same file format. Every call names its store |
-| `pstack.statechart("from-spec", "Pay.tla")` | `statechart.mjs` | Checks a TLA+ spec with tla-checker in process and draws what the user sees as Mermaid charts, one per bug it finds, into a `Pay-statechart` folder beside the spec. `from-chart` turns an agreed chart into a TLA+ skeleton and checks it, and `compare` diffs two charts. The spec's mapping is a JavaScript module, `Pay.map.mjs`, that runs in a sandbox and cannot import other modules. Charts are `.mmd` only, with no `--png` |
+| `pstack.orch("--store", dir, ...)` | `orch.ts` | Reads and writes the orchestrate store in the upstream format. Every call names its store |
+| `pstack.statechart("from-spec", "Pay.tla")` | `statechart.mjs` | Checks a TLA+ spec and draws one Mermaid chart of visible behaviour per bug in `Pay-statechart` beside the spec. `from-chart` builds and checks a TLA+ skeleton from an agreed chart. `compare` diffs charts. The JavaScript mapping `Pay.map.mjs` cannot import other modules. Output is `.mmd` only, without `--png` |
 
-`pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, ask the agent to arm a [hook](/docs/hooks/) with a `schedule` event that checks it.
+Script options and limits:
 
-The scripts run on this machine.
-
-The commands a script runs, such as `git` and `gh`, get the same environment as [shell commands](/docs/cli/#shell-host-configuration): a fixed set of variables plus what `/env` or `[agent.shell_env]` forwards, with Git's and the GitHub CLI's prompts turned off and the [proxy](/docs/cli/#network-proxies) Caudra's own requests use. `GH_TOKEN`, `GITHUB_TOKEN`, and the variables a keyring needs, such as `DBUS_SESSION_BUS_ADDRESS`, are not among them, so when `gh` keeps its login in a keyring or a token variable, forward those with `/env` or `[agent.shell_env] pass`. A call whose `gh` could not sign in says so at the end of its `stderr`. A login `gh auth login` saved to its config file works as it is. `ORCH_STORE` and `ORCH_REPO` are read from Caudra's own environment, never from the project's `.env`.
+- `pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list all options.
+- Long calls show their latest line on the card. `timeoutSec` ends outstanding calls, including a polling `watch_pr`. To release the turn, ask the agent for a [hook](/docs/hooks/) that checks the pull request on a `schedule` event.
+- `git` and `gh` run without prompts, with Caudra's [proxy](/docs/cli/#network-proxies) and [shell environment](/docs/cli/#shell-host-configuration), including variables forwarded by `/env` or `[agent.shell_env]`.
+- A `gh auth login` saved in the config file works directly. For token or keyring sign-in, forward `GH_TOKEN`, `GITHUB_TOKEN`, or required variables such as `DBUS_SESSION_BUS_ADDRESS` with `/env` or `[agent.shell_env] pass`. Sign-in failures appear at the end of `stderr`.
+- `ORCH_STORE` and `ORCH_REPO` come only from Caudra's environment, never the project `.env`.
 
 ## Permissions
 
-Starting a run needs no permission prompt. The `code` tool is allowed by default because a snippet on its own cannot access anything outside the runtime. Caudra reviews each call the snippet makes:
+Starting `code` needs no prompt by default. Caudra reviews each call separately because only calls can reach outside the runtime.
 
 | Call | Review |
 |---|---|
@@ -443,7 +560,7 @@ Starting a run needs no permission prompt. The `code` tool is allowed by default
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
-| `image`, `render`, `sheet`, `drawing`, `typst`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
+| `image`, `render`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `integrations.request()`, `integrations.issue()`, `integrations.search()` | Asks, scoped to `integration:<service>:<label>`, as [Agent access](/docs/integrations/#agent-access) describes. Plan mode allows reads only. `integrations.list()` never asks |

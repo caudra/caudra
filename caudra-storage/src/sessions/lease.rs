@@ -506,6 +506,11 @@ pub fn leased_here(state_dir: &StateDir) -> HashSet<SessionId> {
         .collect()
 }
 
+/// Whether this process holds `id`'s lease in `state_dir`, from memory alone.
+pub fn is_leased_here(state_dir: &StateDir, id: SessionId) -> bool {
+    fs::canonicalize(state_dir.path()).is_ok_and(|path| process_leases().contains(&(path, id)))
+}
+
 /// A session whose lease is held, and the process that holds it when its
 /// lease file says so.
 #[derive(Debug, PartialEq, Eq)]

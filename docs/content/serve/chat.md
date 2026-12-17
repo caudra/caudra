@@ -3,80 +3,461 @@ title: "Chat"
 description: "Start sessions, follow a conversation, and read tool output in the Caudra Serve web UI."
 ---
 
-[Home](/docs/serve/web-ui/#home) and every **New session** tab start a session the same way. The button after **Start in** names the place, which is the tab's own place, else the picked sidebar row, else the focused chat's directory, else the checkout you worked in last. Click it to choose another: the machine, the project, then for a Git project an existing worktree or **Create a new worktree**. A new worktree can use a named branch and a base branch. Leaving those choices empty generates a branch from the current `HEAD`. **Use this place** keeps the choice. To use another folder, choose **Browse folders…**. Select a folder or type its path to add it as a project and start there. If the model's provider has no account on the server, choose **Connect** before starting the session. Write the first prompt in the box below and press Enter or **New session**. The session starts and gets the prompt as its first message, on the server's default model. With the box empty, the chat opens without a prompt, so you can choose the model and modes in the composer first. Shift+Enter adds a line. The **New session** button in the sidebar, or in **Menu** at the end of the tab bar below 1024 pixels wide, opens a **New session** tab. A worktree created successfully stays available if starting its session fails.
+[Home](/docs/serve/web-ui/#home) and every `New session` tab start a session the same way:
 
-The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session. The page asks the server where it runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
+1. Check the place that the button after `Start in` names. It is the tab's own place, else the picked sidebar row, else the focused chat's directory, else the checkout you worked in last.
+2. To choose another place, click the button and choose the machine, the project, then for a Git project an existing worktree or `Create a new worktree`. `Use this place` keeps the choice. To use another folder, choose `Browse folders…`, then select a folder or type its path to add it as a project and start there.
+3. If the model's provider has no account on the server, choose `Connect`.
+4. Write the first prompt in the box below, and press `Enter` or `New session`.
+
+The session starts on the server's default model, with the prompt as its first message.
+
+- With the box empty, the chat opens without a prompt, so you can choose the model and modes in the composer first.
+- `Shift+Enter` adds a line.
+- A new worktree can use a named branch and a base branch. Leaving those empty generates a branch from the current `HEAD`. A worktree created successfully stays available if starting its session fails.
+- The `New session` button in the sidebar, or in `Menu` at the end of the tab bar below 1024 pixels wide, opens a `New session` tab.
+
+The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session. The page asks the server where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
 
 ## Sessions in the sidebar
 
-The sidebar lists sessions in sections, and a session appears in one of them. **Needs you** comes first. It holds the sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, and the ones whose last turn failed. It lists them from every project and linked process, whichever row you picked. **Pinned** follows in the order you gave it, and a pinned session stays there while it works. **Working** holds the sessions with a [Working](/docs/serve/events/#session-status) status that need nothing from you. Like **Needs you**, it lists them from every project and linked process. The session that started working last comes first, and each keeps its place while it works. **Done** holds the unpinned sessions with a [Done](/docs/serve/events/#session-status) status, and **Mark all as read** at its heading clears that status from all of them, which moves them to **Recent**. **Recent** lists the rest of the picked row's sessions, newest first, under **Today**, **Yesterday**, **This week**, and **Older** when they span more than one. **Recent** and **Archived** start folded, and **Archived** loads when opened. Click a section's heading to fold or open it, and this browser remembers that. **Needs you** and **Done** never fold. Switching to a chat tab scrolls its session's row into view, and opens the section that holds the row. **Recent** stays folded and shows the open session's row under its heading instead. A section's heading stays at the top of the list while you scroll through its sessions. Lists load 100 sessions at a time, with **Show more** for the next page.
+Each session appears in one sidebar section. Archived sessions take precedence, followed by sessions that need you, pins, working sessions, unread completions, and recent sessions.
 
-A row's first line shows the session's status icon and title. At its end, a session in **Needs you** names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed. The second line names the project and branch, unless you picked that project or worktree. The same line counts the subagents and shell commands the session runs, shows an icon while a terminal has the session open, and names the machine when another machine holds the session. When a session that works or waits for you has a plan, a third line shows one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7`. A green dot is done, an amber ring is in progress, a hollow dot is still to do, and a faded dot was cancelled. Stacked dots at either end stand for the steps that do not fit. Rest the pointer on a dot to see its step, or on a stack to list its steps. Rest the pointer on a row to see a card with the session's status, checkout, model, when it last changed, its last and first prompts, the subagents and shell commands it runs, and up to 12 steps of its plan around the current one, one per line. For a session open in the page, the card also shows how full its context is. The card closes once the pointer leaves the row and the card. Moving the keyboard focus to a row also opens its card, until the focus moves on. When the pointer or the keyboard focus reaches a row, a button at the end of its title line opens the row's actions, such as **Archive**, which archives the session at once and offers **Undo**. **Delete…** asks first, then deletes the session, its history, and its links to [board](/docs/board/) cards. You cannot undo it. A working session stops first. The page cannot delete a session open in a terminal, and that row's **Delete…** says so. A touch screen always shows the button.
+```mermaid
+flowchart TD
+  Row[Session] --> Archived{Archived?}
+  Archived -->|yes| A[Archived]
+  Archived -->|no| Needs{Waits for you or failed?}
+  Needs -->|yes| N[Needs you]
+  Needs -->|no| Pin{Pinned?}
+  Pin -->|yes| P[Pinned]
+  Pin -->|no| Work{Working?}
+  Work -->|yes| W[Working]
+  Work -->|no| Done{Done and unread?}
+  Done -->|yes| D[Done]
+  Done -->|no| R[Recent]
+```
 
-To archive or delete several sessions together, hold Mod and click each row, or hold Shift and click to add every row from the last one you clicked. A bar above the list counts the selected rows. Its **Archive** archives them all, and one **Undo** restores them. Its **Delete** deletes them all after one confirmation, and so does **Delete N sessions…** in the actions of any selected row. Deleting stops at the first session the server refuses. Escape or **Clear** drops the selection.
+| Section | Holds | Order |
+|---|---|---|
+| `Needs you` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
+| `Pinned` | Pinned sessions, which stay there while they work | The order you gave them |
+| `Working` | Sessions with a [Working](/docs/serve/events/#session-status) status that need nothing from you, from every project and linked process | The session that started working last first. Each keeps its place while it works |
+| `Done` | Unpinned sessions with a [Done](/docs/serve/events/#session-status) status. `Mark all as read` at the heading clears that status from all of them, which moves them to `Recent` | |
+| `Recent` | The rest of the picked row's sessions, under `Today`, `Yesterday`, `This week`, and `Older` when they span more than one | Newest first |
+| `Archived` | Archived sessions. The section loads when you open it | |
 
-The browser tab's title starts with the number of sessions in **Needs you**, then names the focused tab and where it lives, and ends with Caudra, such as `(2) Fix the login form · orca · Caudra`. A chat gives its session's title and directory, a file gives its name and worktree with `●` in front while it has unsaved changes, and a terminal gives its title and directory. On a phone, a panel other than **Tabs** gives the panel's name. A signed-out page reads `Sign in · Caudra`.
+- Click a section's heading to fold or open it, and this browser remembers that. `Recent` and `Archived` start folded. `Needs you` and `Done` never fold.
+- Switching to a chat tab scrolls its session's row into view and opens the section that holds the row. `Recent` stays folded and shows the open session's row under its heading instead.
+- A section's heading stays at the top of the list while you scroll through its sessions.
+- Lists load 100 sessions at a time, with `Show more` for the next page.
 
-The button under the search box names the project or worktree whose sessions are listed. It starts at **All projects** and opens the [projects](/docs/serve/projects/), with each repository's linked worktrees. Each tab remembers the project or worktree you pick, so a reload lists the same sessions. A new tab opens on the one picked last in any tab of this browser. When that project or worktree is gone, the list goes back to **All projects**. Pick a worktree to list sessions in it and its subdirectories, including sessions opened through a symlink. Pick a project to list every session in it, in each of its worktrees too. **All projects** lists them all. Each of these rows keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one. Picking the row that is already picked leaves the open session, so the Files and Changes panels show the picked project or worktree. Every session keeps running, and the browser's Back button returns to the session you left. The [event stream](/docs/serve/events/) keeps the list and the projects current, and the list loads again when the page opens a session it does not hold. The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
+### Session rows
 
-A session row's action button or right-click menu offers pinning, renaming, archiving, forking, copying a link, and opening another tab. On a touch screen, touch and hold the row for the same menu. Drag a pinned row to reorder it, use its **Move pin up** and **Move pin down** actions, or focus it and press `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown`. Pinning, reordering, archiving, and renaming offer **Undo**. `Mod+Z` undoes the latest change outside a text field, editor, terminal, or dialog. Undo history lasts until this page reloads. **Rename session** in a chat tab's right-click menu, or in the **Session menu** above the composer, opens the same field in a dialog. A server without open-session rename support asks you to close the session first.
+Each session row in the sidebar shows up to three lines.
+
+| Line | Shows |
+|---|---|
+| First | The status icon and the title. At its end, a session in `Needs you` names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed |
+| Second | The project and branch, unless you picked that project or worktree. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
+| Third | For a session that works or waits for you and has a plan, one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7` |
+
+The plan dots use these marks:
+
+- A green dot is done, an amber ring is in progress, a hollow dot is still to do, and a faded dot was cancelled.
+- Stacked dots at either end stand for the steps that do not fit.
+- Rest the pointer on a dot to see its step, or on a stack to list its steps.
+
+Rest the pointer on a row, or move the keyboard focus to it, to see a card about the session. The card shows its status, checkout, model, when it last changed, its last and first prompts, the subagents and shell commands it runs, and up to 12 steps of its plan around the current one, one per line. For a session open in the page, the card also shows how full its context is. The card closes once the pointer leaves the row and the card, or the focus moves on.
+
+### Session actions
+
+Right-click a session in the sidebar or use the button beside its title to open its actions. The button shows when the pointer or the keyboard focus reaches the row, and always on a touch screen. On a touch screen, touch and hold the row for the same menu.
+
+| Action | Effect |
+|---|---|
+| `Open in new chat tab`, `Open to the side`, and `Open in new browser tab` | Open the session in another tab, pane, or browser tab |
+| `Pin` or `Unpin` | Changes the pin. [`Needs you`](#sessions-in-the-sidebar) takes precedence |
+| `Move pin up` and `Move pin down` | Reorder a pinned row, as dragging it or pressing `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown` does |
+| `Rename` | Opens a field for the title. `Rename session` in a chat tab's right-click menu, or in the `Session menu` above the composer, opens the same field in a dialog |
+| `Archive` or `Unarchive` | Archives the session at once or restores it to the active list |
+| `Fork` | Forks the session |
+| `Copy link` | Copies the session's link |
+| `Delete…` | Asks first, then deletes the session, its history, and its links to [board](/docs/board/) cards. You cannot undo it. A working session stops first |
+
+- Pinning, reordering, archiving, and renaming offer `Undo`. `Mod+Z` undoes the latest change outside a text field, editor, terminal, or dialog. Undo history lasts until this page reloads.
+- The page cannot delete a session open in a terminal, and that row's `Delete…` says so.
+- A server without open-session rename support asks you to close the session first.
+
+To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` elsewhere and click each row, or hold `Shift` and click to add every row from the last one you clicked.
+
+- A bar above the list counts the selected rows. Its `Archive` archives them all, and one `Undo` restores them.
+- Its `Delete` deletes them all after one confirmation, and so does `Delete N sessions…` in the actions of any selected row. Deleting stops at the first session the server refuses.
+- `Escape` or `Clear` drops the selection.
+
+### Pick a project or worktree
+
+The button under the sidebar search box names the project or worktree whose sessions are listed. It starts at `All projects` and opens the [projects](/docs/serve/projects/), with each repository's linked worktrees.
+
+| Pick | Lists |
+|---|---|
+| A worktree | Sessions in it and its subdirectories, including sessions opened through a symlink |
+| A project | Every session in it, in each of its worktrees too |
+| `All projects` | Every session |
+
+- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project or worktree is gone, the list goes back to `All projects`.
+- Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one.
+- Picking the row that is already picked leaves the open session, so the `Files` and `Changes` panels show the picked project or worktree.
+- Every session keeps running, and the browser's Back button returns to the session you left.
+- The [event stream](/docs/serve/events/) keeps the list and the projects current. The list loads again when the page opens a session it does not hold.
+
+The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
+
+### Browser tab title
+
+The browser tab's title starts with the number of sessions in `Needs you`, then names the focused tab and where it lives, and ends with Caudra, such as `(2) Fix the login form · orca · Caudra`.
+
+| Focused | Title |
+|---|---|
+| Chat | The session's title and directory |
+| File | Its name and worktree, with `●` in front while it has unsaved changes |
+| Terminal | Its title and directory |
+| A phone panel other than `Tabs` | The panel's name |
+| Signed-out page | `Sign in · Caudra` |
 
 ## The conversation
 
-Each open session shows what it does beside its name, as [Session status](/docs/serve/events/#session-status) describes. Opening a linked TUI tab connects to its native owner, with live chat and controls. The TUI keeps running and saving the session. If another process holds a public session but does not share it, the page shows a notice naming the holder's kind and process ID, without its conversation. The composer stays disabled until you close it there, use **Open here** after it is released, or [move it to the server](/docs/serve/composer/#take-over-a-session). A private tab appears nowhere in the browser while the TUI holds it. When a session fails to load, the page names the directory it tried to open it in.
+Each open session shows what it does beside its name, as [Session status](/docs/serve/events/#session-status) describes. When a session fails to load, the page names the directory it tried to open it in.
 
-- **Prompts.** Enter sends the prompt and Shift+Enter adds a line. The reply and the model's reasoning stream in as they arrive. Replies and tool output show as Markdown. HTML in them shows as text. Web and email links open in a new tab, and a link to anywhere else shows as plain text. A footnote mark jumps to its note in the same reply, and the note's arrow jumps back. An image in a reply that names a file in the session's worktree shows as a thumbnail that opens the image viewer. A relative path starts from the session's directory. A web image shows as a link rather than loading. While a turn runs, a prompt can go next, guide the running turn, or replace it. **Stop** cancels the turn. When a prompt started the turn, Stop also drops the prompts this tab queued since it opened. Prompts other tabs queued run next. Stop names the run the page last saw, so when that run already ended, nothing stops and the page says so. See [Composer](/docs/serve/composer/#composer).
-- **Media.** Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. `render.html` results show live sandboxed pages. Stored media can open in the **Artifacts** panel and remains available after a page reload while a session references it.
-- **Tool calls.** Cards show structured results, live shell output, annotations, and decision summaries. Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run, and other calls show it in the card's `⋮`. Consecutive routine calls fold into work summaries, with failures marked. Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. The card counts them and names the first three. Click it to list each notice, and click a notice to read it. Click anywhere on a card's or a summary's line to open or fold it. A card that opened only because it was running folds once your next prompt starts. If you can see the card at that moment, it waits until you scroll it out of view, and the row you are reading stays where it is. Writes, diffs, failures, and approvals never fold. A folded run still shows its cancelled calls and the calls a response left behind. A card you opened or closed yourself stays that way. **Density** in [Controls](/docs/serve/composer/#session-controls) changes this for the session in this browser. **Compact** folds that work as soon as its turn ends. **Expanded** shows every call in a run and folds nothing until you fold it. Write cards stay open by default. File changes show the same diffs as the [workbench](/docs/serve/files/), with a **Split** toggle. Read and search cards link to the file and line, which open in a center tab.
-- **Changed files.** A turn that edited files shows **N files changed** with the lines added and removed. Expand it for a file tree, then open a file to see the edits that turn made, in unified or split view, or open the file in a center tab. A turn that ran a shell command, a subagent, or a `code` snippet says that edits made by commands may be missing, because those can change files without saying which. The list loads as the turn scrolls into view and refreshes when the turn ends.
-- **Side questions.** **Side question** at the end of the line above the composer, or `/btw <question>` in the composer, opens a panel beside the conversation, or at the bottom of a phone screen. The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation. Its text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards, the same as in the chat. Its row menus offer only copy, review, and cite actions. A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under **Asked from** and who asked it, and the TUI shows the questions a browser asks the same way. A follow-up continues the side conversation, and **New thread** starts it again without the earlier questions. One side question runs at a time, and **Stop** ends it. Type `/` in the panel to list its commands. `/new` starts a new thread and asks any text after it there. `/catchup [focus]` asks for a summary of the session so far, headed **Catch me up**, and also works in the composer. A [custom command](/docs/commands/#custom-commands) asks its text, with your arguments filled in. Other commands do not run in side questions, and the panel keeps what you typed. A session that has not sent a prompt yet refuses side questions.
-- **Summaries from side questions.** Once a side question has an answer, the panel offers one summary button that fits where you opened it, and `/summarize` in the panel runs the same summary. Nothing is sent or submitted. Opened from the chat, **Summarize for chat** writes a message that stands on its own, worded as your message to the agent. **Use in chat** adds it to the message box after any draft and closes the panel. Opened with **Ask about this** on a question form, **Suggest an answer** asks for answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. **Apply to form** picks the suggested options, fills in typed answers, and returns to the form. When the reply never matches, the panel says so, and you can still copy it. Forms from an MCP server and secret prompts offer no suggestion. Opened with **Ask about the plan** on the **Plan complete** card, **Refine plan** writes instructions for revising the plan, and **Use** adds them to the message box and closes the panel.
-- **Approvals and questions.** In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it. Questions from the `question` tool and forms an MCP server asks for show as a form with a field per answer: text, a number, a checkbox, or a choice of one or several. The form checks required fields and numbers before it sends. When a `question` form asks more than one question, its header counts the answered ones, such as **1 of 3 answered**, and each question shows whether it has an answer. Until every question has one, the main button reads **Next unanswered** with how many are left and moves to the first question without an answer. Enter in a field also moves to the next question without an answer, and sends the form once every question has one. **Send anyway** first lists each question with its answer, or **(no answer)**. **Send** then sends the form as it is, and **Back** or `Esc` returns to it. Once you answer, the `question` card in the timeline shows each question with the options it offered, your picks marked, and anything you typed or wrote as a note. It folds with the rest of the turn's finished work, as **Density** sets. **Skip** declines a form, and **Dismiss** closes it without an answer. While the agent that asked runs, every question card has **Stop agent** in its **More actions** menu (**⋯**). On a subagent's question, it stops that subagent and the main agent carries on. On a `question` form, **Add note** writes a note the agent gets with your answer or your dismissal, and **Stop agent** moves the note to the message box instead. Where the agent can [defer the question](/docs/sessions/background-tasks/#deferred-questions), **Later** lets it continue and keeps what you picked. The question then waits aside until you press **Show**. When the turn ends with every deferred question aside, the oldest one shows again, as in the TUI. On a deferred question, **Next** shows the next one and **Put aside** hides them all. **Ask about this** in **More actions** on a question, a form, or a plan's choices, or `F2`, opens a [side question](/docs/serve/chat/) with the card's questions and choices as its context, so you can ask what they mean before you answer. When the same session is open in two tabs, both show the card, and answering in one clears it in the other.
-- **Finished plans.** When the agent writes a plan in Plan mode and its turn ends, a **Plan complete** card above the message box offers the choices of the TUI's form. **Implement plan** switches the session to Build and runs the plan in it. **Clear context and implement** starts the plan in a new session, opens that session in a tab, and switches this one to Build. **Refine plan** hides the card in this page and moves the focus to the message box. **Ask about the plan** opens a [side question](/docs/serve/chat/) about the plan and leaves it waiting. The session stays in **Needs you** until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile. When the server cannot start the new session, the session stays in Plan with its plan waiting. The server forgets a waiting plan when it restarts.
-- **Todo list.** When the model keeps a todo list, the line above the composer shows a checklist icon with how many items are done, such as **3/7**. A plain ACP agent's plan shows the same way. Point at it to see the item in progress. Click it, or press `Alt+T`, to open the list above the composer, with the same status icons as the TUI. The list shows up to eight items and scrolls to keep the item in progress in view until you scroll it yourself. This browser remembers whether the list is open, and a new list never opens it. While a subagent's conversation is open, the list is that subagent's, under **Task:** and its name. When the subagent wrote its list before the messages that loaded, its conversation loads earlier messages until it finds the list. On a phone, the count and `Alt+T` open the list in a sheet. Each update shows in the timeline as **Updated todos** with the count and its list open. The list folds with the rest of the turn's finished work, as **Density** sets.
-- **Subagents.** Subagents appear in the timeline as compact cards. A card's head shows the subagent's label, its status, such as **Running** or **In background**, and how long it has run. One line below shows its latest activity, or its model and token use once it ends, beside **Open conversation**. **Details** holds the brief, the latest steps, how it ended, its calls, and its report, when the server supplies them. A background command's card shows its latest output beside **Open in Tasks**. While a subagent or command runs, the card's **⋯** menu holds **Move to background**, where the server offers it, and **Cancel subagent** or **Stop task**, which ask for confirmation. **Move to background** lets the turn that waits on the subagent go on without it. The subagent keeps working, and its card and **Tasks** say **In background**. An approval or a question from a subagent that another subagent started shows in the conversation of the subagent that started it, at its call. **Waiting for you** above the composer names the asking subagent and opens that conversation. When the starting subagent has already ended, the request shows at the main conversation's card for the subagent it descends from. **Waiting for you** then names the subagent still working under it and marks that subagent's card **Needs your answer**. When more than one could have asked, it says a subagent of that one asked, and marks none.
-- **Subagent conversations.** **Open conversation** shows a subagent's conversation in place of the main one, beside it on a wide screen. Find, row menus, and following new output work as in the main chat. **Load earlier** at the top, or scrolling there, reads the messages the subagent saved before. The head names the subagents that started it after **Main**, each a way back to its own conversation, then shows its status, model, and elapsed time. Its **⋯** menu holds **Move to background**, **Stop subagent**, **Retry now**, **Model and effort**, and **Ask about this task**, which asks a side question without interrupting it. The message box at the bottom guides the subagent. **Send guidance**, or Enter, queues your message for its next step, and **Replace…** in the send menu asks first, then ends its current turn and starts a new one with your message. Neither undoes work already done. When the subagent takes no guidance, such as after it finished, the box stays and a line under it says why. Each turn ends with a footer as in the main conversation, with how long the turn took, also after a reload.
-- **Activity.** Chips above the composer count the session's work, and show only while their count is above zero. **Running** lists the running subagents with their status and elapsed time, and choosing one opens its conversation. **Shells** lists the running shell commands the same way, and choosing one opens its output. An hourglass marks work the turn waits for, and a stack of layers marks work in the background. **Waiting for you** opens the conversation of a subagent that asks a question or for approval. **Hooks** counts the armed [hooks](/docs/hooks/), marks failures you have not seen, and opens them in **Session controls**. In a narrow chat, the chips fold into one, such as **2 running**, that opens the same lists. A subagent's conversation shows the same chips in its head.
-- **Model and modes.** The pickers below the prompt switch the model, thinking effort, Build or Plan, and permissions. The model picker searches the server's catalog and puts **Favorites** first. Its stars are shared with the TUI and other clients. Thinking effort appears only for models that support it. Narrow panes collect these pickers under **Session settings**.
+A session that another process holds shows depending on how it is shared:
 
-The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
+| Session | What the page shows |
+|---|---|
+| A linked TUI's session | Opening its tab connects to its native owner, with live chat and controls. The TUI keeps running and saving the session |
+| A public session that another process holds but does not share | A notice naming the holder's kind and process ID, without the conversation. The composer stays disabled until you close the session there, use `Open here` after it is released, or [move it to the server](/docs/serve/composer/#take-over-a-session) |
+| A private TUI session | Nothing. The session appears nowhere in the browser while the TUI holds it |
+
+### Prompts
+
+`Enter` sends the prompt and `Shift+Enter` adds a line. The reply and the model's reasoning stream in as they arrive. See [Composer](/docs/serve/composer/#composer).
+
+- While a turn runs, a prompt can go next, guide the running turn, or replace it.
+- `Stop` cancels the turn. When a prompt started the turn, `Stop` also drops the prompts this tab queued since it opened. Prompts that other tabs queued run next.
+- `Stop` applies only to the last run the page showed. If that run ended, the page says so and leaves the next run alone.
+
+Replies and tool output show as Markdown:
+
+- HTML in them shows as text.
+- Web and email links open in a new tab, and a link to anywhere else shows as plain text.
+- A footnote mark jumps to its note in the same reply, and the note's arrow jumps back.
+- An image that names a file in the session's worktree shows as a thumbnail that opens the image viewer. A relative path starts from the session's directory. A web image shows as a link rather than loading.
+
+### Media
+
+Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. `render.html` results show live sandboxed pages. Stored media can open in the `Artifacts` panel, and stays available after a page reload while a session references it.
+
+### Tool calls
+
+Tool calls show as cards with structured results, live shell output, annotations, and decision summaries.
+
+- Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run. Other calls show it in the card's `⋮`.
+- Consecutive routine calls fold into work summaries, with failures marked.
+- Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. The card counts them and names the first three. Click it to list each notice, and click a notice to read it.
+- Click anywhere on a card's or a summary's line to open or fold it.
+- File changes show the same diffs as the [workbench](/docs/serve/files/), with a `Split` toggle. Read and search cards link to the file and line, which open in a center tab.
+
+Cards fold by these rules:
+
+- A card that opened only because it was running folds once your next prompt starts. If you can see the card at that moment, it waits until you scroll it out of view, and the row you are reading stays where it is.
+- Writes, diffs, failures, and approvals never fold. A folded run still shows its cancelled calls and the calls a response left behind.
+- A card you opened or closed yourself stays that way.
+- `Density` in [Controls](/docs/serve/composer/#session-controls) changes folding for the session in this browser. `Compact` folds the work as soon as its turn ends. `Expanded` shows every call in a run and folds nothing until you fold it.
+
+### Changed files
+
+A turn that edited files shows `N files changed` with the lines added and removed. Expand it for a file tree, then open a file to see the edits that turn made, in unified or split view, or open the file in a center tab.
+
+- A turn that ran a shell command, a subagent, or a `code` snippet says that edits made by commands may be missing, because those can change files without saying which.
+- The list loads as the turn scrolls into view and refreshes when the turn ends.
+
+### Side questions
+
+A side question asks the model about the conversation without adding to it. To ask one, select `Side question` at the end of the line above the composer, or type `/btw <question>` in the composer. The panel opens beside the conversation, or at the bottom of a phone screen.
+
+- The model answers from the conversation so far, with read-only tools, and the answer never joins the conversation.
+- The answer's text, reasoning, and tool calls stream into the panel of every tab on the session. The panel shows the thread as one conversation, with each question as a prompt and tool calls as cards. Its row menus offer only copy, review, and cite actions.
+- A question asked in another tab, on another device, or with `/btw` in the TUI that holds the session shows there too, under `Asked from` and who asked it. The TUI shows the questions a browser asks the same way.
+- A follow-up continues the side conversation, and `New thread` starts it again without the earlier questions.
+- One side question runs at a time, and `Stop` ends it.
+- A session that has not sent a prompt yet refuses side questions.
+
+Type `/` in the panel to list its commands:
+
+| Command | Effect |
+|---|---|
+| `/new` | Starts a new thread and asks any text after it there |
+| `/catchup [focus]` | Asks for a summary of the session so far, headed `Catch me up`. Works in the composer too |
+| `/summarize` | Runs the panel's summary button |
+| A [custom command](/docs/commands/#custom-commands) | Asks its text, with your arguments filled in |
+
+Other commands do not run in side questions, and the panel keeps what you typed.
+
+### Summaries from side questions
+
+Once a side question has an answer, the panel offers one summary button that fits where you opened it. Using the result fills a draft or form without sending it.
+
+| Opened from | Button | Result |
+|---|---|---|
+| The chat | `Summarize for chat` | A message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the message box after any draft and closes the panel |
+| `Ask about this` on a question form | `Suggest an answer` | Answers to the form. Caudra checks the reply against the form's questions and options, and asks once more when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form |
+| `Ask about the plan` on the `Plan complete` card | `Refine plan` | Instructions for revising the plan. `Use` adds them to the message box and closes the panel |
+
+- If the second answer still does not match the form, the panel says so, and you can still copy it.
+- Forms from an MCP server and secret prompts offer no suggestion.
+
+### Approvals and questions
+
+In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it.
+
+Questions from the `question` tool and forms that an MCP server asks for show as a form with a field per answer: text, a number, a checkbox, or a choice of one or several. The form checks required fields and numbers before it sends.
+
+When a `question` form asks more than one question:
+
+- Its header counts the answered ones, such as `1 of 3 answered`, and each question shows whether it has an answer.
+- Until every question has one, the main button reads `Next unanswered` with how many are left, and moves to the first question without an answer. `Enter` in a field does the same, and sends the form once every question has an answer.
+- `Send anyway` first lists each question with its answer, or `(no answer)`. `Send` then sends the form as it is, and `Back` or `Esc` returns to it.
+
+| Control | Effect |
+|---|---|
+| `Skip` | Declines a form |
+| `Dismiss` | Closes it without an answer |
+| `Stop agent` in `More actions` (`⋯`) | While the agent that asked runs, stops it. On a subagent's question, it stops that subagent, and the main agent carries on. On a `question` form with a note, it moves the note to the message box |
+| `Add note` | On a `question` form, writes a note that the agent gets with your answer or your dismissal |
+| `Later` | Where the agent can [defer the question](/docs/sessions/background-tasks/#deferred-questions), lets it continue and keeps what you picked. The question waits aside until you press `Show` |
+| `Next` and `Put aside` | On a deferred question, `Next` shows the next one, and `Put aside` hides them all |
+| `Ask about this` in `More actions`, or `F2` | Opens a [side question](#side-questions) with the card's questions and choices as context, so you can ask what they mean before you answer. Works on a question, a form, or a plan's choices |
+
+- When the turn ends with every deferred question aside, the oldest one shows again, as in the TUI.
+- Once you answer, the `question` card in the timeline shows each question with the options it offered, your picks marked, and anything you typed or wrote as a note. It folds with the rest of the turn's finished work, as `Density` sets.
+- When the same session is open in two tabs, both show the card, and answering in one clears it in the other.
+
+### Finished plans
+
+When the agent writes a plan in Plan mode and its turn ends, a `Plan complete` card above the message box offers the choices of the TUI's form.
+
+| Choice | Effect |
+|---|---|
+| `Implement plan` | Switches the session to Build and runs the plan in it |
+| `Clear context and implement` | Starts the plan in a new session, opens that session in a tab, and switches this one to Build |
+| `Refine plan` | Hides the card in this page and moves the focus to the message box |
+| `Ask about the plan` | Opens a [side question](#side-questions) about the plan and leaves it waiting |
+
+- The session stays in `Needs you` until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile.
+- When the server cannot start the new session, the session stays in Plan with its plan waiting.
+- The server forgets a waiting plan when it restarts.
+
+### Todo list
+
+When the model keeps a todo list, the line above the composer shows a checklist icon with how many items are done, such as `3/7`. A plain ACP agent's plan shows the same way.
+
+- Point at the icon to see the item in progress. Click it, or press `Alt+T`, to open the list above the composer, with the same status icons as the TUI.
+- The list shows up to eight items, and scrolls to keep the item in progress in view until you scroll it yourself.
+- This browser remembers whether the list is open, and a new list never opens it.
+- While a subagent's conversation is open, the list is that subagent's, under `Task:` and its name. When the subagent wrote its list before the messages that loaded, its conversation loads earlier messages until it finds the list.
+- On a phone, the count and `Alt+T` open the list in a sheet.
+- Each update shows in the timeline as `Updated todos` with the count and its list open. The list folds with the rest of the turn's finished work, as `Density` sets.
+
+### Subagents
+
+Subagents appear in the timeline as compact cards.
+
+- A card's head shows the subagent's label, its status, such as `Running` or `In background`, and how long it has run.
+- One line below shows its latest activity, or its model and token use once it ends, beside `Open conversation`.
+- `Details` holds the brief, the latest steps, how it ended, its calls, and its report, when the server supplies them.
+- A background command's card shows its latest output beside `Open in Tasks`.
+- While a subagent or command runs, the card's `⋯` menu holds `Move to background`, where the server offers it, and `Cancel subagent` or `Stop task`, which ask for confirmation.
+- `Move to background` lets the turn that waits on the subagent go on without it. The subagent keeps working, and its card and `Tasks` say `In background`.
+
+A nested subagent's approval or question shows where its parent can find it:
+
+- An approval or a question from a subagent that another subagent started shows in the conversation of the subagent that started it, at its call. `Waiting for you` above the composer names the asking subagent and opens that conversation.
+- When the starting subagent has already ended, the request shows at the main conversation's card for the subagent it descends from. `Waiting for you` then names the subagent still working under it and marks that subagent's card `Needs your answer`.
+- When more than one could have asked, `Waiting for you` says that a subagent of that one asked, and marks none.
+
+### Subagent conversations
+
+`Open conversation` shows a subagent's conversation in place of the main one, or beside it on a wide screen. Find, row menus, and following new output work as in the main chat.
+
+- `Load earlier` at the top, or scrolling there, reads the messages the subagent saved before.
+- The head names the subagents that started it after `Main`, each a way back to its own conversation, then shows its status, model, and elapsed time.
+- Its `⋯` menu holds `Move to background`, `Stop subagent`, `Retry now`, `Model and effort`, and `Ask about this task`, which asks a side question without interrupting it.
+- Each turn ends with a footer as in the main conversation, with how long the turn took, also after a reload.
+
+The message box at the bottom guides the subagent:
+
+- `Send guidance`, or `Enter`, queues your message for its next step.
+- `Replace…` in the send menu asks first, then ends its current turn and starts a new one with your message.
+- Neither undoes work already done.
+- When the subagent takes no guidance, such as after it finished, the box stays and a line under it says why.
+
+### Activity
+
+Chips above the composer count the session's work, and show only while their count is above zero.
+
+| Chip | Lists |
+|---|---|
+| `Running` | The running subagents with their status and elapsed time. Choosing one opens its conversation |
+| `Shells` | The running shell commands, the same way. Choosing one opens its output |
+| `Waiting for you` | Opens the conversation of a subagent that asks a question or for approval |
+| `Hooks` | The armed [hooks](/docs/hooks/), with failures you have not seen marked. Opens them in `Session controls` |
+
+- An hourglass marks work that the turn waits for, and a stack of layers marks work in the background.
+- In a narrow chat, the chips fold into one, such as `2 running`, that opens the same lists.
+- A subagent's conversation shows the same chips in its head.
+
+### Model and modes
+
+The pickers below the prompt switch the model, thinking effort, Build or Plan, and permissions.
+
+- The model picker searches the server's catalog and puts `Favorites` first. Its stars are shared with the TUI and other clients.
+- Thinking effort appears only for models that support it.
+- Narrow panes collect these pickers under `Session settings`.
+
+The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
 
 ## Reading the timeline
 
-The timeline follows new output until you scroll away. **Jump to latest** shows how many new rows arrived while you were reading. Switching sessions restores their scroll positions within the tab. Long conversations render only nearby rows. On desktop, the turn numbers along the right edge jump to earlier prompts. `Mod+F` searches the loaded messages and tool titles. Enter moves to the next match, Shift+Enter moves back, and Escape closes search.
+The chat timeline follows new output until you scroll away. `Jump to latest` shows how many new rows arrived while you were reading.
 
-Prompts and replies render Markdown. Code blocks show syntax colors, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it. A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out. Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text. [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source. No renderer loads scripts or fonts from another server. Reasoning shows as a quiet line with its title and how long it took. Click or tap the line to read the text. While the model is still reasoning, the line says **Thinking** with a running clock, and the text shows its newest lines in a window that follows them. A running command's output shows in the same kind of window. Click or tap inside a window to scroll it. Scrolling up pauses it on what it showed. Scrolling back to its end, or **Resume**, follows the newest lines again.
+- A long session opens on its latest messages. Scrolling to the top loads the 50 before them, back to the session's first prompt. Messages from before a compaction load too, below a `Context compacted` divider.
+- Switching sessions restores their scroll positions within the tab.
+- On desktop, the turn numbers along the right edge jump to earlier prompts.
+- `Mod+F` searches the loaded messages and tool titles. `Enter` moves to the next match, `Shift+Enter` moves back, and `Escape` closes search.
 
-Large structured tool results load their first page when you expand the card. **Load next page** fetches more. The browser limits a deferred result to 32 MiB. While you scroll through an open card, its header stays at the top of the timeline, and the headers of cards inside it stack below. A turn's footer keeps its duration, model, token usage, cost, and **Copy response**. Point at or tap its summary to see the exact input, cache read, cache write, and output counts the provider billed. The line above the composer shows the session's totals.
+Prompts and replies render Markdown:
+
+- Code blocks show syntax colours, the language in a corner, and buttons that wrap long lines and copy the code. With a mouse, the buttons appear when you point at the block or focus it.
+- A shell call numbers the lines of its command and output when there is more than one. Selecting and copying leave the numbers out.
+- Math between `$…$`, `$$…$$`, or `\(…\)`, or in a `\[…\]` that starts a line, renders locally with KaTeX. A price such as `$5` stays text.
+- [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
+- No renderer loads scripts or fonts from another server.
+
+Select a reasoning row to read it. The row shows its title and duration, or `Thinking` with a running clock while the model reasons. Live reasoning and command output follow the newest lines.
+
+Click or tap inside the window to scroll. Scroll up to pause, then scroll to the end or select `Resume` to follow new output again.
+
+Large structured tool results load their first page when you expand the card. `Load next page` fetches more. The browser limits a deferred result to 32 MiB. While you scroll through an open card, its header stays at the top of the timeline, and the headers of cards inside it stack below.
+
+A turn's footer keeps its duration, model, token usage, cost, and `Copy response`. Point at or tap its summary to see the exact input, cache read, cache write, and output counts the provider billed. The line above the composer shows the session's totals.
 
 ## Row menus
 
-Every prompt, reply, reasoning row, and tool card has a `⋮` menu. Its header shows the facts known for that row, including its creation time, model, thinking level, duration, tool name, call ID, and whether a call started early. A tool result's token estimate is not a billed count. With a mouse, the `⋮` appears on hover or focus. On a touch screen it always shows and opens a wide menu. Right-click also opens the row menu, except on selected text, links, images, text fields, and code editors, where the browser menu stays available.
+Every prompt, reply, reasoning row, and tool card has a `⋮` menu. Its header shows the facts known for that row, including its creation time, model, thinking level, duration, tool name, call ID, and whether a call started early. A tool result's token estimate is not a billed count.
 
-Prompt menus offer **Copy**, **Cite in composer**, **Quote in another session**, **Edit**, and **Retry** on the last prompt where the session supports it. **Fork before this prompt** opens a new session with the earlier conversation and leaves the original unchanged. Replies, reasoning, and completed tool calls offer **Fork here** where the session supports it. **Revert…** opens a dialog to restore the conversation, files, or both. A prompt reverts to before that prompt. Other rows keep the conversation through that row. A file revert first prepares a preview without changing anything. Select **Revert** again to apply it. Where the session supports undo, the result offers **Undo**, and **Undo the last revert** stays in row menus and Controls while it is available. Rows inside a subagent offer facts, copy, and review actions. Tool menus also copy input or output and open available files, full output, or subagents.
+- With a mouse, the `⋮` appears on hover or focus. On a touch screen it always shows and opens a wide menu.
+- Right-click also opens the row menu, except on selected text, links, images, text fields, and code editors, where the browser menu stays available.
 
-Copying selected chat text gives its Markdown, as the TUI does. Inside one row, you get that row's Markdown source. Across rows, each row gets a section under a heading such as `## User` or ``## Tool: `shell` ``. A selection inside one code block copies the code as shown. **Cite in composer** quotes the same Markdown. See [Copying](/docs/markdown/#copying).
+| Row | Actions |
+|---|---|
+| Prompt | `Copy`, `Cite in composer`, `Quote in another session`, `Edit`, and `Retry` on the last prompt where the session supports it. `Fork before this prompt` opens a new session with the earlier conversation and leaves the original unchanged |
+| Reply, reasoning, or completed tool call | `Fork here` where the session supports it |
+| Tool call | Also copies input or output and opens available files, full output, or subagents |
+| Row inside a subagent | Facts, copy, and review actions |
+
+`Revert…` opens a dialog to restore the conversation, files, or both. A prompt reverts to before that prompt, and other rows keep the conversation through that row.
+
+1. A file revert first prepares a preview without changing anything.
+2. Select `Revert` again to apply it.
+3. Where the session supports undo, the result offers `Undo`. `Undo the last revert` stays in row menus and `Controls` while it is available.
+
+Copying selected chat text or choosing `Cite in composer` uses the same [Markdown as the TUI](/docs/markdown/#copying).
+
+| Selection | What you get |
+|---|---|
+| Within a code block | Code as shown |
+| Within one row | Markdown source |
+| Across rows | A section per row, headed `## User` or ``## Tool: `shell` `` for example |
 
 ## Tool output
 
 While a tool card's output grows, its scroll box follows the end. Scroll up to stop following, and scroll back to the bottom to follow again.
 
-**Open output** on a shell call, in its `⋮` menu, or on a background command's card opens the command's output beside the conversation, or over it in a narrow pane. The output updates while the command runs, including in the background on a server that streams it, and stays open after the command ends. The head shows the command's status, whether it runs in the background, and its elapsed time. **Show in chat** scrolls the conversation to the call, opening the subagent's conversation first when a subagent ran it. A subagent's conversation has the same button, which shows the call that started the subagent.
+`Open output` on a shell call, in its `⋮` menu, or on a background command's card opens the command's output beside the conversation, or over it in a narrow pane.
 
-The head's **⋯** menu copies the command or its output and opens a background command in **Tasks**. While a command holds up its turn, **Move to background** lets the turn go on without it, and **Stop command** asks first, then stops it while the turn goes on. Both need a server that offers them. A background command has **Stop command** too.
+- The output updates while the command runs, including in the background on a server that streams it, and stays open after the command ends.
+- The head shows the command's status, whether it runs in the background, and its elapsed time.
+- `Show in chat` scrolls the conversation to the call, and opens the subagent's conversation first when a subagent ran it. A subagent's conversation has the same button, which shows the call that started the subagent.
+- The head's `⋯` menu copies the command or its output and opens a background command in `Tasks`.
+- While a command holds up its turn, `Move to background` lets the turn go on without it, and `Stop command` asks first, then stops it while the turn goes on. Both need a server that offers them. A background command has `Stop command` too.
 
-**Review passages** in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
+Other tool output details:
 
-What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
-
-A filtered shell result says how much smaller its output got. Point at or tap that line to see the printed and read sizes in bytes and the filters that ran. While the provider reads a long prompt, the line above the composer shows **Processing prompt** with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts. Guiding or replacing a subagent is not available from timeline controls.
+- `Review passages` in a row menu lets you select source lines, collect notes across rows, and insert them into the composer as one collapsed paste. See [Review in the web UI](/docs/review/#in-the-web-ui).
+- What the decision engine decided shows as `◆` chips on tool cards, batch rows, and the message or notice that a turn's decision belongs to, as [Decision rows in the transcript](/docs/permissions/auto-mode/#decision-rows-in-the-transcript) describes. Click or tap them for the details.
+- A filtered shell result says how much smaller its output got. Point at or tap that line to see the printed and read sizes in bytes and the filters that ran.
+- While the provider reads a long prompt, the line above the composer shows `Processing prompt` with a bar, the tokens read so far out of the total, and the read rate. The bar marks the share read from cache apart from the rest. Point at the bar or focus it for the exact counts.
+- Guiding or replacing a subagent is not available from timeline controls.
 
 ## Connection
 
-Sessions run in the server, not in the page. Closing or reloading the tab does not stop a turn. When the page loses the server, it says it is reconnecting and tries again, waiting longer each time up to eight seconds. Once it is back, it loads every session it shows again, one after another, with the turn still running. A session whose worktree is still being removed loads once it has moved, and holds up none of the others meanwhile. Each session keeps showing what it showed until its new copy arrives. Until then, and when a session fails to load, you cannot send it a prompt, stop its turn, or change its model or modes, and what you type stays in the box. A reload tries a failed session again. When the server is still sending the page an earlier session, or is busy starting many other sessions, the session says `Catching up…` and the page tries again shortly. A new session the server is too busy to start opens once it can, and the page says why when the server stays busy. A reload does not bring back the rows of subagents that finished in an earlier turn. The transcript's card for each subagent still shows what it returned. Stopping the server ends the sessions' running turns.
+Sessions run on the server. A turn continues if you close or reload the tab and ends if the server stops.
 
-When a session that was working opens again after the server stopped or crashed, its work picks back up as [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes. The first page to open it shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted. When Caudra picked the work back up, the notice is titled **Resumed after interruption** and says a cut-off turn continues with your next prompt. When it did not, as with `resume_interrupted = "off"` or work that stopped long ago, the notice is titled **Interrupted when Caudra stopped** and says your next prompt starts a new turn that is told what was cut off. The notice goes away once a turn starts in the session, wherever it was started, including one Caudra starts without a prompt, such as for a hook. When that page reconnects and loads the session again, it shows the notice only while the interruption is still open, that is, while no turn has started since. Caudra tells only the first page, so another tab or device that opens the session later, or the same tab reloaded, shows no notice. When you [move a session to the server](/docs/serve/composer/#take-over-a-session), the page that moved it is the one that shows the notice.
+If the page loses its connection, it reports that it is reconnecting and keeps retrying. On reconnect, it reloads the sessions it shows. A session waiting for worktree removal reloads after it moves.
 
-The page speaks the [Agent Client Protocol](/docs/acp/) to the server over a WebSocket at `GET /api/acp?node=self`, one JSON-RPC message per text message. A message that holds a line break closes the socket with `1007`, and one over 32 MiB, room for the largest image a prompt takes, with `1009`. Very large output is shortened for the browser, never in the session, and the page says what it does not show. Long text arrives in several pieces of the same message, so all of it shows, unless the pieces would take more than twice the text or more than the page has room for. Then it is cut short instead. Tool output, a diff, or a long list, such as a plan, is cut short with a note of how much is not shown, and an image shows as a note in its place. A model, mode, or permissions picker whose list is cut short says how many more choices it held, below the ones it offers, and when whole settings are left out, a note beside the pickers says how many. A message that cannot be cut short enough shows as a note in its place. An approval too large for the browser shows as a short note that offers only its reject choices and **Dismiss**, and a question too large for it shows as a short note you can only skip, so you never approve or answer what you cannot see. **Reject exact call for project** on such a note denies that exact call in this project, as it does on a full card. When an open approval's details change, such as a new caution, its card shows the change, or turns into such a note when the browser can show the change only shortened. A message whose session, tool call, or address alone is too long for the browser does not reach it at all. A tool call left out this way shows as one note per turn that a tool call could not be shown, and when a turn or a subagent ends, any of its tool cards still running show **Interrupted**. An approval or a question that cannot reach the browser even as a short note is cancelled unless another client takes it. One asked while no page is open, or while every page just lost its socket, waits, and the next page that connects shows it. An answer that is too large, such as a page of the session list, comes back as an error. If the socket still closes with `1009`, the session that was loading says why and loads again only when you open it again. A browser cannot send an `Authorization` header on a WebSocket, so the page first trades its device token for a ticket with `POST /api/acp/ticket`. It offers the ticket as a second subprotocol, `caudra.ticket.<ticket>`, beside `caudra.acp`, so the ticket appears in no address, history entry, or log. A ticket works once and only for 30 seconds. The server answers with `caudra.acp` alone, so the ticket is not sent back.
+- Each session keeps showing what it showed until its new copy arrives.
+- Until then, and when a session fails to load, you cannot send it a prompt, stop its turn, or change its model or modes. What you type stays in the box. A reload tries a failed session again.
+- When the server is still sending the page an earlier session, or is busy starting many other sessions, the session says `Catching up…` and the page tries again shortly.
+- A new session that the server is too busy to start opens once it can, and the page says why when the server stays busy.
+- A reload does not bring back the rows of subagents that finished in an earlier turn. The transcript's card for each subagent still shows what it returned.
 
-The server opens a socket only for a page it served, as [API](/docs/serve/api/) describes for every request that changes something. A socket from another origin gets `403 Forbidden` before its ticket is used. A request that is not a WebSocket handshake, or whose `Sec-WebSocket-Key` is not one 16-byte key, gets `400 Bad Request`, and one that asks for a WebSocket version other than 13 gets `426 Upgrade Required`. A socket without a fresh ticket gets `401 Unauthorized`. A socket does not count toward the 256 connections and is not bound by their 10-second lifetime. The server pings it every 15 seconds and closes it when the page has not answered for 45. At most 64 sockets are open at once, and one beyond them gets `503 Service Unavailable`. When the server closes a socket, it waits up to half a second for the page to close its side. At a connect address that takes HTTP/3, the page opens its sockets over WebTransport, as [Browsers](/docs/connect/#browsers) describes, and the server checks their origin and ticket the same way.
+### Resumed after a restart
+
+When a session that was working opens again after the server stopped or crashed, its work picks back up as [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes. The first page to open the session shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted.
+
+| Notice | When | Your next prompt |
+|---|---|---|
+| `Resumed after interruption` | Caudra picked the work back up | Continues a cut-off turn |
+| `Interrupted when Caudra stopped` | Caudra did not pick the work back up, as with `resume_interrupted = "off"` or work that stopped long ago | Starts a new turn that is told what was cut off |
+
+- The notice goes away once a turn starts in the session, wherever it was started, including a turn that Caudra starts without a prompt, such as for a hook.
+- When the first page reconnects and loads the session again, it shows the notice only while no turn has started since the interruption.
+- Caudra tells only the first page. Another tab or device that opens the session later, or the same tab reloaded, shows no notice.
+- When you [move a session to the server](/docs/serve/composer/#take-over-a-session), the page that moved it shows the notice.
+
+### Large messages
+
+The browser gets a shortened copy of very large output. The session keeps everything, and the page says what it does not show.
+
+- Long text can still appear in full. When it exceeds the browser's size limits, the page cuts it short.
+- Tool output, a diff, or a long list, such as a plan, is cut short with a note of how much is not shown. An image shows as a note in its place.
+- A model, mode, or permissions picker whose list is cut short says how many more choices it held, below the ones it offers. When whole settings are left out, a note beside the pickers says how many.
+- A message that cannot be cut short enough shows as a note in its place.
+- A message whose session, tool call, or address alone is too long for the browser does not reach it at all. A tool call left out this way shows as one note per turn that a tool call could not be shown. When a turn or a subagent ends, any of its tool cards still running show `Interrupted`.
+- An answer that is too large, such as a page of the session list, comes back as an error.
+
+If an approval or question is too large to display, you cannot approve or answer it:
+
+- An approval too large for the browser shows as a short note that offers only its reject choices and `Dismiss`. `Reject exact call for project` on such a note denies that exact call in this project, as it does on a full card.
+- A question too large for the browser shows as a short note that you can only skip.
+- When an open approval's details change, such as a new caution, its card shows the change, or turns into such a note when the browser can show the change only shortened.
+- An approval or a question that cannot reach the browser even as a short note is cancelled, unless another client takes it.
+- One asked while no page is open, or while every page just lost its socket, waits, and the next page that connects shows it.
+
+### Chat socket
+
+The page speaks the [Agent Client Protocol](/docs/acp/) to the server over a WebSocket at `GET /api/acp?node=self`, one JSON-RPC message per text message. The server opens the socket only for a page it served, as [API](/docs/serve/api/) describes for every request that changes something.
+
+1. Trade a device token for a ticket with `POST /api/acp/ticket`. A browser cannot send an `Authorization` header on a WebSocket. A ticket works once and only for 30 seconds.
+2. Open the socket and offer the ticket as a second subprotocol, `caudra.ticket.<ticket>`, beside `caudra.acp`. The server answers with `caudra.acp` alone. The ticket stays out of URLs, browser history, and request logs.
+
+| Response | Cause |
+|---|---|
+| `403 Forbidden` | The socket comes from another origin. The server refuses it before it uses the ticket |
+| `400 Bad Request` | The request is not a WebSocket handshake, or its `Sec-WebSocket-Key` is not one 16-byte key |
+| `426 Upgrade Required` | The request asks for a WebSocket version other than 13 |
+| `401 Unauthorized` | The socket has no fresh ticket |
+| `503 Service Unavailable` | 64 sockets are already open |
+| Close code `1007` | A message holds a line break |
+| Close code `1009` | A message is over 32 MiB. The session that was loading says why, and loads again only when you open it again |
+
+Open chat sockets are exempt from the [256-connection limit and 10-second lifetime](/docs/serve/#connection-limits). The server pings each socket every 15 seconds and closes it after 45 seconds without a reply. At a Caudra Connect address that takes HTTP/3, the page opens its sockets over WebTransport, as [Browsers](/docs/connect/#browsers) describes, and the server checks their origin and ticket the same way.

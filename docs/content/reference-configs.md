@@ -3,11 +3,15 @@ title: "Reference configs"
 description: "Every TOML config file in full, with each key commented out and described."
 ---
 
-`caudra config example FILE` prints the reference of a TOML config file: every key the file accepts, with its description, type, and default, all commented out. This page shows the reference of each file. [Config files](/docs/configuration/#config-files) explains what each file is for.
+`caudra config example FILE` prints every accepted TOML key as a comment with its description, type, and default.
+
+[Config files](/docs/configuration/#config-files) explains when to use each file.
 
 ## caudra.toml
 
-[`caudra.toml`](/docs/configuration/) holds settings, and in the global file the switch for Lua plugins. Download this reference as [caudra.example.toml](/docs/caudra.example.toml).
+[`caudra.toml`](/docs/configuration/) holds settings, and in the global file the switch for Lua plugins.
+
+Download [`caudra.example.toml`](/docs/caudra.example.toml).
 
 ```toml
 # Every caudra.toml setting. Each one is commented out, so this file changes
@@ -1881,7 +1885,9 @@ version = 14
 
 ## permissions.toml
 
-[`permissions.toml`](/docs/permissions/rules/#toml-policy) holds permission rules for tools and MCP servers. Download this reference as [permissions.example.toml](/docs/permissions.example.toml).
+[`permissions.toml`](/docs/permissions/rules/#toml-policy) holds permission rules for tools and MCP servers.
+
+Download [`permissions.example.toml`](/docs/permissions.example.toml).
 
 ```toml
 # Every permissions.toml setting. Each one is commented out, so this file
@@ -1981,7 +1987,9 @@ version = 4
 
 ## mcp.toml
 
-[`mcp.toml`](/docs/mcp/) holds MCP servers. Download this reference as [mcp.example.toml](/docs/mcp.example.toml).
+[`mcp.toml`](/docs/mcp/) holds MCP servers.
+
+Download [`mcp.example.toml`](/docs/mcp.example.toml).
 
 ```toml
 # Every mcp.toml setting. Each one is commented out, so this file changes
@@ -2086,7 +2094,9 @@ version = 2
 
 ## providers.toml
 
-[`providers.toml`](/docs/providers/#providers-toml) holds model providers, their models, and their accounts. Download this reference as [providers.example.toml](/docs/providers.example.toml).
+[`providers.toml`](/docs/providers/#providers-toml) holds model providers, their models, and their accounts.
+
+Download [`providers.example.toml`](/docs/providers.example.toml).
 
 ```toml
 # Every providers.toml setting. Each one is commented out, so this file changes

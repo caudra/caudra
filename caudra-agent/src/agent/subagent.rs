@@ -1207,12 +1207,18 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         thinking: opts.model.thinking,
     };
     let (task_id, history_lease) = match opts.task_id {
-        TaskIdentity::Continue(_) => (
-            ids.task_id.clone(),
+        TaskIdentity::Continue(_) => {
             ctx.subagent_history
-                .continue_task_with_defaults(&ids.task_id, candidate, default_spec)
-                .map_err(|error| error.to_string())?,
-        ),
+                .ensure(&ids.task_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            (
+                ids.task_id.clone(),
+                ctx.subagent_history
+                    .continue_task_with_defaults(&ids.task_id, candidate, default_spec)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
         TaskIdentity::Exact(_) => {
             let lease = ctx
                 .subagent_history
@@ -1485,12 +1491,18 @@ pub async fn open_generic(ctx: &ToolContext, opts: GenericOptions) -> Result<Sub
     }
     let ids = Identity::derive(ctx, opts.task_id.as_deref());
     let (task_id, history_lease) = match opts.task_id {
-        Some(_) => (
-            ids.task_id.clone(),
+        Some(_) => {
             ctx.subagent_history
-                .continue_task(&ids.task_id)
-                .map_err(|error| error.to_string())?,
-        ),
+                .ensure(&ids.task_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            (
+                ids.task_id.clone(),
+                ctx.subagent_history
+                    .continue_task(&ids.task_id)
+                    .map_err(|error| error.to_string())?,
+            )
+        }
         None => reserve_fresh(ctx, ids.task_id.clone(), None).await?,
     };
     let model_binding = opts.model_spec.map(Binding::Exact);
@@ -2242,6 +2254,7 @@ mod tests {
     use crate::memory::visibility;
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
+    use crate::subagent_history::{DeferredTask, testing};
     use crate::tools::BATCH_TOOL_NAME;
     use crate::tools::DEADLINE_EXCEEDED;
     use crate::tools::native::plan::{NAME as PLAN_TOOL, PlanTool, WRITE_DENIED};
@@ -2965,6 +2978,44 @@ mod tests {
             options.name = SECOND_SUBAGENT_ID.into();
             let mut continued = open_task(&ctx, options).await.unwrap();
             assert_eq!(continued.id(), COLLIDING_SUBAGENT_ID);
+            continued.close();
+        });
+    }
+
+    const UNREAD_PROMPT: &str = "what the session stored and left unread";
+
+    #[test_case(false; "task")]
+    #[test_case(true; "generic_session")]
+    fn a_continuation_reads_in_the_history_the_open_left_unread(generic: bool) {
+        smol::block_on(async {
+            let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            let task = DeferredTask {
+                spec: Some(if generic {
+                    SubagentTaskSpec::generic()
+                } else {
+                    SubagentTaskSpec::default()
+                }),
+                version_id: None,
+            };
+            let stored = Arc::new(vec![Message::user(UNREAD_PROMPT.into())]);
+            let (history, source) = testing::deferring(COLLIDING_SUBAGENT_ID, task, Some(stored));
+            ctx.subagent_history = history;
+
+            let mut continued = if generic {
+                let mut options = generic_options();
+                options.task_id = Some(COLLIDING_SUBAGENT_ID.into());
+                open_generic(&ctx, options).await.unwrap()
+            } else {
+                let mut options = task_options(None);
+                options.task_id = TaskIdentity::Continue(COLLIDING_SUBAGENT_ID.into());
+                open_task(&ctx, options).await.unwrap()
+            };
+
+            assert_eq!(source.loads(), 1);
+            assert_eq!(
+                continued.history.as_slice()[0].user_text(),
+                Some(UNREAD_PROMPT)
+            );
             continued.close();
         });
     }

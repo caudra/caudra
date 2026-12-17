@@ -108,6 +108,42 @@ struct Paths {
     scratch: PathBuf,
 }
 
+impl Paths {
+    /// The same paths with every link above Caudra's own directories resolved.
+    ///
+    /// The parents belong to the platform or the user, who may reach them
+    /// through a link (`/var` on macOS, a `~/.config` kept with dotfiles).
+    /// SQLite's `SQLITE_OPEN_NOFOLLOW` and [`PrivateFile`](crate::private_file::PrivateFile)
+    /// refuse a link anywhere on a path, so the state database, auth, and
+    /// config would not open below one. Caudra's own directory stays as
+    /// named, so [`ensure_private_dir`] still refuses a link planted there.
+    /// Scratch keeps the temp root as given: nothing below it opens with that
+    /// refusal, and `TMPDIR` is pointed inside it.
+    fn with_platform_links_resolved(self) -> Self {
+        Self {
+            config: platform_links_resolved(&self.config),
+            data: platform_links_resolved(&self.data),
+            state: platform_links_resolved(&self.state),
+            logs: platform_links_resolved(&self.logs),
+            cache: platform_links_resolved(&self.cache),
+            ..self
+        }
+    }
+}
+
+/// `path` with its parent resolved through the filesystem and its last
+/// component kept. Windows keeps the path as given, since canonicalizing there
+/// rewrites drive prefixes.
+fn platform_links_resolved(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Some(parent) = incremental_canonicalize(parent)
+    {
+        return parent.join(name);
+    }
+    path.to_path_buf()
+}
+
 /// Parse an explicit namespace override. Pure: the caller supplies the raw
 /// value, so nothing here reads process environment.
 fn namespace_from(raw: Option<&OsStr>) -> Result<Option<&str>, NamespaceError> {
@@ -412,9 +448,11 @@ fn resolve() -> Result<&'static Paths, &'static PathsError> {
             if is_test_binary() {
                 let root = temp_root.join(format!("{TEST_ROOT_PREFIX}{}", std::process::id()));
                 let bases = TestBases::new(strategy.home_dir(), &root, |name| env::var_os(name))?;
-                return Ok(paths_for(&bases, namespace, &scratch_temp_root));
+                return Ok(
+                    paths_for(&bases, namespace, &scratch_temp_root).with_platform_links_resolved()
+                );
             }
-            Ok(paths_for(&strategy, namespace, &scratch_temp_root))
+            Ok(paths_for(&strategy, namespace, &scratch_temp_root).with_platform_links_resolved())
         })
         .as_ref()
 }
@@ -661,8 +699,14 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::StateDir;
     use crate::derived_phrase;
+    #[cfg(unix)]
+    use crate::private_file::{FileRevision, PrivateFile};
     use crate::projects::project_scratch_name;
+    #[cfg(unix)]
+    use crate::sessions::SessionDatabase;
 
     const RESOLVES_ITS_DIRECTORIES: &str = "CAUDRA_TEST_RESOLVES_ITS_DIRECTORIES";
     #[cfg(unix)]
@@ -688,6 +732,18 @@ mod tests {
     const DEBUG: &str = app_dir_name(true);
     const PROJECT: &str = "/home/user/caudra";
     const PLAIN_NAME: &str = "tmp";
+    #[cfg(unix)]
+    const LINK_TARGET: &str = "private";
+    #[cfg(unix)]
+    const LINK_NAME: &str = "var";
+    #[cfg(unix)]
+    const CONFIG_BASE: &str = "config";
+    #[cfg(unix)]
+    const STATE_BASE: &str = "state";
+    #[cfg(unix)]
+    const PRIVATE_FILE_NAME: &str = "auth.json";
+    #[cfg(unix)]
+    const PRIVATE_CONTENTS: &[u8] = b"{}";
 
     struct TestStrategy {
         home: PathBuf,
@@ -825,10 +881,12 @@ mod tests {
 
         let (pid, resolved) = resolved_directories(resolver);
 
-        let root = temp_root.path().join(format!("{TEST_ROOT_PREFIX}{pid}"));
+        let root = fs::canonicalize(temp_root.path())
+            .unwrap()
+            .join(format!("{TEST_ROOT_PREFIX}{pid}"));
         for (name, role, _) in TEST_BASES {
             let base = if named.contains(&name) {
-                elsewhere.path().join(name)
+                fs::canonicalize(elsewhere.path()).unwrap().join(name)
             } else {
                 root.join(role)
             };
@@ -879,6 +937,70 @@ mod tests {
         assert_eq!(paths.logs, root.path().join("logs").join(name));
         assert_eq!(paths.cache, root.path().join("cache").join(name));
         assert_eq!(paths.scratch, root.path().join("tmp").join(name));
+    }
+
+    /// A strategy root reached through a link, as macOS reaches its temp
+    /// directory through `/var -> /private/var`, and the path naming it. Its
+    /// config base is owner-only whatever the umask, as private files need.
+    #[cfg(unix)]
+    fn linked_strategy_root() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(DIRECTORY_MODE))
+            .tempdir()
+            .unwrap();
+        let linked = root.path().join(LINK_NAME);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(DIRECTORY_MODE)
+            .create(root.path().join(LINK_TARGET).join(CONFIG_BASE))
+            .unwrap();
+        std::os::unix::fs::symlink(LINK_TARGET, &linked).unwrap();
+        (root, linked)
+    }
+
+    #[cfg(unix)]
+    fn resolved_paths_below(strategy_root: &Path) -> Paths {
+        let strategy = TestStrategy::new(strategy_root, true);
+        paths_for(&strategy, APP_DIR_NAME, &strategy_root.join(PLAIN_NAME))
+            .with_platform_links_resolved()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_base_below_a_linked_parent_opens_the_state_database_and_private_files() {
+        let (_root, linked) = linked_strategy_root();
+        let paths = resolved_paths_below(&linked);
+
+        let state = StateDir::from_path(ensure(&paths.state).unwrap());
+        SessionDatabase::open_state(&state).unwrap();
+        let file = PrivateFile::new(
+            ensure(&paths.config).unwrap().join(PRIVATE_FILE_NAME),
+            PRIVATE_CONTENTS.len(),
+        )
+        .unwrap();
+        file.compare_exchange(&FileRevision::Missing, Some(PRIVATE_CONTENTS))
+            .unwrap();
+
+        assert_eq!(file.load().unwrap().data.as_deref(), Some(PRIVATE_CONTENTS));
+    }
+
+    /// Resolving stops above Caudra's own directory, so a link planted in its
+    /// place is refused as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_as_caudras_own_directory_below_a_linked_parent_is_refused() {
+        let (root, linked) = linked_strategy_root();
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::create_dir(linked.join(STATE_BASE)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, linked.join(STATE_BASE).join(APP_DIR_NAME)).unwrap();
+        let paths = resolved_paths_below(&linked);
+
+        let error = ensure(&paths.state).unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
     /// The whole reason the scratch levels bypass `create_dir_all`: another

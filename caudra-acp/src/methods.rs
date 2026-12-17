@@ -27,6 +27,7 @@ use crate::session::SessionState;
 use crate::shell_control::SHELL_CONTROL_FEATURE;
 use crate::task_output::TASK_OUTPUT_FEATURE;
 use crate::task_queue::TASK_QUEUE_FEATURE;
+use crate::transcript::SESSION_TRANSCRIPT_FEATURE;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
 
@@ -187,6 +188,7 @@ fn session_features(
         .chain(client.structured.then_some(REVERT_AT_FEATURE))
         .chain(client.structured.then_some(GOAL_STATE_FEATURE))
         .chain(client.structured.then_some(NOTICES_FEATURE))
+        .chain(client.structured.then_some(SESSION_TRANSCRIPT_FEATURE))
         .chain(client.task_queue.then_some(IMPLEMENT_PLAN_FEATURE))
         .filter(|feature| {
             let requires: &[UnsupportedControl] = match *feature {
@@ -640,9 +642,14 @@ mod tests {
         session_features(test.session(), &capabilities, &client).contains(&GOAL_STATE_FEATURE)
     }
 
-    #[test_case(true => true ; "a_structured_client")]
-    #[test_case(false => false ; "a_plain_client")]
-    fn notices_are_offered_only_to_a_structured_client(structured: bool) -> bool {
+    #[test_case(NOTICES_FEATURE, true => true ; "notices_to_a_structured_client")]
+    #[test_case(NOTICES_FEATURE, false => false ; "notices_to_a_plain_client")]
+    #[test_case(SESSION_TRANSCRIPT_FEATURE, true => true ; "transcript_pages_to_a_structured_client")]
+    #[test_case(SESSION_TRANSCRIPT_FEATURE, false => false ; "transcript_pages_to_a_plain_client")]
+    fn structured_features_are_offered_only_to_a_structured_client(
+        feature: &str,
+        structured: bool,
+    ) -> bool {
         let test = TestServer::with_session();
         let client = ClientProfile {
             structured,
@@ -655,8 +662,8 @@ mod tests {
             &client,
         );
 
-        assert!(!FEATURES.contains(&NOTICES_FEATURE));
-        features.contains(&NOTICES_FEATURE)
+        assert!(!FEATURES.contains(&feature));
+        features.contains(&feature)
     }
 
     #[test_case(false; "plain_meta_unchanged")]

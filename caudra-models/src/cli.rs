@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
-use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, civil::Date};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use schemars::schema_for;
 use serde::Serialize;
 
 use crate::{
     CatalogProvider, Provider, Snapshot, TRUSTED_KEYS, audit, import_models_dev, parse_bounded,
-    repo::{self, DecisionFile, ImageFile},
+    repo::{self, DecisionFile, EmbeddingFile, ImageFile},
     routing, sign, to_pretty_bytes, validate, validate_successor,
 };
 
@@ -25,6 +25,7 @@ const PROVIDER_SCHEMA: &str = "provider.v1.json";
 const MODELS_SCHEMA: &str = "models.v1.json";
 const DECISIONS_SCHEMA: &str = "decision-models.v1.json";
 const IMAGES_SCHEMA: &str = "image-models.v1.json";
+const EMBEDDINGS_SCHEMA: &str = "embedding-models.v1.json";
 const DEFAULT_LOOKBACK_DAYS: i64 = 90;
 const MAX_CLOCK_SKEW_MINUTES: i64 = 5;
 const FUTURE_MESSAGE: &str = "minutes ahead of this machine's clock";
@@ -147,10 +148,10 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
             out,
         } => {
             let payload = repo::load(&data_dir)?;
-            let rules = audit::load_rules(&data_dir, &payload.providers)?;
+            let rules = audit::load_rules(&data_dir, &payload)?;
             let catalog = models_dev.map(|path| repo::read_json(&path)).transpose()?;
             let published = published.as_deref().map(read_published).transpose()?;
-            let today = ZonedDateTime::now().date();
+            let today = utc_day(clock);
             let since =
                 since.map_or_else(|| today.checked_sub(DEFAULT_LOOKBACK_DAYS.days()), Ok)?;
             let report = audit::audit(
@@ -231,6 +232,11 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
     }
 }
 
+/// The UTC day of `clock`, the day price periods are dated in.
+fn utc_day(clock: Timestamp) -> Date {
+    clock.to_zoned_datetime(TimeZone::UTC).date()
+}
+
 fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).wrap_err_with(|| format!("reading {}", path.display()))
 }
@@ -278,6 +284,7 @@ fn schemas() -> Result<Vec<(&'static str, Vec<u8>)>> {
         (MODELS_SCHEMA, pretty(&schema_for!(Snapshot))?),
         (DECISIONS_SCHEMA, pretty(&schema_for!(DecisionFile))?),
         (IMAGES_SCHEMA, pretty(&schema_for!(ImageFile))?),
+        (EMBEDDINGS_SCHEMA, pretty(&schema_for!(EmbeddingFile))?),
     ])
 }
 
@@ -307,7 +314,7 @@ fn not_in_future(path: &Path, at: Timestamp, clock: Timestamp) -> Result<()> {
 fn artifacts(dir: &Path, previous: Option<&Snapshot>, now: Timestamp) -> Result<(Snapshot, Files)> {
     let path = dir.join(repo::DIST);
     let payload = repo::load(dir)?;
-    audit::load_rules(dir, &payload.providers)?;
+    audit::load_rules(dir, &payload)?;
     let mut snapshot = Snapshot::stamp(payload, previous, now);
     snapshot.schema = Some("schema.json".to_owned());
     let bytes = to_pretty_bytes(&snapshot);
@@ -369,7 +376,7 @@ fn validate_path(path: &Path, published: Option<&Path>, clock: Timestamp) -> Res
         return Ok(());
     };
     let published = read_published(published)?;
-    let rules = audit::load_rules(path, &snapshot.payload.providers)?;
+    let rules = audit::load_rules(path, &snapshot.payload)?;
     let mut issues = validate_successor(&published.payload, &snapshot.payload)
         .err()
         .unwrap_or_default();
@@ -465,7 +472,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Cli, FUTURE_MESSAGE, PIN_MESSAGE, STAMP_MESSAGE, append_extension, execute, read,
+        Cli, FUTURE_MESSAGE, PIN_MESSAGE, STAMP_MESSAGE, append_extension, execute, read, utc_day,
         validate_path, write_json,
     };
     use crate::{
@@ -513,6 +520,15 @@ mod tests {
         let mut provider: Provider = repo::read_json(&path).unwrap();
         edit(&mut provider);
         write_json(&path, &provider).unwrap();
+    }
+
+    #[test_case("2027-01-01T03:00:00+05:00", "2026-12-31"; "east_of_utc")]
+    #[test_case("2026-12-31T20:00:00-08:00", "2027-01-01"; "west_of_utc")]
+    fn the_audit_dates_prices_by_the_utc_day(clock: &str, day: &str) {
+        assert_eq!(
+            utc_day(clock.parse().unwrap()),
+            day.parse::<jiff::civil::Date>().unwrap()
+        );
     }
 
     #[test]

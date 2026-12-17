@@ -3,7 +3,6 @@
 //! tasks it started back up, at once or on `/continue`.
 
 use std::mem;
-use std::path::Path;
 use std::sync::Arc;
 
 use caudra_agent::CancelToken;
@@ -23,7 +22,6 @@ use caudra_storage::sessions::{StoredOpenRun, StoredSubagent, StoredSubagentOutc
 use tracing::{info, warn};
 
 use super::App;
-use super::session::render_subagent_displays;
 use super::tasks::TaskOutcome;
 use crate::chat::INTERRUPTED_TEXT;
 use crate::components::{Action, DisplayMessage, DisplayRole};
@@ -290,19 +288,11 @@ impl App {
         if restorable.is_empty() {
             return;
         }
-        let rendered = render_subagent_displays(
-            &restorable,
-            &[],
-            self.state.session.tool_outputs(),
-            &self.ui_config.tool_output_lines,
-            self.ui_config.show_reminders,
-            Path::new(&self.state.session.cwd),
-        );
-        for ((subagent, _), (display, items)) in restorable.into_iter().zip(rendered) {
+        for (subagent, messages) in restorable {
             self.push_restored_subagent(
                 subagent,
-                display,
-                items,
+                messages,
+                &[],
                 (TaskOutcome::Unknown, INTERRUPTED_TEXT),
             );
         }

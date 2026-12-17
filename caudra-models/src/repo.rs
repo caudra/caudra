@@ -6,15 +6,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_path_to_error::Segment;
 use thiserror::Error;
 
-use crate::{DecisionModel, ImageModel, MAX_BYTES, Payload, Provider};
+use crate::{
+    DecisionModel, EMBEDDING_BACKENDS, EmbeddingModel, ImageModel, MAX_BYTES, Payload, Provider,
+};
 
 pub const INDEX: &str = "providers/index.json";
 pub const DECISIONS: &str = "decision-models.json";
 pub const IMAGES: &str = "image-models.json";
+pub const EMBEDDINGS: &str = "embedding-models.json";
 pub const IMPORT: &str = "import/models-dev.json";
 pub const DIST: &str = "dist/v1/models.json";
 const SLUG_MESSAGE: &str =
     "slug must contain only lowercase ASCII letters, digits, hyphens, or underscores";
+const UNKNOWN_EMBEDDING_BACKEND: &str = "backend must name a Caudra embedding preset";
 
 #[derive(Debug, Error)]
 #[error("{path}: {pointer}: {message}")]
@@ -38,6 +42,14 @@ pub struct ImageFile {
     #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     pub image_models: Vec<ImageModel>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmbeddingFile {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub embedding_models: Vec<EmbeddingModel>,
 }
 
 impl RepoError {
@@ -184,6 +196,7 @@ pub fn load(dir: &Path) -> Result<Payload, RepoError> {
         providers,
         decision_models: read_json::<DecisionFile>(&dir.join(DECISIONS))?.decision_models,
         image_models: load_image_models(dir)?,
+        embedding_models: load_embedding_models(dir)?,
         catalog: read_json(&dir.join(IMPORT))?,
     })
 }
@@ -197,6 +210,29 @@ fn load_image_models(dir: &Path) -> Result<Vec<ImageModel>, RepoError> {
     Ok(read_json::<ImageFile>(&path)?.image_models)
 }
 
+/// A repository from before embedding models has no file for them.
+fn load_embedding_models(dir: &Path) -> Result<Vec<EmbeddingModel>, RepoError> {
+    let path = dir.join(EMBEDDINGS);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let models = read_json::<EmbeddingFile>(&path)?.embedding_models;
+    if let Some(index) = models
+        .iter()
+        .position(|model| !EMBEDDING_BACKENDS.contains(&model.backend.as_str()))
+    {
+        return Err(RepoError::new(
+            &path,
+            &format!("/embedding_models/{index}/backend"),
+            format!(
+                "{UNKNOWN_EMBEDDING_BACKEND}: {}",
+                EMBEDDING_BACKENDS.join(", ")
+            ),
+        ));
+    }
+    Ok(models)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
@@ -204,7 +240,10 @@ pub(crate) mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{DECISIONS, DecisionFile, IMAGES, IMPORT, INDEX, ImageFile, load, read_json};
+    use super::{
+        DECISIONS, DecisionFile, EMBEDDINGS, EmbeddingFile, IMAGES, IMPORT, INDEX, ImageFile,
+        UNKNOWN_EMBEDDING_BACKEND, load, read_json,
+    };
     use crate::{Provider, tests::fixture};
 
     pub(crate) fn repo_fixture() -> TempDir {
@@ -237,6 +276,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(
+            dir.path().join(EMBEDDINGS),
+            serde_json::to_vec(&EmbeddingFile {
+                schema: None,
+                embedding_models: payload.embedding_models,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
             dir.path().join(IMPORT),
             serde_json::to_vec(&payload.catalog).unwrap(),
         )
@@ -250,11 +298,37 @@ pub(crate) mod tests {
         assert_eq!(load(dir.path()).unwrap(), fixture().payload);
     }
 
-    #[test]
-    fn a_repo_without_image_models_loads_none() {
+    #[test_case(IMAGES; "image_models")]
+    #[test_case(EMBEDDINGS; "embedding_models")]
+    fn a_repo_without_an_optional_file_loads_none(file: &str) {
         let dir = repo_fixture();
-        fs::remove_file(dir.path().join(IMAGES)).unwrap();
-        assert!(load(dir.path()).unwrap().image_models.is_empty());
+        fs::remove_file(dir.path().join(file)).unwrap();
+        let payload = load(dir.path()).unwrap();
+        let mut expected = fixture().payload;
+        if file == IMAGES {
+            expected.image_models.clear();
+        } else {
+            expected.embedding_models.clear();
+        }
+        assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn an_embedding_backend_without_a_preset_is_not_published() {
+        let dir = repo_fixture();
+        let path = dir.path().join(EMBEDDINGS);
+        let mut file: EmbeddingFile = read_json(&path).unwrap();
+        file.embedding_models[1].backend = "google".to_owned();
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let error = load(dir.path()).unwrap_err();
+        assert_eq!(error.path, path);
+        assert_eq!(error.pointer, "/embedding_models/1/backend");
+        assert!(error.message.starts_with(UNKNOWN_EMBEDDING_BACKEND));
+
+        let mut snapshot = fixture();
+        snapshot.payload.embedding_models[1].backend = "google".to_owned();
+        assert_eq!(crate::validate(&snapshot), Ok(()));
     }
 
     #[test]

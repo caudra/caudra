@@ -11,10 +11,8 @@ pub const SLUG: &str = "reference-configs";
 const TITLE: &str = "Reference configs";
 const DESCRIPTION: &str =
     "Every TOML config file in full, with each key commented out and described.";
-const INTRO: &str = "`caudra config example FILE` prints the reference of a TOML config file: every key the \
-                     file accepts, with its description, type, and default, all commented out. This page shows \
-                     the reference of each file. [Config files](/docs/configuration/#config-files) explains \
-                     what each file is for.\n";
+const INTRO: &str = "`caudra config example FILE` prints every accepted TOML key as a comment with its description, type, and default.\n\n\
+                     [Config files](/docs/configuration/#config-files) explains when to use each file.\n";
 const EXAMPLE_SUFFIX: &str = ".example.toml";
 
 /// The download under the site's docs path that holds the reference of `file`.
@@ -35,7 +33,7 @@ pub fn generate() -> String {
             .feature
             .map(|feature| {
                 format!(
-                    " Caudra reads it only when `experimental.{}` is on.",
+                    "Caudra reads this file only with `experimental.{}` enabled. ",
                     feature.key()
                 )
             })
@@ -43,8 +41,8 @@ pub fn generate() -> String {
         write!(
             out,
             "\n## {name}\n\n\
-             [`{name}`]({docs}) holds {holds}.{needs} Download this reference as \
-             [{example}](/docs/{example}).\n\n\
+             [`{name}`]({docs}) holds {holds}.\n\n\
+             {needs}Download [`{example}`](/docs/{example}).\n\n\
              ```toml\n{reference}\n```\n",
             name = file.name,
             docs = file.docs,

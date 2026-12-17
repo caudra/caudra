@@ -805,7 +805,24 @@ pub fn replay_history_from(
     media: Option<&MediaStore>,
     from: usize,
 ) -> Vec<SessionUpdate> {
-    replay_messages(registry, history, cwd, home, media, from, ReplayOf::Session).0
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        from..history.len(),
+        ReplayOf::Session(Media::Inline),
+    )
+    .0
+}
+
+/// Whether a replay carries its stored images inline, or leaves their data
+/// out for clients that fetch them by the hash it names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Media {
+    Inline,
+    Referenced,
 }
 
 /// What [`replay_history_from`] shows of a task's conversation.
@@ -818,13 +835,23 @@ pub(crate) fn replay_task_history_from(
     from: usize,
 ) -> Vec<SessionUpdate> {
     let task = ReplayOf::Task { indexed: false };
-    replay_messages(registry, history, cwd, home, media, from, task).0
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        from..history.len(),
+        task,
+    )
+    .0
 }
 
-/// Whose conversation a replay shows, and whether each update names the index of its message.
+/// Whose conversation a replay shows: a session's, carrying its images as it says, or a
+/// task's, whose updates may each name the index of their message.
 #[derive(Clone, Copy)]
 enum ReplayOf {
-    Session,
+    Session(Media),
     Task { indexed: bool },
 }
 
@@ -839,31 +866,51 @@ pub(crate) fn replay_history_indexed(
     from: usize,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
     let task = ReplayOf::Task { indexed: true };
-    replay_messages(registry, history, cwd, home, media, from, task)
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        from..history.len(),
+        task,
+    )
 }
 
-/// What [`replay_history`] shows, and how many of its updates are shown once
-/// each message is.
+/// What [`replay_history`] shows of the messages `shown`, and how many of its
+/// updates are shown once each message up to the end of `shown` is.
 pub(crate) fn replay_history_ends(
     registry: &ToolRegistry,
     history: &History,
     cwd: &Path,
     home: Option<&Path>,
     media: Option<&MediaStore>,
+    inline: Media,
+    shown: Range<usize>,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
-    replay_messages(registry, history, cwd, home, media, 0, ReplayOf::Session)
+    replay_messages(
+        registry,
+        history,
+        cwd,
+        home,
+        media,
+        shown,
+        ReplayOf::Session(inline),
+    )
 }
 
+/// The messages before `shown` are not translated, only read for the tools
+/// their calls ran, which a result shown later names.
 fn replay_messages(
     registry: &ToolRegistry,
     history: &History,
     cwd: &Path,
     home: Option<&Path>,
     media: Option<&MediaStore>,
-    from: usize,
+    shown: Range<usize>,
     of: ReplayOf,
 ) -> (Vec<SessionUpdate>, Vec<usize>) {
-    let mut ends = Vec::with_capacity(history.len());
+    let mut ends = Vec::with_capacity(shown.end);
     let ids = message_ids(history);
     let indexed = matches!(of, ReplayOf::Task { indexed: true });
     let mut replay = Replay {
@@ -871,31 +918,37 @@ fn replay_messages(
         cwd,
         home,
         media,
+        inline: match of {
+            ReplayOf::Session(inline) => inline,
+            ReplayOf::Task { .. } => Media::Inline,
+        },
         task: matches!(of, ReplayOf::Task { .. }),
         names: HashMap::new(),
         updates: Vec::new(),
     };
-    for (index, msg) in history.as_slice().iter().enumerate() {
+    for (index, msg) in history.as_slice()[..shown.end].iter().enumerate() {
+        if index < shown.start {
+            replay.name_calls(msg);
+            ends.push(0);
+            continue;
+        }
         let id = ids
             .as_ref()
             .map_or_else(MessageId::generate, |ids| ids[index])
             .to_string();
-        let shown = replay.updates.len();
+        let before = replay.updates.len();
         match msg.role {
             MsgRole::User => replay.user(msg, &id),
             MsgRole::Assistant => replay.assistant(msg, id.clone()),
         }
         if indexed {
-            for update in &mut replay.updates[shown..] {
+            for update in &mut replay.updates[before..] {
                 let mut fields = json!({ MESSAGE_INDEX: index });
                 if matches!(update, SessionUpdate::ToolCall(_)) {
                     fields[MESSAGE_ID] = json!(id);
                 }
                 structured::extend(update, fields);
             }
-        }
-        if index < from {
-            replay.updates.truncate(shown);
         }
         ends.push(replay.updates.len());
     }
@@ -909,6 +962,7 @@ struct Replay<'a> {
     /// Where the images a restored session references are read back from,
     /// since the protocol carries them inline.
     media: Option<&'a MediaStore>,
+    inline: Media,
     /// The conversation is a task's, whose prompt can be the reminder a restart wrote.
     task: bool,
     /// The tool each replayed call ran, which its result names again.
@@ -1028,6 +1082,14 @@ pub(crate) fn user_blocks(blocks: Vec<ContentBlock>, message_id: &str) -> Vec<Se
 }
 
 impl<'a> Replay<'a> {
+    fn name_calls(&mut self, msg: &'a Message) {
+        for block in &msg.content {
+            if let MsgBlock::ToolUse { id, name, .. } = block {
+                self.names.insert(id, name);
+            }
+        }
+    }
+
     fn user(&mut self, msg: &'a Message, id: &str) {
         if msg.is_observation() {
             return;
@@ -1055,7 +1117,10 @@ impl<'a> Replay<'a> {
                         .push(replay_tool_result(tool_use_id, name, content, *is_error));
                 }
                 MsgBlock::Image { source } => {
-                    let block = image_block(source, self.media);
+                    let block = match (self.inline, source.stored()) {
+                        (Media::Referenced, Some(_)) => image_content(source, ""),
+                        _ => image_block(source, self.media),
+                    };
                     self.updates
                         .push(SessionUpdate::UserMessageChunk(chunk(block, id)));
                 }

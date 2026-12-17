@@ -15,6 +15,7 @@ use caudra_agent::{AgentEvent, DoneReason, GoalVerdict};
 use caudra_config::{AutopilotConfig, ToolKey};
 use caudra_hooks::event::{AutopilotView, InputKind, SessionStatus, StartedBy};
 use caudra_hooks::snapshot::PauseSource;
+use caudra_providers::transcript_pages::TRANSCRIPT_PAGE_MESSAGES;
 use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Message, TokenUsage};
 use caudra_storage::autopilot::{
     AutopilotEnd, AutopilotStopper, StoredAutopilotDecision, StoredAutopilotEngagement,
@@ -41,7 +42,7 @@ use crate::app::autopilot::{
     ENDED_ROW, ENGAGED_ROW, NOT_ENGAGED_MSG, PLAN_LEFT_TO_YOU, decision_body, ended_row,
 };
 use crate::app::hooks::InputWait;
-use crate::components::audit_log::{PanelTab, ROW_NOT_LOADED};
+use crate::components::audit_log::{PanelAction, PanelTab, ROW_NOT_LOADED};
 use crate::components::autopilot_panel::{
     ANSWERED_TAG, CANCELLED_TAG, DENIED_UNATTENDED_TAG, ENGAGED_STATE, ENGAGEMENT_HEADER,
     ERROR_END, HUMAN_FIRST_TAG, MODEL_KEY, NO_ENTRIES, REASON_SEPARATOR, STOP_KEY, STOPPED,
@@ -119,6 +120,10 @@ const LOGGED_WITHOUT_ACTION: &str = "a decision autopilot stood down from is log
 const SETTLED_BY_THE_USER: &str = "the user's answer to an escalated plan settles it";
 const LOG_PLACEMENT: &str =
     "restored log rows sit at their history length, an engagement's start first";
+/// Prompts after the first, enough that a restore opens on a tail without it.
+const LATER_PROMPTS: usize = 3 * TRANSCRIPT_PAGE_MESSAGES;
+const ROW_BUILT_EARLY: &str = "a row before the restored tail must wait for a page to build it";
+const JUMP_UNBUILT: &str = "a jump must build the transcript back to the row it names";
 const EMPTY_SESSION_KEPT: &str = "an empty session is kept only while autopilot is engaged in it";
 const ENGAGEMENT_LOGGED: &str = "a kept session's engagement must reach the log";
 const CAVEAT_MODEL: &str = "openai/gpt-6-astra";
@@ -1263,6 +1268,51 @@ fn the_log_is_restored_in_history_order() {
         title(&stood_down),
     ];
     assert_eq!(transcript(&restored), expected, "{LOG_PLACEMENT}");
+}
+
+/// A long session opens on its tail, so a decision made at its start has no
+/// row until a jump to it builds the pages back to it.
+#[test]
+fn jumping_to_a_decision_before_the_tail_builds_back_to_it() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let mut messages = vec![Message::user(FIRST_PROMPT.into())];
+    messages.extend(vec![Message::user(SECOND_PROMPT.into()); LATER_PROMPTS]);
+    app.state
+        .session_mut()
+        .replace_messages(crate::history_items(&messages));
+    app.checkpoint_now();
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let stopped = AutopilotEnd::Stopped {
+        by: AutopilotStopper::Command,
+    };
+    let engagement = stored_engagement(AUTOPILOT_ENGAGEMENT, 0, Some((1, stopped)));
+    let made = stored_decision(SEQ, AUTOPILOT_ENGAGEMENT, 1);
+    let database = SessionDatabase::open(&dir).unwrap();
+    database
+        .begin_autopilot_engagement(id, &engagement)
+        .unwrap();
+    database.end_autopilot_engagement(id, &engagement).unwrap();
+    database.insert_autopilot_decision(id, &made).unwrap();
+    drop(database);
+    let mut restored = build_app(dir.clone(), Arc::new(test_writer(dir.clone())));
+    restored
+        .apply_loaded_session(AppSession::load(id, &dir).unwrap(), &test_model())
+        .unwrap();
+    let title = decision_body(&made)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!transcript(&restored).contains(&title), "{ROW_BUILT_EARLY}");
+
+    restored.on_autopilot_panel(PanelAction::Jump(u64::from(SEQ)));
+
+    assert_eq!(restored.status_bar.flash_text(), None, "{JUMP_UNBUILT}");
+    assert!(transcript(&restored).contains(&title), "{JUMP_UNBUILT}");
+    let shown = rendered_wide(&mut restored, LOG_WIDTH);
+    let drawn_title = title.replace('`', "");
+    assert!(shown.contains(&drawn_title), "{JUMP_UNBUILT}: {shown}");
 }
 
 /// A goal check made after a decision at the same history length draws

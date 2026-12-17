@@ -33,6 +33,7 @@ mod memory;
 pub(crate) mod mode;
 mod model_list;
 mod mouse;
+mod pages;
 pub(crate) mod permission_editor;
 mod pointer_shape;
 pub(crate) mod prefs;
@@ -7570,6 +7571,7 @@ impl App {
             | self.poll_provider_accounts_refresh()
             | self.poll_footer_quota()
             | self.poll_model_list_refresh()
+            | self.page_in_view()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
     }
 

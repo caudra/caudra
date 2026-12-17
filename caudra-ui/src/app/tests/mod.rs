@@ -307,6 +307,7 @@ mod task_work;
 /// light terminal shows a light patch there. A cell still in the old theme's
 /// colours never switched.
 mod theme_colours;
+mod transcript_pages;
 
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 

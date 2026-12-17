@@ -5,13 +5,14 @@ use caudra_config::files;
 use caudra_config::images::{IMAGE_BACKENDS, ImageCredential};
 use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, PROVIDERS_FORMAT};
 use caudra_providers::copilot_auth::ENTERPRISE_HOST_ENV;
-use caudra_providers::decision_pricing;
+use caudra_providers::decision_pricing::{self, DecisionModelEntry};
 use caudra_providers::images::ImagePricing;
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::model::{ModelEntry, ModelPricing};
 use caudra_providers::model_data;
 use caudra_providers::provider::ProviderKind;
 use caudra_providers::{EFFORT_LEVELS, ModelMarker};
+use jiff::civil::Date;
 use strum::IntoEnumIterator;
 
 use crate::gen_regions::{footer, keys_table, reference};
@@ -19,15 +20,16 @@ use crate::page_header;
 
 const MODEL_LIST: &str = r#"## Model list
 
-Model prices, limits, defaults, and availability come from a signed model list. Every Caudra binary bundles a copy, so the list works offline, and the model tables on this page show that copy. At startup Caudra also reads the signed cache in `models/v1/` under its cache directory. The newer `updated_at` wins as a whole file. The bundled copy wins a tie. Cached files do not expire.
+A signed model list supplies prices, limits, defaults, and availability.
 
-The list also carries a reviewed import of the [models.dev](https://models.dev) catalog. It describes models that have no curated entry, and the providers Caudra reaches only through it, such as NVIDIA and Groq. Caudra sends Groq requests to `https://api.groq.com/openai/v1` with `GROQ_API_KEY`, whatever the model list says. Caudra does not contact models.dev itself.
+These tables show the bundled offline list. At startup a newer signed copy in `models/v1/` under the cache directory replaces it. The bundled copy wins ties and cached files never expire.
 
-Long-running sessions check `https://models.caudra.ai/v1/models.json` in the background when the last check is more than 24 hours old, and check daily after that. A missing or invalid cache, or a check timestamp in the future, triggers a new check. Startup does not wait for a request. `--print` uses the cache without starting a refresh. A running session applies new model settings at its next turn, not during a response. If its model no longer resolves, it keeps the previous settings and logs a warning.
+Reviewed [models.dev](https://models.dev) entries cover additional models and providers such as NVIDIA and Groq without contacting that site. Groq always uses `https://api.groq.com/openai/v1` and `GROQ_API_KEY`.
 
-`caudra models refresh` checks now, even with automatic refresh disabled. It prints the previous and current publication times and whether the file changed. If another process is refreshing, it reports that and exits with an error. A failed check keeps the current list. A verified update takes effect even if saving the cache fails.
-
-In the TUI, `/model refresh` runs the same check without blocking the session and shows the result in the status bar.
+- Running sessions check `https://models.caudra.ai/v1/models.json` in the background once a day without delaying startup. `--print` uses the cache and never refreshes.
+- Updates apply next turn. If the current model disappears, Caudra keeps its settings and logs a warning.
+- `caudra models refresh` checks even with automatic refresh off. It reports both publication times and whether the file changed. A concurrent refresh causes an error. `/model refresh` runs in the background and reports in the status bar.
+- Failed checks and interrupted writes preserve the previous list. A verified update applies to the running session even if saving fails.
 
 ```toml
 [models]
@@ -35,31 +37,40 @@ refresh = true
 url = "https://models.caudra.ai/v1/models.json"
 ```
 
-Set `refresh = false` or `CAUDRA_MODELS_REFRESH=0` to stop automatic requests. `CAUDRA_MODELS_REFRESH=1` enables them unless the project disables refresh. The environment override also accepts `false` or `true`, `no` or `yes`, and `off` or `on`, without regard to case. Invalid values warn and leave the configured setting unchanged. The override comes from the process or global `.env`, never a project `.env`. Cached files still load when refresh is disabled.
+Restart after changing refresh settings. Disabling refresh still loads the cache.
 
-`url` is global-only and can point to a mirror over HTTPS, or HTTP on localhost, 127.0.0.1 or [::1]. A project can only disable refresh. Its URL and attempts to enable refresh are ignored. Caudra fetches the signature from `<url>.sig`. Changing the URL does not change which signing keys Caudra trusts. Restart after changing these settings.
+- `refresh = false` stops automatic requests. Projects can only disable refresh. Project URLs and attempts to enable refresh have no effect.
+- `CAUDRA_MODELS_REFRESH` overrides global settings from the process or global `.env`, never a project `.env`. Use `0`, `false`, `no`, `off` or `1`, `true`, `yes`, `on` in any case. Invalid values warn and preserve config.
+- A global `url` mirror requires HTTPS except on `localhost`, `127.0.0.1`, or `[::1]`. It must serve `<url>.sig` signed with a trusted key. Changing mirrors preserves trust settings.
+- Failed signature, size, or format checks reject the whole download or cache. Protected providers keep their endpoints, key names, and protocols. Caudra skips conflicting entries with a warning and hides incompatible models. Unsupported built-ins retain their previous settings.
 
-Downloaded and cached files must pass Ed25519 verification with a public key shipped in Caudra, size checks and format validation. An unknown signing key or incompatible format rejects the whole file. Caudra keeps its bundled endpoint, credential names, and protocol for protected catalog providers. It drops new rows that claim protected endpoints or credentials and logs a warning, without rejecting the rest of the file. Entries that need newer Caudra features stay hidden and cannot be selected. An unsupported built-in provider keeps its previous manifest.
-
-An interrupted cache write leaves the previous list in use.
-
-The list is maintained in [github.com/caudra/models](https://github.com/caudra/models). To report a wrong price or limit, or a missing model, open an issue or a pull request there."#;
+Report incorrect prices, limits, or missing models by issue or pull request at [caudra/models](https://github.com/caudra/models)."#;
 
 const MODEL_JOBS_NOTE: &str = r#"## Model jobs
 
-Caudra routes work through fourteen jobs: **Chat**, **Plan**, **Subagent**, **Compact**, **Title**, **Goal**, **Extract**, **Memory**, **Learn**, **Dream**, **Autopilot**, **Browser**, **Fast**, and **Best**. A global binding can pin a job to an exact `provider/model-id` or make it follow Chat, Plan, Fast, or Best. Explicit bindings report an error when their model is unavailable or disallowed.
+`/model` assigns models to 14 jobs across all sessions.
 
-`/model` opens a Jobs overview and the model list. Selecting a model on this page changes Chat. Selecting the Chat row jumps to its current model. Select another job to open its assignment page, press `Esc` to return to the overview, and use uppercase `R` to clear the open job's binding. `/goal model` opens Goal directly. Jobs are opened from the overview rather than cycled with `Tab`.
+A job can use an exact `provider/model-id` or follow `Chat`, `Plan`, `Fast`, or `Best`. Unavailable or disallowed assignments cause an error.
 
-Press `Ctrl+F` on a model to mark it as a favorite, and again to unmark it. The list shows your favorites first, newest first, then the last 10 models you switched to under Recent. With favorites, `/model` opens on the current model's favorite row, or on the first favorite, instead of on the Chat job. Each model also stays in its provider's section, where a `★` marks a favorite and a `↺` a recent model. `/model next` or `Ctrl+X c` switches Chat to the favorite after the current model, and to the first favorite when the current model is not one. Favorites are saved globally, like bindings, and a favorite that `allowed_models` or `excluded_models` rules out is not shown. A task model name such as `sonnet` runs on the favorite it matches, and the main agent is told your favorites. See [Models and reasoning](/docs/commands/#models-and-reasoning).
+| In `Jobs` or the model list | Action |
+| --- | --- |
+| Select a model | Change `Chat`. Select the `Chat` row to jump to its current model. |
+| Select another job | Open its assignment page. `Tab` does not cycle jobs. `/goal model` opens `Goal` directly. |
+| `R`, `Esc` | Clear the open assignment with uppercase `R` or return to `Jobs` with `Esc`. |
+| `Ctrl+F` | Add or remove a global favorite. |
+| `/model next` or `Ctrl+X c` | Switch `Chat` to the next favorite, or the first if the current model is not a favorite. |
 
-After the jobs, the **Decisions** row names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+- `Favorites` lists newest first. `Recent` follows with the last 10 models you switched to. Provider sections keep both, marked `★` and `↺` respectively.
+- `/model` opens at the current favorite or the first favorite. Without favorites it opens at `Chat`. `allowed_models` and `excluded_models` hide disallowed favorites.
+- The main agent sees your favorites. A task name such as `sonnet` selects the matching favorite.
 
-Below it, **Images** names the image model you picked, or `default`. Select it, or run `/model images`, to pick the model behind `image_generate`. See [Image endpoints](#image-endpoints).
+Three rows follow the jobs:
 
-Last, **Embeddings** names the active embedding endpoint, or `off`. Select it to switch endpoints, turn embeddings off, or add one through `/login`. See [Embedding endpoints](#embedding-endpoints).
+- `Decisions` shows the active [decision endpoint](#decision-endpoints) or `off`. `/decisions model` opens it directly. Invalid endpoints show errors. `/decisions next` or `Ctrl+X d` selects the next valid name alphabetically. Endpoints stay out of `Favorites` and `Recent`.
+- `Images` or `/model images` selects the [image model](#image-endpoints) for `image_generate` and shows your choice or `default`.
+- `Embeddings` shows the active [embedding endpoint](#embedding-endpoints) or `off`. Both endpoint rows let you switch, disable, or add endpoints through `/login`.
 
-Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state database and apply across sessions. Unbound jobs use these rules:
+Unassigned jobs use these defaults:
 
 | Job | Default when unbound |
 |-----|----------------------|
@@ -78,13 +89,28 @@ Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state
 | Fast | Provider `fast` config, curated preferred small model, cheapest priced model, fewest-parameter model, then the anchor |
 | Best | Provider `best` config, curated flagship, then the anchor |
 
-The anchor is the selected Chat model when a main turn starts. A Plan binding can select a distinct model, which Caudra uses for main turns sent in Plan mode. An explicit global Subagent binding overrides parent inheritance. A prompt profile's `subagent_model` overrides the global Subagent binding for tasks using that profile. See [System Prompt Profiles](/docs/system-prompts/#configure-subagents). A `model` set on one `task` call overrides both. See [Models and reasoning](/docs/commands/#models-and-reasoning).
+The anchor is the `Chat` model selected when a main turn starts. `Plan` can select a different model for main turns in Plan mode.
 
-See [Sessions](/docs/sessions/#titles) for Title, [Completion goals](/docs/commands/#completion-goals) for Goal, [Requirements](/docs/commands/#requirements) for Extract, [Memory](/docs/memory/#summaries-and-spend) for Memory, [Continual learning](/docs/learning/) for Learn and Dream, [Autopilot](/docs/autopilot/#the-model-and-its-cost) for Autopilot, and [Built-in browser](/docs/serve/browser/) for Browser, which writes text for a form field when `browser.run` was given none.
+[Subagent model selection](/docs/commands/#models-and-reasoning) uses the first match:
+
+1. `model` on the `task` call
+2. [`subagent_model` in the prompt profile](/docs/system-prompts/#configure-subagents)
+3. Global `Subagent` assignment
+4. Parent model
+
+| Job | Work |
+| --- | --- |
+| `Title` | [Session titles](/docs/sessions/#titles) |
+| `Goal` | [Completion goals](/docs/commands/#completion-goals) |
+| `Extract` | [Requirements](/docs/commands/#requirements) |
+| `Memory` | [Note summaries](/docs/memory/#summaries-and-spend) |
+| `Learn`, `Dream` | [Continual learning](/docs/learning/) |
+| `Autopilot` | [Autopilot decisions](/docs/autopilot/#the-model-and-its-cost) |
+| `Browser` | [Form text](/docs/serve/browser/) when `browser.run` omits it |
 
 ## Supply metadata
 
-Provider catalogs record whether a model is small and whether it is the preferred model in its size lane. The tables below and `caudra models` render those facts with three markers:
+The model tables and `caudra models` mark small models and each provider's preferred models by size.
 
 | Marker | Meaning |
 |--------|---------|
@@ -92,61 +118,79 @@ Provider catalogs record whether a model is small and whether it is the preferre
 | Fast | The preferred small model |
 | Best | The provider's flagship |
 
-A known non-small alternative and a model with no supply facts both have no marker. Markers describe provider supply. They are not capability tiers, and price or list order never creates one. Fast may still use price or parameter count as its final provider fallback without adding a marker.
+- Larger alternatives and models without metadata have no marker. Markers describe provider choices, independent of capability, price, or catalog order. `Fast` can fall back to price or parameter count without adding a marker.
+- OpenRouter and similar aggregators use the upstream vendor's metadata for vendor-prefixed IDs.
+- In `providers.toml`, `purposes.fast` lists small models and `purposes.best` lists larger ones. The first gets `Fast` or `Best`. Later entries get `Small` or no marker respectively.
 
-Aggregators such as OpenRouter borrow supply facts from the upstream vendor entry in a vendor-prefixed model id.
-
-Provider `purposes` entries in `providers.toml` define the same supply facts. `fast` entries are small and `best` entries are non-small. The first entry in each list is preferred, so it receives the Fast or Best marker. Later `fast` entries receive Small, while later `best` entries remain unmarked. Entries match by prefix, so an endpoint serving a family of fine-tunes needs one line rather than one per variant:
+Prefixes cover families of fine-tunes:
 
 ```toml
 [my-server.purposes]
 fast = "qwen3.8-27b"   # covers qwen3.8-27b, qwen3.8-27b-canary, qwen3.8-27b-math7, ...
 ```
 
-The first entry also names the model that wins automatic resolution, so it has to name a model the endpoint serves. A prefix that matches nothing live would send requests to an id that does not exist."#;
+Automatic selection uses the first entry as an exact ID, so that entry must name a model the endpoint serves."#;
 
 const AUTH_RELOADING: &str = r#"## Auth Reloading
 
-Caudra re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `caudra auth login` in another terminal or change an env var, the next session picks it up without a restart.
+Caudra rereads saved sign-ins and environment keys on `/new`, retry, and session load.
 
-A provider can have several accounts, such as two subscriptions and an API key, and an env var with keys separated by commas (`ANTHROPIC_API_KEY=sk-1,sk-2`) gives one account per key. A login, a logout, or a provider account choice made in another process reaches a running conversation at its next [cold point](/docs/accounts/#how-auto-switches). See [Provider accounts](/docs/accounts/) for how Caudra chooses between them."#;
+- The next session picks up `caudra auth login` in another terminal or changes to its environment without restarting.
+- A provider can combine subscriptions and API keys. `ANTHROPIC_API_KEY=sk-1,sk-2` creates one account per key.
+- Running conversations pick up another process's sign-in, sign-out, or [provider account](/docs/accounts/) selection at the next [cold point](/docs/accounts/#how-auto-switches)."#;
 
 const BASE_URL_OVERRIDES: &str = r#"## Base URL Overrides
 
-Most providers, custom ones included, honor a `<SLUG>_BASE_URL` env var, where `<SLUG>` is the slug in capitals with `_` for `-` (`anthropic` -> `ANTHROPIC_BASE_URL`, `openrouter` -> `OPENROUTER_BASE_URL`). Set it to the origin of a proxy or a compatible endpoint and Caudra appends the API paths itself:
+Most built-in and custom providers accept a proxy or compatible endpoint origin in `<SLUG>_BASE_URL`.
+
+Capitalize the slug and replace `-` with `_`, as in `OPENROUTER_BASE_URL`. Caudra appends the API paths:
 
 ```sh
 ANTHROPIC_BASE_URL=https://my-proxy.internal caudra
 ```
 
-It wins over `providers.toml` and built-in defaults. `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` are the same names the official SDKs use, so an existing proxy setup carries over as is. Three exceptions apply. `ANTHROPIC_BASE_URL` never receives Claude subscription tokens. `OPENAI_BASE_URL` only redirects the platform API, never the ChatGPT Coding Plan backend. `XAI_BASE_URL` only redirects the public API-key endpoint, never the OAuth CLI proxy.
+The environment overrides `base_url` in `~/.config/caudra/providers.toml`, which overrides the built-in address. `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` match the official SDKs.
 
-You can also set `base_url` for a built-in provider in `~/.config/caudra/providers.toml`. It overrides the built-in default and loses to the env var above:
+- Claude subscription requests ignore `ANTHROPIC_BASE_URL`. Anthropic's terms limit Pro and Max to official clients.
+- `OPENAI_BASE_URL` redirects only the platform API, excluding the ChatGPT Coding Plan.
+- `XAI_BASE_URL` redirects only the public API key endpoint, excluding the OAuth CLI proxy.
+
+For example, this file overrides OpenAI's address:
 
 ```toml
 [openai]
 base_url = "http://xxxx:1234/v1"
 ```
 
-The built-in provider still owns the slug, so `protocol` and `discover_models` are ignored with a warning. Its `model_defaults` and `models` entries only set a model's `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider). Use a custom slug if you need the rest.
+Built-ins warn and ignore `protocol` and `discover_models`. Only [`context_window` and `max_output_tokens`](#model-limits-on-a-built-in-provider) apply under `model_defaults` and `models`. Other changes require a custom slug.
 
-Ollama reads `OLLAMA_HOST` and llama.cpp reads `LLAMA_CPP_HOST`. Neither reads `<SLUG>_BASE_URL`. A `base_url` in `providers.toml` wins over the host variable, and Caudra appends `/v1` to either, so leave it off. Aperture reads `APERTURE_HOST`, which wins over the file. Copilot asks GitHub for the API endpoint of your account, Copilot Enterprise derives it from the host you signed in with, and both ignore these settings."#;
+| Provider | Endpoint rule |
+| --- | --- |
+| Ollama and llama.cpp | `base_url` overrides `OLLAMA_HOST` or `LLAMA_CPP_HOST`. Both ignore `<SLUG>_BASE_URL`. Omit `/v1` because Caudra adds it. |
+| Aperture | `APERTURE_HOST` overrides the file. |
+| Copilot and Copilot Enterprise | Both ignore overrides. GitHub supplies the account endpoint for Copilot. Enterprise uses the sign-in host. |"#;
 
-const LONG_CONTEXT_NOTE: &str = r#"Recent Claude models accept up to 1M tokens. Caudra runs them at a 372k working window, which keeps cost and latency bounded. That window is an input budget: the model's output allowance sits on top of it rather than inside it, so Caudra holds back less of it before compaction. Add `-1m` to a model id, like `claude-sonnet-4-6-1m`, to open the full 1M window instead. Set `context_window` in `providers.toml` to pick any other size, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider). `claude-haiku-5-5` bills a whole request at five times its listed rates once the prompt passes 100k tokens, cached tokens included, and Caudra counts its cost the same way."#;
+const LONG_CONTEXT_NOTE: &str = r#"Recent Claude models support 1M tokens, but Caudra defaults to 372k input tokens to limit cost and latency.
 
-const GOOGLE_NOTE: &str = r#"Create a `GEMINI_API_KEY` in [Google AI Studio](https://aistudio.google.com/apikey). `gemini-4-argon` needs a key on a project with billing enabled, because the free tier does not serve it. On the free tier, pick `google/gemini-3.8-flash` instead. Where a price above names a date, Caudra bills the first price until that day and the second from 00:00 UTC on it, so an introductory price ends on time without an update. Gemini 4 and Gemini 3 models always think, so thinking `off` runs at the lowest level the model accepts.
+- The separate output allowance leaves more room before compaction. Append `-1m`, as in `claude-sonnet-4-6-1m`, for the full window. For other sizes, set [`context_window`](#model-limits-on-a-built-in-provider) in `providers.toml`.
+- Above 100k prompt tokens including cached input, `claude-haiku-5-5` charges five times the listed rates for the entire request. Caudra reports the same cost."#;
 
-A Google AI Pro or Ultra plan covers AI Studio in the browser. Google bills API calls separately, so the plan does not pay for Caudra's requests. Caudra offers no Google sign-in, because Google's terms forbid third-party tools from using the sign-in of Gemini CLI or Antigravity, and Google may suspend accounts that do. On Copilot Pro+, Max, Business or Enterprise, `copilot/gemini-4-argon` runs Argon on your Copilot plan."#;
+const GOOGLE_NOTE: &str = r#"Google API requests require a `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey).
 
-const ANTHROPIC_OAUTH_NOTE: &str = r#"Run `caudra auth login anthropic` to sign in to a Claude subscription through browser OAuth. Caudra stores the tokens in its state directory, refreshes them automatically, and shows subscription limits through `/usage`. Subscription requests always go to `api.anthropic.com`, even when `ANTHROPIC_BASE_URL` is set.
+- `gemini-4-argon` requires a project with billing. The free tier offers `google/gemini-3.8-flash`. Copilot Pro+, Max, Business, and Enterprise cover `copilot/gemini-4-argon`.
+- Google AI Pro and Ultra cover browser use of AI Studio. Google bills API requests separately. Google prohibits third-party use of Gemini CLI or Antigravity sign-in and can suspend accounts for it, so Caudra offers no Google sign-in.
+- Dated prices switch from the first to the second rate at 00:00 UTC on the listed date without an update.
+- Gemini 3 and 4 always think. `off` selects the lowest supported level."#;
 
-This flow uses Claude Code's public client registration. Anthropic limits Pro and Max subscription tokens to official clients in its terms. The flow may stop working when Anthropic changes its OAuth or request protocol."#;
+const ANTHROPIC_OAUTH_NOTE: &str = r#"Anthropic's terms limit Claude Pro and Max subscriptions to official clients.
+
+`caudra auth login anthropic` uses browser OAuth with Claude Code's public client registration. OAuth or request changes can break sign-in. Caudra stores tokens in the state directory, refreshes them automatically, and shows limits in `/usage`. Subscription requests go only to `api.anthropic.com`, regardless of `ANTHROPIC_BASE_URL`."#;
 
 const BEDROCK_NOTE: &str = r#"#### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, you can point Caudra at it instead of the direct Anthropic API. Set `CLAUDE_CODE_USE_BEDROCK=1` and Caudra routes all Anthropic requests through Bedrock, with the same models and features.
+`CLAUDE_CODE_USE_BEDROCK=1` routes all Anthropic requests through AWS Bedrock with the same models and features.
 
-You will need `AWS_REGION` and one of the following for auth:
+Set `AWS_REGION` and choose one sign-in method:
 
 | Method | Env vars |
 |--------|----------|
@@ -155,47 +199,51 @@ You will need `AWS_REGION` and one of the following for auth:
 | Bearer token | `AWS_BEARER_TOKEN_BEDROCK` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, useful behind a proxy that handles auth) |
 
-You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROPIC_BEDROCK_BASE_URL`. These env var names match Claude Code, so if you were already using Bedrock there, the same setup works here."#;
+`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` overrides the endpoint. Existing Claude Code variables work unchanged."#;
 
-const XAI_OAUTH_NOTE: &str = r#"OAuth uses the same first-party xAI client as the official Grok CLI (`caudra auth login xai`). Browser login (PKCE) is the desktop default. Device code is recommended over SSH or in a container. Tokens refresh automatically. After login, Caudra fetches your account catalog from `GET /v1/models-v2` on the Grok CLI proxy and caches it for 15 minutes. `XAI_BASE_URL` only redirects the public API-key endpoint, never the OAuth proxy.
+const XAI_OAUTH_NOTE: &str = r#"`caudra auth login xai` uses the official Grok CLI OAuth client and refreshes tokens automatically.
 
-The Grok CLI proxy only serves clients that declare a recent Grok CLI version, so Caudra sends the version it was tested against. When xAI raises its minimum before you update Caudra, requests fail with HTTP 426 and the error names the version the proxy wants. Set `CAUDRA_XAI_CLIENT_VERSION` to that version to keep working until you update.
+- Desktop login defaults to a browser. Use a device code over SSH or in containers. Login offers to reuse `~/.grok/auth.json` without modifying it.
+- `XAI_BASE_URL` affects only API key requests, never the OAuth proxy.
+- HTTP `426` means the proxy requires a newer Grok CLI version. Set `CAUDRA_XAI_CLIENT_VERSION` to the version in the error until you update Caudra."#;
 
-If `~/.grok/auth.json` already exists, login offers to reuse it without writing that file."#;
+const COPILOT_OAUTH_NOTE: &str = r#"`caudra auth login copilot` prints a URL and one-time code and opens a browser when available.
 
-const COPILOT_OAUTH_NOTE: &str = r#"Run `caudra auth login copilot` to sign in with GitHub. Caudra prints a URL and a one-time code, opens the browser when it can, and waits until you approve the code on GitHub. The login uses the same public GitHub OAuth app as OpenCode and asks only for the `read:user` scope. GitHub issues a token that does not expire, so there is no refresh. When GitHub revokes it, run the login again.
+Approve the code on GitHub. Login uses OpenCode's public OAuth app with only `read:user`. The token never expires. Sign in again if GitHub revokes it.
 
-To reuse a token from the gh CLI, the Copilot editor plugin, or the system keyring instead, add `--method import`. Caudra stores the token in its state directory and labels it `token` in `caudra auth status`. `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN` wins over the saved token.
+- `--method import` reuses a token from `gh`, the Copilot editor plugin, or the system keyring. Caudra saves it in the state directory and shows `token` in `caudra auth status`.
+- `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN` overrides the saved token.
+- Copilot rejects prompts over its separate input limit even when the total window has room. Caudra compacts at that limit with output space separate."#;
 
-Copilot lists a prompt limit for each model beside its total window, and refuses a longer prompt even when the total has room. Caudra uses that prompt limit as the model's window, with the output allowance on top of it, so a session compacts before Copilot refuses it."#;
+const COPILOT_ENTERPRISE_NOTE: &str = r#"Copilot Enterprise lets you stay signed in to GitHub Enterprise and personal GitHub together.
 
-const COPILOT_ENTERPRISE_NOTE: &str = r#"Copilot Enterprise is a separate provider, so a GitHub Enterprise account and a personal account can stay signed in together. Run `caudra auth login copilot-enterprise --hostname company.ghe.com`, or leave out `--hostname` and Caudra asks for it. A name without a dot, such as `company`, means `company.ghe.com`. The login runs against that host and saves the token together with the host. `--method import` reads gh CLI and Copilot plugin tokens for that host only.
+- `caudra auth login copilot-enterprise --hostname company.ghe.com` signs in and saves the host with the token. Omit `--hostname` for a prompt. `company` expands to `company.ghe.com`.
+- `--method import` reads `gh` and Copilot plugin tokens only for that host.
+- CI requires both `GH_COPILOT_ENTERPRISE_TOKEN` and `GH_COPILOT_ENTERPRISE_HOST`. A token alone causes an error.
+- Requests go only to `https://copilot-api.<host>`, the same address OpenCode uses for GitHub Enterprise Cloud with data residency. Other deployments need to serve Copilot there.
+- Organization policy limits which Copilot models you can use under `copilot-enterprise/`, such as `copilot-enterprise/gpt-6.1-terra`."#;
 
-Caudra sends requests to `https://copilot-api.<host>` and never falls back to public GitHub. This follows the endpoint scheme OpenCode uses for GitHub Enterprise Cloud with data residency. Other deployments may not serve Copilot there. For CI, set `GH_COPILOT_ENTERPRISE_TOKEN` and `GH_COPILOT_ENTERPRISE_HOST` together. The token variable alone is an error, never a public GitHub token.
+const OPENCODE_FREE_MODELS_NOTE: &str = r#"Opencode hides free models by default (`enable_free_models = false`).
 
-The models are the ones Copilot lists above, under `copilot-enterprise/`, such as `copilot-enterprise/gpt-6.1-terra`. Your organization's policy decides which of them your account can use."#;
-
-const OPENCODE_FREE_MODELS_NOTE: &str = r#"By default Caudra hides free models from the Opencode catalog. To list free models (they use a public fallback and need no API key), add this to `~/.config/caudra/providers.toml`:
+Free models use a public fallback without an API key. To list them, add this to `~/.config/caudra/providers.toml`:
 
 ```toml
 [opencode]
 enable_free_models = true
 ```
-
-The default is `false`."#;
+"#;
 
 const OPENCODE_GO_SECTION: &str = r#"### Opencode Go
 
-- **Env var**: `OPENCODE_API_KEY`
-- **API**: `https://opencode.ai/zen/go/v1`
-- **Features**: Models from the bundled catalog, including Opencode Go
+Opencode Go requires `OPENCODE_API_KEY` and accepts any supported model ID.
 
-This provider has no hardcoded model catalog, so use any model ID it supports. An API key is required.
+- API: `https://opencode.ai/zen/go/v1`
+- Models: bundled catalog, including Opencode Go
 "#;
 
 const MODEL_IDENTIFIERS: &str = r#"## Model Identifiers
 
-Models are referenced as `provider/model_id`:
+The full model ID has the form `provider/model_id`.
 
 ```
 anthropic/claude-sonnet-4-6
@@ -248,18 +296,18 @@ fn providers_toml_section() -> String {
     }
 
     let plans_body = if plan_rows.is_empty() {
-        "No built-in currently ships more than one plan.".to_string()
+        "Each built-in provider offers at most one plan.".to_string()
     } else {
         format!(
-            "Some built-ins ship multiple plans (different base URLs or default models). \
-`caudra auth login <provider>` asks which plan to use when more than one exists. \
-You can also set it in TOML:\n\n\
+            "Provider plans can differ in base URL or default model.\n\n\
+`caudra auth login <provider>` prompts you to choose among multiple plans. \
+You can also select a plan in `providers.toml`:\n\n\
 {plan_examples}\n\
 Current plans:\n\n\
 | Provider | Plan | What it does |\n\
 |----------|------|--------------|\n\
 {plan_rows}\n\
-Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this file."
+`<SLUG>_BASE_URL` overrides both the plan and the file's `base_url`."
         )
     };
 
@@ -285,10 +333,12 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     format!(
         r#"## providers.toml
 
-`providers.toml` lives in the config directory (`~/.config/caudra/providers.toml` on Linux/macOS, `%APPDATA%\caudra\providers.toml` on Windows). It is the file for provider overrides and custom HTTP providers. It has two uses:
+`providers.toml` overrides built-ins and adds custom HTTP providers.
 
-1. Tweak a built-in (pick a plan, change its base URL, set `enable_free_models` for Opencode).
-2. Declare a custom provider that speaks OpenAI, Anthropic, or Google wire format.
+Use `~/.config/caudra/providers.toml` on Linux and macOS or `%APPDATA%\caudra\providers.toml` on Windows.
+
+- Built-ins accept plan and base URL changes. Opencode also accepts `enable_free_models`.
+- Custom providers support OpenAI, Anthropic, or Google formats.
 
 ```toml
 # Point a built-in at a proxy. Env vars still win over this file.
@@ -323,20 +373,26 @@ supports_thinking = true
 supports_vision = false
 ```
 
-The file starts with `version = {version}`. A file without it counts as version 1, and Caudra adds the key when it saves or upgrades the file. A newer version stops Caudra with an error rather than being misread. Because `version` belongs to the file, a custom provider cannot use it as a name. See [Config file versions](/docs/configuration/#config-file-versions).
+Start with `version = {version}`. Caudra treats missing versions as version 1 and adds the key on save or upgrade. Newer formats stop startup. `version` is reserved.
 
-Version 6 replaced `api_key_env` with `api_key`. The upgrade rewrites `api_key_env = "NAME"` as `api_key = "{{env:NAME}}"` in every table. It comments the line out instead when Caudra reads that variable anyway, when the table is a built-in provider, which never read it, or when the value is not a variable name. A custom provider that set both reads the variable from `api_key`, and its written key moves to an `[[SLUG.accounts]]` entry named `config`, the name Auto already gave it. If the provider already has an account named `config`, Caudra stops with an error that says what to change. A custom provider with no key gets `api_key = ""`, even when its accounts have keys, so `<SLUG>_API_KEY` does not start sending one. So does a preset's endpoint with no key, or one whose `base_url` is a reference, which the upgrade cannot match to a preset.
+The [version 6 upgrade](/docs/configuration/#config-file-versions) replaces `api_key_env = "NAME"` with `api_key = "{{env:NAME}}"`.
+
+- Built-ins ignored `api_key_env`. Caudra comments out those lines, redundant variable names, and invalid names.
+- If a custom provider set both keys, the variable becomes `api_key`. The written key moves to `[[SLUG.accounts]]` as `config`, its existing Auto name. An existing `config` account stops startup with instructions.
+- Keyless custom providers get `api_key = ""` to prevent sending `<SLUG>_API_KEY`, even with account keys. Keyless presets and endpoints whose `base_url` reference prevents preset matching get the same protection.
 
 {reference}
 
 ### Provider fields
 
+Each provider table sets connection and model options for one slug.
+
 {provider_fields}
-A custom provider with no `api_key` reads its key from `<SLUG>_API_KEY`, the slug in capitals with `_` for `-`. One that writes an `api_key` reads that variable only if the `api_key` names it. Write `api_key = ""` for a server that takes no key. Every variable a key reads, named or default, comes from Caudra's environment or the global `.env`, never a project `.env`, see [Environment variables](/docs/configuration/#environment-variables). A reference that is not well formed, such as a variable name with a space, stops the file from loading. [Provider accounts](/docs/accounts/#keys-from-the-environment) describes the accounts a key gives.
+- Without `api_key`, custom providers use `<SLUG>_API_KEY`. An explicit key reads only variables it names. `api_key = ""` sends no key.
+- [Variables](/docs/configuration/#environment-variables) come from the process or global `.env`, never project `.env`. Invalid references such as names containing spaces prevent loading. See [Provider accounts](/docs/accounts/#keys-from-the-environment).
+- Built-ins retain their protocol, sign-in, and [model list](#model-list), ignoring {builtin_ignored}. Opencode accepts `enable_free_models`. Only {builtin_model} apply in `model_defaults` and `models`. See [Built-in limits](#model-limits-on-a-built-in-provider).
 
-A built-in slug keeps its compiled protocol and auth setup, and its models from the [model list](#model-list), so it ignores {builtin_ignored}. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only {builtin_model}, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
-
-A `[SLUG.purposes]` table takes these keys:
+`[SLUG.purposes]` accepts these keys:
 
 {purpose_fields}
 ### Model fields
@@ -346,7 +402,7 @@ Each `[[SLUG.models]]` entry declares one model:
 {model_fields}
 ### Model defaults
 
-A `models` entry only applies to the exact `id` it names. When a provider's ids change often, or `discover_models` finds models you never declared, put the shared settings in `model_defaults` instead:
+`model_defaults` supplies every model, including models found by `discover_models`, with shared `models` fields except `id`.
 
 ```toml
 [my-proxy.model_defaults]
@@ -359,19 +415,18 @@ id = "smart-v1"
 max_output_tokens = 64000
 ```
 
-It takes the same fields as a `models` entry apart from `id`, and applies to every model of the provider including discovered ones. A matching `models` entry wins field by field, so `smart-v1` above keeps the 229376-token window and raises only its output cap. Anything a model neither declares nor inherits falls back to discovery, then to the protocol default.
+An exact `models` match overrides individual defaults. Here `smart-v1` keeps the 229376-token window and raises only the output limit. Missing values come from discovery, then protocol defaults. Caudra ignores unmatched IDs and logs each once.
 
-On an `openai` or `openai-responses` provider, a model gets a thinking level only from its declared `reasoning_options`. A model that declares no levels takes no thinking setting: Caudra sends no `reasoning_effort`, and the footer and task results show no level for it, because the endpoint would reject one it does not know. Declare the levels to offer them. On `anthropic` and `google`, `reasoning_options = []` declares that the endpoint takes no reasoning controls. Leaving it unset there lets a thinking level chosen for another model reach an endpoint that may reject it.
+- `openai` and `openai-responses` accept only declared `reasoning_options`. Without levels, Caudra omits `reasoning_effort` and shows no level in the footer or task results.
+- For `anthropic` and `google`, `reasoning_options = []` disables reasoning controls. Omitting it can pass another model's level to an endpoint that rejects it.
 
-A `models` entry whose `id` matches no live model is logged once: every setting on it is ignored, which otherwise looks like Caudra disregarding the config.
-
-Custom slugs must not reuse a built-in provider name. A bad TOML parse exits with code 2 at startup so a typo cannot silently empty the registry. A bad edit while Caudra runs keeps the last valid file and shows the error, see [Hot reload](/docs/configuration/#hot-reload).
-
-You can also create a custom provider by running `caudra auth login` and choosing the custom option. That writes a starter entry to this file.
+`caudra auth login` can create a custom entry. Choose a slug distinct from built-ins. Invalid TOML exits with code `2` at startup. [Hot reload](/docs/configuration/#hot-reload) reports errors and keeps the last valid file.
 
 ### Model limits on a built-in provider
 
-A built-in provider reads two model keys from this file: `context_window` and `max_output_tokens`. Set them in a `[[SLUG.models]]` entry for one model, or in `[SLUG.model_defaults]` for every model of the provider:
+Built-in providers accept only `context_window` and `max_output_tokens` as model overrides.
+
+Use `[[SLUG.models]]` for one model or `[SLUG.model_defaults]` for all:
 
 ```toml
 [[anthropic.models]]
@@ -379,13 +434,23 @@ id = "claude-sonnet-4-6"
 context_window = 200000
 ```
 
-A `models` entry wins over `model_defaults`, and both win over the limits the provider lists, the model's curated entry in the [model list](#model-list), and the model list's catalog, in that order. A declared window is the total the prompt and the reply share, as on a custom provider, so compaction leaves room in it for the reply. The OpenAI Coding Plan still caps a declared window at the plan's own. On `aperture`, a declared window also wins over [Aperture overrides](#aperture-overrides).
+Limits apply in descending priority:
 
-An entry adds no model, and its `id` has to match the id in the model spec exactly. Every other model key on a built-in slug, such as `supports_vision` or a price, is ignored with a warning. Caudra reads an edit the next time it resolves the model, such as in a new session or after you pick the model again, see [Hot reload](/docs/configuration/#hot-reload).
+1. Exact `models` entry
+2. `model_defaults`
+3. Provider limits
+4. Curated [model list](#model-list) entry
+5. Imported catalog
+
+- A declared window includes the reply, so compaction reserves space for it. The OpenAI Coding Plan still caps it. Declared windows override [Aperture settings](#aperture-overrides).
+- Entries require an exact `id` and add no models. Other keys, including `supports_vision` and prices, produce warnings and have no effect.
+- [Edits](/docs/configuration/#hot-reload) apply on the next model selection or new session.
 
 ### Aperture overrides
 
-Aperture proxies upstream providers, exposing each model as `aperture/<upstream>/<model>`. Overrides keyed by upstream provider id live under `[aperture.overrides]`:
+Aperture exposes upstream models as `aperture/<upstream>/<model>`.
+
+`[aperture.overrides]` groups settings by upstream provider ID:
 
 ```toml
 [aperture.overrides.llmserver]
@@ -398,14 +463,16 @@ context_window = 262144
 supports_vision = true
 ```
 
-Provider-level fields apply to every model from that upstream. Per-model entries under `models` win field by field, and take the same keys apart from `models`. Model ids containing dots must be quoted (`"qwen3.6"`) since TOML treats a bare dotted key as a nested table.
+Upstream settings apply to all its models. Entries under `models` accept the same keys except `models` and override individual fields. Quote dotted IDs such as `"qwen3.6"` to avoid nested TOML tables.
 
 {override_fields}
-Caudra sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI), and Aperture appends that path to the upstream's base url. If an upstream base url already carries its own path, set `path_prefix = ""` for it to avoid a doubled path. Z.AI defaults to no prefix since its API path has no `/v1` segment. Point the upstream base url at the full API root, such as `https://api.z.ai/api/paas/v4`.
+Aperture appends `/v1` to the upstream base URL, except for Gemini (`/v1beta`), Anthropic (no prefix), and Z.AI (no prefix). Set `path_prefix = ""` if the URL already includes the path. For Z.AI, use the full API root, such as `https://api.z.ai/api/paas/v4`.
 
 ### Accounts
 
-`[[SLUG.accounts]]` entries list a provider's [accounts](/docs/accounts/) in priority order, and `[SLUG.switching]` sets how Auto moves conversations between them. A table that holds only these two changes nothing else about a built-in provider:
+`[[SLUG.accounts]]` orders a provider's [accounts](/docs/accounts/) by priority and `[SLUG.switching]` controls Auto switching.
+
+These tables leave other built-in settings unchanged:
 
 ```toml
 [anthropic.switching]
@@ -428,7 +495,7 @@ Each `[[SLUG.accounts]]` entry takes these keys:
 {provider_account_fields}
 See [How Auto switches](/docs/accounts/#how-auto-switches) for what the thresholds do.
 
-A top-level `[switching]` table lets Auto move a conversation to another provider's subscription once its own provider's subscriptions run low. It is off until the table lists at least two providers:
+Top-level `[switching]` lets Auto switch subscriptions across providers when the current provider runs low. It requires at least two listed providers:
 
 ```toml
 [switching]
@@ -440,38 +507,49 @@ See [Across providers](/docs/accounts/#across-providers) for which model the con
 
 ### Editing in the web UI
 
-With the [web server](/docs/serve/), a machine's **Providers** tab edits this file, on the server's own machine and on each node the server [manages](/docs/serve/nodes/#manage-a-node). Its editor has a **Form** tab built from the fields above and an **Edit as TOML** tab that shows the provider's tables as written. [Node providers](/docs/serve/node-settings/#node-providers) describes the tab and its routes.
+The [web server](/docs/serve/) edits `providers.toml` through `Providers` on its machine and each [managed node](/docs/serve/nodes/#manage-a-node).
 
-- A save keeps the file's comments and layout, and puts the provider's tables where they stood.
-- A built-in provider's form shows only the keys a built-in reads. The machine refuses a save that sets a key the built-in ignores, and keeps one the table already sets unless the save changes its value.
-- `api_key` goes one way. The form takes a key as plain text or a reference and keeps the saved key while its field stays empty. **Send no key** writes `api_key = ""`. The text shows a written key as `api_key = "<hidden>"`, which keeps it. Only a key that is one whole `{{env:}}` or `{{file:}}` reference shows as written.
-- The machine refuses a save that moves `base_url` to another origin while the written key stays. A saved credential, an account's `api_key`, or a key read from a variable, `<SLUG>_API_KEY` included, goes to the new origin only once you allow it. A built-in counts its own variable unless `api_key = ""`.
-- On a hub, the machine refuses a save that would stop the hub lending a provider to the nodes that hold it.
-- `accounts` and `switching` stay as written. Change them with [`/providers`](/docs/accounts/) or the provider's card on a machine's **Providers** tab.
-- A custom provider the managing hub lends shows read-only. The node holds it in memory and never writes it to this file.
+- [`Form` and `Edit as TOML`](/docs/serve/node-settings/#node-providers) show supported fields and the original tables respectively. Saves preserve comments, layout, and table positions.
+- Built-in forms omit ignored keys. Saves reject new or changed ignored keys but preserve existing ones.
+- `Form` accepts plain keys and references. A blank field preserves the key. `Send no key` writes `api_key = ""`.
+- In TOML, `api_key = "<hidden>"` preserves a hidden key. Only whole `{{env:}}` or `{{file:}}` references appear unchanged.
+- Changing the `base_url` origin requires replacing a written key. Saved keys, account keys, and environment keys require approval before use at the new origin. Built-ins include their variable unless `api_key = ""`.
+- A hub rejects changes that would end existing loans. Borrowed custom providers are read-only and stay outside the node's file.
+- Edit `accounts` and `switching` separately with [`/providers`](/docs/accounts/) or the provider card in `Providers`.
 
 ### Renaming a provider
 
-**Rename** beside a custom provider on a machine's **Providers** tab gives the provider a new slug. Its model IDs change from `old-slug/model` to `new-slug/model`. The machine moves everything that names the old slug:
+`Rename` on a machine's `Providers` tab changes a custom provider's model IDs from `old-slug/model` to `new-slug/model`.
+
+The rename moves these settings and records:
 
 - its tables in this file, in place with their comments, and its entry in the top-level `[switching]` order
 - its saved accounts and their usage history
 - the models chosen, recent, and marked as favorites, thinking levels, and pstack roles
 - `[provider] default_model` and the keys of `[agent.steering.models]` in the global `caudra.toml`
 
-The old model IDs keep working, so a session or a project's `.caudra/` file that names one still finds the model, and a running session moves to the new slug at its next turn. A rename never rewrites a project's files or an `allowed_models` or `excluded_models` pattern, and lists each pattern that matches the old slug and not the new one so you can edit it. When `[agent.steering.models]` already has a key for the same model under the new slug, the old key stays as it is, and the rename lists it so you can merge the two.
+Old model IDs keep working. Running sessions switch on the next turn. Caudra refuses built-ins, providers defined or supplied with accounts by a managing hub, and slugs already used by providers, saved accounts, or history. Retry an interrupted rename or restart to finish it.
 
-A custom provider with no `api_key` reads its key from `<SLUG>_API_KEY`. When that variable holds the key, the rename writes a reference to that variable as the provider's `api_key`, such as `api_key = "{{env:OLD_SLUG_API_KEY}}"`, so the key keeps working. When it is empty, the provider reads the new slug's variable from then on, and the rename says so. A set `<SLUG>_BASE_URL` does not carry over, so the rename names it and the new slug's variable to set instead.
-
-A hub can rename a custom provider it lends to nodes, and lends it to the same nodes under the new slug. Each node moves what it stores of the provider, as the list above describes, and writes none of the hub's definition to this file. The node keeps its leases, and its running sessions move to the new slug at their next turn. A node that was offline during the rename moves its state the next time it connects to the hub. A node moves one rename at a time, in the order the hub made them, and finishes a move that stopped partway the next time it starts. When the hub removes a provider and gives its slug to another, the node drops its pin of the hub's account under that slug, so the pin never picks an account of the other provider. A node that defines a provider of its own under the old or the new slug, or saves an account of the same name under both, moves nothing, drops that pin, and logs why. So does a node whose move still fails after 8 tries over about 10 minutes.
-
-The machine refuses a built-in provider and a provider the managing hub defines or lends accounts for. It also refuses a new slug that another provider, a saved account, or history already uses. A rename that stops partway finishes when you send it again or when Caudra next starts.
+- Project files and `allowed_models` or `excluded_models` patterns stay unchanged. Caudra lists patterns that match only the old slug and conflicting steering keys left for you to merge.
+- Without `api_key`, a populated old variable becomes `api_key = "{{env:OLD_SLUG_API_KEY}}"`. Otherwise Caudra reports the switch to the new variable. For `<SLUG>_BASE_URL`, the notice names both variables so you can move the value.
+- Hub loans and leases follow the new slug. Nodes move local settings without writing the borrowed definition. Offline nodes catch up on reconnect. Nodes apply renames in order and resume interrupted moves at startup.
+- Reusing a removed slug clears the node's pinned hub account. A node stops the move, clears the pin, and logs why when it defines its own provider under either slug, saves an account of the same name under both, or keeps failing to finish.
 
 ### Decision endpoints
 
-The optional typed decision engine behind [Auto mode](/docs/permissions/auto-mode/) and the [`decide()` and `rerank()` helpers](/docs/code/#decisions-and-reranking) sends its requests to a decision endpoint. Each endpoint is a `[decisions.<name>]` table in this file. One endpoint is active at a time, and with none active the engine is off. The settings every endpoint shares, such as deadlines, features, and thresholds, stay in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
+One active `[decisions.<name>]` endpoint handles [Auto mode](/docs/permissions/auto-mode/) and [`decide()` and `rerank()`](/docs/code/#decisions-and-reranking).
 
-The quickest way to add one is `caudra auth login --decision`, or the **Decision models** section of `/login`. Both offer five presets, **TypeSafe Jev** (`typesafe`), **OpenAI Luna** (`openai`), **Google Gemini Decision** (`google`), **GitHub Copilot Luna Decisions** (`copilot`), and **GitHub Copilot Enterprise** (`copilot-enterprise`), and a custom endpoint, which asks for a name, the protocol, the base URL, the model, and a key. Login writes the table, saves the key, and makes a new endpoint active. Logging in again to an existing endpoint replaces its key and keeps whichever endpoint is active. The presets write these tables, and each reads the variable its comment names when it has no other key:
+Without a selection, decisions are off. Shared deadlines, features, and thresholds belong in [`[decisions]`](/docs/configuration/#decisions) in `caudra.toml`.
+
+`caudra auth login --decision` and `Decision models` in `/login` offer five presets:
+
+- `TypeSafe Jev` (`typesafe`)
+- `OpenAI Luna` (`openai`)
+- `Google Gemini Decision` (`google`)
+- `GitHub Copilot Luna Decisions` (`copilot`)
+- `GitHub Copilot Enterprise` (`copilot-enterprise`)
+
+Custom endpoints ask for a name, protocol, base URL, model, and key. Login writes the table, saves the key, and activates a new endpoint. Signing in again replaces the key without switching endpoints. Each preset falls back to the variable in its comment.
 
 ```toml
 [decisions.typesafe]   # TYPESAFE_API_KEY
@@ -496,11 +574,25 @@ model = "gpt-6-luna-decisions"
 ```
 
 {decision_fields}
-`protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. `protocol = "google"` also appends `/decisions`, to a versioned base URL such as `https://generativelanguage.googleapis.com/v1beta` for the Gemini Decisions API, and sends the key in the `x-goog-api-key` header. Leave the appended path out of `base_url`, because a full endpoint is rejected.
+Set `base_url` without the appended API path. Full endpoints fail validation.
 
-`protocol = "copilot"` sends your Copilot sign-in instead of a key, so it takes no `api_key`, and login asks for no key. Sign in first with `caudra auth login copilot`, or `caudra auth login copilot-enterprise` for a GitHub Enterprise account. The model picks the API. A `microsoft-decision-*` model, such as `microsoft-decision-1`, goes to `/v1/systemone` and takes text only. Every other model, such as the default `gpt-6-luna-decisions`, goes to `/v1/decisions`. Caudra does not check which models your Copilot plan serves, so a model it lacks fails with Copilot's own error. The base URL must be the HTTPS root of a `githubcopilot.com` host, such as `https://api.githubcopilot.com`, or `https://copilot-api.<host>` for a Copilot Enterprise account at `<host>`. Caudra sends your GitHub token to no other host. A `githubcopilot.com` host uses the `copilot` sign-in, including `GH_COPILOT_TOKEN` or `COPILOT_GITHUB_TOKEN`. A `copilot-api.<host>` address uses the `copilot-enterprise` sign-in, which must be for that same host. The `copilot-enterprise` preset reads the address from that sign-in, so it needs one when you add it. Caudra reads the sign-in when it builds the decision engine, at startup or when you switch endpoints, and when you test the endpoint. A running Caudra keeps the token it read until it builds the engine again, so restart it after you sign in again. A hub never lends a Copilot endpoint to its nodes, because the endpoint sends the hub's own Copilot account. Copilot decision calls have no price, so usage shows no cost for them.
+| `protocol` | Base URL | Appended path |
+| --- | --- | --- |
+| `typesafe` | Root or prefix such as `http://127.0.0.1:8080/typesafe` | `/v1/systemone`, preserving the prefix |
+| `openai` | Versioned root such as `https://api.openai.com/v1` | `/decisions` |
+| `google` | Versioned root such as `https://generativelanguage.googleapis.com/v1beta` | `/decisions` with `x-goog-api-key` |
+| `copilot` | `https://api.githubcopilot.com` or `https://copilot-api.<host>` | `/v1/systemone` for text-only `microsoft-decision-*` models such as `microsoft-decision-1`. `/v1/decisions` otherwise, including the default `gpt-6-luna-decisions`. |
 
-Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server serves. `decision-1` is not a Luna alias:
+Copilot uses your sign-in and neither accepts nor prompts for `api_key`.
+
+- Sign in with `caudra auth login copilot` for HTTPS roots under `githubcopilot.com`. `GH_COPILOT_TOKEN` and `COPILOT_GITHUB_TOKEN` also work.
+- For `copilot-api.<host>`, first run `caudra auth login copilot-enterprise` for that host. The Enterprise preset needs that sign-in to obtain its address. No other host receives your GitHub token.
+- Startup, endpoint switches, and tests read your sign-in. Restart after signing in again to replace the running engine's token.
+- Copilot reports unavailable plan models when you call them. Caudra skips plan checks, lists no cost for unpriced Copilot decisions, and never lends a hub's Copilot endpoint to nodes.
+
+Configuring an endpoint authorizes sending decision context there. HTTPS and HTTP on numeric loopback (`127.0.0.1` or `[::1]`) need no extra setting. Elsewhere, including `localhost`, private addresses, and CGNAT, HTTP requires `allow_http = true`. This sends context and keys without TLS, so use a trusted encrypted tunnel or equivalent protection.
+
+For local or tunneled ninfer, use `openai` and the served model name. `decision-1` is distinct from Luna:
 
 ```toml
 [decisions.local]
@@ -515,27 +607,50 @@ model = "decision-1"
 allow_http = true
 ```
 
-Requests to an endpoint that is not a numeric loopback address go through the [network proxy](/docs/cli/#network-proxies). Requests do not follow redirects.
+Only numeric loopback bypasses the [network proxy](/docs/cli/#network-proxies) by address. Requests never follow redirects.
 
-A key saved by login, in `auth/decisions/<name>.json` under the state directory, wins. Otherwise Caudra uses the table's `api_key`, or, when the table has none, the preset's variable for an endpoint at a preset's address. It reads variables from its own environment or the global `.env`, never a project `.env` file. A custom endpoint reads no variable until its `api_key` names one, and an endpoint with no key sends none, which suits a local server. `api_key = ""` turns off the preset's variable, and a saved key still comes first. To take the base URL from the environment, write `base_url = "{{env:TYPESAFE_BASE_URL}}"`. The `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` variables do not change a decision endpoint on their own.
+Caudra checks keys in this order:
 
-Switch the active endpoint with the **Decisions** row of `/model`, `/decisions model`, `/decisions next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active, and `caudra decisions test [name]` asks the active or named endpoint one fixed question and reports the latency. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active. `caudra decisions rename <from> <to>` renames an endpoint's table, its saved key, and the spend [`/usage`](/docs/token-economy/#lifetime-spend) recorded under its name, and an active endpoint stays active under the new name. A rename that stops partway finishes the next time Caudra reads the endpoints. On a hub, the nodes it lends the endpoint to keep it under the new name, as [Hub models](/docs/serve/hub/#hub-models) describes. The web UI's [**Models** tab](/docs/serve/node-settings/#node-models) adds, tests, switches, renames, and removes decision endpoints on any machine the server manages.
+1. The login key under `auth/decisions/<name>.json` in the state directory.
+2. The table's `api_key`. An empty string disables the preset variable.
+3. The preset variable for a matching address. Custom endpoints read only explicitly referenced variables.
+
+Variables come from the process or global `.env`, never a project `.env`. Without a key, local servers receive none. `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` require explicit references such as `base_url = "{{env:TYPESAFE_BASE_URL}}"`.
+
+| Command | Result |
+| --- | --- |
+| `caudra decisions use <name\|off>` | Saves the selection globally. The terminal [model controls](#model-jobs) switch every open session in that process immediately. |
+| `caudra decisions list` | Lists endpoints, key sources, and the active selection. |
+| `caudra decisions test [name]` | Sends one fixed question to the named or active endpoint and reports latency. |
+| `caudra auth logout --decision <name>` | Removes the table and saved key. Removing the active table disables decisions. A missing active table logs a warning naming it. |
+| `caudra decisions rename <from> <to>` | Moves the table, key, and [`/usage`](/docs/token-economy/#lifetime-spend) spend. Active status and [hub loans](/docs/serve/hub/#hub-models) follow the name. An interrupted rename finishes on the next read. |
+
+Other processes and headless runs read the selection at startup. Reselect or restart to reload an edited endpoint. The web UI's [`Models` tab](/docs/serve/node-settings/#node-models) adds, tests, switches, renames, and removes endpoints on managed machines.
 
 #### Decision prices
 
-Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `decision` purpose, priced from the table below by the model id the endpoint answered with, then by the configured `model`. Prices are per 1M tokens, and a prompt past a threshold bills in full at that row's long rates. Answers Caudra reuses from its own cache cost nothing. A model outside the table, such as a local `decision-1`, adds its tokens without a cost, and Caudra counts it as an unpriced turn. Usage views list the endpoint beneath the provider its spend counts under, which `usage_provider` sets.
+[`/usage`](/docs/token-economy/#lifetime-spend) counts calls that reach a decision endpoint under `decision`, grouped by `usage_provider` and endpoint.
+
+- Prices per 1M tokens use the returned model ID, then the configured `model`. Above a threshold, long rates apply to the entire prompt.
+- Cached answers cost nothing. Unlisted models such as local `decision-1` add tokens and an unpriced turn.
 
 {decision_prices}
 ### Image endpoints
 
-`image_generate`, which the model calls as `image.generate()` in [`code`](/docs/code/#image-generation), draws with one image model at a time. Image models are separate from chat models and jobs, and each is named `<backend>/<model>`, such as `bfl/flux-2-pro`. Caudra knows these backends without configuration:
+The agent calls `image_generate` as [`image.generate()` in `code`](/docs/code/#image-generation) with one image model at a time.
+
+Image models have separate IDs from chat models and jobs, such as `bfl/flux-2-pro`. These backends need no configuration:
 
 {image_backends}
-A backend that signs in with a chat provider's API key also takes a key of its own. `caudra auth login --image <backend>` saves one in `auth/images/<backend>.json` under the state directory, and that key wins over the provider's key. `caudra auth logout --image <backend>` deletes it. `caudra auth status` lists every image backend and whether it can sign in.
+`caudra auth status` lists image backends and sign-in availability. `caudra auth login --image <backend>` saves a key under `auth/images/<backend>.json` in the state directory. It overrides a shared chat provider key until `caudra auth logout --image <backend>` deletes it.
 
-The model comes from the Images page of `/model` (`/model images`), else from [`[images] model`](/docs/configuration/#images) in the global `caudra.toml`, else from the default model of the first backend in the table above that can sign in. The page lists every model of every backend with its price, signed-in backends first, and **Default** clears the pick. The pick is saved globally, and the next image call in every session uses it.
+Caudra selects the first available setting:
 
-An image endpoint of your own is an `[images.<name>]` table in this file. Its models show on the Images page as `<name>/<model>`:
+1. `Images` in `/model` or `/model images`. The list shows prices and puts signed-in backends first. `Default` clears your global selection. Changes apply to the next image call in every session.
+2. [`[images] model`](/docs/configuration/#images) in the global `caudra.toml`.
+3. The first backend in table order that can sign in, using its default model.
+
+Custom `[images.<name>]` entries appear as `<name>/<model>`:
 
 ```toml
 [images.together]
@@ -551,20 +666,35 @@ models = ["sd-turbo"]
 ```
 
 {image_fields}
-A key saved with `caudra auth login --image <name>` wins over `api_key`. An image endpoint reads no variable by default, so one with no `api_key` and no saved key sends no key, which suits a local server. Requests go through the [network proxy](/docs/cli/#network-proxies).
+For custom endpoints, `caudra auth login --image <name>` overrides `api_key`. No variable applies by default. Local servers receive no key if neither source provides one. Requests follow [proxy settings](/docs/cli/#network-proxies).
 
 #### Image prices
 
-The image card shows what each call cost: `$0.04` when the backend reported its charge, `≈$0.04` when Caudra priced it from the table below, `plan` when a subscription paid, and nothing for a model outside the table. Each call counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose, and toward the session's spend and run budgets. A call that the backend accepted counts, priced from the table, even when you cancel it before the image arrives. Prices are in US dollars and come from the signed model list, so they can change without a new Caudra release. A per-megapixel price charges the first megapixel of each image at one rate and each further megapixel, rounded up, at another.
+The image card shows the cost of each call in US dollars when a price is available.
+
+| Display | Source |
+| --- | --- |
+| `$0.04` | Backend charge |
+| `≈$0.04` | Estimate from the signed model list |
+| `plan` | Subscription |
+| Blank | Unlisted model |
+
+Accepted calls count toward session spend, run budgets, and [`/usage`](/docs/token-economy/#lifetime-spend) under `image`. Cancelling before delivery still costs the listed price. Prices can change between releases. Megapixel pricing charges the first megapixel of each image separately and rounds each additional megapixel up.
 
 {image_prices}
 ### Embedding endpoints
 
-An embedding endpoint turns text into vectors. Each endpoint is an `[embeddings.<name>]` table in this file, and one is active at a time. Nothing in Caudra calls the active endpoint yet: only the tests below send to it.
+An embedding endpoint converts text to vectors, and only explicit tests send requests.
 
-These tables came with version 2 of this file, which reserves the name `embeddings`. A file you write by hand with `[embeddings.*]` tables needs `version = 2` at the top, or Caudra reads it as version 1. A version 1 file with a custom provider named `embeddings` does not upgrade, and Caudra stops with an error until you rename that provider and the model specs that name it. Its saved keys stay under the old name, so log in to the renamed provider again.
+`providers.toml` supports one active `[embeddings.<name>]` at a time. Version 2 reserved `embeddings`. Include `version = 2` or newer when writing these tables. Without `version`, Caudra assumes version 1.
 
-The quickest way to add one is `caudra auth login --embedding`, or the **Embedding models** section of `/login`. Both offer six presets and a custom endpoint, which asks for a name, the base URL, the model, and a key. The command line also asks for an optional vector width. Login writes the table and saves the key. A new endpoint becomes active when no other one is. The presets write these tables, and each reads the variable its comment names when it has no other key:
+If a version 1 provider uses that name, startup stops. Rename the provider and its model references, then sign in again because saved keys retain the old name.
+
+`caudra auth login --embedding` and `Embedding models` in `/login` offer six presets and a custom option.
+
+- Custom endpoints need a name, base URL, model, and key. The CLI also accepts an optional vector width.
+- Login writes the table, saves the key, and activates the new endpoint if none is active.
+- Each preset falls back to the variable in its comment.
 
 ```toml
 [embeddings.openai]   # OPENAI_API_KEY
@@ -599,11 +729,22 @@ model = "embeddinggemma"
 ```
 
 {embedding_fields}
-`protocol = "openai"` appends `/embeddings` to a versioned base URL and sends the model, the text, and `dimensions` when you set it. Leave the appended path out of `base_url`, because a full endpoint is rejected. Set `dimensions` only for a model that can return a shorter vector, such as OpenAI's `text-embedding-3` models. Voyage AI reads its width from a field of its own, so an endpoint at its address refuses `dimensions` and gets the model's own width. Any server that speaks the OpenAI embeddings API works, such as Ollama, llama.cpp, or vLLM, with the model name it serves.
+`protocol = "openai"` appends `/embeddings` to a versioned `base_url` and sends the model, text, and optional `dimensions`. A full endpoint URL fails validation.
 
-Plain HTTP, the proxy, and keys follow the rules of [decision endpoints](#decision-endpoints). Plain HTTP to a host other than numeric loopback needs `allow_http = true`. A key saved by login, in `auth/embeddings/<name>.json` under the state directory, wins over the table's `api_key`, and both win over the preset's variable. An endpoint with no key sends none, which suits Ollama.
+- Use the model ID your OpenAI-compatible server serves, including Ollama, llama.cpp, or vLLM.
+- Set `dimensions` only for models that support shorter vectors, such as `text-embedding-3`. Voyage AI rejects `dimensions` and uses the model's width.
+- [Decision endpoint rules](#decision-endpoints) govern proxies and HTTP. Outside numeric loopback, HTTP requires `allow_http = true`.
+- A saved key in `auth/embeddings/<name>.json` under the state directory overrides `api_key`, which overrides the preset variable. Without a key, requests send none.
 
-Switch the active endpoint with the **Embeddings** row of `/model` or `caudra embeddings use <name|off>`. `caudra embeddings list` shows every endpoint with its model, vector width, host, and key source, and marks the active one. `caudra embeddings test [name]` embeds one word with the active or named endpoint and reports the vector width and latency. `caudra auth status` lists the endpoints too. `caudra auth logout --embedding <name>` deletes the saved key and the table, and leaves no endpoint active when that one was. `caudra embeddings rename <from> <to>` renames an endpoint as `caudra decisions rename` does. The web UI's [**Models** tab](/docs/serve/node-settings/#node-models) does the same for embedding endpoints.
+The web UI's [`Models` tab](/docs/serve/node-settings/#node-models) offers the same endpoint controls.
+
+| Command | Result |
+| --- | --- |
+| `caudra embeddings use <name\|off>` | Switches endpoints like `Embeddings` in `/model`. |
+| `caudra embeddings list` | Shows model, width, host, key source, and active status. `caudra auth status` also lists endpoints. |
+| `caudra embeddings test [name]` | Embeds one word on the named or active endpoint and reports width and latency. |
+| `caudra auth logout --embedding <name>` | Removes the saved key and table. If active, leaves no endpoint selected. |
+| `caudra embeddings rename <from> <to>` | Renames the endpoint like `caudra decisions rename`. |
 
 ### Plans
 
@@ -618,7 +759,9 @@ fn dynamic_providers_section() -> String {
     format!(
         r#"## Dynamic Providers
 
-To add a custom provider or proxy, drop an executable script into the config `providers/` directory (`~/.config/caudra/providers/` on Linux/macOS, `%APPDATA%\caudra\providers\` on Windows). The script must handle these subcommands:
+An executable script in `providers/` adds a custom provider or proxy.
+
+Use `~/.config/caudra/providers/` on Linux and macOS or `%APPDATA%\caudra\providers\` on Windows. The script must handle these subcommands:
 
 | Subcommand | Timeout | What it does |
 |------------|---------|--------|
@@ -629,19 +772,28 @@ To add a custom provider or proxy, drop an executable script into the config `pr
 | `logout` | interactive | Clear credentials |
 | `refresh` | 30s | Refresh auth tokens |
 
-`resolve` is called each time a new agent spawns, so scripts should read tokens from disk instead of caching them in memory, so they pick up auth changes made by other processes.
+Each new agent calls `resolve`. Read tokens from disk to pick up sign-in changes from other processes.
 
-The `base` field specifies which built-in provider to inherit the model catalog from. Valid values: {}.
+`base` selects a built-in model catalog: {}.
 
-If your provider serves models not in the base catalog, add a `models` subcommand returning:
+For additional models, implement `models` with this response:
 
 ```json
 [{{"id": "my-model-v2", "context_window": 200000, "max_output_tokens": 16384}}]
 ```
 
-Only `id` is required. Optional fields: `context_window` (128K), `max_output_tokens` (16K), `pricing` (`{{input, output, cache_write, cache_read}}`, all per 1M tokens), `supports_tool_examples` (defaults to the base provider's setting), `supports_thinking` (defaults to the base provider's setting), `requires_thinking` (default false, for APIs that reject requests with thinking off: raises thinking to minimal effort and implies `supports_thinking`), `supports_vision` (defaults to the base provider's setting, and when false, image input and the `view_image` tool are disabled). Without this subcommand, the base provider's models are used.
+Only `id` is required. Without `models`, Caudra uses the base catalog.
 
-A `llama-cpp` model can replace Caudra's token-budget mapping with its native thinking fields. Each thinking mode maps to a JSON fragment merged into the request body:
+| Optional field | Default or format |
+| --- | --- |
+| `context_window` | 128K |
+| `max_output_tokens` | 16K |
+| `pricing` | `{{input, output, cache_write, cache_read}}` per 1M tokens |
+| `supports_tool_examples`, `supports_thinking` | Inherit from the base provider |
+| `requires_thinking` | `false`. Enabling it implies `supports_thinking` and sets at least minimal effort for APIs that reject `off`. |
+| `supports_vision` | Inherits from the base provider. `false` disables image input and `view_image`. |
+
+For `llama-cpp`, `thinking_fields` can replace token budgets with native JSON request fields for each mode:
 
 ```json
 [{{
@@ -657,9 +809,9 @@ A `llama-cpp` model can replace Caudra's token-budget mapping with its native th
 }}]
 ```
 
-`off` is used when thinking is off, `adaptive` when thinking is on without a chosen level. Any other key is an effort level, one of {}. The levels you declare are the ones the model accepts: whatever you ask for snaps into them, downwards first, so Caudra sends only the levels you declared. Every part is optional.
+All modes are optional. `off` disables thinking and `adaptive` enables it without a selected level. Other keys name effort levels: {}. Caudra chooses among declared levels, trying lower ones first.
 
-Fragments are merged into the body, so nesting works too. A template toggle is a fragment too:
+Fragments can also set nested fields such as template switches:
 
 ```json
 "thinking_fields": {{
@@ -668,16 +820,19 @@ Fragments are merged into the body, so nesting works too. A template toggle is a
 }}
 ```
 
-Named modes send only these fields, no token budget. An explicit `/thinking <budget>` snaps into the levels you declared. A model that declares none gets the `adaptive` fragment plus `thinking_budget_tokens`. Any mode you left undeclared falls back to the usual `thinking_budget_tokens` mapping, so every request carries a thinking setting. Models without `thinking_fields` keep the existing llama.cpp behavior.
+- Named modes send only the configured fields. Undeclared modes use `thinking_budget_tokens`.
+- `/thinking <budget>` selects a declared level. Without levels, Caudra sends `adaptive` plus `thinking_budget_tokens`.
+- Omitting `thinking_fields` retains standard llama.cpp behavior.
 
-Dynamic provider models are namespaced as `{{slug}}/{{model_id}}` (e.g. `myproxy/claude-sonnet-4-6`).
+Dynamic model IDs use `{{slug}}/{{model_id}}`, for example `myproxy/claude-sonnet-4-6`.
 
 ### Script Name Rules
 
-- Must start with a letter or digit
-- Only letters, digits, underscores, and hyphens after that
-- Cannot reuse a built-in provider's slug
-- Must be executable"#,
+A dynamic provider needs an executable script with a unique name.
+
+- Start with a letter or digit.
+- Use only letters, digits, underscores, and hyphens after that.
+- Avoid built-in provider slugs."#,
         valid_values.join(", "),
         efforts.join(", "),
     )
@@ -689,42 +844,70 @@ fn decision_prices_table() -> String {
          |----------|--------|-------|------------|-------------|--------|--------------------------|\n",
     );
     for entry in decision_pricing::entries() {
-        let pricing = &entry.pricing;
-        let models = entry
-            .prefixes
-            .iter()
-            .map(|prefix| format!("`{prefix}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tiers = pricing
-            .tiers
-            .iter()
-            .map(|tier| {
-                format!(
-                    "past {}K tokens: {} input, {} cache read, {} cache write",
-                    tier.above / 1_000,
-                    format_rate(tier.input),
-                    format_rate(tier.cache_read),
-                    format_rate(tier.cache_write)
-                )
-            })
-            .collect::<Vec<_>>();
-        let _ = writeln!(
-            out,
-            "| `{}` | {models} | {} | {} | {} | {} | {} |",
-            entry.protocol.as_str(),
-            format_rate(pricing.input),
-            format_rate(pricing.cache_read),
-            format_rate(pricing.cache_write),
-            format_rate(pricing.output),
-            if tiers.is_empty() {
-                "same rates".into()
-            } else {
-                tiers.join(", and ")
-            },
-        );
+        out.push_str(&decision_price_row(entry));
     }
     out
+}
+
+/// A rate a price period changes reads both rates in date order.
+fn decision_price_row(entry: &DecisionModelEntry) -> String {
+    let pricing = &entry.pricing;
+    let period = entry.price_periods.first();
+    let rate = |of: fn(&ModelPricing) -> f64| {
+        let table = format_rate(of(pricing));
+        match period {
+            Some(period) if of(&period.pricing) != of(pricing) => scheduled(
+                table,
+                format_rate(of(&period.pricing)),
+                period.during.from,
+                period.during.until,
+            ),
+            _ => table,
+        }
+    };
+    let models = entry
+        .prefixes
+        .iter()
+        .map(|prefix| format!("`{prefix}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tiers = match period {
+        Some(period) if period.pricing.tiers != pricing.tiers => scheduled(
+            decision_tiers(pricing),
+            decision_tiers(&period.pricing),
+            period.during.from,
+            period.during.until,
+        ),
+        _ => decision_tiers(pricing),
+    };
+    format!(
+        "| `{}` | {models} | {} | {} | {} | {} | {tiers} |\n",
+        entry.protocol.as_str(),
+        rate(|pricing| pricing.input),
+        rate(|pricing| pricing.cache_read),
+        rate(|pricing| pricing.cache_write),
+        rate(|pricing| pricing.output),
+    )
+}
+
+fn decision_tiers(pricing: &ModelPricing) -> String {
+    if pricing.tiers.is_empty() {
+        return "same rates".into();
+    }
+    pricing
+        .tiers
+        .iter()
+        .map(|tier| {
+            format!(
+                "past {}K tokens: {} input, {} cache read, {} cache write",
+                tier.above / 1_000,
+                format_rate(tier.input),
+                format_rate(tier.cache_read),
+                format_rate(tier.cache_write)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", and ")
 }
 
 fn image_backends_table() -> String {
@@ -755,12 +938,21 @@ fn image_backends_table() -> String {
 fn image_prices_table() -> String {
     let mut out = String::from("| Model | Price | Notes |\n|-------|-------|-------|\n");
     for entry in &model_data::current().image_models {
+        let table = image_price(&entry.pricing);
+        let price = match entry.price_periods.first() {
+            Some(period) => scheduled(
+                table,
+                image_price(&period.pricing),
+                period.during.from,
+                period.during.until,
+            ),
+            None => table,
+        };
         let _ = writeln!(
             out,
-            "| `{}/{}` | {} | {} |",
+            "| `{}/{}` | {price} | {} |",
             entry.backend,
             entry.id,
-            image_price(&entry.pricing),
             entry.note.as_deref().unwrap_or_default()
         );
     }
@@ -839,8 +1031,17 @@ fn format_pricing(entry: &ModelEntry, manifest: &ProviderManifest) -> String {
     let Some(period) = manifest.price_period(entry) else {
         return table;
     };
-    let dated = rates(&period.pricing);
-    match (period.during.from, period.during.until) {
+    scheduled(
+        table,
+        rates(&period.pricing),
+        period.during.from,
+        period.during.until,
+    )
+}
+
+/// An entry's own price and the one a period sets, in date order.
+fn scheduled(table: String, dated: String, from: Option<Date>, until: Option<Date>) -> String {
+    match (from, until) {
         (Some(from), None) => format!("{table}, then {dated} from {from}"),
         (None, Some(until)) => format!("{dated} until {until}, then {table}"),
         (Some(from), Some(until)) => {
@@ -1100,7 +1301,7 @@ fn write_model_table(out: &mut String, manifest: &ProviderManifest) {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "A lane answers inside the release line you are on. {}.",
+            "`Fast` and `Best` stay within the release line you are on. {}.",
             lines.join(". ")
         );
     }
@@ -1119,27 +1320,23 @@ pub fn join_and(items: &[String]) -> String {
 fn no_catalog_note(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Ollama => {
-            "This provider speaks the OpenAI-compatible `/v1` API, so it also works with \
-             llama.cpp's server, LocalAI, or any other server that speaks the same protocol. \
-             Point `OLLAMA_HOST` to the right address, \
-             such as `http://localhost:8080` for llama.cpp."
+            "`OLLAMA_HOST` accepts any OpenAI-compatible `/v1` server, including LocalAI and llama.cpp. \
+             For example, use `http://localhost:8080` for llama.cpp."
         }
         ProviderKind::LlamaCpp => {
-            "Connects to any OpenAI-compatible `/v1` endpoint. Set `LLAMA_CPP_HOST` to your server \
-             address, such as `http://localhost:8080`, or run `caudra auth login llama-cpp`, which \
-             offers that address and saves your answer to `providers.toml`. Without either, Caudra \
-             reports that `LLAMA_CPP_HOST` is not set."
+            "`LLAMA_CPP_HOST` accepts any OpenAI-compatible `/v1` server. \
+             `caudra auth login llama-cpp` suggests `http://localhost:8080` and saves your choice in `providers.toml`. \
+             Without either setting, Caudra reports a missing `LLAMA_CPP_HOST`."
         }
         ProviderKind::Aperture => {
-            "Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailscale Aperture \
-             endpoint (e.g. `https://your-host.tailnet.ts.net`). It needs no API key, because Tailscale handles auth."
+            "`APERTURE_HOST` sets the Tailscale Aperture gateway for model discovery, such as \
+             `https://your-host.tailnet.ts.net`. Tailscale handles sign-in without an API key."
         }
         ProviderKind::OpenRouter => {
-            "OpenRouter aggregates models from many providers behind a single API key. \
-             Browse available models at [openrouter.ai/models](https://openrouter.ai/models). \
-             Use any model ID directly (e.g. `openrouter/anthropic/claude-sonnet-4`)."
+            "One OpenRouter key covers [models from multiple providers](https://openrouter.ai/models). \
+             Use the full ID, such as `openrouter/anthropic/claude-sonnet-4`."
         }
-        _ => "This provider has no hardcoded model catalog, so use any model ID it supports.",
+        _ => "Caudra accepts any model ID this provider supports.",
     }
 }
 
@@ -1166,7 +1363,7 @@ fn write_section(out: &mut String, section: &ProviderSection) {
     {
         let _ = writeln!(
             out,
-            "- **Peak pricing**: the prices below are off-peak. Each turn is billed as it happens, at {schedule}"
+            "- Prices below are off-peak. Each turn uses the rate in effect at the time: {schedule}"
         );
     }
 
@@ -1213,14 +1410,16 @@ pub fn generate() -> String {
     );
     let _ = writeln!(
         out,
-        "Caudra talks to LLM providers over their HTTP APIs. Model jobs decide \
-         which configured or discovered model serves each kind of work.\n"
+        "Caudra uses providers' HTTP APIs to run each job on a configured or discovered model.\n"
     );
     let _ = writeln!(out, "{MODEL_JOBS_NOTE}\n");
     let _ = writeln!(out, "{MODEL_LIST}\n");
     let _ = writeln!(out, "{AUTH_RELOADING}\n");
     let _ = writeln!(out, "{BASE_URL_OVERRIDES}\n");
-    let _ = writeln!(out, "## Built-in Providers\n");
+    let _ = writeln!(
+        out,
+        "## Built-in Providers\n\nBuilt-in providers work without a custom `providers.toml` entry.\n"
+    );
 
     for section in &build_sections() {
         write_section(&mut out, section);
@@ -1245,12 +1444,18 @@ mod tests {
     use caudra_config::migration;
     use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
     use caudra_providers::manifest::{Availability, ProviderManifest};
-    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing};
+    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing, PricingTier};
     use caudra_providers::pricing::{Period, PricePeriod};
     use jiff::civil::{Date, date};
     use test_case::test_case;
 
-    use super::{format_availability, format_pricing, providers_toml_section, write_model_table};
+    use caudra_config::decisions::DecisionProtocol;
+    use caudra_providers::decision_pricing::{DecisionModelEntry, EntryPricePeriod};
+
+    use super::{
+        decision_price_row, format_availability, format_pricing, providers_toml_section,
+        write_model_table,
+    };
     use crate::gen_regions::reference;
 
     const TOML_FENCE: &str = "```toml\n";
@@ -1323,6 +1528,71 @@ mod tests {
             ..MANIFEST
         };
         assert_eq!(format_pricing(&ENTRY, &manifest), expected);
+    }
+
+    #[test]
+    fn a_decision_price_period_reads_in_date_order() {
+        const JEV_ROW: &str = "| `typesafe` | `jev-1.16` | $0.021 until 2027-01-01, then $0.042 | free | free | free | same rates |\n";
+        let periods = Box::leak(Box::new([EntryPricePeriod {
+            during: Period::until(JANUARY).into(),
+            pricing: ModelPricing {
+                input: 0.021,
+                ..ModelPricing::ZERO
+            },
+            note: None,
+            source: None,
+        }]));
+        let entry = DecisionModelEntry {
+            protocol: DecisionProtocol::TypeSafe,
+            prefixes: &["jev-1.16"],
+            pricing: ModelPricing {
+                input: 0.042,
+                ..ModelPricing::ZERO
+            },
+            price_periods: periods,
+            source: "fixture",
+        };
+        assert_eq!(decision_price_row(&entry), JEV_ROW);
+    }
+
+    #[test_case(Some(0.06), "past 200K tokens: $0.084 input, free cache read, free cache write, then past 200K tokens: $0.06 input, free cache read, free cache write from 2027-01-01 |\n" ; "a_changed_long_context_rate")]
+    #[test_case(None, "past 200K tokens: $0.084 input, free cache read, free cache write, then same rates from 2027-01-01 |\n" ; "tiers_removed")]
+    fn a_decision_period_that_changes_only_tiers_shows_them_dated(
+        scheduled_tier: Option<f64>,
+        tiers: &str,
+    ) {
+        let tier = |input: f64| PricingTier {
+            above: 200_000,
+            input,
+            output: 0.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+            fast: None,
+        };
+        let base = ModelPricing {
+            input: 0.042,
+            tiers: vec![tier(0.084)].into(),
+            ..ModelPricing::ZERO
+        };
+        let periods = Box::leak(Box::new([EntryPricePeriod {
+            during: Period::from(JANUARY).into(),
+            pricing: ModelPricing {
+                tiers: scheduled_tier.map(tier).into_iter().collect(),
+                ..base.clone()
+            },
+            note: None,
+            source: None,
+        }]));
+        let entry = DecisionModelEntry {
+            protocol: DecisionProtocol::TypeSafe,
+            prefixes: &["jev-1.16"],
+            pricing: base,
+            price_periods: periods,
+            source: "fixture",
+        };
+        let row = decision_price_row(&entry);
+        assert!(row.contains("| $0.042 | free | free | free | "), "{row}");
+        assert!(row.ends_with(tiers), "{row}");
     }
 
     #[test_case(Period::until(DECEMBER), Some("retires 2026-12-01")                                   ; "a_shutdown")]

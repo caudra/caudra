@@ -3,21 +3,20 @@ title: "System Prompt Profiles"
 description: "Create named prompt profiles without copying Caudra's dynamic prompt."
 ---
 
-System prompt profiles change main and task prompts without copying Caudra's built-in prompts. They can also choose which tools are available and which schemas load on demand. Overlay profiles preserve current tool guidance, environment details, instruction files, plugin hints, and mode text.
+System prompt profiles let you change main and task prompts and choose available tools without copying Caudra's built-in prompts.
 
-Profiles are Markdown files in the user config directory:
+| Source | File | Profile name |
+| --- | --- | --- |
+| User config directory | `~/.config/caudra/system-prompts/review.md` | `review` |
+| [Hub library](/docs/skills/#hub-library) on a managed machine | `hub-managed/system-prompts/review.md` in the state directory | `hub:review` |
 
-```text
-~/.config/caudra/system-prompts/review.md
-```
-
-The filename is the profile name. Names may contain ASCII letters, digits, `-`, and `_`, with a maximum length of 64 characters. `builtin` is reserved.
-
-A machine that a hub manages also loads the profiles its [hub library](/docs/skills/#hub-library) gave it, from `hub-managed/system-prompts/` in the state directory. Each one is named `hub:` and its file name, such as `hub:review`, and sits beside your own `review`. A bare name always means your own profile.
+- Use the Markdown filename without `.md`. Names allow up to 64 ASCII letters, digits, hyphens, and underscores. Caudra reserves `builtin`.
+- Both versions can coexist. A bare name always selects your profile.
+- Use UTF-8 files of at most 64 KiB. Unknown front matter fields or directives invalidate the profile.
 
 ## Add guidance
 
-Plain Markdown creates an overlay profile:
+A plain Markdown overlay adds instructions after runtime context and before mode guidance. It keeps current tool guidance, environment details, instruction files, plugin hints, and mode text. Front matter is optional because `layout: overlay` is the default.
 
 ```markdown
 ---
@@ -31,11 +30,13 @@ Prioritize correctness bugs, regressions, and missing tests.
 Do not edit files unless the user explicitly asks.
 ```
 
-`layout: overlay` is the default, so the frontmatter is optional. Caudra inserts the profile after runtime context and before the mode section.
+Plan and Build share one system prompt. Changing mode, date, or model leaves the prompt unchanged, though changing models starts a new cache. See [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds).
 
-The system prompt is identical in plan and build mode and contains no working directory, date, or model. Caudra announces these in the conversation and repeats them only when they change. Switching mode, crossing midnight, or changing model therefore leaves the system prompt unchanged. A model switch still starts a new cache. See [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Caudra announces edits to an instruction file mid-session the same way, as a diff against the copy in the prompt. Task prompts follow the same rule. Caudra tells a subagent its environment and granted mode in the conversation.
+Caudra sends `<system-reminder>` blocks in the conversation for both main agents and subagents.
 
-Those announcements arrive wrapped in `<system-reminder>`. Caudra appends them to the conversation without editing earlier blocks. It repeats a kind of reminder only when its content changes or compaction summarized the active block. Earlier blocks of the same kind remain as history. The system prompt tells the model that only the most recent block of each kind applies and that reminders come from Caudra rather than the user.
+- Reminders supply the working directory, date, model, granted mode, and mid-session instruction changes as diffs against the prompt copy.
+- Only the latest reminder of each kind applies. Older blocks stay as history. Caudra repeats a reminder when its content changes or compaction summarizes the active block.
+- The prompt identifies Caudra as the source of reminders, separate from user requests.
 
 ## Control the layout
 
@@ -71,15 +72,23 @@ Act as a security-focused reviewer. Report findings before summaries.
 | `{{caudra.context}}` | Instruction files and plugin runtime context. In a task prompt, the instruction files alone |
 | `{{caudra.plan}}` | The system-reminder contract, and how plan and build mode work. Identical in both modes |
 
-A directive expands only when it occupies a complete line. Prefix it with `\` to keep it literal, for example `\{{caudra.tools}}`.
-
-Each component directive may appear once. `{{caudra.default}}` cannot be combined with another component directive. Custom layouts may omit components, though omitting `tools`, `context`, or `plan` can remove information the agent relies on.
-
-Profile files must be valid UTF-8 and no larger than 64 KiB. Unknown frontmatter fields and unknown directives make the profile invalid.
+- Put each directive on a line of its own. Prefix a literal with `\`, as in `\{{caudra.tools}}`.
+- Use each component at most once. Use `{{caudra.default}}` alone if you want the complete prompt.
+- You can omit components. Without `tools`, `context`, or `plan`, the agent can lose guidance it relies on.
 
 ## Choose tool availability
 
-Add a `tools` block to either layout. It covers native tools, Workcell tools, MCP tools, Lua/plugin tools, and local callbacks. Omitting it, or writing `tools: {}`, preserves the existing loading behavior.
+Either layout accepts a `tools` block for native, Workcell, MCP, Lua, and plugin tools and local callbacks. The most specific matching rule wins.
+
+```mermaid
+flowchart TD
+  A[Exact override] -->|No match| B[MCP server override]
+  B -->|No match| C[Built-in group]
+  C -->|No match| D[Profile default]
+  D -->|inherit| E[Existing preferences]
+```
+
+In this example, `file_read` overrides the `files` group and `github.delete_issue` overrides `github.*`.
 
 ```yaml
 tools:
@@ -98,23 +107,24 @@ tools:
 | `tools.groups` | Group name mapped to `eager` or `disabled` | Empty |
 | `tools.overrides` | Tool selector mapped to `eager` or `disabled` | Empty |
 
-An `eager` tool is available. Its schema is in the request, or its module answers if the model reaches it from [`code`](/docs/code/#tools-reached-from-code). A `disabled` tool is absent, and Caudra refuses calls before argument repair, permission prompts, or execution. `lazy` was removed with `tool_search`, and a profile that uses it fails to load.
+Omit `tools` or set `tools: {}` to keep existing loading preferences.
 
-MCP tools never put a schema in the request, because the model calls them through [code mode](/docs/mcp/#code-mode). For them, `disabled` refuses their calls. Restored history and MCP reconnects cannot re-enable disabled tools.
+| Value | Effect |
+| --- | --- |
+| `inherit` | Use existing preferences for tools without a matching override or group |
+| `eager` | Include the schema in the request or enable the module in [`code`](/docs/code/#tools-reached-from-code). MCP tools use [code mode](/docs/mcp/#code-mode) without request schemas |
+| `disabled` | Omit the tool and refuse calls without asking permission or running them. Modules report the reason. History restores and MCP reconnects cannot re-enable it |
 
-Resolution goes from the most specific rule to the least specific:
+Selector rules:
 
-1. Exact tool override.
-2. MCP `server.*` override.
-3. Built-in group.
-4. Profile default.
-5. Existing loading preferences when the default is `inherit`.
-
-Availability remains separate from [synchronous and background execution](/docs/sessions/background-tasks/).
-
-MCP selectors use `server.tool` names, with the server's configured name and the tool's own MCP name, not the [JavaScript names](/docs/mcp/#naming-and-namespacing) the model calls. Plugin and custom tools use their exact registered names. Unknown groups, invalid states, malformed selectors, duplicate keys, and reserved infrastructure selectors are errors. Bare custom names must resolve in the runtime registry before the profile can run. Qualified MCP selectors may precede a server connection, but an unavailable tool grants no access. Arbitrary globs, custom groups, and profile inheritance are unsupported.
+- Select MCP tools as `server.tool` or `server.*` with the configured server name and original MCP tool name, not [JavaScript names](/docs/mcp/#naming-and-namespacing). You can configure selectors before connecting. Unavailable tools stay unavailable.
+- Use exact registered names for plugins and custom tools. Bare custom names must exist before the profile runs.
+- Invalid states, malformed or reserved selectors, duplicate keys, and unknown groups cause errors. Replace `lazy`, removed with `tool_search`, with `eager` or `disabled`.
+- Arbitrary globs, custom groups, and profile inheritance are unsupported. Tool availability is separate from [background execution](/docs/sessions/background-tasks/).
 
 ### Tool groups
+
+A group sets one rule for related tools without requiring every member to exist or load together.
 
 | Group | Members |
 | --- | --- |
@@ -127,21 +137,24 @@ MCP selectors use `server.tool` names, with the server's configured name and the
 | `images` | `view_image`, `image_generate` (`image` in `code`) |
 | `messaging` | `list_sessions`, `send_message`, `publish_message`, `read_topic`, `work_assignment`, `commission` (`messaging` in `code`) |
 
-Select `memory` and `skill` individually. `code` is always available, so a profile that disables it fails to load. When a group turns off a tool reached from `code`, its module throws an error with the reason. Messaging is optional and separate from support and delegation. It requires an eligible main-session runtime, peer inbound controls, and outgoing permissions.
-
-Groups are authoring shortcuts. They do not guarantee that every member exists in a runtime or cause members to load together. A custom tool using a built-in name does not acquire that built-in's group or infrastructure privileges.
+- Select `memory` and `skill` individually. A custom tool with a built-in name gains neither group membership nor special access.
+- Messaging is optional and separate from support and delegation. It requires an eligible main session, peer inbound controls, and outgoing permissions.
 
 ### Restrictions and infrastructure
 
-A profile cannot restore tools removed by global or CLI restrictions, model compatibility, audience, or mode. A task in plan mode stays read-only. Permissions still authorize each call, and explicit denies remain effective.
+Profiles cannot override global or CLI restrictions, model compatibility, audience, mode, or explicit permission denials. Plan tasks stay read-only. Each call still needs permission.
 
-The trusted `tool_output` pager stays available for truncated results, and `code` stays available to run module calls. Task-report and structured-output tools also remain available where the host protocol requires them. These are infrastructure exceptions, identified by their trusted bindings. `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, and `task` require normal opt-in under `default: disabled`.
+| Under `default: disabled` | Tools |
+| --- | --- |
+| Always available | `tool_output` for truncated results and `code` for module calls. Disabling `code` invalidates the profile |
+| Available where required | Task reporting and structured output |
+| Require opt-in | `todo_write`, `question`, `batch`, `plan`, `memory`, `skill`, `task` |
 
-Tool availability is not a sandbox. Permitted shell commands, trusted plugins, and delegated tasks can perform broader work. Profiles do not isolate prompt history or sandbox plugin code.
+Tool selection provides no isolation for prompt history or plugin code. Allowed shell commands, trusted plugins, and delegated tasks can do more than the profile's direct tools.
 
 ### Web researcher
 
-Save this as `system-prompts/researcher.md`:
+Save this profile as `system-prompts/researcher.md` to enable web and support tools.
 
 ```markdown
 ---
@@ -161,7 +174,7 @@ Remove `support` and the override for a web-only profile with just the required 
 
 ### Main-agent scheduler
 
-Save this as `system-prompts/scheduler.md`:
+Save `system-prompts/scheduler.md` to coordinate tasks without direct file, web, or shell access.
 
 ```markdown
 ---
@@ -176,17 +189,29 @@ Delegate research and implementation to appropriate task profiles.
 Coordinate results, maintain the todo list, and keep the session plan current.
 ```
 
-The scheduler cannot call file, web, or shell tools directly. It can delegate to a task using `profile: researcher`, another coding profile, or `profile: builtin`. Each task resolves its selected profile against the inherited CLI, config, mode, and security restrictions. The parent's profile-specific tool restrictions do not become global restrictions for the task. Caudra recalculates tool compatibility for the worker's model. Omitting `profile` selects the parent's profile and keeps the scheduler's tool choices.
+| Delegation | Tool access |
+| --- | --- |
+| `task` without `profile` | Inherits the scheduler profile and its tool choices |
+| `profile: researcher`, a coding profile, or `profile: builtin` | Uses the selected profile and worker model compatibility. CLI, config, mode, and security restrictions carry over. The parent's profile-specific limits do not |
+| Nested `task` calls | Same profile rules |
+| Ordinary Lua tools | Keep the current caller's policy |
+| Custom or generic subagent APIs | Can only narrow the caller's access |
 
-This independence applies to Caudra's audited task delegation path, including nested `task` calls. Ordinary Lua tool calls retain the current actor's policy. Generic/custom subagent APIs can only narrow their caller's effective access.
+The [`plan` tool](/docs/tools/#plan) becomes available when the session first enters Plan. Secure plan storage requires a Unix client.
 
-The single [`plan` tool](/docs/tools/#plan) reads or replaces this session's plan. It has no model-supplied path, reference, or session selector. It is available once the session has a plan, which it gets the first time it enters Plan. The main agent can then read and replace the plan in Plan and Build. Saving cannot approve a plan or switch modes. Secure plan storage currently requires a Unix client.
-
-Implement and Clear-and-Implement capture validated plan content before they switch to Build or clear the session. The content is included in the model-visible Build request, so a scheduler does not need file access to receive it. If capture fails, the plan remains available and implementation does not start.
+- In Plan or Build the main agent can read or replace only this session's plan, without specifying a path, reference, or session. Saving leaves approval and mode unchanged.
+- `Implement` and `Clear-and-Implement` include the validated plan in the Build request without requiring file access. If Caudra cannot read the plan before switching modes or clearing the session, implementation stops and the plan remains available.
 
 ## Configure subagents
 
-A profile can select a model and thinking setting for subagents:
+A profile can set the subagent model and thinking level without changing the main agent. A `task` call can override either for one task.
+
+```mermaid
+flowchart TD
+  A[Task model] -->|Omitted| B[Profile model]
+  B -->|Omitted| C[Global Subagent binding]
+  C -->|Unbound| D[Parent model]
+```
 
 ```markdown
 ---
@@ -199,23 +224,34 @@ subagent_thinking: high
 Prioritize exploitable findings and concrete fixes.
 ```
 
-`subagent_model` accepts an exact qualified `provider/model` name or the same-as target `chat`, `plan`, `fast`, or `best`. A named target follows that job's current binding and default. A profile value overrides the global Subagent binding. If the profile omits it, the global binding applies. When both are unbound, the subagent inherits the model currently running its parent.
+| Profile field | Values | If omitted |
+| --- | --- | --- |
+| `subagent_model` | Exact `provider/model` or `chat`, `plan`, `fast`, `best` to follow that [model job](/docs/providers/#model-jobs) and its default | Global Subagent binding, then the parent's current model |
+| `subagent_thinking` | `off`, `adaptive`, an effort level, or a positive token budget | Parent's thinking setting |
 
-`subagent_thinking` accepts `off`, `adaptive`, an effort level, or a positive token budget. It inherits the parent's thinking setting when omitted. These fields do not change the main agent. See [Model jobs](/docs/providers/#model-jobs) for routing rules.
+The `task` tool accepts these options:
 
-A `model` or `thinking` set on the `task` call wins over these fields for that task. The main agent sets one when you ask for a model or a reasoning level. See [Models and reasoning](/docs/commands/#models-and-reasoning).
+| Option | Effect |
+| --- | --- |
+| `profile` | Defaults to the parent profile. `builtin` selects the built-in task prompt |
+| `model`, `thinking` | Override the profile for one task. The main agent sets them when you ask for a [model or reasoning level](/docs/commands/#models-and-reasoning). Either one skips the exact compatibility check and snaps the level to the model |
+| `mode` | Defaults to the caller's mode and cannot exceed it. A `build` request from Plan runs as `plan`. Every result reports the actual mode |
 
-Caudra validates each profile against the effective subagent model. An explicit thinking setting must be supported exactly. Caudra does not snap effort levels, clamp budgets, or translate between effort and budget modes for a profile. An incompatible profile remains available to the main agent, but Caudra warns and removes it from the task profile list. A task that sets its own `model` or `thinking` skips this check and snaps the level to its model.
+Rules for task profiles:
 
-The `task` tool accepts `profile`, `mode`, `model`, and `thinking`. A new task inherits the parent profile when `profile` is omitted. Set `profile` to `builtin` to use Caudra's built-in task prompt.
+- The effective subagent model must support a profile's thinking setting exactly. Caudra warns and removes incompatible profiles from the task list instead of adjusting effort, limiting budgets, or converting between them. The main agent can still use the profile.
+- [`plan` tasks](/docs/permissions/#read-only-agents) cannot write files. Shell commands must pass confined read-only checks. Changes require `build`. Tasks in either mode can read the session plan but cannot replace it.
+- Task profiles accept overlay and custom layouts. Directives use research or general task components. `{{caudra.default}}` gives the complete built-in task prompt. Custom layouts always retain the reminder rules.
+- Continuations reuse the effective profile, mode, and explicit `model` or `thinking`. Conflicting values fail. Older tasks adopt profile and mode on the first successful continuation.
 
-`mode` defaults to the caller's own mode and can never exceed it, so a task launched from build mode can build, and one launched from plan mode stays read-only. `plan` has a host-enforced read-only tool set with no file writes. Eligible shell calls must pass the host's confined read-only checks. A task that needs mutating commands requires `build`. A `build` request from a plan-mode caller runs as `plan` instead. Every result reports the mode the task ran as. A task in either mode can read the session plan but cannot replace it. See [Read-only agents](/docs/permissions/#read-only-agents).
+For older configurations, replace the removed options:
 
-Task profiles support overlay and custom layouts. For a custom task prompt, directives resolve to the matching research or general task component. `{{caudra.default}}` expands to the complete built-in task prompt. Caudra appends the system-reminder contract after the rendered profile, so custom layouts cannot remove it.
-
-The effective profile and mode, and any `model` or `thinking` the call set, are stored with task history. A continuation uses the stored values when they are omitted and rejects conflicting values. Legacy task histories bind profile and mode on their first successful continuation.
-
-The task API no longer accepts `subagent_type` or `model_tier`. Replace `subagent_type = "research"` with `mode = "plan"` and `subagent_type = "general"` with `mode = "build"`. Put a standing model choice in profile frontmatter and remove `plugins.task.allow_model` from your `caudra.toml` or `init.lua`.
+| Old option | Change |
+| --- | --- |
+| `subagent_type = "research"` | `mode = "plan"` |
+| `subagent_type = "general"` | `mode = "build"` |
+| `model_tier` | Set standing model choices in profile front matter |
+| `plugins.task.allow_model` | Remove from `caudra.toml` or `init.lua` |
 
 ### Built-in task profiles
 
@@ -226,18 +262,23 @@ With the [pstack skill](/docs/skills/#pstack) enabled, two more profiles appear 
 | `pstack-poteto-agent` | Writes code or runs a helper step that a poteto-mode run delegates. It loads `pstack/poteto-mode` before any work |
 | `pstack-comment-sicko` | Deletes comments in a diff or a set of files, apart from a short list of exceptions such as license headers and API docs, and marks code that needs a rename or refactor instead. It never writes application code |
 
-These profiles use pstack's own agent files, translated for Caudra. A file of the same name in `system-prompts/` replaces one, even if the file fails to load. Setting `pstack = false` removes them, and a task that names one fails with a missing-profile error.
+A same-named file in `system-prompts/` replaces a built-in profile even if the file fails to load. Setting `pstack = false` removes these profiles. Tasks naming them fail with a missing-profile error.
 
 ## Select a profile
 
-Set the default in `caudra.toml`:
+Caudra uses an explicit CLI profile before the session's saved choice or the configured default.
+
+| Scope | Selection |
+| --- | --- |
+| Config | Set `[agent]` in `caudra.toml` as below. Use `builtin` to clear an inherited default |
+| Session | Press `p` in [`/system-prompt`](#inspect-the-system-prompt) to pick a profile. Switching saves the name with the session and rebuilds the prompt. The next request reads the entire conversation at full price |
+| Invocation | `--system-prompt-profile` overrides both and locks the picker for this invocation. The raw SDK `--system-prompt` replaces normal prompt assembly and cannot combine with this flag |
+| Hub profile | Use the full name everywhere: `system_prompt_profile = "hub:review"`, `--system-prompt-profile hub:review`, `profile: hub:review`, or `hub:review` in the picker |
 
 ```toml
 [agent]
 system_prompt_profile = "review"
 ```
-
-Use `builtin` to clear a default inherited from another config file. Select a hub profile by its full name, in each place a profile is named: `system_prompt_profile = "hub:review"`, `--system-prompt-profile hub:review`, `profile: hub:review` on a task, or `hub:review` in the picker.
 
 Override the default for one invocation:
 
@@ -249,20 +290,23 @@ caudra --system-prompt-profile researcher tools
 caudra --system-prompt-profile scheduler prompt --plan --tools
 ```
 
-`caudra tools` reports which tools are on and which are off. `caudra tools --schemas` and `caudra prompt --tools` show the request schemas. Inside a session, `/tools` provides a [mode-aware inventory](/docs/context/#inspect-the-active-window).
+Profiles affect the TUI, print, SDK, ACP, prompt inspection, `/btw`, and tasks. Compaction and goal evaluation use host prompts. If a selected profile is missing or invalid, selection fails across the TUI, print, headless runs, SDK, and ACP. Choose `builtin` explicitly to reset.
 
-Inside the TUI, run `/system-prompt` to read the prompt the current session is sending. The modal shows the session's current prompt text, matching what the provider received rather than rebuilding it. After you edit the session's profile, the modal keeps that text until the prompt is rebuilt and shows a notice that the profile changed. Run `/reload` to rebuild it now. Press `r` to switch between rendered markdown and the source, `y` to copy, and `p` to open the profile picker.
+### Inspect the system prompt
 
-Drag the pointer to select a passage. Releasing the mouse button copies it without the line numbers. Press `Ctrl+A` to select everything. When text is selected, `y` and `Ctrl+C` copy it the same way. With nothing selected, `y` copies the whole prompt source and `Ctrl+C` closes the modal.
+`/system-prompt` in the TUI shows the current prompt as sent to the provider.
 
-Line numbers count source lines in both views. Each rendered row uses its source line number, so headings and fenced code point to the corresponding text in the profile file. A line too long for the modal wraps across several rows and shows its number only on the first row.
+| Control | Action |
+| --- | --- |
+| `r` | Toggle rendered Markdown and source. Both use source line numbers for headings and fenced code. Wrapped lines show the number only on the first row |
+| `p` | Open the profile picker |
+| Drag and release | Copy a passage without line numbers |
+| `Ctrl+A` | Select everything |
+| `y`, `Ctrl+C` | Copy selected text without numbers. Without a selection, `y` copies the whole source and `Ctrl+C` closes the modal |
 
-Switching a profile from that picker stores the selected name with the session and rebuilds the system prompt, so the next request reads the whole conversation at full price. Profile content stays in the config directory. A saved edit applies from the next turn, in the TUI, `caudra serve`, `caudra node`, `caudra acp`, and headless runs alike, and the model reads the change as a reminder until its system prompt is rebuilt. A sync from the hub applies the same way. See [Edit a system prompt profile](/docs/configuration/#edit-a-system-prompt-profile). A profile deleted or broken while a session uses it stays loaded in that session as it was. A profile that fails to load shows a red `[system prompts invalid]` chip in the status bar until it loads again.
+`caudra tools` reports which tools are on and which are off. `caudra tools --schemas` and `caudra prompt --tools` show the request schemas. Inside a session, `/tools` shows a [mode-aware inventory](/docs/context/#inspect-the-active-window).
 
-A selected profile that is missing or invalid is rejected across the TUI, print/headless, SDK, and ACP. Caudra does not fall back to unrestricted built-in behavior. Select `builtin` explicitly to reset it.
+Profile content stays in the config directory. A saved [edit](/docs/configuration/#edit-a-system-prompt-profile) or a hub sync applies from the next turn in the TUI, `caudra serve`, `caudra node`, `caudra acp`, and headless runs.
 
-An explicit CLI profile takes precedence over the stored session profile and the configured default. It applies only to that invocation, so the picker cannot switch profiles until the next invocation.
-
-`--system-prompt-profile` and the raw SDK `--system-prompt` override cannot be used together. A raw SDK override continues to replace normal prompt assembly.
-
-Profiles affect the main TUI, print, SDK, ACP, prompt inspection, `/btw`, and task prompts. Compaction and goal evaluation prompts remain host-controlled.
+- Until the next rebuild, the modal keeps the sent text with a change notice and the model receives the update as a reminder. Run `/reload` to rebuild now.
+- If an active profile breaks or disappears, the session keeps the loaded version. A red `[system prompts invalid]` chip flags a load failure until the profile loads again.

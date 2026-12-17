@@ -3,26 +3,23 @@ title: "Markdown"
 description: "How replies render: tables, code, maths and Mermaid flowcharts."
 ---
 
-Caudra renders model replies as markdown: headings, emphasis, lists, tables,
-code blocks with syntax highlighting, maths, and mermaid flowcharts.
+Caudra renders Markdown replies with headings, emphasis, lists, tables, highlighted code, maths, and diagrams.
 
 ## Shell code
 
-A shell code block colours the body of a heredoc in the language of the
-program that reads it, up to the delimiter line. The lines after
-`python3 - <<'PY'` read as Python. Python, JavaScript, Ruby, Perl, PHP, Lua,
-SQL clients, and shells are recognised, with versioned names such as
-`python3.12` and paths such as `/usr/bin/node`. A here-string (`<<<`) and a
-heredoc fed to any other program, such as `cat`, keep the shell colours.
+Caudra highlights a heredoc up to its delimiter in the language of the program that reads it.
 
-Tool cards, permission prompts, `/permissions`, and the workbench editor
-colour shell commands the same way. A tool card colours the script it shows
-when open, the command on its header row, each shell row of a batch, and the
-`Command` row of a background job. Colours never change the text.
+| Shell input | Highlighting |
+| --- | --- |
+| `python3 - <<'PY'` | Python until `PY` |
+| Heredoc for Python, JavaScript, Ruby, Perl, PHP, Lua, a SQL client, or a shell | The program's language, including versioned names like `python3.12` and paths like `/usr/bin/node` |
+| Other programs such as `cat`, or any here-string (`<<<`) | Shell |
+
+Only the colours change. The same rules apply in permission prompts, `/permissions`, the workbench editor, and tool cards. Cards highlight the open script, header command, each shell row in a batch, and the `Command` row of a background job.
 
 ## Maths
 
-Models write maths as LaTeX. Caudra recognises four delimiters:
+The terminal shows LaTeX equations on one line in Unicode.
 
 | Delimiter | Kind |
 | --- | --- |
@@ -30,9 +27,6 @@ Models write maths as LaTeX. Caudra recognises four delimiters:
 | `\(x^2\)` | inline |
 | `$$ ... $$` | display |
 | `\[ ... \]` | display |
-
-Terminals cannot typeset maths, so Caudra approximates it with Unicode on a
-single line.
 
 | LaTeX | Renders as |
 | --- | --- |
@@ -44,26 +38,18 @@ single line.
 | `\binom{n}{k}` | `C(n, k)` |
 | `\begin{pmatrix} a & b \\ c & d \end{pmatrix}` | `( a b ; c d )` |
 | `a \equiv b \pmod{n}` | `a ≡ b (mod n)` |
+| `\frac{a+b}{c}` | `(a+b)/c` |
+| `\int_0^1 x^2 dx + 5` | `∫₀¹ x² dx + 5` |
+| `\lim_{x \to \infty}` | `lim_(x → ∞)` |
+| `x^\infty`, `x^{AB}` | `x^∞`, `x^(AB)` |
 
-Greek letters, blackboard bold, script letters, operators, arrows, accents,
-and super- and subscripts map to their Unicode equivalents. Font commands
-such as `\mathbf` and `\boldsymbol` pass their content through, since a
-terminal cannot restyle text inside an equation.
+The terminal has these limits:
 
-Where no Unicode equivalent exists, Caudra falls back to readable ASCII rather
-than dropping the term. A subscript of `x \to \infty` has no subscript glyphs,
-so it renders as `lim_(x → ∞)`. A single symbol needs no grouping, so
-`x^\infty` gives `x^∞`, while `x^{AB}` keeps its parentheses as `x^(AB)`.
-Unknown commands render as their bare name, so `\sin`,
-`\log`, and `\det` render correctly without a list of every function.
+- Greek, blackboard bold and script letters, operators, arrows, accents, superscripts, and subscripts use Unicode where available. Otherwise Caudra uses ASCII.
+- Parentheses keep a fraction or a group of symbols together. A single symbol needs none, and `dx` already marks the end of an integrand.
+- Font commands such as `\mathbf` and `\boldsymbol` leave the text unstyled. Unknown commands show their bare names, so `\sin`, `\log`, and `\det` read as function names.
 
-Parentheses appear only where flattening to one line would otherwise change
-the reading. A fraction gets them because `\frac{a+b}{c}` collapses to a
-linear `/`, so it renders as `(a+b)/c`. An integral does not, because `dx`
-already ends the integrand: `\int_0^1 x^2 dx + 5` renders as `∫₀¹ x² dx + 5`.
-
-Set `ui.math = "raw"` to see the LaTeX source instead of the approximation.
-This helps when your font lacks the mathematical block.
+If your font lacks maths symbols, set `ui.math` to `"raw"` to see the LaTeX source.
 
 ```toml
 [ui]
@@ -72,23 +58,15 @@ math = "raw"
 
 ### When a dollar sign is money
 
-`It costs $5 and $10 total` stays plain text. Caudra treats `$...$` as maths
-only when the content does not start with a digit, or when it contains a
-LaTeX signal such as `\`, `^`, `_`, or `{`. So `$2^n$` is maths and `$5 and $`
-is not.
+Caudra leaves prices like `It costs $5 and $10 total` as plain text.
 
-A delimiter with no closing partner stays plain text. Half-streamed equations
-therefore read as source until the closing delimiter arrives, rather than
-reflowing the text around them.
-
-Maths inside a code block is code, and a code fence inside display maths is
-maths. Whichever opens first wins.
+- `$...$` marks maths unless the content starts with a digit and lacks a LaTeX signal such as `\`, `^`, `_`, or `{`. For example, `$2^n$` is maths and `$5 and $` is text.
+- A delimiter with no closing partner stays plain text, so a streaming equation shows as source until its closing delimiter arrives.
+- A code block treats maths as code, and display maths treats a code fence as maths. Whichever opens first wins.
 
 ## Diagrams
 
-Caudra draws a ```` ```mermaid ```` block containing a flowchart or state diagram with
-box-drawing characters. Rendering runs locally without downloads or a browser, so
-diagrams appear at the same speed as the rest of the reply.
+The terminal draws Mermaid flowcharts and state diagrams with box characters as soon as the fence closes, without a browser or downloads.
 
 ````
 ```mermaid
@@ -125,13 +103,9 @@ Flowcharts start with `flowchart` or `graph`. Both keywords accept `TD`,
 | `<br/>` in a label | line break |
 | `%%`, `style`, `classDef`, `class`, `click`, `linkStyle`, front matter | accepted and skipped |
 
-A terminal cell cannot show a distinct outline for every shape, so upright shapes
-use square corners, round corners, or a doubled edge for
-subroutines. Decisions use round corners with `‹ ›` caps on their middle
-row. A diagonal glyph meets the corner of its cell while `─` runs
-through the middle, so the edges of a drawn diamond would not join.
+Upright shapes have square or round corners. Subroutines have double edges, and decisions have round corners with `‹ ›` on the middle row.
 
-Leaning shapes are drawn in full, with a side that steps one column per row:
+A slant adds one column of width and offset per text row. Edges stop short of the slant.
 
 ````markdown
 ```mermaid
@@ -147,14 +121,7 @@ flowchart LR
 └─────────────┘     └───────────┘
 ```
 
-A slant widens its node by one column per row of text, and the top and bottom lines
-are offset from each other by the same amount. Edges stop at a slant
-without joining it because no junction glyph joins a
-diagonal to a line.
-
-State diagrams start with `stateDiagram` or `stateDiagram-v2` and reuse the
-flowchart layout, so they run top to bottom unless a top-level `direction`
-says otherwise.
+Start a state diagram with `stateDiagram` or `stateDiagram-v2`. The default direction is top to bottom.
 
 ````markdown
 ```mermaid
@@ -205,24 +172,20 @@ stateDiagram-v2
 | `direction LR` | the chart's direction at the top level, skipped inside a composite |
 | `%%`, `classDef`, `class`, `:::name`, `style`, `note`, front matter | accepted and skipped |
 
-Frames do not nest. A composite inside another composite gets a frame of its
-own beside its parent's. A transition that starts or ends at a composite
-meets a box named after it, drawn inside the composite's frame. Colours from
-`classDef` are dropped, so a legend that explains them shows only its labels.
+The terminal has these limits:
 
-Anything outside these tables leaves the block as a highlighted code fence.
-Sequence diagrams, class diagrams, pie charts, nested subgraphs, and the forks
-and joins of state diagrams all fall back this way. Caudra leaves unsupported
-diagrams as source rather than drawing only part of them. It waits for the
-closing fence before calculating the layout.
+- Frames appear side by side even for nested composites. A transition to or from a composite meets a box with its name inside the frame.
+- A legend based on `classDef` colours shows only the labels.
+- Unsupported syntax leaves the whole block as highlighted source. Examples include sequence and class diagrams, pie charts, nested subgraphs, and state forks and joins.
 
-Wide diagrams clip at the edges and mark each cut with `‹` or `›`. Hover one
-and scroll sideways, or press `Shift+Left` and `Shift+Right`, to pan it in
-place. Panning never changes a diagram's height, so the transcript around it
-stays put. The keys move whichever diagram shows the most rows on screen,
-preferring the later message when two are equal.
+Wide diagrams show `‹` or `›` at each cut edge. Panning keeps the height and surrounding transcript fixed.
 
-Set `ui.mermaid = "off"` to leave every mermaid block as code.
+| Control | Diagram that pans |
+| --- | --- |
+| Hover and scroll sideways | The diagram under the pointer |
+| `Shift+Left`, `Shift+Right` | The diagram with the most visible rows. Ties go to the later message |
+
+Set `ui.mermaid` to `"off"` to keep all Mermaid blocks as code.
 
 ```toml
 [ui]
@@ -231,13 +194,14 @@ mermaid = "off"
 
 ## Task lists
 
-The [web UI](/docs/serve/web-ui/) draws a checkbox for each task
-list item. Besides `[ ]` for open and `[x]` for done, it reads two more states:
+The [web UI](/docs/serve/web-ui/) shows task checkboxes in replies, Markdown file previews, pull requests, and issues.
 
-| Marker | State | Drawn as |
+| Marker | State | Checkbox |
 | --- | --- | --- |
-| `[o]` or `[/]` | In progress | A checkbox marked with a dash |
-| `[-]` | Cancelled | An empty checkbox, with the item struck through |
+| `[ ]` | Open | Empty |
+| `[x]` | Done | Checked |
+| `[o]` or `[/]` | In progress | Dash, read-only |
+| `[-]` | Cancelled | Empty, item struck through, read-only |
 
 ```markdown
 - [x] Write the parser
@@ -245,65 +209,76 @@ list item. Besides `[ ]` for open and `[x]` for done, it reads two more states:
 - [-] Port the old fixtures
 ```
 
-This works in replies, Markdown file previews, and pull request and issue
-text. Where you can tick `[ ]` and `[x]` boxes, such as a pull request
-description, the in-progress and cancelled boxes stay read-only. The terminal
-UI shows every marker as text.
+Where editing is available, such as a pull request description, you can toggle open and done. The terminal shows all markers as text.
 
 ## Links
 
-Explicit Markdown links, HTTP(S) autolinks, and bare HTTP(S) URLs are underlined. Hover a link to show its target. Supporting terminals receive OSC 8 hyperlink metadata, and a click can use an available local desktop or WSL opener.
+The terminal underlines Markdown links, HTTP and HTTPS autolinks, and bare HTTP and HTTPS URLs.
 
-Interactive targets must use HTTP or HTTPS, include a host, and contain no control characters. Other schemes remain visible text without an interactive target.
+- Hover to see the target. Click to open it with an available local desktop or WSL opener. Compatible terminals receive OSC 8 links.
+- Only HTTP and HTTPS targets with a host and no control characters are interactive. Other schemes remain visible as text.
 
 ## Images
 
-The transcript draws pictures as thumbnails up to 16 rows tall. They appear on `view_image` and `image_generate` tool cards, for Markdown images such as `![plot](out/plot.png)`, and under a prompt you sent with attached images.
+The terminal shows thumbnails up to 16 rows tall and chooses the graphics mode for your terminal when `ui.inline_images` is `"auto"`.
 
-A tool card shows its picture by default, including inside a batch, except in the compact view. A `view_image` call is a row with its picture under it, and a click on the row folds the picture or opens it again. To keep pictures folded until you click, add `view_image` to `[ui] always_collapsed`.
+```mermaid
+flowchart TD
+  A{Inside Herdr?} -->|yes| B[Blocks]
+  A -->|no| C{Inside tmux?}
+  C -->|yes| D{Passthrough and compatible client?}
+  D -->|yes| K[Kitty graphics]
+  D -->|no| B
+  C -->|no| E{Caudra Serve web terminal?}
+  E -->|yes| F[iTerm2 inline images]
+  E -->|no| G{Terminal answers Kitty query?}
+  G -->|yes| K
+  G -->|no| B
+```
 
-Markdown images load only from local files. A relative path resolves against the session's working directory, and a `file:` URL works too. Caudra never fetches an image over the network. When a picture cannot be drawn, its alt text stays as a label.
+Thumbnails appear in these places:
 
-Click a picture to open the image viewer. Each image attached to a draft shows as an `[Image #1]` chip under the composer, and a click on a chip opens the same viewer.
+- `view_image` and `image_generate` cards start open even in batches, except in compact view. Click the `view_image` row to fold or reopen the picture. Add `view_image` to `[ui] always_collapsed` to start folded.
+- Markdown images such as `![plot](out/plot.png)` load only from local files, including `file:` URLs, and never over the network. Relative paths start at the session's working directory. If the image cannot display, its alt text stays visible.
+- Attachments appear below the sent prompt. In a draft, each attachment has a chip like `[Image #1]` below the composer.
 
-Use `+` and `-` to zoom, `0` to fit the picture, `1` for actual-size inspection, and the arrow keys to pan. The mouse wheel zooms around the pointer, and dragging pans the picture. Press `s` to switch between smooth resampling and nearest-neighbour sampling for pixel detail. These controls work on pasted images too.
+Click a picture or chip to open the viewer. The same controls work for pasted images and local image files in the workbench.
 
-`Esc` or a click outside the picture closes the viewer, including a click in the blank margins inside the modal. Hint buttons still perform their actions, and dragging beyond the picture does not close it. For an image with a file, `o` opens it in your system viewer, `w` opens it in the workbench, and `y` copies its path.
+| Control | Action |
+| --- | --- |
+| `+`, `-`, mouse wheel | Zoom in or out. The wheel zooms around the pointer |
+| `0`, `1` | Fit the picture or inspect it at actual size |
+| Arrow keys or drag | Pan. A drag that ends outside the picture does not close the viewer |
+| `s` | Switch between smooth and nearest-neighbour scaling for pixel detail |
+| `o`, `w`, `y` | For a file, open in the system viewer, open in the workbench, or copy the path, respectively |
+| `Esc` or click outside the picture | Close, including a click in a blank margin. Hint buttons still run their actions |
 
-Actual-size inspection uses one source pixel per terminal pixel with pixel graphics. With character graphics, it uses one source pixel per sample along the coarser axis and preserves the picture's proportions. When the terminal does not report its pixel size, the viewer uses an estimate. Block graphics still approximate each cell with two colours, even when zoomed in. The workbench uses the same inspection controls for local image files.
+At actual size, pixel graphics show one source pixel per terminal pixel. Character graphics show one source pixel per sample along the coarser axis and preserve proportions. Caudra estimates pixel size if the terminal omits it. Blocks still show two colours per cell at any zoom.
 
-With `"auto"`, Caudra probes for Kitty image graphics. When the terminal answers, it draws image pixels sized to the display area. Otherwise Caudra uses coloured block characters, two by two samples to a cell. The terminal and any multiplexer between it and Caudra must support the image protocol and its Unicode placeholders. Inside tmux, Caudra requires `allow-passthrough` and a compatible client terminal. Inside Herdr, automatic mode keeps block rendering because accepting a graphics query does not yet guarantee visible placeholders. Forcing `"kitty"` can produce a blank image there.
-
-Set `"sextants"` for sharper blocks, two by three pixels to a cell. They need a font that has the Unicode 13 sextant characters, or a terminal that draws them itself, such as Ghostty, kitty, WezTerm, or foot. Without one, pictures show as boxes.
+| `ui.inline_images` | Display |
+| --- | --- |
+| `"auto"` (default) | Use iTerm2 inline images in the Caudra Serve web terminal. Elsewhere use Kitty if available, or blocks. Herdr always gets blocks in this mode |
+| `"kitty"` | Fit pixels to the display area. The terminal and multiplexer must support Kitty graphics and Unicode placeholders. tmux needs `allow-passthrough` and a compatible client. Forcing Kitty in Herdr can leave images blank |
+| `"blocks"` | Coloured blocks, 2 by 2 samples per cell |
+| `"sextants"` | Sharper blocks, 2 by 3 pixels per cell. To avoid boxes, use a font with Unicode 13 sextants or a terminal that draws them, such as Ghostty, kitty, WezTerm, or foot |
+| `"off"` or `false` | Labels only |
 
 ```toml
 [ui]
 inline_images = "sextants" # "auto" (default), "kitty", "blocks", "sextants", or "off"
 ```
 
-`inline_images = false` is the same as `"off"`, which keeps every picture as its label.
-
 ## Copying
 
-Releasing a mouse drag copies the selected Markdown source, not the glyphs on
-screen. `Ctrl+X y` copies the latest assistant reply as Markdown. A copied table
-has its pipes, a heading has its `#`, and an equation has its `$` delimiters
-and LaTeX. Pasting into a file or a chat gives back what the model wrote.
+Release a mouse drag to copy the selected Markdown source, or press `Ctrl+X y` to copy the latest assistant reply.
 
-Rendering does not preserve an exact correspondence between source and display, so some constructs copy whole. Select
-part of an equation, a table row, or a list marker and you get the entire
-construct, because half of `\frac{a}{b}` is not valid LaTeX. Touching any cell
-of a drawn diagram copies the whole fenced block, fence lines included, since
-no part of the artwork maps back to a slice of the source. Emphasis, headings,
-and inline code copy at character precision.
+The [web UI](/docs/serve/chat/) copies chat selections the same way. Pasting restores the model's Markdown without the role prefix.
 
-A picture copies as a Markdown image reference, such as `![plot](out/plot.png)`.
+| Selection | Clipboard |
+| --- | --- |
+| Emphasis, heading, inline code | Selected characters with Markdown formatting, including `#` for headings |
+| Part of an equation, table row, or list marker | Whole equation with LaTeX and `$` delimiters, whole row with pipes, or whole marker |
+| Any cell of a drawn diagram | Entire source block including fences |
+| Picture | Markdown reference such as `![plot](out/plot.png)` |
 
-The role prefix is part of the interface and never reaches the clipboard.
-
-The [web UI](/docs/serve/chat/) copies chat selections the same way.
-
-In WSL, every copy also asks the terminal to take the text with OSC 52, so it
-reaches the Windows clipboard even when WSLg does not pass it on. Orca needs
-Allow TUI Clipboard Writes (OSC 52) for this. Current Orca releases turn it on
-by default, and older ones leave it off.
+In WSL, every copy also uses OSC 52 to reach the Windows clipboard when WSLg fails. Orca requires `Allow TUI Clipboard Writes (OSC 52)`, on by default in current releases and off in older ones.

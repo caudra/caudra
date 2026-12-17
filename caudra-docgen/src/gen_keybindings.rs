@@ -4,21 +4,15 @@ use caudra_ui::keybindings::{
 
 use crate::page_header;
 
-const TEXT_FIELDS_INTRO: &str = "\
-These keys work the same in every text field: the composer, a picker's filter, \
-forms and prompts, `/btw`, and the workbench editor with its fields. Where a \
-surface binds one of them itself, the surface wins. `/btw` keeps `Ctrl+Y` to copy \
-the answer, and the permissions picker keeps `Ctrl+E` to edit, `Ctrl+K` to revoke, \
-and `Ctrl+Y` to copy a rule. In a list, `Home` and `End` move the cursor in its \
-filter, and `Ctrl+Home` and `Ctrl+End` pick the first and last item.\n\n\
-`Ctrl+Z` is undo everywhere, so it never suspends Caudra. `Ctrl+Shift+Z` and \
-`Super+Shift+Z` also redo, and `Super+Z` also undoes. In the composer, a command \
-completion and `Ctrl+C` clearing the draft each undo in one step, and undo brings a \
-deleted paste chip back with its content. Attached images are not part of undo. A \
-masked field, such as \
-an API key, refuses to select all, copy, or cut. A terminal paste goes to the field \
-that has focus. `Super` chords need a terminal that reports them, such as one with \
-the kitty keyboard protocol.\n\n";
+const TEXT_FIELDS_INTRO: &str = r#"The composer, filters, forms, prompts, `/btw`, and workbench fields share these bindings unless a local binding takes precedence.
+
+- `/btw` uses `Ctrl+Y` to copy the answer. In the permissions picker, `Ctrl+E` edits, `Ctrl+K` revokes, and `Ctrl+Y` copies a rule.
+- `Home` and `End` move within a list filter. `Ctrl+Home` and `Ctrl+End` select the first and last items.
+- `Ctrl+Z` undoes an edit without suspending Caudra. `Super+Z` also undoes. `Ctrl+Shift+Z` and `Super+Shift+Z` redo. `Super` needs terminal support such as the kitty keyboard protocol.
+- In the composer, one undo reverses completion or clearing with `Ctrl+C`. Undo restores deleted paste chips with their text but excludes attached images.
+- Terminal paste goes to the focused field. Masked fields such as API keys block select all, copy, and cut.
+
+"#;
 
 const MAIN_CONTEXTS: &[KeybindContext] = &[
     KeybindContext::General,
@@ -69,74 +63,33 @@ fn write_section(out: &mut String, ctx: KeybindContext) {
 
 fn write_leader(out: &mut String) {
     out.push_str(&format!(
-        "`{}` is the leader. It acts as a prefix: press it, then press the \
-         chord's second key. Nothing happens until that second key arrives, \
-         and `Esc` cancels. Hold the leader for a moment and a panel lists \
-         every chord available where you are. Click a chord in the panel to \
-         run it, or click anywhere else to cancel, as `Esc` does.\n\n",
+        "`{}` starts a two-key chord and waits for the second key.\n\n\
+         - Hold the leader to list available chords. Click one to run it. `Esc` or a click outside cancels.\n\
+         - Every default chord works on any terminal. Caudra ships no `Alt` defaults, because macOS sends `Option` to the input method rather than reporting it as `Alt`.\n\
+         - `F1` lists bindings. Press `/` to filter by key, action, or section. The list shows modifiers as \
+         `⌃` (`Ctrl`), `⇧` (`Shift`), `⌥` (`Alt`), and `⌘` (`Super`), and the filter accepts either spelling.\n",
         LEADER_PREFIX
     ));
-    out.push_str(
-        "Leader chords are written as two keys below, and every one of them \
-         is reachable on any terminal: Caudra ships no `Alt` defaults, \
-         because macOS routes Option through the input method and never \
-         reports it as Alt.\n\n",
-    );
-    out.push_str(
-        "`F1` lists these bindings. Press `/` there to filter them by key, \
-         action, or section. The list writes modifiers as symbols: `⌃` for \
-         `Ctrl`, `⇧` for `Shift`, `⌥` for `Alt`, and `⌘` for `Super`. The \
-         filter finds a key by either spelling.\n",
-    );
 }
 
 fn write_focus(out: &mut String) {
     out.push_str("\n## Focus\n\n");
     out.push_str(
-        "`PageUp`, `PageDown`, `Home`, and `End` act on whatever holds the \
-         keyboard. While you are typing they belong to the composer, so \
-         `Home` and `End` move the text cursor and the page keys scroll a \
-         draft too tall to fit. When the draft fits, a page key scrolls the \
-         transcript and hands it the focus, so `Home` and `End` then reach \
-         the top and bottom of the chat.\n\n",
-    );
-    out.push_str(
-        "Typing anything takes the focus back, and so does `Esc`. Clicking \
-         the transcript gives it the focus, and clicking the composer \
-         returns it. The wheel scrolls whatever the pointer is over and \
-         leaves the focus where it is. `Ctrl+U`, `Ctrl+G`, and `Ctrl+X b` \
-         scroll the transcript wherever the focus sits, and an open modal \
-         claims all four navigation keys for itself.\n\n",
-    );
-    out.push_str(
-        "Anywhere a scrollbar is shown it can be dragged. Press the thumb \
-         and the surface follows the pointer. Press the track anywhere \
-         else and the thumb jumps there and stays held. Hold `Alt` while \
-         dragging to cover an eighth of the distance, so you can stop at an \
-         exact place in a long transcript. Dragging the transcript bar shows \
-         which message the thumb is on.\n\n",
-    );
-    out.push_str(
-        "A modal whose lines run wider than the screen has a second bar \
-         along its bottom border, which drags the same way. `Shift+Left` and \
-         `Shift+Right` move it by a column of a table at a time, and a \
-         sideways wheel over the modal moves it too. The bar appears only \
-         while there is something off the edge to reach.\n\n",
-    );
-    out.push_str(
-        "That bar carries an arrow at each end, and pressing one moves half \
-         a screen. An arrow dims once there is nothing more in its direction. \
-         On a phone the arrows are the way across: Android terminals send no \
-         sideways wheel, so a sideways swipe reports nothing, and a tap is \
-         the only gesture left. Their hit area is large, so a press just \
-         above one still counts.\n\n",
-    );
-    out.push_str(
-        "Holding `Alt` while turning the wheel scrolls four times as far. \
-         A middle-click anchors the view and scrolls it on its own, faster \
-         the further you then move the pointer from the mark, until you \
-         middle-click again or touch anything else. `ui.scrollbar` set to \
-         `false` hides the bars and with them the drag.\n",
+        r#"Keyboard focus determines what `PageUp`, `PageDown`, `Home`, and `End` control.
+
+| Focus | `Home` and `End` | `PageUp` and `PageDown` |
+| --- | --- | --- |
+| Composer | Move the text cursor | Scroll a long draft. If it fits, scroll and focus the transcript. |
+| Transcript | Jump to the start or end of chat | Scroll the transcript |
+| Modal | Navigate the modal | Navigate the modal |
+
+- Click the transcript or composer to focus it. Typing or `Esc` returns focus to the composer. `Ctrl+U`, `Ctrl+G`, and `Ctrl+X b` scroll the transcript regardless of focus.
+- The wheel scrolls under the pointer without changing focus. Hold `Alt` for four times the distance.
+- Middle-click to start automatic scrolling. Move farther from the mark to speed up. Middle-click again or use another control to stop.
+- Drag any scrollbar thumb or press the track to move the thumb there and drag. Hold `Alt` for one eighth of the distance. The transcript bar identifies the message under the thumb. `ui.scrollbar = false` hides bars and disables dragging.
+
+Wide modal content adds a horizontal scrollbar. Drag it, scroll sideways, or press `Shift+Left` or `Shift+Right` for one table column. Each arrow moves half a screen and dims at its limit. Android terminals ignore sideways swipes, so tap an arrow or just above it.
+"#,
     );
 }
 
@@ -151,7 +104,7 @@ fn write_context_specific(out: &mut String) {
     }
 
     out.push_str("\n## Context-Specific\n\n");
-    out.push_str("Some pickers add extra bindings on top of the defaults:\n\n");
+    out.push_str("These pickers add bindings to the defaults.\n\n");
     out.push_str("| Context | Key | Action |\n|---------|-----|--------|\n");
 
     for kb in child_binds {
@@ -214,55 +167,34 @@ pub fn generate() -> String {
 fn write_overrides(out: &mut String) {
     out.push_str("\n## Overriding Keybindings\n\n");
     out.push_str(
-        "With [Lua plugins](/docs/configuration/#experimental-features) turned \
-         on, plugins and `init.lua` can rebind keys at runtime with \
-         `caudra.keymap.set` and `caudra.keymap.del`. The tables above are the \
-         built-in defaults. An override on the same key wins, unless a \
-         modal or overlay is open (help, plan form, permission prompt).\n\n",
-    );
-    out.push_str("Precedence, high to low:\n\n");
-    out.push_str(
-        "1. **Modal and overlay keys.** An open modal or picker consumes \
-         its keys first, so they cannot be shadowed while open.\n\
-         2. **Lua overrides** from `caudra.keymap.set`. Last set wins, and \
-         binding the same key twice warns.\n\
-         3. **Built-in defaults.** An override on the same key shadows \
-         them, and `caudra.keymap.del` lifts the override so the default \
-         returns. Every built-in key can be remapped this way.\n\n",
-    );
-    out.push_str(
-        "Only single-key bindings can be overridden. Multi-key combinations \
-         and non-key rows (like `Type` to filter) cannot.\n\n",
-    );
-    out.push_str(
-        "The `/help` modal and the splash show the default labels \
-         rather than live overrides. Pressing the key still runs the override.\n\n",
+        r#"[Experimental Lua plugins](/docs/configuration/#experimental-features) and `init.lua` can override single keys at runtime.
+
+Caudra applies bindings in this order:
+
+1. Open modals, pickers, and overlays handle their own keys first, including help, plan forms, and permission prompts.
+2. The last `caudra.keymap.set` wins. Duplicate bindings produce a warning.
+3. Built-in defaults from the tables above. `caudra.keymap.del` removes an override so the default returns.
+
+Multi-key chords and actions such as `Type` to filter cannot be remapped. `/help` and the splash screen show defaults even when pressing a key runs an override.
+
+"#,
     );
     out.push_str("### Recovering from a bad keymap\n\n");
     out.push_str(
-        "If an override leaves Caudra stuck (a rebound `Ctrl+C`, a modal \
-         that will not close, a plugin that throws on load), boot without Lua:\n\n",
+        "If a remapped `Ctrl+C`, a stuck modal, or a plugin error blocks input, start without Lua:\n\n",
     );
     out.push_str("```bash\ncaudra --no-plugins\n```\n\n");
     out.push_str(
-        "This run skips every plugin and both `init.lua` files and starts \
-         no Lua host, even with `lua_plugins` on. Every built-in tool is \
-         native, so tools still work. `caudra.toml`, `permissions.toml`, \
-         custom commands, and env files load as usual.\n\n",
-    );
-    out.push_str(
-        "The default keymap lives in Rust, not Lua, so `--no-plugins` \
-         never drops it.\n\n",
+        "This run skips all plugins and both `init.lua` files even with `lua_plugins` enabled. \
+         Built-in tools and keys, `caudra.toml`, `permissions.toml`, custom commands, and environment files still work.\n\n",
     );
     out.push_str("## Shell and images\n\n");
     out.push_str(
-        "These are input conventions, not remappable key rows:\n\n\
-         - Prefix a line with `!` to run a shell command yourself (5 minute \
-         timeout). Use `!!` to hide the command and its output from the agent.\n\
-         - `Ctrl+V` pastes an image from the clipboard into the prompt when the \
-         model supports vision. You can also paste image file paths.\n\
-         - Text pastes with at least 3 lines or more than 150 characters appear \
-         as compact tokens. Focus one and press `Enter`, or click it, to edit \
-         the complete pasted text.\n",
+        r#"Shell prefixes and paste actions have fixed bindings.
+
+- `!` runs a command with a 5-minute timeout. `!!` also hides the command and output from the agent.
+- `Ctrl+V` pastes a clipboard image into the prompt for vision models. Image paths also work.
+- Pastes of at least 3 lines or over 150 characters fold into tokens. Click a token or focus it and press `Enter` to edit the full text.
+"#,
     );
 }

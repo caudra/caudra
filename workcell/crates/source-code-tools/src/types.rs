@@ -128,6 +128,9 @@ fn is_zero(value: &usize) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct RankedSymbol {
     pub name: String,
+    /// The class, interface, trait or `impl` type the definition belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub kind: String,
     pub path: String,
     pub line_start: usize,
@@ -195,7 +198,8 @@ pub struct ReferenceRow {
     #[serde(skip_serializing_if = "is_zero")]
     pub sites_total: usize,
     /// Linked by name alone: the receiver's type was never seen, so the call may mean another
-    /// symbol with the same name. Such a link never moves a ranking.
+    /// symbol with the same name. Such a link never moves a ranking. Past hop one, every path from
+    /// this row to the selected symbol crosses such a link.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub name_only: bool,
 }
@@ -239,10 +243,14 @@ pub struct SourceCodeRefsOutput {
     /// Rows found at each hop, from hop one. Present when more than one hop was walked.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_depth: Vec<usize>,
-    /// Rows sitting in test scope: the existing coverage of a change. Present when more than one
-    /// hop was walked.
+    /// Rows in test scope joined to the selected symbol by proven edges: the existing coverage of
+    /// a change. Counted over every row reached, shown or not. Present when more than one hop was
+    /// walked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tests_reaching: Option<usize>,
+    /// Rows in test scope that reach the selected symbol only through a name-only link.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tests_possibly_reaching: usize,
     /// Calls spelling the selected name that were not linked to it, because their receiver or
     /// qualifier points at a type outside the tree.
     #[serde(skip_serializing_if = "is_zero")]
@@ -316,6 +324,35 @@ impl SelectorRefusal {
             selector,
             reason,
             did_you_mean,
+            symbols_known,
+        }
+    }
+
+    /// A name no definition carries but files of the tree use: an import or a call into code that
+    /// lives outside it.
+    #[must_use]
+    pub fn external(
+        selector: String,
+        using_files: usize,
+        sample: &[&str],
+        symbols_known: usize,
+    ) -> Self {
+        let more = using_files.saturating_sub(sample.len());
+        let listed = if more > 0 {
+            format!("{} and {more} more", sample.join(", "))
+        } else {
+            sample.join(", ")
+        };
+        let reason = format!(
+            "`{selector}` is external: no definition in the indexed tree carries the name, but \
+             {using_files} files use it ({listed}), so it is defined outside the tree (a \
+             dependency, the standard library, generated code) or bound locally"
+        );
+        Self {
+            refused: true,
+            selector,
+            reason,
+            did_you_mean: Vec::new(),
             symbols_known,
         }
     }

@@ -133,6 +133,7 @@ mod tests {
         let results: Vec<RankedSymbol> = (0..rows)
             .map(|index| RankedSymbol {
                 name: format!("a_symbol_with_a_reasonably_long_name_{index}"),
+                owner: None,
                 kind: "function".to_owned(),
                 path: format!("src/some/nested/directory/module_{index}.rs"),
                 line_start: index,

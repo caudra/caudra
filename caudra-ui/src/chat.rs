@@ -1,6 +1,8 @@
 //! Rebuilds display messages from stored sessions. Tool outputs get syntax
 //! highlighted, missing outputs fall back to plain text from `ToolResult`.
 
+mod pages;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,6 +57,8 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 use crate::repaint::{Cadence, Dirty};
+
+pub(crate) use pages::{Drawing, TranscriptPages, latest_todos};
 
 pub(crate) const DONE_TEXT: &str = "Done!";
 pub(crate) const ERROR_TEXT: &str = "Error";
@@ -136,6 +140,8 @@ pub struct Chat {
     /// The current stall's slot and the row it drew. A stall answers itself several times
     /// over; the transcript should still read as one event.
     stall_row: Option<(String, usize)>,
+    /// The transcript this chat was opened on, while rows of it are not built.
+    pages: Option<TranscriptPages>,
 }
 
 impl Chat {
@@ -168,6 +174,7 @@ impl Chat {
             task_id: None,
             parent_tool_use_id: None,
             retry: None,
+            pages: None,
         };
         chat.set_cwd(cwd);
         chat
@@ -782,8 +789,22 @@ impl Chat {
         self.messages_panel.segment_search_texts()
     }
 
+    /// Reads the rows not built yet too, since a long run of tool calls can
+    /// leave the newest reply before the tail.
     pub fn last_reply_source(&self) -> Option<String> {
-        self.messages_panel.last_reply_source()
+        self.messages_panel.last_reply_source().or_else(|| {
+            self.pages
+                .as_ref()?
+                .unbuilt_items()
+                .iter()
+                .rev()
+                .find_map(|item| match &item.kind {
+                    HistoryItemKind::AssistantText { text, .. } if !text.is_empty() => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+        })
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
@@ -1090,7 +1111,11 @@ impl Chat {
     }
 
     pub(crate) fn requested_commissions(&self) -> Vec<WatchRequest> {
-        self.messages_panel.requested_commissions()
+        let unbuilt = self
+            .pages
+            .iter()
+            .flat_map(TranscriptPages::unbuilt_commissions);
+        self.messages_panel.requested_commissions(unbuilt)
     }
 
     pub(crate) fn task_prompt(&self, call_id: &str) -> Option<String> {
@@ -1119,6 +1144,7 @@ impl Chat {
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.pages = None;
         self.live_todos = None;
         self.todos = msgs
             .iter()
@@ -1127,6 +1153,65 @@ impl Chat {
             .map(<[TodoItem]>::to_vec)
             .unwrap_or_default();
         self.messages_panel.load_messages(msgs);
+    }
+
+    /// Opens the chat on `pages`, whose rows it builds as they are wanted,
+    /// with `todos`, the list the last of them wrote. The tail is wanted
+    /// before the chat is drawn; see [`Self::build_rows`].
+    pub(crate) fn page_transcript(&mut self, pages: TranscriptPages, todos: Vec<TodoItem>) {
+        self.live_todos = None;
+        self.todos = todos;
+        self.pages = Some(pages);
+    }
+
+    pub(crate) fn tail_pending(&self) -> bool {
+        self.pages
+            .as_ref()
+            .is_some_and(TranscriptPages::tail_pending)
+    }
+
+    /// Whether the reader reached the top of rows with a page before them.
+    pub(crate) fn wants_earlier_rows(&self) -> bool {
+        self.pages
+            .as_ref()
+            .is_some_and(|pages| !pages.tail_pending())
+            && self.messages_panel.shows_top()
+    }
+
+    pub(crate) fn has_unbuilt_rows(&self) -> bool {
+        self.pages.is_some()
+    }
+
+    /// The unit of the last item that `matches` among those not built yet.
+    pub(crate) fn unbuilt_unit(&self, matches: impl Fn(&HistoryItem) -> bool) -> Option<usize> {
+        self.pages.as_ref()?.unbuilt_unit(matches)
+    }
+
+    pub(crate) fn holds_unit(&self, unit: usize) -> bool {
+        self.pages.as_ref().is_none_or(|pages| pages.holds(unit))
+    }
+
+    /// Builds the rows of the units before the ones held and puts them on
+    /// top, the tail first. Hands back the cards Lua draws, `None` once every
+    /// row is built.
+    pub(crate) fn build_rows(
+        &mut self,
+        drawing: &Drawing<'_>,
+    ) -> Option<Vec<caudra_lua::RestoreItem>> {
+        let pages = self.pages.as_mut()?;
+        let page = pages.next(drawing)?;
+        if pages.exhausted() {
+            self.pages = None;
+        }
+        let count = page.rows.len();
+        self.finish = self
+            .finish
+            .map(|(outcome, bubble)| (outcome, bubble + count));
+        if let Some((_, row)) = &mut self.stall_row {
+            *row += count;
+        }
+        self.messages_panel.prepend_messages(page.rows);
+        Some(page.restore)
     }
 
     /// The list the todo panel shows: the one being written while a call
@@ -1306,11 +1391,13 @@ pub fn history_to_display(
 
 /// Stored decisions split the way a live chat draws them: rows and turns'
 /// decisions for [`interleaved_history_to_display`] to place, and the
-/// decisions that go on a call's card.
+/// decisions that go on a call's card, each with the item of the call whose
+/// card carries it.
+#[derive(Default)]
 pub(crate) struct RestoredDecisions {
     pub(crate) rows: Vec<(usize, DisplayMessage)>,
     pub(crate) turns: Vec<(usize, CardDecision)>,
-    pub(crate) cards: Vec<CardDecision>,
+    pub(crate) cards: Vec<(usize, CardDecision)>,
 }
 
 /// A turn's decision goes on the row drawn last before the item it was made
@@ -1322,17 +1409,17 @@ pub(crate) fn decision_inserts<'a>(
     items: &[HistoryItem],
     stored: impl IntoIterator<Item = &'a StoredEngineDecision>,
 ) -> RestoredDecisions {
+    let mut stored = stored.into_iter().peekable();
+    if stored.peek().is_none() {
+        return RestoredDecisions::default();
+    }
     let mut after_calls: HashMap<&str, usize> = HashMap::new();
     for (index, item) in items.iter().enumerate() {
         if let HistoryItemKind::ToolCall { call_id, .. } = &item.kind {
             after_calls.entry(call_id.as_str()).or_insert(index + 1);
         }
     }
-    let mut restored = RestoredDecisions {
-        rows: Vec::new(),
-        turns: Vec::new(),
-        cards: Vec::new(),
-    };
+    let mut restored = RestoredDecisions::default();
     for row in stored {
         let feature = DecisionFeature::from_name(&row.feature);
         let settled = |subject, feature| {
@@ -1359,10 +1446,11 @@ pub(crate) fn decision_inserts<'a>(
                 ));
             }
             (StoredDecisionAnchor::Tool(id), Some(feature)) => {
-                if after_call(&after_calls, id).is_some() {
-                    restored
-                        .cards
-                        .push(settled(DecisionSubject::Call(id.clone()), feature));
+                if let Some(position) = after_call(&after_calls, id) {
+                    restored.cards.push((
+                        position - 1,
+                        settled(DecisionSubject::Call(id.clone()), feature),
+                    ));
                 }
             }
             (StoredDecisionAnchor::Tool(id), None) => {
@@ -1377,8 +1465,12 @@ pub(crate) fn decision_inserts<'a>(
 
 /// Puts each restored decision on the first card drawing its call, a batch
 /// child's on its batch's card.
-pub(crate) fn attach_card_decisions(display: &mut [DisplayMessage], cards: Vec<CardDecision>) {
-    if cards.is_empty() {
+pub(crate) fn attach_card_decisions(
+    display: &mut [DisplayMessage],
+    cards: impl IntoIterator<Item = CardDecision>,
+) {
+    let mut cards = cards.into_iter().peekable();
+    if cards.peek().is_none() {
         return;
     }
     let mut first_cards = HashMap::new();
@@ -1442,10 +1534,50 @@ pub fn interleaved_history_to_display(
     tool_output_lines: &ToolOutputLines,
     show_reminders: bool,
     conversation: Conversation,
-    mut inserts: Vec<(usize, DisplayMessage)>,
-    mut decisions: Vec<(usize, CardDecision)>,
+    inserts: Vec<(usize, DisplayMessage)>,
+    decisions: Vec<(usize, CardDecision)>,
     root: &Path,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
+    let drawing = Drawing {
+        tool_outputs,
+        tool_output_lines,
+        show_reminders,
+        root,
+    };
+    let Interleaved {
+        mut rows,
+        restore,
+        unhosted,
+    } = interleave(items, &drawing, conversation, inserts, decisions, None);
+    place_unhosted(&mut rows, unhosted);
+    (rows, restore)
+}
+
+/// The rows [`interleave`] draws, the cards among them that Lua draws, and
+/// the turns' decisions no row before them could carry, each with the row it
+/// was made before.
+pub(crate) struct Interleaved {
+    pub(crate) rows: Vec<DisplayMessage>,
+    pub(crate) restore: Vec<caudra_lua::RestoreItem>,
+    pub(crate) unhosted: Vec<(usize, CardDecision)>,
+}
+
+/// [`interleaved_history_to_display`] for rows that may follow others,
+/// drawn by `last_producer`, and that may host a later turn's decisions.
+pub(crate) fn interleave(
+    items: &[HistoryItem],
+    drawing: &Drawing<'_>,
+    conversation: Conversation,
+    mut inserts: Vec<(usize, DisplayMessage)>,
+    mut decisions: Vec<(usize, CardDecision)>,
+    mut last_producer: Option<Producer>,
+) -> Interleaved {
+    let Drawing {
+        tool_outputs,
+        tool_output_lines,
+        show_reminders,
+        root,
+    } = *drawing;
     inserts.sort_by_key(|(position, _)| *position);
     let mut inserts = inserts.into_iter().peekable();
     decisions.sort_by_key(|(position, _)| *position);
@@ -1467,14 +1599,16 @@ pub fn interleaved_history_to_display(
     let mut restore_items: Vec<caudra_lua::RestoreItem> = Vec::new();
     let mut injected = InjectedRows::of(conversation);
     let mut stall_row: Option<(String, usize)> = None;
-    let mut last_producer: Option<Producer> = None;
+    let mut unhosted = Vec::new();
     for (index, item) in items.iter().enumerate() {
         while let Some((_, row)) = inserts.next_if(|(position, _)| *position <= index) {
             display.push(row);
             last_producer = None;
         }
         while let Some((_, decision)) = decisions.next_if(|(position, _)| *position <= index) {
-            host_turn_decision(&mut display, decision);
+            if let Some(decision) = host_turn_decision(&mut display, decision) {
+                unhosted.push((display.len(), decision));
+            }
         }
         let first_row = display.len();
         match &item.kind {
@@ -1700,30 +1834,85 @@ pub fn interleaved_history_to_display(
     }
     display.extend(inserts.map(|(_, row)| row));
     for (_, decision) in decisions {
-        host_turn_decision(&mut display, decision);
+        if let Some(decision) = host_turn_decision(&mut display, decision) {
+            unhosted.push((display.len(), decision));
+        }
     }
-    (display, restore_items)
+    Interleaved {
+        rows: display,
+        restore: restore_items,
+        unhosted,
+    }
 }
 
-/// Puts a restored turn's `decision` on the last row that can carry it, or,
-/// in a transcript with none, on a row of its own.
-fn host_turn_decision(display: &mut Vec<DisplayMessage>, decision: CardDecision) {
-    if let Some(host) = display.iter().rposition(|row| row.role.hosts_decisions()) {
-        display[host].decisions.push(decision);
-        return;
+/// Puts a restored turn's `decision` on the last row that can carry it, and
+/// hands it back when there is none.
+fn host_turn_decision(
+    display: &mut [DisplayMessage],
+    decision: CardDecision,
+) -> Option<CardDecision> {
+    let Some(host) = display.iter().rposition(|row| row.role.hosts_decisions()) else {
+        return Some(decision);
+    };
+    display[host].decisions.push(decision);
+    None
+}
+
+/// Gives each turn's decision no row could carry a row of its own, before
+/// the row it was made before.
+pub(crate) fn place_unhosted(rows: &mut Vec<DisplayMessage>, unhosted: Vec<(usize, CardDecision)>) {
+    for (at, decision) in unhosted.into_iter().rev() {
+        if let Some(row) = decision_row(decision) {
+            rows.insert(at, row);
+        }
     }
-    if let DecisionState::Settled {
+}
+
+/// The row a turn's decision keeps when no row can carry it.
+pub(crate) fn decision_row(decision: CardDecision) -> Option<DisplayMessage> {
+    let DecisionState::Settled {
         outcome,
         text,
         took,
         ..
     } = decision.state
-    {
-        display.push(DisplayMessage::new(
-            DisplayRole::Decision(outcome, took),
-            text,
-        ));
+    else {
+        return None;
+    };
+    Some(DisplayMessage::new(
+        DisplayRole::Decision(outcome, took),
+        text,
+    ))
+}
+
+/// The producer the rows after `items[..first]` are told apart from: the one
+/// that drew the last of those items, unless a summary or a row placed at
+/// `reset`, the last position kept outside the history, came after it.
+pub(crate) fn producer_before(
+    items: &[HistoryItem],
+    first: usize,
+    reset: Option<usize>,
+) -> Option<Producer> {
+    for (index, item) in items[..first].iter().enumerate().rev() {
+        if reset.is_some_and(|position| position > index) || is_compaction_summary(item) {
+            return None;
+        }
+        let draws_row = match &item.kind {
+            HistoryItemKind::AssistantText { text, .. } => !text.is_empty(),
+            HistoryItemKind::Reasoning {
+                text,
+                redacted,
+                responses,
+                ..
+            } => !redacted && (!text.is_empty() || responses.is_some()),
+            HistoryItemKind::ToolCall { .. } => true,
+            HistoryItemKind::User { .. } | HistoryItemKind::ToolResult { .. } => false,
+        };
+        if let Some(producer) = item_producer(item).filter(|_| draws_row) {
+            return Some(producer);
+        }
     }
+    None
 }
 
 /// A compaction copy is new, but it stands for something said when its
@@ -1992,6 +2181,7 @@ pub(crate) mod tests {
     };
     use caudra_config::decisions::FeatureMode;
     use caudra_config::{InboundPolicy, UiConfig};
+    use caudra_providers::transcript_pages::TRANSCRIPT_PAGE_MESSAGES;
     use caudra_providers::{
         AutopilotMessageKind, AutopilotOrigin, Billing, ContentBlock, ImageMediaType, Message,
         Model, PeerAudience, PeerMessageOrigin, ReasoningTransport, Role, StandingReminderKind,
@@ -4689,6 +4879,9 @@ pub(crate) mod tests {
     const CHILD_ROW: &str = "ranked in a batch child";
     const UNKNOWN_CALL_ROW: &str = "ranked in a call that is gone";
     const COMPACTION_SUMMARY: &str = "## Objective";
+    const FILLER_TEXT: &str = "carry on";
+    /// Pages after the rows a paged test looks at, so the tail holds none of them.
+    const TRAILING_PAGES: usize = 3;
     const PENDING_STATE: &str = "pending";
     const QUIET_STATE: &str = "quiet";
     const TURN_SUBJECT: &str = "turn";
@@ -5423,14 +5616,64 @@ pub(crate) mod tests {
         ]
     }
 
+    fn whole_display(items: &[HistoryItem], restored: RestoredDecisions) -> Vec<DisplayMessage> {
+        let (mut display, _) = interleaved_history_to_display(
+            items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            Conversation::Main,
+            restored.rows,
+            restored.turns,
+            Path::new(TEST_ROOT),
+        );
+        attach_card_decisions(
+            &mut display,
+            restored.cards.into_iter().map(|(_, decision)| decision),
+        );
+        display
+    }
+
+    /// `items` drawn the way a chat opened on them draws them: the tail, then
+    /// each page before it on top.
+    fn paged_display(
+        items: Vec<HistoryItem>,
+        inserts: Vec<(usize, DisplayMessage)>,
+        restored: RestoredDecisions,
+    ) -> Vec<DisplayMessage> {
+        let outputs = empty_outputs();
+        let lines = ToolOutputLines::default();
+        let drawing = Drawing {
+            tool_outputs: &outputs,
+            tool_output_lines: &lines,
+            show_reminders: false,
+            root: Path::new(TEST_ROOT),
+        };
+        let mut pages =
+            TranscriptPages::new(Arc::new(items), Conversation::Main, inserts, restored);
+        let mut display = Vec::new();
+        while let Some(mut page) = pages.next(&drawing) {
+            page.rows.append(&mut display);
+            display = page.rows;
+        }
+        display
+    }
+
     /// A compaction keeps the first call's pair after its summary, so the
     /// transcript holds that call twice and its decision stays on the first
     /// card. A turn's decision counts items across the seam and goes on the
     /// last row drawn before its position, untimed, a batch child's
     /// decision goes on its batch's card, a decision whose call is gone is
     /// dropped, and one this build cannot name keeps a row under its card.
-    #[test]
-    fn stored_rows_restore_among_the_history_across_a_compaction() {
+    /// Built a page at a time, `filler` prompts before it, the rows are the
+    /// same wherever the pages part.
+    #[test_case(0, false ; "whole")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES - 1, true ; "pages_parting_before_the_first_call")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES - 2, true ; "pages_parting_at_the_compaction")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES - 3, true ; "pages_parting_before_the_summary")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES - 4, true ; "pages_parting_before_the_copied_call")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES - 5, true ; "pages_parting_before_the_second_call")]
+    fn stored_rows_restore_among_the_history_across_a_compaction(filler: usize, paged: bool) {
         let mut summary = Message {
             role: Role::Assistant,
             content: vec![ContentBlock::Text {
@@ -5439,13 +5682,18 @@ pub(crate) mod tests {
             ..Default::default()
         };
         summary.is_compaction_summary = true;
-        let mut msgs = vec![Message::user(USER_TEXT.into())];
+        let mut msgs = vec![Message::user(FILLER_TEXT.into()); filler];
+        msgs.push(Message::user(USER_TEXT.into()));
         msgs.extend(call(FIRST_CALL));
         let seam = msgs.len();
         msgs.push(Message::synthetic(COMPACTION_ANCHOR.into()));
         msgs.push(summary);
         msgs.extend(call(FIRST_CALL));
         msgs.extend(call(SECOND_CALL));
+        msgs.extend(vec![
+            Message::user(FILLER_TEXT.into());
+            TRAILING_PAGES * TRANSCRIPT_PAGE_MESSAGES
+        ]);
         let items = crate::history_items(&msgs);
         let feature = DecisionFeature::MemorySearch.name();
         let rows = [
@@ -5478,21 +5726,16 @@ pub(crate) mod tests {
         ];
 
         let restored = decision_inserts(&items, &rows);
-        let (mut display, _) = interleaved_history_to_display(
-            &items,
-            &empty_outputs(),
-            &ToolOutputLines::default(),
-            false,
-            Conversation::Main,
-            restored.rows,
-            restored.turns,
-            Path::new(TEST_ROOT),
-        );
-        attach_card_decisions(&mut display, restored.cards);
+        let display = if paged {
+            paged_display(items, Vec::new(), restored)
+        } else {
+            whole_display(&items, restored)
+        };
 
         let summary = |text: &str| text.rsplit(DECISION_SEPARATOR).next().unwrap().to_owned();
         let shown: Vec<(String, Vec<String>)> = display
             .iter()
+            .filter(|message| message.text != FILLER_TEXT)
             .map(|message| {
                 let decisions = message
                     .decisions
@@ -5822,6 +6065,97 @@ pub(crate) mod tests {
             "{:?}",
             notes(&display)
         );
+    }
+
+    /// A change between the last reply of one page and the first of the next
+    /// is noted as it is in the whole transcript, and a row placed between
+    /// them still says it instead.
+    #[test_case(false ; "noted")]
+    #[test_case(true ; "after_a_route_row")]
+    fn a_change_across_a_page_boundary_is_noted_as_in_the_whole(route_row: bool) {
+        let mut messages = vec![Message::user(FILLER_TEXT.into()); TRANSCRIPT_PAGE_MESSAGES - 1];
+        messages.push(stamped_reply(
+            reply_text(),
+            Some(stamp(STAMP_OPUS, STAMP_HIGH)),
+        ));
+        let changed = messages.len();
+        messages.push(stamped_reply(
+            reply_text(),
+            Some(stamp(STAMP_SONNET, STAMP_HIGH)),
+        ));
+        messages.extend(vec![
+            Message::user(FILLER_TEXT.into());
+            TRAILING_PAGES * TRANSCRIPT_PAGE_MESSAGES
+        ]);
+        let items = crate::history_items(&messages);
+        let inserts = || -> Vec<(usize, DisplayMessage)> {
+            route_row
+                .then(|| {
+                    (
+                        changed,
+                        DisplayMessage::new(DisplayRole::Notice, ROUTE_ROW.into()),
+                    )
+                })
+                .into_iter()
+                .collect()
+        };
+
+        let (whole, _) = interleaved_history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            Conversation::Main,
+            inserts(),
+            Vec::new(),
+            Path::new(TEST_ROOT),
+        );
+        let paged = paged_display(items, inserts(), RestoredDecisions::default());
+
+        assert_eq!(notes(&paged), notes(&whole));
+        assert_eq!(
+            notes(&whole)
+                .iter()
+                .any(|note| note.starts_with(MODEL_NOTE)),
+            !route_row,
+            "{:?}",
+            notes(&whole)
+        );
+    }
+
+    /// Hidden reminders draw no row, so a tail of nothing else would open on
+    /// an empty chat with no top to scroll up to. The first page reaches back
+    /// to the last row there is.
+    #[test]
+    fn a_tail_of_hidden_rows_opens_on_the_last_row_before_it() {
+        let mut messages = vec![
+            Message::user(FILLER_TEXT.into()),
+            stamped_reply(reply_text(), None),
+        ];
+        messages.extend(vec![
+            Message::observation(INJECTED_TEXT.into());
+            TRAILING_PAGES * TRANSCRIPT_PAGE_MESSAGES
+        ]);
+        let outputs = empty_outputs();
+        let lines = ToolOutputLines::default();
+        let drawing = Drawing {
+            tool_outputs: &outputs,
+            tool_output_lines: &lines,
+            show_reminders: false,
+            root: Path::new(TEST_ROOT),
+        };
+        let mut pages = TranscriptPages::new(
+            Arc::new(crate::history_items(&messages)),
+            Conversation::Main,
+            Vec::new(),
+            RestoredDecisions::default(),
+        );
+
+        let tail = pages.next(&drawing).unwrap();
+
+        let texts: Vec<&str> = tail.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(texts, [FILLER_TEXT, REPLY_TEXT]);
+        assert!(pages.exhausted());
     }
 
     /// Live, the note lands above the first row a change wrote, and every row

@@ -26,7 +26,7 @@ use crate::context::{
 };
 use crate::session::query::BoundPrefix;
 use crate::session::{BtwPrompt, ModelSlot};
-use crate::subagent_history::{SubagentHistoryRecord, SubagentHistorySnapshot};
+use crate::subagent_history::{DeferredTask, SubagentHistoryRecord, SubagentHistorySnapshot};
 use crate::tools::ToolAudience;
 use crate::tools::native::plan::PlanTarget;
 
@@ -246,10 +246,13 @@ wire_struct!(
     }
 );
 
-/// A session's subagent task records by task id. Their revision rides beside them.
+/// A session's subagent task records by task id, and the tasks whose histories it has not
+/// read in. Their revision rides beside them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WireSubagentHistory {
     pub records: BTreeMap<String, WireSubagentRecord>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred: BTreeMap<String, DeferredTask>,
 }
 
 impl Project for SubagentHistorySnapshot {
@@ -261,6 +264,11 @@ impl Project for SubagentHistorySnapshot {
                 .records()
                 .iter()
                 .map(|(task_id, record)| (task_id.clone(), record.project()))
+                .collect(),
+            deferred: self
+                .deferred()
+                .iter()
+                .map(|(task_id, task)| (task_id.clone(), task.clone()))
                 .collect(),
         }
     }
@@ -274,7 +282,11 @@ impl WireSubagentHistory {
             .into_iter()
             .map(|(task_id, record)| Ok((task_id, Arc::new(FromWire::from_wire(record)?))))
             .collect::<Result<_, NativeError>>()?;
-        Ok(SubagentHistorySnapshot::read(revision, records))
+        Ok(SubagentHistorySnapshot::read(
+            revision,
+            records,
+            self.deferred.into_iter().collect(),
+        ))
     }
 }
 
@@ -444,9 +456,51 @@ impl Project for BoundPrefix {
 
 #[cfg(test)]
 mod tests {
+    use caudra_providers::Message;
     use test_case::test_case;
 
     use super::*;
+
+    const REVISION: u64 = 7;
+    const READ_TASK: &str = "task-read";
+    const DEFERRED_TASK: &str = "task-deferred";
+    const SELECTED_VERSION: &str = "call-selected";
+    const RETARGETED_MODEL: &str = "anthropic/claude-sonnet-4-6";
+    const READ_PROMPT: &str = "Map the session store.";
+
+    #[test_case(None ; "a_task_whose_conversation_selects_no_version")]
+    #[test_case(Some(SELECTED_VERSION) ; "a_task_whose_conversation_selects_a_version")]
+    fn a_history_with_unread_tasks_reads_back_as_the_host_holds_it(version_id: Option<&str>) {
+        let mut spec = StoredSubagentTaskSpec::generic();
+        spec.retarget(Some(RETARGETED_MODEL.into()), None);
+        let deferred = DeferredTask {
+            spec: Some(spec),
+            version_id: version_id.map(str::to_owned),
+        };
+        let held = SubagentHistorySnapshot::read(
+            REVISION,
+            [(
+                READ_TASK.to_owned(),
+                Arc::new(SubagentHistoryRecord::new(
+                    vec![Message::user(READ_PROMPT.into())],
+                    Some(StoredSubagentTaskSpec::generic()),
+                )),
+            )]
+            .into(),
+            [(DEFERRED_TASK.to_owned(), deferred.clone())].into(),
+        );
+        let wire = held.project();
+
+        let sent = serde_json::to_string(&wire).unwrap();
+        let read = serde_json::from_str::<WireSubagentHistory>(&sent)
+            .unwrap()
+            .read(REVISION)
+            .unwrap();
+
+        assert_eq!(read.revision(), REVISION);
+        assert_eq!(read.deferred().get(DEFERRED_TASK), Some(&deferred));
+        assert_eq!(read.project(), wire);
+    }
 
     #[test_case(ThinkingConfig::Off ; "off")]
     #[test_case(ThinkingConfig::Adaptive ; "adaptive")]

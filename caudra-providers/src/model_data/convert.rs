@@ -12,7 +12,7 @@ use crate::model::{
     FastPricing, ModelEntry, ModelFamily, ModelGeneration, ModelPricing, PricingTier,
     StaticReasoningOption,
 };
-use crate::pricing::{Period, PricePeriod, PricingSchedule, PricingWindow};
+use crate::pricing::{PricePeriod, PricingSchedule, PricingWindow};
 use crate::providers::catalog::{CatalogData, schema};
 
 const INVALID_WINDOW: &str = "pricing window must cover distinct hours within a UTC day";
@@ -127,13 +127,6 @@ fn pricing(value: wire::Pricing) -> ModelPricing {
     }
 }
 
-fn period(value: wire::Period) -> Period {
-    Period {
-        from: value.from,
-        until: value.until,
-    }
-}
-
 fn reasoning(value: wire::ReasoningOption) -> Option<StaticReasoningOption> {
     match value {
         wire::ReasoningOption::Toggle => Some(StaticReasoningOption::Toggle),
@@ -240,7 +233,7 @@ fn provider(value: wire::Provider) -> Result<ProviderManifest, String> {
                 .into_iter()
                 .map(|row| PricePeriod {
                     prefix: row.prefix.leak(),
-                    during: period(row.during),
+                    during: (&row.during).into(),
                     pricing: pricing(row.pricing),
                 })
                 .collect::<Vec<_>>()
@@ -252,7 +245,7 @@ fn provider(value: wire::Provider) -> Result<ProviderManifest, String> {
                 .into_iter()
                 .map(|row| Availability {
                     prefix: row.prefix.leak(),
-                    during: period(row.during),
+                    during: (&row.during).into(),
                 })
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -307,6 +300,19 @@ pub(super) fn decisions(models: Vec<wire::DecisionModel>) -> &'static [DecisionM
                     protocol,
                     prefixes: strings(value.prefixes),
                     pricing: pricing(value.pricing),
+                    price_periods: Box::leak(
+                        value
+                            .price_periods
+                            .into_iter()
+                            .map(|row| wire::EntryPricePeriod {
+                                during: row.during,
+                                pricing: pricing(row.pricing),
+                                note: None,
+                                source: None,
+                            })
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                    ),
                     source: value.source.leak(),
                 })
             })

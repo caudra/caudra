@@ -62,7 +62,7 @@ import { outputPageSchema, RUNTIME_SHARED, structuredEventNotificationSchema, ty
 import { SHELL_BACKGROUND, SHELL_STOP, shellBackgroundResultSchema, shellStopResultSchema, type ShellCall } from "@/acp/shell"
 import { TASK_METHODS, TASK_OUTPUT, taskOutputSchema, taskReportSchema, type TaskOutput, type TaskOutputTarget, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
-import { taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
+import { SESSION_TRANSCRIPT, sessionTranscriptResultSchema, taskBackgroundResultSchema, taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema, type SessionPage } from "@/sessions/meta"
 import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_STARTED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwStartedSchema, btwUpdateSchema, type BtwAsked, type BtwEnded, type BtwPurpose, type BtwStarted, type BtwUpdate } from "@/acp/btw"
 import { DIFF, SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changeViewSchema, changesPageSchema, type ChangeDiff, type ChangeView, type ChangesPage, type ChangesRequest, type EditRequest } from "@/acp/changes"
 import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
@@ -249,6 +249,7 @@ export interface AcpChannel {
   /** Opens a session in `cwd`, on `model` when given, else the server's default. */
   newSession: (cwd: string, model?: string) => Promise<NewSessionResponse>
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
+  sessionTranscript: (sessionId: string, cursor: number, snapshotId: string) => Promise<SessionPage>
   /** The server's sessions, newest first, a page at a time; only those in
    * `cwd` when it is given. */
   listSessions: (cursor?: string, cwd?: string, archived?: boolean) => Promise<ListSessionsResponse>
@@ -556,7 +557,9 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     newSession: (cwd, model) =>
       agent.request("session/new", { cwd, mcpServers: [], ...(model === undefined ? {} : { _meta: { caudra: { model } } }) }),
     loadSession: (sessionId, cwd) =>
-      agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
+      agent.request("session/load", { sessionId, cwd, mcpServers: [], _meta: { caudra: { transcript: { tail: true } } } }),
+    sessionTranscript: async (sessionId, cursor, snapshotId) =>
+      sessionTranscriptResultSchema.parse(await agent.request(SESSION_TRANSCRIPT, { sessionId, cursor, snapshotId })),
     listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),
     prompt: (sessionId, promptId, content, steer, messageId, queued, planChoice) =>
       agent.request("session/prompt", {

@@ -1,6 +1,7 @@
 pub mod calibration;
 mod cassette;
 pub mod decision_pricing;
+pub mod embedding_pricing;
 pub mod embeddings;
 pub mod endpoint_usage;
 pub(crate) mod error;
@@ -26,14 +27,16 @@ pub mod auth_events {
 pub mod retry;
 pub mod timing;
 pub mod tokens;
+pub mod transcript_pages;
 pub(crate) mod types;
 
 pub use caudra_storage::sessions::add_cost;
 pub use error::{AgentError, UserFailure};
 pub use history::{
     AssistantTextState, HistoryItem, HistoryItemKind, HistoryProjectionError, ItemId, MessageId,
-    UserOrigin, active_history_items, expand_message, expand_message_in, merge_history_items,
-    project_messages, resolve_history_head, transcript_history_items,
+    TranscriptPath, UserOrigin, active_history_items, active_history_refs, expand_message,
+    expand_message_in, merge_history_items, project_messages, resolve_history_head,
+    transcript_history_items, transcript_history_path, transcript_history_refs,
     unambiguous_transcript_history_items, validate_history_items,
 };
 pub use model::{

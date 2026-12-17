@@ -11,7 +11,8 @@ import {
   promptMetaSchema, queueAdmissionSchema, queueChangedSchema, queueDeliverySchema, queueEditSchema, queueGetResultSchema,
   queueGetSchema, queueListSchema, queueMoveSchema, queueMutationSchema, queuePlaceSchema, queueRemoveSchema,
   queueSendSchema, queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
-  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionPageSchema, sessionSearchSchema,
+  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionLoadTailSchema, sessionPageSchema, sessionSearchSchema,
+  SESSION_TRANSCRIPT_FEATURE, sessionTranscriptMetaSchema, sessionTranscriptResultSchema, sessionTranscriptSchema,
   sessionPlacementSchema, taskBackgroundResultSchema, taskBackgroundSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
   taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
 } from "./meta"
@@ -40,11 +41,14 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/session-fork.json": forkBeforeSchema,
   "acp/session-list-request.json": sessionListRequestSchema,
   "acp/session-list.json": sessionListSchema,
+  "acp/session-load-tail.json": sessionLoadTailSchema,
   "acp/session-rewind-result.json": rewindResultSchema,
   "acp/session-rewind.json": rewindSchema,
   "acp/session-rename-result.json": renameResultSchema,
   "acp/session-rename.json": renameSchema,
   "acp/session-retry.json": retrySchema,
+  "acp/session-transcript-result.json": sessionTranscriptResultSchema,
+  "acp/session-transcript.json": sessionTranscriptSchema,
   "acp/shell-background-result.json": shellBackgroundResultSchema,
   "acp/shell-control-conflict.json": shellConflictSchema,
   "acp/shell-control.json": shellControlRequestSchema,
@@ -107,10 +111,22 @@ describe("Rust session payload contract", () => {
     expect(page.notices?.length).toBe(1)
     for (const { event } of page.notices ?? []) expect<unknown>(structuredEventSchema.parse(event)).toEqual(event)
   })
-  test("names the initialize features in the recording, with revertAt and goal/state negotiated per session", () => {
+  test("session transcript requests, tail metadata and pages use strict envelopes", () => {
+    const request = { sessionId: "s", cursor: 50, snapshotId: "v1" }
+    const tail = { start: 50, end: 63, prevCursor: 50, total: 63, snapshotId: "v1" }
+    const page = { ...tail, start: 0, end: 50, prevCursor: null, snapshotChanged: false,
+      updates: [{ sessionUpdate: "user_message_chunk", messageId: "a", content: { type: "text", text: "hello" } }] }
+    expect(sessionTranscriptSchema.parse(request)).toEqual(request)
+    expect(sessionTranscriptMetaSchema.parse(tail)).toEqual(tail)
+    expect(sessionTranscriptResultSchema.parse(page)).toEqual(page)
+    expect(sessionTranscriptSchema.safeParse({ ...request, cursor: -1 }).success).toBe(false)
+    expect(sessionTranscriptMetaSchema.safeParse(page).success).toBe(false)
+    expect(sessionTranscriptResultSchema.safeParse({ ...page, nextCursor: null }).success).toBe(false)
+  })
+  test("names the initialize features in the recording apart from those negotiated per session", () => {
     const extensions = agentExtensionsSchema.parse(
       JSON.parse(readFileSync(new URL("acp/initialize-extensions.json", fixtures), "utf8")))
-    const perSession: string[] = [REVERT_AT_FEATURE, GOAL_STATE_FEATURE]
+    const perSession: string[] = [REVERT_AT_FEATURE, GOAL_STATE_FEATURE, SESSION_TRANSCRIPT_FEATURE]
     expect(extensions.features).toEqual(FEATURES.filter((feature) => !perSession.includes(feature)))
     expect(agentExtensionsSchema.parse({ ...extensions, features: [REVERT_AT_FEATURE] }).features).toEqual([REVERT_AT_FEATURE])
   })

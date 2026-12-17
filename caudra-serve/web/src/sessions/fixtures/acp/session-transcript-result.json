@@ -1,0 +1,36 @@
+{
+  "updates": [
+    {
+      "sessionUpdate": "user_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "a0"
+      },
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp"
+    },
+    {
+      "sessionUpdate": "compaction_update",
+      "compactionId": "seam:itm_01k8zpx2scfn79y451pb1x9sfp",
+      "status": "completed",
+      "_meta": {
+        "caudra": {
+          "transcriptSeam": true
+        }
+      }
+    },
+    {
+      "sessionUpdate": "user_message_chunk",
+      "content": {
+        "type": "text",
+        "text": "b0"
+      },
+      "messageId": "msg_01k8zpx2scfn79y451pb1x9sfp"
+    }
+  ],
+  "total": 2,
+  "start": 0,
+  "end": 2,
+  "prevCursor": null,
+  "snapshotId": "50:itm_01k8zpx2scfn79y451pb1x9sfp",
+  "snapshotChanged": false
+}

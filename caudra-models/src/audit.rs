@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::ptr;
 
 use jiff::civil::Date;
 use serde::Deserialize;
@@ -8,8 +9,9 @@ use serde::Deserialize;
 use crate::repo::{self, RepoError};
 use crate::routing::{self, RoutingAccepted, RoutingChange};
 use crate::{
-    Availability, CatalogCost, CatalogModel, CatalogProvider, DecisionModel, ModelEntry, Payload,
-    Pricing, Provider, Tier,
+    Availability, CatalogCost, CatalogModel, CatalogProvider, DecisionModel, EmbeddingModel,
+    EmbeddingPricing, EntryPricePeriod, ImageModel, ImagePricing, ModelEntry, Payload, Period,
+    Pricing, Provider, Tier, embedding_entry,
 };
 
 pub(crate) const RULES: &str = "audit/accepted.json";
@@ -43,6 +45,23 @@ const NEW_MODELS_HEADING: &str = "## New models\n";
 const DECISION_MODELS_HEADING: &str = "## Decision models\n\nmodels.dev does not list decision models, so this audit cannot compare them. Check every row on its source page each run, and change `decision-models.json` in the model data repository when a price, a release, or an alias moves. A new release gets its own prefix, never a broader one.\n";
 const RETIRED_HEADING: &str = "## Retired, remove from the table\n\nPast the shutdown day of their availability row, so every list already leaves them out. Delete each entry and its row.\n";
 const OLDER_MODELS_HEADING: &str = "## Older models no table names\n\nReleased before the survey window, yet still served. Add each one, or accept its omission in `audit/accepted.json` with field `unlisted` and a reason.\n";
+const IMAGE_MODELS_HEADING: &str = "## Image models\n\nmodels.dev does not list image models, so this audit cannot compare them. Check every row on its source page each run, and change `image-models.json` in the model data repository when a price or a model moves.\n";
+const EMBEDDING_MODELS_HEADING: &str = "## Embedding models\n\nRates are USD per million input tokens. models.dev lists the OpenAI, Gemini and Mistral embedding models, so this section compares their input price and names the ones `embedding-models.json` lacks. Accept a deliberate divergence under `embeddings` in `audit/accepted.json`, with `provider` set to the backend.\n";
+const EMBEDDING_UNCHECKED_HEADING: &str =
+    "### Check by hand\n\nmodels.dev cannot confirm these rows. Check them on their source page.\n";
+const NOT_ON_MODELS_DEV: &str = "not on models.dev";
+const NO_LISTED_PRICE: &str = "models.dev lists no input price for";
+/// Embedding backends whose models models.dev lists, and the catalog slug it
+/// lists them under.
+const EMBEDDING_CATALOGS: &[(&str, &str)] = &[
+    ("openai", "openai"),
+    ("gemini", "google"),
+    ("mistral", "mistral"),
+];
+/// What every embedding model id on models.dev contains.
+const EMBEDDING_MARK: &str = "embed";
+const UNKNOWN_BACKEND: &str = "must name an embedding backend models.dev lists";
+const EMBEDDING_FIELD: &str = "embedding acceptances take field input or unlisted";
 const LEAD_NOT_SOURCE: &str = "models.dev is a lead, not a source. Confirm every row on the provider's own model card, pricing, or deprecation page before changing a table. A deliberate divergence goes into `audit/accepted.json` with the value shown here and the reason.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -138,6 +157,18 @@ pub struct Audit {
     pub routing: Option<Vec<RoutingChange>>,
     pub stale_routing: Vec<RoutingAccepted>,
     pub decisions: Vec<DecisionModel>,
+    pub images: Vec<ImageModel>,
+    /// Differences between the embedding table and models.dev.
+    pub embedding_findings: Vec<Finding>,
+    /// Embedding entries models.dev cannot confirm.
+    pub unchecked_embeddings: Vec<Unchecked>,
+}
+
+/// An embedding entry to check on its source page, and why.
+#[derive(Debug)]
+pub struct Unchecked {
+    pub entry: EmbeddingModel,
+    pub reason: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -146,6 +177,9 @@ pub struct Rules {
     pub caps: Vec<Cap>,
     #[serde(default)]
     pub routing: Vec<RoutingAccepted>,
+    /// Accepted embedding divergences. `provider` names the backend.
+    #[serde(default)]
+    pub embeddings: Vec<Accepted>,
 }
 
 impl Rules {
@@ -169,7 +203,7 @@ impl Rules {
     }
 }
 
-pub fn load_rules(dir: &Path, providers: &[Provider]) -> Result<Rules, RepoError> {
+pub fn load_rules(dir: &Path, payload: &Payload) -> Result<Rules, RepoError> {
     let path = dir.join(RULES);
     let rules = if path
         .try_exists()
@@ -179,14 +213,14 @@ pub fn load_rules(dir: &Path, providers: &[Provider]) -> Result<Rules, RepoError
     } else {
         Rules::default()
     };
-    validate_rules(&rules, providers)
+    validate_rules(&rules, payload)
         .map_err(|(pointer, message)| RepoError::new(&path, &pointer, message))?;
     Ok(rules)
 }
 
-fn validate_rules(rules: &Rules, providers: &[Provider]) -> Result<(), (String, &'static str)> {
+fn validate_rules(rules: &Rules, payload: &Payload) -> Result<(), (String, &'static str)> {
     let provider = |slug: &str| {
-        providers.iter().find(|provider| {
+        payload.providers.iter().find(|provider| {
             provider.slug == slug && !provider.models.is_empty() && provider.catalog_slug.is_some()
         })
     };
@@ -248,6 +282,31 @@ fn validate_rules(rules: &Rules, providers: &[Provider]) -> Result<(), (String, 
             return Err((path, DUPLICATE_RULE));
         }
     }
+    let mut embeddings = HashSet::new();
+    for (index, row) in rules.embeddings.iter().enumerate() {
+        let path = format!("/embeddings/{index}");
+        for (key, value) in [("model", &row.model), ("reason", &row.reason)] {
+            if value.trim().is_empty() {
+                return Err((format!("{path}/{key}"), EMPTY_VALUE));
+            }
+        }
+        if !matches!(row.field, Field::Input | Field::Unlisted) {
+            return Err((format!("{path}/field"), EMBEDDING_FIELD));
+        }
+        if row.field != Field::Unlisted && row.catalog.trim().is_empty() {
+            return Err((format!("{path}/catalog"), EMPTY_VALUE));
+        }
+        if embedding_catalog(&row.provider).is_none() {
+            return Err((format!("{path}/provider"), UNKNOWN_BACKEND));
+        }
+        let named = embedding_entry(&payload.embedding_models, &row.provider, &row.model).is_some();
+        if named == (row.field == Field::Unlisted) {
+            return Err((format!("{path}/model"), PREFIX_RULE));
+        }
+        if !embeddings.insert((&row.provider, &row.model, row.field, &row.catalog)) {
+            return Err((path, DUPLICATE_RULE));
+        }
+    }
     Ok(())
 }
 
@@ -276,10 +335,22 @@ pub fn audit(
             findings
         })
         .collect();
+    let (embedding_raw, unchecked_embeddings) =
+        embedding_findings(&payload.embedding_models, catalog, today);
     let stale = accepted
         .iter()
         .filter(|row| !raw.iter().any(|finding| finding.matches(row)))
+        .chain(
+            rules
+                .embeddings
+                .iter()
+                .filter(|row| !embedding_raw.iter().any(|finding| finding.matches(row))),
+        )
         .cloned()
+        .collect();
+    let embedding_findings = embedding_raw
+        .into_iter()
+        .filter(|finding| !rules.embeddings.iter().any(|row| finding.matches(row)))
         .collect();
     let findings = raw
         .into_iter()
@@ -297,7 +368,83 @@ pub fn audit(
         routing,
         stale_routing,
         decisions: payload.decision_models.clone(),
+        images: payload.image_models.clone(),
+        embedding_findings,
+        unchecked_embeddings,
     }
+}
+
+fn embedding_catalog(backend: &str) -> Option<&'static str> {
+    EMBEDDING_CATALOGS
+        .iter()
+        .find_map(|(name, slug)| (*name == backend).then_some(*slug))
+}
+
+/// Input price differences and missing models for the backends models.dev
+/// lists, and the entries to check by hand. Each listing is priced by the
+/// entry Caudra would bill it with: the longest prefix on its backend.
+fn embedding_findings(
+    models: &[EmbeddingModel],
+    catalog: &BTreeMap<String, CatalogProvider>,
+    today: Date,
+) -> (Vec<Finding>, Vec<Unchecked>) {
+    let mut findings = Vec::new();
+    let mut compared = HashSet::new();
+    let mut unpriced: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
+    for (backend, slug) in EMBEDDING_CATALOGS {
+        let Some(provider) = catalog.get(*slug) else {
+            continue;
+        };
+        for (id, listing) in &provider.models {
+            let Some(entry) = embedding_entry(models, backend, id) else {
+                if id.contains(EMBEDDING_MARK) && listing.status.as_deref() != Some(DEPRECATED) {
+                    findings.push(Finding {
+                        provider: (*backend).to_owned(),
+                        model: id.clone(),
+                        field: Field::Unlisted,
+                        ours: NOT_LISTED.to_owned(),
+                        catalog: listing.release_date.clone().unwrap_or_default(),
+                    });
+                }
+                continue;
+            };
+            let index = models
+                .iter()
+                .position(|model| ptr::eq(model, entry))
+                .unwrap_or_default();
+            let Some(theirs) = listing.cost.as_ref().and_then(|cost| cost.input) else {
+                unpriced.entry(index).or_default().push(id);
+                continue;
+            };
+            compared.insert(index);
+            let ours = entry.pricing_on(today).input;
+            if !same_rate(ours, theirs) {
+                findings.push(Finding {
+                    provider: (*backend).to_owned(),
+                    model: id.clone(),
+                    field: Field::Input,
+                    ours: ours.to_string(),
+                    catalog: theirs.to_string(),
+                });
+            }
+        }
+    }
+    let unchecked = models
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let reason = match unpriced.get(&index) {
+                Some(ids) => format!("{NO_LISTED_PRICE} {}", prefixes_text(ids)),
+                None if !compared.contains(&index) => NOT_ON_MODELS_DEV.to_owned(),
+                None => return None,
+            };
+            Some(Unchecked {
+                entry: entry.clone(),
+                reason,
+            })
+        })
+        .collect();
+    (findings, unchecked)
 }
 
 /// Routing changes from the published file to `next`, protecting the rows
@@ -367,7 +514,7 @@ fn table_findings(
                     catalog: NOT_LISTED.to_owned(),
                 }];
             }
-            match listed.and_then(|models| find_listing(entry, models)) {
+            match listed.and_then(|models| find_listing(&entry.prefixes, models)) {
                 Some((id, listing)) => entry_findings(manifest, entry, id, listing, today, caps),
                 None => vec![Finding {
                     provider: manifest.slug.clone(),
@@ -391,18 +538,17 @@ fn shut_down_by(manifest: &Provider, entry: &ModelEntry, today: Date) -> Option<
 /// The catalog's listing of `entry`: one of its prefixes exactly, else a dated
 /// snapshot or alias of one.
 fn find_listing<'a>(
-    entry: &ModelEntry,
+    prefixes: &[String],
     models: &'a BTreeMap<String, CatalogModel>,
 ) -> Option<(&'a str, &'a CatalogModel)> {
-    let exact = entry
-        .prefixes
+    let exact = prefixes
         .iter()
         .find_map(|prefix| models.get_key_value(prefix));
     exact
         .or_else(|| {
             models
                 .iter()
-                .filter(|(id, _)| entry.prefixes.iter().any(|prefix| is_alias(id, prefix)))
+                .filter(|(id, _)| prefixes.iter().any(|prefix| is_alias(id, prefix)))
                 .max_by_key(|(id, _)| *id)
         })
         .map(|(id, listing)| (id.as_str(), listing))
@@ -439,12 +585,7 @@ fn entry_findings(
         .iter()
         .find(|row| entry.prefixes.contains(&row.prefix))
     {
-        Some(period)
-            if period.during.from.is_none_or(|from| from <= today)
-                && period.during.until.is_none_or(|until| today < until) =>
-        {
-            &period.pricing
-        }
+        Some(period) if period.during.contains(today) => &period.pricing,
         _ => &entry.pricing,
     };
     if let Some(cost) = &listed.cost {
@@ -540,10 +681,11 @@ fn is_live_tool_model(listing: &CatalogModel) -> bool {
 /// trap this audit exists for: `claude-sonnet-5` would claim
 /// `claude-sonnet-5-5`.
 fn covered(entries: &[ModelEntry], id: &str) -> bool {
-    entries
-        .iter()
-        .flat_map(|entry| &entry.prefixes)
-        .any(|prefix| id == prefix || is_alias(id, prefix))
+    is_covered(entries.iter().flat_map(|entry| &entry.prefixes), id)
+}
+
+fn is_covered<'a>(mut prefixes: impl Iterator<Item = &'a String>, id: &str) -> bool {
+    prefixes.any(|prefix| id == prefix || is_alias(id, prefix))
 }
 
 /// `id` is `prefix` plus a date stamp (`-20250805`, `-2024-08-06`, `-2411`)
@@ -637,8 +779,122 @@ impl fmt::Display for Audit {
             self.write_findings(f)?;
         }
         writeln!(f, "{}", routing::section(self.routing.as_deref()))?;
-        write_decision_models(f, &self.decisions)
+        write_decision_models(f, &self.decisions)?;
+        writeln!(f)?;
+        write_image_models(f, &self.images)?;
+        writeln!(f)?;
+        self.write_embedding_models(f)
     }
+}
+
+/// `from 2027-01-01`, `until 2027-01-01`, or both.
+fn period_text(period: &Period) -> String {
+    [
+        period.from.map(|from| format!("from {from}")),
+        period.until.map(|until| format!("until {until}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// A scheduled price and its dates, or `none`.
+fn scheduled_text<P>(periods: &[EntryPricePeriod<P>], price: impl Fn(&P) -> String) -> String {
+    if periods.is_empty() {
+        return NO_TIERS.to_owned();
+    }
+    periods
+        .iter()
+        .map(|period| format!("{} {}", price(&period.pricing), period_text(&period.during)))
+        .collect::<Vec<_>>()
+        .join(TIER_SEPARATOR)
+}
+
+fn rates_text(pricing: &Pricing) -> String {
+    format!(
+        "{} / {} / {} / {}",
+        pricing.input, pricing.output, pricing.cache_read, pricing.cache_write
+    )
+}
+
+fn prefixes_text(prefixes: &[impl AsRef<str>]) -> String {
+    prefixes
+        .iter()
+        .map(|prefix| format!("`{}`", prefix.as_ref()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn image_price_text(pricing: &ImagePricing) -> String {
+    match pricing {
+        ImagePricing::PerImage {
+            image,
+            by_quality,
+            input_image,
+        } => {
+            let mut parts = vec![format!("{image} per image")];
+            parts.extend(
+                by_quality
+                    .iter()
+                    .map(|(quality, usd)| format!("{usd} at {quality}")),
+            );
+            if *input_image > 0.0 {
+                parts.push(format!("{input_image} per reference"));
+            }
+            parts.join(", ")
+        }
+        ImagePricing::PerMegapixel {
+            first,
+            extra,
+            input,
+        } => {
+            let mut parts = vec![
+                format!("{first} first MP"),
+                format!("{extra} each further MP"),
+            ];
+            if *input > 0.0 {
+                parts.push(format!("{input} per reference MP"));
+            }
+            parts.join(", ")
+        }
+        ImagePricing::Tokens {
+            text_input,
+            image_input,
+            image_output,
+        } => format!(
+            "{text_input} / {image_input} / {image_output} per MTok text in / image in / out"
+        ),
+        ImagePricing::Subscription => "plan".to_owned(),
+        ImagePricing::Unknown => "unknown type".to_owned(),
+    }
+}
+
+fn embedding_price_text(pricing: &EmbeddingPricing) -> String {
+    match pricing.batch_input {
+        Some(batch) => format!("{} ({batch} batch)", pricing.input),
+        None => pricing.input.to_string(),
+    }
+}
+
+/// models.dev has no image models, so the report restates the table for a
+/// run to check against each entry's source page by hand.
+fn write_image_models(f: &mut fmt::Formatter<'_>, images: &[ImageModel]) -> fmt::Result {
+    writeln!(f, "{IMAGE_MODELS_HEADING}")?;
+    writeln!(f, "| Backend | Model | Price | Scheduled | Source |")?;
+    writeln!(f, "|---|---|---|---|---|")?;
+    for entry in images {
+        writeln!(
+            f,
+            "| {} | `{}` | {} | {} | {} |",
+            entry.backend,
+            entry.id,
+            image_price_text(&entry.pricing),
+            scheduled_text(&entry.price_periods, image_price_text),
+            entry.source
+        )?;
+    }
+    Ok(())
 }
 
 /// models.dev has no decision models, so the report restates the table for a
@@ -647,26 +903,29 @@ fn write_decision_models(f: &mut fmt::Formatter<'_>, decisions: &[DecisionModel]
     writeln!(f, "{DECISION_MODELS_HEADING}")?;
     writeln!(
         f,
-        "| Protocol | Models | Input / output / cache read / cache write | Tiers | Source |"
+        "| Protocol | Models | Input / output / cache read / cache write | Tiers | Scheduled | Source |"
     )?;
-    writeln!(f, "|---|---|---|---|---|")?;
+    writeln!(f, "|---|---|---|---|---|---|")?;
     for entry in decisions {
         let pricing = &entry.pricing;
         writeln!(
             f,
-            "| {} | {} | {} / {} / {} / {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} |",
             entry.protocol.as_str(),
-            entry
-                .prefixes
-                .iter()
-                .map(|prefix| format!("`{prefix}`"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            pricing.input,
-            pricing.output,
-            pricing.cache_read,
-            pricing.cache_write,
+            prefixes_text(&entry.prefixes),
+            rates_text(pricing),
             tiers_text(&pricing.tiers),
+            scheduled_text(&entry.price_periods, |scheduled| {
+                if scheduled.tiers == pricing.tiers {
+                    rates_text(scheduled)
+                } else {
+                    format!(
+                        "{}, tiers {}",
+                        rates_text(scheduled),
+                        tiers_text(&scheduled.tiers)
+                    )
+                }
+            }),
             entry.source
         )?;
     }
@@ -674,6 +933,68 @@ fn write_decision_models(f: &mut fmt::Formatter<'_>, decisions: &[DecisionModel]
 }
 
 impl Audit {
+    fn write_embedding_models(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{EMBEDDING_MODELS_HEADING}")?;
+        let changed: Vec<&Finding> = self
+            .embedding_findings
+            .iter()
+            .filter(|finding| finding.field == Field::Input)
+            .collect();
+        let unlisted: Vec<&Finding> = self
+            .embedding_findings
+            .iter()
+            .filter(|finding| finding.field == Field::Unlisted)
+            .collect();
+        if changed.is_empty() && unlisted.is_empty() {
+            writeln!(f, "{NO_DIFFERENCES}\n")?;
+        }
+        if !changed.is_empty() {
+            writeln!(f, "### Changed\n")?;
+            writeln!(f, "| Backend | Model | Ours | models.dev |")?;
+            writeln!(f, "|---|---|---|---|")?;
+            for finding in changed {
+                writeln!(
+                    f,
+                    "| {} | `{}` | {} | {} |",
+                    finding.provider, finding.model, finding.ours, finding.catalog
+                )?;
+            }
+            writeln!(f)?;
+        }
+        if !unlisted.is_empty() {
+            writeln!(f, "### Not in the table\n")?;
+            writeln!(f, "| Backend | Model | Released |")?;
+            writeln!(f, "|---|---|---|")?;
+            for finding in unlisted {
+                writeln!(
+                    f,
+                    "| {} | `{}` | {} |",
+                    finding.provider, finding.model, finding.catalog
+                )?;
+            }
+            writeln!(f)?;
+        }
+        if self.unchecked_embeddings.is_empty() {
+            return Ok(());
+        }
+        writeln!(f, "{EMBEDDING_UNCHECKED_HEADING}")?;
+        writeln!(f, "| Backend | Models | Input | Scheduled | Why | Source |")?;
+        writeln!(f, "|---|---|---|---|---|---|")?;
+        for Unchecked { entry, reason } in &self.unchecked_embeddings {
+            writeln!(
+                f,
+                "| {} | {} | {} | {} | {} | {} |",
+                entry.backend,
+                prefixes_text(&entry.prefixes),
+                embedding_price_text(&entry.pricing),
+                scheduled_text(&entry.price_periods, embedding_price_text),
+                reason,
+                entry.source
+            )?;
+        }
+        Ok(())
+    }
+
     fn write_findings(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let since = self.since.to_string();
         let (new, older): (Vec<&Finding>, Vec<&Finding>) = self
@@ -806,8 +1127,12 @@ mod tests {
         RETIRED_HEADING, Rules, TEXT_OUTPUT, UNKNOWN_PROVIDER, UNUSED_CAP, audit, is_alias,
         validate_rules,
     };
+    use super::{
+        EMBEDDING_FIELD, EMBEDDING_MODELS_HEADING, EMBEDDING_UNCHECKED_HEADING,
+        IMAGE_MODELS_HEADING, NO_LISTED_PRICE, NOT_ON_MODELS_DEV, UNKNOWN_BACKEND,
+    };
     use crate::routing::{self, RoutingAccepted, RoutingField};
-    use crate::{ModelEntry, Payload, Provider};
+    use crate::{EntryPricePeriod, ModelEntry, Payload, Period, Provider, Tier};
     use jiff::civil::Date;
 
     const TODAY: Date = date(2026, 10, 14);
@@ -861,6 +1186,28 @@ mod tests {
     const MOVED_API: &str = "https://moved.example.com/v1";
     const ROUTING_REPORTED: &str = "an unaccepted routing change must be reported";
     const ROUTING_STALE: &str = "a routing acceptance no change needs must be reported as stale";
+    const JEV_NEXT: &str = "jev-1.16";
+    const JEV_CURRENT: &str = "jev-1.14";
+    const JEV_SCHEDULED_ROW: &str =
+        "| 0.042 / 0 / 0 / 0 | none | 0.021 / 0 / 0 / 0 until 2027-01-01 |";
+    const UNSCHEDULED_ROW: &str = "| 0.042 / 0 / 0 / 0 | none | none |";
+    const IMAGE_SCHEDULED: &str = "5 / 8 / 40 per MTok text in / image in / out from 2027-02-01";
+    const SCHEDULE_SHOWN: &str = "a scheduled price must show with its date";
+    const IMAGE_MODELS_LISTED: &str =
+        "every report must restate the image models and where to check them";
+    const GEMINI_BACKEND: &str = "gemini";
+    const VOYAGE: &str = "voyage";
+    const VOYAGE_SOURCE: &str = "https://docs.voyageai.com/docs/pricing";
+    const EMBED_SMALL: &str = "text-embedding-3-small";
+    const EMBED_LARGE: &str = "text-embedding-3-large";
+    const EMBED_FAMILY: &str = "text-embedding-3";
+    const EMBED_SMALL_NEXT: &str = "text-embedding-3-small-v2";
+    const EMBED_RETIRED: &str = "text-embedding-ada-002";
+    const EMBED_GEMINI: &str = "gemini-embedding-2";
+    const EMBEDDING_PERIOD: &str = "an embedding compares at the price in force on the audit day";
+    const EMBEDDING_UNLISTED: &str = "a models.dev embedding model the table lacks is a lead";
+    const EMBEDDING_UNCHECKED: &str =
+        "an embedding backend models.dev does not list is restated with its source";
 
     fn fixture() -> Payload {
         serde_json::from_str(include_str!("audit_fixture.json")).unwrap()
@@ -917,6 +1264,7 @@ mod tests {
                 accepted: accepted.to_vec(),
                 caps: caps(),
                 routing: Vec::new(),
+                embeddings: Vec::new(),
             },
         ))
     }
@@ -1200,6 +1548,9 @@ mod tests {
             routing: None,
             stale_routing: Vec::new(),
             decisions: fixture().decision_models,
+            images: fixture().image_models,
+            embedding_findings: Vec::new(),
+            unchecked_embeddings: Vec::new(),
         };
         assert!(audit.to_string().contains(NO_DIFFERENCES), "{REPORT_EMPTY}");
     }
@@ -1225,6 +1576,9 @@ mod tests {
             routing: None,
             stale_routing: Vec::new(),
             decisions: fixture().decision_models,
+            images: fixture().image_models,
+            embedding_findings: Vec::new(),
+            unchecked_embeddings: Vec::new(),
         }
         .to_string();
         let section = report
@@ -1337,9 +1691,10 @@ mod tests {
             accepted: vec![serde_json::from_value(row).unwrap()],
             caps: vec![],
             routing: Vec::new(),
+            embeddings: Vec::new(),
         };
         assert_eq!(
-            validate_rules(&rules, &fixture().providers),
+            validate_rules(&rules, &fixture()),
             Err((format!("/accepted/0/{field}"), message))
         );
     }
@@ -1354,8 +1709,9 @@ mod tests {
                     accepted,
                     caps: vec![],
                     routing: Vec::new(),
+                    embeddings: Vec::new(),
                 },
-                &fixture().providers
+                &fixture()
             )
             .unwrap_err()
             .1,
@@ -1376,8 +1732,9 @@ mod tests {
             accepted,
             caps: vec![],
             routing: Vec::new(),
+            embeddings: Vec::new(),
         };
-        validate_rules(&rules, &fixture().providers).unwrap();
+        validate_rules(&rules, &fixture()).unwrap();
         let audit = audit_with(&catalog, TODAY, SINCE, &rules.accepted).unwrap();
         assert!(fields_of(&audit, PROVIDER, &alias).is_empty(), "{SILENCED}");
         assert!(audit.stale.is_empty(), "{SILENCED}");
@@ -1398,8 +1755,9 @@ mod tests {
             }],
             caps: vec![],
             routing: Vec::new(),
+            embeddings: Vec::new(),
         };
-        validate_rules(&rules, &fixture().providers).unwrap();
+        validate_rules(&rules, &fixture()).unwrap();
         let audit = audit_with(&catalog, TODAY, SINCE, &rules.accepted).unwrap();
         assert!(fields_of(&audit, PROVIDER, NOVEL).is_empty(), "{SILENCED}");
         assert!(audit.stale.is_empty(), "{SILENCED}");
@@ -1420,8 +1778,9 @@ mod tests {
                     accepted: vec![],
                     caps: vec![cap],
                     routing: Vec::new(),
+                    embeddings: Vec::new(),
                 },
-                &fixture().providers
+                &fixture()
             )
             .unwrap_err()
             .1,
@@ -1487,6 +1846,290 @@ mod tests {
         );
     }
 
+    fn report_section<'a>(report: &'a str, heading: &str) -> &'a str {
+        report
+            .split_once(heading)
+            .and_then(|(_, rest)| rest.split(SECTION_START).next())
+            .unwrap()
+    }
+
+    #[test]
+    fn the_decision_table_shows_a_scheduled_price_and_its_end() {
+        let report = audit_with("{}", TODAY, SINCE, &[]).unwrap().to_string();
+        let section = report_section(&report, DECISION_MODELS_HEADING);
+        let row = |prefix: &str| {
+            section
+                .lines()
+                .find(|line| line.contains(&format!("`{prefix}`")))
+                .unwrap()
+        };
+        assert!(
+            row(JEV_NEXT).contains(JEV_SCHEDULED_ROW),
+            "{SCHEDULE_SHOWN}"
+        );
+        assert!(
+            row(JEV_CURRENT).contains(UNSCHEDULED_ROW),
+            "{SCHEDULE_SHOWN}"
+        );
+    }
+
+    #[test_case(Some(0.06), "0.042 / 0 / 0 / 0, tiers above 200000: 0.06 / 0 / 0 / 0 from 2027-01-01"; "a_changed_long_context_rate")]
+    #[test_case(None, "0.042 / 0 / 0 / 0, tiers none from 2027-01-01"; "tiers_removed")]
+    fn a_scheduled_decision_price_shows_its_tiers_when_they_change(
+        scheduled_tier: Option<f64>,
+        scheduled: &str,
+    ) {
+        let tier = |input: f64| Tier {
+            above: 200_000,
+            input,
+            output: 0.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+            fast: None,
+        };
+        let mut audit = audit_with("{}", TODAY, SINCE, &[]).unwrap();
+        let entry = audit
+            .decisions
+            .iter_mut()
+            .find(|entry| entry.prefixes.iter().any(|prefix| prefix == JEV_NEXT))
+            .unwrap();
+        entry.pricing.tiers = vec![tier(0.084)];
+        let mut pricing = entry.pricing.clone();
+        pricing.tiers = scheduled_tier.map(tier).into_iter().collect();
+        entry.price_periods = vec![EntryPricePeriod {
+            during: Period {
+                from: Some(date(2027, 1, 1)),
+                until: None,
+            },
+            pricing,
+            note: None,
+            source: None,
+        }];
+        let report = audit.to_string();
+        let row = report_section(&report, DECISION_MODELS_HEADING)
+            .lines()
+            .find(|line| line.contains(&format!("`{JEV_NEXT}`")))
+            .unwrap();
+        assert!(row.contains(scheduled), "{SCHEDULE_SHOWN}: {row}");
+    }
+
+    #[test]
+    fn every_report_restates_the_image_models_with_their_sources() {
+        let report = audit_with("{}", TODAY, SINCE, &[]).unwrap().to_string();
+        let section = report_section(&report, IMAGE_MODELS_HEADING);
+        for entry in fixture().image_models {
+            assert!(section.contains(&entry.id), "{IMAGE_MODELS_LISTED}");
+            assert!(section.contains(&entry.source), "{IMAGE_MODELS_LISTED}");
+        }
+        assert!(section.contains(IMAGE_SCHEDULED), "{SCHEDULE_SHOWN}");
+    }
+
+    fn embedding_catalog(small_input: f64) -> String {
+        serde_json::json!({
+            OPENAI: {"name": "OpenAI", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_SMALL: {"cost": {"input": small_input}},
+                EMBED_LARGE: {"cost": {"input": 0.13}, "release_date": LISTED_RELEASE},
+                EMBED_RETIRED: {"cost": {"input": 0.1}, "status": DEPRECATED},
+                COPILOT_UNTIERED: {"cost": {"input": 1.0}}
+            }},
+            GOOGLE: {"name": "Google", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_GEMINI: {"cost": {"input": 0.2}}
+            }}
+        })
+        .to_string()
+    }
+
+    fn embedding_audit(small_input: f64, today: Date, embeddings: Vec<Accepted>) -> Audit {
+        audit(
+            &fixture(),
+            &serde_json::from_str(&embedding_catalog(small_input)).unwrap(),
+            None,
+            today,
+            SINCE,
+            &Rules {
+                embeddings,
+                ..Rules::default()
+            },
+        )
+    }
+
+    fn embedding_fields(audit: &Audit, backend: &str, model: &str) -> Vec<Field> {
+        audit
+            .embedding_findings
+            .iter()
+            .filter(|finding| finding.provider == backend && finding.model == model)
+            .map(|finding| finding.field)
+            .collect()
+    }
+
+    #[test_case(TODAY, true; "inside_the_period")]
+    #[test_case(date(2026, 11, 1), false; "after_the_period")]
+    fn embedding_prices_compare_with_models_dev(today: Date, period_differs: bool) {
+        let audit = embedding_audit(0.02, today, Vec::new());
+        let expected: &[Field] = if period_differs { &[Field::Input] } else { &[] };
+        assert_eq!(
+            embedding_fields(&audit, GEMINI_BACKEND, EMBED_GEMINI),
+            expected,
+            "{EMBEDDING_PERIOD}"
+        );
+        assert!(embedding_fields(&audit, OPENAI, EMBED_SMALL).is_empty());
+        assert_eq!(
+            embedding_fields(&audit, OPENAI, EMBED_LARGE),
+            [Field::Unlisted],
+            "{EMBEDDING_UNLISTED}"
+        );
+        for model in [EMBED_RETIRED, COPILOT_UNTIERED] {
+            assert!(
+                embedding_fields(&audit, OPENAI, model).is_empty(),
+                "{SKIPPED}"
+            );
+        }
+        assert_eq!(
+            audit
+                .unchecked_embeddings
+                .iter()
+                .map(|unchecked| (unchecked.entry.backend.as_str(), unchecked.reason.as_str()))
+                .collect::<Vec<_>>(),
+            [(VOYAGE, NOT_ON_MODELS_DEV)],
+            "{EMBEDDING_UNCHECKED}"
+        );
+        let report = audit.to_string();
+        let section = report.split_once(EMBEDDING_MODELS_HEADING).unwrap().1;
+        assert!(section.contains(EMBEDDING_UNCHECKED_HEADING));
+        assert!(section.contains(VOYAGE_SOURCE), "{EMBEDDING_UNCHECKED}");
+        assert!(section.contains(EMBED_LARGE), "{EMBEDDING_UNLISTED}");
+    }
+
+    fn with_embedding_family() -> Payload {
+        let mut payload = fixture();
+        let mut family = payload.embedding_models[0].clone();
+        family.prefixes = vec![EMBED_FAMILY.into()];
+        family.pricing.input = 0.13;
+        payload.embedding_models.push(family);
+        payload
+    }
+
+    #[test]
+    fn each_embedding_listing_compares_with_the_entry_its_longest_prefix_names() {
+        let catalog = serde_json::json!({
+            OPENAI: {"name": "OpenAI", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_SMALL: {"cost": {"input": 0.02}},
+                EMBED_SMALL_NEXT: {"cost": {"input": 0.03}},
+                EMBED_LARGE: {"cost": {"input": 0.13}}
+            }}
+        });
+        let payload = with_embedding_family();
+        let audit = audit(
+            &payload,
+            &serde_json::from_value(catalog).unwrap(),
+            None,
+            TODAY,
+            SINCE,
+            &Rules::default(),
+        );
+        assert!(embedding_fields(&audit, OPENAI, EMBED_SMALL).is_empty());
+        assert!(embedding_fields(&audit, OPENAI, EMBED_LARGE).is_empty());
+        let next: Vec<_> = audit
+            .embedding_findings
+            .iter()
+            .filter(|finding| finding.model == EMBED_SMALL_NEXT)
+            .map(|finding| {
+                (
+                    finding.field,
+                    finding.ours.as_str(),
+                    finding.catalog.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(next, [(Field::Input, "0.02", "0.03")]);
+
+        let acceptance = |field: Field| Rules {
+            embeddings: vec![Accepted {
+                provider: OPENAI.into(),
+                model: EMBED_SMALL_NEXT.into(),
+                field,
+                catalog: "0.03".into(),
+                reason: ACCEPTANCE_REASON.into(),
+            }],
+            ..Rules::default()
+        };
+        assert_eq!(validate_rules(&acceptance(Field::Input), &payload), Ok(()));
+        assert_eq!(
+            validate_rules(&acceptance(Field::Unlisted), &payload),
+            Err(("/embeddings/0/model".into(), PREFIX_RULE))
+        );
+    }
+
+    #[test]
+    fn an_embedding_listing_without_a_price_is_checked_by_hand() {
+        let catalog = serde_json::json!({
+            OPENAI: {"name": "OpenAI", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_SMALL: {}
+            }}
+        });
+        let audit = audit(
+            &fixture(),
+            &serde_json::from_value(catalog).unwrap(),
+            None,
+            TODAY,
+            SINCE,
+            &Rules::default(),
+        );
+        let unpriced = audit
+            .unchecked_embeddings
+            .iter()
+            .find(|unchecked| unchecked.entry.backend == OPENAI)
+            .unwrap();
+        assert_eq!(
+            unpriced.reason,
+            format!("{NO_LISTED_PRICE} `{EMBED_SMALL}`")
+        );
+        let report = audit.to_string();
+        let section = report.split_once(EMBEDDING_UNCHECKED_HEADING).unwrap().1;
+        assert!(section.contains(&unpriced.reason));
+    }
+
+    #[test_case(CHANGED_RATE, false; "accepted_value")]
+    #[test_case(OTHER_CHANGED_RATE, true; "another_value")]
+    fn an_embedding_divergence_can_be_accepted(catalog: f64, reported: bool) {
+        let row = Accepted {
+            provider: OPENAI.into(),
+            model: EMBED_SMALL.into(),
+            field: Field::Input,
+            catalog: CHANGED_PRICE.into(),
+            reason: ACCEPTANCE_REASON.into(),
+        };
+        let rules = Rules {
+            embeddings: vec![row.clone()],
+            ..Rules::default()
+        };
+        validate_rules(&rules, &fixture()).unwrap();
+        let audit = embedding_audit(catalog, TODAY, vec![row]);
+        assert_eq!(
+            !embedding_fields(&audit, OPENAI, EMBED_SMALL).is_empty(),
+            reported,
+            "{REPORTED}"
+        );
+        assert_eq!(audit.stale.len(), usize::from(reported), "{STALE}");
+    }
+
+    #[test_case("provider", VOYAGE, UNKNOWN_BACKEND; "unlisted_backend")]
+    #[test_case("field", "context", EMBEDDING_FIELD; "limit_field")]
+    #[test_case("model", EMBED_LARGE, PREFIX_RULE; "uncovered_model")]
+    #[test_case("reason", "", EMPTY_VALUE; "empty_reason")]
+    fn invalid_embedding_acceptance_names_its_field(field: &str, value: &str, message: &str) {
+        let mut row = serde_json::json!({"provider": OPENAI, "model": EMBED_SMALL, "field": "input", "catalog": CHANGED_PRICE, "reason": ACCEPTANCE_REASON});
+        row[field] = value.into();
+        let rules = Rules {
+            embeddings: vec![serde_json::from_value(row).unwrap()],
+            ..Rules::default()
+        };
+        assert_eq!(
+            validate_rules(&rules, &fixture()),
+            Err((format!("/embeddings/0/{field}"), message))
+        );
+    }
+
     #[test_case("", EMPTY_VALUE; "empty_reason")]
     #[test_case(ACCEPTANCE_REASON, DUPLICATE_RULE; "duplicate")]
     fn invalid_routing_acceptance_is_rejected(reason: &str, message: &str) {
@@ -1495,9 +2138,6 @@ mod tests {
             routing: vec![row.clone(), row],
             ..Rules::default()
         };
-        assert_eq!(
-            validate_rules(&rules, &fixture().providers).unwrap_err().1,
-            message
-        );
+        assert_eq!(validate_rules(&rules, &fixture()).unwrap_err().1, message);
     }
 }

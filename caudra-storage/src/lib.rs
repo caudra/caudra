@@ -285,12 +285,15 @@ impl StateDir {
 
     /// A volatile root in `parent` beside `persistent`, after removing the
     /// roots dead runs left there, without making this process ephemeral.
+    /// `parent` is resolved first: the temp directory may sit below a link
+    /// (`/var` on macOS), and the session database refuses to open through one.
     pub fn ephemeral_in(
         persistent: &Self,
         parent: &Path,
     ) -> Result<(Self, EphemeralRoot), StorageError> {
         #[cfg(unix)]
         let (volatile, alive) = {
+            let parent = &fs::canonicalize(parent)?;
             stale_ephemeral::remove_stale_roots(parent, getuid().as_raw());
             stale_ephemeral::create_root(parent, File::try_lock, stale_ephemeral::random_suffix)?
         };
@@ -848,6 +851,10 @@ mod tests {
     const NUL_PATH_SUFFIX: &str = "\0ignored";
     #[cfg(unix)]
     const FILE_MODE_MASK: u32 = 0o777;
+    #[cfg(unix)]
+    const LINK_TARGET: &str = "private";
+    #[cfg(unix)]
+    const LINK_NAME: &str = "var";
 
     const LOCK_FREE_MSG: &str = "an uncontended artifact lock must be granted";
     const LOCK_BUSY_MSG: &str = "a held artifact lock must time out, not block forever";
@@ -1002,6 +1009,22 @@ mod tests {
 
         drop(guard);
         assert!(!volatile.exists());
+    }
+
+    /// macOS keeps its temp directory below `/var -> /private/var`.
+    #[cfg(unix)]
+    #[test]
+    fn an_ephemeral_root_below_a_linked_parent_opens_the_session_database() {
+        let root = tempfile::tempdir().unwrap();
+        let persistent = StateDir::from_path(root.path().to_path_buf());
+        let target = root.path().join(LINK_TARGET);
+        let linked = root.path().join(LINK_NAME);
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        let (state_dir, _guard) = StateDir::ephemeral_in(&persistent, &linked).unwrap();
+
+        sessions::SessionDatabase::open_state(&state_dir).unwrap();
     }
 
     #[test]

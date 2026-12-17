@@ -175,7 +175,10 @@ impl App {
                         restored.turns,
                         &root,
                     );
-                    attach_card_decisions(&mut messages, restored.cards);
+                    attach_card_decisions(
+                        &mut messages,
+                        restored.cards.into_iter().map(|(_, decision)| decision),
+                    );
                     Ok(ArchivedChat {
                         card,
                         messages,

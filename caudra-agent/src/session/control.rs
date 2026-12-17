@@ -633,7 +633,8 @@ pub enum AsideAdmission {
         run_id: u64,
         completion: flume::Receiver<AsideReply>,
     },
-    /// Another side question is still being answered.
+    /// Another side question is still being answered, or was asked, or its
+    /// thread forgotten, while this one waited for its conversation.
     Busy,
     /// The session has sent no request since it opened, so it has no prefix
     /// to ask over yet.

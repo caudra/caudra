@@ -165,12 +165,10 @@ impl App {
         }
         let moved: Vec<_> = self
             .followed_tasks
-            .records()
-            .iter()
-            .filter_map(|(task_id, record)| {
-                let before = followed.records().get(task_id)?.spec()?;
-                let spec = record.spec().filter(|spec| *spec != before)?;
-                Some((task_id.clone(), spec.clone()))
+            .task_specs()
+            .filter_map(|(task_id, spec)| {
+                let before = followed.task_spec(task_id)?;
+                (spec != before).then(|| (task_id.clone(), spec.clone()))
             })
             .collect();
         let dirty = Dirty::from(!moved.is_empty());

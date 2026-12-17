@@ -3,40 +3,130 @@ title: "Event stream"
 description: "The server-sent events at GET /api/events that keep the Caudra Serve page current."
 ---
 
-The page learns of changes through `GET /api/events`, a stream of [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) it reads with its device token. It opens with an `info` event, which holds the server's version and process as `GET /api/info` returns them. When that version is not the one the page was built for, as after an upgrade, the page shows a notice with a **Refresh** button that loads the new version. Unsaved editor drafts survive the reload. A `snapshot` event follows with a list of every open session, and then the stream tells what changed. A comment line every 15 seconds keeps the stream alive. A stream that falls 64 events behind after its opening events is closed, and every stream ends after 10 minutes with a `renew` event. The page then opens a new one at once and keeps showing what it heard until the new snapshot replaces it. It does this even when the connection drops between `renew` and the end of the stream. The page shows the server as reachable while its stream is open. After it loses the stream, or hears nothing on it for 30 seconds, it shows the server as unreachable and opens a new one, waiting longer each time, up to 15 seconds. A stream is not bound by the 10-second connection lifetime, but it ends when its browser is [signed out](/docs/serve/sign-in/#devices) or its sign-in expires. At most 32 are open at once, and one beyond them gets `503 Service Unavailable`, whose reason the page shows.
+`GET /api/events` keeps the web UI current through [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html). The page authenticates with its device token.
 
-It sends a `node` event each time a node links, unlinks, is revoked or removed, or reports its policy, as `{"node": "…", "online": true, "revoked": false, "instances": […]}`. `online` says whether a process of the node is linked now, and `revoked` whether this server revoked it. `"removed": true` says this server removed it and lists it no more. `instances` has the same process metadata and per-instance policies as `GET /api/nodes`. The event also carries `management`, `"managing"`, `"operational"`, or `"opted_out"`, once the server holds the node, and `"incompatible": true` while the node's last attempt to link spoke another link wire version. After its snapshot, a new stream gets a `nodes` event, a list of those objects for each node that changed since the server started, unless none did. Together with `GET /api/nodes`, that keeps a page current without polling.
+## Stream lifetime and reconnects
 
-After the snapshot, a stream also tells what the server's own node and each [linked node](/docs/serve/nodes/) list, and again each time a list changes. Each event names its `node`, `"self"` for the server's own and the node's id for a linked one. A linked node tells the server when its lists change, and the server then asks it for each changed list once. A revoked node's lists are no longer told:
+The page shows the server as reachable while the stream is open and reconnects immediately on scheduled renewal.
 
-- `projects` as `{"node": "self", "tree": […]}`, the list `GET /api/n/self/projects` returns. It changes when a project or worktree is added or removed, and when a session opens in a directory no project holds. A linked node's tree holds the projects of each of its processes, and each project names the process that listed it in `instance`.
-- `terminals` as `{"node": "self", "terminals": […]}`, the list `GET /api/n/self/terminals` returns. It changes when a terminal starts, exits, or closes.
-- `sessions` as `{"node": "self", "clock": 3}`. The clock moves when the session list may have changed: a session is created, renamed, pinned, archived, deleted, or saved ahead of another, or a session opens, closes, changes holder, or goes private. The page lists the sessions again a quarter of a second later, so a burst of changes lists them once. The server checks its store for changes once a second.
-- `board` as `{"node": "self", "repository": "…", "clock": 7}`, when a repository's [board](/docs/board/) changes. The server checks for this along with the sessions.
-- `browser` as `{"node": "self", "project": "…", "running": true, "tabs": […], "install": {…}}`, one for each project whose [browser](/docs/serve/browser/) runs or that a page asked about. `tabs` and `install` have the shapes `GET /api/n/self/browser/<id>/status` returns. It changes when the browser starts or stops, a page opens, closes, or navigates, and as a download of Chrome for Testing progresses.
+```mermaid
+stateDiagram-v2
+  state "Stream open" as open
+  state "Renewing" as renew
+  state "Unreachable" as lost
+  [*] --> open : stream opens
+  open --> renew : renew event
+  renew --> open : new stream opens
+  open --> lost : connection lost or timed out
+  lost --> open : retry succeeds
+  open --> [*] : sign-out or expiry
+```
 
-Last among its opening events, and again each time the browsers signed in to the server change, a stream gets a `devices` event, such as `{"clock": 4}`. The clock moves when a browser signs in, signs out, or expires, and when the mobile app registers or drops its push service. An open [Devices](/docs/serve/sign-in/#devices) list lists again when it moves.
+- The server closes a stream that falls too far behind after its opening events.
+- The server ends each stream from time to time with a `renew` event. The page opens a new stream at once and keeps the current view until the new `snapshot` arrives, even if the connection drops between `renew` and the end of the stream.
+- When the page loses the stream or hears nothing on it, it shows the server as unreachable and reconnects, waiting longer after each failed attempt.
+- [Signing out the browser](/docs/serve/sign-in/#devices) or letting its sign-in expire ends the stream.
+- At most 32 streams can be open at once. Additional requests get `503 Service Unavailable`. The page shows the reason.
+
+## Opening events
+
+Each stream starts with server information and a snapshot of all open sessions.
+
+| Order | Event | Contents |
+| --- | --- | --- |
+| 1 | `info` | Server version and process as in `GET /api/info`. A version different from the page build prompts `Refresh` to load the new version. Unsaved editor drafts survive. |
+| 2 | `snapshot` | Every open session. Later [status events](#status-event-fields) report changes. |
+| After the snapshot | `nodes` | [Node details](#node-events) for every node that changed since server startup. Omitted if none changed. |
+| After the snapshot | [Node lists](#node-lists) | Current lists for the server and linked nodes |
+| Last | `devices` | A clock such as `{"clock": 4}`. Later events advance it on browser sign-in, sign-out, expiry, or mobile push registration or removal. An open [Devices](/docs/serve/sign-in/#devices) list refreshes on each change. |
+
+## Node events
+
+A `node` event updates `GET /api/nodes` results without polling whenever a node links, unlinks, reports policy, or undergoes removal or revocation. The opening `nodes` event lists objects of the same form: `{"node": "…", "online": true, "revoked": false, "instances": […]}`.
+
+| Field | Meaning |
+| --- | --- |
+| `online` | At least one process on the node is linked. |
+| `revoked` | This server revoked the node. |
+| `"removed": true` | This server removed the node and no longer lists it. |
+| `instances` | Process metadata and policies per instance, as in `GET /api/nodes` |
+| `management` | `"managing"`, `"operational"`, or `"opted_out"` once the server holds the node |
+| `"incompatible": true` | The last link attempt used an incompatible link protocol version. |
+
+## Node lists
+
+After `snapshot` and on each change, list events identify the server as `"self"` or a [linked node](/docs/serve/nodes/) by ID in `node`. Revocation stops that node's list events.
+
+| Event | Example | When it changes |
+| --- | --- | --- |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. |
+| `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
+| `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
+| `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |
+| `browser` | `{"node": "self", "project": "…", "running": true, "tabs": […], "install": {…}}` | [Browser](/docs/serve/browser/) starts or stops, a page opens, closes, or navigates, or a Chrome for Testing download progresses. Includes each project with a running browser or a status request. `tabs` and `install` match `GET /api/n/self/browser/<id>/status`. |
 
 ## Session status
 
-A sidebar row's icon shows what its session does, including a session held by a TUI, and its card names it. When several apply, the row shows the first of them in this order:
+A sidebar row shows the first applicable status in this order, including for TUI sessions. The icon indicates the status and the card names it.
 
 | Status | Meaning |
-|---|---|
-| **Approval** | A tool waits for your approval |
-| **Secret** | The agent asks for a secret, such as an API token |
-| **Input** | A question or a form waits for your answer, or the TUI waits for you to sign in to a provider |
-| **Plan** | The agent finished a plan in Plan mode, and the plan waits for you to implement or refine it |
-| **Working**, with a spinner | A turn runs, or the agent works without a prompt, such as on a finished background task, or subagents or shell commands run. The status stays for two seconds after the work stops, so a pause between two runs does not move the row. The spinner is violet while the agent builds, and pink with **Planning** in place of **Working** while it works in Plan mode |
-| **Failed** | The last turn failed, and nobody has looked at it yet |
-| **Done** | A turn finished while the page showed another session, and you have not opened this one since. This browser remembers that across reloads. **Mark all as read** in the sidebar's **Done** section clears it |
+| --- | --- |
+| `Approval` | A tool needs approval. |
+| `Secret` | The agent requests a secret such as an API token. |
+| `Input` | A question or form needs an answer, or the TUI awaits provider sign-in. |
+| `Plan` | A finished plan in Plan mode awaits implementation or refinement. |
+| `Working` | A turn, subagent, or shell command runs, or the agent works without a prompt, for example on a completed background task. The spinner is violet during builds. Plan mode shows `Planning` with a pink spinner. The status lasts two seconds after work stops to keep the row in place across short pauses. |
+| `Failed` | Nobody has viewed the failed last turn. |
+| `Done` | A turn finished while you viewed another session and you have not reopened it. This browser remembers across reloads. `Mark all as read` under `Done` clears the status. |
 
-Only a session in **Needs you** names its status at the end of its row. **Stopping** takes that place once the server closed the session and it has not stopped yet. Switching sessions keeps their streams attached.
+Only `Needs you` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
 
-A session a TUI has open shows a terminal icon on its row, and its card reads **in terminal**. When that TUI runs on a linked node, the row reads **terminal on** and the node's label instead. A row shows an icon and a number for the subagents its session runs, and another for its running shell commands. The open session's row shows the same counts, so rows do not grow or shrink as subagents and commands start and end. Rest the pointer on a row for its card, which names the first three subagents, counts the rest, and counts the shell commands. Click a subagent's name in the card to open the session, scroll its chat to the call that started that subagent, and open the subagent's conversation. Click the count of shell commands to scroll to the newest one still running and open its card. On a wide screen, when that command runs in the background, the **Tasks** panel also opens at its task. The row's actions menu, which a touch screen opens with the button or by touching and holding the row, names up to eight subagents and counts the shell commands, and its items do the same. A subagent leaves the card and the menu when it finishes.
+### Open a subagent or shell command
 
-The server learns what its own sessions do as they change. A TUI or `caudra node` [linked](/docs/serve/nodes/) to it tells it what that process's sessions do as they change. A TUI that quits or is killed drops its **in terminal** mark, usually within about a second, since the server checks once a second which sessions a process holds while a page is open. When `[link] auto_local` is off, or `/link off` turned linking off, a TUI or `caudra node` on Linux or macOS still opens a local-control link to that server over its socket. That link carries only which sessions the process holds, what they do, and requests to [move a session to the server](/docs/serve/composer/#take-over-a-session). The server takes a local-control link only from a process that uses its state directory. A TUI on Windows does not link to a local server, so its sessions show only **in terminal**.
+Each session row, including the open session, shows separate icons and counts for running subagents and shell commands without changing row size.
 
-After the `snapshot`, the [event stream](/docs/serve/events/) sends a `status` event for each session that changed. Each one is `{"session": "…", "state": …, "subagents": […], "more": 0, "holder": "server"}`. `state` is `"working"`, `"idle"`, `"done"`, `"error"`, `{"blocked": "permission"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, `{"blocked": "plan"}`, or `null` where the holder does not say. A session reads `"working"` while a turn runs. After the turn ends, it reads `"working"` while its subagents or shell commands run, background ones included. `holder` is `"server"` or `"terminal"`, and `null` once the session is open nowhere. A session the server closed that has not stopped yet also has `"stopping": true`. Each event also names its `node`, `"self"` for the server's own sessions. `shells` counts the shell commands the session runs, background ones included. `running_shells` lists the newest 8 of them, oldest first, each as `{"call_id": "…", "started_at_ms": …}` with the tool call that started it and when it started in Unix milliseconds, plus `"subagent"` when the call is in a subagent's conversation and `"task"` when the command runs as a background task. `started_at_ms` is 0 or absent where the holder does not say. Each of `subagents` is `{"id": "…", "name": "…", "started_at_ms": …}`, plus `"background"` with whether it runs in the background, where the holder says. An event has no `shells` where the holder does not say, such as a linked process too old to tell, and no `running_shells` where the holder lists none. A session of a [linked process](/docs/serve/nodes/) has `held_by` as `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`, where `kind` is `"tui"`, `"headless"`, or `"server"`, and its `holder` is `"terminal"` for a TUI and `"server"` otherwise. `tenure` rises each time another process behind the same instance takes the session over, as another TUI of a `caudra node` does. Once that process's link ends, its sessions stay listed with `"offline": true`, since they may still run there.
+- Point at a row for a card naming the first three subagents and counting the rest and running commands.
+- The actions menu names up to eight subagents and counts commands. On touch screens, use the button or touch and hold the row. Finished subagents leave both lists.
 
-The optional `todos` field in `SessionStatus` summarizes the main agent's todo list, including lists from linked processes. `done`, `cancelled`, and `total` count the whole list. `items` holds up to 48 consecutive entries around the focus with `text` and `status`, fewer when their text is long. `first` is the index of the first entry in the full list. `focus` is the index of the item in progress or the first pending item, and is absent when neither exists. Both indices start at zero. The sidebar can show this progress without opening the chat.
+Both lists offer the same actions:
+
+| Select | Result |
+| --- | --- |
+| Subagent name | Opens the session, scrolls to the starting call, and opens the subagent conversation. |
+| Shell command count | Scrolls to the newest running command and opens its card. For a background command on a wide screen, `Tasks` also opens at that task. |
+
+### Terminal sessions
+
+A terminal icon marks a TUI session and its card says `in terminal`. For a [linked node](/docs/serve/nodes/), the row shows `terminal on` and the node label. The mark disappears when the TUI exits or is killed.
+
+The server reports changes to its own sessions and receives live updates from linked TUIs and `caudra node`.
+
+- On Linux and macOS, even with `[link] auto_local` off or after `/link off`, the TUI or `caudra node` keeps a local-control link to the server sharing its state directory. The link carries only session ownership, status, and requests to [move a session to the server](/docs/serve/composer/#take-over-a-session).
+- A Windows TUI does not link to a local server. Its sessions show only `in terminal`.
+
+## Status event fields
+
+After `snapshot`, each changed session gets a `status` event such as `{"session": "…", "state": …, "subagents": […], "more": 0, "holder": "server"}`.
+
+| Field | Meaning |
+| --- | --- |
+| `node` | Node ID or `"self"` for the server |
+| `state` | `"working"`, `"idle"`, `"done"`, `"error"`, a blocked state, or `null` when unreported. `"working"` covers a running turn and any subagents or shell commands still running afterward, including background work. |
+| Blocked `state` | `{"blocked": "permission"}`, `{"blocked": "secret"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, or `{"blocked": "plan"}` |
+| `holder` | `"terminal"` for a TUI, `"server"` otherwise, or `null` when closed everywhere. `"stopping": true` marks a server-closed session still stopping. |
+| `held_by` | For a [linked process](/docs/serve/nodes/), `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`. `kind` is `"tui"`, `"headless"`, or `"server"`. `tenure` increases on takeover by another process behind the same instance, such as another TUI of a `caudra node`. |
+| `"offline": true` | The process disconnected. Sessions stay listed because they can still run there. |
+| `subagents` | Each has `{"id": "…", "name": "…", "started_at_ms": …}` plus `"background"` when the holder reports whether it runs in the background. |
+| `shells` | Running command count including background commands. Omitted when unreported, for example by an older process. |
+| `running_shells` | Newest 8 running commands, oldest first. Omitted when none listed. Each has `{"call_id": "…", "started_at_ms": …}` for the starting tool call and Unix time in milliseconds. Unknown time is `0` or absent. `"subagent"` identifies a subagent call and `"task"` a background task. |
+
+### Todo progress
+
+The optional `todos` field in `SessionStatus` shows main-agent progress in the sidebar without opening chat, including for linked sessions.
+
+| Field | Meaning |
+| --- | --- |
+| `done`, `cancelled`, `total` | Counts across the full list |
+| `items` | Up to 48 consecutive entries around the focus with `text` and `status`. Long text reduces the count. |
+| `first` | Zero-based index of the first included entry in the full list |
+| `focus` | Zero-based index of the in-progress item or first pending item. Absent if neither exists. |

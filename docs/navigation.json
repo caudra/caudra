@@ -62,6 +62,8 @@
         "serve/hub-library",
         "serve/events",
         "serve/api",
+        "serve/media-api",
+        "serve/workbench-api",
         "serve/node-api",
         "computers",
         "connect",

@@ -40,6 +40,7 @@ mod tool_roster;
 mod tool_todos;
 mod work_nudge;
 
+pub(crate) use call_ids::ProjectedCallIds;
 pub use call_ids::SessionCallIds;
 #[cfg(test)]
 pub(crate) use compaction::CACHED_SUMMARY_TEXT_ONLY;

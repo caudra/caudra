@@ -4,8 +4,9 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
-    CatalogProvider, FORMAT, FastPricing, ImageModel, ImagePricing, MAX_CATALOG_MODELS,
-    MAX_PROVIDERS, MAX_TOKENS, Payload, Period, Pricing, Provider, Snapshot,
+    CatalogProvider, EmbeddingModel, EmbeddingPricing, EntryPricePeriod, FORMAT, FastPricing,
+    ImageModel, ImagePricing, MAX_CATALOG_MODELS, MAX_PROVIDERS, MAX_TOKENS, Payload, Period,
+    Pricing, Provider, Snapshot,
 };
 
 const FORMAT_MESSAGE: &str = "unsupported model-file format; expected 1";
@@ -30,6 +31,11 @@ const IMAGE_BACKEND_MESSAGE: &str = "image model backend must not be empty";
 const IMAGE_ID_MESSAGE: &str = "image model id must not be empty";
 const IMAGE_DUPLICATE_MESSAGE: &str = "image model id must be unique within its backend";
 const IMAGE_DEFAULT_MESSAGE: &str = "at most one default image model is allowed per backend";
+const EMBEDDING_BACKEND_MESSAGE: &str = "embedding model backend must not be empty";
+const EMBEDDING_DUPLICATE_MESSAGE: &str =
+    "embedding model prefix must be unique within its backend";
+const PERIOD_COUNT_MESSAGE: &str = "an entry may have at most one price period";
+const UNBOUNDED_MESSAGE: &str = "price period needs a from or an until date";
 const FAMILY_CHANGE_MESSAGE: &str = "a published provider must keep its family, because a Caudra that does not know the new family drops the whole provider";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -56,13 +62,12 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), Vec<Issue>> {
         validate_provider(provider, &path, &mut issues);
     }
     for (index, model) in snapshot.payload.decision_models.iter().enumerate() {
-        validate_pricing(
-            &model.pricing,
-            &format!("/decision_models/{index}/pricing"),
-            &mut issues,
-        );
+        let path = format!("/decision_models/{index}");
+        validate_pricing(&model.pricing, &format!("{path}/pricing"), &mut issues);
+        validate_entry_periods(&model.price_periods, &path, &mut issues, validate_pricing);
     }
     validate_image_models(&snapshot.payload.image_models, &mut issues);
+    validate_embedding_models(&snapshot.payload.embedding_models, &mut issues);
     let count: usize = snapshot
         .payload
         .catalog
@@ -302,35 +307,104 @@ fn validate_image_models(models: &[ImageModel], issues: &mut Vec<Issue>) {
         if model.default && !defaults.insert(&model.backend) {
             issue(issues, &format!("{path}/default"), IMAGE_DEFAULT_MESSAGE);
         }
-        let pricing_path = format!("{path}/pricing");
-        let named: Vec<(&str, f64)> = match &model.pricing {
-            ImagePricing::PerImage {
-                image,
-                by_quality,
-                input_image,
-            } => [("image", *image), ("input_image", *input_image)]
-                .into_iter()
-                .chain(by_quality.values().map(|value| ("by_quality", *value)))
-                .collect(),
-            ImagePricing::PerMegapixel {
-                first,
-                extra,
-                input,
-            } => vec![("first", *first), ("extra", *extra), ("input", *input)],
-            ImagePricing::Tokens {
-                text_input,
-                image_input,
-                image_output,
-            } => vec![
-                ("text_input", *text_input),
-                ("image_input", *image_input),
-                ("image_output", *image_output),
-            ],
-            ImagePricing::Subscription | ImagePricing::Unknown => Vec::new(),
-        };
-        for (name, value) in named {
-            price(value, &format!("{pricing_path}/{name}"), issues);
+        validate_image_pricing(&model.pricing, &format!("{path}/pricing"), issues);
+        validate_entry_periods(&model.price_periods, &path, issues, validate_image_pricing);
+    }
+}
+
+fn validate_image_pricing(pricing: &ImagePricing, path: &str, issues: &mut Vec<Issue>) {
+    let named: Vec<(&str, f64)> = match pricing {
+        ImagePricing::PerImage {
+            image,
+            by_quality,
+            input_image,
+        } => [("image", *image), ("input_image", *input_image)]
+            .into_iter()
+            .chain(by_quality.values().map(|value| ("by_quality", *value)))
+            .collect(),
+        ImagePricing::PerMegapixel {
+            first,
+            extra,
+            input,
+        } => vec![("first", *first), ("extra", *extra), ("input", *input)],
+        ImagePricing::Tokens {
+            text_input,
+            image_input,
+            image_output,
+        } => vec![
+            ("text_input", *text_input),
+            ("image_input", *image_input),
+            ("image_output", *image_output),
+        ],
+        ImagePricing::Subscription | ImagePricing::Unknown => Vec::new(),
+    };
+    for (name, value) in named {
+        price(value, &format!("{path}/{name}"), issues);
+    }
+}
+
+fn validate_embedding_models(models: &[EmbeddingModel], issues: &mut Vec<Issue>) {
+    let mut prefixes = HashSet::new();
+    for (index, model) in models.iter().enumerate() {
+        let path = format!("/embedding_models/{index}");
+        if model.backend.is_empty() {
+            issue(
+                issues,
+                &format!("{path}/backend"),
+                EMBEDDING_BACKEND_MESSAGE,
+            );
         }
+        if model.prefixes.is_empty() {
+            issue(issues, &format!("{path}/prefixes"), EMPTY_PREFIXES_MESSAGE);
+        }
+        for (index, prefix) in model.prefixes.iter().enumerate() {
+            let prefix_path = format!("{path}/prefixes/{index}");
+            if prefix.is_empty() {
+                issue(issues, &prefix_path, EMPTY_PREFIX_MESSAGE);
+            }
+            if !prefixes.insert((&model.backend, prefix)) {
+                issue(issues, &prefix_path, EMBEDDING_DUPLICATE_MESSAGE);
+            }
+        }
+        if let Some(value) = model.max_input_tokens {
+            tokens(value, &format!("{path}/max_input_tokens"), issues);
+        }
+        validate_embedding_pricing(&model.pricing, &format!("{path}/pricing"), issues);
+        validate_entry_periods(
+            &model.price_periods,
+            &path,
+            issues,
+            validate_embedding_pricing,
+        );
+    }
+}
+
+fn validate_embedding_pricing(pricing: &EmbeddingPricing, path: &str, issues: &mut Vec<Issue>) {
+    price(pricing.input, &format!("{path}/input"), issues);
+    if let Some(value) = pricing.batch_input {
+        price(value, &format!("{path}/batch_input"), issues);
+    }
+}
+
+/// The `price_periods` of a decision, image or embedding entry: at most one,
+/// with bounds that leave days inside, priced as the entry's own `pricing` is.
+fn validate_entry_periods<P>(
+    periods: &[EntryPricePeriod<P>],
+    path: &str,
+    issues: &mut Vec<Issue>,
+    validate_pricing: fn(&P, &str, &mut Vec<Issue>),
+) {
+    for (index, period) in periods.iter().enumerate() {
+        let period_path = format!("{path}/price_periods/{index}");
+        if index > 0 {
+            issue(issues, &period_path, PERIOD_COUNT_MESSAGE);
+        }
+        let during = &period.during;
+        if during.from.is_none() && during.until.is_none() {
+            issue(issues, &format!("{period_path}/during"), UNBOUNDED_MESSAGE);
+        }
+        validate_period(during, &format!("{period_path}/during"), issues);
+        validate_pricing(&period.pricing, &format!("{period_path}/pricing"), issues);
     }
 }
 
@@ -460,13 +534,17 @@ mod tests {
         PERIOD_MESSAGE, PREFIX_MESSAGE, PRICE_MESSAGE, PROVIDER_COUNT_MESSAGE, REFERENCE_MESSAGE,
         SLUG_MESSAGE, TIER_MESSAGE, TOKEN_MESSAGE, URL_MESSAGE, validate,
     };
+    use super::{
+        EMBEDDING_BACKEND_MESSAGE, EMBEDDING_DUPLICATE_MESSAGE, PERIOD_COUNT_MESSAGE,
+        UNBOUNDED_MESSAGE,
+    };
     use super::{FAMILY_CHANGE_MESSAGE, PROVIDER_REQUIRES_MESSAGE, validate_successor};
     use super::{
         IMAGE_BACKEND_MESSAGE, IMAGE_DEFAULT_MESSAGE, IMAGE_DUPLICATE_MESSAGE, IMAGE_ID_MESSAGE,
     };
     use crate::{
-        Availability, CatalogModel, Family, MAX_CATALOG_MODELS, MAX_PROVIDERS, MAX_TOKENS, Period,
-        Snapshot, tests::fixture,
+        Availability, CatalogModel, Family, ImagePricing, MAX_CATALOG_MODELS, MAX_PROVIDERS,
+        MAX_TOKENS, Period, Snapshot, tests::fixture,
     };
 
     const PERIOD_POINTER: &str = "/providers/0/price_periods/0/during";
@@ -539,6 +617,12 @@ mod tests {
     #[test_case("/image_models/0/pricing/input_image"; "image_input")]
     #[test_case("/image_models/1/pricing/extra"; "image_per_megapixel")]
     #[test_case("/image_models/2/pricing/image_output"; "image_tokens")]
+    #[test_case("/decision_models/0/price_periods/0/pricing/input"; "decision_period")]
+    #[test_case("/decision_models/0/price_periods/0/pricing/cache_read"; "decision_period_cache")]
+    #[test_case("/image_models/0/price_periods/0/pricing/image"; "image_period")]
+    #[test_case("/embedding_models/0/pricing/input"; "embedding")]
+    #[test_case("/embedding_models/0/pricing/batch_input"; "embedding_batch")]
+    #[test_case("/embedding_models/0/price_periods/0/pricing/input"; "embedding_period")]
     #[test_case("/catalog/catalog/models/model/cost/input"; "catalog")]
     #[test_case("/catalog/catalog/models/model/cost/tiers/0/input"; "catalog_tier")]
     fn negative_prices_are_rejected(pointer: &str) {
@@ -563,6 +647,80 @@ mod tests {
             &format!("/image_models/{index}/{field}"),
             message,
         );
+    }
+
+    #[test_case(1, "backend", json!("openai"), "/embedding_models/1/prefixes/0", json!(["embed-a"]), EMBEDDING_DUPLICATE_MESSAGE; "duplicate_prefix")]
+    #[test_case(0, "backend", json!(""), "/embedding_models/0/backend", json!(["embed-a"]), EMBEDDING_BACKEND_MESSAGE; "empty_backend")]
+    #[test_case(0, "backend", json!("openai"), "/embedding_models/0/prefixes", json!([]), EMPTY_PREFIXES_MESSAGE; "no_prefixes")]
+    #[test_case(0, "backend", json!("openai"), "/embedding_models/0/prefixes/0", json!([""]), EMPTY_PREFIX_MESSAGE; "empty_prefix")]
+    fn embedding_models_are_checked(
+        index: usize,
+        field: &str,
+        value: Value,
+        pointer: &str,
+        prefixes: Value,
+        message: &str,
+    ) {
+        let mut snapshot = serde_json::to_value(fixture()).unwrap();
+        snapshot["embedding_models"][index][field] = value;
+        snapshot["embedding_models"][index]["prefixes"] = prefixes;
+        assert_issue(&serde_json::from_value(snapshot).unwrap(), pointer, message);
+    }
+
+    #[test_case("/decision_models/0", json!({"from": "2027-01-01", "until": "2026-01-01"}), PERIOD_MESSAGE; "decision_reversed")]
+    #[test_case("/decision_models/0", json!({"from": "2026-06-01", "until": "2026-06-01"}), PERIOD_MESSAGE; "decision_empty")]
+    #[test_case("/decision_models/0", json!({}), UNBOUNDED_MESSAGE; "decision_unbounded")]
+    #[test_case("/image_models/0", json!({"from": "2027-01-01", "until": "2026-01-01"}), PERIOD_MESSAGE; "image_reversed")]
+    #[test_case("/image_models/0", json!({"from": "2026-06-01", "until": "2026-06-01"}), PERIOD_MESSAGE; "image_empty")]
+    #[test_case("/embedding_models/0", json!({"from": "2027-01-01", "until": "2026-01-01"}), PERIOD_MESSAGE; "embedding_reversed")]
+    #[test_case("/embedding_models/0", json!({}), UNBOUNDED_MESSAGE; "embedding_unbounded")]
+    fn entry_price_periods_need_days_inside(entry: &str, during: Value, message: &str) {
+        let mut snapshot = serde_json::to_value(fixture()).unwrap();
+        *snapshot
+            .pointer_mut(&format!("{entry}/price_periods/0/during"))
+            .unwrap() = during;
+        assert_issue(
+            &serde_json::from_value(snapshot).unwrap(),
+            &format!("{entry}/price_periods/0/during"),
+            message,
+        );
+    }
+
+    #[test_case("/decision_models/0", None; "decision_duplicate")]
+    #[test_case("/image_models/0", None; "image_duplicate")]
+    #[test_case("/embedding_models/0", None; "embedding_duplicate")]
+    #[test_case("/decision_models/0", Some(json!({"from": "2028-01-01"})); "decision_disjoint")]
+    #[test_case("/image_models/0", Some(json!({"until": "2026-01-01"})); "image_disjoint")]
+    fn an_entry_has_at_most_one_price_period(entry: &str, during: Option<Value>) {
+        let mut snapshot = serde_json::to_value(fixture()).unwrap();
+        let periods = snapshot
+            .pointer_mut(&format!("{entry}/price_periods"))
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        let mut second = periods[0].clone();
+        if let Some(during) = during {
+            second["during"] = during;
+        }
+        periods.push(second);
+        assert_issue(
+            &serde_json::from_value(snapshot).unwrap(),
+            &format!("{entry}/price_periods/1"),
+            PERIOD_COUNT_MESSAGE,
+        );
+    }
+
+    #[test]
+    fn an_image_period_with_a_future_pricing_type_is_accepted() {
+        let mut snapshot = serde_json::to_value(fixture()).unwrap();
+        snapshot["image_models"][0]["price_periods"][0]["pricing"] =
+            json!({"type": "per_second", "gpu": "h100"});
+        let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(
+            snapshot.payload.image_models[0].price_periods[0].pricing,
+            ImagePricing::Unknown
+        );
+        assert_eq!(validate(&snapshot), Ok(()));
     }
 
     #[test_case(f64::NAN; "nan")]

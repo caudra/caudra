@@ -97,30 +97,19 @@ fn write_disabling_section(out: &mut String) {
     writeln!(
         out,
         "\n## Disabling tools\n\n\
-         `agent.disabled_tools` withholds a tool from the model. Entries are built-in tool names, \
-         tools that Lua plugins register, an MCP tool as `server.tool`, or a whole MCP server as \
-         `server.*`. An unknown name fails \
-         at startup with the list of valid names. A project list extends the global one, so a \
-         project can restrict further and cannot re-enable what the global config turned off.\n\n\
+         `agent.disabled_tools` hides tools from the model.\n\n\
+         Use built-in or experimental Lua tool names, `server.tool` for MCP tools, or `server.*` for a whole server. \
+         Unknown names stop startup and list valid names. Projects can extend the global list but cannot restore disabled tools.\n\n\
          ```toml\n\
          [agent]\n\
          disabled_tools = [\"shell\", \"file_write\", \"github.*\"]\n\
          ```\n\n\
-         `--disallowed-tools` does the same for one run and accepts the same names. \
-         `plugins.<name>.enabled = false` still works and maps to the tools that plugin was \
-         replaced by, so `plugins.bash` turns off `shell`.\n\n\
-         {companions} {verb} available whatever the lists say. The agent calls {pronoun} on its \
-         own to page through a truncated result.\n\n\
-         Run [`caudra tools`](/docs/cli/) to see the resulting set, including which rule turned \
-         each tool off, or `/tools` inside a session for a \
-         [mode-aware inventory](/docs/context/#inspect-the-active-window). To keep \
-         a tool available but gate every call, use a `deny` or `prompt` default in \
-         [Permissions](/docs/permissions/) instead.\n\n\
-         [System prompt profiles](/docs/system-prompts/#choose-tool-availability) can make \
-         eligible tools eager or disabled for one actor. Pass \
-         `--system-prompt-profile NAME` to `caudra tools` or `caudra prompt --tools` to inspect \
-         that profile. A profile cannot re-enable tools excluded by config, CLI flags, \
-         mode, or runtime requirements."
+         - `--disallowed-tools` takes the same names for one run. `plugins.<name>.enabled = false` disables the corresponding tools, such as `shell` for `plugins.bash`.\n\
+         - {companions} {verb} available whatever these lists say. The agent calls {pronoun} to page through truncated results.\n\
+         - To keep tools visible but check every call, set a `deny` or `prompt` default in [Permissions](/docs/permissions/).\n\n\
+         [`caudra tools`](/docs/cli/) lists tools and disabling rules. `/tools` shows the [current mode](/docs/context/#inspect-the-active-window).\n\n\
+         [System prompt profiles](/docs/system-prompts/#choose-tool-availability) can mark eligible tools eager or disabled for one agent. \
+         Config, CLI, mode, and runtime restrictions still apply. Inspect a profile with `--system-prompt-profile NAME` on `caudra tools` or `caudra prompt --tools`."
     )
     .unwrap();
 }
@@ -141,13 +130,10 @@ fn write_code_hosted_section(out: &mut String) {
     writeln!(
         out,
         "\n## Reached from `code`\n\n\
-         Every tool the model can call is declared in the request upfront. These built-ins are \
-         not: a [`code`](/docs/code/#tools-reached-from-code) snippet calls them through a \
-         module, and a direct call is refused \
-         with the module call to make instead. They keep their permission keys, rules, and cards, \
-         so `agent.disabled_tools` and [Permissions](/docs/permissions/) treat them as before. \
-         Turn a module off with its tool's group, and [`caudra tools`](/docs/cli/) lists each one \
-         as `on` with the reason ``{REASON_CODE_MODULE}``.\n\n\
+         The model calls these tools through modules in [`code`](/docs/code/#tools-reached-from-code).\n\n\
+         - A direct call fails with the module call to use instead.\n\
+         - Tool cards, [permission rules](/docs/permissions/), and `agent.disabled_tools` use the same tool keys. Disable the tool group to disable the module.\n\
+         - [`caudra tools`](/docs/cli/) lists enabled tools as `on` with ``{REASON_CODE_MODULE}``.\n\n\
          | Tool | Module call |\n|------|-------------|"
     )
     .unwrap();
@@ -280,9 +266,17 @@ fn write_tool_entry(out: &mut String, name: &str, info: &ToolInfo) {
 fn section_notes(section: &str) -> &'static [&'static str] {
     match section {
         CODE_INTELLIGENCE => &[
-            "The code tools and `file_index` read 39 languages and formats: Rust, Python, TypeScript, JavaScript, Gleam, Go, HTML, Java, C, C++, CUDA, Objective-C, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown, Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake, Protobuf, XML, and TLA+.",
-            "Every count and reach set is a lower bound. A call made through dynamic dispatch, a callback, or a macro adds no edge, so a count of zero means that none was found. A symbol name that matches nothing is refused with up to five close matches to try.",
+            "Code tools and `file_index` read 39 languages and formats.",
+            "Rust, Python, TypeScript, JavaScript, Gleam, Go, HTML, Java, C, C++, CUDA, Objective-C, C#, Ruby, PHP, Swift, Kotlin, Scala, Bash, Lua, Elixir, Markdown, Typst, Bazel/Starlark, Zig, Nix, Dart, TOML, YAML, SQL, CSS, JSON, HCL, Containerfile, Make, CMake, Protobuf, XML, and TLA+.",
+            "Counts and reach are lower bounds. A call through dynamic dispatch, a callback, or a macro adds no edge, so zero means none was found. A symbol name that matches nothing is refused with up to five close matches. A name that files use but the tree never defines, such as a library function, is refused as external, with a few of the files that use it.",
         ],
+        "File Operations" => &["File tools search, read, and change workspace files."],
+        "Execution & Control" => &["Execution tools run commands and manage ongoing work."],
+        "Agent & Knowledge" => {
+            &["The agent uses these tools to delegate work and manage session knowledge."]
+        }
+        "Media" => &["Media tools work with images and documents."],
+        "Web" => &["Web tools search, fetch pages, and interact with a browser."],
         _ => &[],
     }
 }
@@ -290,39 +284,65 @@ fn section_notes(section: &str) -> &'static [&'static str] {
 /// Paragraphs a tool's entry carries between its summary and its parameters.
 fn tool_notes(name: &str) -> &'static [&'static str] {
     match name {
-        "task" => &[
-            "Tasks wait for their final result by default. In the TUI, ACP, and the persistent stream-JSON SDK, the model passes `background: true` for independent work and gets an admission receipt instead. Print always waits and omits `background`. See [background tasks](/docs/sessions/background-tasks/) for automatic continuation, inspection, and shutdown. `batch` alone does not make waiting calls return early. Resume a task ID only after its invocation settles.",
-        ],
+        "task" => &[r#"Tasks wait for a final result by default.
+
+- In the TUI, ACP, and persistent stream-JSON SDK, `background: true` returns a receipt for independent work. See [background tasks](/docs/sessions/background-tasks/) for continuation, inspection, and shutdown.
+- `--print` always waits and omits `background`. `batch` alone never returns waiting calls early.
+- Resume a task ID only after its current run ends."#],
         "file_edit" | "file_apply_patch" => &[
-            "Each model is offered one editor. GPT-5 and later GPT models and the o3, o4, and Codex families get `file_apply_patch`, the patch format they were trained on. Every other model gets `file_edit`.",
+            "Each model gets one editor. GPT-5 and later GPT models, o3, o4, and Codex get `file_apply_patch`. Other models get `file_edit`.",
         ],
         "file_glob" | "file_grep" => &[
-            "A search that reaches its bounds returns what it found instead of failing. The result then reports how much was withheld, and the tool card says how far the scan got, so an absent match is distinguishable from an unsearched file.",
-            "A directory search skips the `.git`, `.ssh`, and `.workcell` directories below it and these credential files, in any letter case: `.env` and `.env.*`, `.npmrc`, `.pypirc`, `.netrc`, files ending in `.key`, and the SSH private keys `id_rsa`, `id_dsa`, `id_ecdsa`, and `id_ed25519`. Naming one of these files by its path still reaches it, subject to [permissions](/docs/permissions/).",
+            r#"At a search limit, results report omitted matches and the card shows how far the scan reached.
+
+Directory searches skip these names regardless of case:
+
+- Directories: `.git`, `.ssh`, `.workcell`
+- Credential files: `.env`, `.env.*`, `.npmrc`, `.pypirc`, `.netrc`, `*.key`
+- SSH keys: `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`
+
+Explicit file paths still work subject to [permissions](/docs/permissions/)."#,
         ],
         "view_image" => &["Only models that accept images are offered `view_image`."],
         "code_intel" => &[
-            "Off by default. Set `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel).",
+            "`code_intel` is off by default. Enable it with `tool = true` under [`[code_intel]`](/docs/configuration/#code-intel).",
         ],
         "code" => &[
-            "Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.",
-            "A snippet has no file system, network, environment variables, timers, or subprocesses, and runs under time and memory limits. Caudra type-checks it first, and a snippet that fails the check never runs. A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt.",
-            "Caudra records each call a snippet makes, and what `Date.now()` and `Math.random()` return. When Caudra stops during a run, the next load of its session resumes the run from that record instead of repeating the calls it finished, and the result arrives as a report.",
-            "Enabled servers and their tools reach the model in a `# MCP servers` reminder, so a server connecting or changing its tools never changes the tool definitions. Each server call a snippet makes goes through [permissions](/docs/permissions/rules/#mcp-tool-calls) on its own, and reading a resource asks first.",
+            r#"Every session supports local JavaScript and TypeScript [snippets](/docs/code/), including [history search](/docs/code/#search-past-conversations) and decision helpers, with or without [MCP](/docs/mcp/#code-mode).
+
+- Variables last one run. `store()` keeps JSON for later runs in the conversation.
+- Snippets must pass type checks and have time and memory limits. They lack direct filesystem, network, environment, timer, and subprocess access. Local computations need no prompt.
+- Reloading after interruption resumes without repeating completed calls. The result arrives as a report.
+- `# MCP servers` updates the model's server list without changing tool definitions. Each call follows [MCP permissions](/docs/permissions/rules/#mcp-tool-calls) separately. Resource reads ask first."#,
         ],
         "shell" => &[
-            "In the TUI, ACP, and the persistent stream-JSON SDK, a call waits for up to `agent.shell_foreground_limit_secs` (10 minutes by default). A command still running then moves to the background without a restart: the call returns a receipt with the output so far, reduced by the same filter as the final result, and the result arrives when the command exits or reaches its `timeoutSec` deadline. `background: true` starts a command in the background at once. Print always waits, with no limit. The result's status line gives the exit code and, for a command that ran a second or more, how long it took, so the model can set a later `timeoutSec` from it. See [execution policies](/docs/sessions/background-tasks/#execution-policies) for frontend support and child-owned command results.",
-            "Caudra shows unfiltered output while the command runs. After completion, the TUI switches to the filtered model-facing result when Workcell reduced it. The output footer names every reduction that ran and toggles between filtered and raw views. Filtering is enabled by default and never changes the reviewed command or structured capture. Set `agent.shell_output_filter = false` or use `--no-rtk` to disable it.",
-            "A rule that would report success applies only when the command exited zero, so a failure is never shown as a success. When a failing command reaches a rule's line cap, the result keeps its first and last lines. Filtering never makes a result larger than the raw output, and a filtered result ends with a `[filtered: …]` line that names the stages which changed it. Most rules come from [RTK](https://github.com/rtk-ai/rtk), credited in Workcell's notice file.",
-            "A progress bar redraws a row instead of printing lines. Caudra renders both the live view and the capture as a terminal would show them, so a bar appears as one updating row rather than a single very long line, and the output printed before it is not pushed out of the retained window. Rendering is decoding rather than filtering, so `--no-rtk` does not disable it. The footer reports how many frames were absorbed.",
-            "Commands start from a cleared environment. [Shell host configuration](/docs/cli/#shell-host-configuration) lists the variables they receive.",
+            r#"In the TUI, ACP, and persistent stream-JSON SDK, `shell` waits up to `agent.shell_foreground_limit_secs` (10 minutes by default).
+
+- Longer commands continue in the background without restarting. The receipt includes output so far under the final result's filter. The result arrives at exit or `timeoutSec`.
+- `background: true` starts in the background immediately. `--print` always waits without a foreground limit. See [execution policies](/docs/sessions/background-tasks/#execution-policies) for clients and subagent results.
+- The status line shows the exit code and durations of at least one second to help set `timeoutSec`.
+- Commands start with a cleared environment and receive [configured variables](/docs/cli/#shell-host-configuration)."#,
+            r#"The TUI shows live output unfiltered and switches to the model's filtered result on completion.
+
+- The footer lists reductions and switches between raw and filtered views. `[filtered: …]` names the changes. Most rules come from [RTK](https://github.com/rtk-ai/rtk).
+- Filtering defaults to on. `agent.shell_output_filter = false` or `--no-rtk` disables it. The reviewed command and structured capture stay unchanged.
+- Only exit code zero permits a success summary. At a line limit, failures keep their first and last lines. Filtered results never exceed the original size.
+- A progress bar shows as one updating row in live and captured output, so it never pushes earlier lines out. `--no-rtk` leaves this on. The footer counts the absorbed frames."#,
         ],
         "webfetch" => &[
-            "Every URL is checked before a connection opens. A private, loopback, link-local, or carrier-grade NAT address is refused, including an IPv6 form that maps to one, and so is a special-use name such as `localhost`, `.local`, or `home.arpa`. Every address a name resolves to must pass, and the connection goes only to those checked addresses. Up to 5 redirects are followed, each checked the same way, and a redirect to another origin carries only the `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`, `Range`, and `User-Agent` headers. With a proxy configured, the proxy resolves the name and the URL checks still run locally. To let `webfetch` reach a local or tailnet server, list it under [`[web]`](/docs/configuration/#web).",
-            "`webfetch` sends a desktop browser's `User-Agent` and retry once with Caudra's own when Cloudflare answers with a bot challenge. Set `user_agent` under [`[web]`](/docs/configuration/#web) to send another. `websearch` sends the same.",
-            "Text is decoded in the character set the response declares through a byte-order mark, the `Content-Type` header, or an HTML `<meta>` tag, and as UTF-8 otherwise. Up to 5 MiB of a response is read, and the model receives at most 2,000 lines or 50 KiB. Cut text ends with a line that names the limit, such as `[truncated: showing 1999 of 2105 lines]`.",
-            "With the default `pdfMode` of `extract`, a PDF of up to 6 MiB and 200 pages arrives as its text. There is no OCR, so a scanned PDF yields little text. With `pdfMode` set to `attachment`, a model that reads PDFs receives the file itself inside the tool result. That covers Claude through an Anthropic API key, a Claude login, or Bedrock, and a custom model on an `anthropic` or `openai-responses` provider that sets [`supports_pdf`](/docs/providers/#model-fields). The PDFs in one request may use a quarter of the context window, counted at 4,500 tokens a page and capped at 100 pages, and an older PDF that no longer fits is replaced by a note that names it. A PDF over that budget, and every PDF for a model that does not read them, arrives as extracted text whose first line says why. Saved sessions keep only a PDF's URL, name, and page count. See [Fetched PDFs](/docs/sessions/#fetched-pdfs).",
-            "When the HTML holds little readable text and the session can reach the built-in browser of a running `caudra serve`, the page loads there again so its scripts can write it, under the same private-network checks. When the render reads better, `webfetch` keeps it and says `rendered: true`. See [Pages that need JavaScript](/docs/web-search/#pages-that-need-javascript).",
+            r#"`webfetch` checks each URL before connecting and follows up to 5 redirects under the same rules.
+
+- By default it rejects private, loopback, link-local, and carrier-grade NAT addresses, including mapped IPv6 forms, and special-use names such as `localhost`, `.local`, and `home.arpa`. Every resolved address must pass. Connections use only checked addresses. A proxy resolves names itself, but local URL checks still apply. List local or tailnet servers in [`[web]`](/docs/configuration/#web).
+- Across origins, only `Accept`, `Accept-Language`, `Cache-Control`, `Pragma`, `Range`, and `User-Agent` headers follow redirects.
+- `webfetch` and `websearch` send a desktop browser's `User-Agent`. A Cloudflare challenge triggers one retry with Caudra's header. `user_agent` overrides the default.
+- A byte-order mark, `Content-Type`, or HTML `<meta>` specifies the text encoding. The fallback is UTF-8. Caudra reads up to 5 MiB and sends at most 2,000 lines or 50 KiB. Truncation names the limit, as in `[truncated: showing 1999 of 2105 lines]`.
+- With `web.render_fallback` enabled and a running `caudra serve` browser available, [sparse HTML](/docs/web-search/#pages-that-need-javascript) loads again under the same private-network checks. A more readable result shows `rendered: true`."#,
+            r#"`pdfMode` controls delivery of [fetched PDFs](/docs/sessions/#fetched-pdfs).
+
+- `extract` (default) returns text from up to 6 MiB and 200 pages. Scans yield little text without OCR.
+- `attachment` sends the file to Claude through an Anthropic key, subscription, or Bedrock, or to custom `anthropic` and `openai-responses` models with [`supports_pdf`](/docs/providers/#model-fields). Anthropic's terms limit Pro and Max subscriptions to official clients.
+- PDFs share a quarter of the request window at 4,500 tokens per page, up to 100 pages. A note names displaced older PDFs. Oversized files and unsupported models get extracted text with the reason first.
+- Saved sessions keep only the URL, name, and page count."#,
         ],
         _ => &[],
     }
@@ -426,20 +446,20 @@ pub fn generate() -> String {
     let mut out = page_header("Tools", "Every built-in tool and its parameters.");
     writeln!(
         out,
-        "Caudra ships with {total} built-in tools in this reference. \
-         Availability depends on the selected workspace backend."
+        r#"Caudra includes {total} built-in tools, with availability depending on the workspace backend.
+
+`plan` reads or replaces the current session's plan.
+
+- `{{"action":"read"}}` reads it. `{{"action":"write","content":"Complete plan document"}}` replaces it. The tool accepts no path, reference, or session selector. It cannot patch, approve, or switch modes.
+- Entering `Plan` creates the plan. It survives `Implement` and mode changes, and returning to `Plan` revises the same document.
+- The main agent can read and replace the plan in `Plan` and `Build` subject to its profile and [permissions](/docs/permissions/#plan-mode). Foreground and background subagents, including tasks, can only read it.
+- Without a plan, `/tools` and `caudra tools` show `plan` as `off` with `{PLAN_REQUIRED}`.
+
+`Implement` and `Clear-and-Implement` capture the validated plan before switching modes or clearing the session. The model receives a `Build` request starting with "Implement the plan from `<path>`." followed by the plan, so no read call is needed. If capture fails, the plan stays available and implementation does not start. `Clear-and-Implement` moves the plan to the new session at the same path and leaves none in the old session.
+
+`memory` reads, writes, and deletes named notes. [`view`, `zoom`, and `search`](/docs/memory/#zoom-and-search) find notes. Writes replace whole notes. Workbench saves check for conflicting revisions."#
     )
     .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
-        out,
-        "First-party file, web, shell, index, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, and cancellation. Caudra owns registration, authorization, retained session output, and model or UI presentation."
-    )
-    .unwrap();
-    writeln!(out, "\nThe single `plan` tool reads or replaces this session's plan. Use `{{\"action\":\"read\"}}` to read it or `{{\"action\":\"write\",\"content\":\"Complete plan document\"}}` to replace it. It accepts no path, reference, or session selector and has no patch, approval, or mode-switch action. A session gets its plan the first time it enters Plan. The plan survives Implement and every mode switch, and returning to Plan revises the same document. The main agent can read and replace it in Plan and Build, subject to the selected profile and [permissions](/docs/permissions/#plan-mode). Tasks and other subagents, in the foreground or background, can only read it. Without a session plan, `/tools` and `caudra tools` list `plan` as off with the reason `{PLAN_REQUIRED}`.").unwrap();
-    writeln!(out, "\nImplement and Clear-and-Implement capture the validated content before they switch to Build or clear the session. The model-visible Build request opens with \"Implement the plan from `<path>`.\" followed by the content, so implementation does not need a tool call to read the plan. A capture failure leaves the plan available and does not start implementation.").unwrap();
-    writeln!(out, "\nClear-and-Implement moves the plan to the new session, and the old session keeps none. The plan keeps its path.").unwrap();
-    writeln!(out, "\nThe `memory` tool reads, writes, and deletes named notes. Its `view`, `zoom`, and `search` commands find the notes worth reading, as [Memory](/docs/memory/#zoom-and-search) describes. Writes replace the complete note. Workbench saves retain revision-conflict checks.").unwrap();
     write_disabling_section(&mut out);
     write_code_hosted_section(&mut out);
 
@@ -522,11 +542,11 @@ mod tests {
         const TASK_HEADING: &str = "### `task` {#task}";
         const EXPECTED: &[&str] = &[
             "Delegate a bounded task to an autonomous subagent",
-            "the model passes `background: true` for independent work",
-            "Print always waits and omits `background`.",
+            "`background: true` returns a receipt for independent work",
+            "`--print` always waits and omits `background`",
             "[background tasks](/docs/sessions/background-tasks/)",
-            "`batch` alone does not make waiting calls return early.",
-            "Resume a task ID only after its invocation settles.",
+            "`batch` alone never returns waiting calls early",
+            "Resume a task ID only after its current run ends",
             "| `output_schema` | any (JSON) | no | JSON Schema (object)",
         ];
         let page = generate();
@@ -548,15 +568,15 @@ mod tests {
         const PLAN_ANCHOR: &str = " {#plan}";
         const EXPECTED: &[&str] = &[
             "no path, reference, or session selector",
-            "returning to Plan revises the same document",
-            "The main agent can read and replace it in Plan and Build",
-            "Tasks and other subagents, in the foreground or background, can only read it.",
+            "returning to `Plan` revises the same document",
+            "The main agent can read and replace the plan in `Plan` and `Build`",
+            "Foreground and background subagents, including tasks, can only read it",
             PLAN_REQUIRED,
-            "model-visible Build request",
-            "A capture failure leaves the plan available",
-            "Clear-and-Implement moves the plan to the new session",
-            "The `memory` tool reads, writes, and deletes named notes",
-            "Workbench saves retain revision-conflict checks",
+            "The model receives a `Build` request starting with",
+            "If capture fails, the plan stays available and implementation does not start",
+            "`Clear-and-Implement` moves the plan to the new session",
+            "`memory` reads, writes, and deletes named notes",
+            "Workbench saves check for conflicting revisions",
         ];
         let page = generate();
         assert!(

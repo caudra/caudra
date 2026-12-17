@@ -143,6 +143,7 @@ export interface ChatState {
   openShell: (sessionId: string, shell: ShellTarget) => void
   /** Reads the page before the first one a child's conversation holds. */
   readEarlier: (sessionId: string, subagentId: string) => void
+  requestEarlierHistory: (sessionId: string) => void
   /** The channel to `sessionId` while it takes prompts, for a request about it. */
   readyChannel: (sessionId: string) => AcpChannel
   /** The chat socket to the server's own node. */
@@ -409,6 +410,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (child !== null) get().openChild(sessionId, child)
       },
       readEarlier: (sessionId, subagentId) => dispatch({ type: "AskedEarlier", sessionId, subagentId }),
+      requestEarlierHistory: (sessionId) => dispatch({ type: "RequestEarlierHistory", sessionId }),
       listTasks: async (sessionId) => {
         const through = connected(sessionId)
         if (!supports(sessionId, LIST_FEATURE)) throw new Error(NEWER_SERVER)

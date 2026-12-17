@@ -22,6 +22,8 @@ export const SESSION_FORK_BEFORE = "_caudra/session/fork"
 export const TASK_GUIDE = "_caudra/task/guide"
 export const TASK_LIST = "_caudra/task/list"
 export const TASK_TRANSCRIPT = "_caudra/task/transcript"
+export const SESSION_TRANSCRIPT = "_caudra/session/transcript"
+export const SESSION_TRANSCRIPT_FEATURE = "session/transcript"
 export const MAX_HAVE_IDS = 256
 export const MAX_HAVE_ID_BYTES = 256
 
@@ -32,7 +34,7 @@ export const FEATURES = [
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
   "task/transcript/tail", "btw", "btw/shared", "session/changes", "mcp/resources", "session/new/model", "diff",
   "changeRequestCompose", "prompt/planChoice", "task/background", "goal/state",
-  "session/observe", "tokens/estimate", "task/output", "shell/control",
+  "session/observe", "tokens/estimate", "task/output", "shell/control", SESSION_TRANSCRIPT_FEATURE,
 ] as const
 export type Feature = (typeof FEATURES)[number]
 
@@ -235,6 +237,19 @@ export const taskBackgroundResultSchema = z.discriminatedUnion("outcome", [
   z.strictObject({ outcome: z.literal("cancelling") }),
   z.strictObject({ outcome: z.literal("not_running"), status: z.string() }),
 ])
+export const sessionTranscriptSchema = z.strictObject({ sessionId: z.string(), cursor: count, snapshotId: z.string() })
+export const sessionTranscriptMetaSchema = z.strictObject({
+  total: count, start: count, end: count, prevCursor: count.nullable(), snapshotId: z.string(),
+})
+export const sessionTranscriptResultSchema = sessionTranscriptMetaSchema.extend({
+  updates: z.array(z.looseObject({ sessionUpdate: z.string() })), snapshotChanged: z.boolean(),
+})
+export type SessionPage = z.infer<typeof sessionTranscriptResultSchema>
+/** What a load answers of the tail it replayed, when the client asked for one. */
+export const sessionLoadTailSchema = z.strictObject({
+  _meta: z.strictObject({ caudra: z.strictObject({ transcript: sessionTranscriptMetaSchema }) }),
+})
+
 export const taskListSchema = z.strictObject({ sessionId: z.string() })
 /** A session's tasks, running and recently settled.
  * A task a subagent started names that subagent's invocation in `owner`. */

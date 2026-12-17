@@ -2210,11 +2210,12 @@ impl BackgroundTasks {
     /// that reply, saved, and delivered once instead of the task running
     /// again. The saved transcript goes, since it is at best a checkpoint from
     /// before the run finished, and continuing reads the session's copy.
-    /// Returns the recovered task ids.
+    /// `histories` reads in the histories of the candidate tasks it is handed,
+    /// and of no other. Returns the recovered task ids.
     pub async fn recover_lost_results(
         &self,
         parent: &[Message],
-        histories: &SubagentHistorySnapshot,
+        histories: impl FnOnce(&HashSet<String>) -> SubagentHistorySnapshot,
         interrupted: &HashSet<String>,
     ) -> Vec<String> {
         let dir = self.0.dir.clone();
@@ -2247,12 +2248,22 @@ impl BackgroundTasks {
                 return Vec::new();
             }
         };
-        let mut recovered = Vec::new();
-        for (record, superseded) in candidates
+        let candidates: Vec<_> = candidates
             .into_iter()
             .filter(|(record, _)| lost_save(record) || cut_off_after_finishing(record, interrupted))
-        {
-            let Some(reply) = finished_reply(&record, parent, histories, superseded) else {
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let histories = histories(
+            &candidates
+                .iter()
+                .map(|(record, _)| record.task_id.clone())
+                .collect(),
+        );
+        let mut recovered = Vec::new();
+        for (record, superseded) in candidates {
+            let Some(reply) = finished_reply(&record, parent, &histories, superseded) else {
                 continue;
             };
             let invocation = record.invocation_id.clone();
@@ -2506,11 +2517,11 @@ impl BackgroundTasks {
 
     /// [`Self::take_restored`], less the tasks whose lost result
     /// [`Self::recover_lost_results`] recovered into `recovered` from the
-    /// session's `history` and subagent `histories`.
+    /// session's `history` and the subagent histories `histories` reads in.
     pub async fn take_restored_recovering(
         &self,
         history: &[HistoryItem],
-        histories: &SubagentHistorySnapshot,
+        histories: impl FnOnce(&HashSet<String>) -> SubagentHistorySnapshot,
     ) -> RestoredWork {
         let mut work = self.take_restored();
         let parent = match project_messages(history) {
@@ -3579,6 +3590,13 @@ impl BackgroundTasks {
         let mut owned = ctx.clone();
         let mut continuation_transcript = None;
         if request.task.is_continuation() {
+            match owned.subagent_history.ensure(&task_id).await {
+                Err(error) if settled_checkpoint.is_none() => return Err(error.to_string()),
+                Err(error) => {
+                    warn!(%task_id, %error, "restarting from the task's saved transcript")
+                }
+                Ok(()) => {}
+            }
             let snapshot = owned.subagent_history.snapshot();
             let selected = if settled_checkpoint.is_some() {
                 None
@@ -4808,6 +4826,7 @@ mod tests {
         },
         background_reminder::RuntimeHealth,
         restart::RestoredWork,
+        subagent_history::{DeferredTask, TaskHistoryError, testing},
         task_guidance::{GuidanceEnd, TaskGuidance, TaskGuidanceChange},
         tools::{
             DEADLINE_EXCEEDED, Deadline, ToolContext,
@@ -4872,9 +4891,10 @@ mod tests {
     const NO_ASK_AFTER_STOP: &str = "a stopped run must not ask a person";
     const ASK_END_DROPPED: &str = "the end of an ask must reach the front ends holding it";
 
-    #[test_case(false; "durable_transcript")]
-    #[test_case(true; "selected_session_copy")]
-    fn continuation_uses_the_selected_history_source(selected: bool) {
+    #[test_case(false, false; "durable_transcript")]
+    #[test_case(true, false; "selected_session_copy")]
+    #[test_case(true, true; "selected_session_copy_the_open_left_unread")]
+    fn continuation_uses_the_selected_history_source(selected: bool, unread: bool) {
         smol::block_on(async {
             let mut fixture = Fixture::failed().await;
             let status = fixture.tasks.status(&fixture.task_id()).unwrap();
@@ -4886,22 +4906,31 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let session_copy = vec![Message::user(REWOUND_PROMPT.into())];
-            fixture.ctx.subagent_history = SubagentHistoryStore::seeded_with_versions(
-                HashMap::from([(status.task_id.clone(), Arc::new(session_copy.clone()))]),
-                if selected {
-                    HashMap::from([(
-                        status.task_id.clone(),
-                        serde_json::from_value(record.spec).unwrap(),
-                    )])
-                } else {
-                    HashMap::new()
-                },
-                if selected {
-                    HashMap::from([(status.task_id.clone(), TASK.into())])
-                } else {
-                    HashMap::new()
-                },
-            );
+            fixture.ctx.subagent_history = if unread {
+                let task = DeferredTask {
+                    spec: Some(serde_json::from_value(record.spec).unwrap()),
+                    version_id: Some(TASK.into()),
+                };
+                let stored = Some(Arc::new(session_copy.clone()));
+                testing::deferring(&status.task_id, task, stored).0
+            } else {
+                SubagentHistoryStore::seeded_with_versions(
+                    HashMap::from([(status.task_id.clone(), Arc::new(session_copy.clone()))]),
+                    if selected {
+                        HashMap::from([(
+                            status.task_id.clone(),
+                            serde_json::from_value(record.spec).unwrap(),
+                        )])
+                    } else {
+                        HashMap::new()
+                    },
+                    if selected {
+                        HashMap::from([(status.task_id.clone(), TASK.into())])
+                    } else {
+                        HashMap::new()
+                    },
+                )
+            };
             let TaskDelivery::Background(resumed) = fixture
                 .tasks
                 .execute(&fixture.ctx, continuation(&status.task_id), true)
@@ -4920,6 +4949,46 @@ mod tests {
                 wire(&admitted),
                 wire(if selected { &session_copy } else { &durable })
             );
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_continuation_whose_unread_history_fails_to_read_admits_nothing() {
+        smol::block_on(async {
+            let mut fixture = Fixture::failed().await;
+            let status = fixture.tasks.status(&fixture.task_id()).unwrap();
+            let record = fixture.tasks.record(&status.invocation_id).unwrap();
+            let task = DeferredTask {
+                spec: Some(serde_json::from_value(record.spec).unwrap()),
+                version_id: Some(TASK.into()),
+            };
+            let (store, _) = testing::deferring(&status.task_id, task, None);
+            store
+                .retarget(&status.task_id, Some(RAN_ON_MODEL.into()), None)
+                .unwrap();
+            let retargeted = store.deferred(&status.task_id).unwrap();
+            fixture.ctx.subagent_history = store.clone();
+
+            let Err(error) = fixture
+                .tasks
+                .execute(&fixture.ctx, continuation(&status.task_id), true)
+                .await
+            else {
+                panic!("a continuation must not start without its selected history")
+            };
+
+            let missing = TaskHistoryError::Missing {
+                task_id: status.task_id.clone(),
+                stream: TASK.into(),
+            };
+            assert_eq!(error, missing.to_string());
+            assert_eq!(
+                fixture.tasks.status(&status.task_id).unwrap().invocation_id,
+                status.invocation_id
+            );
+            assert_eq!(store.deferred(&status.task_id), Some(retargeted));
+            assert!(!store.snapshot().records().contains_key(&status.task_id));
             fixture.tasks.shutdown().await.unwrap();
         });
     }
@@ -5595,7 +5664,7 @@ mod tests {
             };
             let tasks = reopen(&fixture).await;
             let recovered = tasks
-                .recover_lost_results(&parent, &histories, &interrupted_now(&tasks))
+                .recover_lost_results(&parent, |_| histories.clone(), &interrupted_now(&tasks))
                 .await;
             let status = tasks.status(TASK).unwrap();
             if recovered.is_empty() {
@@ -5624,7 +5693,11 @@ mod tests {
             let reopened = reopen(&fixture).await;
             assert!(
                 reopened
-                    .recover_lost_results(&parent, &histories, &interrupted_now(&reopened))
+                    .recover_lost_results(
+                        &parent,
+                        |_| histories.clone(),
+                        &interrupted_now(&reopened),
+                    )
                     .await
                     .is_empty()
             );

@@ -13,6 +13,7 @@ use caudra_agent::history::{
 };
 use caudra_agent::memory::relevance::Judge;
 use caudra_config::decisions::FeatureMode;
+use caudra_providers::HistoryItemKind;
 use caudra_storage::history_search::{
     HistoryQuery, HistoryRef, HistoryScope, HistoryStream, highlight_history,
 };
@@ -77,6 +78,7 @@ impl HistorySearchRun {
 impl App {
     /// Opens the search modal on `tab`, with `query` typed.
     pub(super) fn open_search(&mut self, tab: SearchTab, query: &str) {
+        self.page_in_all(self.active_chat);
         let chat = &self.chats[self.active_chat];
         let (top, auto) = (chat.scroll_top(), chat.auto_scroll());
         let project = HistoryProject::local(&self.permissions.project_cwd());
@@ -446,6 +448,7 @@ impl App {
         if let Some(task) = open
             && self.focus_task(&task).is_ok()
         {
+            self.page_in_to(self.active_chat, |history| history.id == item);
             if let Some(note) = land(&mut self.chats[self.active_chat], item) {
                 self.flash(note.to_owned());
             }
@@ -466,6 +469,9 @@ impl App {
         if self.focus_task(MAIN_TASK_ID).is_err() {
             return;
         }
+        self.page_in_to(self.active_chat, |history| {
+            matches!(&history.kind, HistoryItemKind::ToolCall { call_id, .. } if call_id == call)
+        });
         let chat = &mut self.chats[self.active_chat];
         match chat.message_for_tool(call) {
             Some(index) => {
@@ -485,6 +491,7 @@ impl App {
         else {
             return;
         };
+        self.page_in_to(self.active_chat, |history| history.id == item);
         if let Some(note) = land(&mut self.chats[self.active_chat], item) {
             self.flash(note.to_owned());
         }
@@ -495,13 +502,13 @@ impl App {
         let Some((reference, deadline)) = &self.history_search.jump else {
             return Dirty::NO;
         };
-        let chat = &mut self.chats[self.active_chat];
-        if chat.message_count() == 0 && now < *deadline {
+        if self.chats[self.active_chat].message_count() == 0 && now < *deadline {
             return Dirty::NO;
         }
         let item = reference.item;
         self.history_search.jump = None;
-        if let Some(note) = land(chat, item) {
+        self.page_in_to(self.active_chat, |history| history.id == item);
+        if let Some(note) = land(&mut self.chats[self.active_chat], item) {
             self.flash(note.to_owned());
         }
         Dirty::YES

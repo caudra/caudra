@@ -4,6 +4,14 @@ import type { ChatModel, LinkModel, World } from "@/chat/machine/model"
 import { endedFor, keyOf, type Ctx } from "@/chat/machine/ctx"
 import { dropLink, openSocket } from "@/chat/machine/links"
 
+/** How many sessions shown last keep their linked sockets open once hidden. */
+export const KEPT_WARM = 3
+
+/** Puts `sessionId` first among the sessions shown last. */
+export function warmed(warm: readonly string[], sessionId: string): readonly string[] {
+  return [sessionId, ...warm.filter((id) => id !== sessionId)].slice(0, KEPT_WARM)
+}
+
 /** Whether the page may hold a socket to `target`: the server's own always;
  * a linked node's while the hub lists it linked, unless it ended the link
  * for good. A request someone made asks past an ended link. */
@@ -34,14 +42,14 @@ function hasWorkOut(m: ChatModel, world: World, sessionId: string): boolean {
 }
 
 /** Whether a linked session needs its own socket: while it loads, and once
- * ready while a chat shows it or it has work out. One that failed, is held
+ * ready while a chat shows it, it was shown lately, or it has work out. One that failed, is held
  * elsewhere, or was closed opens its socket again only once it is opened
  * again. */
 function needsOwnSocket(m: ChatModel, world: World, sessionId: string): boolean {
   const { readiness } = m.sessions[sessionId]!
   if (readiness === "loading") return true
   if (readiness !== "ready") return false
-  return sessionId === m.activeSessionId || world.shown.includes(sessionId) || hasWorkOut(m, world, sessionId)
+  return sessionId === m.activeSessionId || world.shown.includes(sessionId) || m.warm.includes(sessionId) || hasWorkOut(m, world, sessionId)
 }
 
 /** The sockets the page needs now, by key: the server's own while signed

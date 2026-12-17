@@ -60,6 +60,7 @@ use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use caudra_storage::{StateDir, StorageError, now_epoch};
 use futures_lite::future;
 use http::header::{HeaderName, HeaderValue};
+use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -1304,8 +1305,9 @@ impl Decisions {
     }
 
     /// Books each billed reply of a call for `model` in the usage ledger, and in the
-    /// spend the session's agent counts next.
-    async fn book(&self, model: &str, cwd: &str, billed: Vec<Billed>) {
+    /// spend the session's agent counts next. Each reply is priced at the time it
+    /// arrived.
+    async fn book(&self, model: &str, cwd: &str, billed: Vec<(Billed, Timestamp)>) {
         if billed.is_empty() {
             return;
         }
@@ -1317,17 +1319,12 @@ impl Decisions {
         let requested = model.to_owned();
         // Pricing reads the model catalog, and its first reader builds it,
         // which on the executor would stall every call polled beside this one.
-        let spent: Vec<_> = smol::unblock(move || {
-            billed
-                .iter()
-                .map(|billed| {
-                    let usage = token_usage(&billed.usage);
-                    let cost = service.endpoint().and_then(|endpoint| {
-                        decision_cost(&endpoint.protocol, &[&billed.model, &requested], &usage)
-                    });
-                    (usage, cost)
+        let spent = smol::unblock(move || {
+            priced(&billed, |billed, usage, at| {
+                service.endpoint().and_then(|endpoint| {
+                    decision_cost(&endpoint.protocol, &[&billed.model, &requested], usage, at)
                 })
-                .collect()
+            })
         })
         .await;
         let turns: Vec<_> = spent
@@ -1397,6 +1394,21 @@ fn token_usage(usage: &Usage) -> TokenUsage {
         cache_read: usage.cache_read_tokens,
         reasoning: 0,
     }
+}
+
+/// Each reply's usage and what `cost` charges for it at the time it arrived.
+fn priced(
+    billed: &[(Billed, Timestamp)],
+    cost: impl Fn(&Billed, &TokenUsage, Timestamp) -> Option<f64>,
+) -> Vec<(TokenUsage, Option<f64>)> {
+    billed
+        .iter()
+        .map(|(billed, arrived)| {
+            let usage = token_usage(&billed.usage);
+            let cost = cost(billed, &usage, *arrived);
+            (usage, cost)
+        })
+        .collect()
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -1532,7 +1544,9 @@ mod tests {
         DecisionRequest, DecisionResponse, ImageDetail, ImageType, NoulAnswer, QuestionSet,
         ReplyLatency, Usage,
     };
-    use caudra_providers::TokenUsage;
+    use caudra_providers::decision_pricing::EntryPricePeriod;
+    use caudra_providers::pricing::{Period, price_at};
+    use caudra_providers::{ModelPricing, TokenUsage};
     use caudra_storage::decision_log::{
         DecisionEffect, DecisionFilter, DecisionLabel, DecisionLog, DecisionRecord, StatsThresholds,
     };
@@ -1542,6 +1556,8 @@ mod tests {
     use caudra_storage::{StateDir, now_epoch};
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use jiff::tz::TimeZone;
+    use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1556,7 +1572,8 @@ mod tests {
         ENGINE_HTTP, ENGINE_INVALID, ENGINE_REFUSED, ENGINE_TIMED_OUT, ENGINE_UNREACHABLE,
         IMAGES_META, PROTOCOL_META, PendingPhase, PermissionAction, PermissionPurpose,
         REQUEST_REJECTED, STATE_REJECTED, Screening, ScreeningVerdict, Spent,
-        UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd, questions, record_meta, stats_thresholds,
+        UNKNOWN_USAGE_PROVIDER, Withholding, ledger_cwd, priced, questions, record_meta,
+        stats_thresholds,
     };
 
     const SECRET: &str = "never-store-this-credential";
@@ -1596,6 +1613,8 @@ mod tests {
     const PRICED_MODEL: &str = "jev-1.14.0";
     const GATED_INPUT_TOKENS: u64 = 2_000;
     const JEV_INPUT_RATE: f64 = 0.042;
+    const INTRO_INPUT_RATE: f64 = 0.021;
+    const NEW_PRICE_FROM: &str = "2027-01-01T00:00:00Z";
     const TOKENS_PER_MILLION: f64 = 1_000_000.0;
     const SPEND_WAIT: Duration = Duration::from_secs(10);
     const SPEND_POLL: Duration = Duration::from_millis(5);
@@ -3185,6 +3204,68 @@ mod tests {
         }
     }
 
+    fn billed(model: &str, input_tokens: u64) -> Billed {
+        Billed {
+            model: model.into(),
+            usage: Usage {
+                input_tokens,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+            },
+            latency: ReplyLatency {
+                head: Duration::ZERO,
+                done: Duration::ZERO,
+                in_flight: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn a_reply_booked_past_midnight_is_priced_on_the_day_it_arrived() {
+        let midnight: Timestamp = NEW_PRICE_FROM.parse().unwrap();
+        let periods = [EntryPricePeriod {
+            during: Period {
+                from: None,
+                until: Some(midnight.to_zoned_datetime(TimeZone::UTC).date()),
+            }
+            .into(),
+            pricing: ModelPricing {
+                input: INTRO_INPUT_RATE,
+                ..ModelPricing::default()
+            },
+            note: None,
+            source: None,
+        }];
+        let base = ModelPricing {
+            input: JEV_INPUT_RATE,
+            ..ModelPricing::default()
+        };
+        let replies = [
+            (
+                billed(PRICED_MODEL, GATED_INPUT_TOKENS),
+                midnight - SignedDuration::from_secs(1),
+            ),
+            (billed(PRICED_MODEL, GATED_INPUT_TOKENS), midnight),
+        ];
+
+        let costs: Vec<_> = priced(&replies, |_, usage, arrived| {
+            Some(usage.input as f64 * price_at(&base, &periods, arrived).input)
+        })
+        .into_iter()
+        .map(|(_, cost)| cost)
+        .collect();
+
+        let tokens = GATED_INPUT_TOKENS as f64;
+        assert_eq!(
+            costs,
+            [
+                Some(tokens * INTRO_INPUT_RATE),
+                Some(tokens * JEV_INPUT_RATE)
+            ]
+        );
+    }
+
     enum Abandoned {
         TimedOut,
         CallerDropped,
@@ -3324,20 +3405,7 @@ mod tests {
                 .book(
                     &model,
                     "",
-                    vec![Billed {
-                        model: model.clone(),
-                        usage: Usage {
-                            input_tokens: GATED_INPUT_TOKENS,
-                            output_tokens: 0,
-                            cache_read_tokens: 0,
-                            cache_write_tokens: 0,
-                        },
-                        latency: ReplyLatency {
-                            head: Duration::ZERO,
-                            done: Duration::ZERO,
-                            in_flight: 1,
-                        },
-                    }],
+                    vec![(billed(&model, GATED_INPUT_TOKENS), Timestamp::now())],
                 )
                 .await;
             let filed = UsageClass::Decisions.usage_provider(provider);
@@ -3388,20 +3456,7 @@ mod tests {
                 .book(
                     &model,
                     "",
-                    vec![Billed {
-                        model: model.clone(),
-                        usage: Usage {
-                            input_tokens: GATED_INPUT_TOKENS,
-                            output_tokens: 0,
-                            cache_read_tokens: 0,
-                            cache_write_tokens: 0,
-                        },
-                        latency: ReplyLatency {
-                            head: Duration::ZERO,
-                            done: Duration::ZERO,
-                            in_flight: 1,
-                        },
-                    }],
+                    vec![(billed(&model, GATED_INPUT_TOKENS), Timestamp::now())],
                 )
                 .await;
             let buckets = UsageLedger::open(&state_dir)

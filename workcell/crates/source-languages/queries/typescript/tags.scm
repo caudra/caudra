@@ -58,11 +58,12 @@
   name: [ (property_identifier) (private_property_identifier) ] @name
   value: [ (arrow_function) (function_expression) ]) @definition.method
 
-; const foo = (..) => {..}  /  const foo = function(){..}  -> a named function
+; const foo = (..) => {..}  /  const foo = function(){..}  /  const foo = function* (){..}
+; -> a named function (generator values from ripwire #730)
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: [ (arrow_function) (function_expression) ])) @definition.function
+    value: [ (arrow_function) (function_expression) (generator_function) ])) @definition.function
 
 ; the lazy-facade export: `export const f: M["f"] = ((...args) => ..) as M["f"];`. The cast puts an
 ; as_expression (or satisfies_expression) where the pattern above looks for the arrow itself, so
@@ -73,8 +74,8 @@
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: [ (as_expression        (parenthesized_expression [ (arrow_function) (function_expression) ]))
-             (satisfies_expression (parenthesized_expression [ (arrow_function) (function_expression) ])) ])) @definition.function
+    value: [ (as_expression        (parenthesized_expression [ (arrow_function) (function_expression) (generator_function) ]))
+             (satisfies_expression (parenthesized_expression [ (arrow_function) (function_expression) (generator_function) ])) ])) @definition.function
 
 ; ---- module-level settings constants (r3 q10 — bench/headtohead/r3-headroom-2026-08-03) ----
 ; `const PASSWORD_HASHERS = [...]` at module scope: a settings/config constant is a real, rankable
@@ -132,3 +133,20 @@
 (new_expression
   constructor: (member_expression
     property: (property_identifier) @name)) @reference.call
+
+(extends_clause
+  value: [
+    (identifier) @name
+    (member_expression property: (property_identifier) @name)
+  ] @reference.extends)
+
+; ---- mentions ----
+; Names the file imports, constructs or spells as a type: the evidence that a member call on an
+; untyped receiver may reach a method of that type.
+
+(import_specifier name: (identifier) @mention)
+(import_specifier alias: (identifier) @mention)
+(import_clause (identifier) @mention)
+(namespace_import (identifier) @mention)
+(new_expression constructor: (identifier) @mention)
+(type_identifier) @mention

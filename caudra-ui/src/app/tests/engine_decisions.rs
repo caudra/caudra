@@ -153,6 +153,7 @@ fn decision_rows_survive_a_reload(shown: bool) {
         [&[USER_TEXT, CALL][..], main_rows].concat()
     );
     let task = restored.chat_index[TASK];
+    restored.page_in_tail(task);
     assert_eq!(
         placement(&restored.chats[task]),
         [&[TASK_PROMPT][..], task_rows, &[DONE_TEXT]].concat()

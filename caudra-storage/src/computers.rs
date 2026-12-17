@@ -9,7 +9,7 @@ use crate::StateDir;
 use crate::id::{ComputerId, IdParseError};
 use crate::sessions::{SessionDatabase, SessionError, from_i64};
 
-/// Schema 89.
+/// Schema 90.
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE computers (
     computer_id  TEXT PRIMARY KEY,

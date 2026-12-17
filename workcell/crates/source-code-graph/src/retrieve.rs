@@ -9,10 +9,10 @@
 //! matches still rank, confidently — which is why [`Confidence`] measures ranking separation and
 //! says so, rather than implying the head is what you meant.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use crate::{
-    model::{Facts, NodeId},
+    model::{Definition, Facts, FileId, NodeId},
     rank::Ranking,
 };
 
@@ -20,8 +20,9 @@ use crate::{
 const BM25_K1: f64 = 1.2;
 /// BM25 length normalization.
 const BM25_B: f64 = 0.75;
-/// Reciprocal-rank fusion constant. Damps the head so one lane cannot dictate the fused order.
-const RRF_K: f64 = 60.0;
+/// How far the graph lane lifts a lexical score: the most central matching symbol scores 10% above
+/// an equal match nothing calls. Enough to order near-ties, never to outvote the task's words.
+const GRAPH_BOOST: f64 = 0.1;
 /// Multiplier for symbols whose path looks like fixtures, generated output, or vendored code.
 ///
 /// Not a filter. Such a symbol can still be the answer, and demoting rather than dropping is what
@@ -40,6 +41,38 @@ const LIFT_MAX_NAMES: usize = 2;
 const CALL_SUFFIX: &str = "()";
 const PATH_SEPARATOR: &str = "::";
 const BACKTICK: char = '`';
+/// English function words. They carry no location, yet doc comments recite them, so left in they
+/// hand the prose lane to whatever is most documented.
+const STOPWORDS: &[&str] = &[
+    "a", "about", "after", "all", "also", "an", "and", "any", "are", "as", "at", "be", "been",
+    "before", "but", "by", "can", "could", "do", "does", "doesn", "don", "for", "from", "has",
+    "have", "how", "i", "if", "in", "into", "is", "isn", "it", "its", "just", "me", "my", "not",
+    "now", "of", "on", "only", "or", "our", "so", "some", "such", "than", "that", "the", "their",
+    "them", "then", "there", "these", "they", "this", "those", "to", "too", "us", "was", "we",
+    "were", "what", "when", "where", "which", "while", "who", "why", "will", "with", "would",
+    "you", "your",
+];
+/// Shortest stem a suffix rule may leave. Shorter ones match unrelated words.
+const MIN_STEM_LENGTH: usize = 3;
+/// Shortest task the template pass touches. Anything shorter is a phrase, not a pasted issue.
+const MIN_TEMPLATE_TASK_BYTES: usize = 200;
+/// Shortest remainder the template pass may return; below it the original task is kept.
+const MIN_TEMPLATE_KEPT_BYTES: usize = 12;
+const COMMENT_OPEN: &str = "<!--";
+const COMMENT_CLOSE: &str = "-->";
+const TASK_LIST_ITEMS: &[&str] = &["- [ ]", "- [x]", "- [X]", "* [ ]", "* [x]", "* [X]"];
+/// Most quoted stack frames or locations lifted for one task.
+const LIFT_MAX_FRAMES: usize = 3;
+/// Trailing path components a quoted path must share with an indexed file. One is a bare file name,
+/// and `main.py` or `mod.rs` names no file in particular.
+const MIN_FRAME_COMPONENTS: usize = 2;
+const PYTHON_FRAME_OPEN: &str = "File \"";
+const PYTHON_FRAME_LINE: &str = "\", line ";
+const PYTHON_FRAME_FUNCTION: &str = ", in ";
+const V8_FRAME_OPEN: &str = "at ";
+const V8_FRAME_LOCATION: &str = " (";
+const LOCATION_SEPARATOR: char = ':';
+const PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 
 /// Which lane the query-shape router chose, and why.
 ///
@@ -201,12 +234,12 @@ pub fn route(task: &str) -> QueryShape {
     QueryShape::Conceptual
 }
 
-/// A BM25 index over one lane of the corpus.
+/// A BM25 index over one lane of the corpus, as postings so a query touches only the documents
+/// holding one of its terms.
 struct Bm25 {
-    /// Document frequency per term.
-    document_frequency: HashMap<String, usize>,
-    /// Per-document term counts, parallel to the definition table.
-    documents: Vec<HashMap<String, usize>>,
+    /// Per term, `(document, term frequency)` in ascending document order. A term's document
+    /// frequency is its list's length.
+    postings: HashMap<String, Vec<(u32, u32)>>,
     lengths: Vec<usize>,
     average_length: f64,
     document_count: usize,
@@ -215,22 +248,21 @@ struct Bm25 {
 impl Bm25 {
     fn build(documents: Vec<Vec<String>>) -> Self {
         let document_count = documents.len();
-        let mut document_frequency: HashMap<String, usize> = HashMap::new();
-        let mut counted = Vec::with_capacity(document_count);
+        let mut postings: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         let mut lengths = Vec::with_capacity(document_count);
         let mut total_length = 0usize;
 
-        for terms in documents {
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            for term in &terms {
-                *counts.entry(term.clone()).or_default() += 1;
-            }
-            for term in counts.keys() {
-                *document_frequency.entry(term.clone()).or_default() += 1;
-            }
+        for (document, terms) in documents.into_iter().enumerate() {
+            let document = u32::try_from(document).unwrap_or(u32::MAX);
             lengths.push(terms.len());
             total_length += terms.len();
-            counted.push(counts);
+            for term in terms {
+                let list = postings.entry(term).or_default();
+                match list.last_mut() {
+                    Some((last, frequency)) if *last == document => *frequency += 1,
+                    _ => list.push((document, 1)),
+                }
+            }
         }
 
         #[expect(
@@ -244,79 +276,126 @@ impl Bm25 {
         };
 
         Self {
-            document_frequency,
-            documents: counted,
+            postings,
             lengths,
             average_length,
             document_count,
         }
     }
 
+    /// The postings of one query term, its spellings merged: a document holding several of them
+    /// counts once, with their frequencies summed.
+    fn merged(&self, spellings: &[String]) -> Vec<(u32, u32)> {
+        let mut lists = spellings
+            .iter()
+            .filter_map(|spelling| self.postings.get(spelling));
+        let Some(first) = lists.next() else {
+            return Vec::new();
+        };
+        let mut merged = first.clone();
+        for list in lists {
+            merged.extend_from_slice(list);
+            merged.sort_unstable_by_key(|&(document, _)| document);
+            merged.dedup_by(|later, earlier| {
+                let same = later.0 == earlier.0;
+                if same {
+                    earlier.1 += later.1;
+                }
+                same
+            });
+        }
+        merged
+    }
+
+    /// Every document's score for `query`, parallel to the definition table. Terms add in query
+    /// order, a repeated term once per repetition. Each term lists its spellings, and they score as
+    /// one term with one document frequency.
     #[expect(
         clippy::cast_precision_loss,
         reason = "corpus and term counts are bounded by the ingest ceiling, far inside f64"
     )]
-    fn score(&self, document: usize, query: &[String]) -> f64 {
+    fn scores(&self, query: &[Vec<String>]) -> Vec<f64> {
+        let mut scores = vec![0.0; self.document_count];
         if self.average_length <= 0.0 {
-            return 0.0;
+            return scores;
         }
-        let Some(counts) = self.documents.get(document) else {
-            return 0.0;
-        };
-        let length = self.lengths[document] as f64;
-        let mut score = 0.0;
-        for term in query {
-            let Some(&frequency) = counts.get(term) else {
+        let total = self.document_count as f64;
+        for spellings in query {
+            let list = self.merged(spellings);
+            if list.is_empty() {
                 continue;
-            };
-            let document_frequency = *self.document_frequency.get(term).unwrap_or(&0) as f64;
-            let total = self.document_count as f64;
+            }
+            let document_frequency = list.len() as f64;
             // Robertson/Sparck-Jones IDF with the +0.5 smoothing, so a term present in most
             // documents contributes near zero rather than a negative score.
             let idf = ((total - document_frequency + 0.5) / (document_frequency + 0.5) + 1.0).ln();
-            let frequency = frequency as f64;
-            let denominator =
-                frequency + BM25_K1 * BM25_B.mul_add(length / self.average_length, 1.0 - BM25_B);
-            score += idf * (frequency * (BM25_K1 + 1.0)) / denominator;
+            for &(document, frequency) in &list {
+                let document = document as usize;
+                let length = self.lengths[document] as f64;
+                let frequency = f64::from(frequency);
+                let denominator = frequency
+                    + BM25_K1 * BM25_B.mul_add(length / self.average_length, 1.0 - BM25_B);
+                scores[document] += idf * (frequency * (BM25_K1 + 1.0)) / denominator;
+            }
         }
-        score
+        scores
+    }
+}
+
+/// The two BM25 lanes over a fact table, built once per graph and reused by every query against it.
+pub struct LexicalIndex {
+    names: Bm25,
+    prose: Bm25,
+}
+
+impl LexicalIndex {
+    #[must_use]
+    pub fn build(facts: &Facts) -> Self {
+        let mut name_lane = Vec::with_capacity(facts.definitions.len());
+        let mut prose_lane = Vec::with_capacity(facts.definitions.len());
+        for definition in &facts.definitions {
+            let path = facts
+                .file(definition.file)
+                .map_or("", |file| file.path.as_str());
+            name_lane.push(subtokens(&definition.name));
+            let mut prose = subtokens(&definition.name);
+            prose.extend(subtokens(path));
+            if let Some(documentation) = &definition.documentation {
+                prose.extend(subtokens(documentation));
+            }
+            prose.push(definition.kind.name().to_owned());
+            prose_lane.push(prose);
+        }
+        Self {
+            names: Bm25::build(name_lane),
+            prose: Bm25::build(prose_lane),
+        }
     }
 }
 
 /// Ranks definitions against a task description.
 ///
-/// Fuses three signals with reciprocal-rank fusion: the name lane, the prose lane, and the graph
-/// ranking. RRF is used rather than a weighted score sum because the three produce incomparable
-/// magnitudes, and normalizing them against each other would invent a calibration none of them has.
+/// Scores the name and prose lanes against the task, then lets the graph ranking order matches the
+/// words leave close: see [`fuse`].
 #[must_use]
-pub fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> Retrieval {
+pub fn retrieve(
+    facts: &Facts,
+    ranking: &Ranking,
+    index: &LexicalIndex,
+    task: &str,
+    limit: usize,
+) -> Retrieval {
+    let task = &strip_template(task);
     let shape = route(task);
-    let query: Vec<String> = subtokens(task);
-
-    let mut name_lane = Vec::with_capacity(facts.definitions.len());
-    let mut prose_lane = Vec::with_capacity(facts.definitions.len());
-    for definition in &facts.definitions {
-        let path = facts
-            .file(definition.file)
-            .map_or("", |file| file.path.as_str());
-        name_lane.push(subtokens(&definition.name));
-        let mut prose = subtokens(&definition.name);
-        prose.extend(subtokens(path));
-        if let Some(documentation) = &definition.documentation {
-            prose.extend(subtokens(documentation));
-        }
-        prose.push(definition.kind.name().to_owned());
-        prose_lane.push(prose);
-    }
-
-    let names = Bm25::build(name_lane);
-    let prose = Bm25::build(prose_lane);
+    let query = query_terms(task);
+    let name_scores = index.names.scores(&query);
+    let prose_scores = index.prose.scores(&query);
 
     let lowered = task.to_lowercase();
     let mut lexical: Vec<Scored> = Vec::with_capacity(facts.definitions.len());
-    for (index, definition) in facts.definitions.iter().enumerate() {
-        let name_score = names.score(index, &query);
-        let prose_score = prose.score(index, &query);
+    for (position, definition) in facts.definitions.iter().enumerate() {
+        let name_score = name_scores[position];
+        let prose_score = prose_scores[position];
         let mut score = match shape {
             // The router does not switch lanes outright; it reweights them. A name-shaped task
             // still benefits from a matching doc comment, just less.
@@ -348,6 +427,7 @@ pub fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> R
     let total_matched = lexical.iter().filter(|scored| scored.score > 0.0).count();
     let mut fused = fuse(&lexical, ranking);
     lift_named(facts, task, &mut fused);
+    lift_frames(facts, task, &mut fused);
     fused.truncate(limit);
     let (confidence, margin_percent) = separation(&fused);
 
@@ -358,6 +438,110 @@ pub fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> R
         margin_percent,
         total_matched,
     }
+}
+
+/// The task without an issue form's scaffolding: closed `<!-- -->` comments and task-list lines.
+///
+/// A pasted issue can spend most of its bytes on the tracker's form, and a repository's own issue
+/// templates are written in that vocabulary, so left in, the form outranks the problem. Short tasks
+/// pass through untouched, and so does a task the pass would leave nearly empty.
+fn strip_template(task: &str) -> Cow<'_, str> {
+    if task.len() < MIN_TEMPLATE_TASK_BYTES {
+        return Cow::Borrowed(task);
+    }
+    let mut uncommented = String::with_capacity(task.len());
+    let mut rest = task;
+    while let Some(open) = rest.find(COMMENT_OPEN) {
+        let Some(close) = rest[open..].find(COMMENT_CLOSE) else {
+            break;
+        };
+        uncommented.push_str(&rest[..open]);
+        rest = &rest[open + close + COMMENT_CLOSE.len()..];
+    }
+    uncommented.push_str(rest);
+    let lines: Vec<&str> = uncommented.lines().collect();
+    let kept: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| {
+            let line = line.trim_start();
+            !TASK_LIST_ITEMS.iter().any(|item| line.starts_with(item))
+        })
+        .collect();
+    let dropped = uncommented.len() < task.len() || kept.len() < lines.len();
+    let stripped = kept.join("\n");
+    if !dropped || stripped.trim().len() < MIN_TEMPLATE_KEPT_BYTES {
+        return Cow::Borrowed(task);
+    }
+    Cow::Owned(stripped)
+}
+
+/// The task's query terms, each with the spellings it matches.
+///
+/// Stopwords drop unless nothing else is left. Each term also matches its light-stem variants, so
+/// "splits" finds `split_chunks` and "caching" finds `cache`.
+fn query_terms(task: &str) -> Vec<Vec<String>> {
+    let tokens = subtokens(task);
+    let content: Vec<&String> = tokens
+        .iter()
+        .filter(|token| !STOPWORDS.contains(&token.as_str()))
+        .collect();
+    let kept = if content.is_empty() {
+        tokens.iter().collect()
+    } else {
+        content
+    };
+    kept.into_iter()
+        .map(|token| {
+            let mut spellings = vec![token.clone()];
+            for variant in stem_variants(token) {
+                if variant.len() >= MIN_STEM_LENGTH && !spellings.contains(&variant) {
+                    spellings.push(variant);
+                }
+            }
+            spellings
+        })
+        .collect()
+}
+
+/// Plural and participle suffixes cut back to the stem a compound name would carry.
+fn stem_variants(term: &str) -> Vec<String> {
+    let mut variants = Vec::new();
+    if !term.is_ascii() {
+        return variants;
+    }
+    let bytes = term.as_bytes();
+    let length = bytes.len();
+    let is_consonant = |byte: u8| byte.is_ascii_lowercase() && !b"aeiou".contains(&byte);
+    let doubled_before = |suffix: usize| {
+        bytes[length - suffix - 1] == bytes[length - suffix - 2]
+            && is_consonant(bytes[length - suffix - 1])
+    };
+    let cut = |suffix: usize| term[..length - suffix].to_owned();
+    if term.ends_with('s') && !term.ends_with("ss") && length >= 4 {
+        variants.push(cut(1));
+    }
+    if term.ends_with("ies") && length >= 5 {
+        variants.push(format!("{}y", &term[..length - 3]));
+    }
+    if term.ends_with("es") && length >= 5 {
+        variants.push(cut(2));
+    }
+    if term.ends_with("ed") && length >= 5 {
+        variants.push(cut(1));
+        variants.push(cut(2));
+        if length >= 6 && doubled_before(2) {
+            variants.push(cut(3));
+        }
+    }
+    if term.ends_with("ing") && length >= 6 {
+        variants.push(cut(3));
+        variants.push(format!("{}e", &term[..length - 3]));
+        if length >= 7 && doubled_before(3) {
+            variants.push(cut(4));
+        }
+    }
+    variants
 }
 
 /// Whether the task text names this path, its file stem, or one of its directories.
@@ -407,21 +591,19 @@ fn tied_ranks<F: Fn(&Scored) -> f64>(candidates: &[&Scored], score: F) -> Vec<us
     ranks
 }
 
-/// Reciprocal-rank fusion of the lexical score and the graph ranking.
+/// The lexical score lifted by the graph: `score * (1 + GRAPH_BOOST * percentile)`, where the
+/// percentile is the symbol's graph rank among the candidates.
 ///
 /// Only symbols with a non-zero lexical score participate. Fusing over the whole corpus would let
 /// PageRank alone answer a question it never read, which is how a task-shaped query ends up
 /// returning a repository's most-called utility regardless of what was asked.
 ///
-/// Both lanes are ranked over that same candidate set. Using each symbol's position in the global
-/// rank vector instead would make the graph lane a no-op for every candidate outside the repository
-/// head, since `1/(k + 5000)` is indistinguishable from `1/(k + 5001)`: importance among the
-/// symbols that actually matched is the question, not importance in the repository.
+/// The lexical score leads. Reciprocal-rank fusion gave the graph an equal vote, so a central
+/// symbol that barely matched outranked the definition the task's words named.
 ///
-/// Equal scores within a lane share a rank. Breaking a lane's internal ties by node id before
-/// fusion would promote an arbitrary ordering into a vote: two symbols a lane genuinely cannot
-/// distinguish would arrive with different ranks, and that manufactured difference would outweigh
-/// the other lane's real one. A lane that has no opinion must cast no vote.
+/// The graph rank is taken over the candidates, not the repository: importance among the symbols
+/// that matched is the question. Equal graph scores share a rank, so a lane with no opinion between
+/// two candidates lifts both alike.
 fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
     let mut candidates: Vec<&Scored> = lexical.iter().filter(|scored| scored.score > 0.0).collect();
     candidates.sort_by(|left, right| {
@@ -432,7 +614,6 @@ fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
             .then_with(|| left.node.cmp(&right.node))
     });
 
-    let lexical_rank = tied_ranks(&candidates, |scored| scored.score);
     let graph_rank = tied_ranks(&candidates, |scored| {
         ranking
             .scores
@@ -445,13 +626,13 @@ fn fuse(lexical: &[Scored], ranking: &Ranking) -> Vec<Scored> {
         clippy::cast_precision_loss,
         reason = "ranks are bounded by the definition ceiling, far inside f64"
     )]
-    let contribution = |rank: usize| 1.0 / (RRF_K + rank as f64 + 1.0);
+    let percentile = |rank: usize| 1.0 - rank as f64 / candidates.len() as f64;
     let mut fused: Vec<Scored> = candidates
         .iter()
-        .enumerate()
-        .map(|(position, scored)| Scored {
+        .zip(&graph_rank)
+        .map(|(scored, &rank)| Scored {
             node: scored.node,
-            score: contribution(lexical_rank[position]) + contribution(graph_rank[position]),
+            score: scored.score * GRAPH_BOOST.mul_add(percentile(rank), 1.0),
         })
         .collect();
 
@@ -553,6 +734,228 @@ fn lift_named(facts: &Facts, task: &str, fused: &mut Vec<Scored>) {
     fused.extend(rest);
 }
 
+/// A place in the code the task quotes: a stack frame or a `path:line` location.
+#[derive(Debug, PartialEq)]
+struct Frame<'task> {
+    path: &'task str,
+    line: usize,
+    function: Option<&'task str>,
+}
+
+/// The frames and locations the task quotes, innermost first.
+///
+/// CPython prints the innermost frame last, so its frames are reversed. V8, Rust and plain
+/// `path:line` locations are taken in the order written, which for a V8 or Rust trace is innermost
+/// first.
+fn frames(task: &str) -> Vec<Frame<'_>> {
+    let mut python = Vec::new();
+    let mut located = Vec::new();
+    for line in task.lines().map(str::trim) {
+        if let Some(frame) = python_frame(line) {
+            python.push(frame);
+            continue;
+        }
+        let function = v8_function(line);
+        located.extend(
+            line.split_whitespace()
+                .filter_map(location)
+                .map(|(path, line)| Frame {
+                    path,
+                    line,
+                    function,
+                }),
+        );
+    }
+    python.reverse();
+    python.extend(located);
+    python
+}
+
+/// `File "path", line N, in name`.
+fn python_frame(line: &str) -> Option<Frame<'_>> {
+    let (path, rest) = line
+        .strip_prefix(PYTHON_FRAME_OPEN)?
+        .split_once(PYTHON_FRAME_LINE)?;
+    let digits = rest
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let number = rest[..digits].parse().ok()?;
+    let function = rest[digits..]
+        .strip_prefix(PYTHON_FRAME_FUNCTION)
+        .map(str::trim)
+        .filter(|name| is_identifier(name));
+    Some(Frame {
+        path,
+        line: number,
+        function,
+    })
+}
+
+/// The function of a V8 frame, `at Class.name (path:line:column)`, as its last segment.
+fn v8_function(line: &str) -> Option<&str> {
+    let (callee, _) = line
+        .strip_prefix(V8_FRAME_OPEN)?
+        .split_once(V8_FRAME_LOCATION)?;
+    callee
+        .rsplit(['.', ' '])
+        .next()
+        .filter(|name| is_identifier(name))
+}
+
+/// `path:line` or `path:line:column`, with whatever punctuation quotes it trimmed away.
+fn location(word: &str) -> Option<(&str, usize)> {
+    let word = word
+        .trim_matches(|character: char| {
+            !(character.is_alphanumeric()
+                || character == LOCATION_SEPARATOR
+                || PATH_SEPARATORS.contains(&character)
+                || matches!(character, '.' | '_' | '-'))
+        })
+        .trim_end_matches(LOCATION_SEPARATOR);
+    let (head, last) = word.rsplit_once(LOCATION_SEPARATOR)?;
+    let last: usize = last.parse().ok()?;
+    let (path, line) = if let Some((path, line)) = head.rsplit_once(LOCATION_SEPARATOR)
+        && let Ok(line) = line.parse::<usize>()
+    {
+        (path, line)
+    } else {
+        (head, last)
+    };
+    (line > 0 && !path.is_empty()).then_some((path, line))
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_' || character == '$')
+}
+
+fn path_components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.split(PATH_SEPARATORS)
+        .filter(|component| !component.is_empty() && *component != ".")
+}
+
+fn files_by_name(facts: &Facts) -> HashMap<&str, Vec<FileId>> {
+    let mut by_name: HashMap<&str, Vec<FileId>> = HashMap::new();
+    for file in &facts.files {
+        if let Some(name) = path_components(&file.path).next_back() {
+            by_name.entry(name).or_default().push(file.id);
+        }
+    }
+    by_name
+}
+
+/// The indexed file a quoted path names: the one sharing the longest run of trailing components,
+/// at least [`MIN_FRAME_COMPONENTS`] of them, and sharing it alone.
+fn frame_file(
+    facts: &Facts,
+    by_file_name: &HashMap<&str, Vec<FileId>>,
+    path: &str,
+) -> Option<FileId> {
+    let quoted: Vec<&str> = path_components(path).collect();
+    let mut best = 0;
+    let mut found = None;
+    for &file in by_file_name.get(quoted.last()?)? {
+        let Some(source) = facts.file(file) else {
+            continue;
+        };
+        let shared = path_components(&source.path)
+            .rev()
+            .zip(quoted.iter().rev())
+            .take_while(|(indexed, quoted)| indexed == *quoted)
+            .count();
+        if shared > best {
+            best = shared;
+            found = Some(file);
+        } else if shared == best {
+            found = None;
+        }
+    }
+    found.filter(|_| best >= MIN_FRAME_COMPONENTS)
+}
+
+/// The definition a frame points into.
+///
+/// A frame that names its function picks that definition, since an installed copy's line numbers
+/// drift from the tree's. Otherwise, or when the file defines no such name, the innermost
+/// definition spanning the line.
+fn frame_definition(facts: &Facts, file: FileId, frame: &Frame<'_>) -> Option<NodeId> {
+    let definitions = facts.definitions_in(file);
+    let spans_line = |definition: &&Definition| {
+        definition.lines.start <= frame.line && frame.line <= definition.lines.end
+    };
+    if let Some(function) = frame.function {
+        let named: Vec<&Definition> = definitions
+            .iter()
+            .filter(|definition| definition.name == function)
+            .collect();
+        let chosen = named
+            .iter()
+            .copied()
+            .filter(spans_line)
+            .max_by_key(|definition| definition.span.start)
+            .or_else(|| {
+                named
+                    .iter()
+                    .copied()
+                    .min_by_key(|definition| definition.lines.start.abs_diff(frame.line))
+            });
+        if let Some(definition) = chosen {
+            return Some(definition.node);
+        }
+    }
+    definitions
+        .iter()
+        .filter(spans_line)
+        .max_by_key(|definition| definition.span.start)
+        .map(|definition| definition.node)
+}
+
+/// Places the definitions the task's stack frames and locations point into directly below the head.
+///
+/// A quoted frame is the most precise pointer a task can carry: it names a line in a file, which no
+/// term overlap can match. At most [`LIFT_MAX_FRAMES`] frames are lifted, innermost first, and they
+/// enter the list whether or not they matched lexically. The head stays the head, as with named
+/// identifiers.
+fn lift_frames(facts: &Facts, task: &str, fused: &mut Vec<Scored>) {
+    let frames = frames(task);
+    if frames.is_empty() {
+        return;
+    }
+    let by_file_name = files_by_name(facts);
+    let head = fused.first().map(|scored| scored.node);
+    let mut lifted: Vec<NodeId> = Vec::new();
+    for frame in &frames {
+        if lifted.len() == LIFT_MAX_FRAMES {
+            break;
+        }
+        if let Some(node) = frame_file(facts, &by_file_name, frame.path)
+            .and_then(|file| frame_definition(facts, file, frame))
+            && Some(node) != head
+            && !lifted.contains(&node)
+        {
+            lifted.push(node);
+        }
+    }
+    if lifted.is_empty() {
+        return;
+    }
+    fused.retain(|scored| !lifted.contains(&scored.node));
+    let ceiling = fused
+        .get(1)
+        .or_else(|| fused.first())
+        .map_or(0.0, |scored| scored.score);
+    let slot = fused.len().min(1);
+    fused.splice(
+        slot..slot,
+        lifted.into_iter().map(|node| Scored {
+            node,
+            score: ceiling,
+        }),
+    );
+}
+
 /// Derives confidence from how far the top score sits above the head's median.
 fn separation(results: &[Scored]) -> (Confidence, u32) {
     if results.len() < 2 {
@@ -606,6 +1009,10 @@ mod tests {
         let graph = resolve(&ingested.facts);
         let ranking = pagerank(&graph, &Teleport::Uniform);
         (ingested.facts, ranking)
+    }
+
+    fn retrieve(facts: &Facts, ranking: &Ranking, task: &str, limit: usize) -> Retrieval {
+        super::retrieve(facts, ranking, &LexicalIndex::build(facts), task, limit)
     }
 
     fn names(facts: &Facts, retrieval: &Retrieval) -> Vec<String> {
@@ -932,6 +1339,188 @@ mod tests {
             fused.iter().map(|scored| scored.node).collect::<Vec<_>>(),
             order
         );
+    }
+
+    #[test_case("splits", "split" ; "a plural")]
+    #[test_case("entries", "entry" ; "an ies plural")]
+    #[test_case("classes", "class" ; "an es plural")]
+    #[test_case("resolved", "resolve" ; "a participle on e")]
+    #[test_case("flagged", "flag" ; "a doubled consonant before ed")]
+    #[test_case("caching", "cache" ; "a gerund on e")]
+    #[test_case("running", "run" ; "a doubled consonant before ing")]
+    fn a_suffixed_term_also_matches_its_stem(term: &str, stem: &str) {
+        assert!(stem_variants(term).iter().any(|variant| variant == stem));
+    }
+
+    #[test_case("class" ; "a double s")]
+    #[test_case("bus" ; "too short")]
+    #[test_case("größes" ; "not ascii")]
+    fn a_term_without_a_suffix_rule_has_no_variants(term: &str) {
+        assert!(stem_variants(term).is_empty());
+    }
+
+    #[test_case("where do we invalidate the cache", &["invalidate", "cache"] ; "stopwords drop")]
+    #[test_case("the", &["the"] ; "a task of only stopwords keeps them")]
+    fn a_query_keeps_its_content_words(task: &str, expected: &[&str]) {
+        let firsts: Vec<String> = query_terms(task)
+            .into_iter()
+            .map(|spellings| spellings[0].clone())
+            .collect();
+        assert_eq!(firsts, expected);
+    }
+
+    #[test]
+    fn an_issue_form_is_stripped_from_a_long_task() {
+        let task = format!(
+            "Crash when parsing nested headers\n<!-- {} -->\n- [x] I searched existing issues\n\
+             The parser panics on a nested header.",
+            "Please describe the problem in detail. ".repeat(6)
+        );
+        assert_eq!(
+            strip_template(&task),
+            "Crash when parsing nested headers\n\n\
+             The parser panics on a nested header."
+        );
+    }
+
+    #[test_case("- [x] fix the parser" ; "a short task")]
+    #[test_case("<!-- unterminated comment that runs on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on" ; "an unterminated comment")]
+    fn a_task_without_a_form_to_strip_passes_through(task: &str) {
+        assert!(matches!(strip_template(task), Cow::Borrowed(kept) if kept == task));
+    }
+
+    #[test]
+    fn a_plural_in_the_task_finds_the_singular_name() {
+        let (facts, ranking) = corpus(&[(
+            "src/chunks.rs",
+            "fn split_chunk() {}\nfn render_page() {}\nfn parse_header() {}",
+        )]);
+        let retrieval = retrieve(&facts, &ranking, "why do the splits fail", 5);
+        assert_eq!(
+            names(&facts, &retrieval).first().map(String::as_str),
+            Some("split_chunk")
+        );
+    }
+
+    #[test_case("src/main.rs:10:5", Some(("src/main.rs", 10)) ; "a rust panic location")]
+    #[test_case("(lib/a.js:3:14)", Some(("lib/a.js", 3)) ; "a quoted v8 location")]
+    #[test_case("crates/gpui/src/scene.rs:1359,", Some(("crates/gpui/src/scene.rs", 1359)) ; "trailing punctuation")]
+    #[test_case(r"C:\proj\pkg\mod.py:12", Some((r"C:\proj\pkg\mod.py", 12)) ; "a windows drive")]
+    #[test_case("src/main.rs:0", None ; "line zero")]
+    #[test_case("note:", None ; "no line")]
+    fn a_word_reads_as_a_location_only_when_it_ends_in_a_line(
+        word: &str,
+        expected: Option<(&str, usize)>,
+    ) {
+        assert_eq!(location(word), expected);
+    }
+
+    #[test]
+    fn a_python_traceback_reads_innermost_first_and_a_v8_trace_as_written() {
+        let task = "Traceback (most recent call last):\n  \
+                    File \"/venv/site-packages/pkg/cli.py\", line 9, in <module>\n  \
+                    File \"/venv/site-packages/pkg/core.py\", line 41, in parse\n\
+                    TypeError: boom\n    \
+                    at Parser.next (src/parser.js:7:3)\n    \
+                    at src/main.js:2:1";
+        assert_eq!(
+            frames(task),
+            [
+                Frame {
+                    path: "/venv/site-packages/pkg/core.py",
+                    line: 41,
+                    function: Some("parse"),
+                },
+                Frame {
+                    path: "/venv/site-packages/pkg/cli.py",
+                    line: 9,
+                    function: None,
+                },
+                Frame {
+                    path: "src/parser.js",
+                    line: 7,
+                    function: Some("next"),
+                },
+                Frame {
+                    path: "src/main.js",
+                    line: 2,
+                    function: None,
+                },
+            ]
+        );
+    }
+
+    #[test_case("/venv/lib/site-packages/pkg/io/reader.py", Some("src/pkg/io/reader.py") ; "an installed copy")]
+    #[test_case(r"C:\venv\Lib\pkg\io\reader.py", Some("src/pkg/io/reader.py") ; "a windows path")]
+    #[test_case("reader.py", None ; "a bare file name")]
+    #[test_case("/home/me/other/util.py", None ; "a tie between two files")]
+    #[test_case("/home/me/script/pkg/missing.py", None ; "a file outside the tree")]
+    fn a_quoted_path_names_the_file_sharing_its_tail(path: &str, expected: Option<&str>) {
+        let (facts, _) = corpus(&[
+            ("src/pkg/io/reader.py", "def read():\n    pass\n"),
+            ("src/pkg/reader.py", "def read():\n    pass\n"),
+            ("a/other/util.py", "def helper():\n    pass\n"),
+            ("b/other/util.py", "def helper():\n    pass\n"),
+        ]);
+        let named = frame_file(&facts, &files_by_name(&facts), path)
+            .and_then(|file| facts.file(file))
+            .map(|file| file.path.as_str());
+        assert_eq!(named, expected);
+    }
+
+    const TRACED_SOURCE: &str = "class Reader:\n    def read(self):\n        return self.decode()\n\n    \
+                                 def decode(self):\n        raise ValueError()\n\n\
+                                 def unrelated_reader_helper():\n    pass\n";
+
+    #[test_case(5, Some("decode"), "decode" ; "the named function")]
+    #[test_case(90, Some("decode"), "decode" ; "the named function despite a drifted line")]
+    #[test_case(6, None, "decode" ; "the innermost definition spanning the line")]
+    #[test_case(1, None, "Reader" ; "the class at its own line")]
+    fn a_frame_points_into_the_definition_it_names(
+        line: usize,
+        function: Option<&str>,
+        expected: &str,
+    ) {
+        let (facts, _) = corpus(&[("pkg/reader.py", TRACED_SOURCE)]);
+        let frame = Frame {
+            path: "pkg/reader.py",
+            line,
+            function,
+        };
+        let node = frame_definition(&facts, 0, &frame).expect("a definition");
+        assert_eq!(
+            facts
+                .definition(node)
+                .map(|definition| definition.name.as_str()),
+            Some(expected)
+        );
+    }
+
+    #[test_case(&["write_value", "Reader"], &["write_value", "decode", "read", "Reader"] ; "frames that never matched enter below the head")]
+    #[test_case(&["decode", "write_value"], &["decode", "read", "write_value"] ; "a frame at the head stays the head")]
+    #[test_case(&[], &["decode", "read"] ; "an empty list takes the frames")]
+    fn quoted_locations_are_lifted_below_the_head_innermost_first(
+        before: &[&str],
+        expected: &[&str],
+    ) {
+        let (facts, _) = corpus(&[
+            ("pkg/codec.py", TRACED_SOURCE),
+            ("pkg/writer.py", "def write_value():\n    pass\n"),
+        ]);
+        let order: Vec<NodeId> = before.iter().map(|name| defined(&facts, name)).collect();
+        let mut fused = scored(&order);
+        lift_frames(
+            &facts,
+            "fails here\n  at /srv/app/pkg/codec.py:6:9\n  at /srv/app/pkg/codec.py:3:5",
+            &mut fused,
+        );
+        let lifted: Vec<&str> = fused
+            .iter()
+            .filter_map(|scored| facts.definition(scored.node))
+            .map(|definition| definition.name.as_str())
+            .collect();
+        assert_eq!(lifted, expected);
+        assert!(fused.windows(2).all(|pair| pair[0].score >= pair[1].score));
     }
 
     #[test]

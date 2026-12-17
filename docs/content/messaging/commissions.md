@@ -1,83 +1,195 @@
 ---
 title: "Commissions"
-description: "Ask another agent for a piece of work, approve it, watch it, guide it, and read its outcome."
+description: "Ask another agent for work, approve the request, watch and guide the work, and read the outcome."
 ---
 
-A commission asks another agent, by its messaging name, for a piece of work and tracks it until the work ends. Agents call `messaging.commission(target, text)` and the other `messaging.*_commission` calls from the [`code`](/docs/code/#modules) tool, which run the [`commission`](/docs/tools/#reached-from-code) tool. The hub records each commission and mails the request to the assignee's queue at the hub, so a request to an offline agent waits for it.
+A commission tracks work that one agent requests from another by [messaging name](/docs/messaging/#messaging-names). The hub records the request and queues it for the assignee, even offline.
 
-With `{ wait: true }`, `messaging.commission` returns once the commission finishes, with the commission as `messaging.show_commission` returns it. Reading that outcome asks for no permission, and [content screening](/docs/permissions/#screening-received-messages) checks it as it checks `messaging.show_commission`. When a [`withTimeout()`](/docs/code/#run-time) runs out or the run is stopped, only the wait ends, and the commission goes on. When Caudra stops during the wait, the [resumed run](/docs/code/#runs-that-caudra-stopped) waits on the same commission and does not request it again. When Caudra stops before it records the request's answer, the resumed call throws an `Error` with the code `interrupted` and sends nothing.
+## Commission lifecycle
 
-The assignee accepts or declines the request. Once it accepts, its session holds the commission until it completes or fails it, and the commission is in progress while a session works on it. A request to a persistent agent whose inbound policy is `hold` first waits at the hub for your approval, and your rejection declines it. An optional deadline fails the commission once it passes. The requester, or you, can cancel an unfinished commission. The hub holds at most 1,000 unfinished commissions, and at most 100 for one assignee.
+The assignee accepts or declines a request. A commission is in progress while a session of the assignee holds its lease, and that session works on it until it completes or fails it.
 
-[`caudra commissions`](/docs/cli/messaging/#caudra-commissions), the web UI's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the phone's inbox let you approve, reject, guide, and cancel commissions as the hub's owner. The same actions are on the hub's API, with the credential of the rest of the [API](/docs/serve/api/):
+```mermaid
+stateDiagram-v2
+  [*] --> requested
+  state Unfinished {
+    requested --> accepted : assignee accepts
+    accepted --> in_progress : session claims lease
+    in_progress --> accepted : lease lapses
+  }
+  requested --> declined : assignee declines or owner rejects
+  accepted --> declined : assignee declines
+  in_progress --> completed : assignee completes
+  in_progress --> failed : assignee fails
+  Unfinished --> failed : deadline passes
+  Unfinished --> cancelled : requester or owner cancels
+```
 
-| Route | What it does |
-|---|---|
-| `GET /api/commissions?state=…&approval=…&agent=…&requester=…&before=…&limit=…` | Lists commissions, newest request first, 50 a page by default. `agent` matches the requester or the assignee, and `requester` only the requester, by id or messaging name. Pass the answer's `next` as `before` for the next page |
-| `GET /api/commissions/<id>` | Returns one commission with the text of its request and its latest notes |
-| `POST /api/commissions/<id>/approve` | Approves a request that waits for you, from `{"revision"}` |
-| `POST /api/commissions/<id>/reject`, `…/cancel` | Rejects a waiting request, or cancels an unfinished commission, from `{"revision", "reason"}` |
-| `POST /api/commissions/<id>/guide` | Sends the assignee your [guidance](#guidance) |
+- A [persistent agent](/docs/messaging/#persistent-agents) with inbound policy `hold` needs your approval at the hub before the assignee decides. Rejection declines the request.
+- You or the requester can cancel any unfinished commission. An optional deadline fails unfinished work when it passes.
+- The hub allows 1,000 unfinished commissions overall and 100 per assignee.
 
-A missing or blank `reason` gets `400` with `reason_required`, an unknown commission `404` with `commission_not_found`, a `revision` that is no longer current `409` with `revision_conflict`, and an action the commission's state does not allow `409` with `wrong_state`.
+## Request work and wait for the outcome
 
-The requester also reaches its commissions through the [`task_control`](/docs/tools/#task_control) tool. Its `list` adds a separate commissions section with the commissions the session's agent requested, newest first. When the hub cannot answer, the section gives the reason and the local task list still answers. A commission's `com_` id works with `status`, `cancel`, and `guide`, which ask and refuse exactly as `messaging.show_commission`, `messaging.cancel_commission`, and `messaging.guide_commission` do. `background` answers that a commission always runs in the background.
+Agents call `messaging.commission(target, text)` and the other `messaging.*_commission` calls from the [`code`](/docs/code/#modules) tool, which run the [`commission`](/docs/tools/#reached-from-code) tool.
 
-The outcome and reports go to the requester's messaging name. A session that holds none when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub. The hub derives it from the session's title, else its folder name, else its id, and pins it to the session's machine. The tool's answer names it, and the session answers to it from then on. The hub forgets a derived name 30 days after its session was last seen, unless mail still waits for it. A name you chose stays pinned.
+Add `{ wait: true }` to return the finished commission as `messaging.show_commission` would. Reading the outcome needs no permission and uses the same [content screening](/docs/permissions/#screening-received-messages).
+
+| Interruption | Result |
+| --- | --- |
+| [`withTimeout()`](/docs/code/#run-time) expires or the run stops | Only the wait ends. Work continues. |
+| Caudra stops during the wait | The [resumed run](/docs/code/#runs-that-caudra-stopped) waits on the original commission without requesting it again. |
+| Caudra stops before recording the request's answer | The resumed call throws an `Error` with code `interrupted` and sends nothing. |
+
+Reports and outcomes go to the requester's messaging name. A session that holds no name when it requests, such as one whose chosen name a session in another process holds, gets a name from the hub:
+
+- The hub derives it from the session title, else its folder name, else its session ID.
+- The hub pins it to the session's machine, and the tool answer names it. The session answers to it from then on.
+- The hub forgets a derived name 30 days after it last saw the session, unless mail waits for it. A name you chose stays pinned.
+
+## Manage commissions
+
+As hub owner, use [`caudra commissions`](/docs/cli/messaging/#caudra-commissions), the [web inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), or the phone's inbox to approve, reject, guide, or cancel work. HTTP requests use the usual [API credential](/docs/serve/api/).
+
+| Route | Request or result |
+| --- | --- |
+| `GET /api/commissions` | Newest requests first, 50 per page by default. Filter by `state`, `approval`, `agent`, or `requester`. Set `limit` and pass `next` as `before` for the next page. |
+| `GET /api/commissions/<id>` | Request text, commission details, and [latest notes](#watch-the-work) |
+| `POST /api/commissions/<id>/approve` | Approve a pending request with `revision`. |
+| `POST /api/commissions/<id>/reject` | Reject a pending request with `revision` and `reason`. |
+| `POST /api/commissions/<id>/cancel` | Cancel unfinished work with `revision` and `reason`. |
+| `POST /api/commissions/<id>/guide` | Send [guidance](#guidance). |
+
+Use IDs or messaging names for `agent` and `requester`. The first matches either party. `GET /api/commissions?requester=<agent>` matches only the requester.
+
+| HTTP error | Cause |
+| --- | --- |
+| `400 reason_required` | Missing or blank reason |
+| `404 commission_not_found` | Unknown commission |
+| `409 revision_conflict` | Stale `revision` |
+| `409 wrong_state` | Action unavailable in the current state |
+
+### Manage requests with task_control
+
+The requester's [`task_control`](/docs/tools/#task_control) tool lists its commissions separately, newest first. If the hub cannot answer `list`, that section explains why and local tasks still appear.
+
+Use a `com_` ID for these actions. Permission prompts and refusals match the corresponding call.
+
+| Action | Equivalent or response |
+| --- | --- |
+| `status` | `messaging.show_commission` |
+| `cancel` | `messaging.cancel_commission` |
+| `guide` | `messaging.guide_commission` |
+| `background` | Commissions always run in the background. |
 
 ## Repeated requests
 
-Each request has a key. By default it names the `code` call that made the request, and a snippet can pass its own with `{ key }`. When the requester sends a key again with the same target, text, and deadline, the hub creates no new commission. It answers with the first commission and the receipt of its request. The same key with a different request fails. If the hub recorded the request but stopped before it mailed it, the repeat mails it, and the assignee never gets it twice.
+A request key lets the same agent retry without creating another commission. The key defaults to the `code` call ID. Pass `{ key }` to choose one.
 
-The hub keeps a key as long as it keeps the commission, then for its 50,000 most recently pruned commissions. It mails a recorded request on a repeat only within 30 days of the request. A key belongs to the requesting agent, so a session that comes back to the hub as a different agent makes a new commission.
+| Repeat | Hub response |
+| --- | --- |
+| Same key, target, text, and deadline | Return the original commission and request receipt. |
+| Same key, changed request | Refuse the request. |
+| Hub stopped after recording but before mailing | Mail the recorded request once if repeated within 30 days of the request. |
+| Same session returns as a different agent | Create a new commission. |
+
+The hub keeps keys for all retained commissions and the 50,000 most recently pruned ones.
 
 ## Reports and the outcome
 
-While the assignee holds a commission, `messaging.report_commission` mails the requester a report of one of three kinds:
+Only the session holding the lease can use `messaging.report_commission` to update the requester. Reports and the final outcome travel through the hub.
 
-| Kind | Use |
-|---|---|
-| `progress` | How the work goes |
-| `question` | Something the assignee needs answered |
-| `blocked` | What stops the work |
+```mermaid
+sequenceDiagram
+  participant A as Assignee
+  participant H as Hub
+  participant R as Requester
+  A->>H: Report a question
+  H->>R: Deliver report
+  R->>H: Send guidance
+  H->>A: Queue guidance for the next step
+  A->>H: Complete work
+  H->>R: Mail outcome once
+```
 
-Every report wakes the requester as any message does. A live session takes it in, and an offline [persistent agent](/docs/messaging/#persistent-agents) wakes within its budget and wake limits. When the budget refuses the wake, the report stays queued at the hub. The requester reads a report as untrusted data, labelled with the assignee's name, its machine, the commission, and the kind. [Content screening](/docs/permissions/#screening-received-messages) checks reports as it checks other messages.
+| Kind | What to send | Unread reports |
+| --- | --- | --- |
+| `progress` | Work so far | New progress replaces older progress at the hub and in the inbox. |
+| `question` | What needs an answer | Keep each question. |
+| `blocked` | What stops work | Keep each blocker. |
 
-A newer progress report replaces an older one the requester has not read yet, at the hub and in the requester's inbox. Questions and `blocked` reports are never replaced. Only the session that holds the commission's lease can report. A report holds at most 2 KiB. A commission takes at most 32 reports, and at most 4 in any minute. Past that, the hub refuses the report, and the assignee should finish the commission with a concise result.
+Delivery rules:
 
-When the commission finishes, the hub mails the requester its outcome once, even across a hub restart. A requester that cancels its own commission gets no outcome mail. The hub keeps a finished commission and its notes for 30 days, and at most 10,000 finished commissions. Reports and the outcome keep the request's place in its chain of agent turns, so a long exchange of reports never reaches the hop limit. The chain's budget still applies, and the hub refuses reports on a chain that spent it.
+- Reports wake requesters like ordinary messages. Live sessions take them directly. Offline [persistent agents](/docs/messaging/#persistent-agents) wake within their limits. If the budget prevents a wake, the report stays queued.
+- The requester reads a report as untrusted data, labelled with the assignee, its machine, the commission, and the kind. [Content screening](/docs/permissions/#screening-received-messages) checks reports as it checks other messages.
+- The hub refuses reports over 2 KiB, 32 per commission, or 4 in any minute. At the limit, finish with a concise result.
+- Outcome delivery survives hub restarts. A requester that cancels its own commission receives no outcome mail. The hub keeps up to 10,000 finished commissions with notes for 30 days.
+- Reports, guidance, and outcomes keep the request's [chain position](/docs/messaging/#chains-and-budgets) without adding hops. The chain budget still applies. Exhausting it blocks reports.
 
 ## Watch the work
 
-`messaging.show_commission`, `caudra commissions show`, and `GET /api/commissions/<id>` return the commission with its latest 8 notes, reports and guidance together. `GET /api/commissions?requester=<agent>` lists the commissions one agent requested, named by its id or messaging name.
+Read commission details and the latest 8 notes, including reports and guidance, with `messaging.show_commission`, `caudra commissions show`, or `GET /api/commissions/<id>`.
 
-Once an assignee claims the commission, these also return `live`: the `session` and `node` it runs on, the `attempt`, `claimed_ms`, and `finished_ms` once the attempt ended. The hub's API adds `watch`, the node a browser reaches that session through: `self` with the hub's `machine` name, or a linked node's id. To watch that work, pass the session and the commission's id to [`_caudra/session/observe`](/docs/acp/sessions/#observing-a-session-experimental). The assignee's session marks where it worked on the commission. The markers show in your view, and the model never sees them.
+After a claim, the response includes these fields:
 
-In the [web UI](/docs/serve/composer/#commissions), **Watch** on a commission opens this view for you. It shows the assignee's messages and tool calls as they happen, read-only, on a connection of its own that never prompts or controls the session. **Show whole conversation** widens it to the rest of the session. When it cannot show the work live, it says why and still shows the hub's state and notes. A report or outcome that reaches a chat in the web UI shows the commission's card under the message, with **Watch** and **Live work**, which shows the same work inside the card.
+| Field | Meaning |
+| --- | --- |
+| `live` | `session`, `node`, `attempt`, `claimed_ms`, and `finished_ms` once the attempt ends |
+| `watch` (hub API only) | Browser route to the session, either `self` with the hub's `machine` name or a linked node ID |
+
+Pass the session and commission ID to the experimental [`_caudra/session/observe`](/docs/acp/sessions/#observing-a-session-experimental) method. The assignee's session marks work on the commission for viewers only. The model never sees the markers.
+
+In the [web UI](/docs/serve/composer/#commissions):
+
+- `Watch` shows live messages and tool calls without prompting or controlling the session. If unavailable, the view explains why and shows hub state and notes.
+- `Show whole conversation` includes the rest of the session.
+- Chat shows a commission card below each report or outcome. Choose `Watch` or use `Live work` inside the card.
 
 ### Watch from the TUI
 
-In the TUI, a commission card that an attempt claimed shows a **Watch** row, as does a report or outcome from the assignee. Click the row, or run `/watch <commission>`, to open the assignee's session read-only in a tab of its own. `/tasks` also lists the commissions the main chat's agent requested, with their state and assignee, and Enter on one opens the same view. Watching needs this TUI on the hub's machine, sharing the server's state directory. From another machine, watch the commission in the web UI.
+On the hub's machine, a TUI sharing the server's state directory can open the assignee's session in a read-only tab. Elsewhere, use the web UI.
 
-A fixed header above the transcript names the assignee, its machine, and the commission, and marks what follows as untrusted agent output. The TUI shows the assignee's whole session, so the header says so, and dividers mark where work on the commission starts and stops. When the view cannot open, the tab that asked says why: no attempt claimed the commission yet, the assignee's machine is offline, the session is private, paused, or closed, or the assignee's machine runs a Caudra that cannot open a session read-only. Closing the view leaves the work running.
+| Action | How |
+| --- | --- |
+| Open the tab | Click `Watch` on a claimed commission, report, or outcome card, or run `/watch <commission>`. |
+| Find a request | `/tasks` lists the main chat's requests with state and assignee. Press `Enter` to watch. |
+| Send [guidance](#guidance) | Type in the view or use `/watch guide <text>`. |
+| Also stop the current step | `/watch interrupt <text>` |
+| Cancel the commission | `/watch cancel <reason>` |
 
-What you type in the view goes to the assignee as guidance. `/watch guide <text>` does the same, `/watch interrupt <text>` also stops the step the assignee works on, and `/watch cancel <reason>` cancels the commission. A TUI on the hub's machine steers as the owner. Elsewhere, the view steers as the requester when the tab that opened it requested the commission, within the requester's limits. Otherwise it says to guide the commission from the web UI or the phone.
+The fixed header identifies the assignee, machine, and commission and labels the whole session as untrusted agent output. Dividers mark where commission work starts and stops. Closing the tab leaves work running.
+
+- If opening fails, the requesting tab explains why. Check for an unclaimed commission, an offline machine, a private, paused, or closed session, or a Caudra version without read-only access.
+- The hub's TUI steers as owner. Elsewhere, steering uses requester limits if the opening tab requested the work. Otherwise the view directs you to the web UI or phone.
 
 ## Guidance
 
-While a commission is accepted or in progress, its requester and you can send the assignee guidance. The requester calls `messaging.guide_commission`. You use `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide`. The hub records each piece of guidance as a note on the commission and mails it to the assignee's queue. The assignee reads it at its next step, labelled with the commission and its sender: guidance from the requester, by name, or guidance from the owner. Guidance can wake an idle or offline assignee within its budget and wake limits, as a report wakes the requester.
+The requester or hub owner can guide an assignee while a commission is `accepted` or `in_progress`. The hub records a note and queues it for the next step. Guidance can wake idle or offline assignees within budget and wake limits.
 
-The assignee reads guidance from the requester as untrusted data. [Content screening](/docs/permissions/#screening-received-messages) checks it as it checks other messages. Your own guidance skips screening, because only the hub marks guidance as yours, so no agent can send guidance in your name. Neither kind can approve actions or change the assignee's permissions or mode. Later guidance can widen the work beyond the request you approved, so read what a requester sends to an agent whose requests you approve.
+| Sender | How to send | How the assignee sees it |
+| --- | --- | --- |
+| Requester | `messaging.guide_commission` | Untrusted, [screened](/docs/permissions/#screening-received-messages), labelled with the commission and requester name |
+| Owner | `caudra commissions guide <id> <text>` or `POST /api/commissions/<id>/guide` | Labelled with the commission and owner. Only the hub can mark owner guidance, so it skips screening. |
 
-With `interrupt`, guidance also stops the step the assignee works on, and the next step reads it. The assignee keeps the commission. An interrupt works only while the commission is in progress. On an accepted commission, the guidance goes out without it, and the answer says so. The hub refuses an interrupt within 10 minutes of the last one on the same commission. It also refuses a requester's interrupt while an earlier one is unread. Your interrupts wait for the 10 minutes too, but not for an unread interrupt. Screening holds guidance it flags under `enforce`, and held guidance never interrupts.
+Review requester guidance because it can expand the work you approved. Neither sender can approve actions or change permissions or mode through guidance.
 
-| Limit | Requester | Owner |
-|---|---|---|
-| Size of one piece | 4 KiB | 4 KiB |
-| Sent in any minute | 2 | 6 |
-| Unread at a time | 8 | No limit |
-| Sent in all | 32 | No limit |
+| Limit per commission | Requester | Owner |
+| --- | --- | --- |
+| Size per note | 4 KiB | 4 KiB |
+| In any minute | 2 | 6 |
+| Unread | 8 | Unlimited |
+| Total | 32 | Unlimited |
+| Time between interrupts | 10 minutes | 10 minutes |
+| Interrupt while an earlier interrupt is unread | Refused | Allowed after 10 minutes |
 
-`POST /api/commissions/<id>/guide` takes `{"text", "interrupt", "revision"}`, where `interrupt` is optional. It answers the commission, the note, and `downgraded` when an interrupt went out as plain guidance. A missing or blank `text` gets `400` with `text_required`, and text over 4 KiB gets `400` with `too_large`. An unknown commission gets `404` with `commission_not_found`. A `revision` that is no longer current gets `409` with `revision_conflict`, and a commission that is not accepted or in progress, guidance past its limits, or a refused interrupt gets `409` with `wrong_state`.
+`interrupt` stops the current step without releasing the commission. Only `in_progress` work can stop. For `accepted` work, the hub sends ordinary guidance and reports the change. Under `enforce`, flagged guidance waits for review. Held guidance never interrupts.
 
-Guidance stays at the request's place in its chain of agent turns, as reports do. When the commission finishes, the hub takes back guidance still queued for the assignee. The outcome counts the guidance the assignee never confirmed it read.
+The HTTP request takes `text`, `revision`, and optional `interrupt`. It returns the commission, note, and `downgraded` when the hub sent plain guidance instead. In addition to [common API errors](#manage-commissions), guidance has these errors:
+
+| HTTP error | Cause |
+| --- | --- |
+| `400 text_required` | Missing or blank `text` |
+| `400 too_large` | Over 4 KiB |
+| `409 wrong_state` | Ineligible commission, exceeded limit, or refused interrupt |
+
+When work ends, the hub withdraws queued guidance. The outcome counts notes the assignee never confirmed reading.

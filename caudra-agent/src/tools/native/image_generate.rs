@@ -27,6 +27,7 @@ use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use image::ImageFormat;
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::tools::image_bytes::prepare;
@@ -410,6 +411,7 @@ impl<'a> Booking<'a> {
             self.quality,
             usage,
             self.endpoint.billing,
+            Timestamp::now(),
         );
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: TokenUsage {

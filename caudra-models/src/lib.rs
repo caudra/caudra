@@ -25,9 +25,10 @@ pub use catalog::{
 };
 pub use validate::{Issue, validate, validate_successor};
 pub use wire::{
-    Api, Availability, DecisionModel, Family, FastPricing, Generation, ImageModel, ImagePricing,
-    ModelEntry, Payload, Period, PricePeriod, Pricing, PricingSchedule, PricingWindow, Provider,
-    ReasoningOption, Snapshot, Tier,
+    Api, Availability, DecisionModel, EMBEDDING_BACKENDS, EmbeddingModel, EmbeddingPricing,
+    EntryPricePeriod, Family, FastPricing, Generation, ImageModel, ImagePricing, ModelEntry,
+    Payload, Period, PricePeriod, Pricing, PricingSchedule, PricingWindow, Provider,
+    ReasoningOption, Snapshot, Tier, embedding_entry, price_on,
 };
 
 pub const FORMAT: u32 = 1;
@@ -168,6 +169,11 @@ pub(crate) mod tests {
     pub(crate) const NOW: &str = "2026-10-29T12:00:00Z";
     const LATER: &str = "2026-10-30T12:00:00Z";
     const EMPTY_HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    /// The test fixture as 97c457512 wrote it, before entry price periods and
+    /// embedding models.
+    const BEFORE_PRICE_PERIODS: &[u8] = include_bytes!("snapshot_before_price_periods.json");
+    const BEFORE_PRICE_PERIODS_SHA256: &str =
+        "5c23c328bc2069599331d4c94cdaa4ace363a01c67815ee3388648edc9e90155";
     const EMPTY_PRETTY: &str = concat!(
         "{\n",
         "  \"$schema\": \"schema.json\",\n",
@@ -200,10 +206,14 @@ pub(crate) mod tests {
                 "pricing": {"input": 0.5, "output": 1.0, "cache_write": 0.5, "cache_read": 0.05}}]
         }],
         "decision_models": [{"protocol": "example", "prefixes": ["decision"], "source": "fixture",
-            "pricing": {"input": 0.1, "output": 0.2, "cache_write": 0.0, "cache_read": 0.0}}],
+            "pricing": {"input": 0.1, "output": 0.2, "cache_write": 0.0, "cache_read": 0.0},
+            "price_periods": [{"during": {"until": "2027-01-01"}, "note": "launch price", "source": "fixture",
+                "pricing": {"input": 0.05, "output": 0.1, "cache_write": 0.0, "cache_read": 0.0}}]}],
         "image_models": [
             {"backend": "example", "id": "image-a", "display_name": "Image A", "default": true,
                 "pricing": {"type": "per_image", "image": 0.04, "by_quality": {"high": 0.16}, "input_image": 0.01},
+                "price_periods": [{"during": {"from": "2027-01-01"},
+                    "pricing": {"type": "per_image", "image": 0.05, "by_quality": {"high": 0.2}, "input_image": 0.01}}],
                 "max_references": 4, "qualities": ["low", "high"], "seed": true, "source": "fixture"},
             {"backend": "example", "id": "image-b", "display_name": "Image B",
                 "pricing": {"type": "per_megapixel", "first": 0.03, "extra": 0.015, "input": 0.015},
@@ -211,6 +221,13 @@ pub(crate) mod tests {
             {"backend": "example", "id": "image-c", "display_name": "Image C",
                 "pricing": {"type": "tokens", "text_input": 5.0, "image_input": 8.0, "image_output": 30.0},
                 "source": "fixture"}
+        ],
+        "embedding_models": [
+            {"backend": "openai", "prefixes": ["embed-a", "embed-alias"], "display_name": "Embed A",
+                "pricing": {"input": 0.02, "batch_input": 0.01}, "dimensions": 1536, "max_input_tokens": 8191,
+                "price_periods": [{"during": {"from": "2026-01-01", "until": "2027-01-01"}, "pricing": {"input": 0.01}}],
+                "source": "fixture"},
+            {"backend": "voyage", "prefixes": ["embed-b"], "pricing": {"input": 0.06}, "source": "fixture"}
         ],
         "catalog": {"catalog": {
             "name": "Example", "env": ["EXAMPLE_API_KEY"], "npm": "@ai-sdk/openai-compatible",
@@ -283,6 +300,13 @@ pub(crate) mod tests {
     #[test_case("/providers/0/models/0"; "model")]
     #[test_case("/providers/0/models/0/pricing"; "pricing")]
     #[test_case("/catalog/catalog/models/model"; "catalog_model")]
+    #[test_case("/decision_models/0"; "decision_model")]
+    #[test_case("/decision_models/0/price_periods/0"; "decision_price_period")]
+    #[test_case("/image_models/0"; "image_model")]
+    #[test_case("/image_models/0/price_periods/0"; "image_price_period")]
+    #[test_case("/embedding_models/0"; "embedding_model")]
+    #[test_case("/embedding_models/0/pricing"; "embedding_pricing")]
+    #[test_case("/embedding_models/0/price_periods/0"; "embedding_price_period")]
     fn unknown_fields_are_ignored(path: &str) {
         let snapshot = fixture();
         let mut value = serde_json::to_value(&snapshot).unwrap();
@@ -291,6 +315,49 @@ pub(crate) mod tests {
             parse_bounded(&serde_json::to_vec(&value).unwrap()).unwrap(),
             snapshot
         );
+    }
+
+    /// A snapshot without the newer fields keeps the bytes, and so the hash,
+    /// of a file written before they existed.
+    #[test]
+    fn empty_price_periods_and_embedding_models_are_omitted() {
+        let mut snapshot = fixture();
+        let payload = &mut snapshot.payload;
+        payload.embedding_models.clear();
+        payload.decision_models[0].price_periods.clear();
+        payload.image_models[0].price_periods.clear();
+        let value = serde_json::to_value(&*payload).unwrap();
+        assert!(value.get("embedding_models").is_none());
+        assert!(value["decision_models"][0].get("price_periods").is_none());
+        assert!(value["image_models"][0].get("price_periods").is_none());
+        let mut older: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let object = older.as_object_mut().unwrap();
+        object.remove("embedding_models");
+        object["decision_models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("price_periods");
+        object["image_models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("price_periods");
+        let older: Payload = serde_json::from_value(older).unwrap();
+        assert_eq!(*payload, older);
+        assert_eq!(payload.content_sha256(), older.content_sha256());
+        let bytes = to_pretty_bytes(&Snapshot::stamp(older, None, NOW.parse().unwrap()));
+        let parsed = parse_bounded(&bytes).unwrap();
+        assert!(parsed.hash_matches());
+        assert_eq!(to_pretty_bytes(&parsed), bytes);
+    }
+
+    #[test]
+    fn a_snapshot_written_before_price_periods_keeps_its_bytes_and_hash() {
+        let parsed = parse_bounded(BEFORE_PRICE_PERIODS).unwrap();
+        assert_eq!(parsed.content_sha256, BEFORE_PRICE_PERIODS_SHA256);
+        assert_eq!(parsed.payload.content_sha256(), BEFORE_PRICE_PERIODS_SHA256);
+        assert_eq!(validate(&parsed), Ok(()));
+        let restamped = Snapshot::stamp(parsed.payload.clone(), None, parsed.updated_at);
+        assert_eq!(to_pretty_bytes(&restamped), BEFORE_PRICE_PERIODS);
     }
 
     #[test]

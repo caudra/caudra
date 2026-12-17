@@ -74,6 +74,7 @@ jobs:
               - "scripts/test-ci-runners.py"
               - "scripts/test-install.py"
               - "scripts/test-release.py"
+              - "scripts/serve-smoke.py"
               - "docs/content/**"
               - "docs/navigation.json"
               - "docs/examples/**"
@@ -485,9 +486,16 @@ jobs:
           python-version: "3.15.1"
       - name: Provision macOS installer shells
         shell: bash
+        # Homebrew ships no Intel macOS bottle for fish 4, and building it from source outlasts the job.
+        env:
+          FISH_VERSION: "4.9.3"
+          FISH_PKG_SHA256: fb489929e25e66b8c026a1da8935f68f828134e115a1706f360ed73149b843a9
         run: |
           if ! command -v fish >/dev/null 2>&1; then
-            brew install fish
+            curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/fish.pkg" \
+              "https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION/fish-$FISH_VERSION.pkg"
+            echo "$FISH_PKG_SHA256  $RUNNER_TEMP/fish.pkg" | shasum -a 256 -c -
+            sudo installer -pkg "$RUNNER_TEMP/fish.pkg" -target /
           fi
           for shell in sh bash zsh fish; do
             command -v "$shell"
@@ -515,6 +523,7 @@ jobs:
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
       - run: cargo test --locked -p workcell-js-runtime
       - run: make build ARGS=--locked
+      - run: python3 scripts/serve-smoke.py target/debug/caudra
 
   windows:
     name: Lint + Build (Windows)
