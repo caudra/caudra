@@ -162,7 +162,7 @@ Tool calls show as cards with structured results, live shell output, annotations
 
 - Commands, `code` snippets, subagents, image generation, and MCP tools show on the card how long they have run. Other calls show it in the card's `⋮`.
 - Consecutive routine calls fold into work summaries, with failures marked.
-- Notices that Caudra shows the model, such as the environment, the mode, and memory updates, fold into one stacked card when several come in a row. The card counts them and names the first three. Click it to list each notice, and click a notice to read it.
+- Consecutive notices about the environment, mode, or memory fold into a count. Select the count to see the titles, then a title to read its details. Errors and notices that need action stay visible.
 - Click anywhere on a card's or a summary's line to open or fold it.
 - File changes show the same diffs as the [workbench](/docs/serve/files/), with a `Split` toggle. Read and search cards link to the file and line, which open in a center tab.
 
