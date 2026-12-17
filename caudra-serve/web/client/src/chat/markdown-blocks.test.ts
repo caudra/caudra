@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 
-import { markdownBlocks, markdownTail } from "@/chat/markdown-blocks"
+import { fenceClosed, markdownBlocks, markdownTail } from "@/chat/markdown-blocks"
 
 const BUDGET = 400
 const STEP = BUDGET / 4
@@ -81,5 +81,18 @@ describe("markdownTail", () => {
     const steps = Math.ceil((text.length - BUDGET) / STEP)
     expect(starts.size).toBeLessThanOrEqual(steps + 1)
     expect(moves).toBeLessThanOrEqual(steps)
+  })
+})
+
+describe("fenceClosed", () => {
+  test.each([
+    ["```mermaid", false],
+    ["```mermaid\nflowchart LR\n  A --> B", false],
+    ["```mermaid\nflowchart LR\n  A --> B\n``", false],
+    ["````mermaid\nflowchart LR\n```", false],
+    ["```mermaid\nflowchart LR\n  A --> B\n```", true],
+    ["~~~mermaid\nflowchart LR\n~~~~", true],
+  ])("%s closed: %p", (source, closed) => {
+    expect(fenceClosed(source)).toBe(closed)
   })
 })

@@ -33,26 +33,29 @@ export function diagramNode(svg: string): DocumentFragment {
   return fragment
 }
 
-/** Draws `text` into `host`, or empties it and reports that Pele could not. */
-function draw(host: HTMLElement, text: string, options: RenderOptions): boolean {
+function drawing(text: string, options: RenderOptions): DocumentFragment | null {
   try {
-    host.replaceChildren(diagramNode(render(text, options).svg))
-    return true
+    return diagramNode(render(text, options).svg)
   } catch {
-    host.replaceChildren()
-    return false
+    return null
   }
+}
+
+export function settledLines(text: string): string {
+  const lines = text.split("\n").slice(0, -1)
+  return lines.length < 2 ? "" : lines.join("\n")
 }
 
 /** A Mermaid diagram drawn by Pele in the page, laid out for the width it
  * has, in the theme's colors. Source Pele cannot draw shows as code. */
-export default function Diagram({ text }: { text: string }) {
+export default function Diagram({ text, live = false }: { text: string; live?: boolean }) {
   const follow = useContext(FollowOutput)
   const prefix = useId().replace(/[^a-zA-Z0-9]/g, "")
   const figure = useRef<HTMLElement>(null)
   const host = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   const [drawn, setDrawn] = useState<boolean | null>(null)
+  const source = live ? settledLines(text) : text
   useLayoutEffect(follow, [follow, drawn, width])
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setWidth(Math.round(entry!.contentRect.width)))
@@ -60,16 +63,15 @@ export default function Diagram({ text }: { text: string }) {
     return () => observer.disconnect()
   }, [])
   useEffect(() => {
-    if (width === 0) return
+    if (width === 0 || (live && source === "")) return
     let current = true
-    void load(detectType(text))
+    void load(detectType(source))
       .catch(() => false)
       .then((loaded) => {
         if (!current) return
         const style = getComputedStyle(figure.current!)
-        setDrawn(
-          loaded &&
-            draw(host.current!, text, {
+        const node = loaded
+          ? drawing(source, {
               idPrefix: `diagram${prefix}`,
               maxWidth: width,
               fontFamily: style.fontFamily,
@@ -80,26 +82,32 @@ export default function Diagram({ text }: { text: string }) {
               maxEdges: MAX_EDGES,
               outputLimit: MAX_SVG_CHARS
             })
-        )
+          : null
+        if (node) host.current!.replaceChildren(node)
+        if (node || !live) setDrawn(node !== null)
       })
     return () => {
       current = false
     }
-  }, [text, width, prefix])
+  }, [source, live, width, prefix])
   return (
     <figure ref={figure} className="my-2 min-w-0 overflow-auto rounded-md border p-3" data-testid="mermaid">
       <div ref={host} role="img" aria-label="Diagram" hidden={!drawn} />
-      {drawn === null && <p className="text-xs text-muted-foreground">Rendering diagram…</p>}
-      {drawn === false ? (
+      {live && !drawn ? (
+        <CodeBlock text={text} language="mermaid" />
+      ) : drawn === false ? (
         <>
           <p className="pb-2 text-xs text-muted-foreground">{UNDRAWN}</p>
           <CodeBlock text={text} language="mermaid" />
         </>
       ) : (
-        <details>
-          <summary className="py-2 text-xs text-muted-foreground">Diagram source</summary>
-          <CodeBlock text={text} language="mermaid" />
-        </details>
+        <>
+          {drawn === null && <p className="text-xs text-muted-foreground">Rendering diagram…</p>}
+          <details>
+            <summary className="py-2 text-xs text-muted-foreground">Diagram source</summary>
+            <CodeBlock text={text} language="mermaid" />
+          </details>
+        </>
       )}
     </figure>
   )

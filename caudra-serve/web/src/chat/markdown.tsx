@@ -26,7 +26,7 @@ import { clipText } from "@/chat/budget"
 import { DocsLinks, followDocsLink } from "#web/docs/links"
 import { FollowOutput } from "#web/chat/follow-output"
 import { mathDelimiters, remarkMathGuards } from "@/chat/math-syntax"
-import { linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
+import { fenceClosed, linkable, markdownBlocks, streamingText, wholeDocument } from "@/chat/markdown-blocks"
 import { Streaming } from "@/chat/streaming"
 import { More } from "#web/chat/show-more"
 import { holdMarkdownSource, MARKDOWN_SOURCE } from "#web/chat/selection-markdown"
@@ -81,16 +81,28 @@ function Sourced({ node, block = false, children }: { node: ExtraProps["node"]; 
 }
 
 function Pre({ node, children }: { node?: ExtraProps["node"]; children?: ReactNode }) {
-  return <Sourced node={node} block><FencedBlock>{children}</FencedBlock></Sourced>
+  return <Sourced node={node} block><FencedBlock node={node}>{children}</FencedBlock></Sourced>
 }
 
-function FencedBlock({ children }: { children?: ReactNode }) {
+const BlockSource = createContext<string | null>(null)
+
+function useOpenFence(node: ExtraProps["node"]): boolean {
   const streaming = useContext(Streaming)
+  const source = useContext(BlockSource)
+  const start = node?.position?.start.offset
+  const end = node?.position?.end.offset
+  if (!streaming) return false
+  return source === null || start === undefined || end === undefined || !fenceClosed(source.slice(start, end))
+}
+
+function FencedBlock({ node, children }: { node?: ExtraProps["node"]; children?: ReactNode }) {
+  const streaming = useContext(Streaming)
+  const open = useOpenFence(node)
   const child = Children.toArray(children)[0]
   if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return <pre>{children}</pre>
   const text = String(child.props.children ?? "").replace(/\n$/, "")
   const language = /language-([^\s]+)/.exec(child.props.className ?? "")?.[1] ?? "text"
-  if (language === "mermaid" && !streaming) return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} /></Suspense>
+  if (language === "mermaid") return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} live={open} /></Suspense>
   if (language === "math") return <Suspense fallback={streaming ? null : <pre>{text}</pre>}><MathText text={text} display /></Suspense>
   return <CodeBlock text={text} language={language} />
 }
@@ -279,7 +291,7 @@ const Block = memo(function Block({ text, base = 0, prefix, skipHtml = false }: 
     children: text,
   }), [key, extraPlugins, base, prefix, skipHtml, text, streaming])
   useEffect(() => { if (key !== null) rememberBlock(key, parsed) }, [key, parsed])
-  return parsed
+  return <BlockSource value={text}>{parsed}</BlockSource>
 })
 
 /** A whole Markdown document of the server's own, such as a docs page,
