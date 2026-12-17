@@ -131,15 +131,19 @@ function card(child: Subagent, conversations: Record<string, ChildConversation>,
   return mounted(cardTree(appStore(), child, conversations, others, delegations, asks))
 }
 
-/** Opens the card's Details, and returns what it folds. */
-function unfold(shown: HTMLElement): HTMLElement {
-  const fold = shown.querySelector<HTMLDetailsElement>(":scope > .delegation-body > details")!
-  expect(fold.querySelector("summary")!.textContent).toBe(CHILD_DETAILS)
-  act(() => {
-    fold.open = true
-    fold.dispatchEvent(new Event("toggle"))
-  })
-  return fold
+function panel(shown: HTMLElement, name: string): HTMLElement {
+  const selected = shown.querySelector('[role="tab"][aria-selected="true"]')!
+  expect(selected.textContent).toBe(name)
+  const active = shown.querySelector<HTMLElement>('[role="tabpanel"]:not([hidden])')!
+  expect(selected.getAttribute("aria-controls")).toBe(active.id)
+  expect(active.getAttribute("aria-labelledby")).toBe(selected.id)
+  return active
+}
+
+function selectTab(shown: HTMLElement, name: string): HTMLElement {
+  const tab = [...shown.querySelectorAll<HTMLElement>('[role="tab"]')].find((item) => item.textContent === name)!
+  act(() => tab.focus())
+  return panel(shown, name)
 }
 
 /** The card of `child`, shown live over a session that lists `waiting` guidance for it. */
@@ -175,11 +179,9 @@ async function menuItems(shown: HTMLElement): Promise<string[]> {
   return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent ?? "")
 }
 
-/** What the card of `child` says it runs on and used, under its summary or, unfolded, its details. */
 function facts(child: Subagent, conversations: Record<string, ChildConversation> = {}): (string | null)[] {
   const { shown } = liveCard(child, conversations)
-  unfold(shown)
-  return [...shown.querySelectorAll(":scope > .delegation-body .child-facts > span")].map((fact) => fact.textContent)
+  return [...selectTab(shown, CHILD_DETAILS).querySelectorAll(".child-facts > span")].map((fact) => fact.textContent)
 }
 const standing = (root: HTMLElement) => root.querySelector('.delegation-head [data-testid="delegation-status"]')!.textContent
 const activity = (root: HTMLElement) => root.querySelector('[data-testid="delegation-activity"]')?.textContent ?? null
@@ -204,7 +206,7 @@ const returningSteps = [resultUpdate({ stage: "drafting" }, "tool_call"), result
 const returned = resultUpdate({ stage: null, output: { Plain: { text: "Result recorded." } } }, "tool_call_update", "completed")
 
 describe("a delegation card", () => {
-  test("a running child shows state, clock, model and recent calls, folding thinking and usage", () => {
+  test("a running child shows state, clock, model and recent calls, with thinking and usage in Details", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, [readFile(1), readFile(2)]) })
 
     expect(shown.dataset.state).toBe("working")
@@ -223,24 +225,18 @@ describe("a delegation card", () => {
     expect(activity(card(subagent(overrides), { [CHILD]: conversation(CHILD, [readFile(1)]) }))).toBe(said)
   })
 
-  test("a nested card shows a batch and its calls by default and folds independently of Details", () => {
+  test("a nested card shows a batch and its calls in Activity and summarizes it in Details", () => {
     const shown = mounted(<Nest>{cardTree(appStore(), subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })}</Nest>)
-    const toggle = shown.querySelector<HTMLButtonElement>(".delegation-toggle")!
     expect(shown.dataset.nested).toBe("true")
-    expect(toggle.getAttribute("aria-expanded")).toBe("true")
-    expect(nestedSteps(steps(shown)[0])).toHaveLength(BATCH_ENTRIES.length)
+    expect(nestedSteps(steps(panel(shown, "Activity"))[0])).toHaveLength(BATCH_ENTRIES.length)
     expect(activity(shown)).toBeNull()
-    act(() => toggle.click())
-    expect(toggle.getAttribute("aria-expanded")).toBe("false")
+    selectTab(shown, CHILD_DETAILS)
     expect(activity(shown)).toContain(BATCH_VERBS.present)
-    const details = unfold(shown)
     expect(steps(shown)).toEqual([])
-    act(() => toggle.click())
-    expect(steps(shown)).toHaveLength(1)
-    expect(details.hasAttribute("open")).toBe(true)
+    expect(steps(selectTab(shown, "Activity"))).toHaveLength(1)
   })
 
-  test("the focusable task name opens its conversation without unfolding Details", () => {
+  test("the focusable task name opens its conversation without changing tabs", () => {
     const store = appStore()
     const child = subagent()
     const shown = mounted(cardTree(store, child, {}))
@@ -252,7 +248,7 @@ describe("a delegation card", () => {
     expect(shown.hasAttribute("aria-current")).toBe(false)
     act(() => title.click())
     expect(shown.getAttribute("aria-current")).toBe("true")
-    expect(shown.querySelector("details[open]")).toBeNull()
+    panel(shown, "Activity")
   })
 
   test.each(["off", "none"])("a child whose thinking is %s leaves thinking unsaid", (thinking) => {
@@ -266,11 +262,26 @@ describe("a delegation card", () => {
     expect(shown.querySelector(".delegation-head .tool-clock")!.textContent).toBe("")
   })
 
-  test("the brief folds under its name", () => {
-    const brief = card(subagent({ prompt: BRIEF_TEXT }), {}).querySelector(".delegation-brief details")!
+  test("the four tabs show empty states when the child has no data", () => {
+    const shown = card(subagent({ thinking: undefined, tokens: 0 }), {})
+    expect([...shown.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent)).toEqual(["Activity", BRIEF, CHILD_DETAILS, "Results"])
+    expect(panel(shown, "Activity").textContent).toBe("No steps yet.")
+    expect(selectTab(shown, BRIEF).textContent).toBe("No brief available.")
+    expect(selectTab(shown, CHILD_DETAILS).textContent).toBe("No details available.")
+    expect(selectTab(shown, "Results").textContent).toBe("No results yet.")
+  })
 
-    expect(brief.querySelector("summary")!.textContent).toBe(BRIEF)
-    expect(brief.hasAttribute("open")).toBe(false)
+  test.each(["Activity", BRIEF, CHILD_DETAILS])("completion from %s follows Activity but preserves inspection", (tab) => {
+    const store = appStore()
+    const child = subagent({ prompt: BRIEF_TEXT })
+    const shown = mounted(cardTree(store, child, {}))
+    const root = roots.at(-1)!
+    expect(selectTab(shown, BRIEF).querySelector("code")!.textContent).toBe("reduce")
+    selectTab(shown, tab)
+    act(() => root.render(cardTree(store, { ...child, state: "completed", output: RESULT }, {})))
+    panel(shown, tab === "Activity" ? "Results" : tab)
+    expect(selectTab(shown, "Results").querySelector("code")!.textContent).toBe("src/chat")
+    expect(selectTab(shown, "Activity").textContent).toBe("No steps recorded.")
   })
 
   test.each([
@@ -325,38 +336,53 @@ describe("a delegation card", () => {
     expect(standing(card(grandchild, {}, [subagent()], {}, [permission(askedIn)]))).toBe(word)
   })
 
-  test("a finished child folds its result under Details, under the name of its ending, with what it used", () => {
+  test("a finished child mounts with one rendered Markdown result and usage in Details", () => {
     const shown = card(subagent({ state: "completed", output: RESULT, durationMs: 2_000 }), {})
 
     expect(standing(shown)).toBe(CHILD_STATES.completed)
-    expect(shown.querySelector(".delegation-result")!.textContent).toBe(RESULT)
     expect(shown.querySelector(".delegation-model")!.textContent).toBe(MODEL)
-    expect(shown.querySelector('[data-testid="delegation-ending"]')).toBeNull()
-    const ending = unfold(shown).querySelector('[data-testid="delegation-ending"]')!
+    const ending = panel(shown, "Results").querySelector('[data-testid="delegation-ending"]')!
     expect(ending.getAttribute("data-ending")).toBe(ENDINGS.result)
-    expect(ending.querySelector("summary")!.textContent).toBe(ENDINGS.result)
-    expect(ending.querySelector("details")!.hasAttribute("open")).toBe(false)
-    expect(facts(subagent({ state: "completed", output: RESULT, durationMs: 2_000 })).at(-1)).toEqual(tokensText(TOKENS))
+    expect(ending.querySelector("code")!.textContent).toBe("src/chat")
+    expect(shown.textContent!.split("Three callers")).toHaveLength(2)
+    expect(selectTab(shown, CHILD_DETAILS).textContent).toContain(tokensText(TOKENS))
   })
 
-  test("a child that ended on a blocker says so in a warning, its blocker open above the fold", () => {
+  test("the delegating call's decision stays visible across tabs", () => {
+    const item = delegation({})
+    const { shown } = liveCard(subagent(), {}, {
+      ...item,
+      decisions: [{ subject: item.id, feature: "task", label: "check", chip: "checking", state: "pending", since: NOW }],
+    })
+    for (const tab of ["Activity", BRIEF, CHILD_DETAILS, "Results"]) {
+      selectTab(shown, tab)
+      expect(shown.querySelectorAll(".delegation-progress .decision-chips")).toHaveLength(1)
+    }
+  })
+
+  test("a blocker stays visible exactly once on every tab", () => {
     const shown = card(subagent({ state: "completed", blocked: true, output: RESULT }), { [CHILD]: conversation(CHILD, [readFile(1)]) })
-    act(() => shown.querySelector<HTMLButtonElement>(".delegation-toggle")!.click())
 
     expect(standing(shown)).toBe(ENDINGS.blocked)
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("warning")
-    expect(shown.querySelector(':scope > .delegation-body > [data-testid="delegation-ending"] details')!.hasAttribute("open")).toBe(true)
+    for (const tab of ["Results", "Activity", BRIEF, CHILD_DETAILS]) {
+      selectTab(shown, tab)
+      expect(shown.querySelectorAll('[data-testid="delegation-ending"] code')).toHaveLength(1)
+    }
   })
 
-  test("a working child folds the latest report it sent as an update", () => {
+  test("a working child shows its latest report as an update in Results", () => {
     const shown = card(subagent({ reports: ["Started.", REPORT] }), {})
 
-    expect(unfold(shown).querySelector('[data-testid="delegation-ending"]')!.getAttribute("data-ending")).toBe(ENDINGS.update)
+    const update = selectTab(shown, "Results").querySelector('[data-testid="delegation-ending"]')!
+    expect(update.getAttribute("data-ending")).toBe(ENDINGS.update)
+    expect(update.textContent).toContain(REPORT)
   })
 
-  test("a failed child reads as failed and shows its error without unfolding", () => {
+  test("a failed child shows its error even outside Results", () => {
     const shown = card(subagent({ state: "failed", error: ERROR, durationMs: 2_000 }), { [CHILD]: conversation(CHILD, [readFile(1)]) })
-    act(() => shown.querySelector<HTMLButtonElement>(".delegation-toggle")!.click())
+    expect(panel(shown, "Results").textContent).toBe("No results returned.")
+    selectTab(shown, BRIEF)
 
     expect(standing(shown)).toBe(CHILD_STATES.failed)
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("failed")
@@ -385,6 +411,7 @@ describe("a delegation card", () => {
   ])("%s, after its thoughts, calls and replies in order", (_, overrides, last) => {
     const history = [thought("first", THOUGHT_TITLE), readFile(1), said("agent_message_chunk", "reply", RESULT), thought("second")]
     const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, history) })
+    selectTab(shown, "Activity")
     const rows = steps(shown).map((step) => [step.dataset.phase ?? null, step.querySelector(".tool-verb")!.textContent, step.querySelector(".tool-target")!.textContent])
     expect(rows.map(([kind]) => kind)).toEqual(["thought", null, "reply", "thought"])
     expect(rows.map(([, verb]) => verb).filter((_, index) => index !== 1)).toEqual([PHASE_WORDS.thought.done, PHASE_WORDS.reply.done, last])
@@ -496,10 +523,10 @@ describe("a delegation card", () => {
     const { shown } = liveCard(subagent(), {}, delegation(input))
 
     expect(shown.querySelector('[data-testid="delegation-returns"]')).toBeNull()
-    const details = unfold(shown)
+    const details = selectTab(shown, CHILD_DETAILS)
     expect(details.querySelector(`[data-chip="${STRUCTURED}"]`)?.textContent ?? null).toBe(returns && STRUCTURED)
     expect(details.querySelector('[data-testid="delegation-returns"]')?.textContent ?? null).toBe(returns)
-    expect(details.querySelector('[data-testid="output-schema"] summary')?.textContent ?? null).toBe(returns && OUTPUT_SCHEMA)
+    if (returns) expect(details.querySelector('[data-testid="output-schema"]')!.textContent).toContain(OUTPUT_SCHEMA)
   })
 
   test.each<[string, Partial<Subagent>, readonly SessionUpdate[], string | null]>([
@@ -510,7 +537,7 @@ describe("a delegation card", () => {
     const shown = card(subagent(overrides), { [CHILD]: conversation(CHILD, steps) })
 
     expect(shown.querySelector('[data-testid="delegation-returning"]')).toBeNull()
-    expect(unfold(shown).querySelector('[data-testid="delegation-returning"] code')?.textContent ?? null).toBe(tail)
+    expect(selectTab(shown, "Results").querySelector('[data-testid="delegation-returning"] code')?.textContent ?? null).toBe(tail)
   })
 
   test("a call that is not a delegation never nests a child, even one sharing its id", () => {

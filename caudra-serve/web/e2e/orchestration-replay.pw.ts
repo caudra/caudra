@@ -169,9 +169,11 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   await expect(card(page, SECOND)).toHaveAttribute("data-standing", STOPPING)
   await shoot(page, info, CHILD_SHOTS, "15-card-stopping", card(page, SECOND))
 
-  await heard(page, parent, [notice("_caudra/subagent/finished", { sessionId: parent, subagentId: SECOND, status: "failed", durationMs: 1800, tokensUsed: 96, error: FAILURE })])
   const failed = card(page, SECOND)
+  await failed.getByRole("tab", { name: "Details" }).click()
+  await heard(page, parent, [notice("_caudra/subagent/finished", { sessionId: parent, subagentId: SECOND, status: "failed", durationMs: 1800, tokensUsed: 96, error: FAILURE })])
   await expect(failed).toHaveAttribute("data-state", "failed")
+  await expect(failed.getByRole("tabpanel", { name: "Details" })).toBeVisible()
   await expect(failed.getByTestId("delegation-error")).toHaveText(FAILURE)
   await expect(failed).toContainText(CHILD_STATES.failed)
   await failed.scrollIntoViewIfNeeded()

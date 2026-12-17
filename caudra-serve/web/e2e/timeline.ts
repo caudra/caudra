@@ -51,14 +51,6 @@ export async function cardMenuItems(card: Locator): Promise<string[]> {
   return labels
 }
 
-/** Opens the Details of a child's or a background task's `card`, and returns what it folds. */
-export async function cardDetails(card: Locator): Promise<Locator> {
-  const fold = card.locator(":scope > .delegation-body > details")
-  if ((await fold.getAttribute("open")) === null) await fold.locator(":scope > summary").click()
-  await expect(fold).toHaveAttribute("open", "")
-  return fold
-}
-
 /** Picks `label` in the menu of `card`. */
 export async function chooseCardAction(card: Locator, label: string) {
   await card.getByTestId("child-menu").click()

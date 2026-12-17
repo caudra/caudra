@@ -274,8 +274,8 @@ When the model keeps a todo list, the status line below the message box shows a 
 Subagents appear in the timeline as compact cards.
 
 - A card's head shows the subagent's label, its status, such as `Running` or `In background`, and how long it has run.
-- The last 10 steps show by default, with individual calls under each batch. Fold the steps to save space or use `Open conversation` for the full history.
-- Open `Brief` for the instructions the subagent received. `Details` shows how it ended and its report when available.
+- While the subagent runs, `Activity` shows its last 10 steps, with individual calls under each batch. Use `Open conversation` for the full history.
+- When the subagent finishes, the card switches from `Activity` to `Results` to show the reply. Select `Brief` for the instructions or `Details` for run information.
 - A background command's card shows its latest output beside `Open in Tasks`.
 - While a subagent or command runs, the card's `⋯` menu holds `Move to background`, where the server offers it, and `Cancel subagent` or `Stop task`, which ask for confirmation.
 - `Move to background` lets the turn that waits on the subagent go on without it. The subagent keeps working, and its card and `Tasks` say `In background`.

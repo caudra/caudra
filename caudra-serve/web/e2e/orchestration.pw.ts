@@ -48,7 +48,7 @@ import {
   TUI_CHILD_SEARCHES,
   TUI_PARENT_REPLY,
 } from "./model"
-import { CALL_STEP, cardDetails, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
+import { CALL_STEP, cardMenuItems, chooseCardAction, closeConversation, delegationCard, openConversation, shoot, stopFromView } from "./timeline"
 import { heldBy, startTui, watchLinkStatuses, type Tui } from "./tui"
 import {
   BACK_TO_MAIN,
@@ -57,7 +57,6 @@ import {
   CHILD_STATES,
   CLOSE_CONVERSATION,
   DOCK_REASONS,
-  ENDINGS,
   GUIDANCE_QUEUED,
   IN_BACKGROUND,
   OPEN_CONVERSATION,
@@ -405,17 +404,18 @@ test("two children stream into their cards and conversations, take guidance and 
   await shoot(page, info, CHILD_SHOTS, "14-card-guidance-queued", first)
   await request.post(`${runtime.modelOrigin}/release`)
   await expect(first).toHaveAttribute("data-state", "completed")
+  await expect(first.getByRole("tabpanel", { name: "Results" })).toContainText(CHILD_GUIDED_REPLY)
   view = await openConversation(first)
   await expect(view).toContainText(CHILD_GUIDED_REPLY)
   await expect(view.getByTestId("child-state")).toHaveText(CHILD_STATES.completed)
   await closeConversation(view)
   await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
   await shoot(page, info, CHILD_SHOTS, "02-finished")
-  const ending = (await cardDetails(first)).getByTestId("delegation-ending")
-  await ending.getByText(ENDINGS.result, { exact: true }).click()
-  await expect(ending).toContainText(CHILD_GUIDED_REPLY)
+  await expect(first.getByTestId("delegation-ending")).toContainText(CHILD_GUIDED_REPLY)
   await shoot(page, info, CHILD_SHOTS, "16-card-result-open", first)
-  expect(await page.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
+  await first.getByRole("tab", { name: "Activity" }).click()
+  await expect(first.locator(CALL_STEP).first()).toBeVisible()
+  expect(await first.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
   expect(errors).toEqual([])
 })
@@ -529,6 +529,7 @@ test("children a batch started show inside the batch after its prompt, and its s
       const child = batch.getByTestId("delegation-card").filter({ hasText: label })
       await expect(child).toHaveAttribute("data-nested", "true")
       await expect(child.getByRole("button", { name: OPEN_CONVERSATION, exact: true })).toHaveText(label)
+      if (label === BATCH_CHILD_B_LABEL) await expect(child.getByRole("tabpanel", { name: "Results" })).toContainText(BATCH_CHILD_B_DONE)
     }
     await expect(page.locator('[data-row-key^="tool:"]')).toHaveCount(1)
     await expect(page.locator('[data-row-key^="subagent:"]')).toHaveCount(0)
@@ -601,10 +602,14 @@ test("a page joining a terminal's session sees its running child's batch, decisi
     }
     if (printed === 0) {
       await shoot(page, info, TUI_CHILD_SHOTS, "00-activity", card)
-      const toggle = card.getByRole("button", { name: "Activity", exact: true })
-      await toggle.press("Enter")
+      const activity = card.getByRole("tab", { name: "Activity" })
+      const brief = card.getByRole("tab", { name: "Brief" })
+      await activity.press("ArrowRight")
+      await expect(brief).toBeFocused()
+      await expect(card.getByRole("tabpanel", { name: "Brief" })).toBeVisible()
       await expect(steps).toHaveCount(0)
-      await toggle.press("Space")
+      await brief.press("Home")
+      await expect(activity).toBeFocused()
       await expect(steps.last()).toBeVisible()
     }
     const view = await openConversation(card)
