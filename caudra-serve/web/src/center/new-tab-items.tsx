@@ -1,5 +1,5 @@
 import { useContext, type ReactNode } from "react"
-import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, MonitorPlayIcon, ScreenShareIcon, SquareTerminalIcon } from "lucide-react"
+import { FilePlusIcon, GlobeIcon, MessageSquarePlusIcon, MonitorIcon, PlusIcon, SquareTerminalIcon } from "lucide-react"
 import { toast } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 
@@ -244,7 +244,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       id: "new-computer",
       label: NEW_COMPUTER_ITEM,
       short: NEW_COMPUTER_ITEM,
-      icon: <MonitorIcon />,
+      icon: <PlusIcon />,
       disabled: !online,
       note: null,
       run: () => {
@@ -256,7 +256,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       id: "computer-desktop",
       label: COMPUTER_DESKTOP,
       short: COMPUTER_DESKTOP,
-      icon: <ScreenShareIcon />,
+      icon: <MonitorIcon />,
       disabled: !online,
       note: null,
       empty: NO_RUNNING_DESKTOPS,
@@ -274,7 +274,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       id: "computer-terminal",
       label: COMPUTER_TERMINAL,
       short: COMPUTER_TERMINAL,
-      icon: <MonitorPlayIcon />,
+      icon: <SquareTerminalIcon />,
       disabled: !online,
       note: null,
       empty: NO_RUNNING_COMPUTERS,

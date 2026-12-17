@@ -24,9 +24,7 @@ Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [
 
 A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4).
 
-Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open terminal**, **Stop**, **Start**, and **Remove** act on it. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details.
-
-The web UI opens terminals in a computer. It does not show a computer's desktop yet, though the agent can use it.
+Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open desktop**, **Open terminal**, **Stop**, and **Start** act on it, and **Remove** is in the row's menu. **Open desktop** shows once a running computer's desktop is up. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details, which list its terminals, its desktop on an image that has one, the end of its logs, and what it was created with.
 
 ## Terminals
 

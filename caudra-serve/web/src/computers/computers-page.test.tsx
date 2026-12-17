@@ -48,6 +48,12 @@ function computer(name: string, state: Computer["state"]): Computer {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
+/** Opens row `row`'s menu and chooses Remove, which asks first. */
+async function removeFrom(row: HTMLElement) {
+  await act(async () => testId("computer-menu", row)!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })))
+  await act(async () => testId("computer-remove")!.click())
+}
+
 /** The Computers page on a server whose answers `answer` gives, the catalog empty, never answering what it leaves out. */
 async function mount(answer: Answer, address = "/hub/computers") {
   const sent: Sent[] = []
@@ -148,7 +154,8 @@ test("each computer offers what its state allows, and removing a running one sto
   expect([testId("computer-stop", running), testId("computer-open-terminal", running), testId("computer-start", running)].map((button) => button !== null)).toEqual([true, true, false])
   expect([testId("computer-stop", stopped), testId("computer-open-terminal", stopped), testId("computer-start", stopped)].map((button) => button !== null)).toEqual([false, false, true])
 
-  await act(async () => testId("computer-remove", running)!.click())
+  expect(testId("computer-remove", running)).toBeNull()
+  await removeFrom(running)
   const confirm = testId("computer-remove-confirm")!
   expect(confirm.textContent).toBe(STOP_AND_REMOVE)
   await act(async () => confirm.click())
@@ -164,8 +171,24 @@ test.each(["starting", "running", "paused"] as const)("a %s computer offers Stop
   expect(testId("computer-stop", row)).not.toBeNull()
   expect(testId("computer-open-terminal", row) !== null).toBe(state === "running")
 
-  await act(async () => testId("computer-remove", row)!.click())
+  await removeFrom(row)
   expect(testId("computer-remove-confirm")!.textContent).toBe(STOP_AND_REMOVE)
+})
+
+test.each([
+  ["ready", true],
+  ["starting", false],
+  ["failed", false],
+] as const)("a running computer whose desktop is %s offers to open it only once it is ready", async (state, offered) => {
+  const desktop: Computer = {
+    ...computer(NAME, "running"),
+    capabilities: { desktop: true, a11y: true, user: "ubuntu" },
+    desktop: state === "failed" ? { state, reason: DISK_FULL } : { state },
+  }
+  await mount(server({ computers: [desktop, computer(STOPPED_NAME, "running")], runtime: INSTALLED }))
+  const [withDesktop, without] = [...document.querySelectorAll<HTMLElement>('[data-testid="computer-row"]')] as [HTMLElement, HTMLElement]
+  expect(testId("computer-open-desktop", withDesktop) !== null).toBe(offered)
+  expect(testId("computer-open-desktop", without)).toBeNull()
 })
 
 test("a kernel that does not read says why, and Try again reads it again", async () => {

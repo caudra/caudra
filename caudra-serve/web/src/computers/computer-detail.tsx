@@ -1,23 +1,28 @@
 import { lazy, Suspense, useState } from "react"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, RefreshCwIcon, SquareTerminalIcon, XIcon } from "lucide-react"
+import { ArrowLeftIcon, MonitorIcon, PanelTopIcon, SquareTerminalIcon, XIcon } from "lucide-react"
 
 import type { Computer, ComputerImage } from "@/computers/api"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerLogs, useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { useApp } from "@/store"
+import { machineLabel, useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
 import { terminalName, type TerminalInfo } from "@/terminal/api"
 import { When } from "#web/apps/manage/parts"
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
 import { EmptyState } from "#web/components/surfaces/empty-state"
+import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { RefreshButton } from "#web/components/surfaces/panel-header"
+import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { formatTime } from "@/devices/text"
 import { PageHeader } from "#web/fleet/layout"
-import { COMPUTERS_PATH, useShowCenterTab } from "./address"
+import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
+import { MachineMark } from "#web/nodes/machine-mark"
+import { COMPUTERS_PATH, useOpenComputerDesktop, useShowCenterTab } from "./address"
 import { ComputerActions, ComputerStatePill, FailedRead } from "./parts"
 
 export const ALL_COMPUTERS = "All computers"
@@ -28,7 +33,6 @@ export const NO_TERMINALS = "No terminals open in this computer."
 export const NOT_RUNNING = "Start the computer to open a terminal in it."
 export const SHOW = "Show"
 export const EXITED = "Exited"
-export const REFRESH = "Refresh"
 export const NO_OUTPUT = "No output yet."
 export const LOADING_LOGS = "Loading logs…"
 export const LOGS_TRUNCATED = "Only the end of the output is shown."
@@ -64,19 +68,29 @@ function TerminalRow({ node, terminal }: { node: NodeId; terminal: TerminalInfo 
     setFailure(await closeTerminal(terminal.id, node))
   }
   return (
-    <li className="flex flex-col gap-2 rounded-lg border px-3 py-2 text-sm" data-testid="computer-terminal" data-terminal={terminal.id}>
-      <div className="flex items-center gap-2">
-        <SquareTerminalIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate">{status.title ?? terminalName(terminal.id)}</span>
-        <span className="max-w-1/3 truncate font-mono text-xs text-muted-foreground">{status.cwd ?? terminal.cwd}</span>
-        {terminal.exited && <span className="text-xs text-muted-foreground">{EXITED}</span>}
-        <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={show}>{SHOW}</Button>
-        <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={closeTerminalLabel(terminal.id)} onClick={() => void close()} data-testid="computer-terminal-close">
-          <XIcon />
-        </Button>
-      </div>
-      {failure && <Notice tone="danger" role="alert" data-testid="computer-terminal-close-failed">{failure}</Notice>}
-    </li>
+    <ListCard
+      icon={SquareTerminalIcon}
+      title={status.title ?? terminalName(terminal.id)}
+      onOpen={show}
+      wholeCard
+      pills={terminal.exited && <StatusPill size="sm" tone="muted" label={EXITED} />}
+      meta={<span className="font-mono break-all">{status.cwd ?? terminal.cwd}</span>}
+      aside={
+        <>
+          <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={show}>
+            <PanelTopIcon aria-hidden />
+            {SHOW}
+          </Button>
+          <Button size="icon-sm" variant="ghost" className="pointer-coarse:size-11" aria-label={closeTerminalLabel(terminal.id)} onClick={() => void close()} data-testid="computer-terminal-close">
+            <XIcon />
+          </Button>
+        </>
+      }
+      data-testid="computer-terminal"
+      data-terminal={terminal.id}
+    >
+      {failure && <Notice tone="danger" role="alert" className="mt-1" data-testid="computer-terminal-close-failed">{failure}</Notice>}
+    </ListCard>
   )
 }
 
@@ -87,18 +101,13 @@ function TerminalsSection({ node, computer }: { node: NodeId; computer: Computer
 }
 
 function DesktopSection({ node, computer }: { node: NodeId; computer: Computer }) {
-  const open = useApp((state) => state.openCenterTab)
-  const showTab = useShowCenterTab()
+  const openDesktop = useOpenComputerDesktop()
   if (!isRunning(computer)) return <EmptyState compact icon={MonitorIcon}>{DESKTOP_NOT_RUNNING}</EmptyState>
   if (computer.desktop?.state === "starting") return <EmptyState compact icon={MonitorIcon}>{DESKTOP_STARTING}</EmptyState>
   if (computer.desktop?.state === "failed") return <Notice tone="danger" role="alert">{desktopText(computer)}</Notice>
-  const openTab = () => {
-    open({ kind: "computer", node, name: computer.name }, { focus: true })
-    showTab()
-  }
   return (
     <div className="flex flex-col gap-2">
-      <Button size="sm" variant="outline" className="self-end pointer-coarse:min-h-11" onClick={openTab} data-testid="computer-desktop-open">
+      <Button size="sm" variant="outline" className="self-end pointer-coarse:min-h-11" onClick={() => openDesktop(node, computer.name)} data-testid="computer-desktop-open">
         <PanelTopIcon aria-hidden />
         {OPEN_IN_TAB}
       </Button>
@@ -117,10 +126,9 @@ function LogsSection({ node, name }: { node: NodeId; name: string }) {
     <div className="flex flex-col gap-2">
       <div className="flex items-center gap-2">
         {view.state === "ready" && view.logs.truncated && <span className="text-xs text-muted-foreground">{LOGS_TRUNCATED}</span>}
-        <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" disabled={view.state === "loading"} onClick={reload} data-testid="computer-logs-refresh">
-          <RefreshCwIcon aria-hidden />
-          {REFRESH}
-        </Button>
+        <span className="ml-auto">
+          <RefreshButton refresh={reload} busy={view.state === "loading"} testId="computer-logs-refresh" />
+        </span>
       </div>
       {view.state === "loading" && <p role="status" className="text-sm text-muted-foreground">{LOADING_LOGS}</p>}
       {view.state === "failed" && <Notice tone="danger" role="alert">{view.message}</Notice>}
@@ -160,6 +168,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   const { listing, error, images } = useNodeComputers(node)
   const refresh = useApp((state) => state.refreshComputers)
   const navigate = useNavigate()
+  const machine = useApp((state) => machineLabel(state, node))
   const computer = listing?.find((listed) => listed.name === name)
   return (
     <>
@@ -172,9 +181,18 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
       {listing && !computer && <EmptyState data-testid="computer-missing">{noComputer(name)}</EmptyState>}
       {computer && (
         <>
-          <PageHeader title={computer.name} description={`${imageText(computer, images)} · ${resourcesText(computer)}`} />
-          <ComputerStatePill computer={computer} className="self-start" />
-          <ComputerActions node={node} computer={computer} removed={() => void navigate({ to: COMPUTERS_PATH })} />
+          <PageHeader
+            title={computer.name}
+            topic="computers"
+            description={`${imageText(computer, images)} · ${resourcesText(computer)}`}
+            actions={<ComputerActions node={node} computer={computer} layout="header" removed={() => void navigate({ to: COMPUTERS_PATH })} />}
+          />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid="computer-meta">
+            <ComputerStatePill computer={computer} />
+            {machine && <span><MachineMark node={node} className={INLINE_MARK} />{machine}</span>}
+            <span>{creatorText(computer.created_by)}</span>
+            <span>Used <When at={computer.used_ms} /></span>
+          </div>
           <Tabs defaultValue="terminals">
             <TabsList className="max-w-full justify-start overflow-x-auto pointer-coarse:h-11">
               <TabsTrigger value="terminals">{TERMINALS}</TabsTrigger>

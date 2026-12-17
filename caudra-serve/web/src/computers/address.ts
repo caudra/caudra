@@ -24,6 +24,12 @@ export function useNewComputer(): () => void {
   return () => void router?.navigate({ to: COMPUTERS_PATH, search: { create: true } })
 }
 
+/** Shows the Computers page, from a component that may render outside the router, where it does nothing. */
+export function useShowComputers(): () => void {
+  const router = useRouter({ warn: false }) as AppRouter | undefined
+  return () => void router?.navigate({ to: COMPUTERS_PATH })
+}
+
 /** Leaves a server page for the workspace to show a terminal or desktop tab, in the center panel on a phone, whose
  * workspace may have been showing another. */
 export function useShowCenterTab(): () => void {
@@ -35,6 +41,16 @@ export function useShowCenterTab(): () => void {
     if (!router || !onFleetPage(router, router.latestLocation.pathname)) return
     if (phone) showPanel("chat")
     else leave()
+  }
+}
+
+/** Opens computer `name`'s desktop in a focused tab, shown as [`useShowCenterTab`] shows it. */
+export function useOpenComputerDesktop(): (node: NodeId, name: string) => void {
+  const open = useApp((state) => state.openCenterTab)
+  const show = useShowCenterTab()
+  return (node, name) => {
+    open({ kind: "computer", node, name }, { focus: true })
+    show()
   }
 }
 

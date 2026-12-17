@@ -1,6 +1,6 @@
-import { useState, type ComponentProps } from "react"
+import { useState, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
-import { DownloadIcon, LoaderCircleIcon, PlayIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, type LucideIcon } from "lucide-react"
+import { DownloadIcon, LoaderCircleIcon, MonitorIcon, PlayIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import type { Computer, ComputerRefusal, RuntimeStatus } from "@/computers/api"
@@ -8,16 +8,19 @@ import { canStart, COMPUTER_STATE, isRunning, isUp } from "@/computers/text"
 import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { RowMenu } from "#web/components/surfaces/list-card"
 import { ExternalLink, Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
-import { useOpenComputerTerminal } from "./address"
+import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
+import { useOpenComputerDesktop, useOpenComputerTerminal } from "./address"
 
 export const START = "Start"
 export const STOP = "Stop"
 export const REMOVE = "Remove"
 export const STOP_AND_REMOVE = "Stop and remove"
 export const OPEN_TERMINAL = "Open terminal"
+export const OPEN_DESKTOP = "Open desktop"
 export const RUNTIME_TITLE = "Computers need a Linux kernel"
 export const RUNTIME_DETAIL = "Caudra downloads the Linux kernel once and checks it against its published digest."
 export const DOWNLOAD_KERNEL = "Download kernel"
@@ -28,6 +31,10 @@ export const DOWNLOAD_FROM = "Download from"
 
 export function removeTitle(name: string): string {
   return `Remove ${name}?`
+}
+
+export function actionsFor(name: string): string {
+  return `Actions for ${name}`
 }
 
 export function removeDetail(running: boolean): string {
@@ -53,7 +60,7 @@ function said(refusal: { error: string } | string | null) {
   if (refusal !== null) toast.error(typeof refusal === "string" ? refusal : refusal.error)
 }
 
-type Action = "terminal" | "start" | "stop" | "remove"
+type Action = "desktop" | "terminal" | "start" | "stop" | "remove"
 
 /** An action's button, which spins while its action runs and is disabled while any does. */
 function ActionButton({ action, busy, icon: Icon, label, className, ...props }: { action: Action; busy: Action | null; icon: LucideIcon; label: string } & ComponentProps<typeof Button>) {
@@ -66,16 +73,30 @@ function ActionButton({ action, busy, icon: Icon, label, className, ...props }: 
   )
 }
 
-const ACTION_TEST_IDS: Record<Action, string> = { terminal: "computer-open-terminal", start: "computer-start", stop: "computer-stop", remove: "computer-remove" }
+const ACTION_TEST_IDS: Record<Action, string> = {
+  desktop: "computer-open-desktop",
+  terminal: "computer-open-terminal",
+  start: "computer-start",
+  stop: "computer-stop",
+  remove: "computer-remove",
+}
 
-/** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. Answers once
- * the computer is gone through `removed`. */
-export function ComputerActions({ node, computer, removed }: { node: NodeId; computer: Computer; removed?: () => void }) {
+/** Whether its desktop shows: it has one, runs, and the desktop neither starts nor failed. */
+function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "desktop">): boolean {
+  return computer.capabilities.desktop && isRunning(computer) && computer.desktop?.state !== "starting" && computer.desktop?.state !== "failed"
+}
+
+/** Start or stop, a terminal while it runs, and remove after asking, which stops one that is up first. A row shows its
+ * desktop too and keeps remove in its menu, and a page header puts remove first and the terminal last. Answers once the
+ * computer is gone through `removed`. */
+export function ComputerActions({ node, computer, layout, removed }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void }) {
   const start = useApp((state) => state.startComputer)
   const stop = useApp((state) => state.stopComputer)
   const remove = useApp((state) => state.removeComputer)
   const openTerminal = useOpenComputerTerminal()
+  const openDesktop = useOpenComputerDesktop()
   const [busy, setBusy] = useState<Action | null>(null)
+  const [asking, setAsking] = useState(false)
   const up = isUp(computer)
   const run = async (action: Action, call: () => Promise<{ error: string } | string | null>) => {
     setBusy(action)
@@ -90,15 +111,46 @@ export function ComputerActions({ node, computer, removed }: { node: NodeId; com
     if (refusal === null) removed?.()
     return refusal
   }
-  return (
-    <div className="flex flex-wrap items-center gap-2" data-testid="computer-actions">
-      {isRunning(computer) && <ActionButton action="terminal" busy={busy} icon={SquareTerminalIcon} label={OPEN_TERMINAL} onClick={() => void run("terminal", () => openTerminal(node, computer.name))} />}
+  const confirm = (asker?: ReactNode) => (
+    <ConfirmAction
+      title={removeTitle(computer.name)}
+      detail={removeDetail(up)}
+      confirm={up ? STOP_AND_REMOVE : REMOVE}
+      open={asking}
+      onOpenChange={setAsking}
+      onConfirm={() => void run("remove", removing)}
+      testId="computer-remove-confirm"
+    >
+      {asker}
+    </ConfirmAction>
+  )
+  const terminal = (variant: ComponentProps<typeof Button>["variant"]) =>
+    isRunning(computer) && <ActionButton action="terminal" busy={busy} icon={SquareTerminalIcon} label={OPEN_TERMINAL} variant={variant} onClick={() => void run("terminal", () => openTerminal(node, computer.name))} />
+  const power = (
+    <>
       {canStart(computer) && <ActionButton action="start" busy={busy} icon={PlayIcon} label={START} variant="outline" onClick={() => void run("start", () => start(node, computer.name))} />}
       {up && <ActionButton action="stop" busy={busy} icon={SquareIcon} label={STOP} variant="outline" onClick={() => void run("stop", () => stop(node, computer.name))} />}
-      <ConfirmAction title={removeTitle(computer.name)} detail={removeDetail(up)} confirm={up ? STOP_AND_REMOVE : REMOVE} onConfirm={() => void run("remove", removing)} testId="computer-remove-confirm">
-        <ActionButton action="remove" busy={busy} icon={Trash2Icon} label={REMOVE} variant="ghost" className="text-destructive" />
-      </ConfirmAction>
-    </div>
+    </>
+  )
+  if (layout === "header") {
+    return (
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {confirm(<ActionButton action="remove" busy={busy} icon={Trash2Icon} label={REMOVE} variant="ghost" className="text-destructive" />)}
+        {power}
+        {terminal("default")}
+      </div>
+    )
+  }
+  return (
+    <ResourceActions>
+      {desktopOpens(computer) && <ActionButton action="desktop" busy={busy} icon={MonitorIcon} label={OPEN_DESKTOP} variant="outline" onClick={() => openDesktop(node, computer.name)} />}
+      {terminal("outline")}
+      {power}
+      <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={[
+        { label: REMOVE, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => setAsking(true), testId: "computer-remove" },
+      ]} />
+      {confirm()}
+    </ResourceActions>
   )
 }
 

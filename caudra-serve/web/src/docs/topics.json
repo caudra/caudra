@@ -59,5 +59,6 @@
   "apps": "apps#how-an-app-is-made",
   "apps-page": "apps/page",
   "app-triggers": "apps/triggers",
-  "app-runs": "apps#run-log"
+  "app-runs": "apps#run-log",
+  "computers": "computers"
 }

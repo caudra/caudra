@@ -234,7 +234,8 @@ async function createAndUse(page: Page, name: string, terminalTab: string) {
   await page.goto(COMPUTERS_PAGE)
   await row.getByTestId("computer-stop").click()
   await expect(row.getByTestId("computer-start")).toBeVisible()
-  await row.getByTestId("computer-remove").click()
+  await row.getByTestId("computer-menu").click()
+  await page.getByTestId("computer-remove").click()
   await page.getByTestId("computer-remove-confirm").click()
   await expect(row).toBeHidden()
 }
