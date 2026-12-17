@@ -2,7 +2,10 @@ use caudra_lua::docs_render;
 
 use crate::page_header;
 
-const LUA_NOTICE: &str = "Lua plugins are experimental and off by default. Turn them on with `lua_plugins = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. `--no-plugins` turns Lua off again for one run. See [Experimental features](/docs/configuration/#experimental-features).";
+const LUA_NOTICE: &str = "[Experimental Lua plugins](/docs/configuration/#experimental-features) are off by default.\n\n\
+    1. Set `lua_plugins = true` under `[experimental]` in the global `caudra.toml`.\n\
+    2. Restart Caudra.\n\n\
+    `--no-plugins` disables Lua for one run.";
 
 /// Removes the renderer's H1 and places the opt-in notice before its body.
 pub fn with_lua_notice(page: &str) -> String {

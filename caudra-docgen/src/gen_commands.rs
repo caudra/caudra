@@ -8,25 +8,30 @@ const MAIN_ONLY_MARK: &str = "Main only";
 
 const ARGUMENT_COMPLETION: &str = r#"### Cycling with Tab
 
-`Tab` completes as the fish shell does. When one row matches, `Tab` takes it. When every row starts with more than you typed, `Tab` fills in the shared part. Otherwise `Tab` puts the highlighted row in the draft, and each further `Tab` replaces it with the next row. `Shift+Tab`, `Up`, and `Down` step through the rows the same way. `Enter` keeps the row in the draft without running it, `Esc` puts back what you typed, and typing anything else keeps the row and goes on from there. If you move the highlight with `Up` or `Down` before the first `Tab`, `Tab` starts from that row.
+`Tab` completes slash commands like the fish shell.
+
+- One match completes the command. Multiple matches with a longer common prefix fill that prefix.
+- Otherwise `Tab` inserts the highlighted row and cycles on repeat. `Shift+Tab`, `Up`, and `Down` also cycle. Moving first with `Up` or `Down` selects the starting row.
+- `Enter` keeps the row without running it. Typing continues from it. `Esc` restores your original text.
 
 ### Arguments
 
-Each row shows the arguments its command takes, dimmed, as in the Arguments column below: `<name>` must be given, `[name]` may be left out, and `a|b` lists the words a slot accepts. A verb such as `/goal clear` or `/stash pop` has a row of its own once you type a letter, and a dash finds it too, so `/goal-c` reaches `/goal clear`.
+The palette shows dimmed arguments beside each command.
 
-After the command and a space, the palette lists what the slot under the cursor takes, with a description for each: subcommands, levels, task ids, hooks, docs pages, and directories. The first row repeats the signature with the current slot in bold. A slot that takes free text shows its name as a dimmed placeholder, and the composer shows the rest of the highlighted value, or the slot name, after the cursor.
-
-`Tab` completes the value as it completes a command, see [Cycling with Tab](#cycling-with-tab). `Up` and `Down` move, and `Esc` closes the list. `Enter` runs a word the slot accepts as typed. On a slot with a fixed set of words, `Enter` on any other word runs the highlighted one, so a typo such as `/thinking hg` runs `/thinking high`. When nothing matches, the draft stays and the usage line is shown. Free text always runs as typed. The `Ctrl+P` command modal shows the same rows and the same list under its argument field."#;
+- `<name>` is required, `[name]` is optional, and `a|b` lists choices. Typing a letter reveals verbs such as `/goal clear` and `/stash pop`. `/goal-c` also finds `/goal clear`.
+- After a space, the first row highlights the current argument in bold. Rows describe subcommands, levels, task IDs, hooks, pages, and directories. Free text shows a dimmed placeholder. The composer previews the remaining value or argument name after the cursor.
+- [`Tab`](#cycling-with-tab) completes values. `Up` and `Down` move and `Esc` closes. `Ctrl+P` shows the same rows below its argument field.
+- `Enter` runs accepted values and free text as typed. For fixed choices, an invalid value uses the highlighted match, so `/thinking hg` runs `/thinking high`. Without a match, usage appears and the draft stays."#;
 
 const MODEL_JOBS: &str = r#"## Model jobs
 
-`/model` opens a Jobs overview and model list. Selecting a model there changes Chat. `/goal model` opens the Goal assignment page directly.
+`/model` opens `Jobs` and the model list, where selecting a model changes `Chat`.
 
-See [Providers](/docs/providers/#model-jobs) for the jobs, picker controls, assignments, automatic resolution, and supply markers."#;
+`/goal model` opens `Goal` directly. [Providers](/docs/providers/#model-jobs) covers controls, assignments, defaults, and markers."#;
 
 const ALIASING: &str = r#"## Aliasing commands
 
-To give a command another name, turn on [Lua plugins](/docs/configuration/#experimental-features). `caudra.api.run_command` runs any slash command exactly as typing it would, so an alias is a one-line handler in your `init.lua` instead of a reimplementation.
+With [experimental Lua plugins](/docs/configuration/#experimental-features) enabled, `caudra.api.run_command` in `init.lua` runs a slash command as if you typed it.
 
 ```lua
 -- ~/.config/caudra/init.lua
@@ -49,77 +54,97 @@ for _, alias in ipairs(aliases) do
 end
 ```
 
-Both names stay in the palette, because an alias adds a name without renaming or hiding the original. It works for any command listed above, plus plugin commands and MCP prompts. See [`caudra.api.run_command`](/docs/lua-api/#caudra-api-run_command) for matching and error handling, or [`caudra.ui.action`](/docs/lua-api/#caudra-ui-action) to bind a key instead of a name."#;
+The palette keeps both names. Aliases work for built-ins, plugin commands, and MCP prompts. See [`caudra.api.run_command`](/docs/lua-api/#caudra-api-run_command) for matching and errors or [`caudra.ui.action`](/docs/lua-api/#caudra-ui-action) for keybindings."#;
 
 const CONTEXT: &str = r#"## Context window
 
-`/context` opens a compact summary of the active context window. Main and each task have separate prompts, tools, and transcripts. The command reports Main when Main is open, or the selected task when its transcript is open. It never adds those windows together. A task restored after restart has no request snapshot until the task is continued.
+`/context` estimates the active chat's window by model, category, compaction reserve, and remaining space.
 
-The summary shows the active model and window, estimated tokens by category, the compaction reserve, and remaining space. `/context all` adds item-level built-in tool, MCP tool, profile, memory, and skill inventories. Both views use the active provider's request projection, so eligible old retained tool results count as compact output-ID markers rather than their full canonical text.
+`Main` and tasks have separate prompts, tools, and transcripts. A restored task gets request details when continued. Counts reflect what the provider receives, including short output IDs for eligible older results.
 
-`/projection` shows what `/context` counts: the system prompt, the tools, and every message as the provider receives it, with `r` switching to the JSON body the active provider would send. See [Provider request projection](/docs/context/#provider-request-projection).
+| Command | Report |
+| --- | --- |
+| `/context all` | Adds individual built-in tools, MCP tools, profiles, memory, and skills. |
+| `/projection` | Shows the [provider request](/docs/context/#provider-request-projection) with prompt, tools, and messages. `r` switches to JSON. |
+| `/tools` | Shows [availability](/docs/tools/), reasons, and built-in token costs, including disabled tools. `Via code` lists built-in modules such as `image_generate` above MCP. Both show `via code` or `off` with reasons such as missing sign-in. |
+| `g` in `/tools` | Cycles [activity](/docs/token-economy/#what-the-tools-cost) by session, project, and lifetime with calls, error classes, estimated result tokens, and elapsed time per tool. |
+| `/skills` | Reads [skill directories](/docs/skills/#where-skills-live) on open, even before a request. Shows files, scope, loaded status, and directory precedence. |
 
-`/tools` lists every built-in and MCP tool with its state and the rule behind that state, including tools turned off by configuration. A built-in shows its token cost. Built-ins reached through a `code` module, such as `image_generate`, are listed under `Via code` above MCP with their module, and show `via code`, or `off` with the reason, such as a missing login or configuration. An MCP tool shows `via code` or `off`, because only the `code` tool's own definition reaches the request. It previews the selected mode while Main is idle and shows the committed execution mode during an active turn. A task view uses that task's own snapshot. See [Inspect the active window](/docs/context/#inspect-the-active-window) for pending-mode behavior and [Tools](/docs/tools/) for availability rules. `g` cycles the modal through recorded activity for the session, the project, and everything ever run, with call counts, error classes, estimated result tokens, and wall clock per tool. See [Token Economy](/docs/token-economy/#what-the-tools-cost).
+- `/tools` previews the [selected mode](/docs/context/#inspect-the-active-window) while `Main` is idle. During work it shows the active mode. Tasks show their own state.
+- Reports leave memory and skill bodies unloaded. Counts include the [memory view](/docs/memory/#the-view), skill names and descriptions when present, and bodies once loaded. MCP tools count as one `code` definition. `# MCP servers` counts with the conversation.
 
-`/skills` does the same for skills. It lists each skill with its file, its scope, and whether its body is already in the window, then every candidate directory with the state directory precedence gave it. It reads the disk when it opens, so it works before the first request. See [Skills](/docs/skills/#where-skills-live).
+`/usage` totals provider-reported tokens and priced spend for completed calls. Project totals include repository worktrees. Global totals cover [lifetime spend](/docs/token-economy/#lifetime-spend).
 
-Token counts are estimates. Memory and skill bodies stay on demand, and opening either report does not load them. The [memory view](/docs/memory/#the-view) and the skill name and description list count when present. Bodies count after the agent loads them. MCP tools count as the one `code` definition, and the `# MCP servers` reminder counts with the conversation that carries it.
-
-`/usage` is the cumulative view. It totals provider-reported tokens and priced spend for completed calls across the session. Its project view adds up the session's repository and its worktrees, and its global view shows lifetime spend. Every scope breaks the work down per model, per purpose, and per provider once more than one served it, with a `hit` column for [cache hit rate](/docs/token-economy/#cache-hit-rate). A purpose says why Caudra called the model: `chat` is the conversation, and the rest, such as `title`, `goal`, `compaction`, or `memory`, is work Caudra did on your behalf. The session view counts purposes for turns. See [Context](/docs/context/) for how requests are assembled and [Token Economy](/docs/token-economy/#lifetime-spend) for the spending ledger.
-
-Subscription quota comes from the provider's usage endpoint, which every client on the account shares and which rate-limits far sooner than chat. `/usage` marks the figures with the time they were fetched. If a refresh is refused, it keeps the last figures and counts down the provider's retry window. Until the window ends, opening `/usage` or pressing `Ctrl+R` makes no request. Click the time to refresh anyway."#;
+- Each scope groups by model, purpose, and provider when several served it. `hit` shows [cache hit rate](/docs/token-economy/#cache-hit-rate). The session view counts purposes per turn, including `chat` for conversation and `title`, `goal`, `compaction`, and `memory` for other work. See [Context](/docs/context/) for request contents.
+- Subscription clients share a quota endpoint with stricter rate limits than chat. `/usage` timestamps figures. If refused, it retains them and counts down until `/usage` or `Ctrl+R` can retry. Click the time to refresh immediately."#;
 
 const DOCS: &str = r#"## Docs
 
-`/docs` opens this manual inside Caudra, as it was when your binary was built. The first time, it shows the contents, grouped as on the docs home page. After that it reopens where you left it. `/docs permissions` opens a page, and `/docs permissions#plan-mode` opens one section. Every form the site uses works, so a copied `https://caudra.ai/docs/...` link does too. Any other text, such as `/docs shell timeout`, opens a search for those words.
+`/docs` opens the manual bundled with your Caudra release, starting at the grouped contents and later returning to your last position.
 
-Press `/` to search every page. A section matches when it contains every word, ignoring case and matching inside longer words, and a misspelt word of five or more letters also matches the closest words in the docs. Sections with the words in their heading come first. `Enter` opens a result with the words highlighted, and `F3` and `Shift+F3` move between the highlights. `Esc` returns to the page and keeps the query for the next `/`.
+| Command or control | Action |
+| --- | --- |
+| `/docs permissions`, `/docs permissions#plan-mode` | Open a page or section. Copied site links such as `https://caudra.ai/docs/...` work too. |
+| `/docs shell timeout` or `/` | Search all pages. Any text that is not an address starts a search. |
+| `Enter`, `F3`, `Shift+F3` | Open a result with highlights, then move forward or backward through matches. `Esc` returns to the page and saves the query for `/`. |
+| `Tab`, `Shift+Tab`, `Enter` | Select visible links and follow them. External links open in your browser. |
+| `Backspace` or `[`, then `]` | Go back or forward. |
+| `n`, `p` | Jump to the next or previous heading. |
+| `c` | Show contents on narrow terminals. Type to filter pages and use `Tab` or `Esc` to return. |
 
-`Tab` and `Shift+Tab` select a link on screen, and `Enter` follows it. A link to another page opens here, and a link out of the docs opens in your browser. `Backspace` or `[` goes back, and `]` goes forward again. `n` and `p` jump to the next or previous heading. A click follows a link or opens a contents row or a result. A drag over the page copies the [Markdown source](/docs/markdown/#copying) of what it covers, as in the transcript. While the pointer is on a link, the bottom row shows where it goes: the page and section for a link into the docs, or the address of any other link.
+Search requires every word within a section, ignores case, and matches parts of words. Misspellings of at least five letters also match nearby spellings. Heading matches come first.
 
-Most modals carry a `?` at the right of their top border. A click on it, or `F1` while the modal is open, opens the section about that modal above it, and `Esc` closes the docs and returns to the modal. In the keybindings list, `F1` closes the list instead. A link from `/changelog` into the docs also opens above the release notes.
-
-On a terminal about 110 columns wide or more, the contents stay beside the page and mark the page and section you are reading. On a narrower one, `c` shows the contents in place of the page. Typing there filters the pages, and `Tab` or `Esc` returns to the page. The agent reads the same pages through the [`caudra-docs` skill](/docs/skills/#caudra-docs)."#;
+- At about 110 columns or wider, contents stay beside the page and mark the current section. Click contents, results, or links to open them. Hover to see the page and section or external URL below. Drag to copy [Markdown](/docs/markdown/#copying).
+- Most modals open relevant docs above them with `?` or `F1`. `Esc` returns to the modal. In the keybindings list `F1` closes the list. `/changelog` links open over release notes.
+- The agent reads the same manual through [`caudra-docs`](/docs/skills/#caudra-docs)."#;
 
 const LOGS: &str = r#"## Logs
 
-`/logs` opens the structured log Caudra writes for every run. It reads only the rows on screen plus a small buffer, so the modal opens at the same speed on a 5 KB file and a 5 MB one.
+`/logs` shows the current run's structured log and follows new records.
 
-New records arrive while the modal is open. Press `f` to pause that and read a fixed view, then `f` again to resume. Scrolling up pauses on its own, and jumping to the end resumes.
+| Key | Action |
+| --- | --- |
+| `f` | Pause or resume updates. Scrolling up pauses and jumping to the end resumes. |
+| `l` | Cycle the minimum level, like clicking the footer level. |
+| `Enter` | Expand all fields, spans, and raw JSON. |
+| `y`, `Y` | Copy the displayed record or stored line respectively. |
+| `w` | Wrap wide records. Arrows pan and `Home` returns to the start. Arrow hints appear only for hidden content. |
+| `Tab` | Filter by the most specific available ID: tool call, request, then session. Edit or clear the result. A missing ID produces a notice. |
+| `/` | Filter by space-separated terms. |
 
-Press `l` to cycle the minimum level, or click the level in the footer. Press `Enter` to expand the selected record into every field, its spans, and the raw JSON, `y` to copy the record as shown, and `Y` to copy the stored line.
+Each term must match a subsequence in the message, target, level, or an individual field or span value. `tolcal` matches `tool_call`. `provider retry` requires both terms. The footer reports whether the backward search reached the oldest rotated file or the scan limit.
 
-A record is drawn with every field it has, so a wide one runs past the right margin. Press `w` to wrap it onto as many rows as it needs, or use the arrow keys to pan across it and `Home` to come back. The hint row offers the arrows only while something is out there to reach, so their absence means the record already fits.
-
-Press `Tab` to keep only the records sharing the selected one's narrowest id, which is its tool call, then its request, then its session. That id lands in the filter field, so it can be widened or cleared like anything else typed there. A record carrying no id says so rather than filtering to nothing.
-
-Press `/` to filter. Each term matches as a subsequence, so `tolcal` finds `tool_call`, and a term is compared against the message, the target, the level, and each field and span value on its own. Space separates terms, and a record has to match all of them, so `provider retry` finds a retry from the provider. Filtering reads backward through the rotated files, and the footer says when it reached the oldest one or stopped at the scan limit.
-
-A line the parser cannot read, such as a panic backtrace, is shown as it was written and treated as an error so a filter never hides it.
-
-Prompt text and tool input are not written to the log unless you opt in. See [Telemetry](/docs/telemetry/#what-does-not). Run `caudra logs` for the same records outside the TUI, and see [Logging](/docs/logging/) for the file, its rotation, and the level."#;
+Unreadable lines such as panic traces remain visible as raw errors. Logging prompts and tool input requires [opt-in](/docs/telemetry/#what-does-not). `caudra logs` shows the same records outside the terminal UI. See [Logging](/docs/logging/) for files, rotation, and levels."#;
 
 const REQUIREMENTS: &str = r#"## Requirements
 
-`/extract` reads every message you wrote in the session, every answer you gave to a `question` call, and the reply you were answering each time, so a `fix this too` or an `ignore docker` resolves to what it meant. A long reply is cut to its beginning and end. Bare steering such as `go`, `yes`, and `commit this` is left out, and the Extract model turns the rest into the list of requirements they add up to. It reads across compactions, so a constraint stated at the start still makes the list after the summary replaced that turn. Later messages win: a changed number, name, or approach appears once, as the current position, with a `(was: …)` note when the earlier one is worth knowing. On a session too long for the model's window, the list carries the previous extraction forward. The list streams into a side window as it is written, under a line that counts what it read and names the model once the request starts. When it finishes, a line under it gives the time, context, request count, output tokens, and cost, as under a `/btw` answer. Press `y` or `Ctrl+Y`, or click `Copy`, to copy what has arrived so far, or the passage you selected. Drag over the list to select a passage, and releasing the mouse button copies it. `Ctrl+C` stops the extraction and keeps what streamed. `Enter`, `Space`, `Esc`, or `Close` closes the window. The request never enters the session's history and bills under the `extract` purpose.
+`/extract` lists the session's current requirements, including those from before compaction.
 
-The same extraction runs beside every automatic or manual compaction of the main session and lands in the summary as a `# User requirements` section, so the model keeps working from your terms after the turns that stated them are gone. The summary model is told to leave that section alone and the extractor writes it fresh each time, from the whole transcript. When the extraction fails or finds nothing, the section from the previous summary is carried forward. Set `agent.compaction_requirements = false` to compact without it. Subagents summarize their own transcripts without a requirements section.
+The [`Extract` job](/docs/providers/#model-jobs) follows `Fast` unless assigned in `/model`. It reads your messages, `question` answers, and the replies they address, keeping the start and end of long replies. Context explains requests like `fix this too`. Bare steering such as `go`, `yes`, and `commit this` drops out.
 
-Extract is a [model job](/docs/providers/#model-jobs) and follows Fast unless bound in `/model`."#;
+- Later instructions win. A `(was: …)` note records useful earlier values. Long sessions carry the previous extraction forward.
+- A side window streams the list below the input count and model name. Completion shows duration, context, requests, output tokens, and cost. The request stays out of history and bills under `extract`.
+- `y`, `Ctrl+Y`, or `Copy` copies the selection or current output. Drag and release to copy a passage. `Ctrl+C` stops and keeps partial output. `Enter`, `Space`, `Esc`, or `Close` closes the window.
+
+Each manual or automatic main-session compaction refreshes `# User requirements` from the full transcript. Failed or empty extractions preserve the previous section. `agent.compaction_requirements = false` disables it. Subagents omit this section."#;
 
 const GOALS: &str = r#"## Completion goals
 
-`/goal <condition>` asks Caudra to keep working until the conversation contains evidence that the condition is met. One goal can be active per session, and a new condition replaces the current one. Conditions are limited to 4,000 characters.
+`/goal <condition>` continues work until the conversation shows that the condition holds.
 
-At the end of each natural work turn, a separate model call evaluates the condition against a private copy of the transcript. Background tasks, shell commands, and their result delivery must settle first. The main agent processes their results before the turn is complete. Queued user input takes priority over a goal check. The evaluator has no tools and its messages do not enter the conversation. A met goal clears itself. An unmet goal adds hidden guidance and starts another work turn. An impossible goal stops with the evaluator's reason and clears itself.
+One condition of up to 4,000 characters applies per session. A new condition replaces it.
 
-Run `/goal model` to open the Goal assignment page directly. Left unbound, Goal follows Fast. See [Model jobs](#model-jobs) for other assignments and failure behavior.
-
-Run `/goal` without arguments to open the status panel. Its Status tab shows the condition, evaluator, elapsed time, evaluation count, spend, latest reason, and automatic-continuation limit. Use Left and Right or `-` and `+` to adjust the limit for the current session. The footer shows a compact indicator while a goal is active, and clicking that indicator opens the panel.
+- After each work turn, a separate model evaluates the transcript without tools or changes to history. Worker compaction can continue. Queued input takes priority. Background agents and shell commands must finish and the main agent must process their results before the automatic check.
+- A met goal clears. An unmet goal adds hidden guidance and starts another turn. An impossible goal clears with the evaluator's reason.
+- `/goal model` opens the [`Goal` assignment](#model-jobs), which follows `Fast` by default.
+- `/goal` or the active footer indicator opens `Status` with the condition, evaluator, elapsed time, checks, spend, latest reason, and continuation limit. `Left`, `Right`, `-`, and `+` adjust the session limit.
 
 ### The goal log
 
-`/goal log` opens the panel's Log tab, which lists every goal the session set and every check of it, newest first. Each goal heads its own group with its condition, when it was set, how it ended (`active`, `met`, `impossible`, `cleared`, `replaced` by a new goal, or `error`), its evaluation count, elapsed time, and spend. Each check shows when it ran, its number, its status, how long it took, the evaluator model, its cost, and the start of its reason. The status is `met`, `not met`, or `impossible` for a verdict that took effect, and otherwise one of these:
+`/goal log` opens `Log` with goals and checks grouped newest first.
+
+- Each goal shows its condition, start, evaluation count, elapsed time, spend, and outcome: `active`, `met`, `impossible`, `cleared`, `replaced` by another goal, or `error`.
+- Each check shows its time, number, status, duration, model, cost, and opening reason. Applied verdicts show `met`, `not met`, or `impossible`. Other statuses follow.
 
 | Status | Meaning |
 |---|---|
@@ -137,21 +162,15 @@ Run `/goal` without arguments to open the status panel. Its Status tab shows the
 | Left / Right | Focus the list or the entry's detail |
 | Tab / `1`-`2` | Switch between Status and Log |
 
-The detail shows the check's start and end times, the evaluator's own verdict, what became of it, the full reason or error, and its tokens and cost. The transcript rows for checks that were not met, failed checks, and a goal's end come back when you resume. A session keeps its last 200 goals and 2,000 checks. The log goes when the session is deleted, and a fork starts without one.
+Details give start and end times, the verdict and outcome, full reason or error, tokens, and cost. A session retains 200 goals and 2,000 checks. Deleting a session removes its log. Forks start empty.
 
-Use `/goal clear` to stop early. `stop`, `off`, `reset`, `none`, and `cancel` are accepted in its place, without regard to case.
-
-Goal state belongs to the session. An active goal survives resume with its condition, evaluation count, spend, elapsed time, and latest reason, and completed status survives too, while `/new` clears them. A resumed goal is status rather than a trigger: it waits for your next message and is evaluated at the end of that turn. Normal permissions still apply, so unattended goals need rules or YOLO mode that already permit the required tools.
-
-Evaluator spend is recorded under the `goal` purpose in the lifetime ledger, billed to whichever provider served the evaluator. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
-
-Caudra defers evaluation while tracked background agents are running and starts a hidden check-in after they finish. Worker compaction can still run, but evaluator calls never compact or alter history.
-
-Sixteen automatic continuations are allowed in one query by default. The `/goal` panel accepts a session-only limit from 0 through 100. When that safety cap or the configured turn limit is reached, Caudra returns control with the goal still active and reports this-run continuations separately from total evaluations. Send another message to resume. Evaluator errors also leave the goal active. Authentication, billing, context-limit, and unavailable-model errors clear it when retrying cannot recover.
-
-A run also stops when its goal makes no progress for three turns in a row: the evaluator saw nothing new, a turn repeated an earlier one exactly, or the agent stopped to ask you something. Progress is read from the conversation, so work on a remote system counts once a tool result shows it. The goal stays active, and a message from you resumes it.
-
-When the evaluator sees the goal waiting on something outside the session that changes by itself, such as a CI run or a deploy, the run ends instead and the goal is checked again later: after a minute, then twice as long each time, up to 30 minutes, for eight waits (about two hours). A turn that moves the goal resets the waits. After the eighth wait, the goal stalls as above. Waiting on you never counts as waiting: a question to you still counts toward the stall at once. A message from you ends the wait early. The wait is saved with the session, so a resumed session checks the goal when the wait is over, or right away if it already is.
+- `/goal clear` stops early. `stop`, `off`, `reset`, `none`, and `cancel` also work regardless of case.
+- Resume restores active and completed status, condition, checks, spend, elapsed time, latest reason, and transcript rows for unmet checks, failures, and endings. `/new` clears them. A resumed goal waits for your next turn unless it has a scheduled check, which runs at once when already due.
+- Unattended work still needs rules or YOLO permitting the tools. [Lifetime spend](/docs/token-economy/#lifetime-spend) records `goal` against the evaluator provider.
+- Each query allows 16 automatic continuations by default. Set 0 through 100 per session. At that cap or the turn limit, control returns with the goal active. The panel separates this run's continuations from total checks. Send a message to resume.
+- Evaluator errors leave the goal active. Authentication, billing, context-limit, and unavailable-model errors clear it when retrying cannot recover.
+- Three turns in a row without progress pause work with the goal active until your next message. A turn makes no progress when the evaluator sees nothing new, the turn repeats an earlier one exactly, or the agent stops to ask you something. Remote progress counts once tool output shows it.
+- When the goal waits on something outside the session that changes by itself, such as CI or a deploy, Caudra ends the run and checks the goal again later, for about 2 hours, before it pauses as above. Progress resets the waits. Your message ends a wait early. A question to you never counts as such a wait.
 
 One-shot headless mode accepts the same form:
 
@@ -159,57 +178,67 @@ One-shot headless mode accepts the same form:
 caudra --print --prompt '/goal tests pass and cargo clippy is clean'
 ```
 
-Headless mode waits for tracked background agents before evaluating. An impossible condition, evaluator failure, continuation cap, or turn limit produces an error result.
+Headless runs wait for background agents. Impossible goals, evaluator failures, and continuation or turn limits return errors.
 
-An SDK stream session sets and watches its goal through control requests rather than a `/goal` prompt, and reports each evaluation and outcome as a `goal` system message. See [Goals](/docs/headless/sdk/#goals) in Headless Mode."#;
+[SDK streams](/docs/headless/sdk/#goals) set and monitor goals through control requests instead of `/goal` prompts. Each check and outcome produces a `goal` system message."#;
 
 const RESUMING: &str = r#"## Resuming after an interruption
 
-`Esc Esc` cancels the running turn. `/continue` picks the work back up without adding a message of your own, so the model reads the history it was already working from instead of a fresh instruction.
+`/continue` resumes the existing conversation without a new user message after `Esc Esc` cancels a turn or after a normal finish.
 
-What Caudra sends depends on where the turn stopped. A turn cancelled inside a tool call resumes from that tool result, the same point the loop would have carried on from. A reply cancelled part way through has no such point, so Caudra adds one short line asking the model to continue, drawn in the transcript as an injected message rather than as something you wrote.
-
-`/continue` also works after a turn that ended normally, which is how you ask for more work without writing a prompt. It reports why it did nothing when the session is busy or when the session has no history yet.
-
-Subagents resume the same way. A `task` call that passes a `task_id` may omit `prompt`, which continues that subagent from its existing messages with nothing new to act on."#;
+- After an interrupted tool call, work resumes from its result. After a partial reply, the transcript shows a short automatic continuation request.
+- Busy or empty sessions explain why nothing resumed.
+- For a subagent, a `task` call with `task_id` and no `prompt` continues its existing messages."#;
 
 const STASH: &str = r#"## Stash
 
-A prompt you are not ready to send does not have to block the composer. `/stash` (`Ctrl+X s`) moves the draft out of the way, `/stash pop` (`Ctrl+X p`) brings the newest one back, and `/stash list` opens the full list.
+`/stash` or `Ctrl+X s` saves an unsent draft and clears the composer.
 
-The stash keeps the whole composer, so pasted text keeps its `[Pasted N lines]` pill and attached images come back with the draft. Entries are stored in the `input.stash` row of Caudra's SQLite state database, capped at 50, and shared across every session and project. That makes the stash a way to carry a prompt from one project to another. Each entry records the directory it came from, and the list shows that name next to its age.
+The stash shares up to 50 drafts across sessions and projects, including images and `[Pasted N lines]` chips. To send prompts automatically, use the [queue](/docs/queue/).
 
-`/stash pop` and the list both refuse to restore into a composer that already holds a draft. Stash the current one first, then restore. In the list, `Enter` restores an entry and removes it, and `Ctrl+D` twice deletes without restoring.
-
-Stashing is for drafts you do not want to send yet. To line up prompts Caudra should send on its own, use the queue instead. See [Queue and Steering](/docs/queue/)."#;
+- `/stash pop` or `Ctrl+X p` restores the newest entry. Stash any current draft before restoring.
+- `/stash list` shows each entry's directory and age. `Enter` restores and removes the entry only into an empty composer. Press `Ctrl+D` twice to delete without restoring."#;
 
 const TASKS: &str = r#"## Tasks
 
-Each `task` subagent has a separate transcript. Open the task picker with `/tasks` or `Ctrl+X a`, click the task count above the input, or click a task call in the main chat. Click `[< Main]` in a task's status bar to return. The picker also lists Main and supports previewing every transcript.
+Each `task` subagent has a separate chat that survives session reloads.
 
-`/tasks list` opens or refreshes the picker. `/tasks status <task_id>` opens it with that task selected and its details visible. Press Enter or click an agent row to open its chat. An open [deferred question](/docs/sessions/background-tasks/#deferred-questions) shows `waiting for your answer`, and Enter opens its form. Escape restores the original focus. Inspection stays local and does not send a model prompt or add transcript messages. Shell commands have their own modal, described in [Shell commands](#shell-commands). `/tasks status` with a shell ID opens that modal instead.
+| Control | Action |
+| --- | --- |
+| `/tasks`, `Ctrl+X a`, the task count above the input, or a task call in the main chat | Open the picker and preview any transcript, including `Main`. |
+| `/tasks list` | Open or refresh the picker. Type letters to filter. |
+| `/tasks status <task_id>` | Select a task and show details. Shell IDs open [Shell commands](#shell-commands). |
+| `Enter` or click a row | Open the chat. On `waiting for your answer`, `Enter` opens the [deferred question](/docs/sessions/background-tasks/#deferred-questions). |
+| `Esc`, `[< Main]` | Restore focus with `Esc` or click `[< Main]` to return to the main chat. |
+| `/tasks background <task_id>` or `Ctrl+L` | Move an eligible task to the [background](/docs/sessions/background-tasks/) without restarting. |
+| `/tasks cancel <task_id>` or `Ctrl+K` | Cancel the selected run. |
 
-`/tasks background <task_id>` lets a foreground agent task continue asynchronously without restarting it. `/tasks cancel <task_id>` cancels that invocation. The picker offers `Ctrl+L` to promote and `Ctrl+K` to cancel an eligible selected task. Ordinary letters filter the list. Main and finished tasks have no execution controls. See [background tasks](/docs/sessions/background-tasks/) for execution policies, delivery, and shutdown behavior.
+Inspection stays local without prompts or transcript messages. `Main` and finished tasks lack execution controls. Background rows keep `bg` beside the state or spinner after completion.
 
-Background rows show a right-aligned `bg` indicator beside the state or spinner, including after completion. New task IDs come from the description, such as `tsk_implement-active-footer-chips`, with `-2`, `-3`, and later suffixes for collisions. Display labels stay unchanged. Shell jobs use safe command labels such as `tsk_shell-cargo-test`, falling back to `tsk_shell`. Use the returned ID unchanged. Older IDs remain valid for inspection, control, and continuation. See [task and output IDs](/docs/sessions/background-tasks/#task-and-output-ids) for naming and compatibility.
+- Use returned [task IDs](/docs/sessions/background-tasks/#task-and-output-ids) unchanged. Descriptions produce IDs such as `tsk_implement-active-footer-chips`. Duplicates add `-2`, `-3`, and so on without changing labels. Shell IDs use safe command labels such as `tsk_shell-cargo-test` or `tsk_shell`.
+- Older IDs still work for inspection, control, and continuation. A later `task` call can continue a transcript with `task_id`.
+- Click a streaming task call to read the assignment as it grows. Once the task starts, press `Enter` in its composer to queue guidance for the next turn boundary. Pending guidance stays visible above the input until read.
 
-A task's chat opens while the model is still writing its brief. Click the streaming call to read the assignment as it grows. Guidance becomes available when the subagent starts.
+The task composer supports `/` for the palette, `Ctrl+S` for file paths, `Ctrl+X e` for the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), and `Ctrl+V` for images.
 
-An input box appears while the focused task is running. Press Enter to queue guidance for its next turn boundary. Pending guidance stays visible above the input until the subagent consumes it. Task transcripts survive session reloads, and later `task` calls can continue one by passing its `task_id`.
-
-That input box is a full composer. Typing `/` opens the palette, `Ctrl+S` inserts a file path, `Ctrl+X e` edits the draft in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), and `Ctrl+V` attaches an image to the guidance. A custom `/project:` or `/user:` command expands its template and steers the focused task rather than the main session.
-
-Commands that reach the main session's turn or history have no task equivalent, so `/compact`, `/continue`, `/model`, `/system-prompt`, `/projection`, `/extract`, the `/goal` family, and MCP prompts are drawn dimmed and report their scope when run. Return to Main to use them. `/context`, `/tools`, `/skills`, `/queue`, `/review`, and the stash commands already follow the focused transcript, and `/btw` and `/catchup` ask about the focused task's conversation instead of the main one.
+- `/project:` and `/user:` commands expand into task guidance. `/context`, `/tools`, `/skills`, `/queue`, `/review`, stash commands, `/btw`, and `/catchup` follow the focused task.
+- Return to `Main` for `/compact`, `/continue`, `/system-prompt`, `/projection`, `/extract`, `/goal` commands, and MCP prompts. Main-only commands appear dimmed and explain their scope.
 
 ### Models and reasoning
 
-Ask for a model by name and the main agent sets the `model` of its `task` call. For example, "ask opus and sol to review this change" starts one task per model in the same turn, so several models can take one request side by side. "Review this with fable at high thinking" sets `thinking` as well.
+When you request a model or thinking level, the main agent sets `model` or `thinking` on its `task` call.
 
-`model` takes an exact `provider/model` name or a short name such as `opus`, `sonnet 5.5`, or `gpt-6.1-sol`. A short name looks among your [favorite models](/docs/providers/#model-jobs) first. When it matches one of them, the task runs on that favorite even when a newer model or another provider matches too, so `sonnet` runs on the Sonnet you starred. When it matches two favorites on different providers, the one on a provider the session already uses wins. Otherwise a short name resolves to the newest matching model you can use, so `opus` picks `claude-opus-5-5` and `opus 4` picks `claude-opus-4-8`. A numbered word answers to its family name too, so `qwen` finds `qwen3.8-27b` rather than one of its fine-tuned variants, which answer to their own names. Caudra first searches the models it knows without a network call, including the ones the session runs on, and asks your providers for their live model lists only when that finds nothing, for up to 15 seconds. When two providers serve a match, a provider the session already uses wins, and otherwise the call fails and names both. A name that fits several different models equally well, such as `claude` for `claude-haiku-5-5`, `claude-opus-5-5` and `claude-sonnet-5-5`, fails and lists them. A name that matches nothing fails and suggests close models. `allowed_models` and `excluded_models` limit the choice as they limit `/model`. `thinking` takes `off` or an effort level from `minimal` to `max`, and snaps to the nearest level the model supports.
+For example, "ask opus and sol to review this change" starts both tasks in one turn. "Review this with fable at high thinking" also sets the effort.
 
-A model or level set on the call wins over the profile's `subagent_model` and `subagent_thinking`, and passive subagent routing never moves a task whose model was chosen. Every result reports the model and thinking level the task ran on. A continuation keeps both, and passing a different value fails. The main agent sets them only when you ask. Set `agent.task_model_choice = false` to remove both arguments, so tasks run on the Subagent model or a profile's pin.
+- `model` accepts `provider/model` or short names such as `opus`, `sonnet 5.5`, and `gpt-6.1-sol`. `allowed_models` and `excluded_models` apply as in `/model`.
+- [Favorites](/docs/providers/#model-jobs) take priority over newer matches. Otherwise `opus` selects the newest eligible match, such as `claude-opus-5-5`, and `opus 4` selects `claude-opus-4-8`. `qwen` matches `qwen3.8-27b`. Fine-tunes use their own names.
+- Caudra checks known and current models first. Without a match, it queries live catalogs for up to 15 seconds. No match returns suggestions.
+- Provider ties favor a provider the session uses, including ties between favorites. Unresolved ties list both providers. Ambiguous names such as `claude` fail and list matching Haiku, Opus, and Sonnet models.
+- `thinking` accepts `off` or `minimal` through `max` and uses the nearest supported level.
 
-While the main agent can set `model`, a `# Model favorites` [reminder](/docs/context/#what-caudra-writes-on-your-behalf) lists your favorites, newest first. Each line names the model, its lane from `caudra models` (Small, Fast, or Best), the jobs you bound to it, and the thinking levels it takes, so the agent can read the names you use against them:
+Explicit choices override profile `subagent_model` and `subagent_thinking`. Automatic routing respects selected models. Results name the model and effort, and continuations reject changes to either argument. `agent.task_model_choice = false` removes both arguments and leaves the `Subagent` job or profile selection in control.
+
+When `model` is available, a [`# Model favorites` reminder](/docs/context/#what-caudra-writes-on-your-behalf) lists favorites newest first with their `caudra models` marker (`Small`, `Fast`, or `Best`), assigned jobs, and thinking levels:
 
 ```
 - `anthropic/claude-opus-5-5`: lane Best; jobs Chat, Subagent; thinking low–max, never off
@@ -219,21 +248,25 @@ Starring or unstarring a model in `/model` updates the list with your next messa
 
 ### Switch models while work runs
 
-`/model` and `/thinking` act on the chat on screen. In the main chat, a model or level picked while a turn runs reaches that turn. In a task chat, the pick moves only that task, whether it is running or finished. Clicking the model or thinking chip in the footer does the same. In the task picker, `Ctrl+T` opens the model list for the selected task, or for Main.
+`/model`, `/thinking`, and their footer controls change the visible chat, including a running main turn or a single task.
 
-The request in flight finishes on the model it started with, and the next request goes to the new one. A request that waits for a retry, a rate limit, or a spent provider account stops waiting and goes out at once. So a task stuck until a quota resets can continue on another provider: open it, pick another model, and it resumes. The [spent account card](/docs/accounts/#in-the-tui) offers **Use another model…** for the same case. A finished task keeps the pick and uses it when it is continued. A picked model becomes the one the conversation returns to after a provider move, and the next request rebuilds the prompt cache on it.
+- In the task picker, `Ctrl+T` opens models for the selected task or `Main`. Finished tasks use the selection on continuation.
+- An active request finishes on its original model. The next request uses the new model and rebuilds the prompt cache. After a provider move, the conversation returns to your selection.
+- Requests waiting for retries, rate limits, or exhausted provider accounts go out at once on the new model, so a task stuck until a quota resets continues on another provider. The [account card](/docs/accounts/#in-the-tui) offers `Use another model…` for the same case.
 
-Each reply records the model and thinking level that wrote it. Where they change between two messages, a row such as `Model: anthropic/claude-opus-5-5 → openai/gpt-6.1-sol` or `Thinking: high → low` marks the place, live and in a restored session. A provider move has its own row, so no second row follows it. Messages saved before Caudra recorded the model show no row. The [message menu](/docs/sessions/#message-actions) names the model of each message."#;
+The [message menu](/docs/sessions/#message-actions) identifies each reply's model. Live and restored transcripts mark changes between replies with rows such as `Model: anthropic/claude-opus-5-5 → openai/gpt-6.1-sol` or `Thinking: high → low`. Provider moves have their own row. Older messages without model details show none."#;
 
 const SHELLS: &str = r#"## Shell commands
 
-`/shells` opens the shell modal. It lists the `shell` calls that the main agent and subagents made in this session, in the foreground or the background. Running commands come first, oldest first, and finished ones follow, newest first. Each row shows the first line of its command, highlighted as shell code. Background rows show the same `bg` indicator as tasks. A running row shows how long the command has run, after its [ETA](/docs/configuration/#agent) when it has one, such as `ETA ~40s · 12.3s`. A finished row ends with how long the command took. Click the shell count above the input to open the modal on the oldest running command. Commands you run with `!` or `!!` are not listed.
+`/shells` lists this session's foreground and background `shell` calls by the main agent and subagents, excluding `!` and `!!`.
 
-Press Enter or click a row to see the whole command with its owner, working directory, timeout, ETA while it runs, elapsed time, exit status, and output. A command longer than 8 KiB is shown without highlighting. Output appears as the command wrote it, with terminal control sequences escaped and no Markdown rendering. Output of a running command updates in place. Ordinary letters filter the list. Escape leaves the details, and a second Escape closes the modal without stopping anything.
+- Running commands appear oldest first, then finished commands newest first. Click the shell count above the input to select the oldest running command. Type letters to filter.
+- Rows highlight the first command line and show elapsed time, `bg` for background work, and any running [ETA](/docs/configuration/#agent), such as `ETA ~40s · 12.3s`.
+- Press `Enter` or click for the full command, owner, directory, timeout, ETA, elapsed time, exit status, and live output. Commands over 8 KiB lack highlighting. Output escapes terminal controls and stays plain text.
+- `Esc` leaves details. Another `Esc` closes without stopping commands.
+- `Ctrl+K` in either view stops only the selected command. `cancelling` stays until the owner gets cancellation and partial output. Other work continues.
 
-`Ctrl+K` stops the selected running command, from the list or its details. Only that call is cancelled. The row shows `cancelling` until the command settles. Its owner receives a cancelled result with the output so far, and the rest of its work continues. Background shell jobs also accept `/tasks cancel <task_id>`. A command that moved to the background at the [foreground limit](/docs/sessions/background-tasks/#execution-policies) stays one row. Shell jobs cannot be promoted by hand or resumed.
-
-Finished commands stay listed after a reload. See [shell history](/docs/sessions/background-tasks/#shell-history) for what a session keeps and how commands cut short by a crash appear."#;
+Background jobs also accept `/tasks cancel <task_id>`. Moving past the [foreground limit](/docs/sessions/background-tasks/#execution-policies) keeps one row. Shell jobs cannot resume or move to the background manually. [Shell history](/docs/sessions/background-tasks/#shell-history) keeps finished commands across reloads and identifies interrupted ones."#;
 
 fn write_row(out: &mut String, command: &BuiltinCommand) {
     let scope = match command.scope {
@@ -266,10 +299,9 @@ pub fn generate() -> String {
     );
     writeln!(
         out,
-        "Type `/` in the input box to open the command palette. `Tab` completes the command \
-         word, up to the cursor, and keeps the rest of the draft, so a `/` typed in front of a \
-         written prompt makes the prompt the command's arguments. `Ctrl+Z` takes a completion \
-         back."
+        "Type `/` in the composer to open the command palette.\n\n\
+         `Tab` completes the command up to the cursor and keeps the remaining draft as arguments. \
+         `Ctrl+Z` undoes completion."
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -280,13 +312,13 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Commands marked {MAIN_ONLY_MARK} act on the main session's turn or history. They stay listed while a task transcript is open, drawn dimmed, and report their scope rather than running. See [Tasks](#tasks)."
+        r#"`{MAIN_ONLY_MARK}` commands affect the main turn or history. In [task chats](#tasks) they appear dimmed and report their scope instead of running."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "A command with an Experiment entry exists only while that switch is on under `[experimental]` in the global `caudra.toml`. Typing it while the switch is off names the switch instead. See [Experimental features](/docs/configuration/#experimental-features)."
+        r#"Commands with an `Experiment` entry require that global `[experimental]` switch in `caudra.toml`. Typing a disabled command names the [required switch](/docs/configuration/#experimental-features)."#
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -315,7 +347,11 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. When a background session finishes or needs input, Caudra flashes a note in the status bar. `/rename` renames the current session, and `/fork` copies it into a new one, the same as [**Fork here**](/docs/sessions/#message-actions) on its latest message. In the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session opens a new one in its place."
+        r#"`/new` starts a session while the previous one continues working.
+
+- `/sessions` shows `working`, `needs input`, or `idle` for each session. The status bar reports completion and input requests from background sessions.
+- `/rename` changes the current name. `/fork` copies the session like [`Fork here`](/docs/sessions/#message-actions) on the last message.
+- In the picker, `Ctrl+N` creates, `Ctrl+R` renames, and `Ctrl+D` deletes. Deleting the current session opens a replacement."#
     )
     .unwrap();
 
@@ -348,62 +384,154 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "- **`/yolo`**: skip permission prompts for this session (deny rules still apply). The toggle survives a resume, and `--yolo` only sets the starting value. Config: `always_yolo = true`."
+        r#"Session controls change permissions, model settings, and transcript display.
+
+### Permission and model toggles
+
+`/yolo` skips permission prompts while deny rules still apply. The session keeps the toggle on resume. `--yolo` sets only the initial value and `always_yolo = true` sets the default."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/thinking`**: extended thinking. Optional arg: `off`, `adaptive`, an effort level (`minimal` … `max`), or a token budget number. The level is remembered across restarts. Config: `always_thinking` overrides the remembered level. The status bar names the level it resolved to, shortened to its first two letters on a narrow terminal (`[xh]` for `xhigh`). A token budget keeps every digit. A task footer names the level that task runs at, which its own model resolved and a system prompt profile may have overridden. The setting behind the chip belongs to the session, so on a task the chip is a label rather than a control."
+        r#"
+`/thinking` accepts `off`, `adaptive`, `minimal` through `max`, or a numeric token budget. `always_thinking` overrides the level saved across restarts. The status bar shows the resolved level, abbreviated to two letters such as `[xh]` for `xhigh` on narrow screens, or every budget digit. Task footers show the task model's level including profile overrides."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/fast`**: fast mode, a premium tier that answers quicker for more per token. Anthropic Opus sells one, and so does every GPT-6 and GPT-5.6 model. Ignored on a model without one, and unavailable on a subscription. Config: `always_fast = true`."
+        r#"
+`/fast` trades a higher token price for faster answers on Anthropic Opus and every GPT-6 and GPT-5.6 model. Subscriptions exclude it, and unsupported models ignore it. `always_fast = true` enables it by default."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/view`**: cycle the transcript through expanded, auto, and compact. Expanded is the default when no saved choice exists and gives each call its own card. Saved choices are respected across restarts. In auto, every card falls back to a single row except the newest one, which stays open until a newer card replaces it. In auto and expanded only calls that changed nothing can be hidden, so writes and edits stay open, though you can still click one shut in any mode, expanded included. Compact applies to every tool: every call folds to a single row, writes and edits included, and a click opens the one you want. `batch` is the one exception, because its body is the list of calls it made, and a folded row would hide all of them. Its children fold instead, each to its own row. Tools named in `ui.always_collapsed` stay a single row in every mode until you click them, which suits the lookups whose first line is already the answer. By default these are the file reads, globs, greps, and indexes, `webfetch`, `source_code_context`, `source_code_refs`, the `history` searches, reads, and session lists, `tool_output`, `skill`, `execution_environment`, `list_sessions`, `read_topic`, `hooks.list`, and `hooks.history`, plus `memory_read`, `plan_read`, and `task_control_read`, which cover the reading calls of `memory`, `plan`, and `task_control` and leave their writes, starts, and controls open. A folded row says what the call found, such as a search's hits, a list's count, or a run's state. A server-qualified name matches too, so `file_read` also covers `mcp_File_read`. An open card shows as much of its body as `ui.tool_output_lines` allows for that tool, clicking shows all of it, and clicking again puts it back. A card you opened yourself stays open as the transcript grows. `shell`, `code`, and `task` are drawn differently: their body is a fixed window of `ui.scroll_card_lines` rows that follows the newest output, with a footer reporting how much sits above and below. Click inside a window to give it the wheel, or drag the bar in its last column. While the call is still running the footer names the edge it is pinned to, scrolling up pauses it and says so, and clicking that footer sends it back to the tail. Once the call has answered there is no tail left to follow, so the footer reports only how much sits either side. A write is never windowed, and a write that created a file is never abridged either, since its body is that file. Neither is a `memory` write, since its body is the note it stored. A diff, such as an edit, a patch, or an overwrite, is drawn whole until it runs long, because a diff is already only the part that changed, so `ui.tool_output_lines` bounds one only where it is raised past that point. Outside compact, `task` and `batch` keep their child rows throughout, and each child answers the same question its own card would: a child that changed something draws its body the way its own card would draw it, and every other child folds to its row until you click it. Nesting goes one body deep. A batch inside a subagent keeps a row per child, with its status and its clock, but folds its bodies away until you open one, so work arriving at the bottom of a tree cannot keep resizing everything above it."
+        r#"
+### Transcript layouts
+
+`/view` cycles transcript layouts and remembers your choice across restarts.
+
+| Layout | Tool cards |
+| --- | --- |
+| Expanded (default) | Each call gets a card. |
+| Auto | The newest card stays open until another arrives. Like expanded, writes and edits stay open. |
+| Compact | Every call folds, including writes. `batch` keeps a row for each child. |
+
+- Click to open or close any card. Manually opened cards stay open as the transcript grows. Folded rows summarize hits, counts, or state.
+- [`ui.always_collapsed`](/docs/configuration/#ui) lists defaults that stay folded until clicked in every layout. `file_read` also matches `mcp_File_read`. `memory_read`, `plan_read`, and `task_control_read` leave writes, starts, and controls open outside compact mode.
+- `ui.tool_output_lines` limits ordinary cards. Click to see all output and again to restore the limit. Writes never scroll in a window. New files and `memory` writes appear in full. Only long edit, patch, or overwrite diffs shorten, and raising the limit can show more.
+- `shell`, `code`, and `task` show `ui.scroll_card_lines` rows. Click inside to scroll with the wheel or drag the right bar. The footer counts rows above and below. While running, it names the followed edge. Scrolling up pauses following and clicking the footer resumes it.
+- Outside compact mode, `task` and `batch` keep child rows and show bodies for changes. Other children fold until clicked. Only one body level opens automatically. Nested batches keep each child's status and clock visible."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **Plan / build**: not a slash command. Press `Tab` in the input to toggle plan mode (plan-file writes only). Caudra opens in plan mode, or in build mode when [`ui.default_mode`](/docs/configuration/#ui) is `build`. A resumed session reopens in the mode it was left in. `/new` in an idle tab keeps that tab's mode, and a `/new` that opens a second session beside a busy one starts in the default. A toggle reaches the agent with your next message, so until you send one the status bar shows the pending switch as `[PLAN\u{2192}BUILD]`. It abbreviates this to `[P\u{2192}B]` when those columns preserve more useful footer detail. Each mode remembers the model it was last used with, so the toggle asks for that one too and the bar names the pair as `[claude-opus-5\u{2192}claude-sonnet-5]`, keeping the provider only when the two differ there. Binding the Plan job in `/model` decides what a plan run uses on its own, and turns the swap off. Only the first switch to plan changes the tool definitions, by adding the `plan` tool. A later switch that keeps the model keeps the prompt cache, see [Switch to plan mode](/docs/configuration/#switch-to-plan-mode)."
+        r#"
+### Plan and build modes
+
+`Tab` in the input toggles `Plan` and `Build`. `Plan` permits writes only to the plan file.
+
+- Sessions start in `Plan` unless [`ui.default_mode`](/docs/configuration/#ui) is `build`. Resume restores the last mode. `/new` keeps an idle tab's mode and uses the default beside a busy session.
+- Your next message applies the switch. Until then the status bar shows `[PLAN→BUILD]` or `[P→B]` when space is short.
+- Each mode recalls its last model. `[claude-opus-5→claude-sonnet-5]` includes providers only when they differ. Assigning `Plan` in `/model` replaces this swap.
+- Only the first switch adds `plan`. Later switches on the same model [preserve the cache](/docs/configuration/#switch-to-plan-mode)."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/reload`**: read every config file again, run `init.lua` again, and rebuild plugins without leaving the app. It also rebuilds the tool definitions and system prompt the model sees from the current configuration. When they changed, the next request reads the whole conversation at full price, see [When Caudra rebuilds](/docs/configuration/#when-caudra-rebuilds). Most edits apply without it, see [Hot reload](/docs/configuration/#hot-reload). Changing `experimental.lua_plugins` requires `/restart`."
+        r#"
+### Reload and restart
+
+`/reload` rereads config, reruns enabled `init.lua` scripts, and reloads plugins. If tool definitions or the system prompt change, the next request [rereads the conversation at full price](/docs/configuration/#when-caudra-rebuilds). Most edits [reload automatically](/docs/configuration/#hot-reload). Changing `experimental.lua_plugins` requires `/restart`."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/restart`**: stop every session and start Caudra again on the same tabs, with the flags it was started with, such as `--yolo` or `--no-plugins`. It leaves out the flags for the first session, such as `--prompt` and `--model`, because the sessions keep their own. Caudra runs the binary at the path it started from, or the first `caudra` on `PATH` when you started it by name, so a binary you rebuilt or updated there takes over. It first runs that binary with `--version`, and when that fails or takes more than 5 seconds, the sessions reopen with a warning that says why. Work that was running is interrupted, and `agent.resume_interrupted` decides whether it resumes. An `--ephemeral` run refuses, because its sessions end with it."
+        r#"
+`/restart` interrupts all sessions and reopens their tabs. `agent.resume_interrupted` controls resumption. `--ephemeral` refuses restarts.
+
+- Startup flags such as `--yolo` and `--no-plugins` persist. First-session flags such as `--prompt` and `--model` do not.
+- Caudra runs the updated binary at the original path, or the first `caudra` on `PATH` when started by name. If `--version` fails or takes over 5 seconds, sessions reopen with a warning explaining why."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/btw`**: a side question over the conversation so far, with follow-ups in the same thread. The model answers with read-only tools. It can read, search, and index files, call `source_code_context` and `source_code_refs`, search and fetch the web, run read-only shell commands, load skills, and view images. It can list tasks and check their status, read memory notes, and read the plan the conversation works on. Its `code` snippets reach only the calls that read, such as `history`, the decision helpers, and the MCP tools a [read-only agent](/docs/permissions/#read-only-agents) may call. Caudra refuses any call that would change a file or other state, such as cancelling or guiding a task. Each call follows your [permission rules](/docs/permissions/), and its prompt shows above the `/btw` window. Approving runs the call. Denying fails only that call, and the answer goes on. A prompt from the main chat or a task also shows above the window, which stays open. A question may make 60 tool calls, where each host call in a `code` snippet counts as one. After that, Caudra refuses its calls and tells the model to answer from what it has. A question stops with an error if the model keeps calling tools for two more responses, or after more than 200,000 tokens beyond the conversation it reads. An answer that finishes past the token limit still shows. The request carries the conversation's own system prompt and tool definitions, so it still reads the [prompt cache](/docs/configuration/#the-prompt-cache). Tools read the workspace as it is now, which can differ from what the conversation saw. Spend shows under the `btw` purpose in [`/usage`](/docs/token-economy/#lifetime-spend).\n\n  The answer streams into a side window that draws tool cards and thinking as the transcript does. Two rows at the top of the window stay in place as the thread scrolls. The first says the window is a side conversation with read-only tools. The second says where the thread forks from the conversation it reads. Before the first question it reads `Forks main when you send`. After it, it reads `Forked from main`, followed by that conversation's context use, as the status bar shows it, and the model. Once the conversation has moved on, it adds `main has moved on since`. In a task's chat the rows name the task instead of `main`. Click a card to open or fold it. The window reports elapsed time while it waits, and how much of the prompt has been prefilled when the provider says. Under each answer it shows how long the answer took, the context the last request sent, how many requests the answer made, the tokens it wrote, and the cost when the model has a price. The context figure counts once, since every request resends the conversation. Type under it and press `Enter` or click `Send a follow-up` to ask the next question, which is queued if the previous answer is still streaming. `Enter` with nothing typed closes the window. The follow-up field edits like the composer, with the keys under [Text Fields](/docs/keybindings/#text-fields). `Shift+Enter` starts a new line, and the field grows with the draft. A long paste folds into a chip, and clicking it or pressing `Enter` on it opens the paste editor. `@` completes a file and `#` a commit, and `Ctrl+V` or a pasted image path attaches an image. The files, commits, and images go to the model with the question. `↑` on the first line and `↓` on the last bring back the thread's earlier questions. `PageUp` and `PageDown` scroll the draft when it is taller than the field, and the thread otherwise. Drag over the thread or the draft to select a passage, and releasing the mouse button copies it as the transcript copies. `Ctrl+Y` copies the selection, or the whole answer when nothing is selected. `Ctrl+C` copies the selection, or the text selected in the field. With nothing selected it clears a draft, which `Ctrl+Z` brings back. With the field empty it stops a streaming answer and keeps the thread, and a question queued behind that answer goes back to the follow-up field. Otherwise it closes the window. While an answer streams, the footer starts with a `Stop` control, which stops it the same way. Type `/` in the follow-up field for the commands that run there. `/new` forgets the thread and starts a new one, as `Ctrl+L` does. `/catchup` asks for a summary in the same thread, and `/summarize` runs the summary action described below. A custom command or a skill command sends its text as the question. Any other command says it does not run in `/btw`, and a line that names no command is sent as written. `Esc` or `Close` closes. Nothing enters history, and a marker in the transcript shows where the thread's view of the conversation ends.\n\n  Closing keeps the thread in memory, one per chat, until you clear it or the session changes. Nothing is saved to disk. `/btw`, `/catchup`, or `F2` reopens it with its earlier answers, and the next question continues the same cached thread, with the earlier tool calls and their results. Closing while an answer streams leaves it running. It finishes into the kept thread, and the status bar says when it does, so press `F2` in that chat to read it. A new `/btw` in that chat waits in the follow-up field until the answer finishes, and a `/btw` in another chat stops it. Closing while the answer waits on a permission prompt stops it and withdraws the prompt, and the model never sees the stopped part. If the conversation moved on since the last answer, the window says so under that answer. The next question then reads the conversation as it stands, with the thread's last 10 questions and answers quoted ahead of it without their tool calls, and the transcript marker moves to the new cutoff. Press `Ctrl+L` or click `Clear` to forget the thread and start an empty one.\n\n  In a task's chat, `/btw` reads that task's conversation and continues its cached prompt. A task that ran before Caudra restarted is read with the main session's prompt instead.\n\n  Press `F2` in a chat, with no modal open, to reopen the chat's kept `/btw` thread, or to open an empty one and type the question there. It reads the conversation when you send it, not when the window opens, and leaves the composer's draft alone. In a task's chat, including a finished one, it asks about that task. If you close it with a question typed but not sent, or with a follow-up still queued, the next `F2` brings the text back until the session changes.\n\n  While the Plan complete form is waiting, press `F2` or click `Ask /btw` to ask in the chat's `/btw` thread. `Esc` returns to the form, which keeps its selection.\n\n  While a question form is waiting, press `F2` or click `Ask /btw` to clarify its choices. A question from a task or subagent is clarified over that task's conversation. `Esc` returns to the unchanged form and stops any streaming side response. Reopening restores the clarification thread until the form is submitted, dismissed, or cancelled.\n\n  The footer offers one summary action, chosen by where `/btw` was opened. Press `Ctrl+S`, click it, or type `/summarize` to ask for it. A chat summary or plan revision needs an answer in the thread first; a suggestion only needs the form. When the summary arrives, press `Ctrl+U` or click the control after it to use it. Nothing is sent or submitted. From a chat, `Summarize for chat` writes a message that stands on its own, worded as your message to the agent. `Use in chat` adds it to the composer after any draft and closes the window. From a question form, `Suggest an answer` asks for answers to the form. Caudra checks the reply against the form's questions and options, and asks once more in the same thread when it does not match. `Apply to form` picks the suggested options, fills in typed answers, and returns to the form, on its review when it has one. When the reply still does not match, the window says so, and `Ctrl+Y` copies it. Forms from an MCP server and secret prompts offer no suggestion. From the Plan complete form, `Refine plan` writes instructions for revising the plan. `Use` hides the form, as its Refine plan choice does, and adds the instructions to the composer."
+        r#"
+### Side questions with `/btw`
+
+`/btw` opens a read-only side conversation about the current chat without adding messages to its history.
+
+- `F2` with no modal opens or restores the thread, even for a finished task. It leaves the composer draft alone and reads the conversation when you send. Restored tasks from before a restart use the main prompt.
+- The model can read, search, and index files, use `source_code_context` and `source_code_refs`, search and fetch web pages, run read-only shell commands, load skills, and view images. It can inspect tasks, memory, and the plan. `code` allows reads such as `history`, decision helpers, and [read-only MCP calls](/docs/permissions/#read-only-agents). Writes, task cancellation, and guidance fail.
+- [Permission prompts](/docs/permissions/) appear above the open window, including prompts from other chats. Approval runs the call. Denial fails only that call.
+- After 60 tool calls per question, including each host call in `code`, Caudra refuses more and requests an answer. Two further responses with calls or more than 200,000 additional tokens stop the question with an error. A completed answer over the token limit still appears.
+- The thread reuses the [prompt cache](/docs/configuration/#the-prompt-cache). Tools see the current workspace. [`/usage`](/docs/token-economy/#lifetime-spend) records spend under `btw`.
+
+Two fixed rows identify read-only access and the point marked in the transcript. `Forks main when you send` changes to `Forked from main` with context use and model. Later work adds `main has moved on since`. Task chats name the task instead.
+
+The window streams thinking and tool cards. Click a card to expand or fold it. While waiting, the window shows elapsed time and available prefill progress. Each answer shows duration, last request context counted once, request count, output tokens, and available cost.
+
+| Control | Effect in `/btw` |
+| --- | --- |
+| `Enter` or `Send a follow-up` | Send or queue behind a streaming answer. Empty `Enter` closes. |
+| `Shift+Enter` | Add a line. The field grows with the draft and uses [text editing keys](/docs/keybindings/#text-fields). Click a long paste chip or press `Enter` on it to edit. |
+| `@`, `#`, `Ctrl+V` | Complete a file or commit or attach a clipboard image. Pasted image paths work too. Attachments go with the question. |
+| `↑` on the first line, `↓` on the last | Recall earlier questions. |
+| `PageUp`, `PageDown` | Scroll an oversized draft, otherwise the thread. |
+| Drag and release | Copy selected thread or draft text. |
+| `Ctrl+Y` | Copy the selection or whole answer. |
+| `Ctrl+C` | Copy selected thread or field text. Otherwise clear the draft (`Ctrl+Z` restores it), stop a streaming answer if empty, or close when idle. |
+| `Stop` | Like `Ctrl+C` during streaming, keeps the thread and returns a queued question to the field. |
+| `/new`, `Ctrl+L`, `Clear` | Forget this thread and start another. |
+| `Esc`, `Close` | Close the window. |
+
+Type `/` for commands. `/catchup` summarizes in this thread. Custom and skill commands send their text as questions. Other known commands report that they cannot run here. Unknown lines go unchanged.
+
+Closing preserves one thread per chat, including unsent and queued questions, until cleared or the session changes. Threads never save to disk. `/btw`, `/catchup`, and `F2` reopen answers with previous tool calls and results.
+
+- Closing during streaming lets the answer finish. The status bar reports completion. A new question in that chat waits in the field. Opening `/btw` in another chat stops the stream.
+- Closing during a permission prompt withdraws it and stops the answer. The model never sees the stopped part.
+- If the chat advances, a notice appears under the answer. The next question uses the updated conversation and quotes the last 10 questions and answers without tool calls. The transcript marker moves.
+
+On a waiting `Plan complete` or question form, `F2` or `Ask /btw` opens clarification. `Esc` returns without changing selections. The plan form uses the chat thread. A question uses its owner's conversation and keeps a separate clarification thread until submission, dismissal, or cancellation. Returning to a question stops a streaming clarification.
+
+`Ctrl+S`, `/summarize`, or the footer action requests a summary. `Ctrl+U` or the resulting control uses it without sending or submitting. Chat and plan actions require an answer first.
+
+| Opened from | Action | Result |
+| --- | --- | --- |
+| Chat | `Summarize for chat` | `Use in chat` appends a self-contained message in your voice to the draft and closes the window. |
+| Question | `Suggest an answer` | `Apply to form` selects options, fills text, and returns to review when available. Caudra validates against the questions and options and retries once in the thread. After another mismatch, the window reports it and `Ctrl+Y` copies the answer. MCP forms and secret prompts exclude suggestions. |
+| `Plan complete` | `Refine plan` | `Use` hides the form like `Refine plan` and adds revision instructions to the composer. |"#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/catchup`**: a `/btw` that brings you back up to speed when you have lost track of the session, after time away or while running several at once. The answer opens with the goal and where things stand, then lists what needs you, what the agent is doing now, what is done, what was decided, and what is still open, leaving out any that are empty. Add a few words after the command, such as `/catchup the migration`, to narrow it. Follow-ups and copying work as in `/btw`, and nothing enters history."
+        r#"
+### Catch up with `/catchup`
+
+`/catchup` summarizes the conversation in `/btw` without adding history. It starts with the goal and current status, then covers anything awaiting you, ongoing and completed work, decisions, and open questions. Empty categories stay hidden. Narrow the scope with `/catchup the migration`, then follow up or copy as in `/btw`."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/extract`**: list every requirement the session has gathered so far. See [Requirements](#requirements)."
+        r#"
+### Requirements, memory, and learning
+
+`/extract` lists the session's [requirements](#requirements).
+"#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/memory`**: open the memory inspector: the view the model reads, the summary tree under each of its lines, and the notes. `Enter` on a note opens it in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts) to read or edit. See [Memory](/docs/memory/#the-inspector) for its marks, modes, and keys."
+        r#"`/memory` shows the model's [memory view](/docs/memory/#the-inspector), the summaries under each line, and notes. `Enter` opens a note for reading or editing in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts)."#
     )
     .unwrap();
     writeln!(
         out,
-        "- **`/learn`**: open the learning inspector: the project's [continual learning](/docs/learning/) runs and dreams, newest first, beside what the selected one changed and dropped. `↑`/`↓` pick a run, `←`/`→` a change in it, and `f` shows all runs, only learner runs, or only dreams. `n` runs the learner now, `d` dreams now, `u` reverts the selected change, and `p` pauses or resumes learning for the project. See [Reviewing what it learned](/docs/learning/#reviewing-what-it-learned)."
+        r#"
+`/learn` shows [learning runs and dreams](/docs/learning/) newest first beside their changes and omissions.
+
+- `↑` and `↓` select runs. `←` and `→` select changes. `f` filters all runs, learner runs, or dreams.
+- `n` starts learning and `d` starts a dream. `u` [reverts the selected change](/docs/learning/#reviewing-what-it-learned). `p` pauses or resumes project learning."#
     )
     .unwrap();
 
@@ -412,7 +540,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "You can define your own slash commands as Markdown files. Empty files are skipped."
+        r#"Each nonempty Markdown file in a commands directory defines a slash command."#
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -421,54 +549,61 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Your commands come from two places, and each place reads exactly one directory:"
+        r#"Caudra reads the first existing command directory at each level."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "1. User: the first of `~/.config/caudra/commands/`, `~/.claude/commands/`, `~/.config/opencode/commands/` that exists"
+        r#"1. User: check `~/.config/caudra/commands/`, `~/.claude/commands/`, then `~/.config/opencode/commands/`."#
     )
     .unwrap();
     writeln!(
         out,
-        "2. Project: walking from the current working directory up to the nearest `.git` root, at each level the first of `.caudra/commands/`, `.claude/commands/`, `.opencode/commands/` that exists"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(
-        out,
-        "The `.claude` and `.opencode` directories are there so commands you already wrote for other agents keep working. A compatibility directory next to a `.caudra/commands/` is never read, even for a name only it defines. An empty `~/.config/caudra/commands/` counts as existing, so it switches the compatibility directories off."
+        r#"2. Project: at each directory from the working directory up to the nearest `.git` root, check `.caudra/commands/`, `.claude/commands/`, then `.opencode/commands/`."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "A command written for another agent loads as-is. Caudra reads `name`, `description` and `argument-hint` from the frontmatter and ignores the rest, and it substitutes `$ARGUMENTS` only, so OpenCode positional parameters, shell injection and `@file` references stay literal text."
+        r#"Compatibility directories preserve commands from Claude and OpenCode. Even an empty Caudra directory excludes sibling alternatives and their unique commands."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Levels still combine. Later sources override earlier ones when the command **name** matches (the stem of the file, or `name` in frontmatter). Because the walk goes cwd → … → git root, a command at the **repository root overrides** the same name found only under a nested cwd. Project commands override user commands. Palette names are `/project:<name>` or `/user:<name>` depending on which scope won."
+        r#"Caudra reads only `name`, `description`, and `argument-hint` from other agents' metadata. Only `$ARGUMENTS` expands. OpenCode positional parameters, shell injection, and `@file` references stay literal."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "A machine that a hub manages also lists the commands its [hub library](/docs/skills/#hub-library) gave it, as `/hub:<name>`. They sit beside your own, so `/user:review` and `/hub:review` both work. A change made to a hub copy on the machine lasts only until the next sync."
+        r#"The filename stem or metadata `name` determines conflicts. Project commands override user commands and the repository root overrides nested directories. The palette shows the winner as `/project:<name>` or `/user:<name>`."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The [mattpocock skill](/docs/skills/#mattpocock) and the [emil skill](/docs/skills/#emil) add a `/mattpocock:<name>` or `/emil:<name>` command for each of their skills the same way, and the [knowledge-work skill](/docs/skills/#knowledge-work) adds `/knowledge-work:<area>-<skill>`, such as `/knowledge-work:sales-call-prep`. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
+        r#"Managed machines list [hub library](/docs/skills/#hub-library) commands as `/hub:<name>` alongside local commands. `/user:review` and `/hub:review` can coexist. Sync replaces local edits to hub copies."#
     )
     .unwrap();
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Skip all of the above with `--no-commands` (see [CLI](/docs/cli/))."
+        r#"Enabled skill packs keep separate prefixes, so your commands cannot replace theirs.
+
+| Pack | Commands |
+| --- | --- |
+| [pstack](/docs/skills/#pstack) | `/pstack:<name>` for directly runnable skills. `/pstack:poteto-mode fix the flaky test` asks the agent to load and follow `pstack/poteto-mode`. |
+| [mattpocock](/docs/skills/#mattpocock) | `/mattpocock:<name>` |
+| [emil](/docs/skills/#emil) | `/emil:<name>` |
+| [knowledge-work](/docs/skills/#knowledge-work) | `/knowledge-work:<area>-<skill>`, such as `/knowledge-work:sales-call-prep` |"#
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        r#"[`--no-commands`](/docs/cli/) skips these command sources."#
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -477,7 +612,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "You can add optional metadata at the top of the file between `---` lines to set `name`, `description`, and `argument-hint`:"
+        r#"Optional metadata between `---` lines at the start of a command file sets `name`, `description`, and `argument-hint`."#
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -494,7 +629,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Use `$ARGUMENTS` in the command body. It gets replaced with whatever you type after the command name. The command is treated as accepting args if the body contains `$ARGUMENTS` or you set `argument-hint`."
+        r#"`$ARGUMENTS` expands to the text after the command name. Either that placeholder or `argument-hint` marks a command as accepting arguments."#
     )
     .unwrap();
     writeln!(out).unwrap();

@@ -3,7 +3,12 @@ title: "Writing caudra plugins"
 description: "Add your own tools and commands in Lua, or let the agent write them (experimental)."
 ---
 
-Lua plugins are experimental and off by default. Turn them on with `lua_plugins = true` under `[experimental]` in the global `caudra.toml`, then restart Caudra. `--no-plugins` turns Lua off again for one run. See [Experimental features](/docs/configuration/#experimental-features).
+[Experimental Lua plugins](/docs/configuration/#experimental-features) are off by default.
+
+1. Set `lua_plugins = true` under `[experimental]` in the global `caudra.toml`.
+2. Restart Caudra.
+
+`--no-plugins` disables Lua for one run.
 
 Caudra plugins are plain Lua files (Luau) that run inside caudra. A plugin can
 register tools the LLM calls, slash commands, keymaps, prompt hints, and
