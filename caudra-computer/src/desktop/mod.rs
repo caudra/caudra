@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use caudra_config::computers::MAX_SCREENSHOT_PNG_BYTES;
 use caudra_storage::id::ComputerId;
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::sleep;
 
@@ -44,6 +44,7 @@ const VNC_BASE_PORT: u16 = 5900;
 /// How many screenshots are encoded at once across every desktop.
 const CONCURRENT_ENCODES: usize = 2;
 pub const NO_SESSION: &str = "the desktop has no session open. Take a screenshot first.";
+const NOT_SERIALIZED: &str = "the call holds another desktop's input than the one it sends to";
 /// How often, and how many times, the screen around a target that changed since its screenshot
 /// is looked at again before the call is refused, so a caret blinking once a second shows itself.
 const ANIMATION_SAMPLE: Duration = Duration::from_millis(100);
@@ -211,6 +212,49 @@ impl Act {
             targets: Vec::new(),
             cursor: None,
         }
+    }
+}
+
+/// One agent call's hold on a desktop's input, from checking its target to reading what it did,
+/// which [`Desktops::serialize`] gives.
+pub struct Serial {
+    computer: ComputerId,
+    _held: OwnedMutexGuard<()>,
+}
+
+/// Why [`Desktops::send_serialized`] sent nothing, or stopped once some of its input may have
+/// gone out.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct SendFailure {
+    pub error: DesktopError,
+    pub maybe_sent: bool,
+}
+
+impl SendFailure {
+    /// A failure of the desktop's send, which refuses a screen that changed before any input
+    /// and may have written some of it when anything else stops it.
+    fn sending(error: DesktopError) -> Self {
+        let maybe_sent = !matches!(
+            error,
+            DesktopError::ScreenChanged | DesktopError::TargetChanged(_)
+        );
+        Self { error, maybe_sent }
+    }
+}
+
+impl From<DesktopError> for SendFailure {
+    fn from(error: DesktopError) -> Self {
+        Self {
+            error,
+            maybe_sent: false,
+        }
+    }
+}
+
+impl From<Refusal> for SendFailure {
+    fn from(refusal: Refusal) -> Self {
+        DesktopError::from(refusal).into()
     }
 }
 
@@ -506,7 +550,7 @@ impl Desktops {
         target: &DesktopTarget,
         session: &str,
         id: &str,
-    ) -> Result<Observation, DesktopError> {
+    ) -> Result<Arc<Observation>, DesktopError> {
         let observation =
             lock(&self.observations).find(target.computer, session, id, Instant::now())?;
         if observation.control != self.controls.generation(target.computer) {
@@ -532,13 +576,17 @@ impl Desktops {
         Ok(encoded.png)
     }
 
-    /// Sends `act` for agent `session`, one call at a time per desktop, refused when no session
-    /// is open to send it through, when the user holds the desktop or took it since `ticket`,
-    /// when the screen around its targets no longer looks as its screenshot showed it, and when
-    /// it repeats a pointer call of the same session that changed nothing on a screen that has
-    /// not changed since. Once it is sent, the viewer shows the agent's pointer at its cursor,
-    /// and the screen the guest draws again afterwards tells what it changed. `screenshot` asks
-    /// for a screenshot of that screen whose longer edge is at most that.
+    /// Holds `target`'s input for one agent call, until the [`Serial`] drops.
+    pub async fn serialize(&self, target: &DesktopTarget) -> Serial {
+        let serial = Arc::clone(lock(&self.serial).entry(target.computer).or_default());
+        Serial {
+            computer: target.computer,
+            _held: serial.lock_owned().await,
+        }
+    }
+
+    /// Sends `act` for agent `session`, one call at a time per desktop, as
+    /// [`Self::send_serialized`] does.
     pub async fn send(
         &self,
         target: &DesktopTarget,
@@ -547,11 +595,35 @@ impl Desktops {
         ticket: Option<u64>,
         screenshot: Option<u32>,
     ) -> Result<Effect, DesktopError> {
+        let serial = self.serialize(target).await;
+        self.send_serialized(&serial, target, session, act, ticket, screenshot)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Sends `act` for agent `session` while `serial` holds the desktop's input, refused when no
+    /// session is open to send it through, when the user holds the desktop or took it since
+    /// `ticket`, when the screen around its targets no longer looks as its screenshot showed it,
+    /// and when it repeats a pointer call of the same session that changed nothing on a screen
+    /// that has not changed since, apart from what animates on its own. Once it is sent, the
+    /// viewer shows the agent's pointer at its cursor, and the screen the guest draws again
+    /// afterwards tells what it changed. `screenshot` asks for a screenshot of that screen whose
+    /// longer edge is at most that. A failure says whether any input may have gone out.
+    pub async fn send_serialized(
+        &self,
+        serial: &Serial,
+        target: &DesktopTarget,
+        session: &str,
+        act: Act,
+        ticket: Option<u64>,
+        screenshot: Option<u32>,
+    ) -> Result<Effect, SendFailure> {
+        if serial.computer != target.computer {
+            return Err(DesktopError::Unreachable(NOT_SERIALIZED.to_owned()).into());
+        }
         let desktop = self
             .open(target)
             .ok_or_else(|| DesktopError::Unreachable(NO_SESSION.to_owned()))?;
-        let serial = Arc::clone(lock(&self.serial).entry(target.computer).or_default());
-        let _serial = serial.lock().await;
         let before = desktop.frame().await?;
         let Act {
             inputs,
@@ -563,22 +635,26 @@ impl Desktops {
             Some(aim) => Some(self.target_check(&desktop, aim, &before, &targets).await?),
             None => None,
         };
+        let mut animated = check
+            .as_ref()
+            .map(|check| check.animated.clone())
+            .unwrap_or_default();
         if check.is_some() {
             let repeated = lock(&self.shots).repeated(target.computer, session, &inputs);
-            if repeated
-                .is_some_and(|after| !patch::differs(&after, &before, None, &Animated::default()))
-            {
-                return Err(DesktopError::Repeated);
+            if let Some(unfelt) = repeated {
+                animated.merge(&unfelt.animated);
+                if still(&desktop, &unfelt.after, &before, &mut animated).await {
+                    return Err(DesktopError::Repeated.into());
+                }
             }
         }
         let claim = self.controls.claim(target.computer, ticket)?;
-        let (regions, animated) = check
-            .as_ref()
-            .map(|check| (check.regions.clone(), check.animated.clone()))
-            .unzip();
-        let animated = animated.unwrap_or_default();
+        let regions = check.as_ref().map(|check| check.regions.clone());
         let sent = check.as_ref().map(|_| inputs.clone());
-        desktop.send(inputs, check, Some(claim.fence())).await?;
+        desktop
+            .send(inputs, check, Some(claim.fence()))
+            .await
+            .map_err(SendFailure::sending)?;
         if let Some(cursor) = cursor {
             claim.point(cursor);
         }
@@ -617,7 +693,11 @@ impl Desktops {
             None => (None, None),
         };
         if let Some(inputs) = sent {
-            let unfelt = (!changed).then_some(Unfelt { inputs, after });
+            let unfelt = (!changed).then_some(Unfelt {
+                inputs,
+                after,
+                animated,
+            });
             lock(&self.shots).felt(target.computer, session, unfelt);
         }
         Ok(Effect {
@@ -703,6 +783,36 @@ impl Desktops {
     pub async fn geometry(&self, target: &DesktopTarget) -> Result<Geometry, DesktopError> {
         Ok(self.session(target).frame().await?.geometry)
     }
+}
+
+/// Whether the screen `now` still looks as `then` did, apart from what `animated` holds. When it
+/// does not, the screen is looked at again a few times and what changes between the looks joins
+/// `animated`, so a caret blinking once a second gives the same answer whatever its phase.
+async fn still(
+    desktop: &Arc<dyn Desktop>,
+    then: &Frame,
+    now: &Frame,
+    animated: &mut Animated,
+) -> bool {
+    if !patch::differs(then, now, None, animated) {
+        return true;
+    }
+    if then.geometry != now.geometry {
+        return false;
+    }
+    let mut last = now.clone();
+    for _ in 0..ANIMATION_SAMPLES {
+        sleep(ANIMATION_SAMPLE).await;
+        let Some(next) = desktop.picture().await else {
+            return false;
+        };
+        animated.add(&last, &next, &[patch::whole(&last)]);
+        if !patch::differs(then, &next, None, animated) {
+            return true;
+        }
+        last = next;
+    }
+    false
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1359,6 +1469,70 @@ mod tests {
 
         assert!(sent.is_ok());
         assert_eq!(fake.inputs(), input::click(FROM, Button::Left, 1));
+    }
+
+    #[test_case(false ; "same_phase")]
+    #[test_case(true ; "other_phase")]
+    #[tokio::test(start_paused = true)]
+    async fn a_cursor_blinking_beside_a_click_that_changed_nothing_refuses_it_again(flip: bool) {
+        let (desktops, target, fake) = opened();
+        fake.still();
+        beside_the_target(&fake, true);
+        let shot = desktops
+            .screenshot(&target, SESSION, None, false)
+            .await
+            .unwrap();
+        let click = || click_on(&desktops, &target, &shot.id);
+        let first = desktops
+            .send(&target, SESSION, click(), None, None)
+            .await
+            .unwrap();
+
+        if flip {
+            fake.picture().await;
+        }
+        let again = desktops.send(&target, SESSION, click(), None, None).await;
+
+        assert_eq!(first.changed, Some(false));
+        assert!(matches!(again, Err(DesktopError::Repeated)));
+        assert_eq!(fake.inputs(), input::click(FROM, Button::Left, 1));
+    }
+
+    #[tokio::test]
+    async fn a_takeover_mid_batch_may_have_sent_some_of_it() {
+        let (desktops, target, fake) = opened();
+        let pause = fake.pause_after(FIRST_INPUTS);
+        let serial = desktops.serialize(&target).await;
+        let typed = Act::untargeted(keys::typed(TYPED).unwrap());
+
+        let sending = desktops.send_serialized(&serial, &target, SESSION, typed, None, None);
+        let taking = async {
+            pause.reached().await;
+            desktops.controls().take_over(target.computer);
+            pause.resume();
+        };
+        let (sent, ()) = tokio::join!(sending, taking);
+
+        let failure = sent.unwrap_err();
+        assert!(matches!(failure.error, DesktopError::TookControl));
+        assert!(failure.maybe_sent);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_any_input_says_nothing_was_sent() {
+        let (desktops, target, fake) = opened();
+        desktops.controls().take_over(target.computer);
+        let serial = desktops.serialize(&target).await;
+        let typed = Act::untargeted(keys::typed(TYPED).unwrap());
+
+        let sent = desktops
+            .send_serialized(&serial, &target, SESSION, typed, None, None)
+            .await;
+
+        let failure = sent.unwrap_err();
+        assert!(matches!(failure.error, DesktopError::UserHolds));
+        assert!(!failure.maybe_sent);
+        assert!(fake.inputs().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

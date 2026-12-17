@@ -1,4 +1,5 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
+import hashlib
 import json
 import signal
 import sys
@@ -9,15 +10,18 @@ from gi.repository import Atspi, GLib
 from Xlib import X, display
 from Xlib.error import XError
 
-VERSION = 1
+VERSION = 2
 CALL_TIMEOUT_MS = 1500
 PROCESS_TIMEOUT_S = 8
 WALK_BUDGET_S = 5.0
 MAX_VISITED, MAX_KEPT, MAX_DEPTH = 4000, 400, 40
 MAX_OUTPUT = 512 * 1024
 MAX_NAME, MAX_TITLE, MAX_TEXT, MAX_ACTIONS = 512, 512, 4096, 16
+MAX_SIBLINGS, MAX_HOLLOW = 256, 2
+FINGERPRINT_HEX = 32
 EDGE = 2
 TERMINAL = 'terminal'
+PASSWORD = 'password text'
 CONTAINERS = {'filler', 'panel', 'scroll pane', 'viewport', 'layered pane', 'split pane',
               'internal frame', 'root pane', 'glass pane', 'option pane', 'redundant object',
               'unknown', 'section', 'grouping', 'form', 'scroll bar', 'separator', 'tool bar',
@@ -44,6 +48,10 @@ def optional(fn, default=None):
         return default
 
 
+def matches(one, other):
+    return contains(one, other, EDGE) and contains(other, one, EDGE)
+
+
 def contains(outer, inner, edge=0):
     ox, oy, ow, oh = outer
     ix, iy, iw, ih = inner
@@ -64,11 +72,14 @@ def prop(win, atom, kind=X.AnyPropertyType):
 
 
 class Screen:
-    def __init__(self):
-        self.d = display.Display()
-        self.root = self.d.screen().root
-        self.atom = {n: self.d.intern_atom(n) for n in
-                     ('_NET_ACTIVE_WINDOW', '_NET_WM_PID', '_NET_WM_NAME', 'UTF8_STRING')}
+    """The X server's stacking order and active window, read at one moment."""
+
+    def __init__(self, d):
+        self.d = d
+        self.root = d.screen().root
+        self.atom = {n: d.intern_atom(n) for n in
+                     ('_NET_ACTIVE_WINDOW', '_NET_WM_PID', '_NET_WM_NAME', 'UTF8_STRING',
+                      'WM_TRANSIENT_FOR')}
         geometry = self.root.get_geometry()
         self.size = (geometry.width, geometry.height)
         self.stack = []
@@ -83,6 +94,7 @@ class Screen:
                 self.stack.append((win.id, rect, bool(attrs.override_redirect), self.pid(win)))
             except XError:
                 continue
+        self.window, self.frame = self.active()
 
     def pid(self, win, depth=2):
         value = prop(win, self.atom['_NET_WM_PID'])
@@ -99,28 +111,48 @@ class Screen:
                     return found
         return None
 
+    def frame_of(self, win):
+        try:
+            while True:
+                parent = win.query_tree().parent
+                if parent is None or parent.id == self.root.id:
+                    return win.id
+                win = parent
+        except XError:
+            return None
+
     def active(self):
         value = prop(self.root, self.atom['_NET_ACTIVE_WINDOW'])
         if value is None or not len(value) or not value[0]:
-            return None
+            return None, None
         win = self.d.create_resource_object('window', int(value[0]))
         pid = self.pid(win, 0)
         title = prop(win, self.atom['_NET_WM_NAME'], self.atom['UTF8_STRING'])
+        transient = prop(win, self.atom['WM_TRANSIENT_FOR'])
         try:
             g = win.get_geometry()
             origin = win.translate_coords(self.root, 0, 0)
             bounds = [-origin.x, -origin.y, g.width, g.height]
         except XError:
-            return None
+            return None, None
         if isinstance(title, bytes):
             title = title.decode('utf-8', 'replace')
-        return dict(xid=win.id, pid=pid, title=(title or '')[:MAX_TITLE], bounds=bounds)
+        transient_for = int(transient[0]) if transient is not None and len(transient) and transient[0] else None
+        window = dict(xid=win.id, pid=pid, title=(title or '')[:MAX_TITLE], bounds=bounds,
+                      transient_for=transient_for)
+        return window, self.frame_of(win)
+
+    def layer_of(self, xid):
+        return next((i for i, entry in enumerate(self.stack) if entry[0] == xid), None)
 
     def top(self, x, y):
         for layer in range(len(self.stack) - 1, -1, -1):
             if inside(self.stack[layer][1], x, y):
                 return layer
         return None
+
+    def same(self, other):
+        return self.stack == other.stack and self.window == other.window
 
 
 def extents(obj):
@@ -134,9 +166,30 @@ def native(obj):
     return obj.app.bus_name, obj.path
 
 
+def fingerprint(name):
+    return hashlib.sha256(name.encode('utf-8', 'surrogatepass')).hexdigest()[:FINGERPRINT_HEX]
+
+
+def shown_name(obj, role, flags):
+    """The element's name, never one that may hold what a field contains."""
+    name = obj.name or ''
+    if role == PASSWORD:
+        return ''
+    if 'editable' in flags and name.strip():
+        text = optional(lambda: obj.queryText())
+        count = optional(lambda: text.characterCount, 0) if text is not None else 0
+        if 0 < count <= len(name):
+            content = optional(lambda: text.getText(0, count), '')
+            if content.strip() and content in name:
+                return ''
+    return name
+
+
 class Walk:
-    def __init__(self, screen, window, deadline):
-        self.screen, self.window, self.deadline = screen, window, deadline
+    """The elements of the active window's top-levels, with what visibility is decided from."""
+
+    def __init__(self, deadline):
+        self.deadline = deadline
         self.visited = self.errors = 0
         self.truncated = False
         self.found = []
@@ -148,16 +201,10 @@ class Walk:
         return False
 
     def toplevel(self, top):
-        states = top.getState()
-        if states.contains(spi.STATE_ICONIFIED) or not states.contains(spi.STATE_SHOWING):
-            return
-        box = optional(lambda: extents(top))
-        if box is None:
-            return
-        self.consider(top, states, box, (top,))
-        self.node(top, box, (top,), 0)
+        self.consider(top, top.getState(), (top,), top)
+        self.node(top, (top,), top, 0)
 
-    def node(self, obj, top_box, ancestors, depth):
+    def node(self, obj, ancestors, top, depth):
         for i in range(obj.childCount):
             if self.stop() or depth >= MAX_DEPTH:
                 self.truncated = self.truncated or depth >= MAX_DEPTH
@@ -171,44 +218,32 @@ class Walk:
                 if not states.contains(spi.STATE_SHOWING):
                     continue
                 chain = ancestors + (child,)
-                self.consider(child, states, top_box, chain)
-                self.node(child, top_box, chain, depth + 1)
+                self.consider(child, states, chain, top)
+                self.node(child, chain, top, depth + 1)
             except ERRORS:
                 self.errors += 1
 
-    def consider(self, obj, states, top_box, chain):
-        role = obj.getRoleName()
-        flags = [s for s, flag in STATES.items() if states.contains(flag)]
+    def consider(self, obj, states, chain, top):
         if not states.contains(spi.STATE_VISIBLE):
             return
+        role = obj.getRoleName()
+        flags = [s for s, flag in STATES.items() if states.contains(flag)]
         box = optional(lambda: extents(obj))
         if box is None:
             return
-        name = (obj.name or '')[:MAX_NAME]
+        full = shown_name(obj, role, flags)
         actions = optional(lambda: names(obj.queryAction()), [])
         wanted = (role == TERMINAL or 'focused' in flags or 'editable' in flags
-                  or (name.strip() and (actions or role not in CONTAINERS)))
+                  or (full.strip() and (actions or role not in CONTAINERS)))
         if not wanted:
             return
-        cx, cy = box[0] + box[2] // 2, box[1] + box[3] // 2
-        width, height = self.screen.size
-        layer = self.screen.top(cx, cy) if 0 <= cx < width and 0 <= cy < height else None
-        covered = layer is None or not self.visible(layer, top_box, chain, cx, cy)
         bus, path = native(obj)
-        element = dict(bus=bus, path=path, role=role, name=name, states=flags, bounds=list(box),
-                       actions=actions, covered=covered, layer=-1 if covered else layer)
+        element = dict(bus=bus, path=path, toplevel=list(native(top)), role=role,
+                       name=full[:MAX_NAME], fingerprint=fingerprint(full), states=flags,
+                       bounds=list(box), actions=actions, covered=True, layer=-1)
         if role == TERMINAL:
             element['text'] = optional(lambda: tail(obj.queryText()), '')
-        self.found.append(element)
-
-    def visible(self, layer, top_box, chain, x, y):
-        _, rect, override, pid = self.screen.stack[layer]
-        if pid != self.window['pid']:
-            return False
-        if override:
-            start = max((i for i in range(len(chain) - 1) if not covers(chain[i], x, y)), default=0)
-            return hit(chain[start:], x, y)
-        return contains(rect, top_box, EDGE) and contains(top_box, rect, EDGE) and hit(chain, x, y)
+        self.found.append((element, chain))
 
 
 def names(action):
@@ -225,22 +260,74 @@ def covers(obj, x, y):
     return box is not None and inside(box, x, y)
 
 
+def holds(obj, x, y, depth):
+    """Whether `obj` or exactly one of its showing children holds the point. A GTK notebook's
+    page tab has the tab label's extents, or none, while its child is the page below."""
+    box = optional(lambda: extents(obj))
+    if box is not None and inside(box, x, y):
+        return True
+    return depth > 0 and sole_child_at(obj, x, y, depth - 1) is not None
+
+
+def sole_child_at(obj, x, y, depth=MAX_HOLLOW):
+    """The one showing child of `obj` that holds the point, None when not exactly one."""
+    found = None
+    for i in range(min(obj.childCount, MAX_SIBLINGS + 1)):
+        if i == MAX_SIBLINGS:
+            return None
+        child = obj[i]
+        if child is None or not child.getState().contains(spi.STATE_SHOWING) or not holds(child, x, y, depth):
+            continue
+        if found is not None:
+            return None
+        found = child
+    return found
+
+
 def hit(chain, x, y):
+    """Whether the hit test at the point, from the chain's first element down, reaches its last.
+    A step that answers nothing passes only to the one showing child holding the point, and any
+    other answer, or a failing call, counts as covered."""
     keys = [native(obj) for obj in chain]
     step = 0
-    while step < len(chain) - 1:
-        current = chain[step]
-        child = optional(lambda: current.queryComponent().getAccessibleAtPoint(x, y, spi.DESKTOP_COORDS))
-        if child is None:
-            step = next((i for i in range(step + 1, len(chain)) if covers(chain[i], x, y)), None)
-            if step is None:
+    try:
+        while step < len(chain) - 1:
+            current = chain[step]
+            child = current.queryComponent().getAccessibleAtPoint(x, y, spi.DESKTOP_COORDS)
+            if child is None:
+                child = sole_child_at(current, x, y)
+                if child is None or native(child) != keys[step + 1]:
+                    return False
+                step += 1
+                continue
+            key = native(child)
+            if key not in keys[step + 1:]:
                 return False
-            continue
-        key = native(child)
-        if key not in keys[step + 1:]:
-            return False
-        step = keys.index(key, step + 1)
+            step = keys.index(key, step + 1)
+    except ERRORS:
+        return False
     return True
+
+
+def visible(screen, chain, box):
+    """Whether the element's center shows the element: the X window on top there must be the
+    active window's frame, or a popup of its process stacked above it, and the hit test must
+    reach the element."""
+    x, y = box[0] + box[2] // 2, box[1] + box[3] // 2
+    width, height = screen.size
+    if not (0 <= x < width and 0 <= y < height):
+        return None
+    layer = screen.top(x, y)
+    frame = screen.layer_of(screen.frame)
+    if layer is None or frame is None:
+        return None
+    xid, _, override, pid = screen.stack[layer]
+    if xid == screen.frame:
+        return layer if hit(chain, x, y) else None
+    if override and pid == screen.window['pid'] and layer > frame:
+        start = max((i for i in range(len(chain) - 1) if not covers(chain[i], x, y)), default=0)
+        return layer if hit(chain[start:], x, y) else None
+    return None
 
 
 def application(pid):
@@ -250,6 +337,34 @@ def application(pid):
         if app is not None and optional(app.get_process_id) == pid:
             return app
     return None
+
+
+def windows(screen, app):
+    """The app's top-levels that are the active window or a popup of its process above it.
+    None when more than one top-level matches the active window."""
+    frame = screen.layer_of(screen.frame)
+    if frame is None:
+        return []
+    popups = [rect for _, rect, override, pid in screen.stack[frame + 1:]
+              if override and pid == screen.window['pid']]
+    active, others = [], []
+    for i in range(app.childCount):
+        top = optional(lambda: app[i])
+        if top is None:
+            continue
+        states = optional(top.getState)
+        if states is None or states.contains(spi.STATE_ICONIFIED) or not states.contains(spi.STATE_SHOWING):
+            continue
+        box = optional(lambda: extents(top))
+        if box is None:
+            continue
+        if matches(box, screen.stack[frame][1]):
+            active.append(top)
+        elif any(matches(box, rect) for rect in popups):
+            others.append(top)
+    if len(active) != 1:
+        return None
+    return active + others
 
 
 def emit(result):
@@ -269,31 +384,41 @@ def main():
     Atspi.set_timeout(CALL_TIMEOUT_MS, CALL_TIMEOUT_MS * 2)
     start = time.monotonic()
     result = dict(version=VERSION, window=None, app=None, elements=[], visited=0, kept=0,
-                  truncated=False, errors=0, walk_ms=0)
-    walk = None
+                  truncated=False, moved=False, errors=0, walk_ms=0)
     try:
-        screen = Screen()
-        window = screen.active()
+        d = display.Display()
+        screen = Screen(d)
+        window = screen.window
         if window is not None and window['pid'] is not None:
             result['window'] = window
             app = application(window['pid'])
             if app is not None:
                 result['app'] = (app.name or '')[:MAX_NAME]
-                walk = Walk(screen, window, start + WALK_BUDGET_S)
-                for i in range(app.childCount):
+                tops = windows(screen, app)
+                walk = Walk(start + WALK_BUDGET_S)
+                if tops is None:
+                    walk.truncated = True
+                    tops = []
+                for top in tops:
                     if walk.stop():
                         break
                     try:
-                        walk.toplevel(app[i])
+                        walk.toplevel(top)
                     except ERRORS:
                         walk.errors += 1
+                for element, chain in walk.found:
+                    layer = visible(screen, chain, element['bounds'])
+                    if layer is not None:
+                        element.update(covered=False, layer=layer)
+                if not screen.same(Screen(d)):
+                    result['moved'] = True
+                    walk.found = []
+                elements = sorted((element for element, _ in walk.found), key=lambda e: -e['layer'])
+                result.update(elements=elements, visited=walk.visited, kept=len(elements),
+                              errors=walk.errors, truncated=walk.truncated)
     except Expired:
         result['truncated'] = True
     signal.alarm(0)
-    if walk is not None:
-        walk.found.sort(key=lambda e: -e['layer'])
-        result.update(elements=walk.found, visited=walk.visited, kept=len(walk.found),
-                      errors=walk.errors, truncated=result['truncated'] or walk.truncated)
     result['walk_ms'] = round((time.monotonic() - start) * 1000)
     emit(result)
 

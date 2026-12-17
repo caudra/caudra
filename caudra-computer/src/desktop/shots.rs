@@ -14,6 +14,7 @@ use image::{ImageFormat, RgbImage};
 use thiserror::Error;
 
 use super::input::{self, Input, Point};
+use super::patch::Animated;
 use super::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
 /// The longest edge of a screenshot unless the call asks for another.
@@ -123,10 +124,13 @@ pub struct Newest {
     pub height: u32,
 }
 
-/// A pointer call that changed nothing on the screen, which the same call again would not either.
+/// A pointer call that changed nothing on the screen, which the same call again would not either:
+/// the screen after it, and what animates on its own there.
+#[derive(Clone)]
 pub struct Unfelt {
     pub inputs: Vec<Input>,
     pub after: Frame,
+    pub animated: Animated,
 }
 
 /// A screenshot the agent points into, still matching the screen shown, and the screen it shows.
@@ -302,13 +306,17 @@ impl Shots {
         };
     }
 
-    /// The screen after `session`'s last pointer call in `computer` that changed nothing, when
-    /// `inputs` repeats it.
-    pub fn repeated(&self, computer: ComputerId, session: &str, inputs: &[Input]) -> Option<Frame> {
+    /// `session`'s last pointer call in `computer` that changed nothing, when `inputs` repeats it.
+    pub fn repeated(
+        &self,
+        computer: ComputerId,
+        session: &str,
+        inputs: &[Input],
+    ) -> Option<Unfelt> {
         self.unfelt
             .get(&(computer, session.to_owned()))
             .filter(|unfelt| input::repeats(&unfelt.inputs, inputs))
-            .map(|unfelt| unfelt.after.clone())
+            .cloned()
     }
 
     pub fn forget(&mut self, computer: ComputerId) {
@@ -433,6 +441,7 @@ mod tests {
         SHOT_LIFETIME, ShotError, Shots, Taken, Unfelt, encode, max_dimension, scaled,
     };
     use crate::desktop::input::moved;
+    use crate::desktop::patch::Animated;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry};
 
     const DESKTOP_WIDTH: u16 = 2560;
@@ -623,6 +632,7 @@ mod tests {
             Some(Unfelt {
                 inputs: inputs.clone(),
                 after,
+                animated: Animated::default(),
             }),
         );
 

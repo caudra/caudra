@@ -21,7 +21,8 @@ use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
 use serde_json::{Value, json};
-use tokio::time;
+use tokio::pin;
+use tokio::time::{self, Instant};
 
 use super::agent::{Running, started_run};
 use super::observe;
@@ -546,9 +547,10 @@ fn clipboard_text(read: &[u8]) -> ClipboardReply {
     ClipboardReply { text, truncated }
 }
 
-/// Runs `spec` for at most `timeout`, keeping at most one byte more of its output than `limit`,
-/// and killing it once it wrote that much or the user's input stopped waiting for `write`.
-/// `None` when it ran past `timeout`.
+/// Starts and runs `spec` within `timeout` of this call, keeping at most one byte more of its
+/// output than `limit`, and killing it once it wrote that much or the user's input stopped waiting
+/// for `write`. `None` when it ran past `timeout`, a run that started too late included, which the
+/// start then ends.
 pub(super) async fn bounded_run(
     computers: Arc<Computers>,
     name: &str,
@@ -558,17 +560,30 @@ pub(super) async fn bounded_run(
     limit: usize,
     timeout: Duration,
 ) -> Result<Option<(Vec<u8>, Option<i32>)>, ComputerRefusal> {
-    let started = started_run(computers, name.to_owned(), spec, expected).await?;
-    let mut run = Running(Some(started));
-    let mut stdout = Vec::new();
-    let mut code = None;
+    let deadline = Instant::now() + timeout;
     let cut = async {
         match write {
             Some(write) => write.cut().await,
             None => pending().await,
         }
     };
-    let reading = time::timeout(timeout, async {
+    pin!(cut);
+    let starting = time::timeout_at(
+        deadline,
+        started_run(computers, name.to_owned(), spec, expected),
+    );
+    let started = tokio::select! {
+        biased;
+        () = &mut cut => return Err(DesktopError::TookControl.into()),
+        started = starting => match started {
+            Ok(started) => started?,
+            Err(_) => return Ok(None),
+        },
+    };
+    let mut run = Running(Some(started));
+    let mut stdout = Vec::new();
+    let mut code = None;
+    let reading = time::timeout_at(deadline, async {
         while stdout.len() <= limit
             && let Some(event) = run.next().await.map_err(RegistryError::Backend)?
         {

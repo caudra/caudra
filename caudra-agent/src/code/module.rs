@@ -573,6 +573,7 @@ mod tests {
         "computer.key",
         "computer.clipboard",
         "computer.handoff",
+        "computer.act",
         "integrations.request",
         "apps.checkout",
         "apps.publish",

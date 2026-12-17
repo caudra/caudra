@@ -47,6 +47,7 @@ use self::wire::{
     ActReply, AgentCall, AgentReply, AgentRequest, ControlReply, DEFAULT_EXEC_TIMEOUT_SECS,
     DescribeReply, ExecReply, HoldState, InputReply, MAX_EXEC_TIMEOUT_SECS, MIN_EXEC_TIMEOUT_SECS,
     MarksReply, ObserveReply, PROTOCOL_VERSION, PointerButton, PreviewReply, ScreenshotReply,
+    WaitForReply,
 };
 use super::typst::{canonical, filesystem_intent};
 use crate::code::app_tabs::{self, Opening};
@@ -1387,6 +1388,9 @@ impl ToolInvocation for ComputerCall {
                 Request::Agent(request @ AgentRequest::Act { .. }) => {
                     act(ctx, request, approved, control.into_inner()).await
                 }
+                Request::Agent(request @ AgentRequest::WaitFor { .. }) => {
+                    waited(ctx, request, approved).await
+                }
                 Request::Agent(request) if inputs(&request) => {
                     acted(ctx, request, approved, control.into_inner()).await
                 }
@@ -1734,6 +1738,7 @@ async fn observe(
         elements,
         truncated,
         screenshot_only,
+        reason,
         screenshot,
         marks,
         marks_error,
@@ -1749,6 +1754,9 @@ async fn observe(
     answer.insert(ELEMENTS_FIELD.to_owned(), json!(elements));
     answer.insert(TRUNCATED_FIELD.to_owned(), truncated.into());
     answer.insert(SCREENSHOT_ONLY_FIELD.to_owned(), screenshot_only.into());
+    if let Some(reason) = reason {
+        answer.insert(REASON_FIELD.to_owned(), reason.into());
+    }
     let note = match screenshot_only {
         true => SCREENSHOT_ONLY_NOTE,
         false => UNTRUSTED_NOTE,
@@ -1767,6 +1775,24 @@ async fn observe(
         Some(Err(error)) => answer.insert(MARKS_ERROR_FIELD.to_owned(), error.into()),
         None => None,
     };
+    Ok(Value::Object(answer))
+}
+
+/// Waits for an element to show, marking the label and title it found as text from the computer.
+async fn waited(
+    ctx: &ToolContext,
+    request: AgentRequest,
+    approved: Option<&String>,
+) -> Result<Value, String> {
+    let reply: WaitForReply = read_reply(ask(ctx, request, approved).await?)?;
+    let found = reply.found.is_some();
+    let Value::Object(mut answer) = json!(reply) else {
+        return Err(UNREADABLE_ANSWER.to_owned());
+    };
+    if found {
+        answer.insert(UNTRUSTED_FIELD.to_owned(), true.into());
+        answer.insert(NOTE_FIELD.to_owned(), UNTRUSTED_NOTE.into());
+    }
     Ok(Value::Object(answer))
 }
 
@@ -2401,7 +2427,8 @@ mod tests {
     use super::transfer::{MOVED, NOT_A_FILE, TOO_LARGE};
     use super::wire::{
         ActReply, ActResult, AgentReply, AgentRequest, ControlReply, ElementReply, ExecReply,
-        InputReply, MAX_FILE_BYTES, MarksReply, ObserveReply, PreviewReply, ScreenshotReply,
+        FoundReply, InputReply, MAX_FILE_BYTES, MarksReply, ObserveReply, PreviewReply,
+        ScreenshotReply, WaitForReply,
     };
     use super::{
         ANOTHER_SESSIONS, ComputerTool, DOWNLOAD_ACTION, EXEC_ACTION, GUEST_WORKDIR,
@@ -2524,6 +2551,8 @@ mod tests {
     const WINDOW_TITLE: &str = "notes.txt - Mousepad";
     const BUTTON_CENTER: [u32; 2] = [640, 400];
     const STALE_REASON: &str = "the element moved since the observation";
+    const HELPER_FAILED_REASON: &str = "the accessibility helper failed: it exited with code 1";
+    const WAITED_MS: u64 = 250;
     const OBSERVATION: &str = "obs-0123456789abcdef0123456789abcdef";
 
     /// What `cargo build` writes to stderr for a clean build of a project with many dependencies.
@@ -5132,6 +5161,7 @@ mod tests {
             }],
             truncated: false,
             screenshot_only: false,
+            reason: None,
             screenshot: shot_reply(Some(PNG_BYTES), shot),
             marks,
             marks_error: None,
@@ -5207,7 +5237,60 @@ mod tests {
         assert_eq!(answer["note"], SCREENSHOT_ONLY_NOTE);
         assert_eq!(answer["untrusted"], true);
         assert!(answer.get("marks").is_none());
+        assert!(answer.get("reason").is_none());
         fs::remove_file(answer["screenshot"]["path"].as_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_observation_whose_elements_could_not_be_read_says_why() {
+        let shot = fresh_shot();
+        let reply = ObserveReply {
+            elements: Vec::new(),
+            screenshot_only: true,
+            reason: Some(HELPER_FAILED_REASON.to_owned()),
+            ..observed(fresh_observation(), &shot, None)
+        };
+
+        let answer = answered(observe_of(false), json!(reply)).unwrap();
+
+        assert_eq!(answer["reason"], HELPER_FAILED_REASON);
+        assert_eq!(answer["note"], SCREENSHOT_ONLY_NOTE);
+        fs::remove_file(answer["screenshot"]["path"].as_str().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_found_element_is_marked_as_text_from_the_computer() {
+        let reply = WaitForReply {
+            found: Some(FoundReply {
+                role: BUTTON_ROLE.to_owned(),
+                label: SAVE_LABEL.to_owned(),
+                window: Some(WINDOW_TITLE.to_owned()),
+            }),
+            reason: None,
+            waited_ms: WAITED_MS,
+        };
+
+        let answer = answered(wait_for_of(), json!(reply)).unwrap();
+
+        assert_eq!(answer["found"]["label"], SAVE_LABEL);
+        assert_eq!(answer["untrusted"], true);
+        assert_eq!(answer["note"], UNTRUSTED_NOTE);
+    }
+
+    #[test]
+    fn a_wait_that_found_nothing_carries_no_text_from_the_computer() {
+        let reply = WaitForReply {
+            found: None,
+            reason: Some(STALE_REASON.to_owned()),
+            waited_ms: WAITED_MS,
+        };
+
+        let answer = answered(wait_for_of(), json!(reply)).unwrap();
+
+        assert_eq!(
+            answer,
+            json!({"reason": STALE_REASON, "waited_ms": WAITED_MS})
+        );
     }
 
     #[test_case("../escape" ; "a_path")]

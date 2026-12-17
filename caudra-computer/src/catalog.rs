@@ -11,6 +11,9 @@ use thiserror::Error;
 const BUILTIN_CATALOG: &str = include_str!("../../computer-images/catalog.json");
 const CATALOG_VERSION: u32 = 1;
 pub const VNC_LABEL: &str = "ai.caudra.computer.vnc";
+/// The path of the image's accessibility helper. It runs inside the guest as the image's user,
+/// so an image can ship any program there, and its output is guest data Caudra bounds and never
+/// trusts.
 pub const A11Y_LABEL: &str = "ai.caudra.computer.a11y";
 pub const USER_LABEL: &str = "ai.caudra.computer.user";
 pub const TITLE_LABEL: &str = "ai.caudra.computer.title";

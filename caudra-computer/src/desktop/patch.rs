@@ -51,6 +51,11 @@ impl Animated {
         }
     }
 
+    /// Adds the pixels `other` holds.
+    pub fn merge(&mut self, other: &Animated) {
+        self.0.extend(&other.0);
+    }
+
     /// Whether more than a quarter of any of `regions` of a screen `width` pixels wide animates.
     pub fn exceeds(&self, width: u16, regions: &[Rect]) -> bool {
         regions.iter().any(|region| {
@@ -113,7 +118,7 @@ fn size(frame: &Frame) -> (u16, u16) {
     (frame.geometry.width, frame.geometry.height)
 }
 
-fn whole(frame: &Frame) -> Rect {
+pub(crate) fn whole(frame: &Frame) -> Rect {
     Rect {
         x: 0,
         y: 0,

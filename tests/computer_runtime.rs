@@ -26,7 +26,7 @@ use caudra_computer::desktop::input::{self, Button, Point};
 use caudra_computer::desktop::screen::Frame;
 use caudra_computer::desktop::shots::{Aim, ShotError};
 use caudra_computer::desktop::{
-    Act, Desktop, DesktopError, DesktopTarget, Desktops, Screenshot, keys, rfb,
+    Act, DesktopError, DesktopTarget, Desktops, Effect, Screenshot, keys, rfb,
 };
 use caudra_computer::microsandbox::MicrosandboxBackend;
 use caudra_computer::registry::{Computers, CreateRequest, DesktopState, Opened, USER_CREATOR};
@@ -107,13 +107,32 @@ const SESSION: &str = "kvm-session";
 const BLINK_WAIT: Duration = Duration::from_secs(5);
 /// The longest edge of a change between two frames that the test takes for the cursor.
 const MAX_CURSOR_EDGE: u32 = 48;
-/// How far right of the blinking cursor the test clicks, in desktop pixels.
+/// How far right of the blinking cursor the test clicks first, in desktop pixels.
 const BESIDE_CURSOR: u32 = 16;
+/// How far right of the click before each click beside the cursor lands, in desktop pixels: past
+/// the reach of a repeat even through a screenshot at half size, and still inside the patch
+/// around the cursor.
+const CLICK_STEP: u32 = 12;
 /// Clicks beside the blinking cursor, each through the screenshot the last one returned.
-const CLICKS_BESIDE_CURSOR: usize = 3;
+const CLICKS_BESIDE_CURSOR: u32 = 3;
+/// Clicks beside the still cursor the test may take until one changes nothing on the whole
+/// screen, which the panel's clock can change at any moment.
+const REPEAT_ATTEMPTS: u32 = 3;
+const STEADY_CURSOR: &str =
+    "xfconf-query -c xfce4-terminal -p /misc-cursor-blinks -n -t bool -s false";
+/// Longer than the cursor's blink, so a cursor that looks the same across it has stopped.
+const STILL_WATCH: Duration = Duration::from_millis(1500);
 const OPEN_EDITOR: &str = "setsid -f mousepad >/dev/null 2>&1";
 const EDITOR_WINDOW: &str = "xdotool search --sync --onlyvisible --class mousepad";
 const EDITOR_TITLE_END: &str = "Mousepad";
+/// Opens a second editor window, waits until it is the active one, and prints its title.
+const OPEN_SECOND_EDITOR: &str = "before=$(xdotool getactivewindow); \
+    setsid -f mousepad --opening-mode=window >/dev/null 2>&1; \
+    while [ \"$(xdotool getactivewindow)\" = \"$before\" ]; do sleep 0.2; done; \
+    xdotool getactivewindow getwindowname";
+const TEXT_ROLE: &str = "text";
+const EDITOR_TYPED: &str = "typed-through-act";
+const SELECT_ALL_AND_COPY_TEXT: &str = "ctrl+a ctrl+c";
 const MENU_ROLE: &str = "menu";
 const MENU_ITEM_ROLE: &str = "menu item";
 const FILE_MENU: &str = "File";
@@ -283,7 +302,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     })
     .await?;
     ensure!(changed, "the terminal looks the same after typing");
-    click_beside_cursor(&desktops, &target, session, window).await?;
+    click_beside_cursor(computers, name, &desktops, &target, window).await?;
     desktops
         .send(
             &target,
@@ -377,9 +396,10 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     Ok(())
 }
 
-/// Observes the terminal's text, then opens the editor, clicks its File menu and its Open item
-/// as observed elements, and waits for the file chooser. An act on the menu from before the
-/// dialog opened must then send nothing.
+/// Observes the terminal's text, then opens the editor, types into it as an observed element,
+/// clicks its File menu and its Open item as observed elements, and waits for the file chooser.
+/// An act on the menu from before the dialog opened must then send nothing. Last, checks that a
+/// second editor window lists only its own elements.
 async fn act_on_the_editor(
     computers: &Arc<Computers>,
     desktops: &Desktops,
@@ -401,22 +421,44 @@ async fn act_on_the_editor(
     ensure!(opened.code == 0, "{opened:?}");
     let shown = desktop_command(computers, name, target, EDITOR_WINDOW).await?;
     ensure!(shown.code == 0, "{shown:?}");
-    let started = Instant::now();
-    let editor = loop {
-        let observed: ObserveReply = element_call(computers, desktops, observe(name)).await?;
-        let active = observed
-            .window
-            .as_deref()
-            .is_some_and(|title| title.ends_with(EDITOR_TITLE_END));
-        if active && element_of(&observed, MENU_ROLE, Some(FILE_MENU)).is_some() {
-            break observed;
-        }
-        ensure!(
-            started.elapsed() < BOOT_WAIT,
-            "the editor never showed its File menu: {observed:?}"
-        );
-        tokio::time::sleep(RETRY).await;
-    };
+    let editor = observe_until(computers, desktops, name, |observed| {
+        is_editor(observed) && element_of(observed, MENU_ROLE, Some(FILE_MENU)).is_some()
+    })
+    .await?;
+    let typing = Instant::now();
+    let typed: ActReply = element_call(
+        computers,
+        desktops,
+        type_into(name, &editor, TEXT_ROLE, EDITOR_TYPED)?,
+    )
+    .await?;
+    ensure!(typed.result == ActResult::Changed, "{typed:?}");
+    eprintln!(
+        "typed into the editor with act, focus checked, in {:?}",
+        typing.elapsed()
+    );
+    desktops
+        .send(
+            target,
+            SESSION,
+            Act::untargeted(keys::combos(SELECT_ALL_AND_COPY_TEXT)?),
+            None,
+            None,
+        )
+        .await?;
+    let copied = until(|| async move {
+        let read = desktop_clipboard(Arc::clone(computers), name)
+            .await
+            .map_err(|error| eyre!(error))?;
+        Ok(read.text.contains(EDITOR_TYPED))
+    })
+    .await?;
+    ensure!(copied, "the editor never held {EDITOR_TYPED}");
+    let editor = observe_until(computers, desktops, name, |observed| {
+        is_editor(observed) && element_of(observed, MENU_ROLE, Some(FILE_MENU)).is_some()
+    })
+    .await?;
+
     let acting = Instant::now();
     let menu: ActReply = element_call(
         computers,
@@ -427,7 +469,10 @@ async fn act_on_the_editor(
     ensure!(menu.result == ActResult::Changed, "{menu:?}");
     eprintln!("opened the File menu with act in {:?}", acting.elapsed());
 
-    let menu_open: ObserveReply = element_call(computers, desktops, observe(name)).await?;
+    let menu_open = observe_until(computers, desktops, name, |observed| {
+        element_of(observed, MENU_ITEM_ROLE, Some(OPEN_ITEM)).is_some()
+    })
+    .await?;
     let open: ActReply = element_call(
         computers,
         desktops,
@@ -476,6 +521,20 @@ async fn act_on_the_editor(
             None,
         )
         .await?;
+
+    let second = desktop_command(computers, name, target, OPEN_SECOND_EDITOR).await?;
+    ensure!(second.code == 0, "{second:?}");
+    let second = String::from_utf8_lossy(&second.stdout).trim().to_owned();
+    let observed = observe_until(computers, desktops, name, |observed| {
+        observed.window.as_deref() == Some(second.as_str())
+            && element_of(observed, MENU_ROLE, Some(FILE_MENU)).is_some()
+    })
+    .await?;
+    ensure!(
+        element_count(&observed, TEXT_ROLE) == 1
+            && element_count(&observed, MENU_ROLE) == element_count(&editor, MENU_ROLE),
+        "the second editor window lists the first one's elements too: {observed:?}"
+    );
     Ok(())
 }
 
@@ -511,6 +570,63 @@ fn element_of<'a>(
         .find(|element| element.role == role && label.is_none_or(|label| element.label == label))
 }
 
+/// Observes the desktop of computer `name` until `wanted` holds for what it shows.
+async fn observe_until(
+    computers: &Arc<Computers>,
+    desktops: &Desktops,
+    name: &str,
+    wanted: impl Fn(&ObserveReply) -> bool,
+) -> Result<ObserveReply> {
+    let started = Instant::now();
+    loop {
+        let observing = Instant::now();
+        let observed: ObserveReply = element_call(computers, desktops, observe(name)).await?;
+        if wanted(&observed) {
+            eprintln!(
+                "observed {} elements of {:?} in {:?}",
+                observed.elements.len(),
+                observed.window,
+                observing.elapsed()
+            );
+            return Ok(observed);
+        }
+        ensure!(
+            started.elapsed() < BOOT_WAIT,
+            "the desktop never showed what the test waits for: {observed:?}"
+        );
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+fn is_editor(observed: &ObserveReply) -> bool {
+    observed
+        .window
+        .as_deref()
+        .is_some_and(|title| title.ends_with(EDITOR_TITLE_END))
+}
+
+fn element_count(observed: &ObserveReply, role: &str) -> usize {
+    observed
+        .elements
+        .iter()
+        .filter(|element| element.role == role)
+        .count()
+}
+
+/// Typing `text` into the element of `observed` with `role`.
+fn type_into(name: &str, observed: &ObserveReply, role: &str, text: &str) -> Result<AgentRequest> {
+    let element =
+        element_of(observed, role, None).ok_or_else(|| eyre!("no {role} in {observed:?}"))?;
+    Ok(AgentRequest::Act {
+        name: name.to_owned(),
+        observation: observed.observation.clone(),
+        element: element.id.clone(),
+        op: ElementOp::Type,
+        text: Some(text.to_owned()),
+        screenshot: false,
+    })
+}
+
 /// A click on the element of `observed` with `role` and `label`.
 fn click_on(name: &str, observed: &ObserveReply, role: &str, label: &str) -> Result<AgentRequest> {
     let element = element_of(observed, role, Some(label))
@@ -525,15 +641,20 @@ fn click_on(name: &str, observed: &ObserveReply, role: &str, label: &str) -> Res
     })
 }
 
-/// Finds the terminal's blinking cursor in `window`, then clicks just right of it a few times, each
-/// through the screenshot the click before returned, so the cursor blinks between a screenshot and
-/// the click that aims through it.
+/// Finds the terminal's blinking cursor in `window`, then clicks right of it a few times, each a
+/// step further right through the screenshot the click before returned, so the cursor blinks
+/// between a screenshot and the click that aims through it. Then stops the cursor blinking, and
+/// once a click beside it changed nothing, a click on the same spot must be refused as a repeat.
+/// Whether the blinking cursor changed the screen around a click depends on its phase as the
+/// click's screenshot and the click land, so the repeat waits for a still cursor.
 async fn click_beside_cursor(
+    computers: &Computers,
+    name: &str,
     desktops: &Desktops,
     target: &DesktopTarget,
-    session: &Arc<dyn Desktop>,
     window: &Window,
 ) -> Result<()> {
+    let session = &desktops.session(target);
     let watching = Instant::now();
     let mut before = session.frame().await?;
     let cursor = loop {
@@ -551,46 +672,106 @@ async fn click_beside_cursor(
         }
         before = after;
     };
-    let (x, y) = (
-        cursor.x + cursor.width + BESIDE_CURSOR,
-        cursor.y + cursor.height / 2,
+    let desktop = (
+        u32::from(before.geometry.width),
+        u32::from(before.geometry.height),
     );
-    let desktop_width = u32::from(before.geometry.width);
-    let desktop_height = u32::from(before.geometry.height);
+    let y = cursor.y + cursor.height / 2;
+    let beside = |step: u32| {
+        (
+            cursor.x + cursor.width + BESIDE_CURSOR + step * CLICK_STEP,
+            y,
+        )
+    };
     let clicking = Instant::now();
     let mut shot = desktops.screenshot(target, SESSION, None, true).await?;
-    for _ in 0..CLICKS_BESIDE_CURSOR {
-        let aim = desktops.aim(target, SESSION, &shot.id)?;
-        let point = aim.point(
-            x * shot.width / desktop_width,
-            y * shot.height / desktop_height,
-        )?;
-        let ticket = Some(aim.control());
-        let effect = desktops
-            .send(
-                target,
-                SESSION,
-                aimed_click(aim, point, Button::Left),
-                ticket,
-                Some(SMALL_DIMENSION),
-            )
-            .await?;
-        shot = effect.screenshot.ok_or_else(|| {
-            eyre!(
-                "a click that asked for a screenshot got none: {:?}",
-                effect.screenshot_error
-            )
-        })?;
-        ensure!(
-            is_png(&shot) || shot.unchanged_since.is_some(),
-            "the screenshot after a click is neither a PNG nor unchanged"
-        );
+    for step in 0..CLICKS_BESIDE_CURSOR {
+        shot = clicked_beside(desktops, target, &shot, beside(step), desktop)
+            .await?
+            .1;
     }
     eprintln!(
         "clicked beside the blinking cursor at {cursor:?} {CLICKS_BESIDE_CURSOR} times in {:?}",
         clicking.elapsed()
     );
-    Ok(())
+
+    let steady = desktop_command(computers, name, target, STEADY_CURSOR).await?;
+    ensure!(steady.code == 0, "{steady:?}");
+    let cursor = &cursor;
+    let still = until(|| async move {
+        let first = session.frame().await?;
+        tokio::time::sleep(STILL_WATCH).await;
+        Ok(!cursor.differs(&first, &session.frame().await?))
+    })
+    .await?;
+    ensure!(still, "the terminal's cursor never stopped blinking");
+    let mut changes = Vec::new();
+    for step in CLICKS_BESIDE_CURSOR..CLICKS_BESIDE_CURSOR + REPEAT_ATTEMPTS {
+        let shot = desktops.screenshot(target, SESSION, None, true).await?;
+        let (changed, after) =
+            clicked_beside(desktops, target, &shot, beside(step), desktop).await?;
+        changes.push(changed);
+        if changed != Some(false) {
+            continue;
+        }
+        let repeating = Instant::now();
+        let again = click_through(desktops, target, &after, beside(step), desktop).await;
+        ensure!(
+            matches!(again, Err(DesktopError::Repeated)),
+            "a repeat of a click that changed nothing beside the cursor was not refused: {again:?}"
+        );
+        eprintln!("refused the repeated click in {:?}", repeating.elapsed());
+        return Ok(());
+    }
+    Err(eyre!(
+        "every click beside the still cursor changed the screen, so none could be repeated: \
+         {changes:?}"
+    ))
+}
+
+/// Clicks through `shot` at desktop point `at` of a `desktop` sized screen, answering whether
+/// the screen changed and the screenshot the click returned.
+async fn clicked_beside(
+    desktops: &Desktops,
+    target: &DesktopTarget,
+    shot: &Screenshot,
+    at: (u32, u32),
+    desktop: (u32, u32),
+) -> Result<(Option<bool>, Screenshot)> {
+    let effect = click_through(desktops, target, shot, at, desktop).await?;
+    let after = effect.screenshot.ok_or_else(|| {
+        eyre!(
+            "a click that asked for a screenshot got none: {:?}",
+            effect.screenshot_error
+        )
+    })?;
+    ensure!(
+        is_png(&after) || after.unchanged_since.is_some(),
+        "the screenshot after a click is neither a PNG nor unchanged"
+    );
+    Ok((effect.changed, after))
+}
+
+/// A left click through `shot` at desktop point `(x, y)` of a `width` by `height` screen.
+async fn click_through(
+    desktops: &Desktops,
+    target: &DesktopTarget,
+    shot: &Screenshot,
+    (x, y): (u32, u32),
+    (width, height): (u32, u32),
+) -> Result<Effect, DesktopError> {
+    let aim = desktops.aim(target, SESSION, &shot.id)?;
+    let point = aim.point(x * shot.width / width, y * shot.height / height)?;
+    let ticket = Some(aim.control());
+    desktops
+        .send(
+            target,
+            SESSION,
+            aimed_click(aim, point, Button::Left),
+            ticket,
+            Some(SMALL_DIMENSION),
+        )
+        .await
 }
 
 fn is_png(shot: &Screenshot) -> bool {

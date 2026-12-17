@@ -576,6 +576,9 @@ pub struct ObserveReply {
     pub elements: Vec<ElementReply>,
     pub truncated: bool,
     pub screenshot_only: bool,
+    /// Why only the screenshot shows the desktop, when the elements could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub screenshot: ScreenshotReply,
     /// The screenshot with each element's number drawn on it, when the call asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]

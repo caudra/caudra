@@ -17,12 +17,16 @@ use caudra_agent::tools::native::computer::wire::{
 use caudra_browser::marks;
 use caudra_computer::backend::Command;
 use caudra_computer::desktop::a11y::{
-    self, A11yError, Guard, HELPER_TIMEOUT, MAX_HELPER_BYTES, MAX_LABEL_CHARS, Observation, Tree,
+    self, A11yError, DISABLED, EDITABLE, Element, Guard, HELPER_TIMEOUT, MAX_HELPER_BYTES,
+    MAX_LABEL_CHARS, TERMINAL_ROLE, Tree, Window,
 };
 use caudra_computer::desktop::control::AgentCursor;
 use caudra_computer::desktop::input::{self, Button, Input};
+use caudra_computer::desktop::screen::Geometry;
 use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
-use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Observed, keys};
+use caudra_computer::desktop::{
+    Act, DesktopError, DesktopTarget, Desktops, Effect, Observed, SendFailure, Serial, keys,
+};
 use caudra_computer::registry::Computers;
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -42,13 +46,36 @@ const FIRST_POLL: Duration = Duration::from_millis(250);
 const LONGEST_POLL: Duration = Duration::from_secs(2);
 const POLL_GROWTH_NUMERATOR: u32 = 3;
 const POLL_GROWTH_DENOMINATOR: u32 = 2;
+/// The shell that starts the helper with nothing of the guest's environment but what reaching
+/// the desktop and its accessibility bus needs.
+const SHELL: &str = "/bin/sh";
+const SHELL_SCRIPT_FLAG: &str = "-c";
+/// Runs the program named by `$0` in that environment. The program goes as an argument, so no
+/// part of it is read as the script.
+const HELPER_SCRIPT: &str = r#"exec /usr/bin/env -i PATH=/usr/bin:/bin HOME="$HOME" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$0""#;
+const HELPER_TIMED_OUT: &str = "it did not finish in time";
+const HELPER_EXITED: &str = "it exited with code";
+const HELPER_NO_CODE: &str = "it ended without an exit code";
+const NO_IMAGE_TO_MARK: &str = "the screenshot came without an image to draw on";
 pub(super) const TYPE_NEEDS_TEXT: &str = "act with op type needs text to type";
 pub(super) const TEXT_NEEDS_TYPE: &str = "act takes text only with op type";
+pub(super) const ELEMENT_DISABLED: &str =
+    "the element is disabled, so it takes no input. Observe again once it is enabled.";
+pub(super) const NOT_EDITABLE: &str =
+    "act with op type needs an editable element or a terminal. Click this element instead.";
 pub(super) const EFFECT_UNKNOWN: &str =
     "the input was sent, but the screen could not be read afterwards to tell what it changed";
+pub(super) const TOOK_CONTROL_MID_INPUT: &str = "the user took control of the desktop while the input went out, so some of it may have reached the desktop. Take a new screenshot.";
+pub(super) const MAYBE_SENT: &str = "Some of the input may have reached the desktop.";
+pub(super) const FOCUS_MISSED: &str =
+    "the element was clicked, but the keyboard focus did not reach it, so nothing was typed";
+pub(super) const TYPING_STOPPED: &str = "the element was clicked, but typing stopped:";
 pub(super) const WAIT_TIMED_OUT: &str = "no single matching element showed before the timeout";
 pub(super) const WAIT_WINDOW_CHANGED: &str =
-    "another application's window became active before a matching element showed";
+    "another window became active before a matching element showed";
+pub(super) const WAIT_TOOK_CONTROL: &str =
+    "the user took control of the desktop, so the wait stopped";
+pub(super) const WAIT_CUT: &str = "the window's elements were still cut short when the wait ran out, so one match could not be told from several. Observe a narrower window or use a screenshot.";
 
 /// Answers `observe`, `act` and `wait_for` of agent `session`, whose input the user taking the
 /// desktop since `control` refuses.
@@ -109,13 +136,15 @@ async fn answered(
             marks,
             ..
         } => {
-            let tree = match helper.tree().await {
-                Err(ComputerRefusal::Desktop(DesktopError::A11y(A11yError::NoHelper))) => Tree {
-                    window: None,
-                    elements: Vec::new(),
-                    truncated: false,
-                },
-                tree => tree?,
+            let (tree, reason) = match helper.tree().await {
+                Ok(tree) => {
+                    let reason = tree.moved.then(|| a11y::Stale::Moving.to_string());
+                    (tree, reason)
+                }
+                Err(ComputerRefusal::Desktop(DesktopError::A11y(error))) => {
+                    (Tree::default(), Some(error.to_string()))
+                }
+                Err(refusal) => return Err(refusal),
             };
             let observed = desktops
                 .observe(&target, session, max_dimension, marks, &tree)
@@ -124,7 +153,7 @@ async fn answered(
                 true => Some(marked(desktops, &observed).await),
                 false => None,
             };
-            Ok(json!(observed_reply(observed, &tree, marked)))
+            Ok(json!(observed_reply(observed, &tree, reason, marked)))
         }
         AgentRequest::Act {
             observation,
@@ -151,8 +180,17 @@ async fn answered(
             timeout_sec,
             ..
         } => {
-            let read = || helper.tree();
-            Ok(json!(wait_for(read, &role, &label, timeout_sec).await?))
+            let geometry = desktops.geometry(&target).await?;
+            let controls = desktops.controls();
+            let generation = controls.generation(target.computer);
+            let wait = Wait {
+                role: &role,
+                label: &label,
+                timeout_sec,
+                geometry,
+            };
+            let taken = || controls.generation(target.computer) != generation;
+            Ok(json!(wait_for(|| helper.tree(), taken, wait).await?))
         }
         other => Err(not_an_element_call(&other)),
     }
@@ -185,7 +223,7 @@ pub(super) async fn preview(
     let desktops = service.desktops();
     let observation = desktops.observation(&target, session, observation)?;
     let guard = observation.guard(element)?;
-    inputs(*op, text.as_deref(), guard)?;
+    planned(*op, text.as_deref(), guard)?;
     let aim = desktops.aim(&target, session, &observation.screenshot)?;
     let png = desktops.preview(&aim, vec![guard.center]).await?;
     let keys = match text {
@@ -208,10 +246,11 @@ struct Helper<'a> {
 
 impl Helper<'_> {
     /// The active window's elements as the helper reads them now, within
-    /// [`HELPER_TIMEOUT`] and [`MAX_HELPER_BYTES`] of output.
+    /// [`HELPER_TIMEOUT`] and [`MAX_HELPER_BYTES`] of output. The helper runs isolated from
+    /// the guest's environment, which could otherwise load code into it.
     async fn tree(&self) -> Result<Tree, ComputerRefusal> {
         let program = self.target.a11y.clone().ok_or(A11yError::NoHelper)?;
-        let spec = on_display(self.target, Command::Argv(vec![program]), HELPER_TIMEOUT);
+        let spec = on_display(self.target, helper_command(program), HELPER_TIMEOUT);
         let computers = Arc::clone(&self.computers);
         let ran = bounded_run(
             computers,
@@ -223,26 +262,30 @@ impl Helper<'_> {
             HELPER_TIMEOUT,
         )
         .await?;
-        let (stdout, code) = ran.ok_or_else(|| {
-            A11yError::Helper(format!(
-                "it did not finish in {} seconds",
-                HELPER_TIMEOUT.as_secs()
-            ))
-        })?;
+        let (stdout, code) = ran.ok_or_else(|| A11yError::Helper(HELPER_TIMED_OUT.to_owned()))?;
         let tree = match code {
             Some(0) => a11y::parse(&stdout),
-            Some(code) => Err(A11yError::Helper(format!("it exited with {code}"))),
-            None => Err(A11yError::Helper(
-                "it ended without an exit code".to_owned(),
-            )),
+            Some(code) => Err(A11yError::Helper(format!("{HELPER_EXITED} {code}"))),
+            None => Err(A11yError::Helper(HELPER_NO_CODE.to_owned())),
         };
         Ok(tree?)
     }
 }
 
+/// The command that runs helper `program` with a controlled environment.
+pub(super) fn helper_command(program: String) -> Command {
+    Command::Argv(vec![
+        SHELL.to_owned(),
+        SHELL_SCRIPT_FLAG.to_owned(),
+        HELPER_SCRIPT.to_owned(),
+        program,
+    ])
+}
+
 fn observed_reply(
     observed: Observed,
     tree: &Tree,
+    reason: Option<String>,
     marked: Option<Result<MarksReply, String>>,
 ) -> ObserveReply {
     let (marks, marks_error) = match marked {
@@ -268,6 +311,7 @@ fn observed_reply(
         screenshot_only: elements.is_empty(),
         elements,
         truncated: tree.truncated,
+        reason,
         screenshot: screenshot_reply(observed.screenshot),
         marks,
         marks_error,
@@ -281,7 +325,7 @@ async fn marked(desktops: &Desktops, observed: &Observed) -> Result<MarksReply, 
         .screenshot
         .png
         .clone()
-        .ok_or_else(|| "the screenshot came without an image to draw on".to_owned())?;
+        .ok_or_else(|| NO_IMAGE_TO_MARK.to_owned())?;
     let width = i64::from(observed.screenshot.width);
     let boxes: Vec<(String, [i64; 4])> = observed
         .elements
@@ -310,10 +354,20 @@ struct Asked<'a> {
     text: Option<&'a str>,
 }
 
+/// The input an `act` sends: the click at the element's center, the keys it types once the
+/// element holds the focus, and how the viewer shows the agent's pointer.
+struct Planned {
+    click: Vec<Input>,
+    keys: Option<Vec<Input>>,
+    action: &'static str,
+}
+
 /// Sends `asked` to its element's center once the observation still holds, the element is
 /// found again exactly as observed in the same window, uncovered, and the screen around its
 /// center still looks as the observation's screenshot showed it. Anything else refuses it
 /// before any input, as `stale_before_input`; nothing ever falls back to a click elsewhere.
+/// The desktop's input stays held from reading the element again until the last key, and
+/// `type` types only once the click gave the element the focus.
 async fn act(
     desktops: &Desktops,
     helper: &Helper<'_>,
@@ -322,21 +376,21 @@ async fn act(
     control: Option<u64>,
     screenshot: Option<u32>,
 ) -> Result<ActReply, ComputerRefusal> {
-    let stale = |reason: String| ActReply {
-        result: ActResult::StaleBeforeInput,
-        reason: Some(reason),
-        input: None,
+    let observation = match desktops.observation(helper.target, session, asked.observation) {
+        Ok(observation) => observation,
+        Err(error @ DesktopError::A11y(A11yError::Expired(_) | A11yError::Superseded(_))) => {
+            return Ok(stale(error.to_string()));
+        }
+        Err(error) => return Err(error.into()),
     };
-    let observation: Observation =
-        match desktops.observation(helper.target, session, asked.observation) {
-            Ok(observation) => observation,
-            Err(error @ DesktopError::A11y(A11yError::Expired(_) | A11yError::Superseded(_))) => {
-                return Ok(stale(error.to_string()));
-            }
-            Err(error) => return Err(error.into()),
-        };
     let guard = observation.guard(asked.element)?.clone();
-    let (inputs, action) = inputs(asked.op, asked.text, &guard)?;
+    let Planned {
+        click,
+        keys,
+        action,
+    } = planned(asked.op, asked.text, &guard)?;
+    let ticket = control.or(Some(observation.control));
+    let serial = desktops.serialize(helper.target).await;
     let aim = match desktops.aim(helper.target, session, &observation.screenshot) {
         Ok(aim) => aim,
         Err(error @ DesktopError::Shot(_)) => return Ok(stale(error.to_string())),
@@ -350,97 +404,209 @@ async fn act(
         return Ok(stale(why.to_string()));
     }
     let (x, y) = guard.center;
-    let sent = inputs.len();
+    let clicked = click.len();
     let act = Act {
-        inputs,
+        inputs: click,
         aim: Some(aim),
         targets: vec![guard.center],
         cursor: Some(AgentCursor { x, y, action }),
     };
-    match desktops
-        .send(helper.target, session, act, control, screenshot)
+    let click_screenshot = screenshot.filter(|_| keys.is_none());
+    let sending = Sending {
+        desktops,
+        serial: &serial,
+        target: helper.target,
+        session,
+        ticket,
+    };
+    let effect = match sending.send(act, click_screenshot).await {
+        Ok(effect) => effect,
+        Err(failure) => return first_send_failed(failure),
+    };
+    let Some(keys) = keys else {
+        return Ok(sent(effect, clicked));
+    };
+    let focused = helper
+        .tree()
         .await
-    {
-        Ok(effect) => {
-            let result = match (effect.settled, effect.changed) {
-                (true, Some(true)) => ActResult::Changed,
-                (true, Some(false)) => ActResult::Unchanged,
-                _ => ActResult::SentEffectUnknown,
-            };
-            Ok(ActReply {
-                reason: (result == ActResult::SentEffectUnknown).then(|| EFFECT_UNKNOWN.to_owned()),
-                result,
-                input: Some(InputReply {
-                    sent,
-                    changed: effect.changed,
-                    changed_near: effect.changed_near,
-                    settled: effect.settled,
-                    screenshot: effect.screenshot.map(screenshot_reply),
-                    screenshot_error: effect.screenshot_error,
-                }),
-            })
+        .is_ok_and(|now| a11y::focused(&guard, observation.window, &now));
+    if !focused {
+        return Ok(unknown(FOCUS_MISSED.to_owned(), effect, clicked));
+    }
+    let typed = keys.len();
+    match sending.send(Act::untargeted(keys), screenshot).await {
+        Ok(typing) => Ok(sent(both(effect, typing), clicked + typed)),
+        Err(failure) => {
+            let reason = format!("{TYPING_STOPPED} {}", failure_reason(&failure));
+            Ok(unknown(reason, effect, clicked))
         }
-        Err(
-            error @ (DesktopError::TargetChanged(_)
-            | DesktopError::Animating(_)
-            | DesktopError::ScreenChanged
-            | DesktopError::Unsettled
-            | DesktopError::Shot(_)),
-        ) => Ok(stale(error.to_string())),
-        Err(
-            error @ (DesktopError::TookControl
-            | DesktopError::UserHolds
-            | DesktopError::Repeated
-            | DesktopError::Unreachable(_)
-            | DesktopError::Hold(_)
-            | DesktopError::Key(_)
-            | DesktopError::A11y(_)),
-        ) => Err(error.into()),
-        Err(error) => Ok(ActReply {
-            result: ActResult::SentEffectUnknown,
-            reason: Some(error.to_string()),
-            input: None,
-        }),
     }
 }
 
-/// The input `op` sends at `guard`'s center, and how the viewer shows the agent's pointer.
-fn inputs(
-    op: ElementOp,
-    text: Option<&str>,
-    guard: &Guard,
-) -> Result<(Vec<Input>, &'static str), ComputerRefusal> {
+/// One `act`'s sends while it holds the desktop's input.
+struct Sending<'a> {
+    desktops: &'a Desktops,
+    serial: &'a Serial,
+    target: &'a DesktopTarget,
+    session: &'a str,
+    ticket: Option<u64>,
+}
+
+impl Sending<'_> {
+    async fn send(&self, act: Act, screenshot: Option<u32>) -> Result<Effect, SendFailure> {
+        self.desktops
+            .send_serialized(
+                self.serial,
+                self.target,
+                self.session,
+                act,
+                self.ticket,
+                screenshot,
+            )
+            .await
+    }
+}
+
+fn stale(reason: String) -> ActReply {
+    ActReply {
+        result: ActResult::StaleBeforeInput,
+        reason: Some(reason),
+        input: None,
+    }
+}
+
+/// The answer once the first send of an `act` failed: refused before any input, or stopped once
+/// some may have gone out.
+fn first_send_failed(failure: SendFailure) -> Result<ActReply, ComputerRefusal> {
+    if failure.maybe_sent {
+        return Ok(ActReply {
+            result: ActResult::SentEffectUnknown,
+            reason: Some(failure_reason(&failure)),
+            input: None,
+        });
+    }
+    match failure.error {
+        error @ (DesktopError::TargetChanged(_)
+        | DesktopError::Animating(_)
+        | DesktopError::ScreenChanged
+        | DesktopError::Unsettled
+        | DesktopError::Shot(_)) => Ok(stale(error.to_string())),
+        error => Err(error.into()),
+    }
+}
+
+/// Why a send failed, saying when some of its input may have gone out.
+fn failure_reason(failure: &SendFailure) -> String {
+    match (&failure.error, failure.maybe_sent) {
+        (DesktopError::TookControl, true) => TOOK_CONTROL_MID_INPUT.to_owned(),
+        (error, true) => format!("{error}. {MAYBE_SENT}"),
+        (error, false) => error.to_string(),
+    }
+}
+
+/// The input's report once `sent` inputs went out with `effect`.
+fn input_reply(effect: Effect, sent: usize) -> InputReply {
+    InputReply {
+        sent,
+        changed: effect.changed,
+        changed_near: effect.changed_near,
+        settled: effect.settled,
+        screenshot: effect.screenshot.map(screenshot_reply),
+        screenshot_error: effect.screenshot_error,
+    }
+}
+
+fn sent(effect: Effect, sent: usize) -> ActReply {
+    let result = match (effect.settled, effect.changed) {
+        (true, Some(true)) => ActResult::Changed,
+        (true, Some(false)) => ActResult::Unchanged,
+        _ => ActResult::SentEffectUnknown,
+    };
+    ActReply {
+        reason: (result == ActResult::SentEffectUnknown).then(|| EFFECT_UNKNOWN.to_owned()),
+        result,
+        input: Some(input_reply(effect, sent)),
+    }
+}
+
+fn unknown(reason: String, effect: Effect, sent: usize) -> ActReply {
+    ActReply {
+        result: ActResult::SentEffectUnknown,
+        reason: Some(reason),
+        input: Some(input_reply(effect, sent)),
+    }
+}
+
+/// What a click and the typing after it did together.
+fn both(click: Effect, typing: Effect) -> Effect {
+    Effect {
+        changed: click
+            .changed
+            .zip(typing.changed)
+            .map(|(clicked, typed)| clicked || typed),
+        changed_near: click.changed_near,
+        settled: click.settled && typing.settled,
+        screenshot: typing.screenshot,
+        screenshot_error: typing.screenshot_error,
+    }
+}
+
+/// The input `op` sends at `guard`'s center, refused for an element that takes no input and,
+/// for `type`, for one that is neither editable nor a terminal.
+fn planned(op: ElementOp, text: Option<&str>, guard: &Guard) -> Result<Planned, ComputerRefusal> {
     let at = guard.center;
     let refused = |message: &str| ComputerRefusal::Request {
         status: StatusCode::BAD_REQUEST,
         message: message.to_owned(),
     };
-    match (op, text) {
-        (ElementOp::Type, None) => Err(refused(TYPE_NEEDS_TEXT)),
-        (ElementOp::Type, Some(text)) => {
-            let mut inputs = input::click(at, Button::Left, 1);
-            inputs.extend(keys::typed(text).map_err(DesktopError::from)?);
-            Ok((inputs, CLICK))
-        }
-        (_, Some(_)) => Err(refused(TEXT_NEEDS_TYPE)),
-        (ElementOp::Click, None) => Ok((input::click(at, Button::Left, 1), CLICK)),
+    let clicking = |click: Vec<Input>, action| Planned {
+        click,
+        keys: None,
+        action,
+    };
+    let planned = match (op, text) {
+        (ElementOp::Type, None) => return Err(refused(TYPE_NEEDS_TEXT)),
+        (ElementOp::Type, Some(text)) => Planned {
+            click: input::click(at, Button::Left, 1),
+            keys: Some(keys::typed(text).map_err(DesktopError::from)?),
+            action: CLICK,
+        },
+        (_, Some(_)) => return Err(refused(TEXT_NEEDS_TYPE)),
         (ElementOp::DoubleClick, None) => {
-            Ok((input::click(at, Button::Left, DOUBLE), DOUBLE_CLICK))
+            clicking(input::click(at, Button::Left, DOUBLE), DOUBLE_CLICK)
         }
-        (ElementOp::RightClick, None) => Ok((input::click(at, Button::Right, 1), CLICK)),
+        (ElementOp::RightClick, None) => clicking(input::click(at, Button::Right, 1), CLICK),
+        (ElementOp::Click, None) => clicking(input::click(at, Button::Left, 1), CLICK),
+    };
+    if guard.has(DISABLED) {
+        return Err(refused(ELEMENT_DISABLED));
     }
+    if planned.keys.is_some() && !(guard.has(EDITABLE) || guard.role == TERMINAL_ROLE) {
+        return Err(refused(NOT_EDITABLE));
+    }
+    Ok(planned)
 }
 
-/// Reads the active window with `read` until exactly one uncovered element of `role` is named
-/// `label`, for at most `timeout_sec`, waiting longer between reads each time. It stops early
-/// once another application's window is active without one.
+/// What `wait_for` waits for: an element of `role` named `label` whose center is on a screen of
+/// `geometry`, for at most `timeout_sec`.
+struct Wait<'a> {
+    role: &'a str,
+    label: &'a str,
+    timeout_sec: Option<u64>,
+    geometry: Geometry,
+}
+
+/// Reads the active window with `read` until exactly one uncovered element of the role, named
+/// the label, shows on the screen, waiting longer between reads each time. The first window
+/// read is the one waited in, and the wait stops once another window is active, unless it is a
+/// dialog of that one, and once `taken` tells the user took the desktop. A read cut short finds
+/// nothing, since it cannot tell one match from several, and the wait goes on.
 async fn wait_for<Read: Future<Output = Result<Tree, ComputerRefusal>>>(
     mut read: impl FnMut() -> Read,
-    role: &str,
-    label: &str,
-    timeout_sec: Option<u64>,
+    taken: impl Fn() -> bool,
+    wait: Wait<'_>,
 ) -> Result<WaitForReply, ComputerRefusal> {
-    let seconds = timeout_sec.unwrap_or(DEFAULT_WAIT_SECS);
+    let seconds = wait.timeout_sec.unwrap_or(DEFAULT_WAIT_SECS);
     if !(MIN_WAIT_SECS..=MAX_WAIT_SECS).contains(&seconds) {
         return Err(ComputerRefusal::Request {
             status: StatusCode::BAD_REQUEST,
@@ -449,28 +615,47 @@ async fn wait_for<Read: Future<Output = Result<Tree, ComputerRefusal>>>(
             ),
         });
     }
-    let label = a11y::line(label, MAX_LABEL_CHARS);
+    let label = a11y::line(wait.label, MAX_LABEL_CHARS);
     let started = Instant::now();
     let deadline = started + Duration::from_secs(seconds);
     let waited = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let wanted = |element: &&Element| {
+        let (x, y) = element.bounds.center();
+        !element.covered
+            && element.role == wait.role
+            && element.name == label
+            && (0..i64::from(wait.geometry.width)).contains(&x)
+            && (0..i64::from(wait.geometry.height)).contains(&y)
+    };
+    let mut cut = false;
     let polled = time::timeout_at(deadline, async {
         let mut pause = FIRST_POLL;
-        let mut first = None;
+        let mut baseline: Option<Window> = None;
         while Instant::now() < deadline {
+            if taken() {
+                return Ok(Err(WAIT_TOOK_CONTROL));
+            }
             let tree = read().await?;
-            let mut matching = tree.elements.iter().filter(|element| {
-                !element.covered && element.role == role && element.name == label
-            });
-            if let (Some(found), None) = (matching.next(), matching.next()) {
+            if taken() {
+                return Ok(Err(WAIT_TOOK_CONTROL));
+            }
+            if let Some(window) = &tree.window {
+                match &baseline {
+                    None => baseline = Some(window.clone()),
+                    Some(base) if !same_or_dialog(base, window) => {
+                        return Ok(Err(WAIT_WINDOW_CHANGED));
+                    }
+                    Some(_) => {}
+                }
+            }
+            cut = tree.truncated;
+            let mut matching = tree.elements.iter().filter(wanted);
+            if let (false, Some(found), None) = (cut, matching.next(), matching.next()) {
                 return Ok(Ok(FoundReply {
                     role: found.role.clone(),
                     label: found.name.clone(),
                     window: tree.window.as_ref().map(|window| window.title.clone()),
                 }));
-            }
-            let pid = tree.window.as_ref().map(|window| window.pid);
-            if *first.get_or_insert(pid) != pid {
-                return Ok(Err(WAIT_WINDOW_CHANGED));
             }
             time::sleep_until((Instant::now() + pause).min(deadline)).await;
             pause = (pause * POLL_GROWTH_NUMERATOR / POLL_GROWTH_DENOMINATOR).min(LONGEST_POLL);
@@ -478,17 +663,23 @@ async fn wait_for<Read: Future<Output = Result<Tree, ComputerRefusal>>>(
         Ok(Err(WAIT_TIMED_OUT))
     })
     .await;
+    let ran_out = if cut { WAIT_CUT } else { WAIT_TIMED_OUT };
     let (found, reason) = match polled {
         Ok(Ok(Ok(found))) => (Some(found), None),
+        Ok(Ok(Err(WAIT_TIMED_OUT))) | Err(_) => (None, Some(ran_out)),
         Ok(Ok(Err(reason))) => (None, Some(reason)),
         Ok(Err(refusal)) => return Err(refusal),
-        Err(_) => (None, Some(WAIT_TIMED_OUT)),
     };
     Ok(WaitForReply {
         found,
         reason: reason.map(str::to_owned),
         waited_ms: waited(),
     })
+}
+
+/// Whether `window` is `base`, or a dialog its application opened for it.
+fn same_or_dialog(base: &Window, window: &Window) -> bool {
+    window.xid == base.xid || (window.pid == base.pid && window.transient_for == Some(base.xid))
 }
 
 fn not_an_element_call(request: &AgentRequest) -> ComputerRefusal {
@@ -505,14 +696,21 @@ mod tests {
     use std::future::{Ready, ready};
     use std::rc::Rc;
 
-    use caudra_computer::desktop::a11y::{Bounds, Element, Native, Window};
+    use caudra_agent::tools::native::computer::wire::{ActResult, ElementOp};
+    use caudra_computer::backend::Command;
+    use caudra_computer::desktop::a11y::{
+        Bounds, DISABLED, EDITABLE, Element, Guard, Native, TERMINAL_ROLE, Window,
+    };
+    use caudra_computer::desktop::screen::Geometry;
+    use caudra_computer::desktop::{DesktopError, SendFailure};
     use http::StatusCode;
     use test_case::test_case;
     use tokio::time::Instant;
 
     use super::{
-        ComputerRefusal, FIRST_POLL, MAX_WAIT_SECS, Tree, WAIT_TIMED_OUT, WAIT_WINDOW_CHANGED,
-        wait_for,
+        ComputerRefusal, ELEMENT_DISABLED, FIRST_POLL, HELPER_SCRIPT, MAX_WAIT_SECS, NOT_EDITABLE,
+        SHELL, TOOK_CONTROL_MID_INPUT, Tree, WAIT_CUT, WAIT_TIMED_OUT, WAIT_TOOK_CONTROL,
+        WAIT_WINDOW_CHANGED, Wait, first_send_failed, helper_command, planned, wait_for,
     };
 
     const ROLE: &str = "push button";
@@ -524,43 +722,90 @@ mod tests {
         width: 80,
         height: 24,
     };
+    const OFF_SCREEN: Bounds = Bounds {
+        x: 10,
+        y: 900,
+        width: 80,
+        height: 24,
+    };
+    const WIDTH: u16 = 1280;
+    const HEIGHT: u16 = 800;
     const LABEL: &str = "Save";
     const OTHER_LABEL: &str = "Cancel";
     const EDITOR: u32 = 40;
     const BROWSER: u32 = 41;
+    const EDITOR_WINDOW: u64 = 400;
+    const SECOND_EDITOR_WINDOW: u64 = 401;
     const TITLE: &str = "Save As";
     const TIMEOUT_SECS: u64 = 3;
     const MILLIS_PER_SEC: u64 = 1000;
+    const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef";
+    const HELPER: &str = "/usr/local/bin/caudra-a11y; rm -rf /";
+    const TYPED: &str = "hello";
     /// The reads of a wait that never matches within [`TIMEOUT_SECS`]: at 0, 250, 625, 1187
     /// and 2031 milliseconds.
     const READS_IN_TIMEOUT: usize = 5;
 
-    fn tree(pid: u32, labels: &[&str]) -> Tree {
+    fn window(xid: u64, pid: u32, transient_for: Option<u64>) -> Window {
+        Window {
+            xid,
+            pid,
+            title: TITLE.to_owned(),
+            transient_for,
+        }
+    }
+
+    fn element(index: usize, label: &str, bounds: Bounds) -> Element {
+        let native = |path: usize| Native {
+            bus: BUS.to_owned(),
+            path: format!("{ACCESSIBLE_PATH}{path}"),
+        };
+        Element {
+            native: native(index + 1),
+            toplevel: native(0),
+            role: ROLE.to_owned(),
+            name: label.to_owned(),
+            fingerprint: FINGERPRINT.to_owned(),
+            states: Vec::new(),
+            bounds,
+            covered: false,
+            layer: 0,
+            text: None,
+        }
+    }
+
+    fn in_window(window: Option<Window>, labels: &[&str]) -> Tree {
         Tree {
-            window: Some(Window {
-                xid: u64::from(pid),
-                pid,
-                title: TITLE.to_owned(),
-            }),
+            window,
             elements: labels
                 .iter()
                 .enumerate()
-                .map(|(index, label)| Element {
-                    native: Native {
-                        bus: BUS.to_owned(),
-                        path: format!("{ACCESSIBLE_PATH}{index}"),
-                    },
-                    role: ROLE.to_owned(),
-                    name: (*label).to_owned(),
-                    states: Vec::new(),
-                    bounds: BUTTON,
-                    covered: false,
-                    layer: 0,
-                    text: None,
-                })
+                .map(|(index, label)| element(index, label, BUTTON))
                 .collect(),
-            truncated: false,
+            ..Tree::default()
         }
+    }
+
+    fn tree(pid: u32, labels: &[&str]) -> Tree {
+        in_window(Some(window(u64::from(pid), pid, None)), labels)
+    }
+
+    fn wait(seconds: u64) -> Wait<'static> {
+        Wait {
+            role: ROLE,
+            label: LABEL,
+            timeout_sec: Some(seconds),
+            geometry: Geometry {
+                width: WIDTH,
+                height: HEIGHT,
+                generation: 0,
+                epoch: 0,
+            },
+        }
+    }
+
+    fn never_taken() -> bool {
+        false
     }
 
     /// Answers `trees` in turn, the last one again once they ran out, counting the reads.
@@ -589,7 +834,7 @@ mod tests {
         let started = Instant::now();
         let (read, count) = reads(vec![tree(EDITOR, &[OTHER_LABEL]), tree(EDITOR, &[LABEL])]);
 
-        let waited = wait_for(read, ROLE, LABEL, Some(TIMEOUT_SECS))
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
             .await
             .unwrap();
 
@@ -607,7 +852,7 @@ mod tests {
     async fn a_wait_without_exactly_one_match_times_out(labels: &[&str]) {
         let (read, count) = reads(vec![tree(EDITOR, labels)]);
 
-        let waited = wait_for(read, ROLE, LABEL, Some(TIMEOUT_SECS))
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
             .await
             .unwrap();
 
@@ -617,11 +862,15 @@ mod tests {
         assert_eq!(count.get(), READS_IN_TIMEOUT);
     }
 
+    #[test_case(tree(BROWSER, &[LABEL]) ; "another_application")]
+    #[test_case(in_window(Some(window(SECOND_EDITOR_WINDOW, EDITOR, None)), &[LABEL]) ; "another_window_of_the_same_application")]
+    #[test_case(in_window(Some(window(SECOND_EDITOR_WINDOW, BROWSER, Some(EDITOR_WINDOW))), &[LABEL]) ; "another_applications_dialog")]
     #[tokio::test(start_paused = true)]
-    async fn a_wait_stops_once_another_application_is_active() {
-        let (read, count) = reads(vec![tree(EDITOR, &[]), tree(BROWSER, &[OTHER_LABEL])]);
+    async fn a_wait_stops_once_another_window_is_active_before_matching(then: Tree) {
+        let first = in_window(Some(window(EDITOR_WINDOW, EDITOR, None)), &[]);
+        let (read, count) = reads(vec![first, then]);
 
-        let waited = wait_for(read, ROLE, LABEL, Some(TIMEOUT_SECS))
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
             .await
             .unwrap();
 
@@ -630,13 +879,97 @@ mod tests {
         assert_eq!(count.get(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_finds_the_element_in_a_dialog_of_its_window() {
+        let first = in_window(Some(window(EDITOR_WINDOW, EDITOR, None)), &[]);
+        let dialog = window(SECOND_EDITOR_WINDOW, EDITOR, Some(EDITOR_WINDOW));
+        let (read, _) = reads(vec![first, in_window(Some(dialog), &[LABEL])]);
+
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
+            .await
+            .unwrap();
+
+        assert_eq!(waited.found.unwrap().label, LABEL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_begun_without_an_active_window_waits_in_the_first_one() {
+        let (read, _) = reads(vec![in_window(None, &[]), tree(EDITOR, &[LABEL])]);
+
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
+            .await
+            .unwrap();
+
+        assert_eq!(waited.found.unwrap().label, LABEL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_takeover_stops_the_wait() {
+        let (read, count) = reads(vec![tree(EDITOR, &[OTHER_LABEL]), tree(EDITOR, &[LABEL])]);
+        let taken = {
+            let count = Rc::clone(&count);
+            move || count.get() > 0
+        };
+
+        let waited = wait_for(read, taken, wait(TIMEOUT_SECS)).await.unwrap();
+
+        assert_eq!(waited.found, None);
+        assert_eq!(waited.reason.as_deref(), Some(WAIT_TOOK_CONTROL));
+        assert_eq!(count.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_element_off_the_screen_is_never_found() {
+        let mut off = tree(EDITOR, &[]);
+        off.elements.push(element(0, LABEL, OFF_SCREEN));
+        let (read, _) = reads(vec![off]);
+
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
+            .await
+            .unwrap();
+
+        assert_eq!(waited.reason.as_deref(), Some(WAIT_TIMED_OUT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_cut_short_to_the_end_claims_no_match() {
+        let (read, _) = reads(vec![cut(&[LABEL])]);
+
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
+            .await
+            .unwrap();
+
+        assert_eq!(waited.found, None);
+        assert_eq!(waited.reason.as_deref(), Some(WAIT_CUT));
+        assert_eq!(waited.waited_ms, TIMEOUT_SECS * MILLIS_PER_SEC);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_goes_on_past_a_read_cut_short() {
+        let (read, count) = reads(vec![cut(&[LABEL]), tree(EDITOR, &[LABEL])]);
+
+        let waited = wait_for(read, never_taken, wait(TIMEOUT_SECS))
+            .await
+            .unwrap();
+
+        assert_eq!(waited.found.unwrap().label, LABEL);
+        assert_eq!(count.get(), 2);
+    }
+
+    fn cut(labels: &[&str]) -> Tree {
+        Tree {
+            truncated: true,
+            ..tree(EDITOR, labels)
+        }
+    }
+
     #[test_case(0 ; "zero")]
     #[test_case(MAX_WAIT_SECS + 1 ; "past_the_longest")]
     #[tokio::test(start_paused = true)]
     async fn a_wait_outside_its_bounds_is_refused_unread(seconds: u64) {
         let (read, count) = reads(vec![tree(EDITOR, &[LABEL])]);
 
-        let refused = wait_for(read, ROLE, LABEL, Some(seconds)).await;
+        let refused = wait_for(read, never_taken, wait(seconds)).await;
 
         assert!(matches!(
             refused,
@@ -646,5 +979,81 @@ mod tests {
             })
         ));
         assert_eq!(count.get(), 0);
+    }
+
+    #[test]
+    fn the_helper_runs_by_itself_in_a_controlled_environment() {
+        let Command::Argv(argv) = helper_command(HELPER.to_owned()) else {
+            panic!("the helper runs as an argument vector");
+        };
+        assert_eq!(argv, [SHELL, "-c", HELPER_SCRIPT, HELPER]);
+        assert!(HELPER_SCRIPT.starts_with("exec /usr/bin/env -i PATH=/usr/bin:/bin "));
+        assert!(!HELPER_SCRIPT.contains("PYTHON"));
+    }
+
+    fn guard(role: &str, states: Vec<&'static str>) -> Guard {
+        let element = element(0, LABEL, BUTTON);
+        Guard {
+            id: "e1".to_owned(),
+            native: element.native,
+            toplevel: element.toplevel,
+            role: role.to_owned(),
+            fingerprint: element.fingerprint,
+            states,
+            bounds: BUTTON,
+            center: (50, 22),
+        }
+    }
+
+    #[test_case(ElementOp::Type, Some(TYPED), guard(ROLE, vec![]), NOT_EDITABLE ; "type_into_a_button")]
+    #[test_case(ElementOp::Click, None, guard(ROLE, vec![DISABLED]), ELEMENT_DISABLED ; "click_a_disabled_button")]
+    #[test_case(ElementOp::Type, Some(TYPED), guard(ROLE, vec![EDITABLE, DISABLED]), ELEMENT_DISABLED ; "type_into_a_disabled_field")]
+    fn input_an_element_cannot_take_is_refused(
+        op: ElementOp,
+        text: Option<&str>,
+        guard: Guard,
+        expected: &str,
+    ) {
+        let refused = planned(op, text, &guard);
+        assert!(matches!(
+            refused,
+            Err(ComputerRefusal::Request { status: StatusCode::BAD_REQUEST, message }) if message == expected
+        ));
+    }
+
+    #[test_case(guard(ROLE, vec![EDITABLE]) ; "editable")]
+    #[test_case(guard(TERMINAL_ROLE, vec![]) ; "terminal")]
+    fn typing_clicks_then_types_into_a_field_or_a_terminal(guard: Guard) {
+        let planned = planned(ElementOp::Type, Some(TYPED), &guard).unwrap();
+        assert!(!planned.click.is_empty());
+        assert!(planned.keys.is_some_and(|keys| !keys.is_empty()));
+    }
+
+    #[test]
+    fn a_takeover_while_the_input_went_out_says_some_may_have_reached_the_desktop() {
+        let failure = SendFailure {
+            error: DesktopError::TookControl,
+            maybe_sent: true,
+        };
+
+        let acted = first_send_failed(failure).unwrap();
+
+        assert_eq!(acted.result, ActResult::SentEffectUnknown);
+        assert_eq!(acted.reason.as_deref(), Some(TOOK_CONTROL_MID_INPUT));
+    }
+
+    #[test]
+    fn a_refusal_before_any_input_stays_a_refusal() {
+        let failure = SendFailure {
+            error: DesktopError::UserHolds,
+            maybe_sent: false,
+        };
+
+        let refused = first_send_failed(failure);
+
+        assert!(matches!(
+            refused,
+            Err(ComputerRefusal::Desktop(DesktopError::UserHolds))
+        ));
     }
 }
