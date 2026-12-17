@@ -259,7 +259,7 @@ test("leaving Present asks first while a draft of notes is not saved, and stayin
   await typeNotes("Draft")
   await leave()
   expect([closed.count, asking()?.textContent?.includes(LEAVE_UNSAVED_NOTES)]).toEqual([0, true])
-  await act(async () => asking()!.querySelector<HTMLButtonElement>("button:not([data-testid])")!.click())
+  await act(async () => asking()!.querySelector<HTMLButtonElement>("button:not([data-testid], [data-fold-toggle])")!.click())
   expect([closed.count, asking(), document.querySelector("textarea")?.value]).toEqual([0, null, "Draft"])
   await leave()
   await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="leave-unsaved-notes"]')!.click())

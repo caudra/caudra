@@ -11,11 +11,12 @@ import {
 } from "lucide-react"
 import { useId, useState } from "react"
 import { toast } from "sonner"
-import { modelGroups } from "@/composer/catalog"
+import { modelGroups, type ModelCatalog } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { choiceName, CHOOSE_MODEL, modelDetail, NO_MATCHING_MODELS, pickerOptions, SEARCH_MODELS, SETTINGS_NOTE, type SelectOption } from "@/controls/model"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -134,6 +135,19 @@ function Picker({ sessionId, option, ready }: PickerProps) {
   )
 }
 
+export function providerGroups(catalog: ModelCatalog, search: string) {
+  return modelGroups(catalog, search).flatMap(({ name, models }) => {
+    if (models[0].favorite) return [{ key: "favorites", name, models }]
+    const providers = new Map<string, typeof models>()
+    for (const model of models) {
+      const group = providers.get(model.provider)
+      if (group) group.push(model)
+      else providers.set(model.provider, [model])
+    }
+    return Array.from(providers, ([provider, models]) => ({ key: `provider:${provider}`, name: models[0].providerName ?? provider, models }))
+  })
+}
+
 function ModelPicker({ sessionId, option, ready }: PickerProps) {
   const node = useApp((state) => sessionNode(state, sessionId))
   const target = sessionOn(node, sessionId)
@@ -145,7 +159,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
   const [search, setSearch] = useState("")
   if (!catalog) return <Picker sessionId={sessionId} option={option} ready={ready} />
   const current = catalog.models.find((model) => model.id === option.currentValue)
-  const groups = modelGroups(catalog, search)
+  const groups = providerGroups(catalog, search)
   return (
     <Dialog
       open={open}
@@ -181,11 +195,13 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
           onChange={(event) => setSearch(event.target.value)}
           className="shrink-0"
         />
-        <DialogBody className="overscroll-contain">
+        <DialogBody key={search} className="overscroll-contain">
           <ul aria-label="Models">
             {groups.map((group) => (
-              <li key={group.name}>
-                <h3 className="px-3 py-2 text-xs font-medium text-muted-foreground">{group.name}</h3>
+              <li key={group.key}>
+                <Sticky className="px-3 py-2 text-xs font-medium text-muted-foreground">
+                  <h3>{group.name}</h3>
+                </Sticky>
                 <ul aria-label={group.name}>
                   {group.models.map((model) => (
                     <li key={model.id} className="flex min-w-0 items-center gap-1">
@@ -200,7 +216,7 @@ function ModelPicker({ sessionId, option, ready }: PickerProps) {
                       >
                         <span className="min-w-0">
                           <span className="block truncate">{model.name}</span>
-                          <span className="block truncate text-xs text-muted-foreground">{modelDetail(model)}</span>
+                          <span className="block truncate text-xs text-muted-foreground">{model.favorite ? modelDetail(model) : `${model.contextWindow.toLocaleString()} context`}</span>
                         </span>
                       </Button>
                       <Button

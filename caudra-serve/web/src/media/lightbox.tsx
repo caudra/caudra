@@ -44,6 +44,7 @@ export default function Lightbox({
       <DialogContent
         className="media-dialog"
         showCloseButton={false}
+        foldable={false}
         aria-describedby={undefined}
         onEscapeKeyDown={(event) => {
           if (event.target instanceof Element && event.target.closest(FIND_BAR)) event.preventDefault()

@@ -174,6 +174,7 @@ function Sidebar({
             } as React.CSSProperties
           }
           side={side}
+          foldable={false}
           onCloseAutoFocus={returnFocus}
         >
           <SheetHeader className="sr-only">

@@ -245,7 +245,7 @@ When a `question` form asks more than one question:
 
 ### Finished plans
 
-When the agent writes a plan in Plan mode and its turn ends, a `Plan complete` card above the message box offers the choices of the TUI's form.
+When the agent finishes a plan in Plan mode, `Plan complete` appears above the message box with the same choices as the TUI. Select the title to hide or show the choices without answering.
 
 | Choice | Effect |
 |---|---|
@@ -364,9 +364,13 @@ Prompts and replies render Markdown:
 - [Pele](https://pele.run) draws Mermaid diagrams in the page's light or dark theme. It draws every Mermaid diagram type with the diagram's own styles and configuration, and leaves out links and images. A diagram over 16 KiB or 500 edges, or one Pele cannot read, stays as source.
 - No renderer loads scripts or fonts from another server.
 
-Select a reasoning row to read it. The row shows its title and duration, or `Thinking` with a running clock while the model reasons. Live reasoning and command output follow the newest lines.
+Reasoning opens by default. Select its title to fold or reopen it. The row shows `Thinking` with a running clock while the model reasons, then a title and duration when available.
 
-Click or tap inside the window to scroll. Scroll up to pause, then scroll to the end or select `Resume` to follow new output again.
+Live reasoning shows up to 10 lines. It follows the newest lines like live command output. Click or tap inside the window and scroll up to pause. Scroll to the end or select `Resume` to follow new output again.
+
+When reasoning ends, the last lines stay visible. Select `Show full reasoning` to read a longer passage in the conversation, then `Show less` to return to the preview.
+
+Each tool icon shows the call's status in its lower corner. A check mark means the call succeeded.
 
 Large structured tool results load their first page when you expand the card. `Load next page` fetches more. The browser limits a deferred result to 32 MiB. While you scroll through an open card, its header stays at the top of the timeline, and the headers of cards inside it stack below.
 

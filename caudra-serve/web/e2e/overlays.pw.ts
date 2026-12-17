@@ -16,6 +16,9 @@ const DESCRIPTION_LINES = 80
 const POINTER_STEPS = 20
 const LEAVE_PX = 40
 const BODY = "[data-slot$='-body']"
+const FOLDED_BAR_MAX_PX = 120
+const DRAFT = "half-typed label"
+const LIGHT_SCRIM = "rgba(0, 0, 0, 0.04)"
 const exec = promisify(execFile)
 
 type Runtime = { binary: string; env: Record<string, string>; project: string }
@@ -65,8 +68,8 @@ async function expectPinned(body: Locator, pinned: Locator[]) {
   for (const locator of pinned) await expect(locator).toBeInViewport({ ratio: 1 })
 }
 
-test("a card's dialog keeps its title, close button and actions on screen while its description scrolls", async ({ page }, info) => {
-  const { runtime, root } = await fixture(`sticky-card-${info.project.name}`)
+async function tallCard(page: Page, name: string) {
+  const { runtime, root } = await fixture(name)
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
   await page.getByRole("button", { name: "More Actions…", exact: true }).click()
@@ -82,6 +85,17 @@ test("a card's dialog keeps its title, close button and actions on screen while 
   await dialog.getByRole("textbox", { name: "Description", exact: true }).fill(lines)
   await dialog.getByRole("tab", { name: "Preview", exact: true }).click()
   await shorten(page)
+  return dialog
+}
+
+async function expectFolded(overlay: Locator, toggle: Locator) {
+  await expect(toggle).toHaveAttribute("aria-expanded", "false")
+  await expect(toggle).toBeFocused()
+  await expect.poll(async () => (await overlay.boundingBox())!.height).toBeLessThan(FOLDED_BAR_MAX_PX)
+}
+
+test("a card's dialog keeps its title, close button and actions on screen while its description scrolls", async ({ page }, info) => {
+  const dialog = await tallCard(page, `sticky-card-${info.project.name}`)
   await expectPinned(dialog.locator(BODY), [
     dialog.getByRole("heading", { name: "Edit card", exact: true }),
     dialog.getByRole("button", { name: "Close", exact: true }),
@@ -161,4 +175,72 @@ test("a session row's card stays open while the pointer moves onto it, and close
   await expect(card).toBeVisible()
   await page.mouse.move(inside.x + inside.width + LEAVE_PX, inside.y + inside.height / 2, { steps: POINTER_STEPS })
   await expect(card).toHaveCount(0)
+})
+
+test("a card's dialog folds to its title over a lighter scrim and unfolds where its description was scrolled", async ({ page }, info) => {
+  const dialog = await tallCard(page, `fold-card-${info.project.name}`)
+  const body = dialog.locator(BODY)
+  await body.evaluate((element) => element.scrollTo(0, element.scrollHeight))
+  const scrolled = await body.evaluate((element) => element.scrollTop)
+  expect(scrolled).toBeGreaterThan(0)
+  const toggle = dialog.getByRole("button", { name: "Edit card", exact: true })
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+
+  await toggle.click()
+  await expectFolded(dialog, toggle)
+  for (const hidden of [body, dialog.getByRole("button", { name: "Save", exact: true }), dialog.getByRole("button", { name: "Copy as Markdown", exact: true })]) await expect(hidden).toBeHidden()
+  await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeVisible()
+  await expect(dialog).toHaveAttribute("data-fold", "folded")
+  await expect.poll(() => page.locator("[data-slot='dialog-overlay']").evaluate((overlay) => getComputedStyle(overlay).backgroundColor)).toBe(LIGHT_SCRIM)
+
+  await page.keyboard.press("Tab")
+  await expect(dialog.getByRole("button", { name: "Close", exact: true })).toBeFocused()
+  await page.keyboard.press("Tab")
+  await expect(toggle).toBeFocused()
+  await page.keyboard.press("Space")
+  await expect(toggle).toHaveAttribute("aria-expanded", "true")
+  await expect(body).toBeVisible()
+  await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBe(scrolled)
+  await expect(dialog.getByTestId("card-preview")).toContainText(`Step ${DESCRIPTION_LINES}`)
+})
+
+test("a sheet and the dialog over it fold on their own, keep the draft, and open expanded again", async ({ page }, info) => {
+  const { runtime, root } = await fixture(`fold-sheet-${info.project.name}`)
+  await signIn(page, runtime, root)
+  await openManage(page)
+  await page.getByTestId("open-webhooks").click()
+  const sheet = page.getByRole("dialog", { name: "Webhooks", exact: true })
+  const sheetToggle = sheet.getByRole("button", { name: "Webhooks", exact: true })
+  await sheet.getByTestId("new-webhook").click()
+  const create = page.getByRole("dialog", { name: "New token", exact: true })
+  const label = create.getByRole("textbox", { name: "Label", exact: true })
+  await label.fill(DRAFT)
+  const createToggle = create.getByRole("button", { name: "New token", exact: true })
+
+  await createToggle.click()
+  await expectFolded(create, createToggle)
+  await expect(label).toBeHidden()
+  await expect(create.getByTestId("save-webhook")).toBeHidden()
+  await page.keyboard.press("Enter")
+  await expect(createToggle).toHaveAttribute("aria-expanded", "true")
+  await expect(label).toHaveValue(DRAFT)
+  await expect(page.getByRole("dialog", { name: "Token created", exact: true })).toHaveCount(0)
+
+  await createToggle.click()
+  await page.keyboard.press("Escape")
+  await expect(create).toHaveCount(0)
+  await expect(sheet).toBeVisible()
+  await expect(sheetToggle).toHaveAttribute("aria-expanded", "true")
+
+  await sheetToggle.click()
+  await expectFolded(sheet, sheetToggle)
+  await expect(sheet.getByTestId("new-webhook")).toBeHidden()
+  const bar = (await sheet.boundingBox())!
+  expect([Math.round(bar.y), Math.round(bar.x + bar.width)]).toEqual([0, page.viewportSize()!.width])
+  await page.keyboard.press("Escape")
+  await expect(sheet).toHaveCount(0)
+  await openManage(page)
+  await page.getByTestId("open-webhooks").click()
+  await expect(sheetToggle).toHaveAttribute("aria-expanded", "true")
+  await expect(sheet.getByTestId("new-webhook")).toBeVisible()
 })

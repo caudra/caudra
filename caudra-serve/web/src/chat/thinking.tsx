@@ -1,19 +1,19 @@
 import { BrainIcon } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useContext, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 
 import { CITE_THINKING } from "#web/chat/cite-source"
 import type { MessageItem } from "@/chat/types"
 import { Clock } from "#web/chat/clock-leaf"
 import { brief } from "@/chat/budget"
 import { formatElapsed } from "@/chat/clock"
-import { FollowOutput } from "#web/chat/follow-output"
+import { FollowOutput, ReleaseOutput } from "#web/chat/follow-output"
 import { useFollowingWindow } from "#web/chat/following-window"
 import { Markdown } from "#web/chat/markdown"
 import { markdownTail } from "@/chat/markdown-blocks"
 import { messageDetails } from "@/chat/message-details"
 import { useRowDetailsKey } from "#web/chat/row-details"
 import { ChatRowMenu } from "#web/chat/row-menu"
-import { THOUGHT_TITLE } from "#web/chat/selection-markdown"
+import { COPY_SKIP, THOUGHT_TITLE } from "#web/chat/selection-markdown"
 import { keepFoldInSight, STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { useStreaming } from "@/chat/streaming"
 import { liveReasoningSummary, reasoningSummary, thoughtHeader } from "@/chat/reasoning-summary"
@@ -24,26 +24,90 @@ import "#web/chat/tools/tools.css"
 
 const THINKING_CHARS = 4096
 export const LIVE_REASONING = "Live reasoning"
+export const SHOW_REASONING = "Show full reasoning"
+export const SHOW_LESS = "Show less"
 
-/** A quiet line in the tool rows' columns: the live dot where a
- * call's state sits, an icon, then the title and its time where a call's
- * verb starts. It opens to the reasoning, drawn as Markdown as a reply is,
- * and while live to its newest blocks; a settled thought that is only
- * its title opens to nothing, so it draws no toggle. Its ⋮ names the model,
- * the thinking level and, once it has ended, how long it took. Outside the
- * timeline the ⋮ ends the line. */
+function FinishedThought({ body, tail }: { body: string; tail: string }) {
+  const [full, setFull] = useState(false)
+  const release = useContext(ReleaseOutput)
+  const [clipped, setClipped] = useState(false)
+  const id = useId()
+  const preview = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const box = preview.current!
+    const content = box.firstElementChild!
+    const measure = () => {
+      const top = box.getBoundingClientRect().top
+      setClipped(content.getBoundingClientRect().top < top)
+      for (const control of content.querySelectorAll<HTMLElement>("a, button, [tabindex], summary")) {
+        control.inert = control.getBoundingClientRect().top < top
+      }
+    }
+    measure()
+    if (full) return
+    const observer = new ResizeObserver(measure)
+    observer.observe(box)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [full, tail])
+  return (
+    <>
+      <div id={id} ref={preview} className={full ? undefined : "thought-preview"} data-clipped={clipped || undefined}>
+        <Markdown text={full ? body : tail} paginate={false} />
+      </div>
+      {(full || clipped || tail !== body) && (
+        <button
+          type="button"
+          className="thought-more"
+          aria-expanded={full}
+          aria-controls={id}
+          {...{ [COPY_SKIP]: true }}
+          onClick={(event) => {
+            if (full) keepFoldInSight(event.currentTarget)
+            else {
+              release()
+              const scope = event.currentTarget.closest(`.${STICKY_SCOPE}`)
+              requestAnimationFrame(() => scope?.scrollIntoView({ block: "start" }))
+            }
+            setFull(!full)
+          }}
+        >
+          {full ? SHOW_LESS : SHOW_REASONING}
+        </button>
+      )}
+    </>
+  )
+}
+
+function ThoughtBody({ body, live }: { body: string; live: boolean }) {
+  const tail = useMemo(() => markdownTail(body, THINKING_CHARS), [body])
+  const window = useFollowingWindow(tail, true)
+  if (!live && !window.paused) return <FinishedThought body={body} tail={tail} />
+  return (
+    <>
+      <div
+        {...window.props}
+        role="group"
+        aria-label={live ? LIVE_REASONING : "Paused reasoning"}
+        className="max-h-[10lh] overflow-hidden data-[captured]:overflow-auto data-[captured]:overscroll-contain"
+      >
+        <FollowOutput value={window.follow}>
+          <Markdown text={window.shown} streaming={!window.paused} paginate={false} />
+        </FollowOutput>
+      </div>
+      {window.paused && <WindowControl paused resume={window.resume} />}
+    </>
+  )
+}
+
 export function Thinking({ item }: { item: MessageItem }) {
   const live = useStreaming(item.key)
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(true)
   const [since] = useState(Date.now)
   const { title, body } = live ? liveReasoningSummary(item.text) : reasoningSummary(item.text)
-  const window = useFollowingWindow(live && expanded ? markdownTail(body, THINKING_CHARS) : "", live)
   const header = thoughtHeader(title, live)
   const details = messageDetails(item, live ? undefined : item.durationMs)
   const detailsKey = useRowDetailsKey(details, true)
-  useEffect(() => {
-    if (!live) setExpanded(false)
-  }, [live])
   const foldable = live || body !== ""
   const time = live ? <Clock since={since} /> : item.durationMs !== undefined && formatElapsed(item.durationMs)
   const line = (
@@ -78,23 +142,7 @@ export function Thinking({ item }: { item: MessageItem }) {
       </div>
       {expanded && body !== "" && (
         <div className="thought-body">
-          {live ? (
-            <>
-              <div
-                {...window.props}
-                role="group"
-                aria-label={LIVE_REASONING}
-                className="max-h-[10lh] overflow-hidden data-[captured]:overflow-auto data-[captured]:overscroll-contain"
-              >
-                <FollowOutput value={window.follow}>
-                  <Markdown text={window.shown} streaming={!window.paused} />
-                </FollowOutput>
-              </div>
-              <WindowControl paused={window.paused} resume={window.resume} />
-            </>
-          ) : (
-            <Markdown text={body} className="max-h-80 overflow-auto" />
-          )}
+          <ThoughtBody body={body} live={live} />
         </div>
       )}
     </section>

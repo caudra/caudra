@@ -32,17 +32,34 @@ const STATE_ICONS: Partial<Record<Execution, LucideIcon>> = {
   unknown: CircleHelpIcon,
 }
 
-/** A call's state in a slot that never changes width, named for screen
- * readers. A finished call that went wrong draws a warning, never a check,
- * and one the response left behind a dash, never a cross. `icon` draws in
- * place of the state's own glyph. */
-export function StateSlot({ execution, label, problem = false, abandoned = false, icon }: { execution: Execution; label: string; problem?: boolean; abandoned?: boolean; icon?: LucideIcon }) {
-  const Icon = abandoned ? MinusIcon : problem ? TriangleAlertIcon : (icon ?? STATE_ICONS[execution])
+interface BadgeState {
+  execution: Execution
+  label: string
+  problem?: boolean
+  abandoned?: boolean
+  override?: LucideIcon
+}
+
+export function StateSlot({ icon: Icon, kind, state }: { icon?: LucideIcon; kind?: string; state?: BadgeState }) {
+  return (
+    <span className="tool-mark">
+      {Icon && <Icon className="tool-icon" role={kind ? "img" : undefined} aria-label={kind} aria-hidden={kind ? undefined : true} />}
+      {state && <StateBadge {...state} />}
+    </span>
+  )
+}
+
+function StateBadge({ execution, label, problem, abandoned, override }: BadgeState) {
+  const Icon = abandoned ? MinusIcon : problem ? TriangleAlertIcon : (override ?? STATE_ICONS[execution])
   return (
     <span className="tool-state" role="img" aria-label={label} data-execution={execution} data-problem={problem || undefined} data-abandoned={abandoned || undefined}>
       {Icon ? <Icon aria-hidden /> : <span className="tool-spinner" aria-hidden />}
     </span>
   )
+}
+
+export function callBadge(parts: HeaderParts): BadgeState {
+  return { execution: parts.execution, label: parts.state, problem: parts.problem !== null, abandoned: parts.abandoned }
 }
 
 /** Why a call stands where it does. Only what follows its first word
@@ -66,14 +83,14 @@ function ClockColumn({ clock }: { clock: HeaderClock }) {
   return "since" in clock ? <Clock since={clock.since} className="tool-clock" /> : <span className="tool-clock" data-still>{formatElapsed(clock.ms)}</span>
 }
 
-/** One line naming a call, the same wherever a call is named: state, icon,
+/** One line naming a call, the same wherever a call is named: badged icon,
  * verb, target, why it stands there, what it holds, chips, then outside the
  * toggle its details, and its time. Every slot keeps its width as the state
  * changes, so nothing moves sideways. On the timeline it pins while its row,
  * a `STICKY_SCOPE`, is in sight. */
 export function ToolHeader({
   parts,
-  icon: Icon,
+  icon,
   open,
   onToggle,
   details,
@@ -101,8 +118,7 @@ export function ToolHeader({
           onToggle()
         }}
       >
-        <StateSlot execution={parts.execution} label={parts.state} problem={parts.problem !== null} abandoned={parts.abandoned} />
-        <Icon className="tool-icon" aria-hidden />
+        <StateSlot icon={icon} state={callBadge(parts)} />
         <span className="tool-verb">{parts.verb}</span>
         <span className={cn("tool-target", parts.literal && "font-mono")}>{parts.target}</span>
         {parts.qualifier && (

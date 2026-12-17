@@ -1,5 +1,4 @@
-/* A thought's line is a tool row's line (tools.css), so its dot sits where
- * their state does, and its title where their verb starts. */
+/* A thought shares the tool row's icon column and title inset. */
 .thought {
   min-width: 0;
   font-size: 0.75rem;
@@ -14,13 +13,26 @@
 button.thought-line:hover {
   color: var(--foreground);
 }
+.thought-line {
+  position: relative;
+}
 .thought-state {
-  display: inline-flex;
-  flex: none;
+  position: absolute;
+  left: var(--row-inset);
   width: var(--row-column);
-  justify-content: center;
+  height: var(--row-column);
+  pointer-events: none;
+}
+.thought-state + .tool-icon {
+  margin: 0 calc(var(--row-column) - var(--row-glyph)) calc(var(--row-column) - var(--row-glyph)) 0;
+}
+.thought-state[data-streaming] + .tool-icon {
+  mask-image: radial-gradient(circle at bottom right, transparent 0.25rem, black 0.3125rem);
 }
 .thought-activity {
+  position: absolute;
+  bottom: 1px;
+  right: 1px;
   width: 0.375rem;
   height: 0.375rem;
   border-radius: 9999px;
@@ -35,10 +47,42 @@ button.thought-line:hover {
 .thought-time {
   flex: none;
 }
-/* Under the title, past the dot and the icon; a narrow lane indents it as
- * little as a tool's body. */
+.thought-body .markdown {
+  --md-gap: 0.25em;
+}
+.thought-body :is(.thought-preview, [role="group"]:not([data-captured])) > .markdown-frame {
+  color: color-mix(in oklab, var(--muted-foreground) 92%, var(--background));
+}
+.thought-preview[data-clipped] {
+  mask-image: linear-gradient(transparent, black 1.5lh);
+}
+.thought-preview {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  max-height: 10lh;
+  overflow: clip;
+}
+.thought-preview > * {
+  flex: none;
+}
+.thought-more {
+  cursor: pointer;
+  font-weight: 500;
+}
+@media (pointer: coarse) {
+  .thought-more {
+    min-height: 2.75rem;
+  }
+}
+.thought-more:hover {
+  color: var(--foreground);
+  text-decoration: underline;
+}
 .thought-body {
-  padding: 0.125rem var(--row-inset) 0.5rem calc(var(--row-inset) + 2 * (var(--row-column) + var(--row-gap)));
+  font-size: 0.75rem;
+  line-height: 1.5;
+  padding: 0.125rem var(--row-inset) 0.5rem calc(var(--row-inset) + var(--row-column) + var(--row-gap));
 }
 @container (max-width: 30rem) {
   .thought-body {

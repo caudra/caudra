@@ -10,7 +10,7 @@ import { GUIDANCE_CAME_BACK, type ReturnedGuidance } from "@/composer/task-lanes
 import type { BatchEntry, CodeCall, ToolPreview } from "@/acp/structured"
 import { STRUCTURED_OUTPUT_TOOL } from "@/chat/tools/output-schema"
 import { childCallId } from "@/chat/child-calls"
-import { ARGUMENTS_CHANGED, PROVENANCE_LABELS } from "@/chat/tools/model"
+import { ARGUMENTS_CHANGED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
 import { toolEntry } from "@/chat/tools/registry"
 import type { Ask, ChatEvent, ChatSession, Subagent, ToolItem } from "@/chat/types"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
@@ -294,6 +294,9 @@ describe("a delegation card", () => {
     const shown = card(subagent({ stopping: true, queuedGuidance: [{ id: 1, text: GUIDANCE }], ...overrides }), {}, [], {}, [...asks])
 
     expect(standing(shown)).toBe(word)
+    const badge = shown.querySelector('.delegation-head .tool-mark > .tool-state[role="img"]')!
+    expect(badge.getAttribute("aria-label")).toBe(word)
+    expect(badge.querySelector(word === NEEDS_ANSWER ? ".lucide-hand" : word === STOPPING ? ".lucide-square" : ".tool-spinner")).not.toBeNull()
   })
 
   test.each<[string, Partial<Subagent>, string[], string]>([
@@ -364,6 +367,7 @@ describe("a delegation card", () => {
     const shown = card(subagent({ state: "completed", blocked: true, output: RESULT }), { [CHILD]: conversation(CHILD, [readFile(1)]) })
 
     expect(standing(shown)).toBe(ENDINGS.blocked)
+    expect(shown.querySelector(".delegation-head .tool-state[data-problem] .lucide-triangle-alert")).not.toBeNull()
     expect(shown.querySelector(".delegation-head")!.getAttribute("data-tone")).toBe("warning")
     for (const tab of ["Results", "Activity", BRIEF, CHILD_DETAILS]) {
       selectTab(shown, tab)
@@ -423,6 +427,7 @@ describe("a delegation card", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })
     const [row] = steps(shown)
     expect(row.dataset.displaced).toBeUndefined()
+    expect(nestedSteps(row).map((step) => step.querySelector(".tool-mark > .tool-state")?.getAttribute("aria-label"))).toEqual([STATE_LABELS.succeeded, STATE_LABELS.failed, STATE_LABELS.running])
     expect(row.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.present)
     expect(nestedSteps(row).map((step) => [step.dataset.status, step.querySelector(".tool-target")!.textContent])).toEqual([
       ["succeeded", BATCH_ENTRIES[0].summary],
@@ -436,7 +441,8 @@ describe("a delegation card", () => {
     const [batch, latest] = steps(shown)
     expect(batch.dataset.displaced).toBe("true")
     expect(batch.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.past)
-    expect(batch.querySelector(":scope > .tool-header .tool-state")!.hasAttribute("data-execution")).toBe(false)
+    expect(batch.querySelector(":scope > .tool-header .tool-mark > .tool-icon:only-child")).not.toBeNull()
+    expect(latest.querySelector(".tool-mark > .tool-icon + .tool-state .tool-spinner")).not.toBeNull()
     expect(nestedSteps(batch).map((step) => step.dataset.status)).toEqual(["succeeded", "failed", "running"])
     expect([latest.dataset.now, latest.querySelector(".tool-verb")!.textContent]).toEqual(["true", PHASE_WORDS.thought.now])
   })
@@ -465,7 +471,7 @@ describe("a delegation card", () => {
   test("a reply and a compaction draw no icon of their own, as in the TUI", () => {
     const compacted: ChatEvent = { type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "compaction_done" } } as never }
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, [thought("first"), said("agent_message_chunk", "reply", RESULT), compacted]) })
-    expect(steps(shown).map((step) => [step.dataset.phase, step.querySelector(".tool-icon")!.tagName.toLowerCase()])).toEqual([["thought", "svg"], ["reply", "span"], ["compaction", "span"]])
+    expect(steps(shown).map((step) => [step.dataset.phase, !!step.querySelector(".tool-mark")!.querySelector(".tool-icon")])).toEqual([["thought", true], ["reply", false], ["compaction", false]])
   })
 
   test("the window counts every earlier step, while the facts count only calls", () => {

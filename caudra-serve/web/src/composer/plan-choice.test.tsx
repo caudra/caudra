@@ -59,7 +59,7 @@ test("a prompt refused for a Plan choice asks the TUI's question, with the promp
   expect({
     title: dialog.querySelector("h2")?.textContent,
     body: [...dialog.querySelectorAll("p")].map((line) => line.textContent),
-    choices: [...dialog.querySelectorAll("button:not([hidden])")].map((choice) => choice.textContent),
+    choices: [...dialog.querySelectorAll("button:not([hidden], [data-fold-toggle])")].map((choice) => choice.textContent),
     draft: store.getState().drafts[SESSION]?.text,
   }).toEqual({
     title: PLAN_CHOICE_TEXTS.title,

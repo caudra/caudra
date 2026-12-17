@@ -6,7 +6,7 @@ import { DISMISS } from "@/chat/ask-words"
 import { CITE_CONVERSATION } from "#web/chat/cite-source"
 import { useDensity } from "#web/chat/density"
 import { AT_END_PX, follow, FOLLOWING, JUMP_TO_LATEST, LIST_TOP_PX, SCROLL_INPUT_MS, unseenLabel, type FollowEvent, type FollowState, type ReadingPosition } from "@/chat/follow"
-import { FollowOutput } from "#web/chat/follow-output"
+import { FollowOutput, ReleaseOutput } from "#web/chat/follow-output"
 import { inCapturedWindow } from "#web/chat/following-window"
 import { NearRoot } from "#web/chat/near"
 import { CALL_UNAVAILABLE, FINDING_CALL, lastRowOf, SHOWING_CALL } from "@/chat/reveal"
@@ -277,6 +277,7 @@ export const MessageList = memo(function MessageList({
     return { anchorIndex, anchorOffset: LIST_TOP_PX, onSizeChanged: letGo, onReady: ({ size }: { size: number }) => letGo(size) }
   }, [anchorIndex, dispatch])
   const toEnd = useCallback(() => void list.current?.scrollToEnd({ animated: false }), [])
+  const releaseOutput = useCallback(() => dispatch({ type: "released" }), [dispatch])
   const followOutput = useCallback(() => {
     if (current.current.mode === "following") toEnd()
   }, [toEnd])
@@ -449,7 +450,7 @@ export const MessageList = memo(function MessageList({
   const unseen = unseenLabel(state)
   const restored = opened.mode === "released" && opened.position !== null ? rows.findIndex((row) => row.key === opened.position!.row) : -1
   return (
-    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><NearRoot value={scrollRoot}><RevealedRow value={revealedRow}>
+    <TranscriptContext value={transcript}><ConversationRunning value={running}><MediaProvider key={sessionId} transcripts={[transcript]} sessionId={rootSessionId}><FollowOutput value={followOutput}><ReleaseOutput value={releaseOutput}><NearRoot value={scrollRoot}><RevealedRow value={revealedRow}>
       <div
         ref={root}
         className="@container/timeline relative flex min-h-0 flex-1 flex-col"
@@ -631,6 +632,6 @@ export const MessageList = memo(function MessageList({
           </Button>
         )}
       </div>
-    </RevealedRow></NearRoot></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
+    </RevealedRow></NearRoot></ReleaseOutput></FollowOutput></MediaProvider></ConversationRunning></TranscriptContext>
   )
 })

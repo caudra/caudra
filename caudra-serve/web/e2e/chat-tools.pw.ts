@@ -9,6 +9,7 @@ import { DRAFT_COMMAND, DRAFT_PROMPT, DRAFT_REPLY, DRAFT_SHOWN, HOLD_PROMPT, HOL
 import { backToLatest, revealEarlier, shoot } from "./timeline"
 import { startSession } from "./actions"
 import { AT_END_PX } from "../client/src/chat/follow"
+import { MODELS_CHANGED } from "../client/src/acp/wire"
 import { THINKING_LABEL, THOUGHT_LABEL } from "../client/src/chat/reasoning-summary"
 
 const FIXTURES = new URL("../src/chat/fixtures/structured/", import.meta.url)
@@ -20,7 +21,7 @@ const SIDE_PARAGRAPHS = 30
 const DEFERRED_LINES = 6000
 const SLOP_PX = 1.5
 const WHEEL_PX = 120
-const FOLLOWING = "Following"
+const SHOW_REASONING = "Show full reasoning"
 const PAUSED = "Paused"
 const OUTPUT_BOX = "output-box"
 const PAUSED_PILL = "output-box-pill"
@@ -269,6 +270,30 @@ test("the wheel over a window scrolls the timeline until the reader clicks insid
   await page.getByTestId("stop").click()
 })
 
+test("the model picker keeps the current provider above its models", async ({ page }) => {
+  await openSession(page)
+  await page.getByTestId("picker-model").click()
+  const picker = page.getByRole("dialog", { name: "Choose a model" })
+  await expect(picker.getByRole("list", { name: "Models", exact: true })).toBeVisible()
+  const providers = ["North", "South"]
+  const models = providers.flatMap((provider) => Array.from({ length: 30 }, (_, index) => ({
+    id: `${provider}/${index}`, name: `Model ${index}`, provider, contextWindow: 8192, fast: false, efforts: []
+  })))
+  await heard(page, MODELS_CHANGED, { defaultModel: models[0].id, models })
+  for (const name of providers) {
+    const group = picker.getByRole("list", { name, exact: true })
+    await group.getByText("Model 15", { exact: true }).scrollIntoViewIfNeeded()
+    const heading = picker.getByRole("heading", { name, exact: true })
+    await expect.poll(() => heading.evaluate((node) => {
+      const top = node.closest('[data-slot="dialog-body"]')!.getBoundingClientRect().top
+      return Math.abs(node.parentElement!.getBoundingClientRect().top - top)
+    })).toBeLessThan(2)
+  }
+  await picker.getByRole("textbox").fill(providers[0])
+  await expect(picker.getByRole("heading", { name: providers[1] })).toHaveCount(0)
+  await expect(picker.getByText("Model 0", { exact: true })).toBeInViewport()
+})
+
 test("a thought says it is thinking, with its clock, until it ends, and its open window keeps to its end", async ({ page }, info) => {
   const runtime = await openSession(page)
   await page.getByTestId("prompt").fill(THINK_PROMPT)
@@ -278,19 +303,19 @@ test("a thought says it is thinking, with its clock, until it ends, and its open
   await expect(title).toHaveText(THINKING_LABEL, { timeout: 15000 })
   await expect(thought.locator(".thought-time").getByTestId("clock")).toBeVisible()
 
-  await thought.locator("button.thought-line").click()
+  await expect(thought.locator("button.thought-line")).toHaveAttribute("aria-expanded", "true")
   const reasoning = thought.getByRole("group", { name: LIVE_REASONING, exact: true })
   await expect(reasoning).toContainText(`Step ${THINK_LINES} of`)
   const fromEnd = () => reasoning.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight)
   await expect.poll(fromEnd).toBeLessThanOrEqual(AT_END_PX)
-  await expect(thought).toContainText(FOLLOWING)
+  await expect(thought).not.toContainText("Following")
   if (info.project.name === "desktop") {
     const box = (await reasoning.boundingBox())!
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
     await page.mouse.wheel(0, -WHEEL_PX)
     await expect(thought).toContainText(PAUSED)
     await page.mouse.wheel(0, WHEEL_PX * MORE_LINES)
-    await expect(thought).toContainText(FOLLOWING)
+    await expect(thought).not.toContainText(PAUSED)
     await expect.poll(fromEnd).toBeLessThanOrEqual(AT_END_PX)
   }
 
@@ -299,6 +324,17 @@ test("a thought says it is thinking, with its clock, until it ends, and its open
   await expect(title).toHaveText(THOUGHT_LABEL)
   await expect(thought.locator(".thought-time")).toHaveText(SETTLED_TIME)
   await expect(thought.getByTestId("clock")).toHaveCount(0)
+  const first = thought.getByText("Step 1 of weighing the fixture.", { exact: true })
+  const last = thought.getByText(`Step ${THINK_LINES} of weighing the fixture.`, { exact: true })
+  await expect(first).not.toBeInViewport()
+  await expect(last).toBeInViewport()
+  await thought.getByRole("button", { name: SHOW_REASONING }).click()
+  await expect(first).toBeInViewport()
+  await thought.getByRole("button", { name: "Show less" }).click()
+  await expect(first).not.toBeInViewport()
+  await expect(last).toBeInViewport()
+  await title.click()
+  await expect(last).toHaveCount(0)
 })
 
 /** Each kind of body, drawn from its fixture, saved in both themes for a person to look at. */

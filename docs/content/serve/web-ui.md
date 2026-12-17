@@ -99,6 +99,8 @@ To install the web UI as an app, choose `Install` or `Add to Home Screen` in the
 
 `Tab` reaches every control, and the focused control always shows an outline. Dialogs and sheets return focus to the control that opened them.
 
+Select a dialog or sheet title to fold it and read the page behind it. The page stays inactive until you close the dialog or sheet. Select the title again to return to the form with your entries intact.
+
 | Where | Keys |
 |---|---|
 | File tree | The arrow keys, `Home`, and `End` move between rows. `ArrowRight` opens a folder, and `Shift+F10` opens a row's actions |

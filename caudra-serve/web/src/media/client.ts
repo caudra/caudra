@@ -3,7 +3,7 @@ import type { z } from "zod"
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { fromBase64 } from "@/lib/base64"
 import { clip } from "@/lib/clip"
-import { framePath, type NodeId } from "@/lib/node"
+import { framePath, SELF_NODE, type NodeId } from "@/lib/node"
 import { SignedOut } from "@/store/shell"
 import {
   downloadTicketSchema,
@@ -193,8 +193,11 @@ export async function fetchImage(
     return { blob, etag: null }
   }
   let url = sourceUrl(source, tree, node)
-  if (source.type === "media" && session)
-    url += `${url.includes("?") ? "&" : "?"}${new URLSearchParams({ [SESSION_FIELD]: session })}`
+  if (source.type === "media" && session) {
+    const query = new URLSearchParams({ [SESSION_FIELD]: session })
+    if ((source.node ?? tree?.node ?? node ?? SELF_NODE) !== SELF_NODE) query.set("session", session)
+    url += `?${query}`
+  }
   let response: Response
   try {
     response = await mediaRequest(url, { signal, ...(etag !== null && { headers: { "If-None-Match": etag } }) })

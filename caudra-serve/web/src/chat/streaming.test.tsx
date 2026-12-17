@@ -158,14 +158,13 @@ describe("safe streaming boundaries", () => {
 })
 
 describe("thinking summary", () => {
-  test("settled reasoning is collapsed with the server's duration", () => {
+  test("settled reasoning opens with the server's duration", () => {
     const host = document.createElement("div")
     host.innerHTML = renderToStaticMarkup(<Thinking item={{ type: "message", key: "thought", role: "thought", text: "**Cancellation boundaries**\n\nThe reasoning", durationMs: 3200 }} />)
     const line = host.querySelector(".thought-line")!
     expect(line.textContent).toBe(`${thoughtHeader("Cancellation boundaries", false)}· 3.2s`)
-    expect(line.getAttribute("aria-expanded")).toBe("false")
-    expect(host.querySelector(".thought-body")).toBeNull()
-    expect(host.textContent).not.toContain("The reasoning")
+    expect(line.getAttribute("aria-expanded")).toBe("true")
+    expect(host.querySelector(".thought-body")?.textContent).toBe("The reasoning")
   })
 
   test("the live window captures wheel only after focus, pauses its tail, and resumes", () => {
@@ -179,7 +178,6 @@ describe("thinking summary", () => {
       act(() => root!.render(<div onWheel={() => pageWheels++}><TranscriptContext value={fixedTranscript(session)}><ConversationRunning value><Thinking item={item} /></ConversationRunning></TranscriptContext></div>))
     }
     draw("# Inspecting cancellation\nEarlier reasoning.\nNewest reasoning.")
-    act(() => host.querySelector<HTMLButtonElement>("button")!.click())
     const window = host.querySelector<HTMLElement>(`[role="group"][aria-label="${LIVE_REASONING}"]`)!
     act(() => window.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true })))
     expect(pageWheels).toBe(1)
@@ -193,7 +191,7 @@ describe("thinking summary", () => {
     const resume = [...host.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === RESUME)!
     act(() => resume.click())
     expect(window.textContent).toContain("Appended while paused.")
-    expect(host.textContent).toContain(FOLLOWING)
+    expect(host.textContent).not.toContain(FOLLOWING)
     expect(host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"]`)).toBe(window)
     expect(host.querySelector('[data-testid="clock"]')).not.toBeNull()
   })
@@ -208,7 +206,6 @@ describe("thinking summary", () => {
     }
     let text = Array.from({ length: 8 }, (_, index) => thoughtParagraph(index)).join("")
     draw(text)
-    act(() => host.querySelector<HTMLButtonElement>("button.thought-line")!.click())
     const first = () => host.querySelector(`[role="group"][aria-label="${LIVE_REASONING}"] .markdown > :first-child`)!
     expect(first().textContent).toContain("Step 0")
     text += thoughtParagraph(8)

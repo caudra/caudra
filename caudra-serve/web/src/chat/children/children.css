@@ -23,7 +23,7 @@
   gap: 0.375rem;
 }
 /* Under another row the card is no box: its head is a row, and what it holds
- * hangs on one rail under the head's state icon. */
+ * hangs on one rail under the head's icon. */
 .delegation[data-nested] > .delegation-body {
   margin-left: var(--rail-indent);
   padding-left: 0.25rem;
@@ -38,10 +38,6 @@
 .delegation-head {
   gap: 0.5rem;
   padding-left: 0.375rem;
-}
-.tool-state[data-execution="cancelling"] svg {
-  width: 0.625rem;
-  height: 0.625rem;
 }
 .delegation-label {
   flex: 1 1 0;
@@ -225,7 +221,7 @@
 .delegation-steps[data-depth="1"],
 .delegation-steps[data-depth="2"],
 .delegation-steps[data-calls] {
-  margin-left: 0.4375rem;
+  margin-left: calc(var(--row-glyph) / 2);
   padding-left: 0.5rem;
   border-left: 1px solid var(--border);
 }
@@ -239,7 +235,7 @@
 }
 .delegation-earlier {
   min-height: 1.5rem;
-  padding-left: 1.375rem;
+  padding-left: calc(var(--row-column) + 0.375rem);
   font-size: 0.75rem;
   line-height: 1.5rem;
   color: var(--muted-foreground);

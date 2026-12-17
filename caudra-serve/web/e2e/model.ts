@@ -177,6 +177,7 @@ export const CITE_FOLLOWUP_REPLY = "The quoted context reached the model."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."
 export const MEDIA_REPLY = "The media preview is ready."
 export const MEDIA_FIXTURE = "media-fixture.png"
+export const TUI_IMAGE_PROMPT = "View the fixture and wait for the linked browser."
 export const MEDIA_CHILD_PROMPT = "Start a background child that looks at the chart."
 export const MEDIA_CHILD_STARTED = "The chart child is looking in the background."
 export const MEDIA_CHILD_TASK = "Look at the chart for the browser lightbox check."
@@ -661,6 +662,7 @@ export const SCENARIOS: Scenario[] = [{
     { tool: draftedDrawingCall(`return ${COLOUR_BOX}`) },
     { text: DRAWING_STOP_REPLY },
   ] },
+  { prompt: TUI_IMAGE_PROMPT, turns: [viewFixture, { text: HOLD_STATUS, hold: true }] },
   { prompt: MEDIA_PROMPT, turns: [
     viewFixture,
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },

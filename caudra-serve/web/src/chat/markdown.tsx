@@ -342,6 +342,7 @@ export function Markdown({
   className,
   density = "compact",
   streaming = false,
+  paginate = true,
   html = false,
   page,
   onTaskToggle,
@@ -350,6 +351,7 @@ export function Markdown({
   className?: string
   density?: Density
   streaming?: boolean
+  paginate?: boolean
   html?: boolean
   /** For a file's preview with `html`: the prefix of every id in it, headings given GitHub's
    * anchors under it, and each element marked with where its source starts. The file shows
@@ -358,7 +360,7 @@ export function Markdown({
   onTaskToggle?: (offset: number) => void
 }) {
   const [pages, setPages] = useState(1)
-  const { shown: clipped, hidden, uncounted } = page === undefined ? clipText(text, pages) : { shown: text, hidden: 0, uncounted: false }
+  const { shown: clipped, hidden, uncounted } = paginate && page === undefined ? clipText(text, pages) : { shown: text, hidden: 0, uncounted: false }
   const shown = useMemo(() => {
     const math = mathDelimiters(clipped)
     return streaming ? streamingText(math) : math

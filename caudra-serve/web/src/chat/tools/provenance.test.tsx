@@ -62,6 +62,9 @@ describe("what a row's detail says of how its call came to run", () => {
 
     expect(header.querySelector(".tool-qualifier")?.textContent).toBe(said)
     expect(header.querySelector(".tool-qualifier")?.getAttribute("title")).toBe(said)
+    const badge = header.querySelector('.tool-mark > .tool-icon[aria-hidden="true"] + .tool-state[role="img"]')!
+    expect(badge.getAttribute("aria-label")).toBe(said)
+    expect(badge.querySelector(".lucide-minus")).not.toBeNull()
     expect(spoken.filter((node) => /abandoned/i.test(node.getAttribute("aria-label") ?? node.textContent ?? ""))).toHaveLength(1)
   })
 

@@ -3,6 +3,7 @@ import { cn } from "cn"
 import { AlertDialog as AlertDialogPrimitive } from "radix-ui"
 
 import { Button } from "#web/components/ui/button"
+import { FoldScope, titleText, useFold } from "#web/components/ui/fold"
 
 function AlertDialog({
   ...props
@@ -45,22 +46,31 @@ function AlertDialogOverlay({
 function AlertDialogContent({
   className,
   size = "default",
+  children,
+  onKeyDown,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Content> & {
   size?: "default" | "sm"
 }) {
+  const { fold, state, withholds } = useFold(true)
   return (
     <AlertDialogPortal>
-      <AlertDialogOverlay />
+      <AlertDialogOverlay data-fold={state} />
       <AlertDialogPrimitive.Content
         data-slot="alert-dialog-content"
         data-size={size}
+        data-fold={state}
         className={cn(
           "group/alert-dialog-content fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-full -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-hidden rounded-xl bg-popover p-4 text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none data-[size=default]:max-w-xs data-[size=sm]:max-w-xs data-[size=default]:sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
           className
         )}
         {...props}
-      />
+        onKeyDown={(event) => {
+          if (!withholds(event)) onKeyDown?.(event)
+        }}
+      >
+        <FoldScope fold={fold}>{children}</FoldScope>
+      </AlertDialogPrimitive.Content>
     </AlertDialogPortal>
   )
 }
@@ -128,17 +138,22 @@ function AlertDialogMedia({
 
 function AlertDialogTitle({
   className,
+  asChild,
+  children,
   ...props
 }: React.ComponentProps<typeof AlertDialogPrimitive.Title>) {
   return (
     <AlertDialogPrimitive.Title
       data-slot="alert-dialog-title"
       className={cn(
-        "font-heading text-base font-medium sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2",
+        "justify-self-stretch font-heading text-base font-medium wrap-break-word sm:group-data-[size=default]/alert-dialog-content:group-has-data-[slot=alert-dialog-media]/alert-dialog-content:col-start-2",
         className
       )}
+      asChild={asChild}
       {...props}
-    />
+    >
+      {titleText(children, { asChild, className })}
+    </AlertDialogPrimitive.Title>
   )
 }
 

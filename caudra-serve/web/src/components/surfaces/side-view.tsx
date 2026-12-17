@@ -165,6 +165,7 @@ export function SideView({ mode, close, closeLabel, openers, label, icon: Icon, 
           ref={view as RefObject<HTMLDivElement>}
           side="bottom"
           showCloseButton={false}
+          foldable={false}
           aria-describedby={undefined}
           className="child-view"
           onOpenAutoFocus={(event) => {

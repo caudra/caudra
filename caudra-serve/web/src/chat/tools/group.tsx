@@ -33,7 +33,7 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
   const single = row.ids.length === 1
   const childServices = useMemo(() => single || open ? services : { ...services, showDecisions: false }, [single, open, services])
   const shown = single || open ? row.ids : tools.flatMap((tool) => (standsOut(tool.call) ? [tool.key] : []))
-  const tone = summary.failed > 0 ? "failed" : summary.problems > 0 ? "warning" : undefined
+  const tone = summary.state.execution === "awaitingApproval" ? "attention" : summary.failed > 0 ? "failed" : summary.problems > 0 ? "warning" : undefined
   return (
     <section ref={awayRef} className={single ? "work-group" : `work-group ${STICKY_SCOPE}`} data-testid="work-group" data-open={single || open} data-single={single || undefined}>
       {!single && (
@@ -47,8 +47,7 @@ export const WorkGroup = memo(function WorkGroup({ row }: { row: GroupRow }) {
               setOpen(!open)
             }}
           >
-            <StateSlot execution={summary.state.execution} label={summary.state.label} problem={summary.state.problem} abandoned={summary.state.abandoned} />
-            <LayersIcon className="tool-icon" aria-hidden />
+            <StateSlot icon={LayersIcon} state={summary.state} />
             <span className="tool-summary">{summary.text}</span>
           </button>
           {!open && <DecisionChips warnings decisions={loudDecisions(tools)} />}

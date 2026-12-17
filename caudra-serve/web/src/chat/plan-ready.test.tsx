@@ -107,7 +107,9 @@ test("folding hides the choices under the card's title until unfolded, and the n
   const fold = () => document.querySelector<HTMLButtonElement>(FOLD)!
   const choices = () => document.querySelector<HTMLElement>(CHOICES)!
 
-  act(() => fold().click())
+  const title = fold().querySelector("span")!
+  expect(title.textContent).toBe(PLAN_READY_TEXTS.title)
+  act(() => title.click())
   expect({ hidden: choices().hidden, expanded: fold().getAttribute("aria-expanded"), label: fold().getAttribute("aria-label") }).toEqual({
     hidden: true,
     expanded: "false",
