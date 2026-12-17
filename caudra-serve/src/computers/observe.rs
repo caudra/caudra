@@ -12,7 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::tools::native::computer::wire::{
     ActReply, ActResult, AgentRequest, DEFAULT_WAIT_SECS, ElementOp, ElementReply, FoundReply,
-    InputReply, MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply, PreviewReply, WaitForReply,
+    MAX_WAIT_SECS, MIN_WAIT_SECS, MarksReply, ObserveReply, PreviewReply, WaitForReply,
 };
 use caudra_browser::marks;
 use caudra_computer::backend::Command;
@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 use tokio::time::{self, Instant};
 
-use super::desktop::{bounded_run, on_display, screenshot_reply};
+use super::desktop::{bounded_run, input_reply, on_display, screenshot_reply};
 use super::{ComputerRefusal, ComputerService};
 
 const CLICK: &str = "click";
@@ -504,26 +504,17 @@ fn failure_reason(failure: &SendFailure) -> String {
     }
 }
 
-/// The input's report once `sent` inputs went out with `effect`.
-fn input_reply(effect: Effect, sent: usize) -> InputReply {
-    InputReply {
-        sent,
-        changed: effect.changed,
-        changed_near: effect.changed_near,
-        settled: effect.settled,
-        screenshot: effect.screenshot.map(screenshot_reply),
-        screenshot_error: effect.screenshot_error,
-    }
-}
-
+/// How the input ended once `sent` inputs went out with `effect`. A caret-sized change answers
+/// `unchanged` with the note as its reason, so the agent looks before trying again.
 fn sent(effect: Effect, sent: usize) -> ActReply {
-    let result = match (effect.settled, effect.changed) {
-        (true, Some(true)) => ActResult::Changed,
-        (true, Some(false)) => ActResult::Unchanged,
-        _ => ActResult::SentEffectUnknown,
+    let (result, reason) = match (effect.settled, effect.changed, effect.note) {
+        (true, Some(true), _) => (ActResult::Changed, None),
+        (true, Some(false), _) => (ActResult::Unchanged, None),
+        (true, None, Some(note)) => (ActResult::Unchanged, Some(note)),
+        _ => (ActResult::SentEffectUnknown, Some(EFFECT_UNKNOWN)),
     };
     ActReply {
-        reason: (result == ActResult::SentEffectUnknown).then(|| EFFECT_UNKNOWN.to_owned()),
+        reason: reason.map(str::to_owned),
         result,
         input: Some(input_reply(effect, sent)),
     }
@@ -539,12 +530,20 @@ fn unknown(reason: String, effect: Effect, sent: usize) -> ActReply {
 
 /// What a click and the typing after it did together.
 fn both(click: Effect, typing: Effect) -> Effect {
+    let changed = match (click.changed, typing.changed) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    };
+    let unknown = |effect: &Effect| effect.changed.is_none() && effect.note.is_none();
+    let note = match changed {
+        None if !unknown(&click) && !unknown(&typing) => typing.note.or(click.note),
+        _ => None,
+    };
     Effect {
-        changed: click
-            .changed
-            .zip(typing.changed)
-            .map(|(clicked, typed)| clicked || typed),
+        changed,
         changed_near: click.changed_near,
+        note,
         settled: click.settled && typing.settled,
         screenshot: typing.screenshot,
         screenshot_error: typing.screenshot_error,
@@ -702,15 +701,16 @@ mod tests {
         Bounds, DISABLED, EDITABLE, Element, Guard, Native, TERMINAL_ROLE, Window,
     };
     use caudra_computer::desktop::screen::Geometry;
-    use caudra_computer::desktop::{DesktopError, SendFailure};
+    use caudra_computer::desktop::{CARET_SIZED, DesktopError, Effect, SendFailure};
     use http::StatusCode;
     use test_case::test_case;
     use tokio::time::Instant;
 
     use super::{
-        ComputerRefusal, ELEMENT_DISABLED, FIRST_POLL, HELPER_SCRIPT, MAX_WAIT_SECS, NOT_EDITABLE,
-        SHELL, TOOK_CONTROL_MID_INPUT, Tree, WAIT_CUT, WAIT_TIMED_OUT, WAIT_TOOK_CONTROL,
-        WAIT_WINDOW_CHANGED, Wait, first_send_failed, helper_command, planned, wait_for,
+        ComputerRefusal, EFFECT_UNKNOWN, ELEMENT_DISABLED, FIRST_POLL, HELPER_SCRIPT,
+        MAX_WAIT_SECS, NOT_EDITABLE, SHELL, TOOK_CONTROL_MID_INPUT, Tree, WAIT_CUT, WAIT_TIMED_OUT,
+        WAIT_TOOK_CONTROL, WAIT_WINDOW_CHANGED, Wait, both, first_send_failed, helper_command,
+        planned, sent, wait_for,
     };
 
     const ROLE: &str = "push button";
@@ -1040,6 +1040,43 @@ mod tests {
 
         assert_eq!(acted.result, ActResult::SentEffectUnknown);
         assert_eq!(acted.reason.as_deref(), Some(TOOK_CONTROL_MID_INPUT));
+    }
+
+    fn effect(changed: Option<bool>, note: Option<&'static str>) -> Effect {
+        Effect {
+            changed,
+            changed_near: None,
+            note,
+            settled: true,
+            screenshot: None,
+            screenshot_error: None,
+        }
+    }
+
+    fn caret() -> Effect {
+        effect(None, Some(CARET_SIZED))
+    }
+
+    #[test_case(caret(), None, ActResult::Unchanged, Some(CARET_SIZED) ; "a_caret_sized_click")]
+    #[test_case(caret(), Some(effect(Some(true), None)), ActResult::Changed, None ; "a_caret_sized_click_then_typing_that_changed_more")]
+    #[test_case(caret(), Some(effect(Some(false), None)), ActResult::Unchanged, Some(CARET_SIZED) ; "a_caret_sized_click_then_typing_that_changed_nothing")]
+    #[test_case(effect(Some(false), None), Some(caret()), ActResult::Unchanged, Some(CARET_SIZED) ; "a_click_that_changed_nothing_then_caret_sized_typing")]
+    #[test_case(effect(None, None), Some(caret()), ActResult::SentEffectUnknown, Some(EFFECT_UNKNOWN) ; "a_click_whose_effect_is_unknown_then_caret_sized_typing")]
+    fn an_act_answers_how_it_ended_from_what_its_click_and_typing_changed(
+        click: Effect,
+        typing: Option<Effect>,
+        result: ActResult,
+        reason: Option<&str>,
+    ) {
+        let effect = match typing {
+            Some(typing) => both(click, typing),
+            None => click,
+        };
+
+        let acted = sent(effect, TYPED.len());
+
+        assert_eq!(acted.result, result);
+        assert_eq!(acted.reason.as_deref(), reason);
     }
 
     #[test]

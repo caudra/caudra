@@ -2,6 +2,7 @@
 //! calls run in tests without a VM.
 
 use std::collections::HashMap;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +31,8 @@ pub struct FakeDesktop {
     pause: Mutex<Option<(usize, Arc<Pause>)>>,
     /// Blocks painted over the picture, and whether each blinks: shown on every other look.
     blocks: Mutex<Vec<(Rect, bool)>>,
+    /// Blocks the next input makes appear, blinking.
+    on_input: Mutex<Vec<Rect>>,
     looks: AtomicUsize,
     /// Whether the look after the next input fails as though the guest never drew again.
     unsettle: AtomicBool,
@@ -69,6 +72,7 @@ impl Default for FakeDesktop {
             closed: AtomicBool::default(),
             pause: Mutex::default(),
             blocks: Mutex::default(),
+            on_input: Mutex::default(),
             looks: AtomicUsize::default(),
             unsettle: AtomicBool::default(),
             unsettled: AtomicBool::default(),
@@ -112,6 +116,12 @@ impl FakeDesktop {
     /// Paints `rect` white, on every look or, `blinking`, on every other one.
     pub fn paint(&self, rect: Rect, blinking: bool) {
         lock(&self.blocks).push((rect, blinking));
+    }
+
+    /// Makes `rect` appear blinking once the next input arrives, shown on the first look after
+    /// it, as a caret does in a field the input focused.
+    pub fn blink_after_input(&self, rect: Rect) {
+        lock(&self.on_input).push(rect);
     }
 
     /// Makes the first look after the next input fail, as when the guest does not draw again
@@ -230,6 +240,11 @@ impl Desktop for FakeDesktop {
                 pause.reached.notify_one();
                 pause.resume.notified().await;
             }
+        }
+        let appeared = mem::take(&mut *lock(&self.on_input));
+        if !appeared.is_empty() {
+            lock(&self.blocks).extend(appeared.into_iter().map(|rect| (rect, true)));
+            self.looks.store(0, Ordering::Relaxed);
         }
         Ok(())
     }

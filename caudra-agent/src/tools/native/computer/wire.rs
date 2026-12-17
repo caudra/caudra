@@ -514,8 +514,8 @@ pub struct ScreenshotReply {
 /// What pointer and key calls answer: the events sent, whether the screen changed once it
 /// settled, anywhere and around a pointer call's target, and the screenshot the call asked for.
 /// `settled` is false when the desktop did not draw its screen again after the input, which
-/// leaves what changed unknown, and `screenshot_error` tells why a screenshot asked for is
-/// missing.
+/// leaves what changed unknown, `note` tells why `changed` is unknown on a settled screen, and
+/// `screenshot_error` tells why a screenshot asked for is missing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InputReply {
     pub sent: usize,
@@ -523,6 +523,8 @@ pub struct InputReply {
     pub changed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_near: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default = "settled_default", skip_serializing_if = "is_settled")]
     pub settled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,8 +622,8 @@ pub enum ActResult {
     Unchanged,
 }
 
-/// What `act` answers: how it ended, why when the input was not sent or its effect is unknown,
-/// and the input's report once it was sent.
+/// What `act` answers: how it ended, why when the input was not sent, its effect is unknown, or
+/// only a caret-sized area changed, and the input's report once it was sent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActReply {
     pub result: ActResult,

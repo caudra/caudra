@@ -12,6 +12,11 @@ use super::input::Point;
 use super::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 use super::shots::{self, Encoded, ShotError};
 
+/// The widest change that counts as caret-sized: a block text cursor, which xfce4-terminal
+/// draws 10 by 19 desktop pixels, with room for a larger font.
+pub const CARET_MAX_WIDTH: u16 = 16;
+/// The tallest change that counts as caret-sized.
+pub const CARET_MAX_HEIGHT: u16 = 48;
 /// The screen around a target that must still look as its screenshot showed it.
 pub const PATCH_WIDTH: u16 = 240;
 pub const PATCH_HEIGHT: u16 = 108;
@@ -124,6 +129,45 @@ pub(crate) fn whole(frame: &Frame) -> Rect {
         y: 0,
         width: frame.geometry.width,
         height: frame.geometry.height,
+    }
+}
+
+/// How much of the screen changed between two looks, apart from what animates on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Nothing,
+    /// Everything that changed fits in one box no larger than a text cursor, as a blinking caret
+    /// or a ticked checkbox does, too small to tell an effect from the caret.
+    CaretSized,
+    Larger,
+}
+
+/// How much of `after` looks different from `before` in the pixels `animated` leaves out.
+/// Screens of different sizes differ in full.
+pub fn change(before: &Frame, after: &Frame, animated: &Animated) -> Change {
+    if size(before) != size(after) {
+        return Change::Larger;
+    }
+    if Arc::ptr_eq(&before.pixels, &after.pixels) {
+        return Change::Nothing;
+    }
+    let width = usize::from(before.geometry.width);
+    let mut changed: Option<(usize, usize, usize, usize)> = None;
+    let larger = each_change(before, after, &whole(before), |index| {
+        if animated.0.contains(&index) {
+            return false;
+        }
+        let (x, y) = (index % width, index / width);
+        let (left, top, right, bottom) = changed.unwrap_or((x, y, x, y));
+        let bounds = (left.min(x), top.min(y), right.max(x), bottom.max(y));
+        changed = Some(bounds);
+        bounds.2 - bounds.0 >= usize::from(CARET_MAX_WIDTH)
+            || bounds.3 - bounds.1 >= usize::from(CARET_MAX_HEIGHT)
+    });
+    match (larger, changed) {
+        (true, _) => Change::Larger,
+        (false, Some(_)) => Change::CaretSized,
+        (false, None) => Change::Nothing,
     }
 }
 
@@ -253,7 +297,10 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{Animated, PATCH_HEIGHT, PATCH_WIDTH, TargetCheck, differs, patch_around, preview};
+    use super::{
+        Animated, CARET_MAX_HEIGHT, CARET_MAX_WIDTH, Change, PATCH_HEIGHT, PATCH_WIDTH,
+        TargetCheck, change, differs, patch_around, preview,
+    };
     use crate::desktop::input::Point;
     use crate::desktop::screen::{BYTES_PER_PIXEL, Frame, Geometry, Rect};
 
@@ -384,6 +431,38 @@ mod tests {
 
         assert_eq!(check.changed(&later), changed);
         assert_eq!(animated.exceeds(WIDTH, &regions), too_busy);
+    }
+
+    #[test_case(&[] , Change::Nothing ; "nothing")]
+    #[test_case(&[(MIDDLE, CARET_MAX_WIDTH, CARET_MAX_HEIGHT)], Change::CaretSized ; "a_block_as_large_as_a_caret")]
+    #[test_case(&[(MIDDLE, CARET_MAX_WIDTH + 1, 1)], Change::Larger ; "a_line_wider_than_a_caret")]
+    #[test_case(&[(MIDDLE, 1, CARET_MAX_HEIGHT + 1)], Change::Larger ; "a_line_taller_than_a_caret")]
+    #[test_case(&[(MIDDLE, 1, 1), (FAR, 1, 1)], Change::Larger ; "two_specks_far_apart")]
+    fn a_change_is_caret_sized_when_one_caret_covers_all_of_it(
+        blocks: &[(Point, u16, u16)],
+        expected: Change,
+    ) {
+        let before = blank();
+        let after = blocks.iter().fold(blank(), |frame, (at, width, height)| {
+            painted(&frame, *at, *width, *height)
+        });
+
+        assert_eq!(change(&before, &after, &Animated::default()), expected);
+    }
+
+    #[test]
+    fn a_blinking_caret_learned_as_animated_leaves_nothing_changed() {
+        let mut animated = Animated::default();
+        animated.add(
+            &caret(true),
+            &caret(false),
+            &[patch_around(&geometry(), MIDDLE)],
+        );
+
+        assert_eq!(
+            change(&caret(false), &caret(true), &animated),
+            Change::Nothing
+        );
     }
 
     #[test]

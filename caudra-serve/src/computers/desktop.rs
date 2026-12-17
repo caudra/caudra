@@ -16,7 +16,9 @@ use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
 use caudra_computer::desktop::control::{AgentCursor, GuestWrite, HoldEnd, HoldError, Owner};
 use caudra_computer::desktop::input::{self, Button, Input, Point};
 use caudra_computer::desktop::shots::DEFAULT_MAX_DIMENSION;
-use caudra_computer::desktop::{Act, DesktopError, DesktopTarget, Desktops, Screenshot, keys};
+use caudra_computer::desktop::{
+    Act, DesktopError, DesktopTarget, Desktops, Effect, Screenshot, keys,
+};
 use caudra_computer::registry::{Computers, RegistryError};
 use caudra_storage::id::ComputerId;
 use http::StatusCode;
@@ -115,14 +117,7 @@ pub(super) async fn answer(
             let sent = act.inputs.len();
             let max = screenshot.then_some(DEFAULT_MAX_DIMENSION);
             let effect = desktops.send(&target, session, act, control, max).await?;
-            Ok(json!(InputReply {
-                sent,
-                changed: effect.changed,
-                changed_near: effect.changed_near,
-                settled: effect.settled,
-                screenshot: effect.screenshot.map(screenshot_reply),
-                screenshot_error: effect.screenshot_error,
-            }))
+            Ok(json!(input_reply(effect, sent)))
         }
     }
 }
@@ -332,6 +327,19 @@ pub(super) fn screenshot_reply(shot: Screenshot) -> ScreenshotReply {
         width: shot.width,
         height: shot.height,
         screenshot_id: shot.id,
+    }
+}
+
+/// The input's report once `sent` inputs went out with `effect`.
+pub(super) fn input_reply(effect: Effect, sent: usize) -> InputReply {
+    InputReply {
+        sent,
+        changed: effect.changed,
+        changed_near: effect.changed_near,
+        note: effect.note.map(str::to_owned),
+        settled: effect.settled,
+        screenshot: effect.screenshot.map(screenshot_reply),
+        screenshot_error: effect.screenshot_error,
     }
 }
 

@@ -33,7 +33,7 @@ use self::a11y::{A11yError, Made, Observation, Observations, Shown, Tree};
 use self::control::{AgentCursor, Controls, Fence, HoldError, Refusal};
 use self::input::{Input, Point};
 use self::keys::KeyError;
-use self::patch::{Animated, TargetCheck};
+use self::patch::{Animated, Change, TargetCheck};
 use self::rfb::RfbDesktop;
 use self::screen::{Cursor, Frame, Geometry, Rect};
 use self::shots::{Aim, ShotError, Shots, Taken, Unfelt};
@@ -45,6 +45,8 @@ const VNC_BASE_PORT: u16 = 5900;
 const CONCURRENT_ENCODES: usize = 2;
 pub const NO_SESSION: &str = "the desktop has no session open. Take a screenshot first.";
 const NOT_SERIALIZED: &str = "the call holds another desktop's input than the one it sends to";
+pub const CARET_SIZED: &str =
+    "Only a caret-sized area changed. Take a screenshot to see the effect.";
 /// How often, and how many times, the screen around a target that changed since its screenshot
 /// is looked at again before the call is refused, so a caret blinking once a second shows itself.
 const ANIMATION_SAMPLE: Duration = Duration::from_millis(100);
@@ -97,7 +99,7 @@ pub enum DesktopError {
     )]
     Unsettled,
     #[error(
-        "the same call on the same spot changed nothing last time, and the screen has not changed since, so it was not sent again. Take a new screenshot and try something else."
+        "the same call on the same spot changed nothing larger than a caret last time, and the screen has not changed since, so it was not sent again. Take a new screenshot and try something else."
     )]
     Repeated,
     #[error(transparent)]
@@ -258,14 +260,16 @@ impl From<Refusal> for SendFailure {
     }
 }
 
-/// What the agent's input did to the screen, unknown where the screen after it could not be read
-/// or the user took the desktop before it was.
+/// What the agent's input did to the screen, unknown where the screen after it could not be read,
+/// the user took the desktop before it was, or only a caret-sized area changed.
 #[derive(Debug)]
 pub struct Effect {
     /// Whether anything on the screen changed.
     pub changed: Option<bool>,
     /// Whether the screen around a pointer call's targets changed.
     pub changed_near: Option<bool>,
+    /// Why `changed` is unknown on a screen that settled: [`CARET_SIZED`].
+    pub note: Option<&'static str>,
     /// False when the desktop did not redraw its screen after the input in time.
     pub settled: bool,
     pub screenshot: Option<Screenshot>,
@@ -278,6 +282,7 @@ impl Effect {
         Self {
             changed: None,
             changed_near: None,
+            note: None,
             settled,
             screenshot: None,
             screenshot_error: screenshot.map(|_| reason.to_string()),
@@ -671,12 +676,20 @@ impl Desktops {
                 &DesktopError::TookControl,
             ));
         }
-        let changed = patch::differs(&before, &after, None, &animated);
-        let changed_near = regions.map(|regions: Vec<Rect>| {
+        let change = patch::change(&before, &after, &animated);
+        let changed = match change {
+            Change::Nothing => Some(false),
+            Change::CaretSized => None,
+            Change::Larger => Some(true),
+        };
+        let changed_near =
             regions
-                .iter()
-                .any(|region| patch::differs(&before, &after, Some(region), &animated))
-        });
+                .filter(|_| change != Change::CaretSized)
+                .map(|regions: Vec<Rect>| {
+                    regions
+                        .iter()
+                        .any(|region| patch::differs(&before, &after, Some(region), &animated))
+                });
         let (screenshot, screenshot_error) = match screenshot {
             Some(max) => {
                 let shoot = Shoot {
@@ -693,7 +706,7 @@ impl Desktops {
             None => (None, None),
         };
         if let Some(inputs) = sent {
-            let unfelt = (!changed).then_some(Unfelt {
+            let unfelt = (change != Change::Larger).then_some(Unfelt {
                 inputs,
                 after,
                 animated,
@@ -701,8 +714,9 @@ impl Desktops {
             lock(&self.shots).felt(target.computer, session, unfelt);
         }
         Ok(Effect {
-            changed: Some(changed),
+            changed,
             changed_near,
+            note: (change == Change::CaretSized).then_some(CARET_SIZED),
             settled: true,
             screenshot,
             screenshot_error,
@@ -785,16 +799,17 @@ impl Desktops {
     }
 }
 
-/// Whether the screen `now` still looks as `then` did, apart from what `animated` holds. When it
-/// does not, the screen is looked at again a few times and what changes between the looks joins
-/// `animated`, so a caret blinking once a second gives the same answer whatever its phase.
+/// Whether the screen `now` still looks as `then` did, apart from what `animated` holds and a
+/// caret-sized change. When it does not, the screen is looked at again a few times and what
+/// changes between the looks joins `animated`, so something animating on its own gives the same
+/// answer whatever its phase.
 async fn still(
     desktop: &Arc<dyn Desktop>,
     then: &Frame,
     now: &Frame,
     animated: &mut Animated,
 ) -> bool {
-    if !patch::differs(then, now, None, animated) {
+    if patch::change(then, now, animated) != Change::Larger {
         return true;
     }
     if then.geometry != now.geometry {
@@ -807,7 +822,7 @@ async fn still(
             return false;
         };
         animated.add(&last, &next, &[patch::whole(&last)]);
-        if !patch::differs(then, &next, None, animated) {
+        if patch::change(then, &next, animated) != Change::Larger {
             return true;
         }
         last = next;
@@ -835,7 +850,9 @@ mod tests {
     use super::keys;
     use super::screen::Rect;
     use super::shots::{DEFAULT_MAX_DIMENSION, ShotError};
-    use super::{Act, Desktop, DesktopError, DesktopTarget, Desktops, Effect, NO_SESSION, lock};
+    use super::{
+        Act, CARET_SIZED, Desktop, DesktopError, DesktopTarget, Desktops, Effect, NO_SESSION, lock,
+    };
 
     const PORT: u16 = 41000;
     const GUEST_PORT: u16 = 5901;
@@ -852,6 +869,10 @@ mod tests {
     const BESIDE: u16 = 12;
     const CURSOR_WIDTH: u16 = 8;
     const CURSOR_HEIGHT: u16 = 16;
+    /// The block cursor xfce4-terminal draws.
+    const CARET: (u16, u16) = (10, 19);
+    const CHECKBOX: (u16, u16) = (16, 16);
+    const LABEL: (u16, u16) = (40, 20);
 
     /// Desktops whose every session is a new fake, kept in the order they opened.
     fn desktops() -> (Desktops, Arc<Mutex<Vec<Arc<FakeDesktop>>>>) {
@@ -1496,6 +1517,71 @@ mod tests {
         assert_eq!(first.changed, Some(false));
         assert!(matches!(again, Err(DesktopError::Repeated)));
         assert_eq!(fake.inputs(), input::click(FROM, Button::Left, 1));
+    }
+
+    /// Opens a still desktop where a click on `FROM` makes a `width` by `height` block appear
+    /// blinking beside it, and clicks once, answering the click's screenshot and what it did.
+    async fn clicked_drawing(
+        (width, height): (u16, u16),
+    ) -> (Desktops, DesktopTarget, Arc<FakeDesktop>, String, Effect) {
+        let (desktops, target, fake) = opened();
+        fake.still();
+        let shot = desktops
+            .screenshot(&target, SESSION, None, false)
+            .await
+            .unwrap();
+        fake.blink_after_input(Rect {
+            x: FROM.0 + BESIDE,
+            y: FROM.1,
+            width,
+            height,
+        });
+        let click = click_on(&desktops, &target, &shot.id);
+        let effect = desktops
+            .send(&target, SESSION, click, None, None)
+            .await
+            .unwrap();
+        (desktops, target, fake, shot.id, effect)
+    }
+
+    #[test_case(CARET ; "a_caret_that_appeared")]
+    #[test_case(CHECKBOX ; "a_ticked_checkbox_too_as_an_accepted_trade_off")]
+    #[tokio::test(start_paused = true)]
+    async fn a_click_that_changed_only_a_caret_sized_area_leaves_it_unknown_and_refuses_a_repeat(
+        size: (u16, u16),
+    ) {
+        let (desktops, target, fake, shot, first) = clicked_drawing(size).await;
+
+        let again = desktops
+            .send(
+                &target,
+                SESSION,
+                click_on(&desktops, &target, &shot),
+                None,
+                None,
+            )
+            .await;
+
+        assert_eq!((first.changed, first.changed_near), (None, None));
+        assert_eq!(first.note, Some(CARET_SIZED));
+        assert!(matches!(again, Err(DesktopError::Repeated)), "{again:?}");
+        assert_eq!(fake.inputs(), input::click(FROM, Button::Left, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_click_that_changed_more_than_a_caret_counts_as_changed_and_arms_no_guard() {
+        let (desktops, target, fake, _, first) = clicked_drawing(LABEL).await;
+
+        let armed = lock(&desktops.shots)
+            .repeated(target.computer, SESSION, &fake.inputs())
+            .is_some();
+
+        assert_eq!(
+            (first.changed, first.changed_near),
+            (Some(true), Some(true))
+        );
+        assert_eq!(first.note, None);
+        assert!(!armed);
     }
 
     #[tokio::test]

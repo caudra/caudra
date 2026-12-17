@@ -115,13 +115,9 @@ const BESIDE_CURSOR: u32 = 16;
 const CLICK_STEP: u32 = 12;
 /// Clicks beside the blinking cursor, each through the screenshot the last one returned.
 const CLICKS_BESIDE_CURSOR: u32 = 3;
-/// Clicks beside the still cursor the test may take until one changes nothing on the whole
-/// screen, which the panel's clock can change at any moment.
+/// Clicks beside the blinking cursor the test may take until one changes nothing larger than
+/// the cursor on the whole screen, which the panel's clock can change at any moment.
 const REPEAT_ATTEMPTS: u32 = 3;
-const STEADY_CURSOR: &str =
-    "xfconf-query -c xfce4-terminal -p /misc-cursor-blinks -n -t bool -s false";
-/// Longer than the cursor's blink, so a cursor that looks the same across it has stopped.
-const STILL_WATCH: Duration = Duration::from_millis(1500);
 const OPEN_EDITOR: &str = "setsid -f mousepad >/dev/null 2>&1";
 const EDITOR_WINDOW: &str = "xdotool search --sync --onlyvisible --class mousepad";
 const EDITOR_TITLE_END: &str = "Mousepad";
@@ -302,7 +298,7 @@ async fn drive_desktop(computers: &Arc<Computers>, name: &str, archive: &Path) -
     })
     .await?;
     ensure!(changed, "the terminal looks the same after typing");
-    click_beside_cursor(computers, name, &desktops, &target, window).await?;
+    click_beside_cursor(&desktops, &target, window).await?;
     desktops
         .send(
             &target,
@@ -643,13 +639,10 @@ fn click_on(name: &str, observed: &ObserveReply, role: &str, label: &str) -> Res
 
 /// Finds the terminal's blinking cursor in `window`, then clicks right of it a few times, each a
 /// step further right through the screenshot the click before returned, so the cursor blinks
-/// between a screenshot and the click that aims through it. Then stops the cursor blinking, and
-/// once a click beside it changed nothing, a click on the same spot must be refused as a repeat.
-/// Whether the blinking cursor changed the screen around a click depends on its phase as the
-/// click's screenshot and the click land, so the repeat waits for a still cursor.
+/// between a screenshot and the click that aims through it. Once a click beside it changed
+/// nothing larger than the cursor, whatever the cursor's phase, a click on the same spot must be
+/// refused as a repeat.
 async fn click_beside_cursor(
-    computers: &Computers,
-    name: &str,
     desktops: &Desktops,
     target: &DesktopTarget,
     window: &Window,
@@ -695,36 +688,26 @@ async fn click_beside_cursor(
         clicking.elapsed()
     );
 
-    let steady = desktop_command(computers, name, target, STEADY_CURSOR).await?;
-    ensure!(steady.code == 0, "{steady:?}");
-    let cursor = &cursor;
-    let still = until(|| async move {
-        let first = session.frame().await?;
-        tokio::time::sleep(STILL_WATCH).await;
-        Ok(!cursor.differs(&first, &session.frame().await?))
-    })
-    .await?;
-    ensure!(still, "the terminal's cursor never stopped blinking");
     let mut changes = Vec::new();
     for step in CLICKS_BESIDE_CURSOR..CLICKS_BESIDE_CURSOR + REPEAT_ATTEMPTS {
         let shot = desktops.screenshot(target, SESSION, None, true).await?;
         let (changed, after) =
             clicked_beside(desktops, target, &shot, beside(step), desktop).await?;
         changes.push(changed);
-        if changed != Some(false) {
+        if changed == Some(true) {
             continue;
         }
         let repeating = Instant::now();
         let again = click_through(desktops, target, &after, beside(step), desktop).await;
         ensure!(
             matches!(again, Err(DesktopError::Repeated)),
-            "a repeat of a click that changed nothing beside the cursor was not refused: {again:?}"
+            "a repeat of a click that changed nothing larger than the cursor was not refused: {again:?}"
         );
         eprintln!("refused the repeated click in {:?}", repeating.elapsed());
         return Ok(());
     }
     Err(eyre!(
-        "every click beside the still cursor changed the screen, so none could be repeated: \
+        "every click beside the blinking cursor changed more than the cursor, so none could be repeated: \
          {changes:?}"
     ))
 }

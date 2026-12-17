@@ -1680,18 +1680,21 @@ async fn acted(
     control: Option<u64>,
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
+    let pointer = points(&request);
     let reply = read_reply(checked(ctx, request, approved, control).await?)?;
     let mut answer = Map::new();
-    input_answer(ctx, reply, fresh, approved, &mut answer).await;
+    input_answer(ctx, reply, fresh, pointer, approved, &mut answer).await;
     Ok(Value::Object(answer))
 }
 
 /// Adds what sent input `reply` changed to `answer`, with the screenshot it asked for saved as
-/// [`screenshot`] saves one, or why it is missing.
+/// [`screenshot`] saves one, or why it is missing. A pointer call whose change was too small to
+/// tell answers `changed_near` as unknown too, with the note why unless `answer` has a reason.
 async fn input_answer(
     ctx: &ToolContext,
     reply: InputReply,
     fresh: AgentRequest,
+    pointer: bool,
     approved: Option<&String>,
     answer: &mut Map<String, Value>,
 ) {
@@ -1699,14 +1702,24 @@ async fn input_answer(
         sent,
         changed,
         changed_near,
+        note,
         settled,
         screenshot,
         screenshot_error,
     } = reply;
     answer.insert(SENT_FIELD.to_owned(), sent.into());
     answer.insert(CHANGED_FIELD.to_owned(), changed.into());
-    if let Some(near) = changed_near {
-        answer.insert(CHANGED_NEAR_FIELD.to_owned(), near.into());
+    match (changed_near, &note) {
+        (Some(near), _) => {
+            answer.insert(CHANGED_NEAR_FIELD.to_owned(), near.into());
+        }
+        (None, Some(_)) if pointer => {
+            answer.insert(CHANGED_NEAR_FIELD.to_owned(), Value::Null);
+        }
+        (None, _) => {}
+    }
+    if let Some(note) = note.filter(|_| !answer.contains_key(REASON_FIELD)) {
+        answer.insert(NOTE_FIELD.to_owned(), note.into());
     }
     if !settled {
         answer.insert(SETTLED_FIELD.to_owned(), settled.into());
@@ -1820,6 +1833,7 @@ async fn act(
     control: Option<u64>,
 ) -> Result<Value, String> {
     let fresh = fresh_screenshot(&request);
+    let pointer = points(&request);
     let ActReply {
         result,
         reason,
@@ -1831,7 +1845,7 @@ async fn act(
         answer.insert(REASON_FIELD.to_owned(), reason.into());
     }
     if let Some(input) = input {
-        input_answer(ctx, input, fresh, approved, &mut answer).await;
+        input_answer(ctx, input, fresh, pointer, approved, &mut answer).await;
     }
     Ok(Value::Object(answer))
 }
@@ -1849,6 +1863,19 @@ fn screenshot_asked(request: &AgentRequest) -> bool {
         | AgentRequest::Act { screenshot, .. } => *screenshot,
         _ => false,
     }
+}
+
+/// Whether `request` aims the pointer at the screen.
+fn points(request: &AgentRequest) -> bool {
+    matches!(
+        request,
+        AgentRequest::Click { .. }
+            | AgentRequest::DoubleClick { .. }
+            | AgentRequest::Move { .. }
+            | AgentRequest::Drag { .. }
+            | AgentRequest::Scroll { .. }
+            | AgentRequest::Act { .. }
+    )
 }
 
 /// Whether `request` sends pointer or keyboard input to a desktop.
@@ -2551,6 +2578,7 @@ mod tests {
     const WINDOW_TITLE: &str = "notes.txt - Mousepad";
     const BUTTON_CENTER: [u32; 2] = [640, 400];
     const STALE_REASON: &str = "the element moved since the observation";
+    const CARET_NOTE: &str = "Only a caret-sized area changed.";
     const HELPER_FAILED_REASON: &str = "the accessibility helper failed: it exited with code 1";
     const WAITED_MS: u64 = 250;
     const OBSERVATION: &str = "obs-0123456789abcdef0123456789abcdef";
@@ -4847,9 +4875,19 @@ mod tests {
             sent: CLICK_EVENTS,
             changed: Some(true),
             changed_near: Some(false),
+            note: None,
             settled: true,
             screenshot,
             screenshot_error: None,
+        }
+    }
+
+    fn caret_sized() -> InputReply {
+        InputReply {
+            changed: None,
+            changed_near: None,
+            note: Some(CARET_NOTE.to_owned()),
+            ..input_reply(None)
         }
     }
 
@@ -4890,6 +4928,12 @@ mod tests {
             answer,
             json!({"sent": CLICK_EVENTS, "changed": null, "settled": false})
         );
+    }
+
+    #[test_case(click_of(SHOT), json!({"sent": CLICK_EVENTS, "changed": null, "changed_near": null, "note": CARET_NOTE}) ; "a_click_answers_unknown_near_its_target_too")]
+    #[test_case(json!({"action": "key", "name": BOX, "keys": "ctrl+l"}), json!({"sent": CLICK_EVENTS, "changed": null, "note": CARET_NOTE}) ; "a_key_has_no_target_to_answer_for")]
+    fn a_caret_sized_change_answers_what_changed_unknown_with_why(input: Value, expected: Value) {
+        assert_eq!(answered(input, json!(caret_sized())).unwrap(), expected);
     }
 
     #[test]
@@ -5345,6 +5389,28 @@ mod tests {
             })
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_act_that_changed_only_a_caret_sized_area_answers_unchanged_with_why_once() {
+        let reply = ActReply {
+            result: ActResult::Unchanged,
+            reason: Some(CARET_NOTE.to_owned()),
+            input: Some(caret_sized()),
+        };
+
+        let answer = answered(act_of(false), json!(reply)).unwrap();
+
+        assert_eq!(
+            answer,
+            json!({
+                "result": "unchanged",
+                "reason": CARET_NOTE,
+                "sent": CLICK_EVENTS,
+                "changed": null,
+                "changed_near": null,
+            })
+        );
     }
 
     #[test]
