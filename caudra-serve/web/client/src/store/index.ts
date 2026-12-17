@@ -50,6 +50,7 @@ import { createQuotaSlice, type QuotaState } from "@/attention/quota-store"
 import { createReviewSlice, type ReviewState } from "@/store/review"
 import { createSendTargetsSlice, type SendTargetsState } from "@/store/send-targets"
 import { createSeenSlice, heardWaiting, lookedSessions, type SeenState } from "@/store/seen"
+import { createSessionHostsSlice, type SessionHostsState } from "@/store/session-hosts"
 import { createSessionsSlice, type SessionsDeps, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusDeps, type StatusState } from "@/store/status"
@@ -82,6 +83,7 @@ export * from "@/store/projects"
 export * from "@/store/recent-files"
 export * from "@/store/seen"
 export * from "@/store/send-targets"
+export * from "@/store/session-hosts"
 export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
@@ -109,6 +111,7 @@ export type AppState = ShellState &
   ConnectState &
   ChatState &
   SessionsState &
+  SessionHostsState &
   ProjectsState &
   RecentFilesState &
   QuotaState &
@@ -203,6 +206,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     ...createControlsSlice()(...slice),
     ...createConnectSlice(deps.fetch, deps.storage, page)(...slice),
     ...createSessionsSlice(deps)(...slice),
+    ...createSessionHostsSlice(deps.fetch, deps.storage)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createRecentFilesSlice(deps.storage)(...slice),
     ...createQuotaSlice(...slice),
@@ -236,6 +240,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
       state.followEvents()
       void state.refreshLooked()
       void state.refreshWebhooks()
+      void state.refreshSessionHosts()
       void state.refreshApps()
     }
     if (state.statuses !== previous.statuses || state.known !== previous.known || state.cardLinks !== previous.cardLinks) state.linkSavedLaunches()
@@ -257,7 +262,7 @@ export function createAppStore(storeDeps: StoreDeps): AppStore {
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopEvents()
       state.clearInboxSummary()
-      store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, inboxError: null, search: null })
+      store.setState({ appsListing: null, appsError: null, chatError: null, listError: null, devicesError: null, docsError: null, hubProjectsError: null, nodesError: null, webhooksError: null, sessionHostsError: null, inboxError: null, search: null })
     }
   })
   return store

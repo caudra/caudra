@@ -53,7 +53,7 @@ impl Stop {
     /// Ctrl+C and uninstalling stop on purpose. A service manager restarts
     /// with SIGTERM or SIGHUP, and `--replace` and a restart in place
     /// restart too, so the next server adopts the terminals.
-    fn deliberate(self) -> bool {
+    pub(super) fn deliberate(self) -> bool {
         match self {
             Self::Signal(signal) => signal == Some(StopSignal::Interrupt),
             Self::Uninstall => true,
@@ -81,7 +81,8 @@ pub(super) fn settle(holders: &Path, stop: Stop) {
         return;
     }
     let count = running.len();
-    if fate(interactive(), || ask(count)) == Fate::Keep {
+    let noun = if count == 1 { TERMINAL } else { TERMINALS };
+    if keep(&format!("Keep {count} {noun} running? [Y/n] ")) {
         return;
     }
     match lock_dir(holders) {
@@ -147,6 +148,9 @@ pub(super) fn settle_uninstalled(program: Program) -> Result<()> {
     if running {
         return Ok(());
     }
+    if matches!(program, Program::Serve) {
+        super::session_holder::settle(&storage, Stop::Uninstall);
+    }
     if let Some(holders) = holders {
         settle(holders.dir(), Stop::Uninstall);
     }
@@ -167,7 +171,11 @@ fn fate(interactive: bool, answer: impl FnOnce() -> Option<String>) -> Fate {
 /// The line typed, `None` at the end of input or once Ctrl+C interrupts
 /// the question. The stopped server's signal handler stays installed and
 /// would swallow Ctrl+C otherwise, so this listens for it before it asks.
-fn ask(count: usize) -> Option<String> {
+pub(super) fn keep(question: &str) -> bool {
+    fate(interactive(), || ask(question)) == Fate::Keep
+}
+
+fn ask(question: &str) -> Option<String> {
     let runtime = Builder::new_current_thread().enable_io().build().ok()?;
     let interrupt = {
         let _context = runtime.enter();
@@ -175,9 +183,7 @@ fn ask(count: usize) -> Option<String> {
     }
     .inspect_err(|error| tracing::warn!(%error, "Ctrl+C cannot interrupt the question"))
     .ok();
-    let noun = if count == 1 { TERMINAL } else { TERMINALS };
-    let question = format!("Keep {count} {noun} running? [Y/n] ");
-    runtime.block_on(future::or(prompt::ask(&question), async {
+    runtime.block_on(future::or(prompt::ask(question), async {
         match interrupt {
             Some(mut interrupt) => {
                 interrupt.recv().await;

@@ -1080,8 +1080,8 @@ impl Server {
         if let Err(error) = self.require_served(&request.session_id) {
             return self.respond(caller, Err(error));
         }
-        if self.serves_tabs() {
-            return self.fork_tab(caller, request, at);
+        if !matches!(self.ownership, SessionOwnership::Spawned) {
+            return self.fork_with_owner(caller, request, at);
         }
         let fork = SessionRef::generate();
         if let Err(error) = check_additional_directories(
@@ -1129,7 +1129,7 @@ impl Server {
         };
         let served = match self.ownership {
             SessionOwnership::Spawned => None,
-            SessionOwnership::Tabs(_) => {
+            SessionOwnership::Holder(_) | SessionOwnership::Tabs(_) => {
                 let client = self.client_profile(caller.connection);
                 match self.list_served(&request, &client) {
                     Ok(served) => Some(served),
@@ -1159,6 +1159,10 @@ impl Server {
     /// deleting closes first, then removes the stored session. A session the
     /// server runs is closed or deleted only by a connection attached to it.
     fn close_session(&mut self, caller: Caller, raw: Value, closing: Closing) {
+        let held = matches!(self.ownership, SessionOwnership::Holder(_));
+        if held && matches!(closing, Closing::Delete) {
+            return self.respond(caller, Err(not_served()));
+        }
         let sid = match closing {
             Closing::Close => parse_params::<CloseSessionRequest>(&raw).map(|r| r.session_id),
             Closing::Delete => parse_params::<DeleteSessionRequest>(&raw).map(|r| r.session_id),
@@ -1183,7 +1187,8 @@ impl Server {
         let session = match target(&mut self.sessions, &self.failed, &sid, queued) {
             Ok(Target::Queued) => return,
             Ok(Target::Active(state))
-                if state.outbound.attached(caller.connection) && state.stop_fence.is_some() =>
+                if state.outbound.attached(caller.connection)
+                    && (held || state.stop_fence.is_some()) =>
             {
                 let result = match closing {
                     Closing::Close => {
@@ -1230,12 +1235,11 @@ impl Server {
     /// Each start holds a thread until it settles, so past
     /// [`MAX_STARTS_IN_FLIGHT`] the caller is asked to try again instead.
     fn start(&mut self, caller: Caller, session: SessionRef, request: StartRequest) {
-        if !matches!(self.ownership, SessionOwnership::Spawned)
-            && !matches!(request, StartRequest::New(_))
-        {
+        if self.serves_tabs() && !matches!(request, StartRequest::New(_)) {
             return self.respond(caller, Err(not_served()));
         }
-        if let Err(error) = self.admit_start(request.cwd()) {
+        let sid = SessionId::from(session.to_string());
+        if let Err(error) = self.admit_start(&sid, &request) {
             return self.respond(caller, Err(error));
         }
         let Some(ctx) = self.start_context(caller.connection) else {
@@ -1248,7 +1252,7 @@ impl Server {
             (_, request) => request,
         };
         self.sessions.insert(
-            SessionId::from(session.to_string()),
+            sid,
             SessionSlot::Starting {
                 cwd: request.cwd().to_path_buf(),
                 queued: Vec::new(),
@@ -1261,7 +1265,11 @@ impl Server {
 
     /// Refuses a start in `cwd` past [`MAX_STARTS_IN_FLIGHT`] or inside a
     /// worktree being removed.
-    pub(crate) fn admit_start(&self, cwd: &Path) -> Result<(), AcpError> {
+    pub(crate) fn admit_start(
+        &mut self,
+        sid: &SessionId,
+        request: &StartRequest,
+    ) -> Result<(), AcpError> {
         let starting = self
             .sessions
             .values()
@@ -1270,9 +1278,12 @@ impl Server {
         if starting >= MAX_STARTS_IN_FLIGHT {
             return Err(busy_starting());
         }
-        match self.claims.holding(cwd) {
-            Some(claimed) => Err(being_removed(claimed.root())),
-            None => Ok(()),
+        if let Some(claimed) = self.claims.holding(request.cwd()) {
+            return Err(being_removed(claimed.root()));
+        }
+        match &mut self.ownership {
+            SessionOwnership::Holder(holder) => holder.admit(sid, request),
+            _ => Ok(()),
         }
     }
 

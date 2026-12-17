@@ -75,6 +75,7 @@ const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: IntegrationsPage })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: ConnectPage })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: PushPage })
+const sessionHostsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/session-hosts", component: lazyRouteComponent(() => import("#web/session-hosts/page"), "SessionHostsPage") })
 const messagingRoute = createRoute({
   getParentRoute: () => fleetRoute,
   path: MESSAGING_PATH,
@@ -105,6 +106,7 @@ const routeTree = rootRoute.addChildren([
     integrationsRoute,
     connectRoute,
     pushRoute,
+    sessionHostsRoute,
     messagingRoute,
     appsRoute,
     appRoute,

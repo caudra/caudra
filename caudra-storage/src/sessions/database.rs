@@ -3514,6 +3514,24 @@ impl SessionDatabase {
         })
     }
 
+    /// Would this binary need the exclusive migration lock on open? A missing
+    /// database needs no migration. An incompatible version is an error.
+    pub fn migration_required(state_dir: &StateDir) -> Result<bool, SessionError> {
+        let database = match Self::open_for_inspection(state_dir, Some(Duration::ZERO), true) {
+            Err(SessionError::Storage(StorageError::NotFound(_))) => return Ok(false),
+            result => result?,
+        };
+        let snapshot = database.connection.unchecked_transaction()?;
+        let version = snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        reject_unmigratable(version)?;
+        if version == 0 {
+            verify_empty_database(&snapshot)?;
+        } else {
+            verify_application_id(&snapshot)?;
+        }
+        requires_cutover(&snapshot, version)
+    }
+
     pub fn open_read_only(state_dir: &StateDir) -> Result<Self, SessionError> {
         Self::open_read_only_inner(state_dir, None, true)
     }
@@ -3544,11 +3562,21 @@ impl SessionDatabase {
         Self::open_read_only_inner(state_dir, Some(wait), false)
     }
 
+    fn open_read_only_inner(
+        state_dir: &StateDir,
+        writer_wait: Option<Duration>,
+        snapshot: bool,
+    ) -> Result<Self, SessionError> {
+        let database = Self::open_for_inspection(state_dir, writer_wait, snapshot)?;
+        verify_current_schema(&database.connection)?;
+        Ok(database)
+    }
+
     /// `writer_wait` is how long to wait for a SQLite writer without waiting
     /// for a migration; `None` waits for both as an ordinary open does.
     /// Without `snapshot`, a database closed without its WAL, which only an
     /// immutable snapshot reads, is refused.
-    fn open_read_only_inner(
+    fn open_for_inspection(
         state_dir: &StateDir,
         writer_wait: Option<Duration>,
         snapshot: bool,
@@ -3615,7 +3643,6 @@ impl SessionDatabase {
         connection.busy_timeout(writer_wait.unwrap_or(BUSY_TIMEOUT))?;
         connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)?;
         connection.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
-        verify_current_schema(&connection)?;
         Ok(Self {
             connection,
             state_dir: state_dir.clone(),
@@ -7992,6 +8019,11 @@ fn validate_existing_database_sidecars(path: &Path) -> Result<(), SessionError> 
     Ok(())
 }
 
+fn requires_cutover(connection: &Connection, version: i64) -> Result<bool, SessionError> {
+    Ok((version > 0 && version < SCHEMA_VERSION)
+        || (version == SCHEMA_VERSION && prefixed_ids::pending(connection)?))
+}
+
 fn open_writable_connection(
     state_dir: &StateDir,
     migration_lock: &File,
@@ -8032,8 +8064,7 @@ fn open_writable_connection(
             supported: SCHEMA_VERSION,
         });
     }
-    let cutover = (version > 0 && version < SCHEMA_VERSION)
-        || (version == SCHEMA_VERSION && prefixed_ids::pending(&connection)?);
+    let cutover = requires_cutover(&connection, version)?;
     if cutover {
         try_upgrade_lock(migration_lock).map_err(|_| SessionError::MigrationBlocked {
             found: version,
@@ -16527,6 +16558,76 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         drop((existing, fresh, live));
     }
 
+    #[test]
+    fn migration_required_leaves_absent_state_absent() {
+        let (_temp, state) = state_dir();
+        let missing = StateDir::from_path(state.path().join(SESSIONS_DB_FILE));
+        assert!(!SessionDatabase::migration_required(&missing).unwrap());
+        assert!(!SessionDatabase::migration_required(&state).unwrap());
+        assert!(database_file_snapshot(&state).is_empty());
+    }
+
+    #[test_case(SCHEMA_VERSION, false; "current")]
+    #[test_case(AGENT_HOLDER_VERSION, true; "older")]
+    fn migration_required_leaves_a_closed_database_untouched(version: i64, required: bool) {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open(&state).unwrap();
+        configure_wal_retention(&database.connection, false).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        drop(database);
+        let before = database_file_snapshot(&state);
+
+        assert_eq!(
+            SessionDatabase::migration_required(&state).unwrap(),
+            required
+        );
+        assert_eq!(database_file_snapshot(&state), before);
+    }
+
+    #[test_case(OLDER_SCHEMA_VERSION; "negative")]
+    #[test_case(NEWER_SCHEMA_VERSION; "newer")]
+    fn migration_required_rejects_incompatible_versions_in_the_wal(version: i64) {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open(&state).unwrap();
+        database.checkpoint(true).unwrap();
+        let checkpointed = fs::read(database.path()).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+
+        assert!(matches!(
+            SessionDatabase::migration_required(&state),
+            Err(SessionError::UnsupportedSchemaVersion {
+                found,
+                supported: SCHEMA_VERSION,
+            }) if found == version
+        ));
+        assert_eq!(fs::read(database.path()).unwrap(), checkpointed);
+    }
+
+    #[test]
+    fn migration_required_sees_pending_prefixed_ids_without_finishing_them() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open(&state).unwrap();
+        assert!(!SessionDatabase::migration_required(&state).unwrap());
+        database.checkpoint(true).unwrap();
+        let path = database.path();
+        let checkpointed = fs::read(&path).unwrap();
+        database
+            .global_state_set(prefixed_ids::PENDING_KEY, &true)
+            .unwrap();
+        let wal = database_sidecar(&path, "-wal");
+        let before = fs::read(&wal).unwrap();
+
+        assert!(SessionDatabase::migration_required(&state).unwrap());
+        assert_eq!(fs::read(path).unwrap(), checkpointed);
+        assert_eq!(fs::read(wal).unwrap(), before);
+    }
+
     /// Windows cannot unlink a sidecar SQLite holds open, so it never goes missing there.
     #[cfg(unix)]
     #[test_case("-wal", false; "blocking_missing_wal")]
@@ -16541,6 +16642,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         fs::remove_file(database_sidecar(&path, suffix)).unwrap();
         let before = database_file_snapshot(&state_dir);
 
+        assert!(SessionDatabase::migration_required(&state_dir).is_err());
         let result = SessionDatabase::open_read_only_inner(
             &state_dir,
             nonblocking.then_some(Duration::ZERO),

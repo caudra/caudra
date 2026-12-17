@@ -299,11 +299,14 @@ impl NativeReads {
 
 /// A native client's control of a session the host spawned. It keeps nothing of the session
 /// alive, so once the host stopped the session every request is refused as closed.
-struct NativeControl(Weak<InteractiveHandle>);
+struct NativeControl {
+    handle: Weak<InteractiveHandle>,
+    _viewer: Option<Arc<()>>,
+}
 
 impl NativeControl {
     fn session(&self) -> Result<Arc<InteractiveHandle>, ControlError> {
-        self.0.upgrade().ok_or(ControlError::Closed)
+        self.handle.upgrade().ok_or(ControlError::Closed)
     }
 }
 
@@ -352,19 +355,19 @@ impl SessionControl for NativeControl {
 
 /// Joins a native client to a session the host runs, whose pump already took its first
 /// subscription.
-pub(crate) struct Joiner(Weak<InteractiveHandle>, NodeIntents);
+pub(crate) struct Joiner(NativeControl, NodeIntents);
 
 impl Joiner {
     /// Subscribes at the session's current sequence, then builds what the client reads of it
     /// on the host. The client hands nothing in, so it holds no lease and claims no records.
     /// `None` once the session stopped.
-    pub(crate) fn join(&self) -> Option<NativeAttachment> {
-        let handle = self.0.upgrade()?;
+    pub(crate) fn join(self) -> Option<NativeAttachment> {
+        let handle = self.0.handle.upgrade()?;
         let events = handle.events.subscribe();
         Some(NativeAttachment {
-            control: Arc::new(NativeControl(Arc::downgrade(&handle))),
+            control: Arc::new(self.0),
             events,
-            reads: NativeReads::of(handle.as_ref(), self.1.clone()),
+            reads: NativeReads::of(handle.as_ref(), self.1),
             session: None,
         })
     }
@@ -373,6 +376,8 @@ impl Joiner {
 /// The session the host spawned, which it runs until it stops it.
 pub(crate) struct Owner {
     handle: Arc<InteractiveHandle>,
+    viewers: Arc<()>,
+    operations: Arc<()>,
     run: SessionRun,
     /// The subscription taken before the session started, until its pump takes it.
     first_events: Option<NativeSubscription>,
@@ -388,6 +393,8 @@ impl Owner {
         } = handle.share();
         Self {
             handle,
+            viewers: Arc::default(),
+            operations: Arc::default(),
             run,
             first_events: Some(events),
             guard: None,
@@ -422,9 +429,10 @@ impl Owner {
     /// Attaches a native client to the session, whose pump has not started yet, so the client
     /// gets every event the session published from the first one.
     pub(crate) fn attach_native(&mut self, intents: NodeIntents) -> Option<NativeAttachment> {
+        let control = self.viewer();
         let first = self.first_events.as_mut()?;
         Some(NativeAttachment {
-            control: Arc::new(NativeControl(Arc::downgrade(&self.handle))),
+            control: Arc::new(control),
             events: self.handle.events.subscribe_beside(first),
             reads: NativeReads::of(self.handle.as_ref(), intents),
             session: None,
@@ -433,12 +441,32 @@ impl Owner {
 
     /// What joins one more native client to the running session, without keeping it alive.
     pub(crate) fn joiner(&self, intents: NodeIntents) -> Joiner {
-        Joiner(Arc::downgrade(&self.handle), intents)
+        Joiner(self.viewer(), intents)
+    }
+
+    fn viewer(&self) -> NativeControl {
+        NativeControl {
+            handle: Arc::downgrade(&self.handle),
+            _viewer: Some(Arc::clone(&self.viewers)),
+        }
+    }
+
+    pub(crate) fn native_viewers(&self) -> usize {
+        Arc::strong_count(&self.viewers) - 1
+    }
+
+    pub(crate) fn dispatching(&self) -> bool {
+        Arc::strong_count(&self.operations) > 1
     }
 
     /// Runs `operation` off the host's loop.
     pub(crate) fn dispatch(&self, operation: impl Future<Output = ()> + Send + 'static) {
-        smol::spawn(operation).detach();
+        let pending = Arc::clone(&self.operations);
+        smol::spawn(async move {
+            operation.await;
+            drop(pending);
+        })
+        .detach();
     }
 
     /// Stops the session, then ends every subscription to it, so a client still joined, whose
@@ -538,7 +566,10 @@ impl Owner {
 
     /// Reaches the session from work that outlives this borrow, without keeping it running.
     pub(crate) fn detached_control(&self) -> Arc<dyn SessionControl> {
-        Arc::new(NativeControl(Arc::downgrade(&self.handle)))
+        Arc::new(NativeControl {
+            handle: Arc::downgrade(&self.handle),
+            _viewer: None,
+        })
     }
 
     pub(crate) fn events(&self) -> &SessionEvents {

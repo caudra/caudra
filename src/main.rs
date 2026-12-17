@@ -20,7 +20,6 @@ mod setup;
 mod startup;
 mod update;
 
-#[cfg(unix)]
 use std::env;
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
@@ -71,6 +70,9 @@ const PROMPT_HINT: &str = "tip: to open a session with a message, use `caudra --
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> ExitCode {
+    if let Some(code) = cmd::migration_probe() {
+        return code;
+    }
     #[cfg(debug_assertions)]
     if let Some(code) = session_test_engine::run_if_asked() {
         return code;
@@ -138,7 +140,10 @@ fn run() -> Finish {
     #[cfg(unix)]
     broken_pipe::install_quiet_hook();
     let startup = Startup::load();
-    let cli = match Cli::parse_validated() {
+    let session_holder = cmd::session_holder_args(env::args_os());
+    let runs_session_holder = session_holder.is_some();
+    let args = session_holder.unwrap_or_else(|| env::args_os().collect());
+    let cli = match Cli::parse_validated(args) {
         Ok(cli) => cli,
         Err(err) => return report_parse_error(&err).into(),
     };
@@ -150,7 +155,11 @@ fn run() -> Finish {
     progress::install();
     caudra_serve::follow_provider_account_renames();
     let mut held = HeldToExit::default();
-    let result = cmd::dispatch(cli, startup, &mut held);
+    let result = if runs_session_holder {
+        cmd::dispatch_session_holder(cli, startup)
+    } else {
+        cmd::dispatch(cli, startup, &mut held)
+    };
     caudra_storage::deferred::flush_all(DEFERRED_FLUSH_TIMEOUT);
     // Detached export tasks die with the process, so drain them once every
     // command has released its resources.

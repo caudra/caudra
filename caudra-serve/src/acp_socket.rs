@@ -11,10 +11,12 @@ use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use caudra_agent::mcp::McpServerSet;
+use caudra_agent::session::live_media::Served;
 use caudra_link::Acting;
 use caudra_link::CloseCode as LinkCloseCode;
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId, SessionRef};
+use caudra_storage::media::MediaHash;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -23,6 +25,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::header::{SEC_WEBSOCKET_PROTOCOL, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderName, StatusCode};
 use serde::Serialize;
+use serde_json::Value;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
@@ -119,6 +122,23 @@ struct Queued {
 
 /// What serves ACP to the sockets: in `caudra serve`, its one shared host.
 pub trait AcpConnector: HostSessions {
+    fn session_hosts(
+        &self,
+        _request: Option<crate::HostRequest>,
+    ) -> Result<serde_json::Value, String> {
+        Err("This server does not manage session hosts".into())
+    }
+
+    fn interactive(
+        &self,
+        input: AcpInput,
+        output: AcpOutput,
+        max_line: usize,
+        controller: Option<String>,
+    ) -> Option<u64> {
+        self.connect(input, output, max_line, controller)
+    }
+
     /// Serves one more client: requests in on `input`, frames out on
     /// `output`, each a line of at most `max_line` bytes, held by the
     /// `controller` the hub names, when it names one. Either stream ending
@@ -135,6 +155,22 @@ pub trait AcpConnector: HostSessions {
 
     fn mobile_session(&self, _session: SessionId) -> BoxFuture<'static, Option<MobileSession>> {
         Box::pin(async { None })
+    }
+
+    /// Runs on a blocking worker, only when this process has no mobile session.
+    fn held_mobile(&self, _session: SessionId, _request: Value) -> Option<Value> {
+        None
+    }
+
+    /// Live publishers in independent local processes. An empty list still
+    /// warrants a fresh database read after their queued saves.
+    fn held_media(
+        &self,
+        _hash: &MediaHash,
+        _served: Served,
+        _shown_in: Option<SessionId>,
+    ) -> Option<Vec<SessionId>> {
+        None
     }
 
     /// The MCP servers the running sessions hold, each set once with the

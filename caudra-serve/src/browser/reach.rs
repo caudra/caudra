@@ -73,17 +73,20 @@ impl BrowserReach for InProcess {
     }
 }
 
-/// A terminal's sessions reach the browsers of the `caudra serve` of `state_dir` while one runs,
-/// else those of its `caudra node`.
+/// A terminal can use the node while Serve is absent. A session holder cannot.
 pub(super) struct OverSocket {
     pub state_dir: StateDir,
     pub places: Places,
+    pub serve_only: bool,
 }
 
 impl OverSocket {
     /// The process this reach calls for `state_dir`. With neither running it reads the server's
     /// record, so it is told none runs.
-    fn host(state_dir: &StateDir) -> BrowserHost {
+    fn host(state_dir: &StateDir, serve_only: bool) -> BrowserHost {
+        if serve_only {
+            return BrowserHost::Serve;
+        }
         match browser_host(state_dir, false) {
             BrowserHost::Here => BrowserHost::Serve,
             host => host,
@@ -96,9 +99,10 @@ impl BrowserReach for OverSocket {
     /// the answer, which ends the server's work on it.
     fn call(&self, call: AgentCall) -> Answer {
         let state_dir = self.state_dir.clone();
+        let serve_only = self.serve_only;
         let (mut answered, answer) = oneshot::channel();
         thread::spawn(move || {
-            let host = Self::host(&state_dir);
+            let host = Self::host(&state_dir, serve_only);
             let reply = over_socket(&state_dir, host, &call, answered.closed());
             let _ = answered.send(reply);
         });
@@ -110,7 +114,8 @@ impl BrowserReach for OverSocket {
     }
 
     fn unavailable(&self) -> Option<String> {
-        unavailable_over_socket(&self.state_dir, Self::host(&self.state_dir), &self.places)
+        let host = Self::host(&self.state_dir, self.serve_only);
+        unavailable_over_socket(&self.state_dir, host, &self.places)
     }
 }
 
@@ -265,6 +270,7 @@ pub fn browser_reach(
         Arc::new(OverSocket {
             state_dir,
             places: Browsers::places(executable, &cache),
+            serve_only: false,
         })
     })
 }

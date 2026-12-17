@@ -71,6 +71,10 @@ export type Intent =
    * session's run, and the ask's note goes to the composer, never to the agent. */
   | { type: "StoppedFromAsk"; sessionId: string; requestId: RequestId; asker: string | null }
   | { type: "ClickedReopen"; sessionId: string }
+  /** The session's host stopped by hand: the chat waits for it to start again, never loading it meanwhile. */
+  | { type: "HostStopped"; sessionId: string }
+  /** The session's host started: a chat that waited for it loads again. */
+  | { type: "HostStarted"; sessionId: string }
   | { type: "PickedDirectory"; sessionId: string; cwd: string }
   | { type: "ClickedReconnectNode"; target: SocketTarget }
   | { type: "ReleasedSession"; request: string; sessionId: string }

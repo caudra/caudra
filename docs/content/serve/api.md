@@ -124,6 +124,7 @@ These routes report on the server, rename it, and stop or restart it.
 | `POST /api/login-code` | Returns a fresh sign-in code as `{"pid": …, "code": "…", "addresses": ["100.64.0.2:22837"], "pairing": "…"}`: the server's `pid`, the addresses other devices reach it at, and the code's `pairing`. `GET /api/devices/invitations/<pairing>` says what became of the code |
 | `POST /api/shutdown` | Stops the server and answers `202 Accepted` first |
 | `POST /api/restart` | [Restarts](/docs/serve/#restarting) the server and answers `202 Accepted` first. A binary that fails its check, a server that is already stopping, and one that cannot restart itself get `409 Conflict`, with why |
+| `POST /api/restart?migrate=true` | Confirms a [database migration](/docs/serve/#database-migration-on-restart) after `409 Conflict` with `Database migration required.` This allows Serve to save, stop, and reopen idle hosts. A busy host or another process holding the database still blocks migration |
 
 ### Sign in with a code
 
@@ -136,6 +137,27 @@ These routes report on the server, rename it, and stop or restart it.
 
 - When the server cannot open `pairing.key`, it refuses a request with `"pairing": true` with `503 Service Unavailable` and a JSON body with reason `pairing_unavailable`. The message names the file or directory to fix. A browser still signs in.
 - When the server cannot save the browser's record, it answers `500 Internal Server Error`, with why.
+
+## Session hosts
+
+`GET /api/session-hosts` lists [session hosts](/docs/serve/#session-hosts) on the local server without starting them.
+
+| Response field | Value |
+|---|---|
+| `enabled` | Whether new local chats get their own host |
+| `build` | The server's build ID |
+| `hosts` | An array of objects with `session`, `state`, and `busy`. Each can also include `pid`, `generation`, `build`, and `version`. The generation identifies one run of a host |
+
+Each host's `state` is `running`, `sleeping`, `stopped`, or `unavailable`. Opening a chat wakes a sleeping host. A stopped host needs an explicit `start`.
+
+`POST /api/session-hosts` takes a JSON object with `action` and one target:
+
+| Target | Actions | Example |
+|---|---|---|
+| `session`, a local session ID | `start`, `stop`, `restart` | `{"action":"start","session":"<id>"}` |
+| `idle: true` | `stop`, `restart` | `{"action":"restart","idle":true}` |
+
+The response has a `results` array. Each entry names the `session` and includes `error` if the action failed or skipped that session. Check each result, since a busy host can refuse a stop or restart.
 
 ## Sessions, projects, and terminals
 

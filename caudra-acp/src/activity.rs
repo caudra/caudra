@@ -10,9 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_link::todos::TodoSummary;
 use caudra_terminal_host::status::{BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent};
+use serde::{Deserialize, Serialize};
 
 /// What one session is doing, as it changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionActivity {
     pub session: String,
     pub state: PaneState,
@@ -29,7 +30,7 @@ pub struct SessionActivity {
 
 /// What a sink hears of one session: what it does each time that changes,
 /// then that it ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivityChange {
     Doing(SessionActivity),
     /// The session closed and stopped, so nothing more is told of it.

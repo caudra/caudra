@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use http::StatusCode;
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::StopCause;
@@ -17,8 +18,9 @@ pub(crate) const CANNOT_RESTART: &str =
 pub(crate) const ALREADY_STOPPING: &str = "Already stopping.";
 const API_SOURCE: &str = "api";
 
-/// Why the binary a restart would start does not run, `Ok` when it does.
-pub type BinaryCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Checks the replacement binary. The argument is true only when the
+/// caller explicitly consented to migration for this restart.
+pub type BinaryCheck = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
 
 /// How a server restarts in place once it stopped.
 #[derive(Clone)]
@@ -35,12 +37,13 @@ pub(crate) fn restart_in_place(
     stop: &CancellationToken,
     cause: &StopCause,
     source: &str,
+    migrate: bool,
 ) -> Result<(), String> {
     let restarts = restarts.ok_or(CANNOT_RESTART)?;
     if stop.is_cancelled() {
         return Err(ALREADY_STOPPING.to_owned());
     }
-    (restarts.check)().inspect_err(|reason| {
+    (restarts.check)(migrate).inspect_err(|reason| {
         tracing::warn!(%reason, source, "refused a restart, as the binary does not run");
     })?;
     if !cause.restart() {
@@ -51,15 +54,25 @@ pub(crate) fn restart_in_place(
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct RestartQuery {
+    #[serde(default)]
+    migrate: bool,
+}
+
 /// [`restart_in_place`], answering `202 Accepted` before the server winds
 /// down.
-pub(crate) async fn restart(State(state): State<Arc<AppState>>) -> Response {
+pub(crate) async fn restart(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RestartQuery>,
+) -> Response {
     accepted(move || {
         restart_in_place(
             state.restarts.as_ref(),
             &state.stop,
             &state.cause,
             API_SOURCE,
+            query.migrate,
         )
     })
     .await
@@ -91,21 +104,26 @@ mod tests {
 
     const BINARY_FAILS: &str = "Not restarting: the binary failed.";
 
-    fn restarting(check: Option<Result<(), &'static str>>) -> Access {
+    fn restarting(check: Option<Result<(), &'static str>>, expected_migrate: bool) -> Access {
         Access {
             restarts: check.map(|check| Restarts {
-                check: Arc::new(move || check.map_err(str::to_owned)),
+                check: Arc::new(move |migrate| {
+                    assert_eq!(migrate, expected_migrate);
+                    check.map_err(str::to_owned)
+                }),
             }),
             ..Access::default()
         }
     }
 
-    #[test]
-    fn a_signed_in_browser_restarts_the_server_once_its_binary_runs() {
-        let server = TestServer::start_with_access(restarting(Some(Ok(()))));
+    #[test_case("", false ; "no_consent_by_default")]
+    #[test_case("?migrate=false", false ; "explicitly_declined")]
+    #[test_case("?migrate=true", true ; "explicitly_consented")]
+    fn a_signed_in_browser_restarts_the_server_once_its_binary_runs(query: &str, migrate: bool) {
+        let server = TestServer::start_with_access(restarting(Some(Ok(())), migrate));
         let token = server.device_token();
 
-        let reply = server.send(Method::POST, RESTART_PATH, |request| {
+        let reply = server.send(Method::POST, &format!("{RESTART_PATH}{query}"), |request| {
             request.bearer_auth(&token)
         });
 
@@ -119,7 +137,7 @@ mod tests {
         check: Option<Result<(), &'static str>>,
         refusal: &str,
     ) {
-        let server = TestServer::start_with_access(restarting(check));
+        let server = TestServer::start_with_access(restarting(check, false));
         let token = server.device_token();
 
         let reply = server.send(Method::POST, RESTART_PATH, |request| {

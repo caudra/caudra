@@ -1,0 +1,107 @@
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { STOPPED_PLACEHOLDER } from "../client/src/headless/composer"
+import { SESSION_HOSTS_PATH, STOP_HOST, type SessionHosts } from "../client/src/sessions/hosts"
+import { startSession } from "./actions"
+import { HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+
+const exec = promisify(execFile)
+const DEVICE_TOKEN = "caudra-device-token"
+const LOAD_METHOD = "session/load"
+/** How long a reloaded page with a stopped chat is watched for a second load. */
+const RECONNECT_WINDOW_MS = 3_000
+
+/** The server's session hosts, as the browser signed in on `page` reads them. */
+function hosts(page: Page): Promise<SessionHosts> {
+  return page.evaluate(
+    async ({ key, path }) => (await (await fetch(path, { headers: { Authorization: `Bearer ${localStorage.getItem(key)}` } })).json()) as SessionHosts,
+    { key: DEVICE_TOKEN, path: SESSION_HOSTS_PATH },
+  )
+}
+
+async function hostOf(page: Page, sessionId: string) {
+  return (await hosts(page)).hosts.find((host) => host.session === sessionId) ?? null
+}
+
+/** Started with `bun e2e/run.ts e2e/managed-sessions.pw.ts`, which turns session hosts on for this server alone. */
+test("a new chat runs in a session host that the Manage page and the session menu restart, stop and start, keeping the draft", async ({ page }, info) => {
+  test.skip(info.project.name === "phone", "the sidebar session menu is the desktop's")
+  test.setTimeout(180_000)
+  page.setDefaultTimeout(20_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, `managed-${info.project.name}`)
+  await mkdir(root)
+  await writeFile(join(root, "fixture.txt"), "Hello from the managed sessions fixture.\n")
+  const loads: string[] = []
+  page.on("websocket", (socket) =>
+    socket.on("framesent", ({ payload }) => {
+      const message = JSON.parse(payload.toString())
+      if (message.method === LOAD_METHOD) loads.push(message.params.sessionId)
+    }),
+  )
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+
+  const path = await startSession(page, root)
+  const sessionId = path.split("/").at(-1)!
+  const chat = page.locator(`[data-testid="chat"][data-session-id="${sessionId}"]`)
+  const input = chat.getByTestId("prompt")
+  await input.fill(SMOKE_PROMPT)
+  await input.press("Enter")
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+  expect((await hosts(page)).enabled).toBe(true)
+
+  await input.fill(HOLD_PROMPT)
+  await input.press("Enter")
+  await expect(chat.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(true)
+
+  await page.goto("/hub/session-hosts")
+  const row = page.locator(`[data-testid="session-host"][data-session-id="${sessionId}"]`)
+  await expect(row).toHaveAttribute("data-state", "running")
+  await expect(row.getByTestId("host-restart")).toBeDisabled()
+  await expect(page.getByTestId("server-build")).toBeVisible()
+  await page.getByTestId("restart-idle-hosts").click()
+  const results = page.getByTestId("host-results")
+  await expect(results.locator(`[data-session-id="${sessionId}"]`)).toHaveAttribute("data-failed", "true")
+
+  await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
+  await expect.poll(async () => (await hostOf(page, sessionId))?.busy).toBe(false)
+  await page.getByTestId("session-hosts-refresh").click()
+  const generation = (await hostOf(page, sessionId))?.generation
+  await row.getByTestId("host-restart").click()
+  await expect(results.locator(`[data-session-id="${sessionId}"]`)).toHaveAttribute("data-failed", "false")
+  await expect.poll(async () => (await hostOf(page, sessionId))?.generation).not.toBe(generation)
+  await expect(row).toHaveAttribute("data-state", "running")
+
+  await page.goto(path)
+  await expect(chat.getByText(HOLD_DONE, { exact: true })).toBeVisible()
+  await expect(chat).toHaveAttribute("data-busy", "false")
+  await input.fill(SMOKE_PROMPT)
+  const sessionRow = page.locator(`[data-testid="session-row"][data-session-id="${sessionId}"]`)
+  await sessionRow.locator("..").getByRole("button", { name: /^Actions for / }).click()
+  await page.getByRole("menuitem", { name: STOP_HOST }).click()
+  await expect(chat.getByTestId("host-stopped")).toBeVisible()
+  await expect(input).toHaveValue(SMOKE_PROMPT)
+  await expect(input).toHaveAttribute("placeholder", STOPPED_PLACEHOLDER)
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("stopped")
+
+  loads.length = 0
+  await page.reload()
+  await expect(chat.getByTestId("host-stopped")).toBeVisible()
+  await page.waitForTimeout(RECONNECT_WINDOW_MS)
+  expect(loads.filter((id) => id === sessionId).length).toBeLessThanOrEqual(1)
+  await expect(input).toHaveValue(SMOKE_PROMPT)
+
+  await chat.getByTestId("start-host").click()
+  await expect(chat.getByTestId("host-stopped")).toHaveCount(0)
+  await expect(input).toBeEnabled()
+  await input.press("Enter")
+  await expect(chat.getByText(SMOKE_REPLY, { exact: true })).toHaveCount(2)
+  await expect.poll(async () => (await hostOf(page, sessionId))?.state).toBe("running")
+})

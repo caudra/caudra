@@ -256,7 +256,7 @@ When the agent finishes a plan in Plan mode, `Plan complete` appears above the m
 
 - The session stays in `Needs you` until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile.
 - When the server cannot start the new session, the session stays in Plan with its plan waiting.
-- The server forgets a waiting plan when it restarts.
+- A server restart loses a waiting plan in a session running inside the server.
 
 ### Todo list
 
@@ -428,7 +428,7 @@ Other tool output details:
 
 ## Connection
 
-Sessions run on the server. A turn continues if you close or reload the tab and ends if the server stops.
+A turn continues if you close or reload the tab. By default, local sessions run inside the server and stop with it. [Session hosts](/docs/serve/#session-hosts) let turns continue across server restarts.
 
 If the page loses its connection, it reports that it is reconnecting and keeps retrying. On reconnect, it reloads the sessions it shows. A session waiting for worktree removal reloads after it moves.
 
@@ -440,7 +440,7 @@ If the page loses its connection, it reports that it is reconnecting and keeps r
 
 ### Resumed after a restart
 
-When a session that was working opens again after the server stopped or crashed, its work picks back up as [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes. The first page to open the session shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted.
+When a server stop or crash interrupts a session, [Resuming after a restart](/docs/sessions/#resuming-after-a-restart) describes how work picks back up. The first page to open the session shows a notice above the prompt box. The notice says what was cut off, the turn or how many tasks, and whether the tasks restarted.
 
 | Notice | When | Your next prompt |
 |---|---|---|

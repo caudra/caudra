@@ -209,6 +209,10 @@ export interface ChatState {
   /** Opens the session the server closed for a worktree removal again,
    * where the server has it working now. */
   reopen: (sessionId: string) => void
+  /** The session's host stopped by hand: its chat waits, loading nothing, until it starts. */
+  hostStopped: (sessionId: string) => void
+  /** The session's host started: a chat that waited for it loads again. */
+  hostStarted: (sessionId: string) => void
   /** Opens the session in `cwd`, when the server does not list it. */
   openIn: (sessionId: string, cwd: string) => void
   /** Shows a session the server lists as `placement` says, in the focused
@@ -504,6 +508,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       resume: () => dispatch({ type: "Resumed", sessionId: deps.route.read(), node: deps.route.readNode?.() }),
       moveChatSockets: () => dispatch({ type: "RouteOpened" }),
       reopen: (sessionId) => dispatch({ type: "ClickedReopen", sessionId }),
+      hostStopped: (sessionId) => dispatch({ type: "HostStopped", sessionId }),
+      hostStarted: (sessionId) => dispatch({ type: "HostStarted", sessionId }),
       openIn: (sessionId, cwd) => dispatch({ type: "PickedDirectory", sessionId, cwd }),
       open: (listed, placement = "retarget") => dispatch({ type: "OpenedSession", listed, placement }),
       openInBackground: (listed) => dispatch({ type: "OpenedInBackground", listed }),

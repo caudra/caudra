@@ -1,5 +1,5 @@
 import { createContext } from "react"
-import { BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon } from "lucide-react"
+import { BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, CpuIcon, FolderGitIcon, KeyRoundIcon, LibraryBigIcon, MessagesSquareIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon } from "lucide-react"
 
 import { MESSAGING } from "#web/messaging/search"
 import { ENV_TITLE } from "@/env/text"
@@ -9,7 +9,9 @@ import { LIBRARY_TITLE } from "@/library/text"
 import { MCP_SERVERS } from "@/mcp-servers/text"
 import { MEMORY_TITLE } from "@/memory/text"
 import { PROVIDERS } from "@/providers/text"
+import { SESSION_HOSTS } from "@/sessions/hosts"
 
+const SESSION_HOSTS_PAGE = "session-hosts"
 export const PREFERENCES = "Preferences"
 export const MANAGE = "Manage"
 export const NOTIFICATIONS = "Notifications"
@@ -32,8 +34,15 @@ export const FLEET_PAGES = [
   { id: "devices", to: "/hub/devices", label: "Devices", icon: MonitorSmartphoneIcon, group: HUB, aliases: "pair browsers access" },
   { id: "integrations", to: "/hub/integrations", label: "Integrations", icon: PlugIcon, group: HUB, aliases: "connections services" },
   { id: "connect", to: "/hub/connect", label: CONNECT_INTERFACE, icon: RadioTowerIcon, group: HUB, aliases: "interfaces" },
+  { id: SESSION_HOSTS_PAGE, to: "/hub/session-hosts", label: SESSION_HOSTS, icon: CpuIcon, group: HUB, aliases: "processes holders restart upgrade build" },
   { id: "push", to: "/hub/push", label: NOTIFICATIONS, icon: BellIcon, group: THIS_BROWSER, aliases: "push alerts preferences" },
   { id: "messaging", to: "/hub/messaging", label: MESSAGING, icon: MessagesSquareIcon, group: WORKSPACE, aliases: "messages mail" },
   { id: "apps", to: "/hub/apps", label: "Apps", icon: BlocksIcon, group: WORKSPACE, aliases: "applications" },
 ] as const
 export type FleetAddress = typeof FLEET_PAGES[number]["to"]
+type FleetPage = typeof FLEET_PAGES[number]
+
+/** The pages the server offers now: Session hosts only while it runs them, or some still run. */
+export function shownFleetPages(hosts: boolean): readonly FleetPage[] {
+  return hosts ? FLEET_PAGES : FLEET_PAGES.filter((page) => page.id !== SESSION_HOSTS_PAGE)
+}

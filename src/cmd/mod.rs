@@ -30,6 +30,9 @@ mod serve;
 #[cfg(unix)]
 mod serve_keys;
 mod service;
+mod session_controls;
+#[cfg(unix)]
+mod session_holder;
 mod speed;
 mod storage;
 mod subcmd;
@@ -40,14 +43,16 @@ mod worktree;
 
 use std::any::Any;
 use std::env;
+use std::ffi::OsString;
 use std::io;
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
@@ -79,7 +84,7 @@ use crate::docs;
 use crate::startup::Startup;
 use crate::update;
 
-pub use restart::{Finish, restart};
+pub use restart::{Finish, migration_probe, restart};
 use service::Program;
 
 /// The three names Workcell's shell forwards from this process into every
@@ -92,6 +97,15 @@ const SHORT_DIGEST_LEN: usize = 12;
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const PROVIDER_ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
+/// Comes first on the command line `caudra serve` starts a session host
+/// with, before Serve's own.
+pub const SESSION_HOLDER_COMMAND: &str = "__session-holder";
+/// Holds the process generation `caudra serve` gave the session host it
+/// started. Only with the command above does a process run as that host,
+/// so a command the host runs, which inherits it, runs as itself.
+pub const SESSION_HOLDER_ENV: &str = "CAUDRA_SESSION_HOLDER";
+const NOT_A_SESSION_HOLDER: &str =
+    "__session-holder runs only as a session host that caudra serve starts";
 
 /// Guards a command hands back because work they guard may outlive it:
 /// `main` drops them last, after the final telemetry and log flushes.
@@ -630,44 +644,7 @@ pub fn dispatch(
     startup: Result<Startup, ConfigFileError>,
     held: &mut HeldToExit,
 ) -> Result<Finish> {
-    caudra_storage::paths::check_namespace_override()?;
-    cli.startup = match startup {
-        Ok(startup) => startup,
-        Err(_)
-            if cli
-                .command
-                .as_ref()
-                .is_some_and(Command::runs_without_config) =>
-        {
-            Startup::default()
-        }
-        Err(error) => return Err(error.into()),
-    };
-    report_settings_notices(&cli);
-    // Before anything opens a private file through one of these directories,
-    // and before the scratch redirect creates any more of them.
-    let tightened = caudra_storage::paths::tighten_private_dirs();
-    if !cli
-        .command
-        .as_ref()
-        .is_some_and(Command::upgrades_config_itself)
-    {
-        cli.startup.upgrade_global_files();
-    }
-    report_upgrade_notices(&cli);
-    redirect_temp_dir();
-    if let Ok(storage) = StateDir::resolve() {
-        if let Some(notice) = ensure_legacy_auth_migrated(&storage) {
-            eprintln!("warning: {notice}");
-        }
-        if let Err(error) = install_hub_choices(&storage) {
-            tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
-        }
-        if !cli.ephemeral {
-            install_measurements(&cli.startup, storage);
-        }
-    }
-    apply_provider_account_overrides(&cli.provider_accounts)?;
+    let tightened = prepare(&mut cli, startup)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {
@@ -821,9 +798,13 @@ pub fn dispatch(
             ..
         }) => return serve::nodes(action).map(Finish::Exit),
         Some(Command::Serve {
-            action: Some(ServeAction::Restart),
+            action: Some(ServeAction::Restart { migrate }),
             ..
-        }) => return serve::restart().map(Finish::Exit),
+        }) => return serve::restart(migrate).map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Sessions { action }),
+            ..
+        }) => return session_controls::run(action).map(Finish::Exit),
         Some(Command::Serve {
             action: None,
             port,
@@ -914,8 +895,81 @@ pub fn dispatch(
     Ok(ExitCode::SUCCESS.into())
 }
 
+/// The command line a session host runs with: Serve's own, which `args`
+/// hold behind [`SESSION_HOLDER_COMMAND`], or `None` for any other.
+pub fn session_holder_args(args: impl IntoIterator<Item = OsString>) -> Option<Vec<OsString>> {
+    let mut args = args.into_iter();
+    let program = args.next()?;
+    (args.next()? == SESSION_HOLDER_COMMAND).then(|| iter::once(program).chain(args).collect())
+}
+
+/// Runs the session host `caudra serve` started with its own command line,
+/// set up as that command would be. Refuses to run as anything else, so a
+/// build that started it never gets a second server instead.
+pub fn dispatch_session_holder(
+    mut cli: Cli,
+    startup: Result<Startup, ConfigFileError>,
+) -> Result<Finish> {
+    let launched = cfg!(unix)
+        && env::var_os(SESSION_HOLDER_ENV).is_some_and(|generation| !generation.is_empty());
+    if !launched || !matches!(cli.command, Some(Command::Serve { action: None, .. })) {
+        bail!(NOT_A_SESSION_HOLDER);
+    }
+    prepare(&mut cli, startup)?;
+    #[cfg(unix)]
+    let ran = session_holder::run(&cli).map(Finish::Exit);
+    #[cfg(not(unix))]
+    let ran = Err(color_eyre::eyre::eyre!(NOT_A_SESSION_HOLDER));
+    ran
+}
+
+/// What every command does before it runs, answering the private
+/// directories it tightened.
+fn prepare(cli: &mut Cli, startup: Result<Startup, ConfigFileError>) -> Result<Vec<PathBuf>> {
+    caudra_storage::paths::check_namespace_override()?;
+    cli.startup = match startup {
+        Ok(startup) => startup,
+        Err(_)
+            if cli
+                .command
+                .as_ref()
+                .is_some_and(Command::runs_without_config) =>
+        {
+            Startup::default()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    report_settings_notices(cli);
+    // Before anything opens a private file through one of these directories,
+    // and before the scratch redirect creates any more of them.
+    let tightened = caudra_storage::paths::tighten_private_dirs();
+    if !cli
+        .command
+        .as_ref()
+        .is_some_and(Command::upgrades_config_itself)
+    {
+        cli.startup.upgrade_global_files();
+    }
+    report_upgrade_notices(cli);
+    redirect_temp_dir();
+    if let Ok(storage) = StateDir::resolve() {
+        if let Some(notice) = ensure_legacy_auth_migrated(&storage) {
+            eprintln!("warning: {notice}");
+        }
+        if let Err(error) = install_hub_choices(&storage) {
+            tracing::warn!(%error, "shell commands ignore the hub's own choice of entry per name");
+        }
+        if !cli.ephemeral {
+            install_measurements(&cli.startup, storage);
+        }
+    }
+    apply_provider_account_overrides(&cli.provider_accounts)?;
+    Ok(tightened)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -934,8 +988,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, cli_plugin_host, configure_native_tools,
-        load_config, load_recorded_settings, load_settings, permission_mode_seed, settings_notices,
+        INIT_LUA_SKIPPED, INIT_LUA_UNTRUSTED, Result, SESSION_HOLDER_COMMAND, cli_plugin_host,
+        configure_native_tools, load_config, load_recorded_settings, load_settings,
+        permission_mode_seed, session_holder_args, settings_notices,
     };
     use crate::cli::Cli;
     use crate::startup::Startup;
@@ -1244,5 +1299,19 @@ mod tests {
             listed()
         });
         assert_eq!(listed_after, [true, false, true]);
+    }
+
+    #[test_case(&["caudra", SESSION_HOLDER_COMMAND, "--yolo", "serve"], Some(vec!["caudra", "--yolo", "serve"]) ; "leading_marker_is_stripped")]
+    #[test_case(&["caudra", "--yolo", SESSION_HOLDER_COMMAND, "serve"], None ; "later_marker_is_an_argument")]
+    #[test_case(&["caudra", "serve"], None ; "plain_serve")]
+    #[test_case(&["caudra"], None ; "no_arguments")]
+    fn only_a_leading_marker_runs_a_session_holder(args: &[&str], expected: Option<Vec<&str>>) {
+        let expected: Option<Vec<OsString>> =
+            expected.map(|args| args.into_iter().map(OsString::from).collect());
+
+        assert_eq!(
+            session_holder_args(args.iter().copied().map(OsString::from)),
+            expected
+        );
     }
 }

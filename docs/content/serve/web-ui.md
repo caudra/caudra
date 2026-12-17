@@ -36,7 +36,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 |---|---|
 | `Server node` | `Server settings` and `Models` of the server's own machine |
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
-| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
+| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
 | `Workspace` | `Messaging` and `Apps` |
 
