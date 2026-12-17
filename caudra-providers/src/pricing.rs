@@ -180,13 +180,7 @@ fn utc_day(at: Timestamp) -> Date {
 /// The price a decision, image or embedding entry bills at `at`: that of the
 /// period around it, else its own `pricing`.
 pub fn price_at<'a, P>(pricing: &'a P, periods: &'a [EntryPricePeriod<P>], at: Timestamp) -> &'a P {
-    periods
-        .iter()
-        .find(|period| {
-            let during: Period = (&period.during).into();
-            during.contains(at)
-        })
-        .map_or(pricing, |period| &period.pricing)
+    caudra_models::price_on(pricing, periods, utc_day(at))
 }
 
 /// Rates a provider sets for a span of days: a list price that starts on a

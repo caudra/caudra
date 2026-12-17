@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
-use jiff::{SignedDuration, Timestamp, ToSpan, ZonedDateTime, civil::Date};
+use jiff::{SignedDuration, Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use schemars::schema_for;
 use serde::Serialize;
 
@@ -151,7 +151,7 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
             let rules = audit::load_rules(&data_dir, &payload)?;
             let catalog = models_dev.map(|path| repo::read_json(&path)).transpose()?;
             let published = published.as_deref().map(read_published).transpose()?;
-            let today = ZonedDateTime::now().date();
+            let today = utc_day(clock);
             let since =
                 since.map_or_else(|| today.checked_sub(DEFAULT_LOOKBACK_DAYS.days()), Ok)?;
             let report = audit::audit(
@@ -230,6 +230,11 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
             allow_older,
         ),
     }
+}
+
+/// The UTC day of `clock`, the day price periods are dated in.
+fn utc_day(clock: Timestamp) -> Date {
+    clock.to_zoned_datetime(TimeZone::UTC).date()
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -467,7 +472,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Cli, FUTURE_MESSAGE, PIN_MESSAGE, STAMP_MESSAGE, append_extension, execute, read,
+        Cli, FUTURE_MESSAGE, PIN_MESSAGE, STAMP_MESSAGE, append_extension, execute, read, utc_day,
         validate_path, write_json,
     };
     use crate::{
@@ -515,6 +520,15 @@ mod tests {
         let mut provider: Provider = repo::read_json(&path).unwrap();
         edit(&mut provider);
         write_json(&path, &provider).unwrap();
+    }
+
+    #[test_case("2027-01-01T03:00:00+05:00", "2026-12-31"; "east_of_utc")]
+    #[test_case("2026-12-31T20:00:00-08:00", "2027-01-01"; "west_of_utc")]
+    fn the_audit_dates_prices_by_the_utc_day(clock: &str, day: &str) {
+        assert_eq!(
+            utc_day(clock.parse().unwrap()),
+            day.parse::<jiff::civil::Date>().unwrap()
+        );
     }
 
     #[test]

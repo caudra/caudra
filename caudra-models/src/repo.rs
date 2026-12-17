@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_path_to_error::Segment;
 use thiserror::Error;
 
-use crate::{DecisionModel, EmbeddingModel, ImageModel, MAX_BYTES, Payload, Provider};
+use crate::{
+    DecisionModel, EMBEDDING_BACKENDS, EmbeddingModel, ImageModel, MAX_BYTES, Payload, Provider,
+};
 
 pub const INDEX: &str = "providers/index.json";
 pub const DECISIONS: &str = "decision-models.json";
@@ -16,6 +18,7 @@ pub const IMPORT: &str = "import/models-dev.json";
 pub const DIST: &str = "dist/v1/models.json";
 const SLUG_MESSAGE: &str =
     "slug must contain only lowercase ASCII letters, digits, hyphens, or underscores";
+const UNKNOWN_EMBEDDING_BACKEND: &str = "backend must name a Caudra embedding preset";
 
 #[derive(Debug, Error)]
 #[error("{path}: {pointer}: {message}")]
@@ -213,7 +216,21 @@ fn load_embedding_models(dir: &Path) -> Result<Vec<EmbeddingModel>, RepoError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    Ok(read_json::<EmbeddingFile>(&path)?.embedding_models)
+    let models = read_json::<EmbeddingFile>(&path)?.embedding_models;
+    if let Some(index) = models
+        .iter()
+        .position(|model| !EMBEDDING_BACKENDS.contains(&model.backend.as_str()))
+    {
+        return Err(RepoError::new(
+            &path,
+            &format!("/embedding_models/{index}/backend"),
+            format!(
+                "{UNKNOWN_EMBEDDING_BACKEND}: {}",
+                EMBEDDING_BACKENDS.join(", ")
+            ),
+        ));
+    }
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -224,8 +241,8 @@ pub(crate) mod tests {
     use test_case::test_case;
 
     use super::{
-        DECISIONS, DecisionFile, EMBEDDINGS, EmbeddingFile, IMAGES, IMPORT, INDEX, ImageFile, load,
-        read_json,
+        DECISIONS, DecisionFile, EMBEDDINGS, EmbeddingFile, IMAGES, IMPORT, INDEX, ImageFile,
+        UNKNOWN_EMBEDDING_BACKEND, load, read_json,
     };
     use crate::{Provider, tests::fixture};
 
@@ -294,6 +311,24 @@ pub(crate) mod tests {
             expected.embedding_models.clear();
         }
         assert_eq!(payload, expected);
+    }
+
+    #[test]
+    fn an_embedding_backend_without_a_preset_is_not_published() {
+        let dir = repo_fixture();
+        let path = dir.path().join(EMBEDDINGS);
+        let mut file: EmbeddingFile = read_json(&path).unwrap();
+        file.embedding_models[1].backend = "google".to_owned();
+        fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let error = load(dir.path()).unwrap_err();
+        assert_eq!(error.path, path);
+        assert_eq!(error.pointer, "/embedding_models/1/backend");
+        assert!(error.message.starts_with(UNKNOWN_EMBEDDING_BACKEND));
+
+        let mut snapshot = fixture();
+        snapshot.payload.embedding_models[1].backend = "google".to_owned();
+        assert_eq!(crate::validate(&snapshot), Ok(()));
     }
 
     #[test]

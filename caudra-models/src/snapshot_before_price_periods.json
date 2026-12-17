@@ -1,0 +1,228 @@
+{
+  "format": 1,
+  "updated_at": "2026-10-29T12:00:00Z",
+  "content_sha256": "5c23c328bc2069599331d4c94cdaa4ace363a01c67815ee3388648edc9e90155",
+  "providers": [
+    {
+      "slug": "example",
+      "display_name": "Example",
+      "family": "gpt",
+      "supports_thinking": true,
+      "accepts_arbitrary_models": false,
+      "fallback_max_output": 4096,
+      "fallback_context_window": 32000,
+      "serves_fast_mode": true,
+      "catalog_slug": "catalog",
+      "pricing_schedule": {
+        "windows": [
+          {
+            "start": 22,
+            "end": 2
+          }
+        ],
+        "multiplier": 0.5
+      },
+      "generations": [
+        {
+          "label": "Current",
+          "members": [
+            "model-a"
+          ]
+        }
+      ],
+      "models": [
+        {
+          "prefixes": [
+            "model-a",
+            "model-alias"
+          ],
+          "small": false,
+          "default": true,
+          "vision": false,
+          "family": "gpt",
+          "pricing": {
+            "input": 1.0,
+            "output": 2.0,
+            "cache_write": 1.0,
+            "cache_read": 0.1,
+            "fast": {
+              "input": 2.0,
+              "output": 4.0,
+              "cache_write": 2.0,
+              "cache_read": 0.2
+            },
+            "tiers": [
+              {
+                "above": 200000,
+                "input": 2.0,
+                "output": 3.0,
+                "cache_write": 2.0,
+                "cache_read": 0.2,
+                "fast": {
+                  "input": 4.0,
+                  "output": 6.0,
+                  "cache_write": 4.0,
+                  "cache_read": 0.4
+                }
+              }
+            ]
+          },
+          "max_output_tokens": 4096,
+          "context_window": 32000,
+          "reasoning_options": [
+            {
+              "type": "toggle"
+            },
+            {
+              "type": "effort",
+              "values": [
+                "low",
+                "high"
+              ]
+            },
+            {
+              "type": "budget_tokens",
+              "min": 1024,
+              "max": 4096
+            }
+          ]
+        }
+      ],
+      "price_periods": [
+        {
+          "prefix": "model-a",
+          "during": {
+            "from": "2026-01-01",
+            "until": "2027-01-01"
+          },
+          "pricing": {
+            "input": 0.5,
+            "output": 1.0,
+            "cache_write": 0.5,
+            "cache_read": 0.05
+          }
+        }
+      ]
+    }
+  ],
+  "decision_models": [
+    {
+      "protocol": "example",
+      "prefixes": [
+        "decision"
+      ],
+      "pricing": {
+        "input": 0.1,
+        "output": 0.2,
+        "cache_write": 0.0,
+        "cache_read": 0.0
+      },
+      "source": "fixture"
+    }
+  ],
+  "image_models": [
+    {
+      "backend": "example",
+      "id": "image-a",
+      "display_name": "Image A",
+      "default": true,
+      "pricing": {
+        "type": "per_image",
+        "image": 0.04,
+        "by_quality": {
+          "high": 0.16
+        },
+        "input_image": 0.01
+      },
+      "max_references": 4,
+      "qualities": [
+        "low",
+        "high"
+      ],
+      "seed": true,
+      "source": "fixture"
+    },
+    {
+      "backend": "example",
+      "id": "image-b",
+      "display_name": "Image B",
+      "pricing": {
+        "type": "per_megapixel",
+        "first": 0.03,
+        "extra": 0.015,
+        "input": 0.015
+      },
+      "max_references": 0,
+      "source": "fixture"
+    },
+    {
+      "backend": "example",
+      "id": "image-c",
+      "display_name": "Image C",
+      "pricing": {
+        "type": "tokens",
+        "text_input": 5.0,
+        "image_input": 8.0,
+        "image_output": 30.0
+      },
+      "max_references": 0,
+      "source": "fixture"
+    }
+  ],
+  "catalog": {
+    "catalog": {
+      "name": "Example",
+      "env": [
+        "EXAMPLE_API_KEY"
+      ],
+      "npm": "@ai-sdk/openai-compatible",
+      "api": "https://example.com/v1",
+      "models": {
+        "model": {
+          "limit": {
+            "context": 32000,
+            "input": 28000,
+            "output": 4000
+          },
+          "cost": {
+            "input": 1.0,
+            "output": 2.0,
+            "cache_read": 0.1,
+            "cache_write": 1.0,
+            "tiers": [
+              {
+                "input": 2.0,
+                "tier": {
+                  "size": 200000
+                }
+              }
+            ]
+          },
+          "provider": {
+            "shape": "openai"
+          },
+          "attachment": true,
+          "reasoning": true,
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "reasoning_options": [
+            {
+              "type": "toggle"
+            }
+          ],
+          "release_date": "2026-01-01",
+          "last_updated": "2026-10-29",
+          "status": "active",
+          "tool_call": true
+        }
+      }
+    }
+  }
+}

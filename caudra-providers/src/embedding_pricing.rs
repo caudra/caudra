@@ -11,14 +11,12 @@ const TOKENS_PER_MILLION: f64 = 1_000_000.0;
 /// The table entry for `model` on `backend`. The longest matching prefix
 /// wins, so a dated snapshot is priced by its model's entry.
 pub fn embedding_entry(backend: &str, model: &str) -> Option<EmbeddingModel> {
-    crate::model_data::current()
-        .embedding_models
-        .iter()
-        .filter(|entry| entry.backend == backend)
-        .flat_map(|entry| entry.prefixes.iter().map(move |prefix| (prefix, entry)))
-        .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map(|(_, entry)| entry.clone())
+    caudra_models::embedding_entry(
+        &crate::model_data::current().embedding_models,
+        backend,
+        model,
+    )
+    .cloned()
 }
 
 /// The price `entry` has at `at`.
@@ -35,7 +33,10 @@ pub fn embedding_cost(backend: &str, model: &str, tokens: u64, at: Timestamp) ->
 
 #[cfg(test)]
 mod tests {
-    use caudra_models::{EmbeddingModel, EmbeddingPricing, EntryPricePeriod, Period};
+    use caudra_config::embeddings::EMBEDDING_PRESETS;
+    use caudra_models::{
+        EMBEDDING_BACKENDS, EmbeddingModel, EmbeddingPricing, EntryPricePeriod, Period,
+    };
     use test_case::test_case;
 
     use super::{embedding_cost, embedding_entry};
@@ -123,5 +124,14 @@ mod tests {
             embedding_cost(GEMINI, SMALL, MILLION, NOW.parse().unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn the_published_backends_are_the_embedding_presets() {
+        let mut presets: Vec<_> = EMBEDDING_PRESETS.iter().map(|preset| preset.name).collect();
+        presets.sort_unstable();
+        let mut backends = EMBEDDING_BACKENDS.to_vec();
+        backends.sort_unstable();
+        assert_eq!(backends, presets);
     }
 }

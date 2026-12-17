@@ -145,12 +145,15 @@ pub struct ModelEntry {
     pub source: Option<String>,
 }
 
+/// A span of UTC days.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Period {
+    /// The first day in the span. Without it, the span has no start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub from: Option<Date>,
+    /// The first day after the span. Without it, the span has no end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub until: Option<Date>,
@@ -263,6 +266,7 @@ pub struct DecisionModel {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "{P}Period"))]
 pub struct EntryPricePeriod<P> {
+    /// The days this price applies. Needs a `from` or an `until` date.
     pub during: Period,
     pub pricing: P,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +407,29 @@ impl EmbeddingModel {
     pub fn pricing_on(&self, day: Date) -> &EmbeddingPricing {
         price_on(&self.pricing, &self.price_periods, day)
     }
+}
+
+/// The embedding backends Caudra has presets for. The repository publishes
+/// entries for these alone, while a snapshot may name others for later
+/// clients.
+pub const EMBEDDING_BACKENDS: &[&str] =
+    &["openai", "gemini", "mistral", "voyage", "jina", "ollama"];
+
+/// The entry of `models` that prices `model` on `backend`: the one with the
+/// longest prefix `model` starts with, so a dated snapshot is priced by its
+/// model's entry.
+pub fn embedding_entry<'a>(
+    models: &'a [EmbeddingModel],
+    backend: &str,
+    model: &str,
+) -> Option<&'a EmbeddingModel> {
+    models
+        .iter()
+        .filter(|entry| entry.backend == backend)
+        .flat_map(|entry| entry.prefixes.iter().map(move |prefix| (prefix, entry)))
+        .filter(|(prefix, _)| model.starts_with(prefix.as_str()))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, entry)| entry)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

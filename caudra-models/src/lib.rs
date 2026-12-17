@@ -25,9 +25,10 @@ pub use catalog::{
 };
 pub use validate::{Issue, validate, validate_successor};
 pub use wire::{
-    Api, Availability, DecisionModel, EmbeddingModel, EmbeddingPricing, EntryPricePeriod, Family,
-    FastPricing, Generation, ImageModel, ImagePricing, ModelEntry, Payload, Period, PricePeriod,
-    Pricing, PricingSchedule, PricingWindow, Provider, ReasoningOption, Snapshot, Tier, price_on,
+    Api, Availability, DecisionModel, EMBEDDING_BACKENDS, EmbeddingModel, EmbeddingPricing,
+    EntryPricePeriod, Family, FastPricing, Generation, ImageModel, ImagePricing, ModelEntry,
+    Payload, Period, PricePeriod, Pricing, PricingSchedule, PricingWindow, Provider,
+    ReasoningOption, Snapshot, Tier, embedding_entry, price_on,
 };
 
 pub const FORMAT: u32 = 1;
@@ -168,6 +169,11 @@ pub(crate) mod tests {
     pub(crate) const NOW: &str = "2026-10-29T12:00:00Z";
     const LATER: &str = "2026-10-30T12:00:00Z";
     const EMPTY_HASH: &str = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a";
+    /// The test fixture as 97c457512 wrote it, before entry price periods and
+    /// embedding models.
+    const BEFORE_PRICE_PERIODS: &[u8] = include_bytes!("snapshot_before_price_periods.json");
+    const BEFORE_PRICE_PERIODS_SHA256: &str =
+        "5c23c328bc2069599331d4c94cdaa4ace363a01c67815ee3388648edc9e90155";
     const EMPTY_PRETTY: &str = concat!(
         "{\n",
         "  \"$schema\": \"schema.json\",\n",
@@ -342,6 +348,16 @@ pub(crate) mod tests {
         let parsed = parse_bounded(&bytes).unwrap();
         assert!(parsed.hash_matches());
         assert_eq!(to_pretty_bytes(&parsed), bytes);
+    }
+
+    #[test]
+    fn a_snapshot_written_before_price_periods_keeps_its_bytes_and_hash() {
+        let parsed = parse_bounded(BEFORE_PRICE_PERIODS).unwrap();
+        assert_eq!(parsed.content_sha256, BEFORE_PRICE_PERIODS_SHA256);
+        assert_eq!(parsed.payload.content_sha256(), BEFORE_PRICE_PERIODS_SHA256);
+        assert_eq!(validate(&parsed), Ok(()));
+        let restamped = Snapshot::stamp(parsed.payload.clone(), None, parsed.updated_at);
+        assert_eq!(to_pretty_bytes(&restamped), BEFORE_PRICE_PERIODS);
     }
 
     #[test]

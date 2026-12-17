@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
+use std::ptr;
 
 use jiff::civil::Date;
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use crate::routing::{self, RoutingAccepted, RoutingChange};
 use crate::{
     Availability, CatalogCost, CatalogModel, CatalogProvider, DecisionModel, EmbeddingModel,
     EmbeddingPricing, EntryPricePeriod, ImageModel, ImagePricing, ModelEntry, Payload, Period,
-    Pricing, Provider, Tier,
+    Pricing, Provider, Tier, embedding_entry,
 };
 
 pub(crate) const RULES: &str = "audit/accepted.json";
@@ -47,7 +48,9 @@ const OLDER_MODELS_HEADING: &str = "## Older models no table names\n\nReleased b
 const IMAGE_MODELS_HEADING: &str = "## Image models\n\nmodels.dev does not list image models, so this audit cannot compare them. Check every row on its source page each run, and change `image-models.json` in the model data repository when a price or a model moves.\n";
 const EMBEDDING_MODELS_HEADING: &str = "## Embedding models\n\nRates are USD per million input tokens. models.dev lists the OpenAI, Gemini and Mistral embedding models, so this section compares their input price and names the ones `embedding-models.json` lacks. Accept a deliberate divergence under `embeddings` in `audit/accepted.json`, with `provider` set to the backend.\n";
 const EMBEDDING_UNCHECKED_HEADING: &str =
-    "### Not on models.dev\n\nCheck these rows on their source page.\n";
+    "### Check by hand\n\nmodels.dev cannot confirm these rows. Check them on their source page.\n";
+const NOT_ON_MODELS_DEV: &str = "not on models.dev";
+const NO_LISTED_PRICE: &str = "models.dev lists no input price for";
 /// Embedding backends whose models models.dev lists, and the catalog slug it
 /// lists them under.
 const EMBEDDING_CATALOGS: &[(&str, &str)] = &[
@@ -157,8 +160,15 @@ pub struct Audit {
     pub images: Vec<ImageModel>,
     /// Differences between the embedding table and models.dev.
     pub embedding_findings: Vec<Finding>,
-    /// Embedding entries models.dev does not list.
-    pub unchecked_embeddings: Vec<EmbeddingModel>,
+    /// Embedding entries models.dev cannot confirm.
+    pub unchecked_embeddings: Vec<Unchecked>,
+}
+
+/// An embedding entry to check on its source page, and why.
+#[derive(Debug)]
+pub struct Unchecked {
+    pub entry: EmbeddingModel,
+    pub reason: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -289,10 +299,7 @@ fn validate_rules(rules: &Rules, payload: &Payload) -> Result<(), (String, &'sta
         if embedding_catalog(&row.provider).is_none() {
             return Err((format!("{path}/provider"), UNKNOWN_BACKEND));
         }
-        let named = is_covered(
-            backend_prefixes(&payload.embedding_models, &row.provider),
-            &row.model,
-        );
+        let named = embedding_entry(&payload.embedding_models, &row.provider, &row.model).is_some();
         if named == (row.field == Field::Unlisted) {
             return Err((format!("{path}/model"), PREFIX_RULE));
         }
@@ -373,67 +380,70 @@ fn embedding_catalog(backend: &str) -> Option<&'static str> {
         .find_map(|(name, slug)| (*name == backend).then_some(*slug))
 }
 
-fn backend_prefixes<'a>(
-    models: &'a [EmbeddingModel],
-    backend: &'a str,
-) -> impl Iterator<Item = &'a String> {
-    models
-        .iter()
-        .filter(move |model| model.backend == backend)
-        .flat_map(|model| &model.prefixes)
-}
-
 /// Input price differences and missing models for the backends models.dev
-/// lists, and the entries it cannot check.
+/// lists, and the entries to check by hand. Each listing is priced by the
+/// entry Caudra would bill it with: the longest prefix on its backend.
 fn embedding_findings(
     models: &[EmbeddingModel],
     catalog: &BTreeMap<String, CatalogProvider>,
     today: Date,
-) -> (Vec<Finding>, Vec<EmbeddingModel>) {
+) -> (Vec<Finding>, Vec<Unchecked>) {
     let mut findings = Vec::new();
-    let mut unchecked = Vec::new();
-    for entry in models {
-        let listing = embedding_catalog(&entry.backend)
-            .and_then(|slug| catalog.get(slug))
-            .and_then(|provider| find_listing(&entry.prefixes, &provider.models));
-        let Some((id, listing)) = listing else {
-            unchecked.push(entry.clone());
-            continue;
-        };
-        let ours = entry.pricing_on(today).input;
-        if let Some(theirs) = listing.cost.as_ref().and_then(|cost| cost.input)
-            && !same_rate(ours, theirs)
-        {
-            findings.push(Finding {
-                provider: entry.backend.clone(),
-                model: id.to_owned(),
-                field: Field::Input,
-                ours: ours.to_string(),
-                catalog: theirs.to_string(),
-            });
-        }
-    }
+    let mut compared = HashSet::new();
+    let mut unpriced: BTreeMap<usize, Vec<&str>> = BTreeMap::new();
     for (backend, slug) in EMBEDDING_CATALOGS {
         let Some(provider) = catalog.get(*slug) else {
             continue;
         };
-        findings.extend(
-            provider
-                .models
+        for (id, listing) in &provider.models {
+            let Some(entry) = embedding_entry(models, backend, id) else {
+                if id.contains(EMBEDDING_MARK) && listing.status.as_deref() != Some(DEPRECATED) {
+                    findings.push(Finding {
+                        provider: (*backend).to_owned(),
+                        model: id.clone(),
+                        field: Field::Unlisted,
+                        ours: NOT_LISTED.to_owned(),
+                        catalog: listing.release_date.clone().unwrap_or_default(),
+                    });
+                }
+                continue;
+            };
+            let index = models
                 .iter()
-                .filter(|(id, listing)| {
-                    id.contains(EMBEDDING_MARK) && listing.status.as_deref() != Some(DEPRECATED)
-                })
-                .filter(|(id, _)| !is_covered(backend_prefixes(models, backend), id))
-                .map(|(id, listing)| Finding {
+                .position(|model| ptr::eq(model, entry))
+                .unwrap_or_default();
+            let Some(theirs) = listing.cost.as_ref().and_then(|cost| cost.input) else {
+                unpriced.entry(index).or_default().push(id);
+                continue;
+            };
+            compared.insert(index);
+            let ours = entry.pricing_on(today).input;
+            if !same_rate(ours, theirs) {
+                findings.push(Finding {
                     provider: (*backend).to_owned(),
                     model: id.clone(),
-                    field: Field::Unlisted,
-                    ours: NOT_LISTED.to_owned(),
-                    catalog: listing.release_date.clone().unwrap_or_default(),
-                }),
-        );
+                    field: Field::Input,
+                    ours: ours.to_string(),
+                    catalog: theirs.to_string(),
+                });
+            }
+        }
     }
+    let unchecked = models
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let reason = match unpriced.get(&index) {
+                Some(ids) => format!("{NO_LISTED_PRICE} {}", prefixes_text(ids)),
+                None if !compared.contains(&index) => NOT_ON_MODELS_DEV.to_owned(),
+                None => return None,
+            };
+            Some(Unchecked {
+                entry: entry.clone(),
+                reason,
+            })
+        })
+        .collect();
     (findings, unchecked)
 }
 
@@ -808,10 +818,10 @@ fn rates_text(pricing: &Pricing) -> String {
     )
 }
 
-fn prefixes_text(prefixes: &[String]) -> String {
+fn prefixes_text(prefixes: &[impl AsRef<str>]) -> String {
     prefixes
         .iter()
-        .map(|prefix| format!("`{prefix}`"))
+        .map(|prefix| format!("`{}`", prefix.as_ref()))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -905,7 +915,17 @@ fn write_decision_models(f: &mut fmt::Formatter<'_>, decisions: &[DecisionModel]
             prefixes_text(&entry.prefixes),
             rates_text(pricing),
             tiers_text(&pricing.tiers),
-            scheduled_text(&entry.price_periods, rates_text),
+            scheduled_text(&entry.price_periods, |scheduled| {
+                if scheduled.tiers == pricing.tiers {
+                    rates_text(scheduled)
+                } else {
+                    format!(
+                        "{}, tiers {}",
+                        rates_text(scheduled),
+                        tiers_text(&scheduled.tiers)
+                    )
+                }
+            }),
             entry.source
         )?;
     }
@@ -958,16 +978,17 @@ impl Audit {
             return Ok(());
         }
         writeln!(f, "{EMBEDDING_UNCHECKED_HEADING}")?;
-        writeln!(f, "| Backend | Models | Input | Scheduled | Source |")?;
-        writeln!(f, "|---|---|---|---|---|")?;
-        for entry in &self.unchecked_embeddings {
+        writeln!(f, "| Backend | Models | Input | Scheduled | Why | Source |")?;
+        writeln!(f, "|---|---|---|---|---|---|")?;
+        for Unchecked { entry, reason } in &self.unchecked_embeddings {
             writeln!(
                 f,
-                "| {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} |",
                 entry.backend,
                 prefixes_text(&entry.prefixes),
                 embedding_price_text(&entry.pricing),
                 scheduled_text(&entry.price_periods, embedding_price_text),
+                reason,
                 entry.source
             )?;
         }
@@ -1108,10 +1129,10 @@ mod tests {
     };
     use super::{
         EMBEDDING_FIELD, EMBEDDING_MODELS_HEADING, EMBEDDING_UNCHECKED_HEADING,
-        IMAGE_MODELS_HEADING, UNKNOWN_BACKEND,
+        IMAGE_MODELS_HEADING, NO_LISTED_PRICE, NOT_ON_MODELS_DEV, UNKNOWN_BACKEND,
     };
     use crate::routing::{self, RoutingAccepted, RoutingField};
-    use crate::{ModelEntry, Payload, Provider};
+    use crate::{EntryPricePeriod, ModelEntry, Payload, Period, Provider, Tier};
     use jiff::civil::Date;
 
     const TODAY: Date = date(2026, 10, 14);
@@ -1179,6 +1200,8 @@ mod tests {
     const VOYAGE_SOURCE: &str = "https://docs.voyageai.com/docs/pricing";
     const EMBED_SMALL: &str = "text-embedding-3-small";
     const EMBED_LARGE: &str = "text-embedding-3-large";
+    const EMBED_FAMILY: &str = "text-embedding-3";
+    const EMBED_SMALL_NEXT: &str = "text-embedding-3-small-v2";
     const EMBED_RETIRED: &str = "text-embedding-ada-002";
     const EMBED_GEMINI: &str = "gemini-embedding-2";
     const EMBEDDING_PERIOD: &str = "an embedding compares at the price in force on the audit day";
@@ -1850,6 +1873,46 @@ mod tests {
         );
     }
 
+    #[test_case(Some(0.06), "0.042 / 0 / 0 / 0, tiers above 200000: 0.06 / 0 / 0 / 0 from 2027-01-01"; "a_changed_long_context_rate")]
+    #[test_case(None, "0.042 / 0 / 0 / 0, tiers none from 2027-01-01"; "tiers_removed")]
+    fn a_scheduled_decision_price_shows_its_tiers_when_they_change(
+        scheduled_tier: Option<f64>,
+        scheduled: &str,
+    ) {
+        let tier = |input: f64| Tier {
+            above: 200_000,
+            input,
+            output: 0.0,
+            cache_write: 0.0,
+            cache_read: 0.0,
+            fast: None,
+        };
+        let mut audit = audit_with("{}", TODAY, SINCE, &[]).unwrap();
+        let entry = audit
+            .decisions
+            .iter_mut()
+            .find(|entry| entry.prefixes.iter().any(|prefix| prefix == JEV_NEXT))
+            .unwrap();
+        entry.pricing.tiers = vec![tier(0.084)];
+        let mut pricing = entry.pricing.clone();
+        pricing.tiers = scheduled_tier.map(tier).into_iter().collect();
+        entry.price_periods = vec![EntryPricePeriod {
+            during: Period {
+                from: Some(date(2027, 1, 1)),
+                until: None,
+            },
+            pricing,
+            note: None,
+            source: None,
+        }];
+        let report = audit.to_string();
+        let row = report_section(&report, DECISION_MODELS_HEADING)
+            .lines()
+            .find(|line| line.contains(&format!("`{JEV_NEXT}`")))
+            .unwrap();
+        assert!(row.contains(scheduled), "{SCHEDULE_SHOWN}: {row}");
+    }
+
     #[test]
     fn every_report_restates_the_image_models_with_their_sources() {
         let report = audit_with("{}", TODAY, SINCE, &[]).unwrap().to_string();
@@ -1925,9 +1988,9 @@ mod tests {
             audit
                 .unchecked_embeddings
                 .iter()
-                .map(|entry| entry.backend.as_str())
+                .map(|unchecked| (unchecked.entry.backend.as_str(), unchecked.reason.as_str()))
                 .collect::<Vec<_>>(),
-            [VOYAGE],
+            [(VOYAGE, NOT_ON_MODELS_DEV)],
             "{EMBEDDING_UNCHECKED}"
         );
         let report = audit.to_string();
@@ -1935,6 +1998,95 @@ mod tests {
         assert!(section.contains(EMBEDDING_UNCHECKED_HEADING));
         assert!(section.contains(VOYAGE_SOURCE), "{EMBEDDING_UNCHECKED}");
         assert!(section.contains(EMBED_LARGE), "{EMBEDDING_UNLISTED}");
+    }
+
+    fn with_embedding_family() -> Payload {
+        let mut payload = fixture();
+        let mut family = payload.embedding_models[0].clone();
+        family.prefixes = vec![EMBED_FAMILY.into()];
+        family.pricing.input = 0.13;
+        payload.embedding_models.push(family);
+        payload
+    }
+
+    #[test]
+    fn each_embedding_listing_compares_with_the_entry_its_longest_prefix_names() {
+        let catalog = serde_json::json!({
+            OPENAI: {"name": "OpenAI", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_SMALL: {"cost": {"input": 0.02}},
+                EMBED_SMALL_NEXT: {"cost": {"input": 0.03}},
+                EMBED_LARGE: {"cost": {"input": 0.13}}
+            }}
+        });
+        let payload = with_embedding_family();
+        let audit = audit(
+            &payload,
+            &serde_json::from_value(catalog).unwrap(),
+            None,
+            TODAY,
+            SINCE,
+            &Rules::default(),
+        );
+        assert!(embedding_fields(&audit, OPENAI, EMBED_SMALL).is_empty());
+        assert!(embedding_fields(&audit, OPENAI, EMBED_LARGE).is_empty());
+        let next: Vec<_> = audit
+            .embedding_findings
+            .iter()
+            .filter(|finding| finding.model == EMBED_SMALL_NEXT)
+            .map(|finding| {
+                (
+                    finding.field,
+                    finding.ours.as_str(),
+                    finding.catalog.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(next, [(Field::Input, "0.02", "0.03")]);
+
+        let acceptance = |field: Field| Rules {
+            embeddings: vec![Accepted {
+                provider: OPENAI.into(),
+                model: EMBED_SMALL_NEXT.into(),
+                field,
+                catalog: "0.03".into(),
+                reason: ACCEPTANCE_REASON.into(),
+            }],
+            ..Rules::default()
+        };
+        assert_eq!(validate_rules(&acceptance(Field::Input), &payload), Ok(()));
+        assert_eq!(
+            validate_rules(&acceptance(Field::Unlisted), &payload),
+            Err(("/embeddings/0/model".into(), PREFIX_RULE))
+        );
+    }
+
+    #[test]
+    fn an_embedding_listing_without_a_price_is_checked_by_hand() {
+        let catalog = serde_json::json!({
+            OPENAI: {"name": "OpenAI", "npm": "@ai-sdk/openai-compatible", "models": {
+                EMBED_SMALL: {}
+            }}
+        });
+        let audit = audit(
+            &fixture(),
+            &serde_json::from_value(catalog).unwrap(),
+            None,
+            TODAY,
+            SINCE,
+            &Rules::default(),
+        );
+        let unpriced = audit
+            .unchecked_embeddings
+            .iter()
+            .find(|unchecked| unchecked.entry.backend == OPENAI)
+            .unwrap();
+        assert_eq!(
+            unpriced.reason,
+            format!("{NO_LISTED_PRICE} `{EMBED_SMALL}`")
+        );
+        let report = audit.to_string();
+        let section = report.split_once(EMBEDDING_UNCHECKED_HEADING).unwrap().1;
+        assert!(section.contains(&unpriced.reason));
     }
 
     #[test_case(CHANGED_RATE, false; "accepted_value")]
