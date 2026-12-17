@@ -25,7 +25,7 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
     HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, UserOrigin,
-    active_history_items, resolve_history_head, transcript_history_items,
+    active_history_items, resolve_history_head, transcript_history_refs,
 };
 #[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
@@ -353,10 +353,10 @@ impl SessionStore {
     /// The todo list the selected transcript last committed, read back across
     /// its compaction seams; see [`agent::stored_todos`].
     fn todos(&self) -> Option<Vec<TodoItem>> {
-        let transcript = transcript_history_items(self.session.messages(), self.history_head())
+        let transcript = transcript_history_refs(self.session.messages(), self.history_head())
             .inspect_err(|error| warn!(%error, "failed to read the transcript for its todo list"))
             .ok()?;
-        agent::stored_todos(transcript.iter(), |call_id| {
+        agent::stored_todos(transcript.into_iter(), |call_id| {
             self.session.tool_outputs().get(call_id).map(Arc::as_ref)
         })
     }
@@ -389,12 +389,12 @@ impl SessionStore {
     fn archived(&self) -> Vec<HistoryItem> {
         let messages = self.session.messages();
         let head = self.history_head();
-        let Ok(mut transcript) = transcript_history_items(messages, head) else {
+        let Ok(transcript) = transcript_history_refs(messages, head) else {
             return Vec::new();
         };
         let active = active_history_items(messages, head).map_or(0, |items| items.len());
-        transcript.truncate(transcript.len().saturating_sub(active));
-        transcript
+        let archived = transcript.len().saturating_sub(active);
+        transcript.into_iter().take(archived).cloned().collect()
     }
 
     fn history_head(&self) -> Option<ItemId> {
@@ -874,7 +874,7 @@ impl SessionStore {
             self.session.meta.history_head,
             self.session.meta.pending_revert.is_some(),
         );
-        let stored = transcript_history_items(messages, head).map_or(0, |items| items.len());
+        let stored = transcript_history_refs(messages, head).map_or(0, |items| items.len());
         self.autopilot
             .as_ref()
             .and_then(AutopilotHandle::snapshot)
@@ -1749,13 +1749,13 @@ fn transcript_calls(
     head: Option<ItemId>,
     wanted: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    transcript_history_items(session.messages(), head)
+    transcript_history_refs(session.messages(), head)
         .map(|transcript| {
             transcript
                 .into_iter()
-                .filter_map(|item| match item.kind {
-                    HistoryItemKind::ToolCall { call_id, name, .. } if wanted(&name) => {
-                        Some(call_id)
+                .filter_map(|item| match &item.kind {
+                    HistoryItemKind::ToolCall { call_id, name, .. } if wanted(name) => {
+                        Some(call_id.clone())
                     }
                     _ => None,
                 })
@@ -1790,9 +1790,9 @@ fn seen_files(session: &StoredSession, head: Option<ItemId>) -> FileVersions {
 /// What the `sheet` and `drawing` calls of `session`'s transcript at `head` last saw of each
 /// file; see [`versions::retraced`]. Empty when the transcript cannot be read.
 fn retraced_files(session: &StoredSession, head: Option<ItemId>) -> FileVersions {
-    transcript_history_items(session.messages(), head)
+    transcript_history_refs(session.messages(), head)
         .map(|transcript| {
-            versions::retraced(&transcript, |call_id| {
+            versions::retraced(transcript, |call_id| {
                 session.tool_outputs().get(call_id).map(Arc::as_ref)
             })
         })

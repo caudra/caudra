@@ -351,6 +351,14 @@ pub fn transcript_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    transcript_history_refs(items, head).map(|path| path.into_iter().cloned().collect())
+}
+
+/// [`transcript_history_items`] borrowed from `items`, for a reader that keeps none of them.
+pub fn transcript_history_refs(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+) -> Result<Vec<&HistoryItem>, HistoryProjectionError> {
     transcript(items, head, Seams::Reconstructed)
 }
 
@@ -363,7 +371,7 @@ pub fn unambiguous_transcript_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
-    transcript(items, head, Seams::Unambiguous)
+    transcript(items, head, Seams::Unambiguous).map(|path| path.into_iter().cloned().collect())
 }
 
 /// Which seams a transcript crosses: those compaction recorded and those rebuilt from store
@@ -379,7 +387,7 @@ fn transcript(
     items: &[HistoryItem],
     head: Option<ItemId>,
     seams: Seams,
-) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+) -> Result<Vec<&HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(head) = head else {
         return Ok(Vec::new());
@@ -396,7 +404,7 @@ fn transcript(
         let mut current = Some(start);
         while let Some(id) = current.filter(|id| visited.insert(*id)) {
             let item = &items[index[&id]];
-            segment.push(item.clone());
+            segment.push(item);
             current = item.parent_id;
         }
         segment.reverse();
@@ -404,7 +412,7 @@ fn transcript(
         segments.push((segment, reconstructed));
     }
 
-    let mut path: Vec<HistoryItem> = Vec::new();
+    let mut path = Vec::new();
     let mut reconstructed_join = false;
     for (segment, reconstructed) in segments.into_iter().rev() {
         if reconstructed_join {
@@ -427,7 +435,7 @@ fn transcript(
 fn superseded_by(
     items: &[HistoryItem],
     index: &HashMap<ItemId, usize>,
-    segment: &[HistoryItem],
+    segment: &[&HistoryItem],
     visited: &HashSet<ItemId>,
     seams: Seams,
 ) -> Option<(ItemId, bool)> {
@@ -442,7 +450,7 @@ fn superseded_by(
         .iter()
         .skip(1)
         .take_while(|item| !matches!(item.kind, HistoryItemKind::User { .. }))
-        .any(is_compaction_summary);
+        .any(|item| is_compaction_summary(item));
     if !introduces_a_summary {
         return None;
     }
@@ -479,8 +487,8 @@ fn single_branch(items: &[HistoryItem], seam: usize) -> bool {
 /// the turns it preserved with fresh ids, so those copies sit both at the end of
 /// the stretch it replaced and again after the summary. A recorded seam names
 /// the last turn it summarized and needs none of this.
-fn trim_repeated_tail(older: &mut Vec<HistoryItem>, newer: &[HistoryItem]) {
-    let Some(summary) = newer.iter().position(is_compaction_summary) else {
+fn trim_repeated_tail(older: &mut Vec<&HistoryItem>, newer: &[&HistoryItem]) {
+    let Some(summary) = newer.iter().position(|item| is_compaction_summary(item)) else {
         return;
     };
     let preserved = &newer[summary + 1..];

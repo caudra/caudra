@@ -34,7 +34,7 @@ pub use error::{AgentError, UserFailure};
 pub use history::{
     AssistantTextState, HistoryItem, HistoryItemKind, HistoryProjectionError, ItemId, MessageId,
     UserOrigin, active_history_items, expand_message, expand_message_in, merge_history_items,
-    project_messages, resolve_history_head, transcript_history_items,
+    project_messages, resolve_history_head, transcript_history_items, transcript_history_refs,
     unambiguous_transcript_history_items, validate_history_items,
 };
 pub use model::{

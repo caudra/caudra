@@ -19,7 +19,7 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
     ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, active_history_items,
-    resolve_history_head, settle_session, transcript_history_items,
+    resolve_history_head, settle_session, transcript_history_refs,
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -365,20 +365,20 @@ pub(crate) fn restored(
         session.meta.pending_revert.is_some(),
     );
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
-    let todos = transcript_history_items(session.messages(), head)
+    let transcript = transcript_history_refs(session.messages(), head)
         .inspect_err(|error| warn!(%error, "the transcript's todo list was not read"))
-        .ok()
-        .and_then(|transcript| {
-            stored_todos(transcript.iter(), |call_id| {
-                session.tool_outputs().get(call_id).map(Arc::as_ref)
-            })
-        });
+        .ok();
+    let todos = transcript.as_ref().and_then(|transcript| {
+        stored_todos(transcript.iter().copied(), |call_id| {
+            session.tool_outputs().get(call_id).map(Arc::as_ref)
+        })
+    });
     let archived = if !notices.is_empty()
         || decisions
             .iter()
             .any(|row| matches!(row.anchor, StoredDecisionAnchor::History(_)))
     {
-        transcript_history_items(session.messages(), head).map_or(0, |transcript| {
+        transcript.map_or(0, |transcript| {
             transcript.len().saturating_sub(history.len())
         })
     } else {

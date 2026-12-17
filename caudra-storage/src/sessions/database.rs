@@ -2636,7 +2636,7 @@ pub struct SessionCursor {
     saved_epoch: u64,
     saved_rewrites: u64,
     saved_history_count: usize,
-    saved_tool_ids: HashSet<String>,
+    saved_outputs: SavedOutputs,
     saved_subagent_counts: HashMap<String, usize>,
     logical_bytes: usize,
     root_bytes: usize,
@@ -2645,6 +2645,25 @@ pub struct SessionCursor {
 }
 
 type RowDigest = [u8; 32];
+
+/// The tool outputs a save left stored: the ids of those the session held in memory or could
+/// not read, and the unread set it held then, shared rather than copied. A session whose unread
+/// set is still that one has neither read in nor dropped any of them since.
+#[derive(Debug, Clone)]
+struct SavedOutputs {
+    read: HashSet<String>,
+    unread: Arc<Deferred>,
+}
+
+impl SavedOutputs {
+    fn contains(&self, id: &str) -> bool {
+        self.read.contains(id) || self.unread.tool_outputs.contains(id)
+    }
+
+    fn unread_unchanged<M, U, T>(&self, session: &Session<M, U, T>) -> bool {
+        Arc::ptr_eq(&self.unread, &session.deferred)
+    }
+}
 
 /// What a save replaces in place rather than appends since its cursor, read
 /// from the session's rewrite stamps. Empty for a plain delta. The tool
@@ -6110,7 +6129,7 @@ impl SessionDatabase {
         };
         let messages = prepare_history(&session.messages[history_start..])?;
         let tool_outputs = prepare_tool_outputs(session.tool_outputs.iter().filter(|(id, _)| {
-            !cursor.saved_tool_ids.contains(*id) || targets.tool_outputs.contains(*id)
+            !cursor.saved_outputs.contains(id) || targets.tool_outputs.contains(*id)
         }))?;
         let mut subagent_messages = Vec::new();
         let mut subagent_starts = HashMap::new();
@@ -6734,7 +6753,7 @@ where
     );
     // The session no longer holds these, so the next save cannot be a delta:
     // the full rewrite it takes instead drops their rows and their count.
-    cursor.saved_tool_ids.extend(unreadable_tool_ids);
+    cursor.saved_outputs.read.extend(unreadable_tool_ids);
     Ok((session, cursor))
 }
 
@@ -6820,7 +6839,8 @@ where
         RowDigests::new(&session, &stored_task_specs),
     );
     cursor
-        .saved_tool_ids
+        .saved_outputs
+        .read
         .extend(session.unreadable_tool_outputs.iter().cloned());
     Ok((session, cursor, projections))
 }
@@ -7342,7 +7362,10 @@ impl SessionCursor {
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
             saved_history_count: session.messages.len(),
-            saved_tool_ids: session.tool_output_ids().cloned().collect(),
+            saved_outputs: SavedOutputs {
+                read: session.tool_outputs.keys().cloned().collect(),
+                unread: Arc::clone(&session.deferred),
+            },
             saved_subagent_counts: session
                 .subagent_messages
                 .iter()
@@ -7379,12 +7402,7 @@ impl RewriteTargets {
             history: session.epoch != cursor.saved_epoch
                 || rewritten.history > tick
                 || cursor.saved_history_count > session.messages.len(),
-            tool_outputs: cursor
-                .saved_tool_ids
-                .iter()
-                .filter(|id| !session.has_tool_output(id) || stamped(&rewritten.tool_outputs, id))
-                .cloned()
-                .collect(),
+            tool_outputs: replaced_outputs(session, &cursor.saved_outputs, tick),
             streams: cursor
                 .saved_subagent_counts
                 .iter()
@@ -7401,6 +7419,30 @@ impl RewriteTargets {
 
     fn is_empty(&self) -> bool {
         !self.history && self.tool_outputs.is_empty() && self.streams.is_empty()
+    }
+}
+
+/// The stored outputs of `saved` that `session` no longer holds or replaced since. While its
+/// unread set is the saved one, only the stamped ones among those can have been.
+fn replaced_outputs<M, U, T>(
+    session: &Session<M, U, T>,
+    saved: &SavedOutputs,
+    tick: u64,
+) -> HashSet<String> {
+    let stamps = &session.rewritten.tool_outputs;
+    let replaced =
+        |id: &&String| !session.has_tool_output(id) || stamps.get(*id).is_some_and(|at| *at > tick);
+    let read = saved.read.iter().filter(replaced);
+    if saved.unread_unchanged(session) {
+        let unread = stamps
+            .iter()
+            .filter(|(id, at)| **at > tick && saved.unread.tool_outputs.contains(*id))
+            .map(|(id, _)| id);
+        read.chain(unread).cloned().collect()
+    } else {
+        read.chain(saved.unread.tool_outputs.iter().filter(replaced))
+            .cloned()
+            .collect()
     }
 }
 
@@ -9433,11 +9475,14 @@ fn ensure_unread_rows_saved<M, U, T>(
     session: &Session<M, U, T>,
     cursor: &SessionCursor,
 ) -> Result<(), SessionError> {
+    if cursor.saved_outputs.unread_unchanged(session) {
+        return Ok(());
+    }
     let outputs_saved = session
         .deferred
         .tool_outputs
         .iter()
-        .all(|id| cursor.saved_tool_ids.contains(id));
+        .all(|id| cursor.saved_outputs.contains(id));
     let streams_saved = session
         .deferred
         .streams
@@ -22487,6 +22532,7 @@ CREATE TABLE subagents (
             ReplaceUnreadOutput,
             ReplaceUnreadStream,
             RemoveUnreadStream,
+            RemoveUnreadOutput,
             AmendUnreadRecord,
             HydrateEverything,
         }
@@ -22498,6 +22544,7 @@ CREATE TABLE subagents (
                     Self::Nothing | Self::Append | Self::HydrateEverything => &[],
                     Self::ReplaceUnreadOutput | Self::AmendUnreadRecord => &[UNREAD_CALL],
                     Self::ReplaceUnreadStream | Self::RemoveUnreadStream => &[UNREAD_STREAM],
+                    Self::RemoveUnreadOutput => &[UNREAD_CALL, UNREAD_STREAM],
                 }
             }
         }
@@ -22723,6 +22770,12 @@ CREATE TABLE subagents (
                         .into_iter()
                         .collect()
                 }),
+                Change::RemoveUnreadOutput => session.prune_orphans(|message| {
+                    (![UNREAD_STREAM, UNREAD_CALL].contains(&message.0.as_str()))
+                        .then(|| message.0.clone())
+                        .into_iter()
+                        .collect()
+                }),
                 Change::AmendUnreadRecord => {
                     database
                         .hydrate(
@@ -22864,6 +22917,9 @@ CREATE TABLE subagents (
         #[test_case(Change::RemoveUnreadStream, Save::Delta ; "remove_unread_stream_delta")]
         #[test_case(Change::RemoveUnreadStream, Save::NoCursor ; "remove_unread_stream_no_cursor")]
         #[test_case(Change::RemoveUnreadStream, Save::Fallback ; "remove_unread_stream_fallback")]
+        #[test_case(Change::RemoveUnreadOutput, Save::Delta ; "remove_unread_output_delta")]
+        #[test_case(Change::RemoveUnreadOutput, Save::NoCursor ; "remove_unread_output_no_cursor")]
+        #[test_case(Change::RemoveUnreadOutput, Save::Fallback ; "remove_unread_output_fallback")]
         #[test_case(Change::AmendUnreadRecord, Save::Delta ; "amend_unread_record_delta")]
         #[test_case(Change::AmendUnreadRecord, Save::NoCursor ; "amend_unread_record_no_cursor")]
         #[test_case(Change::AmendUnreadRecord, Save::Fallback ; "amend_unread_record_fallback")]

@@ -248,8 +248,8 @@ pub struct FileVersions {
 /// reached the conversation counts nothing, though the call's output was kept as it finished. A
 /// turn-start reminder leaves no output, so a change one reported after the file's last call
 /// counts as unseen again.
-pub fn retraced<'o>(
-    transcript: &[HistoryItem],
+pub fn retraced<'i, 'o>(
+    transcript: impl IntoIterator<Item = &'i HistoryItem>,
     output: impl Fn(&str) -> Option<&'o ToolOutput>,
 ) -> FileVersions {
     let mut versions = FileVersions::default();
