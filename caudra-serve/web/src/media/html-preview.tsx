@@ -1,4 +1,4 @@
-import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
+import { useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import {
   CheckIcon,
   CodeIcon,
@@ -30,15 +30,16 @@ type StoredPage = HtmlMedia & { source: StoredSource }
 export default function HtmlPreview({
   item,
   panel = false,
+  inlineActions,
   ...shown
-}: Omit<PageFrameProps, "item" | "panel"> & { item: HtmlMedia; panel?: boolean }) {
+}: Omit<PageFrameProps, "item" | "panel"> & { item: HtmlMedia; panel?: boolean; inlineActions?: ReactNode }) {
   const { source } = item
   return source.type === "media"
-    ? <StoredHtmlPreview item={{ ...item, source }} panel={panel} />
+    ? <StoredHtmlPreview item={{ ...item, source }} panel={panel} inlineActions={inlineActions} />
     : <PageFrame {...shown} item={{ ...item, source }} panel={panel} />
 }
 
-function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }) {
+function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; panel: boolean; inlineActions?: ReactNode }) {
   const { setPanel, sessionId } = usePanel()
   const target = useMediaTarget(sessionId)
   const node = item.source.node ?? target.node
@@ -134,9 +135,9 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
       <div className="media-toolbar">
         <span className="media-html-title min-w-0 flex-1 truncate text-sm" title={item.title}>
           {item.title}
-          <span className="block text-xs text-muted-foreground">
+          {!inlineActions && <span className="block text-xs text-muted-foreground">
             {item.source.bytes.toLocaleString()} bytes
-          </span>
+          </span>}
         </span>
         <button
           className="media-action"
@@ -145,6 +146,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
         >
           <RefreshCwIcon className="size-4" />
         </button>
+        {inlineActions ?? <>
         <button
           className="media-action"
           aria-label="View source"
@@ -188,6 +190,7 @@ function StoredHtmlPreview({ item, panel }: { item: StoredPage; panel: boolean }
             <PanelRightIcon className="size-4" />
           </button>
         )}
+        </>}
         {interacting && (
           <button
             className="media-action media-frame-release"

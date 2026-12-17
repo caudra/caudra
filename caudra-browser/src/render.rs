@@ -1,5 +1,5 @@
 //! `render.screenshot`: a page drawn in a throwaway tab of the project's browser, under the sandbox
-//! and policy the web UI's frame serves a `render.html` page with. The tab lives in a browser
+//! and policy the web UI's frame serves HTML or SVG with. The tab lives in a browser
 //! context of its own, which the tab list never shows, and goes when the capture is done.
 
 use std::net::SocketAddr;
@@ -20,6 +20,9 @@ use crate::tabs::Browser;
 /// The policy a `render.html` page runs under, here and in the web UI's frame: scripts in an
 /// opaque origin, HTTPS scripts, styles and images, and no fetch, WebSocket, form or frame.
 pub const FRAME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+/// Standalone SVG frames allow inline styling and embedded images and fonts, never scripts.
+pub const SVG_FRAME_CSP: &str =
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 pub const MIN_SIDE: u32 = 100;
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_FULL_PAGE_HEIGHT: u32 = 4096;
@@ -36,6 +39,7 @@ const CALL_DEADLINE: Duration = Duration::from_secs(15);
 const PAGE_URL: &str = "https://render.caudra.invalid/";
 const BLANK: &str = "about:blank";
 const HTML_TYPE: &str = "text/html; charset=utf-8";
+const SVG_TYPE: &str = "image/svg+xml";
 const HTTP_OK: u16 = 200;
 const BLOCKED: &str = "BlockedByClient";
 const THEME_MESSAGE: &str = "caudra:theme";
@@ -275,6 +279,7 @@ pub async fn screenshot(
     browser: &Browser,
     page: &str,
     frame: Frame,
+    svg: bool,
 ) -> Result<Value, BrowserError> {
     let frame = frame.checked().map_err(BrowserError::Refused)?;
     let cdp = &browser.cdp;
@@ -286,6 +291,7 @@ pub async fn screenshot(
         Arc::clone(cdp),
         session.clone(),
         STANDARD.encode(page),
+        svg,
         events,
         loaded,
     ));
@@ -329,14 +335,16 @@ pub async fn screenshot(
         )));
     }
     let _ = time::timeout(LOAD_DEADLINE, load).await;
-    let post_theme = format!("postMessage({}, '*')", frame.theme.message());
-    cdp.call_within(
-        "Runtime.evaluate",
-        json!({ "expression": post_theme }),
-        session,
-        CALL_DEADLINE,
-    )
-    .await?;
+    if !svg {
+        let post_theme = format!("postMessage({}, '*')", frame.theme.message());
+        cdp.call_within(
+            "Runtime.evaluate",
+            json!({ "expression": post_theme }),
+            session,
+            CALL_DEADLINE,
+        )
+        .await?;
+    }
     time::sleep(SETTLE).await;
     let height = match frame.full_page {
         true => full_height(cdp, session).await?,
@@ -376,11 +384,25 @@ async fn serve_page(
     cdp: Arc<Cdp>,
     session: String,
     page: String,
+    svg: bool,
     mut events: mpsc::UnboundedReceiver<Event>,
     loaded: oneshot::Sender<()>,
 ) {
     let session = Some(session.as_str());
     let mut loaded = Some(loaded);
+    let headers = if svg {
+        json!([
+            { "name": "Content-Type", "value": SVG_TYPE },
+            { "name": "Content-Security-Policy", "value": SVG_FRAME_CSP },
+            { "name": "X-Content-Type-Options", "value": "nosniff" },
+            { "name": "Referrer-Policy", "value": "no-referrer" },
+        ])
+    } else {
+        json!([
+            { "name": "Content-Type", "value": HTML_TYPE },
+            { "name": "Content-Security-Policy", "value": FRAME_CSP },
+        ])
+    };
     while let Some(event) = events.recv().await {
         let params = &event["params"];
         match event["method"].as_str().unwrap_or_default() {
@@ -389,10 +411,7 @@ async fn serve_page(
                 json!({
                     "requestId": params["requestId"],
                     "responseCode": HTTP_OK,
-                    "responseHeaders": [
-                        { "name": "Content-Type", "value": HTML_TYPE },
-                        { "name": "Content-Security-Policy", "value": FRAME_CSP },
-                    ],
+                    "responseHeaders": headers,
                     "body": page,
                 }),
                 session,

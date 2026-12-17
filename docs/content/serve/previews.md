@@ -1,6 +1,6 @@
 ---
 title: "Previews and artifacts"
-description: "Viewers for images, PDFs, HTML pages, workbooks, drawings, and media, and the Artifacts panel."
+description: "Viewers for images, PDFs, HTML pages, workbooks, drawings, and media, inline visuals in chat, and the Artifacts panel."
 ---
 
 Open media in [chat](#media-in-the-conversation), [Files](/docs/serve/files/), or [Artifacts](#artifacts) to preview it.
@@ -256,15 +256,30 @@ HTML results run inline near the visible part of chat and unload when you scroll
 | `Enter fullscreen` | Fill the screen. Use `Escape` or `Exit fullscreen` to leave. |
 | `Tap to interact`, `Scroll chat` | On phones, direct touch input to the frame or back to chat. Viewers fill the screen. |
 
+### Inline visuals
+
+An inline visual is an SVG, chart, table, or HTML page that the agent publishes from the [render module](#the-render-module) with `display: "inline"`. It shows as a card after the turn's work and just before the reply, or at the end of the turn when the turn has no reply.
+
+- Cards keep the order in which the agent published them. When the agent publishes a visual of the same kind under the same title again in one turn, the card shows only the newest version. Earlier turns keep their own.
+- The tool call card links to the visual instead of showing a second live copy.
+- A card loads when it comes near the visible part of chat. It shows the title, and controls to expand the visual, download it, and retry after an error. Expanding opens that exact version in [Artifacts](#artifacts).
+
+| Visual | In the card |
+| --- | --- |
+| SVG | Keeps its own proportions, fits the chat width, and stops at a height based on the window. Zoom controls enlarge it, and a zoomed SVG scrolls inside the card. Scripts and outside resources stay blocked, as in [SVG previews](#svg-audio-and-video). |
+| Chart | Shows the values under the pointer, a tap, or the keyboard focus. `View as table` shows the same rows as a table. |
+| Table | Sorts by any column. A table longer than one page adds a filter with a row count, and splits the rows into pages. A wide table scrolls sideways inside the card. |
+| HTML page | Runs like other HTML results, with the [theme and size messages](#theme-and-size-messages). |
+
 ## Artifacts
 
 `Artifacts` collects conversation media and previewable project files the agent read or wrote. The panel opens on the last changed artifact. The toolbar's `Artifacts` button lists all items, newest change first.
 
 | Control | Action |
 | --- | --- |
-| `Version` | Choose among `render.html` pages sharing a title, `sheet` versions of one workbook, or `drawing` versions of one drawing. Untitled pages stand alone. Project files show only their current contents. |
+| `Version` | Choose among `render` results sharing a title, `sheet` versions of one workbook, or `drawing` versions of one drawing. SVGs group apart from HTML pages, charts, and tables. Untitled results stand alone. Project files show only their current contents. |
 | `Open in Artifacts` on a chat card | Open the card's version. `Show latest` returns to following the newest version, the default. |
-| `Download` | Save the artifact. |
+| `Download` | Save the artifact. An SVG from `render.svg` saves as the same standalone `.svg` file. |
 | `Save to project` | Choose a worktree path for a page, image, SVG, PDF, drawing, audio, or video. Missing folders are created. If a file is already there, Caudra asks before replacing it. The limit is 16 MiB for drawings and 8 MiB otherwise. |
 | `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) | Add an image, the text of a page, SVG, table, or Markdown file, or workbook card cells as tab-separated text. The picker suggests the session whose chat showed the artifact, marked `Made this`. |
 
@@ -276,6 +291,7 @@ A new artifact from a tool call during a turn opens `Artifacts` beside chat. To 
 
 - The panel stays closed on phones, while another panel is open, and for the rest of a turn after you close it. Loading or replaying a session opens nothing.
 - The displayed artifact stays put while the panel has keyboard focus, a dialog is open, or you have selected a version.
+- [Inline visuals](#inline-visuals) never open the panel. `Artifacts` lists them with every version.
 
 ## Theme and size messages
 
@@ -304,20 +320,68 @@ For automatic height, call `parent.postMessage({type: "caudra:height", version: 
 | A `caudra:height` message | The app accepts only this exact shape, and only from that frame's window and opaque origin. It clamps a finite positive height to between 200 and 1200 pixels, and limits the displayed frame to 80% of the viewport height. |
 | Drag the resize handle | Overrides automatic sizing until the frame reloads. |
 
+Charts and tables from `render.chart` and `render.table` handle these messages themselves. An SVG receives no messages and follows the theme through `prefers-color-scheme`, as [SVG document rules](#svg-document-rules) describes.
+
 ## The render module
 
-The `code` tool's `render` module publishes HTML for charts, diagrams, mockups, and wide tables. It requires a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`, and becomes unavailable when no such client remains.
+The `code` tool's `render` module publishes SVG illustrations, charts, tables, and HTML pages to the web UI chat and the `Artifacts` panel. It requires a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`, and becomes unavailable when no such client remains.
 
-1. Call `await render.html(html, { title })` with up to 2 MiB of HTML. Keep secrets out of the page. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored page, and `url` is `/api/n/self/media/<sha256>`.
-2. In the TUI, the card shows the title, the byte count, and a link to a local sandboxed preview.
-3. To check how the page looks before replying, call `await render.screenshot({ media })` with the `media.sha256` from `render.html`, or pass `html` for a draft. A screenshot needs a running `caudra serve` and an installed browser for the [built-in browser](/docs/serve/browser/).
+| Call | Publishes | Default `display` |
+| --- | --- | --- |
+| `render.svg(svg, { title, display })` | A self-contained SVG document, kept as a standalone `.svg` file | `"inline"` |
+| `render.chart({ title, type, rows, x, y, display })` | A line, bar, or scatter chart | `"inline"` |
+| `render.table({ title, rows, columns, display })` | A table to sort and filter | `"inline"` |
+| `render.html(html, { title, display })` | An HTML page | `"artifact"` |
 
-Pages run scripts in a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked.
+- `display: "inline"` puts the visual in the reply, as [Inline visuals](#inline-visuals) describes. `display: "artifact"` shows it in its tool call card and [opens it beside the chat](#open-new-artifacts-automatically).
+- `rows` is an array of objects, one per row, such as `[{ week: "W1", p95: 210 }]`. In a chart, `x` names the field for the horizontal axis, and `y` names one field or an array of fields, one series each. `help("render")` lists the other options.
+- The published SVG or page can be up to 2 MiB. Caudra never drops rows to fit. A chart or table past its limits fails with a message that suggests aggregating the data or building a workbook with `sheet`.
+- Keep secrets out of what you publish. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored file, and `url` is `/api/n/self/media/<sha256>`.
+- Publishing again under the same `title` adds a version, which `Version` in [Artifacts](#artifacts) lists.
+- In the TUI, the card shows the title, the byte count, and a link to a local sandboxed preview.
 
-The server draws a screenshot in a hidden tab of the project's built-in browser, with the same sandbox, content policy, and theme message as the web UI frame. The tab refuses any other navigation and never appears in the web UI. The result gives `path`, `width`, and `height` for a PNG in the scratch directory.
+Pages from `render.html` run scripts in a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked. Charts and tables load nothing from the network.
+
+### Choose a visual
+
+The agent offers a visual when it makes an answer clearer, even when you did not ask for one.
+
+| The answer needs | Use |
+| --- | --- |
+| Shape, position, or layers, such as a struct's memory layout, the bits of a float, a cross-section, or a geometric proof | `render.svg` |
+| Values over time, rankings, distributions, or correlations | `render.chart` |
+| Rows to sort, filter, and compare | `render.table` |
+| Controls, simulations, dashboards, reports, or prototypes | `render.html` |
+| A standard flowchart or sequence | A Mermaid block in the reply |
+| A diagram you will edit | The `drawing` module |
+| A workbook you will edit | The `sheet` module |
+
+### SVG document rules
+
+`render.svg` takes one complete SVG document. It refuses a document that could crop or that reaches outside itself, with a message that says what to fix.
+
+- The root is an `<svg>` element in the SVG namespace, with a `viewBox` whose width and height are positive numbers. The chat sizes the SVG from the `viewBox`, so fixed `width` and `height` attributes that would crop the drawing fail.
+- The document holds no scripts, event handlers, foreign content such as `<foreignObject>`, DTD, or reference to a remote file. Local definitions, gradients, markers, masks, paths, and text work.
+- A downloaded `.svg` file opens without the chat's sandbox, so these rules keep the file itself safe to open.
+
+The chat sets the SVG's color scheme from the app theme. To follow it, set colors in a `<style>` element with a `prefers-color-scheme: dark` media query, and choose default colors that stay readable when the file opens on its own. `help("render")` has a starter `<style>`.
+
+### Screenshots of a visual
+
+`render.screenshot` draws a visual to a PNG, so the agent can check it with `view_image` before replying. Pass exactly one of these:
+
+| Argument | Draws |
+| --- | --- |
+| `media` | The `media.sha256` from an earlier render call |
+| `svg` | A draft SVG document |
+| `html` | A draft HTML page |
+
+A screenshot needs a running `caudra serve` and an installed browser for the [built-in browser](/docs/serve/browser/).
+
+The server draws a screenshot in a hidden tab of the project's built-in browser, with the same sandbox, content policy, and theme as the web UI frame. An SVG draws as an SVG, without an HTML page around it. The tab refuses any other navigation and never appears in the web UI. The result gives `path`, `width`, and `height` for a PNG in the scratch directory.
 
 | Option | Value |
 | --- | --- |
 | `width`, `height` | Viewport defaults to 800 by 600 pixels, maximum 2048 each |
 | `full_page: true` | Capture up to 4096 pixels of page height |
-| `theme` | `light` or `dark` |
+| `theme` | `light` or `dark`. An SVG sees it through `prefers-color-scheme`. |

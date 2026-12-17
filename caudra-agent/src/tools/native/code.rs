@@ -275,14 +275,17 @@ mod tests {
                 "messaging.publish",
                 "messaging.commission",
                 "image.generate",
-                "render.html"
+                "render.html",
+                "render.svg",
+                "render.chart",
+                "render.table"
             ]
         );
         for line in [
             "Before the first `history.search` or `history.read`, read `help(\"history\")`.",
             "Before the first `messaging.publish` or `messaging.commission`, read `help(\"messaging\")`.",
             "Before the first `image.generate`, read `help(\"image\")`.",
-            "Before the first `render.html`, read `help(\"render\")`.",
+            "Before the first `render.html` or `render.svg` or `render.chart` or `render.table`, read `help(\"render\")`.",
         ] {
             assert!(DESCRIPTION.contains(line), "{line}");
         }

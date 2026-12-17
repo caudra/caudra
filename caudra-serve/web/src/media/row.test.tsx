@@ -1,11 +1,13 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { LOADING_IMAGE } from "./client"
 import { imageKey, images, readImage } from "./image-store"
-import type { ImageMedia } from "@/media/model"
-import { ImageThumbnail } from "./row"
+import { appRouter } from "#web/router"
+import { isInline, outputMedia, type ImageMedia } from "@/media/model"
+import { ImageThumbnail, InlineVisual } from "./row"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const TITLE = "[image: /tmp/test results/shot.png 66KB 1440x420]"
@@ -27,6 +29,43 @@ function mount(shown: ImageMedia) {
 }
 
 const button = () => document.querySelector<HTMLButtonElement>("button")!
+
+test("an inline SVG waits for the viewport and expands the exact stored version", async () => {
+  const hash = "a".repeat(64)
+  const [item] = outputMedia({ SvgRender: { title: "Layout", bytes: 1, media: { sha256: hash, bytes: 1 }, view_box: [0, 0, 300, 150] } })
+  if (!isInline(item)) throw new Error("Expected an inline SVG")
+  const router = appRouter(createMemoryHistory({ initialEntries: ["/sessions/test"] }))
+  await router.load()
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ url: `/f/self/media/${hash}/svg-frame?ticket=${"t".repeat(43)}` }))
+  const Observer = globalThis.IntersectionObserver
+  let enter: () => void
+  globalThis.IntersectionObserver = class extends Observer {
+    constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+      super(callback, options)
+      enter = () => callback([{ isIntersecting: true } as IntersectionObserverEntry], this)
+    }
+  }
+  try {
+    const host = document.createElement("div")
+    const root = createRoot(host)
+    mounted.push(root)
+    await act(async () => root.render(<RouterContextProvider router={router}><InlineVisual item={item} scope="tool:1" /></RouterContextProvider>))
+    expect(fetch).not.toHaveBeenCalled()
+    await act(async () => {
+      enter()
+      await import("./svg-preview")
+    })
+    const frame = host.querySelector("iframe")!
+    expect(frame.getAttribute("sandbox")).toBe("")
+    expect(frame.parentElement?.style.aspectRatio).toBe("2 / 1")
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Expand"]')!.click())
+    expect(router.state.location.search).toMatchObject({ panel: "preview", artifact: "svg:Layout", media: hash, origin: "tool:1" })
+  } finally {
+    globalThis.IntersectionObserver = Observer
+    fetch.mockRestore()
+  }
+})
 
 test("an image read before shows in the first frame a view draws it, with no placeholder", async () => {
   const shown = item("read before")

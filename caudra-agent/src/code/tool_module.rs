@@ -356,6 +356,36 @@ static IMAGE: ToolBacking = ToolBacking {
     }],
 };
 
+const RENDER_TITLE: Param = Param::optional(
+    TITLE_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "Reuse a title to publish a new version.",
+);
+const DISPLAY: Param = Param::optional(
+    "display",
+    Type::OneOf(&["inline", "artifact"]),
+    Fallback::Null,
+    "Inline above the reply or open in Artifacts according to the reader's preference.",
+);
+const ROWS: Param = Param::required(
+    "rows",
+    Type::List(&Type::Dict),
+    "Rows of scalar values, up to 10,000.",
+);
+const PAGE_SIZE: Param = Param::optional(
+    "pageSize",
+    Type::Int,
+    Fallback::Null,
+    "Rows per page, 1 to 100. Defaults to 10.",
+);
+const SEARCH: Param = Param::optional(
+    "search",
+    Type::Bool,
+    Fallback::Null,
+    "Show search even for one page.",
+);
+
 static RENDER: ToolBacking = ToolBacking {
     doc: &RENDER_DOC,
     tool: html_render::NAME,
@@ -364,6 +394,9 @@ static RENDER: ToolBacking = ToolBacking {
             member: "html",
             action: None,
         },
+        action("svg"),
+        action("chart"),
+        action("table"),
         action("screenshot"),
     ],
 };
@@ -372,7 +405,40 @@ pub static RENDER_DOC: ModuleDoc = ModuleDoc {
     cues: &[
         "chart",
         "visual",
-        "diagram",
+        "svg",
+        "illustration",
+        "infographic",
+        "cross section",
+        "geometry",
+        "optics",
+        "refraction",
+        "ray bend",
+        "lens",
+        "anatomy",
+        "memory layout",
+        "stack heap",
+        "struct padding",
+        "struct bytes",
+        "byte offset",
+        "bit field",
+        "bitfield",
+        "bit exponent",
+        "packet header",
+        "simulation",
+        "slider",
+        "interactive demo",
+        "diagram page",
+        "trend",
+        "over time",
+        "change over",
+        "ranking",
+        "distribution",
+        "correlation",
+        "breakdown by",
+        "sortable table",
+        "filterable table",
+        "sort rows",
+        "filter rows",
         "dashboard",
         "plot",
         "visualize",
@@ -381,25 +447,118 @@ pub static RENDER_DOC: ModuleDoc = ModuleDoc {
         "wide table",
     ],
     namespace: RENDER_MODULE,
-    summary: "`render`: HTML pages shown to the user in this chat; charts, plots, diagrams, dashboards, mockups, wide tables",
-    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
-Before you reply with a chart or mockup, check it with `render.screenshot`, which saves a PNG of the page for `view_image` to show you.",
+    summary: "`render`: Illustrate explanations in chat; SVG layouts and geometry, interactive charts, sortable tables, HTML simulations and dashboards",
+    page: r#"When position, size or alignment explains the answer, illustrate it with SVG even if the user didn't ask for a picture. Use a chart for patterns, a table for exact values, or HTML for controls. Give the takeaway in a sentence. Prefer text for a single fact, Markdown for small tables, Markdown Mermaid for standard flowcharts and diagrams, drawing for editable diagrams, sheet for workbooks and Apps for recurring workflows.
+SVGs, charts and tables default to display: 'inline' above your answer. HTML defaults to 'artifact' for full pages. Both appear in Artifacts. Reuse a title only for revisions. Each call returns { media, url, title }. Limit the final file to 2 MiB. Requires the TUI or an ACP client with structured output. Never include secrets or device tokens.
+Before publishing a custom illustration or mockup, use render.screenshot on the draft when available. Inspect the PNG with view_image at normal and narrow widths for cropped edges, overlapping labels and poor contrast. Fix the draft before publishing."#,
     members: &[
         MemberDoc {
             name: "html",
             params: &[
                 Param::required(HTML_PARAM, Type::Str, "The page, up to 2 MiB."),
-                Param::optional(
-                    TITLE_PARAM,
-                    Type::Str,
-                    Fallback::Null,
-                    "What the card calls the page.",
-                ),
+                RENDER_TITLE,
+                DISPLAY,
             ],
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Publishes up to 2 MiB of HTML. Returns `{ media, url, title }`, where `media` holds `sha256` and `bytes`, `url` is the relative authenticated `/api/n/self/media/<sha256>` address, and `title` is optional. The TUI shows a link to a sandboxed local preview. Example: `const page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", { title: \"Results\" })`.",
+            page: "Use HTML for interaction, including embedded SVG with sliders, controls or simulations. Example: `await render.html('<input type=range oninput=nextElementSibling.value=value><output>50</output>', { title: 'Gain', display: 'inline' })`. The sandbox allows scripts and HTTPS scripts, styles and images, but no same-origin access, fetch, WebSocket or forms. Inline pages get theme variables and automatic sizing.",
+        },
+        MemberDoc {
+            name: "svg",
+            params: &[
+                Param::required(
+                    "svg",
+                    Type::Str,
+                    "A self-contained SVG document with a viewBox.",
+                ),
+                RENDER_TITLE,
+                DISPLAY,
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: true,
+            page: r##"Draw a standalone SVG for memory layouts, struct padding, byte offsets, bit fields, exponent bits, packet headers, annotated cross-sections, geometry, optics, refraction, scientific illustrations or infographics. Leave space for labels, include a title and description, and distinguish shapes without relying on color. Omit fixed dimensions, scripts and external resources. Example with optional styling:
+`await render.svg('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 80"><title>Radius</title><desc>A line from the center to the circumference</desc><style>svg{--ink:#172033;--accent:#1763ae;font:16px system-ui}@media(prefers-color-scheme:dark){svg{--ink:#eee;--accent:#88caff}}text{fill:var(--ink)}</style><g fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="48" cy="40" r="32"/><path d="M48 40h32"/></g><text x="92" y="45">radius</text></svg>', {title:'Radius'})`"##,
+        },
+        MemberDoc {
+            name: "chart",
+            params: &[Param::required(
+                "spec",
+                Type::Object(&[
+                    RENDER_TITLE,
+                    DISPLAY,
+                    ROWS,
+                    Param::required(
+                        TYPE_PARAM,
+                        Type::OneOf(&["line", "bar", "scatter"]),
+                        "Chart type.",
+                    ),
+                    Param::required("x", Type::Str, "Field for the horizontal axis."),
+                    Param::required(
+                        "y",
+                        Type::Union(&[Type::Str, Type::List(&Type::Str)]),
+                        "One to six numeric field names.",
+                    ),
+                    Param::optional(
+                        "xLabel",
+                        Type::Str,
+                        Fallback::Null,
+                        "Horizontal axis label.",
+                    ),
+                    Param::optional("yLabel", Type::Str, Fallback::Null, "Vertical axis label."),
+                    Param::optional("unit", Type::Str, Fallback::Null, "Vertical unit."),
+                    Param::optional("xUnit", Type::Str, Fallback::Null, "Horizontal unit."),
+                    PAGE_SIZE,
+                    SEARCH,
+                ]),
+                "Fields and rows for the chart.",
+            )],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: true,
+            page: "Use a line for trends and change over time, bars for rankings or distributions, scatter for correlation with numeric x. Keep rows in order. Missing y values leave gaps. Limit to 5,000 points across series. `await render.chart({title:'Latency', type:'line', rows:[{week:1,p95:41},{week:2,p95:32}], x:'week', y:'p95', unit:'ms'})`.",
+        },
+        MemberDoc {
+            name: "table",
+            params: &[Param::required(
+                "spec",
+                Type::Object(&[
+                    RENDER_TITLE,
+                    DISPLAY,
+                    ROWS,
+                    Param::optional(
+                        "columns",
+                        Type::List(&Type::Union(&[
+                            Type::Str,
+                            Type::Object(&[
+                                Param::required("key", Type::Str, "Field name."),
+                                Param::optional(
+                                    "label",
+                                    Type::Str,
+                                    Fallback::Null,
+                                    "Column header.",
+                                ),
+                                Param::optional(
+                                    TYPE_PARAM,
+                                    Type::OneOf(&["text", "number", "date"]),
+                                    Fallback::Null,
+                                    "Sort order.",
+                                ),
+                            ]),
+                        ])),
+                        Fallback::Null,
+                        "Keys or column definitions. Defaults to all fields.",
+                    ),
+                    PAGE_SIZE,
+                    SEARCH,
+                ]),
+                "Columns and rows for the table.",
+            )],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: true,
+            page: "Publish a sortable, filterable table for wide or long results. Search appears above one page of rows. `await render.table({title:'Runs', rows:[{run:'A',ms:32},{run:'B',ms:41}], search:true})`.",
         },
         MemberDoc {
             name: "screenshot",
@@ -408,7 +567,7 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
                     MEDIA_PARAM,
                     Type::Str,
                     Fallback::Null,
-                    "The `media.sha256` that `render.html` returned.",
+                    "The `media.sha256` of a published visual.",
                 ),
                 Param::optional(
                     HTML_PARAM,
@@ -416,6 +575,7 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
                     Fallback::Null,
                     "A page to check before publishing it, in place of `media`.",
                 ),
+                Param::optional("svg", Type::Str, Fallback::Null, "A standalone SVG draft."),
                 Param::optional(
                     WIDTH_PARAM,
                     Type::Int,
@@ -426,7 +586,7 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
                     HEIGHT_PARAM,
                     Type::Int,
                     Fallback::Null,
-                    "Viewport height in pixels: 600 when left out, from 100 to 2048.",
+                    "Viewport height from 100 to 2048 pixels. Defaults to 600 for HTML or follows the SVG viewBox.",
                 ),
                 Param::optional(
                     FULL_PAGE_PARAM,
@@ -444,7 +604,7 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "Draws the page in a throwaway tab of the project's browser in `caudra serve`, with the sandbox and content policy of the web UI's frame, and saves a PNG in the scratch directory. Pass `media` or `html`, not both. The page gets the theme message the web UI sends. The capture waits up to 10 s for the load event, then half a second more, so turn off chart animations. Returns `{ path, width, height }`. The tab never shows in the Browser panel. Needs a running `caudra serve`. Example: `const shot = await render.screenshot({ media: page.media.sha256 })`, then `view_image` on `shot.path`.",
+            page: "Pass exactly one of `media` (the hash), `html` or `svg`. A private tab of the project's browser in `caudra serve` uses the web viewer's policy and saves a PNG. Returns `{ path, width, height }`. Example: `const shot = await render.screenshot({ svg, width: 390, theme: 'dark' })`, then `view_image` on `shot.path`.",
         },
     ],
 };
@@ -3018,7 +3178,8 @@ pub(super) fn tool_call(
 /// card's own fields for the outputs that have them.
 pub fn output_value(output: &ToolOutput) -> Option<Value> {
     match output {
-        ToolOutput::HtmlRender { media, title, .. } => {
+        ToolOutput::HtmlRender { media, title, .. }
+        | ToolOutput::SvgRender { media, title, .. } => {
             Some(json!({"media": media, "url": html_render::url(media), "title": title}))
         }
         ToolOutput::SavedImage {

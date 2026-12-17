@@ -61,6 +61,8 @@ const LIVE_SPAWNED = {
 jest.mock("react-native-safe-area-context", () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }))
 afterEach(() => { jest.restoreAllMocks() })
 
+jest.mock("~/servers/provider", () => ({ useServers: () => ({ active: null }) }))
+
 function row(kind: TimelineRow["kind"], id: string): TimelineRow {
   return { kind, id, key: id, turn: "turn-0", size: kind, footer: null } as TimelineRow
 }
@@ -83,6 +85,18 @@ async function renderRow(shown: TimelineRow, scope: RowScope = ROOT, item?: Chat
   )
   return open
 }
+
+test("a visual offers the stored SVG through the document viewer, not a raster thumbnail", async () => {
+  const media = { sha256: "a".repeat(64), bytes: 100 }
+  const title = "Header layout"
+  await renderRow({
+    kind: "visual", id: "tool:1", key: "visual:tool:1", size: "visual:svg", footer: null, turn: "turn-0",
+    media: { kind: "svg", title, source: { type: "media", ...media }, render: { title, media, bytes: media.bytes, display: "inline", view_box: [0, 0, 200, 80] } }
+  })
+  expect(screen.getByText(title)).toBeDefined()
+  expect(screen.getByTestId("media-label")).toBeDefined()
+  expect(screen.queryByTestId("chat-image")).toBeNull()
+})
 
 test("a prompt shows compiled notes between the surrounding paragraphs", async () => {
   const review = compileReview([{ label: "tool result", quote: "Result", comment: "Check the count" }])

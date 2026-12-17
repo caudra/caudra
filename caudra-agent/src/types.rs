@@ -2421,6 +2421,17 @@ pub enum ToolOutput {
         media: StoredMedia,
         title: Option<String>,
         bytes: u64,
+        #[serde(default, skip_serializing_if = "RenderDisplay::is_artifact")]
+        display: RenderDisplay,
+    },
+    /// A standalone SVG document published as is, never opened as an HTML page. `view_box` is
+    /// the validated `min-x, min-y, width, height` of its root, which sizes it without reading it.
+    SvgRender {
+        media: StoredMedia,
+        title: Option<String>,
+        bytes: u64,
+        display: RenderDisplay,
+        view_box: [f64; 4],
     },
     /// What a `sheet` call did to a workbook; [`crate::code::sheet::output`] describes the shape.
     Sheet(SheetOutput),
@@ -2444,6 +2455,22 @@ pub enum ToolOutput {
     Mcp(McpOutput),
     /// An `code` snippet: its code, every server call it made, and how it ended.
     Code(CodeOutput),
+}
+
+/// Where a published render shows: in the answer it explains, or only as an artifact. Results
+/// saved before renders could show inline have no `display` and are artifacts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenderDisplay {
+    Inline,
+    #[default]
+    Artifact,
+}
+
+impl RenderDisplay {
+    pub fn is_artifact(&self) -> bool {
+        *self == Self::Artifact
+    }
 }
 
 /// Which image model drew a generated image, as `<backend>/<model>`, and
@@ -3075,7 +3102,7 @@ impl ToolOutput {
             Self::Typst(output) => output.text.clone(),
             Self::Pdf(output) => output.text.clone(),
             Self::Docs(output) => output.text.clone(),
-            Self::HtmlRender { media, title, .. } => json!({
+            Self::HtmlRender { media, title, .. } | Self::SvgRender { media, title, .. } => json!({
                 "media": media, "url": crate::tools::native::html_render::url(media), "title": title
             })
             .to_string(),

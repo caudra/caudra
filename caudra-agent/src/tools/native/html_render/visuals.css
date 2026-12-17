@@ -1,0 +1,39 @@
+main { padding: 14px; max-width: 1200px; margin: auto; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+[hidden] { display: none; }
+header, footer, .controls, .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+header:not(:empty), .controls { margin-bottom: 12px; }
+h1 { font-size: 16px; font-weight: 600; margin: 0; }
+header button { margin-left: auto; }
+.controls input { min-width: 100px; max-width: 100%; flex: 1; }
+footer { margin-top: 12px; justify-content: end; }
+output, .axis { color: var(--muted-foreground); font-size: 13px; }
+.scroll { overflow: auto; border-radius: 6px; }
+.scroll[role=region] { border: 1px solid var(--border); max-height: 800px; }
+table { width: 100%; border-spacing: 0; text-align: left; }
+th { position: sticky; top: 0; background: var(--muted); }
+th, td { min-width: 7ch; max-width: 38ch; padding: 8px 12px; }
+th { padding: 0; }
+th button { border: 0; background: none; width: 100%; padding: 8px 12px; text-align: inherit; }
+th button:focus-visible { outline-offset: -3px; }
+th button::after { content: ' ↕'; color: var(--muted-foreground); }
+th[aria-sort=ascending] button::after { content: ' ↑'; color: inherit; }
+th[aria-sort=descending] button::after { content: ' ↓'; color: inherit; }
+td { border-top: 1px solid var(--border); white-space: pre-wrap; }
+tbody tr:hover { background: var(--muted); }
+.number { text-align: right; }
+.legend { gap: 6px 20px; margin-bottom: 10px; }
+.legend > span { display: flex; gap: 6px; }
+.legend b { font-size: 15px; }
+strong { font-weight: 600; }
+.plot { position: relative; cursor: crosshair; user-select: none; }
+svg { display: block; }
+.tick, svg { color: var(--muted-foreground); font: 12px system-ui, sans-serif; fill: currentColor; }
+.tick { position: absolute; bottom: 4px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+svg g text { fill: currentColor; font-size: 14px; }
+.current { text-align: center; margin-top: 4px; }
+.s0 { color: light-dark(#155bc3, #81b9ff); }
+.s1 { color: light-dark(#b43e00, #ffa066); }
+.s2 { color: light-dark(#007664, #54d6b7); }
+.s3 { color: light-dark(#7834b9, #cd9fff); }
+.s4 { color: light-dark(#ad266a, #ff96bd); }
+.s5 { color: light-dark(#7d6000, #f8d25c); }

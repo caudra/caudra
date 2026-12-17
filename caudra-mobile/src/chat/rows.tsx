@@ -20,7 +20,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { workSummary } from "@/chat/tools/summary"
 import { useItem, useMessageText, useShownItem, useTools, useTranscript } from "@/chat/transcript"
 import type { Ask, AsidePrompt, ChatItem, NoticeItem, RequestId, ToolCallState } from "@/chat/types"
-import { documentMedia, outputMedia, type MediaItem } from "@/media/model"
+import { documentMedia, isInline, outputMedia, type MediaItem } from "@/media/model"
 import { NoticeLine, PromptText } from "~/chat/row-details"
 import { Markdown } from "~/markdown/markdown"
 import { Clock } from "~/chat/clock"
@@ -154,7 +154,7 @@ const ThinkingRow = memo(function ThinkingRow({ id }: { id: string }) {
 
 function settledMedia(call: ToolCallState): MediaItem[] {
   const output = call.structured?.output
-  return [...(output === undefined || "deferred" in output ? NO_MEDIA : outputMedia(output)), ...documentMedia(call.structured?.documents)]
+  return [...(output ? outputMedia(output).filter((item) => !isInline(item)) : NO_MEDIA), ...documentMedia(call.structured?.documents)]
 }
 
 /** A call in its tier: a line that opens on request, or open from the time
@@ -381,6 +381,8 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
 
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
   switch (row.kind) {
+    case "visual":
+      return <MediaList items={[row.media]} />
     case "work-group":
       return <WorkGroupRow row={row} />
     case "notice-group":

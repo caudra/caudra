@@ -35,8 +35,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, TAIL_LINES, bounded, handle, page,
-    preview, stored_output,
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, TAIL_LINES, bounded,
+    bounded_output, handle, page, preview, stored_output,
 };
 use crate::asks::ClientProfile;
 use crate::notices::NOTICE_EVENT;
@@ -105,6 +105,7 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
             "generated": {"model": "openai/gpt-image-1", "cost": {"kind": "estimated", "usd": 0.04}}
         }}),
         json!({"HtmlRender": {"media": {"sha256": STORED_HASH, "bytes": 5}, "title": "Preview", "bytes": 5}}),
+        svg_render(),
         json!({"Sheet": {
             "action": "set", "path": "/project/budget.edited.xlsx",
             "media": {"sha256": STORED_HASH, "bytes": 5},
@@ -234,6 +235,14 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
     outputs
 }
 
+/// An inline SVG render, as the module that published it describes its picture.
+fn svg_render() -> Value {
+    json!({"SvgRender": {
+        "media": {"sha256": STORED_HASH, "bytes": 5}, "title": "Struct layout", "bytes": 5,
+        "display": "inline", "view_box": [0.0, 0.0, 320.0, 180.0]
+    }})
+}
+
 pub(crate) fn variant(output: &ToolOutput) -> &'static str {
     match output {
         ToolOutput::Plain(_) => "Plain",
@@ -257,6 +266,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::Image { .. } => "Image",
         ToolOutput::SavedImage { .. } => "SavedImage",
         ToolOutput::HtmlRender { .. } => "HtmlRender",
+        ToolOutput::SvgRender { .. } => "SvgRender",
         ToolOutput::Sheet(_) => "Sheet",
         ToolOutput::Drawing(_) => "Drawing",
         ToolOutput::Graph(_) => "Graph",
@@ -793,6 +803,39 @@ fn oversized_output_is_reassembled_without_loss(_: ()) {
     });
 }
 
+/// A render a `code` run published inside a batch, which a client shows before it reads the
+/// pages of the run's output.
+#[test_case((); "nested_renders")]
+fn deferred_output_lists_the_renders_it_holds(_: ()) {
+    let html = json!({"HtmlRender": {"media": {"sha256": EARLIER_HASH, "bytes": 5}, "title": "Preview", "bytes": 5}});
+    let hosted =
+        |output: &Value| json!({"tool": "html_render", "effect": "isolated", "output": output});
+    let output: ToolOutput = serde_json::from_value(json!({"Batch": {"text": BODY, "entries": [
+        {"tool": "shell", "summary": BODY, "status": "Success", "effect": "read_only", "output": {"Plain": {"text": UNICODE.repeat(INLINE_BYTES)}}},
+        {"tool": "code", "summary": SNIPPET, "status": "Success", "effect": "isolated", "output": {"Code": {"code": SNIPPET, "outcome": {"status": "completed"}, "calls": [
+            {"server": "render", "tool": "svg", "input": {}, "status": "success", "hosted": hosted(&svg_render())},
+            {"server": "render", "tool": "help", "input": {}, "status": "success"},
+            {"server": "render", "tool": "html", "input": {}, "status": "success", "hosted": hosted(&html)}
+        ]}}}
+    ]}}))
+    .unwrap();
+
+    let (stub, text) = bounded_output(&output).unwrap();
+
+    assert!(text.is_some());
+    assert_eq!(
+        stub[RENDERS],
+        json!([{"path": [1, 0], "output": svg_render()}, {"path": [1, 2], "output": html}])
+    );
+}
+
+#[test_case((); "small_output")]
+fn inline_output_lists_no_renders(_: ()) {
+    let (inline, text) = bounded_output(&serde_json::from_value(svg_render()).unwrap()).unwrap();
+    assert!(text.is_none());
+    assert_eq!(inline, svg_render());
+}
+
 #[test_case(0, 0; "zero_limit")]
 #[test_case(0, PAGE_BYTES + 1; "large_limit")]
 #[test_case(1, 4; "mid_character")]
@@ -859,6 +902,7 @@ fn shared_sessions_project_for_each_connection(replay: bool) {
 #[test_case("TodoList"; "todos")]
 #[test_case("Diff"; "diff")]
 #[test_case("HtmlRender"; "html_render")]
+#[test_case("SvgRender"; "svg_render")]
 fn saved_output_replays_with_the_same_structured_body(kind: &str) {
     transports(|wire| {
         let temp = TempDir::new().unwrap();

@@ -242,7 +242,10 @@ mod tests {
                 "messaging.publish",
                 "messaging.commission",
                 "image.generate",
-                "render.html"
+                "render.html",
+                "render.svg",
+                "render.chart",
+                "render.table"
             ]
         );
         for doc in MODULE_DOCS {

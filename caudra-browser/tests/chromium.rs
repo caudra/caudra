@@ -264,6 +264,16 @@ const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
 const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
 const INPUT_QUEUE: usize = 16;
 const RENDER_SIDES: (u32, u32) = (300, 200);
+/// Only a native SVG matches `svg:root`; a script-capable frame paints red instead.
+const THEMED_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 3 2">
+<style>
+svg:root > rect { fill: blue }
+@media (prefers-color-scheme: dark) { svg:root > rect { fill: yellow } }
+</style>
+<rect width="3" height="2"/>
+<image href="{other}/pixel" width="1" height="1"/>
+<script>document.querySelector('rect').style.fill = 'red'</script>
+</svg>"#;
 const TALL_PAGE: u32 = 1500;
 /// Red unless a request the page makes fails while it runs in an opaque origin, and red again
 /// should a fetch get through.
@@ -4672,12 +4682,13 @@ async fn dom_regions_outlast_a_capture_a_navigation_overtakes() {
     let _ = capture.await;
 }
 
-async fn render(lab: &Lab, page: &str, frame: Frame) -> RgbaImage {
+async fn render(lab: &Lab, page: &str, frame: Frame, svg: bool) -> RgbaImage {
     let shot = run(
         lab,
         AgentRequest::Render {
             page: page.to_owned(),
             frame,
+            svg,
         },
     )
     .await
@@ -4718,7 +4729,7 @@ async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
     )
     .unwrap();
 
-    let image = render(&lab, CONNECTING_PAGE, frame).await;
+    let image = render(&lab, CONNECTING_PAGE, frame, false).await;
 
     assert_eq!(centre(&image), BLOCKED_COLOUR, "{RENDER_ESCAPED}");
     assert_eq!((image.width(), image.height()), RENDER_SIDES);
@@ -4760,10 +4771,29 @@ async fn a_render_gets_the_theme_and_the_size_it_asked_for(
     let Some(lab) = lab() else { return };
     let frame = Frame::new(Some(RENDER_SIDES.0), Some(RENDER_SIDES.1), full_page, theme).unwrap();
 
-    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+    let image = render(&lab, &themed_page(TALL_PAGE), frame, false).await;
 
     assert_eq!((image.width(), image.height()), sides);
     assert_eq!(centre(&image), colour);
+}
+
+#[test_case(Theme::Light, LIGHT_COLOUR ; "light")]
+#[test_case(Theme::Dark, DARK_COLOUR ; "dark")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_svg_uses_the_colour_scheme_without_scripts_or_network(
+    theme: Theme,
+    colour: [u8; 3],
+) {
+    let Some(lab) = lab() else { return };
+    let other = Recorder::new(Vec::new());
+    let page = THEMED_SVG.replace(OTHER_SITE, &other.site);
+    let frame = Frame::new(Some(RENDER_SIDES.0), Some(RENDER_SIDES.1), false, theme).unwrap();
+
+    let image = render(&lab, &page, frame, true).await;
+
+    assert_eq!(image.dimensions(), RENDER_SIDES);
+    assert_eq!(centre(&image), colour);
+    assert!(other.paths().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4771,7 +4801,7 @@ async fn a_full_page_render_stops_at_its_height_limit() {
     let Some(lab) = lab() else { return };
     let frame = Frame::new(Some(MIN_SIDE), Some(MIN_SIDE), true, Theme::Light).unwrap();
 
-    let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame).await;
+    let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame, false).await;
 
     assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
 }
@@ -5235,7 +5265,7 @@ async fn renders_and_prerenders_run_outside_the_profiles_filters() {
     )
     .unwrap();
 
-    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+    let image = render(&lab, &themed_page(TALL_PAGE), frame, false).await;
     let page = prerender(&lab, format!("{}{ADS}", site.site), admitting(&[&site])).await;
 
     assert_eq!(centre(&image), LIGHT_COLOUR);

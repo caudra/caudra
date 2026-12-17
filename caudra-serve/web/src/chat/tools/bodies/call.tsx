@@ -48,7 +48,7 @@ export function CallBody({ item, tier, box, qualifier }: { item: ToolItem; tier:
       ) : (
         <LiveWindow id={item.key} live={tier === "window"} empty={!boxes && shown === null && !result && call.content.length === 0}>
           {shown?.kind === "deferred" ? (
-            <DeferredBody key={shown.deferred.handle} id={item.id} deferred={shown.deferred} />
+            <DeferredBody key={shown.deferred.handle} id={item.id} scope={item.key} deferred={shown.deferred} />
           ) : shown?.kind === "output" ? (
             <LiveOutput value={proposed && !ended}>
               <NotApplied value={ended && (proposed || call.execution !== "succeeded")}>
