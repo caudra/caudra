@@ -253,6 +253,9 @@ describe("Markdown from the agent", () => {
 
   test.each([
     ["money stays text", "It costs $5 and $10.", "$5 and $10", "<math"],
+    ["shell paths stay literal", "Final logs $TMPDIR/passage-{web,rust}.log. Run: CAUDRA_BIN=$TMPDIR/caudra-ui-ux TMPDIR=/tmp", "$TMPDIR/passage-{web,rust}.log. Run: CAUDRA_BIN=$TMPDIR/caudra-ui-ux", "<math"],
+    ["math beside a shell path still renders", "Use $HOME/out for $x^2$.", INLINE_MATH, "\\$HOME"],
+    ["a ratio is not a shell path", "Compute $AB/CD$.", INLINE_MATH, DISPLAY_MATH],
     ["a dollar equation is inline math", "Grows as $2^n$ here.", INLINE_MATH, DISPLAY_MATH],
     ["a lone $$ paragraph is display math", "$$x^2$$", DISPLAY_MATH, "<p class"],
     ["LaTeX inline delimiters are inline math", "Take \\(x\\) here.", INLINE_MATH, "\\("],
