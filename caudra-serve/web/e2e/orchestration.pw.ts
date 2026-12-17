@@ -590,7 +590,13 @@ test("a page joining a terminal's session sees its running child's batch, decisi
     await expect(page.getByTestId("subagent")).toHaveCount(0)
     const steps = card.locator(":scope .delegation-steps[data-depth='0'] > [data-testid='delegation-step']")
     await expect(steps.and(page.locator("[data-phase='thought']"))).toContainText(PHASE_WORDS.thought.done)
+    const disclosure = steps.locator(":scope > button[aria-expanded]").first()
+    await expect(disclosure).toHaveAttribute("aria-expanded", "false")
+    const height = await card.evaluate(element => element.clientHeight)
+    await disclosure.press("Enter")
     await expect(steps.locator(":scope > ol[data-calls] > [data-testid='delegation-step']")).toHaveCount(TUI_CHILD_SEARCHES)
+    await disclosure.click()
+    await expect.poll(() => card.evaluate(element => element.clientHeight)).toBe(height)
     const replies = steps.and(page.locator("[data-phase='reply']"))
     if (phase === "command") {
       await expect(replies).toHaveText([PHASE_WORDS.reply.done])

@@ -87,10 +87,15 @@ function conversation(subagentId: string, steps: readonly (SessionUpdate | ChatE
 const readFile = (index: number) => call(`read-${index}`, "file_read", { filePath: `file-${index}.ts` })
 const said = (sessionUpdate: "agent_message_chunk" | "agent_thought_chunk", messageId: string, text: string) => ({ sessionUpdate, messageId, content: { type: "text", text } }) as SessionUpdate
 const thought = (messageId: string, title?: string) => said("agent_thought_chunk", messageId, title === undefined ? "Weighing it." : `**${title}**\n\nWeighing it.`)
-const batched = (index: number, entry: BatchEntry): ChatEvent => ({ type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "batch_progress", id: BATCH_CALL, index, entry } } as never })
+const batched = (index: number, entry: BatchEntry, id = BATCH_CALL): ChatEvent => ({ type: "structured", notification: { sessionId: `${PARENT}/${CHILD}`, runId: 1, event: { type: "batch_progress", id, index, entry } } as never })
 /** An open batch of `entries`, each as its progress said it. */
-const batchRun = (entries: readonly BatchEntry[]) => [{ ...call(BATCH_CALL, "batch", {}), status: "in_progress" } as SessionUpdate, ...entries.map((entry, index) => batched(index, entry))]
+const batchRun = (entries: readonly BatchEntry[], id = BATCH_CALL) => [{ ...call(id, "batch", {}), status: "in_progress" } as SessionUpdate, ...entries.map((entry, index) => batched(index, entry, id))]
 const nestedSteps = (row: HTMLElement) => [...row.querySelectorAll<HTMLElement>(':scope > ol[data-calls] > [data-testid="delegation-step"]')]
+function toggleCalls(row: HTMLElement) {
+  const button = row.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!
+  act(() => button.click())
+  return nestedSteps(row)
+}
 
 function appStore() {
   return createAppStore({
@@ -228,7 +233,7 @@ describe("a delegation card", () => {
   test("a nested card shows a batch and its calls in Activity and summarizes it in Details", () => {
     const shown = mounted(<Nest>{cardTree(appStore(), subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })}</Nest>)
     expect(shown.dataset.nested).toBe("true")
-    expect(nestedSteps(steps(panel(shown, "Activity"))[0])).toHaveLength(BATCH_ENTRIES.length)
+    expect(toggleCalls(steps(panel(shown, "Activity"))[0])).toHaveLength(BATCH_ENTRIES.length)
     expect(activity(shown)).toBeNull()
     selectTab(shown, CHILD_DETAILS)
     expect(activity(shown)).toContain(BATCH_VERBS.present)
@@ -423,17 +428,32 @@ describe("a delegation card", () => {
     expect(steps(shown).filter((step) => step.dataset.now !== undefined)).toHaveLength(last === PHASE_WORDS.thought.now ? 1 : 0)
   })
 
+  test("ten large batches take ten rows until the reader opens one", () => {
+    const entries = Array.from({ length: 8 }, () => BATCH_ENTRIES[0])
+    const events = Array.from({ length: SHOWN_STEPS + 1 }, (_, index) => batchRun(entries, `batch-${index}`)).flat()
+    const shown = card(subagent(), { [CHILD]: conversation(CHILD, events) })
+    const rows = shown.querySelectorAll('[data-testid="delegation-step"]')
+    expect(rows).toHaveLength(SHOWN_STEPS)
+    expect(toggleCalls(steps(shown)[0])).toHaveLength(entries.length)
+    expect(shown.querySelectorAll("ol[data-calls]")).toHaveLength(1)
+  })
+
   test("a batch lists each call it runs under it, with how each stands", () => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun(BATCH_ENTRIES)) })
     const [row] = steps(shown)
     expect(row.dataset.displaced).toBeUndefined()
-    expect(nestedSteps(row).map((step) => step.querySelector(".tool-mark > .tool-state")?.getAttribute("aria-label"))).toEqual([STATE_LABELS.succeeded, STATE_LABELS.failed, STATE_LABELS.running])
+    expect(nestedSteps(row)).toHaveLength(0)
+    expect(row.textContent).toContain("3 calls")
+    expect(row.textContent).toContain("1 failed")
+    expect(row.textContent).toContain("1 running")
+    expect(toggleCalls(row).map((step) => step.querySelector(".tool-mark > .tool-state")?.getAttribute("aria-label"))).toEqual([STATE_LABELS.succeeded, STATE_LABELS.failed, STATE_LABELS.running])
     expect(row.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.present)
     expect(nestedSteps(row).map((step) => [step.dataset.status, step.querySelector(".tool-target")!.textContent])).toEqual([
       ["succeeded", BATCH_ENTRIES[0].summary],
       ["failed", BATCH_ENTRIES[1].summary],
       ["running", BATCH_ENTRIES[2].summary],
     ])
+    expect(toggleCalls(row)).toHaveLength(0)
   })
 
   test("an open batch a thought took the place of says it in the past with no state, and its calls keep theirs", () => {
@@ -443,7 +463,7 @@ describe("a delegation card", () => {
     expect(batch.querySelector(":scope > .tool-header .tool-verb")!.textContent).toBe(BATCH_VERBS.past)
     expect(batch.querySelector(":scope > .tool-header .tool-mark > .tool-icon:only-child")).not.toBeNull()
     expect(latest.querySelector(".tool-mark > .tool-icon + .tool-state .tool-spinner")).not.toBeNull()
-    expect(nestedSteps(batch).map((step) => step.dataset.status)).toEqual(["succeeded", "failed", "running"])
+    expect(toggleCalls(batch).map((step) => step.dataset.status)).toEqual(["succeeded", "failed", "running"])
     expect([latest.dataset.now, latest.querySelector(".tool-verb")!.textContent]).toEqual(["true", PHASE_WORDS.thought.now])
   })
 
@@ -452,7 +472,7 @@ describe("a delegation card", () => {
     ["kept with changed arguments says so, and that how it ended is not known", { ...BATCH_ENTRIES[1], provenance: "adopted", revised: true }, ["unknown", null, ARGUMENTS_CHANGED]],
   ])("a call of a batch %s", (_, entry, said) => {
     const shown = card(subagent(), { [CHILD]: conversation(CHILD, batchRun([entry])) })
-    const [nested] = nestedSteps(steps(shown)[0])
+    const [nested] = toggleCalls(steps(shown)[0])
     expect([nested.dataset.status ?? null, nested.querySelector('[data-chip="early"]')?.textContent ?? null, nested.querySelector(".tool-qualifier")?.textContent ?? null]).toEqual(said)
   })
 
@@ -462,8 +482,8 @@ describe("a delegation card", () => {
   ])("a child that %s started lists its steps under the call that started it", (_, entry, startedBy) => {
     const conversations = { [CHILD]: conversation(CHILD, batchRun([entry, BATCH_ENTRIES[0]])), [GRANDCHILD]: conversation(GRANDCHILD, [readFile(1)]) }
     const shown = card(subagent(), conversations, [subagent({ id: GRANDCHILD, label: "Read the tests" })], { [startedBy]: GRANDCHILD })
-    const [delegating, sibling] = nestedSteps(steps(shown)[0])
-    const starter = entry.tool === "task" ? delegating : nestedSteps(delegating)[0]
+    const [delegating, sibling] = toggleCalls(steps(shown)[0])
+    const starter = entry.tool === "task" ? delegating : toggleCalls(delegating)[0]
     expect(starter.querySelector(':scope > ol[data-depth="1"] [data-testid="delegation-step"] .tool-target')!.textContent).toBe("file-1.ts")
     expect(sibling.querySelector('ol[data-depth="1"]')).toBeNull()
   })
