@@ -1138,7 +1138,7 @@ fn tui_hubs(_: bool, _: &StateDir) -> Vec<Hub> {
 
 /// The socket of the server of `state_dir` on this machine.
 #[cfg(unix)]
-fn local_socket(state_dir: &StateDir) -> PathBuf {
+pub(super) fn local_socket(state_dir: &StateDir) -> PathBuf {
     state_dir
         .persistent_path()
         .join(SOCKET_DIRECTORY)

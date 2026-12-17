@@ -13,6 +13,7 @@ import {
   tryAgainDelay,
 } from "@/chat/machine/loads"
 import { RETRY_FIRST_MS } from "@/chat/machine/model"
+import { HOST_STOPPED_CODE, HOST_STOPPED_MESSAGE } from "@/sessions/hosts"
 import type { ChatModel } from "@/chat/machine/model"
 import {
   alsoReady,
@@ -504,6 +505,50 @@ test("opening a held session again loads it, and it takes prompts once its holde
     }),
     prompted,
     effects.expect("Send", { sessionId: SESSION })
+  )
+})
+
+test("a session whose host was stopped waits for Start without a reason or a reload on reconnect, holding its prompts", () => {
+  chatStory(
+    given(),
+    ...loading(),
+    loadFails(HOST_STOPPED_CODE, HOST_STOPPED_MESSAGE),
+    effects.none(),
+    readiness("stopped"),
+    model((current) => expect(status(current)).toBeNull()),
+    prompted,
+    effects.none(),
+    ...reconnects(),
+    effects.none(),
+    readiness("stopped"),
+    message({ type: "HostStarted", sessionId: SESSION }),
+    readiness("loading"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    loads(SESSION),
+    effects.ignore(...LOAD_SIDE_EFFECTS),
+    readiness("ready"),
+    effects.expect("Send", { sessionId: SESSION })
+  )
+})
+
+test("stopping a loaded session's host stops it at once, and opening it again asks the server once", () => {
+  chatStory(
+    given(),
+    ...selfReady(),
+    message({ type: "HostStopped", sessionId: SESSION }),
+    effects.none(),
+    readiness("stopped"),
+    message({ type: "HostStarted", sessionId: OTHER }),
+    effects.none(),
+    message({ type: "OpenedSession", listed: { id: SESSION, cwd: DIR, title: null }, placement: "retarget" }),
+    effects.expect("ShowSession"),
+    readiness("loading"),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    loadFails(HOST_STOPPED_CODE, HOST_STOPPED_MESSAGE),
+    effects.none(),
+    readiness("stopped")
   )
 })
 

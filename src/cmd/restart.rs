@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_serve::Restarts;
+use caudra_storage::StateDir;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_ui::SessionAddress;
 use clap::CommandFactory;
 use clap::parser::ValueSource;
@@ -23,6 +25,9 @@ const RESTART_FAILED: &str = "Could not start the updated Caudra";
 const RESUME_HINT: &str = "Run `caudra --continue` to reopen your sessions.";
 const RELAUNCH_FAILED: &str = "Could not start Caudra again";
 const VERSION_FLAG: &str = "--version";
+const PROBE: &str = "__session-migration";
+const CURRENT: &[u8] = b"current\n";
+const MIGRATE: &[u8] = b"migrate\n";
 /// How long the binary a restart starts has to print its version.
 const CHECK_BUDGET: Duration = Duration::from_secs(5);
 const SERVE_RESTART_FAILED: &str = "Could not restart the Caudra server";
@@ -151,10 +156,22 @@ impl Relaunch {
     }
 
     /// Checks the binary before each restart.
-    pub(super) fn restarts(&self) -> Restarts {
+    pub(super) fn restarts(
+        &self,
+        storage: Option<StateDir>,
+        preflight: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Restarts {
         let binary = self.binary.clone();
         Restarts {
-            check: Arc::new(move || binary_runs(&binary)),
+            check: Arc::new(move |consent| {
+                binary_runs(&binary)?;
+                if let Some(storage) = &storage
+                    && needs_migration(&binary, storage)?
+                {
+                    preflight(consent)?;
+                }
+                Ok(())
+            }),
         }
     }
 
@@ -203,6 +220,58 @@ pub(super) fn invoked_binary() -> Option<PathBuf> {
         path::absolute(&invoked).ok()
     } else {
         Some(invoked)
+    }
+}
+
+pub fn migration_probe() -> Option<ExitCode> {
+    let mut args = env::args_os().skip(1);
+    if args.next()? != PROBE {
+        return None;
+    }
+    let Some(path) = args.next() else {
+        return Some(ExitCode::FAILURE);
+    };
+    let storage = StateDir::from_path(path.into());
+    match SessionDatabase::migration_required(&storage) {
+        Ok(required) => {
+            println!("{}", if required { "migrate" } else { "current" });
+            Some(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            Some(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn needs_migration(binary: &Path, storage: &StateDir) -> Result<bool, String> {
+    let refused = |why: &dyn Display| {
+        format!(
+            "Not restarting: {} could not check the session database ({why}).",
+            binary.display()
+        )
+    };
+    let mut child = Command::new(binary)
+        .arg(PROBE)
+        .arg(storage.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| refused(&error))?;
+    if !matches!(child.wait_timeout(CHECK_BUDGET), Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(refused(&"no answer in time"));
+    }
+    let output = child.wait_with_output().map_err(|error| refused(&error))?;
+    if !output.status.success() {
+        return Err(refused(&String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    match output.stdout.as_slice() {
+        CURRENT => Ok(false),
+        MIGRATE => Ok(true),
+        _ => Err(refused(&"unknown migration check response")),
     }
 }
 

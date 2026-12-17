@@ -62,6 +62,7 @@ mod restart;
 mod roots;
 mod route;
 mod routes;
+mod session_hosts;
 mod sessions;
 mod setup;
 #[cfg(test)]
@@ -177,6 +178,8 @@ use take_over::{Releaser, TakeOvers};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError, NativeJoin, NativeServing};
 pub use auth::{LOCALHOST, LOGIN_CODE_LIFETIME, LOGIN_FRAGMENT, PairingId, PairingState};
+#[cfg(unix)]
+pub use browser::serve_holder_browser;
 pub use browser::{
     BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles, browser_reach,
     create_browser_profile, delete_browser_profile, import_browser_cookies,
@@ -223,6 +226,9 @@ pub use removals::{Holders, HostClaim, IdleClose};
 pub use restart::{BinaryCheck, Restarts};
 pub use roots::Roots;
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
+pub use session_hosts::{
+    HostAction, HostRequest, HostResult, HostResults, HostState, SessionHost, SessionHosts,
+};
 pub use sessions::{HostSessions, SessionVisibility};
 pub use take_over::move_to_server;
 #[cfg(unix)]
@@ -1237,6 +1243,7 @@ impl Controls {
             &self.stop,
             &self.cause,
             TERMINAL_SOURCE,
+            false,
         )
     }
 

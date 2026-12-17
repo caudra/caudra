@@ -5,7 +5,7 @@ use caudra_agent::types::{QuestionEvent, QuestionReply};
 use caudra_agent::{AnswerBroker, SharedHistory};
 use caudra_providers::{AssistantTextState, HistoryItemKind};
 use caudra_storage::id::{ItemId, RequestId};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::triggers::{Alert, shortened};
@@ -23,12 +23,18 @@ pub struct MobileSession {
     pub history: SharedHistory,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Choice {
     AllowOnce { request: RequestId },
     Deny { request: RequestId },
     Option { request: String, index: usize },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) enum MobileRequest {
+    Detail(Alert),
+    Answer(Choice),
 }
 
 fn permission(request: &PermissionRequest) -> (String, String, bool) {
@@ -73,6 +79,18 @@ fn offers_options(ask: &QuestionEvent) -> bool {
 }
 
 impl MobileSession {
+    /// Keep the pending request, history and permission checks in the owning process.
+    pub fn dispatch(
+        &self,
+        request: Value,
+        counts: impl FnOnce(ItemId) -> Option<(usize, usize, usize)>,
+    ) -> Option<Value> {
+        match serde_json::from_value(request).ok()? {
+            MobileRequest::Detail(alert) => self.detail(alert, counts),
+            MobileRequest::Answer(choice) => Some(Value::Bool(self.answer(choice))),
+        }
+    }
+
     pub(super) fn detail(
         &self,
         alert: Alert,

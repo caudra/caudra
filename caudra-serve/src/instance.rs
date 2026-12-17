@@ -281,9 +281,28 @@ impl Instance {
         running: &ServeRecord,
         budget: Duration,
     ) -> Result<ServeRecord, ServeError> {
+        Self::request_restart(state_dir, running, budget, false)
+    }
+
+    /// Like [`Self::restart`], consenting to migration for this restart.
+    pub fn restart_with_migration(
+        state_dir: &StateDir,
+        running: &ServeRecord,
+        budget: Duration,
+    ) -> Result<ServeRecord, ServeError> {
+        Self::request_restart(state_dir, running, budget, true)
+    }
+
+    fn request_restart(
+        state_dir: &StateDir,
+        running: &ServeRecord,
+        budget: Duration,
+        migrate: bool,
+    ) -> Result<ServeRecord, ServeError> {
         let deadline = Instant::now() + budget;
         let client = Client::new()?;
-        client.restart(running, REQUEST_TIMEOUT.min(budget))?;
+        // The server checks for migrations before answering the POST.
+        client.restart(running, migrate, budget)?;
         let path = record_path(state_dir);
         poll(deadline, |remaining| {
             let Some(record) = read_record(&path)? else {
@@ -703,7 +722,7 @@ mod tests {
     };
     use crate::{
         AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
-        LOGIN_FRAGMENT,
+        LOGIN_FRAGMENT, Restarts,
     };
 
     const ANY_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1288,6 +1307,38 @@ mod tests {
         #[cfg(unix)]
         assert!(!socket_path(&state_dir).exists());
         won(&state_dir);
+    }
+
+    #[test_case(false ; "ordinary_restart")]
+    #[test_case(true ; "restart_with_migration")]
+    fn restart_passes_consent_to_the_running_server(migrate: bool) {
+        let (_temp, state_dir) = state_dir();
+        let access = Access {
+            restarts: Some(Restarts {
+                check: Arc::new(|consent| Err(consent.to_string())),
+            }),
+            ..Access::default()
+        };
+        let _server = won(&state_dir)
+            .serve(
+                ANY_PORT,
+                access,
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+                docs,
+            )
+            .unwrap();
+        let record = recorded(&state_dir).unwrap();
+        let result = if migrate {
+            Instance::restart_with_migration(&state_dir, &record, LONG_BUDGET)
+        } else {
+            Instance::restart(&state_dir, &record, LONG_BUDGET)
+        };
+
+        assert!(
+            matches!(result, Err(ServeError::Refused { said, .. }) if said == migrate.to_string())
+        );
     }
 
     #[test]

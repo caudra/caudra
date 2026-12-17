@@ -6,9 +6,12 @@ import { CONNECTION_NOTES, responseFailure, transportFailure, type ConnectionFai
 export const DEVICE_TOKEN = "caudra-device-token"
 export const INFO_PATH = "/api/info"
 export const RESTART_PATH = "/api/restart"
+export const MIGRATING_RESTART_PATH = `${RESTART_PATH}?migrate=true`
+export const MIGRATION_REQUIRED = "Database migration required."
 export const LOGIN_PATH = "/auth/login"
 const REQUEST_TIMEOUT_MS = 2000
 export const UNAUTHORIZED = 401
+const CONFLICT = 409
 export const SIGNED_OUT = "This browser is signed out"
 
 export type Connection = "connecting" | "online" | "signed-out" | "unreachable"
@@ -55,8 +58,10 @@ export interface ShellState {
   /** Follows the event stream until the returned stop. */
   watch: () => () => void
   /** Asks the server to restart in place, which it refuses with its reason
-   * when the binary it would start does not run. */
-  restartServer: () => Promise<void>
+   * when the binary it would start does not run. With `migrate`, the server
+   * also saves and stops its idle session hosts, migrates the database, and
+   * starts them again. */
+  restartServer: (migrate?: boolean) => Promise<void>
 }
 
 type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info" | "connectionFailure">>
@@ -68,6 +73,11 @@ export class SignedOut extends Error {
     super(SIGNED_OUT)
   }
 }
+
+/** What a restart throws when the database needs a migration that only
+ * stopping every session host allows, all of them idle: the server's full
+ * reason, which a restart with `migrate` confirms. */
+export class MigrationRequired extends Error {}
 
 /** What a refused request throws: `SignedOut` for a 401, or the server's
  * reason. */
@@ -196,13 +206,16 @@ export function createShellSlice(
         get().followEvents()
         return () => get().stopEvents()
       },
-      restartServer: async () => {
+      restartServer: async (migrate = false) => {
         const token = storage.getItem(DEVICE_TOKEN)
-        const response = await fetch(RESTART_PATH, {
+        const response = await fetch(migrate ? MIGRATING_RESTART_PATH : RESTART_PATH, {
           method: "POST",
           headers: token ? { Authorization: `Bearer ${token}` } : {},
         })
-        if (!response.ok) throw await refusalOf(response)
+        if (response.ok) return
+        const refusal = await refusalOf(response)
+        const confirmable = !migrate && response.status === CONFLICT && refusal.message.startsWith(MIGRATION_REQUIRED)
+        throw confirmable ? new MigrationRequired(refusal.message) : refusal
       },
     }
   }

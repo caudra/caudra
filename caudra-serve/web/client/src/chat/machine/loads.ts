@@ -18,6 +18,7 @@ import {
   flush,
   keyOf,
   openChannel,
+  parked,
   patchSession,
   relocated,
   sessionKey,
@@ -30,6 +31,7 @@ import { kick, NOT_CONNECTED, reconnectNode } from "@/chat/machine/links"
 import { dropOutbox } from "@/chat/machine/outbox"
 import { routable } from "@/chat/machine/sockets"
 import { LIST_FEATURE } from "@/orchestration/model"
+import { hostStopped } from "@/sessions/hosts"
 
 /** How many pages of the server's session list a load looks through for
  * the session its address names. */
@@ -155,7 +157,7 @@ export function loadAll(ctx: Ctx, key: string, channel: number) {
   for (const sessionId in ctx.m.sessions) {
     if (
       sessionKey(ctx.m, sessionId) === key &&
-      ctx.m.sessions[sessionId]!.readiness !== "closed" &&
+      !parked(ctx.m.sessions[sessionId]!) &&
       !ctx.m.tooBig[sessionId] &&
       ctx.m.latest[sessionId]?.channel !== channel
     ) {
@@ -269,13 +271,31 @@ function loadAnswered(ctx: Ctx, restoration: Restoration, { configOptions, meta,
 function fail(ctx: Ctx, restoration: Restoration, error: Failure) {
   if (isLatest(ctx, restoration)) {
     patchSession(ctx, restoration.sessionId, { catchingUp: false })
-    if (openChannel(ctx.m, restoration.key) === restoration.channel) {
+    if (hostStopped(error)) {
+      stopped(ctx, restoration.sessionId)
+    } else if (openChannel(ctx.m, restoration.key) === restoration.channel) {
       const failure = restoration.placed === null ? error.message : openFailure(restoration.placed, error.message)
       patchSession(ctx, restoration.sessionId, { readiness: "failed", failure })
       letGoHandedOver(ctx, restoration.sessionId, true)
     }
   }
   finish(ctx, restoration)
+}
+
+/** Shows the session as waiting for its host to start, which no reconnect
+ * does, and lets a load still out change nothing. Prompts held for it wait. */
+function stopped(ctx: Ctx, sessionId: string) {
+  if (ctx.m.sessions[sessionId] === undefined) return
+  ctx.m.latest = without(ctx.m.latest, sessionId)
+  patchSession(ctx, sessionId, { readiness: "stopped", failure: null, blockedBy: null, catchingUp: false })
+  letGoHandedOver(ctx, sessionId, true)
+}
+
+/** Loads again a session that waited for its host, now started. */
+function hostStarted(ctx: Ctx, sessionId: string) {
+  if (ctx.m.sessions[sessionId]?.readiness !== "stopped") return
+  patchSession(ctx, sessionId, { readiness: "loading" })
+  restore(ctx, sessionTarget(ctx.m, sessionId), sessionId, true)
 }
 
 /** Follows a linked owner the status names, for a session the page shows on
@@ -389,7 +409,8 @@ export function openSession(ctx: Ctx, listed: OpenTarget, placement: ChatPlaceme
   }
   ctx.m.tooBig = without(ctx.m.tooBig, listed.id)
   const session = shown ?? { ...emptySession(listed.id, listed.cwd, node), title: listed.title }
-  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, node, cwd: listed.cwd, missing: false } }
+  const readiness = session.readiness === "stopped" ? "loading" : session.readiness
+  ctx.m.sessions = { ...ctx.m.sessions, [listed.id]: { ...session, node, cwd: listed.cwd, missing: false, readiness } }
   restore(ctx, target, listed.id, shown !== undefined)
 }
 
@@ -541,6 +562,12 @@ export function handleLoad(ctx: Ctx, msg: Msg): boolean {
       if (session?.readiness === "closed") reopenSession(ctx, session.id)
       return true
     }
+    case "HostStopped":
+      stopped(ctx, msg.sessionId)
+      return true
+    case "HostStarted":
+      hostStarted(ctx, msg.sessionId)
+      return true
     case "PickedDirectory": {
       const session = ctx.m.sessions[msg.sessionId]
       if (session === undefined || session.cwd !== null) return true

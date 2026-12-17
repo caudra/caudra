@@ -930,13 +930,17 @@ fn listening_ports_need_a_credential_and_leave_out_the_server() {
     );
 }
 
-#[test]
-fn a_terminal_without_a_server_is_told_to_start_one() {
+#[test_case(false ; "a_terminal")]
+#[cfg_attr(unix, test_case(true ; "a_holder_with_only_a_node_running"))]
+fn a_session_without_a_server_is_told_to_start_one(serve_only: bool) {
     let state = TempDir::new().unwrap();
     let reach = OverSocket {
         state_dir: StateDir::from_path(state.path().to_owned()),
         places: Browsers::places(None, state.path()),
+        serve_only,
     };
+    #[cfg(unix)]
+    let _node = serve_only.then(|| running_beside(Beside::Node, &reach.state_dir));
     let call = AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
@@ -998,6 +1002,7 @@ fn linked_reach(state: &TempDir, executable: PathBuf) -> (Linked, Arc<Browsers>,
         served: OverSocket {
             state_dir: storage,
             places: browsers.own_places(),
+            serve_only: false,
         },
         node_here: false,
     };

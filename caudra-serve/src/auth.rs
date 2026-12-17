@@ -1239,6 +1239,7 @@ pub(crate) mod tests {
     use crate::remote_media::{MEDIA_PATH, TICKETS_PATH};
     use crate::restart::RESTART_PATH;
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
+    use crate::session_hosts::SESSION_HOSTS_PATH;
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
@@ -1290,7 +1291,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 81] = [
+    const HUB_ROUTES: [(Method, &str); 83] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1327,6 +1328,8 @@ pub(crate) mod tests {
         (Method::POST, LOGIN_CODE_PATH),
         (Method::POST, SHUTDOWN_PATH),
         (Method::POST, RESTART_PATH),
+        (Method::GET, SESSION_HOSTS_PATH),
+        (Method::POST, SESSION_HOSTS_PATH),
         (Method::GET, INTEGRATIONS_PATH),
         (Method::POST, CONNECTIONS_PATH),
         (Method::DELETE, CONNECTION_PATH),

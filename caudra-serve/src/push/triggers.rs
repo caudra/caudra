@@ -17,7 +17,7 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionName;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
@@ -25,6 +25,7 @@ use tokio::task;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use super::answers::MobileRequest;
 use super::ledger::{About, Ledger, Raised, Recipient, Stamp, Wait};
 use super::live::{LIVE_BUDGET_BYTES, wake_at};
 use super::notices::{self, AppNotice};
@@ -87,7 +88,7 @@ const DIGEST_TITLES: usize = 3;
 const TITLE_SEPARATOR: &str = ", ";
 
 /// What a push tells of a session, named in its `alert` field.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Alert {
     Permission,
@@ -900,12 +901,16 @@ impl Notifier {
             let detail = if node == SELF_NODE && alert != Alert::Failed {
                 let notifier = Arc::clone(&notifier);
                 let live = notifier.host.mobile_session(session).await;
-                task::spawn_blocking(move || {
-                    live?.detail(alert, |head| {
+                task::spawn_blocking(move || match live {
+                    Some(live) => live.detail(alert, |head| {
                         notifier
                             .host
                             .recorded_edit_counts(&notifier.live.state_dir, session, head)
-                    })
+                    }),
+                    None => notifier.host.held_mobile(
+                        session,
+                        serde_json::to_value(MobileRequest::Detail(alert)).ok()?,
+                    ),
                 })
                 .await
                 .ok()

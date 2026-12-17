@@ -125,6 +125,13 @@ enum Delivery {
 }
 
 impl Delivery {
+    fn served(self) -> Served {
+        match self {
+            Self::Html => Served::Page,
+            Self::Download | Self::Play | Self::Svg => Served::File,
+        }
+    }
+
     /// Where the node whose frames sit under `prefix` serves `hash` this way.
     fn path(self, prefix: &str, hash: &MediaHash) -> String {
         let route = match self {
@@ -602,9 +609,22 @@ async fn open(
     delivery: Delivery,
     shown_in: Option<SessionId>,
 ) -> Result<MediaFile, Refusal> {
-    let named = || stored_reference(&state, &hash, delivery, shown_in);
-    if !(named().await? || (queued_saves_written(&state.state_dir).await && named().await?)) {
-        return Err(StatusCode::NOT_FOUND.into());
+    let served = delivery.served();
+    let named = |held| stored_reference(&state, &hash, served, shown_in, held);
+    if !named(Vec::new()).await? {
+        let _admitted = QUEUED_SAVES_ADMISSION
+            .try_acquire()
+            .map_err(|_| StatusCode::NOT_FOUND)?;
+        let host = Arc::clone(&state.host);
+        let target = hash.clone();
+        let (written, held) = tokio::join!(
+            queued_saves_written(&state.state_dir),
+            spawn_blocking(move || host.held_media(&target, served, shown_in)),
+        );
+        let held = held.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !(written || held.is_some()) || !named(held.unwrap_or_default()).await? {
+            return Err(StatusCode::NOT_FOUND.into());
+        }
     }
     spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let mut file =
@@ -632,14 +652,15 @@ async fn open(
 async fn stored_reference(
     state: &Arc<NodeState>,
     hash: &MediaHash,
-    delivery: Delivery,
+    served: Served,
     shown_in: Option<SessionId>,
+    held: Vec<SessionId>,
 ) -> Result<bool, StatusCode> {
     let (state, hash) = (Arc::clone(state), hash.clone());
     spawn_blocking(move || {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        referenced(&state, &database, &hash, delivery, shown_in)
+        referenced(&state, &database, &hash, served, shown_in, held)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -652,20 +673,18 @@ fn referenced(
     state: &NodeState,
     database: &SessionDatabase,
     hash: &MediaHash,
-    delivery: Delivery,
+    served: Served,
     shown_in: Option<SessionId>,
+    held: Vec<SessionId>,
 ) -> Result<bool, StatusCode> {
     let visible = state
         .host
         .session_visibility()
         .snapshot(&state.state_dir)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let served = match delivery {
-        Delivery::Html => Served::Page,
-        Delivery::Download | Delivery::Play | Delivery::Svg => Served::File,
-    };
     let granted = live_media::publishers(&state.state_dir, hash, served)
         .into_iter()
+        .chain(held)
         .filter(|session| visible.contains(*session));
     if !database
         .saved_among(granted)
@@ -685,11 +704,8 @@ fn referenced(
 
 /// Waits up to [`QUEUED_SAVES_WAIT`] for the saves this process's sessions queued so far to
 /// reach disk, on the notice every waiter for the writer's next pass shares. False when none
-/// run here, the writer did not answer in time, or [`QUEUED_SAVES_WAITERS`] already wait.
+/// run here or the writer did not answer in time.
 async fn queued_saves_written(state_dir: &StateDir) -> bool {
-    let Ok(_admitted) = QUEUED_SAVES_ADMISSION.try_acquire() else {
-        return false;
-    };
     let Some(notice) = SessionWriter::running(state_dir).map(|writer| writer.pass_notice()) else {
         return false;
     };

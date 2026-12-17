@@ -6,6 +6,7 @@ use crate::{ConfigField, ConfigValue};
 
 pub const ALLOWED_HOSTS_FIELD: &str = "allowed_hosts";
 pub const ALLOWED_ORIGINS_FIELD: &str = "allowed_origins";
+pub const SESSION_HOLDERS_FIELD: &str = "session_holders";
 const HTTP_SCHEME: &str = "http";
 const HTTPS_SCHEME: &str = "https";
 const ROOT_PATH: &str = "/";
@@ -27,6 +28,7 @@ const NOT_ONLY_ORIGIN: &str =
 pub struct ServeFileConfig {
     pub allowed_hosts: Option<Vec<String>>,
     pub allowed_origins: Option<Vec<String>>,
+    pub session_holders: Option<bool>,
 }
 
 impl ServeFileConfig {
@@ -37,17 +39,19 @@ impl ServeFileConfig {
         if overlay.allowed_origins.is_some() {
             self.allowed_origins = overlay.allowed_origins;
         }
+        if overlay.session_holders.is_some() {
+            self.session_holders = overlay.session_holders;
+        }
     }
 }
 
-/// What `caudra serve` answers besides its own addresses: more names a
-/// browser may reach it under, and pages on other origins that may send it
-/// requests, such as a TLS proxy in front of it.
+/// Browser access and local session settings read when `caudra serve` starts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServeConfig {
     pub allowed_hosts: Vec<Host<String>>,
     /// Each in the form a browser sends in `Origin`.
     pub allowed_origins: Vec<String>,
+    pub session_holders: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -82,6 +86,17 @@ impl ServeConfig {
             description: "Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `\"https://box.tailnet.ts.net\"`. Any other origin gets 403",
             ..ConfigField::GLOBAL
         },
+        ConfigField {
+            name: SESSION_HOLDERS_FIELD,
+            ty: "bool",
+            default: ConfigValue::Bool(false),
+            min: None,
+            max: None,
+            env: None,
+            choices: &[],
+            description: "Runs each new local web or mobile chat in a separate process so work continues across server restarts. Requires Linux or macOS and persistent sessions",
+            ..ConfigField::GLOBAL
+        },
     ];
 
     pub(crate) fn from_file(file: ServeFileConfig) -> Result<Self, ServeConfigError> {
@@ -92,6 +107,7 @@ impl ServeConfig {
                 file.allowed_origins,
                 parse_origin,
             )?,
+            session_holders: file.session_holders.unwrap_or_default(),
         })
     }
 }
@@ -156,14 +172,14 @@ mod tests {
     fn hosts(entries: &[&str]) -> Result<ServeConfig, ServeConfigError> {
         ServeConfig::from_file(ServeFileConfig {
             allowed_hosts: Some(entries.iter().map(ToString::to_string).collect()),
-            allowed_origins: None,
+            ..Default::default()
         })
     }
 
     fn origins(entries: &[&str]) -> Result<ServeConfig, ServeConfigError> {
         ServeConfig::from_file(ServeFileConfig {
-            allowed_hosts: None,
             allowed_origins: Some(entries.iter().map(ToString::to_string).collect()),
+            ..Default::default()
         })
     }
 
@@ -173,6 +189,24 @@ mod tests {
             ServeConfig::from_file(ServeFileConfig::default()).unwrap(),
             ServeConfig::default()
         );
+    }
+
+    #[test_case("", false; "off_by_default")]
+    #[test_case("session_holders = true", true; "enabled")]
+    fn session_holders_are_opt_in(table: &str, enabled: bool) {
+        let file = toml::from_str(table).unwrap();
+        assert_eq!(
+            ServeConfig::from_file(file).unwrap().session_holders,
+            enabled
+        );
+    }
+
+    #[test_case("", true; "omitted_preserves_setting")]
+    #[test_case("session_holders = false", false; "explicit_false_overrides_true")]
+    fn merge_session_holders(overlay: &str, enabled: bool) {
+        let mut file: ServeFileConfig = toml::from_str("session_holders = true").unwrap();
+        file.merge(toml::from_str(overlay).unwrap());
+        assert_eq!(file.session_holders, Some(enabled));
     }
 
     #[test_case("Box.Tailnet.ts.net", Host::Domain("box.tailnet.ts.net".into()); "name_lowercased")]

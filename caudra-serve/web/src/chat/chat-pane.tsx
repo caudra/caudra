@@ -35,6 +35,7 @@ import { closedNotice, REOPEN } from "@/headless/composer"
 import { sessionOn } from "@/nodes/routing"
 import { HeldBanner } from "#web/sessions/held-banner"
 import { RenameSessionDialog } from "#web/sessions/rename-dialog"
+import { StoppedBanner } from "#web/sessions/stopped-banner"
 import { OpenHooks } from "#web/status/activity-chips"
 import { StatusStrip } from "#web/status/strip"
 import {
@@ -278,6 +279,7 @@ function Session({ session }: { session: ChatSession }) {
                 <HeldBanner session={session} holder={session.blockedBy} />
               )}
               {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner sessionId={session.id} worktree={session.closedFor} />}
+              {session.readiness === "stopped" && <StoppedBanner sessionId={session.id} />}
               {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
               {session.missing && <MissingSession sessionId={session.id} />}
               {session.catchingUp && (

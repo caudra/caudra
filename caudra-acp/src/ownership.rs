@@ -12,6 +12,7 @@ use caudra_storage::sessions::PermissionMode;
 use crate::asks::ClientProfile;
 use crate::claims::resolved_holder;
 use crate::errors::{being_removed, internal, invalid_params, invalid_request, not_served};
+use crate::holder::Holder;
 use crate::lifecycle::{StartContext, requested_model, require_credentials};
 use crate::listing::{INVALID_CURSOR, RELATIVE_CWD, archived_only, listed_title};
 use crate::methods;
@@ -56,6 +57,7 @@ impl NewSessionError {
 
 pub(crate) enum SessionOwnership {
     Spawned,
+    Holder(Holder),
     /// Every session is a tab's, which clients see only while it is published, and a client's
     /// new session or fork opens as a tab through the channel.
     Tabs(Option<TabChannel>),
@@ -69,12 +71,16 @@ impl Server {
     pub(crate) fn opens_agents(&self) -> Result<(), AcpError> {
         match self.ownership {
             SessionOwnership::Spawned => Ok(()),
+            SessionOwnership::Holder(_) => Err(not_served()),
             SessionOwnership::Tabs(_) => Err(invalid_request(TABS_OPEN_NO_AGENTS)),
         }
     }
 
     pub(crate) fn require_served(&self, session: &SessionId) -> Result<(), AcpError> {
-        if !matches!(self.ownership, SessionOwnership::Spawned)
+        if let SessionOwnership::Holder(holder) = &self.ownership {
+            return holder.permits(session);
+        }
+        if self.serves_tabs()
             && !matches!(self.sessions.get(session), Some(SessionSlot::Active(state))
                 if self.serves(state))
         {
@@ -88,7 +94,7 @@ impl Server {
     pub(crate) fn serves(&self, state: &SessionState) -> bool {
         !state.private
             && match self.ownership {
-                SessionOwnership::Spawned => true,
+                SessionOwnership::Spawned | SessionOwnership::Holder(_) => true,
                 SessionOwnership::Tabs(_) => state.published,
             }
     }

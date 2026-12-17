@@ -140,6 +140,34 @@ fn a_process_and_a_tui_message_each_other_through_their_local_server() {
 }
 
 #[test]
+fn a_session_holder_waits_for_serve_even_with_a_paired_hub() {
+    let paired = routing_mail(None);
+    let (state, workspace) = (private_dir(), private_dir());
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &paired.invite(), Some(HUB_LABEL), true).unwrap();
+    let holder = Messenger::new(workspace.path());
+    let _link = MailLink::for_session_holder(&state_dir(&state), &holder.host).expect(NOT_LINKED);
+    let before = block_on(holder.session.list()).map(drop);
+    let server = Messenger::new(workspace.path());
+
+    let local = Rig::around(TestServer::start_claimed_in(
+        state,
+        messaging(Some(server.host.clone())),
+    ));
+
+    assert_eq!(before, Err(NO_HUB.to_owned()));
+    assert_eq!(
+        holder.exchange(&server.session),
+        [STATUS_QUEUED, STATUS_QUEUED]
+    );
+    assert!(
+        local
+            .node(&store.identity().public().node_id().to_string())
+            .is_none()
+    );
+}
+
+#[test]
 fn a_tui_without_a_node_mails_no_paired_hub_until_a_server_of_its_own_state_runs() {
     let rig = routing_mail(None);
     let (state, workspace, root) = (private_dir(), private_dir(), private_dir());

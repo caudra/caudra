@@ -1516,9 +1516,8 @@ version = 14
 # render_fallback = false
 
 [serve]
-# More names and page origins `caudra serve` answers, besides localhost and the
-# addresses it listens on. Only the global caudra.toml may hold this table, and
-# a change applies when the server starts.
+# Browser access and local session hosts for `caudra serve`. Only the global
+# caudra.toml may hold this table, and a change applies when the server starts.
 
 # More host names the web server answers to on any port, besides localhost and
 # the addresses it listens on, such as a Tailscale MagicDNS name
@@ -1531,6 +1530,12 @@ version = 14
 # `"https://box.tailnet.ts.net"`. Any other origin gets 403.
 # Type: string[].
 # allowed_origins = []
+
+# Runs each new local web or mobile chat in a separate process so work
+# continues across server restarts. Requires Linux or macOS and persistent
+# sessions.
+# Type: bool.
+# session_holders = false
 
 [link]
 # Which hubs a process links to from here: `caudra node` on a machine of its

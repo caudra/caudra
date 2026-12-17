@@ -44,9 +44,27 @@ pub(super) const NO_FORK_FRONT_END: &str = "needs a front end on the host to ope
 pub(super) const NO_IMPLEMENT_FRONT_END: &str =
     "needs a front end on the host to open the fresh session in";
 
-/// What runs the forks a host's sessions adopt, once a host that runs them itself says so:
-/// `caudra serve`, whose clients open the fork it runs. `caudra acp` leaves it empty.
-pub(super) type HostForks = Arc<OnceLock<ForkRunner>>;
+/// Runs the sessions a host's sessions start beside themselves: the forks they adopt and the
+/// fresh sessions that implement their plans.
+pub(super) trait ForkHost: Send + Sync {
+    fn run(&self, fork: ForkedSession) -> Resolving<SessionId>;
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented>;
+}
+
+impl ForkHost for ForkRunner {
+    fn run(&self, fork: ForkedSession) -> Resolving<SessionId> {
+        ForkRunner::run(self, fork)
+    }
+
+    fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
+        ForkRunner::implement(self, handoff)
+    }
+}
+
+/// What runs the forks a host's sessions adopt, once a host that runs them says so:
+/// `caudra serve`, whose clients open the fork it runs, and a session host, which hands each
+/// to a host of its own. `caudra acp` leaves it empty.
+pub(super) type HostForks = Arc<OnceLock<Arc<dyn ForkHost>>>;
 
 /// What a session reaches of the host that runs it, beyond its own runtime.
 struct HostReach {

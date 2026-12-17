@@ -25,7 +25,7 @@ Pairing signs the app in to `caudra serve` on the computer that runs your sessio
    | `caudra mobile setup`, then choose [Caudra Connect](/docs/connect/) | A private HTTPS address | Away from home |
    | `caudra mobile setup --lan IP`, with the computer's LAN address for `IP` | The LAN address, over plain HTTP | On a trusted network. Join the same network on your phone |
 
-2. Answer whether to start the server at login. Restarting the server stops its sessions.
+2. Answer whether to start the server at login. Restarting stops sessions running inside the server. [Session hosts](/docs/serve/#session-hosts) keep running.
 3. When the QR code appears, tap `Scan QR code` in the app.
 
 For a fresh code, run `caudra serve pair` or enter `/pair-phone` in the TUI. If the camera is unavailable, paste the sign-in link into `Pair a server` and tap `Sign in`. A link signs in one device, once, within 5 minutes, as [Another device](/docs/serve/sign-in/#another-device) describes.
