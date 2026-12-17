@@ -3,6 +3,7 @@ import { useMemo } from "react"
 import { Text, View } from "react-native"
 
 import { isOpen } from "@/chat/calls"
+import { runsCalls } from "@/chat/child-calls"
 import { NO_OUTPUT_YET } from "@/chat/output-box"
 import { Streaming } from "@/chat/streaming"
 import { shownCommand } from "@/chat/tools/model"
@@ -92,7 +93,7 @@ export function ToolBody({ item, box, qualifier }: { item: ToolItem; box: Output
   const raw = shown === null && sent.length === 0 && ended && call.rawOutput != null && call.rawOutput !== ""
   return (
     <BodyFold value={item.id}>
-      <View className="ml-5 gap-1">
+      <View className={runsCalls(call) ? "gap-1" : "ml-5 gap-1"}>
         {command !== null && <CodeBlock text={command} language={COMMAND_LANGUAGE} />}
         {box.held ? (
           <CallOutputBox item={item} qualifier={qualifier} release={ended && shown?.kind === "deferred" ? box.release : undefined} />

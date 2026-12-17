@@ -113,7 +113,7 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
         <View testID="nested-call" className="gap-1">
           <Fold line={<ToolLine parts={parts} icon={toolIcons[entry.icon]} />} open={open} toggle={() => setOpen(!open)} onLongPress={actions} action={openOutput && <OpenOutputButton onPress={openOutput} />}>
             <BodyFold value={scope}>
-              <View className="ml-5 gap-1">
+              <View className="gap-1">
                 {call.source && <CodeBlock text={call.source.code} language={call.source.language} />}
                 {box.held ? (
                   <NestedOutputBox call={call} output={output} />
@@ -143,10 +143,9 @@ function NestedRow({ call, depth, scope }: { call: NestedCall; depth: number; sc
   )
 }
 
-/** Calls inside the call `scope` names, a page at a time, each a row of its own. */
 function NestedCalls({ calls, depth, scope }: { calls: readonly NestedCall[]; depth: number; scope: string }) {
   return (
-    <View testID="nested-calls" className="gap-1">
+    <View testID="nested-calls" className={depth ? "gap-1" : "gap-1 border-l border-border pl-2"}>
       <Entries entries={calls}>{(call, index) => <NestedRow key={index} call={call} depth={depth} scope={`${scope}/${index}`} />}</Entries>
     </View>
   )

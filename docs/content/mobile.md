@@ -143,6 +143,7 @@ For a session in a Git worktree, tap `Git Graph` in the chat header to inspect t
 Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.
 
 - Expand a `batch` or `code` call, then tap a call inside it to inspect that result.
+- As you scroll through nested calls, their headers stay at the top. Tap a pinned header to return to the call or its up arrow to collapse it.
 - Edits show a diff for each file.
 - Shell calls show the command and separate standard output from errors.
 - Markdown keeps its formatting, and todo lists show each item's status.

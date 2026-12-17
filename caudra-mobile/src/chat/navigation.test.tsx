@@ -1,9 +1,10 @@
 import { afterEach, expect, jest, test } from "@jest/globals"
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native"
+import { isValidElement } from "react"
 import { AccessibilityInfo, FlatList, View, type ScrollViewInstance, type ViewProps } from "react-native"
 
+import type { BatchEntry } from "@/acp/structured"
 import { DISMISS } from "@/chat/ask-words"
-
 import { JUMP_TO_LATEST, LIST_TOP_PX } from "@/chat/follow"
 import { CLOSE_FIND, CONVERSATION_TURNS, FIND, NEXT_MATCH, PREVIOUS_MATCH, turnLabel } from "@/chat/navigation"
 import { reduce } from "@/chat/reducer"
@@ -207,6 +208,77 @@ test("streaming into the pinned fold updates its line without measuring or rende
   expect(screen.getByTestId("pinned-bar")).toBe(bar)
   expect(bounds).not.toHaveBeenCalled()
   expect(draws).not.toHaveBeenCalled()
+})
+
+const BATCH = "batch-1"
+const READ_TEXT = "fn lex()"
+const READS: BatchEntry[] = ["src/lexer.rs", "src/parser.rs"].map((summary) => ({ tool: "file_read", effect: "read_only", summary, status: "Success", output: { Plain: { text: READ_TEXT } } }))
+const FOLD_SPANS: Record<string, { top: number; bottom: number; end: number }> = {
+  [READS[0]!.summary]: { top: 200, bottom: 240, end: 400 },
+  [BATCH]: { top: 100, bottom: 140, end: 600 },
+}
+const READ_LINE = new RegExp(READS[0]!.summary)
+const bars = () => screen.getAllByTestId("pinned-bar")
+
+function targetIn(node: unknown): string | undefined {
+  if (Array.isArray(node)) return node.map(targetIn).find((target) => target !== undefined)
+  if (!isValidElement(node)) return undefined
+  const props = node.props as { parts?: { target: string }; children?: unknown }
+  return props.parts?.target ?? targetIn(props.children)
+}
+
+function nestedLayout() {
+  jest.useFakeTimers()
+  const origin = -300
+  jest.spyOn(FlatList.prototype, "getNativeScrollRef").mockReturnValue({
+    getInnerViewRef: () => ({ getBoundingClientRect: () => ({ top: origin }) }),
+  } as unknown as ScrollViewInstance)
+  jest.spyOn(View.prototype, "getBoundingClientRect").mockImplementation(function (this: { props: ViewProps }) {
+    const target = targetIn(this.props.children)
+    const span = target === undefined ? undefined : FOLD_SPANS[target] ?? FOLD_SPANS[BATCH]
+    if (span === undefined) return { top: origin, bottom: origin }
+    return { top: origin + span.top, bottom: origin + (this.props.testID === "fold" ? span.bottom : span.end) }
+  })
+}
+
+test("a call in a batch pins below the batch's bar, goes to its header below that bar, and leaves with its end", async () => {
+  const go = jest.spyOn(FlatList.prototype, "scrollToOffset").mockImplementation(() => {})
+  nestedLayout()
+  const structured = (event: object): ChatEvent => ({ type: "structured", notification: { sessionId: SESSION, runId: 1, event } as never })
+  await chat(reduce(sessionWith(prompts), [
+    { type: "update", update: { sessionUpdate: "tool_call", toolCallId: BATCH, title: "batch", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } },
+    ...READS.map((entry, index) => structured({ type: "batch_progress", id: BATCH, index, entry })),
+  ]))
+  await fireEvent.press(within(screen.getAllByTestId("nested-call")[0]!).getAllByTestId("fold")[0]!)
+  expect(screen.getByText(READ_TEXT)).toBeVisible()
+  const list = screen.getByTestId("message-list")
+  const atReads = async (y: number) => { await fireEvent.scroll(list, scroll(y)); await nextFrame() }
+
+  await atReads(150)
+  expect(bars()).toHaveLength(1)
+  expect(within(bars()[0]!).queryByLabelText(READ_LINE)).toBeNull()
+
+  await atReads(250)
+  expect(bars()).toHaveLength(2)
+  expect(within(bars()[1]!).getByLabelText(READ_LINE)).toBeVisible()
+  await fireEvent.press(within(bars()[1]!).getByRole("button", { name: GO_TO_HEADER }))
+  expect(go).toHaveBeenLastCalledWith({ offset: 200 - 40 - LIST_TOP_PX, animated: false })
+  await fireEvent(bars()[0]!, "layout", { nativeEvent: { layout: { height: 50 } } })
+  await nextFrame()
+  await fireEvent.press(within(bars()[1]!).getByRole("button", { name: GO_TO_HEADER }))
+  expect(go).toHaveBeenLastCalledWith({ offset: 200 - 50 - LIST_TOP_PX, animated: false })
+
+  await atReads(330)
+  expect(bars()[1]).toHaveStyle({ transform: [{ translateY: -20 }] })
+  await atReads(360)
+  expect(bars()).toHaveLength(1)
+
+  await atReads(250)
+  await fireEvent.press(within(bars()[1]!).getByRole("button", { name: COLLAPSE }))
+  await nextFrame()
+  expect(go).toHaveBeenLastCalledWith({ offset: 200 - 50 - LIST_TOP_PX, animated: false })
+  expect(screen.queryByText(READ_TEXT)).toBeNull()
+  expect(bars()).toHaveLength(1)
 })
 
 test("a reveal scrolls to its row, marks it and says so, and the mark goes once the reader scrolls", async () => {
