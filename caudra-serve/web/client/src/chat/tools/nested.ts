@@ -18,7 +18,7 @@ const parsedByValue = new WeakMap<object, ToolOutput | null>()
 const callsByEntry = new WeakMap<BatchEntry | CodeCall, NestedCall>()
 
 /** Outputs made to be looked at, and the todo list, which a call inside another one shows open. */
-const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender", "TodoList"])
+const SHOWN_OUTPUTS: ReadonlySet<OutputKind> = new Set(["Image", "SavedImage", "HtmlRender", "SvgRender", "TodoList"])
 
 const EXECUTIONS: Record<BatchEntry["status"], Execution> = {
   Drafting: "drafting",

@@ -8,7 +8,7 @@ import { EditBody } from "#web/chat/tools/bodies/edit"
 import type { BodyProps } from "#web/chat/tools/bodies/kit"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { McpBody } from "#web/chat/tools/bodies/mcp"
-import { DocsBody, DrawingBody, GraphFileBody, HtmlBody, ImageBody, PdfBody, SavedImageBody, SheetBody, TypstBody } from "#web/chat/tools/bodies/media"
+import { DocsBody, DrawingBody, GraphFileBody, HtmlBody, ImageBody, PdfBody, SavedImageBody, SheetBody, SvgBody, TypstBody } from "#web/chat/tools/bodies/media"
 import { FallbackBody } from "#web/chat/tools/bodies/output"
 import { IndexBody, ReadCodeBody } from "#web/chat/tools/bodies/read"
 import { GraphBody, GrepBody } from "#web/chat/tools/bodies/search"
@@ -49,6 +49,7 @@ const OUTPUTS: { [K in OutputKind]: OutputEntry<K> } = {
   Image: { label: "Image", Body: ImageBody },
   SavedImage: { label: "Saved image", Body: SavedImageBody },
   HtmlRender: { label: "Rendered page", Body: HtmlBody },
+  SvgRender: { label: "Rendered SVG", Body: SvgBody },
   Sheet: { label: "Spreadsheet", Body: SheetBody, place: ({ path }) => ({ file: path }) },
   Drawing: { label: "Drawing", Body: DrawingBody, place: ({ path }) => ({ file: path }) },
   Graph: { label: "Graph", Body: GraphFileBody, place: ({ path }) => ({ file: path }) },

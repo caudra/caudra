@@ -154,7 +154,7 @@ Replies and tool output show as Markdown:
 
 ### Media
 
-Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. `render.html` results show live sandboxed pages. Stored media can open in the `Artifacts` panel, and stays available after a page reload while a session references it.
+Attached images and image tool results open from thumbnails. Stored PDF attachments open from document chips. SVG illustrations, charts, and tables from the `render` module show just before the reply, as [Inline visuals](/docs/serve/previews/#inline-visuals) describes. `render.html` results show live sandboxed pages. Stored media can open in the `Artifacts` panel, and stays available after a page reload while a session references it.
 
 ### Tool calls
 

@@ -31,11 +31,11 @@ import { CodeBlock } from "~/markdown/code-block"
 import { toolIcons } from "~/ui/icons"
 
 type Body<K extends OutputKind> = ComponentType<BodyProps<OutputOf<K>>>
-type MediaKind = "Image" | "SavedImage" | "HtmlRender"
+type MediaKind = "Image" | "SavedImage" | "HtmlRender" | "SvgRender"
 
 /** Outputs whose media shows under the row of the call the conversation
  * shows, so their body only names it, never spells out its bytes. */
-const MEDIA: ReadonlySet<OutputKind> = new Set<MediaKind>(["Image", "SavedImage", "HtmlRender"])
+const MEDIA: ReadonlySet<OutputKind> = new Set<MediaKind>(["Image", "SavedImage", "HtmlRender", "SvgRender"])
 
 /** Every other output kind the server sends, by the key it sends it under.
  * Add a kind here, as nothing else chooses a body. The three edit kinds share

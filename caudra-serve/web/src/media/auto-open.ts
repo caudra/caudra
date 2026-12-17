@@ -3,8 +3,7 @@ import { useContext, useEffect, useEffectEvent, useRef } from "react"
 import { useOnFleetPage, usePanel } from "#web/router"
 import { lastTurn } from "@/chat/turns"
 import type { ChatSession } from "@/chat/types"
-import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE, artifactId, autoOpens, watchArtifacts, type ArtifactWatch } from "@/media/artifacts"
-import type { MediaItem } from "@/media/model"
+import { ARTIFACTS_PANEL, autoOpens, watchArtifacts, type ArtifactChoice, type ArtifactWatch } from "@/media/artifacts"
 import { StoreContext } from "@/store"
 import { useArtifactsAutoOpen } from "./auto-open-setting"
 
@@ -29,11 +28,10 @@ export function useArtifactAutoOpen(phone: boolean) {
     shown.current = panel
   }, [panel])
 
-  const open = useEffectEvent((fresh: MediaItem[], turn: string | null) => {
-    const id = artifactId(fresh.at(-1)!)
+  const open = useEffectEvent((choice: ArtifactChoice, turn: string | null) => {
     const busy = away || search.media !== undefined || document.querySelector(BUSY) !== null
-    if (id && autoOpens({ enabled, phone, panel, busy, dismissed: turn !== null && dismissed.current === turn }))
-      setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: id })
+    if (autoOpens({ enabled, phone, panel, busy, dismissed: turn !== null && dismissed.current === turn }))
+      setPanel(ARTIFACTS_PANEL, choice)
   })
 
   useEffect(() => {
@@ -46,7 +44,7 @@ export function useArtifactAutoOpen(phone: boolean) {
       read = session
       const next = watchArtifacts(watch.current, sessionId, session.readiness === "ready", lastTurn(session.turns), session.entities)
       watch.current = next.watch
-      if (next.fresh.length > 0) open(next.fresh, next.watch.turn)
+      if (next.choice) open(next.choice, next.watch.turn)
     }
     check()
     return store.subscribe(check)

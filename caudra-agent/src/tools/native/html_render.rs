@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::AgentRequest;
-use caudra_browser::render::{Frame, SIZE_REFUSED, Theme};
+use caudra_browser::render::{Frame, MAX_SIDE, MIN_SIDE, SIZE_REFUSED, Theme};
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::{StateDir, atomic_write_permissions};
 use serde_json::{Value, json};
@@ -20,10 +20,13 @@ use crate::tools::registry::{
     ToolInvocation,
 };
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
-use crate::types::ToolOutput;
+use crate::types::{RenderDisplay, ToolOutput};
+
+mod svg;
+mod visuals;
 
 pub const NAME: &str = "html_render";
-pub const DESCRIPTION: &str = "Publish an HTML page in the session through `await render.html(html, { title })` in the code tool, and check how one looks with `await render.screenshot({ media })`. The page is sandboxed, cannot access the app's origin, and cannot make fetch or WebSocket requests. HTTPS scripts, styles and images are allowed. HTML is limited to 2 MiB.";
+pub const DESCRIPTION: &str = "Publish a standalone SVG, interactive chart, sortable table or HTML page through the code tool's render module. Check a draft or stored render with render.screenshot. Each file can be up to 2 MiB.";
 pub const UNAVAILABLE: &str =
     "render is unavailable. Use the TUI or an ACP client with caudra/structuredOutput enabled.";
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
@@ -32,10 +35,18 @@ pub const SELF_MEDIA_PREFIX: &str = "/api/n/self/media/";
 const MAX_TITLE_BYTES: usize = 256;
 const PREVIEW_FILE_MODE: u32 = 0o600;
 const PREVIEW_DIRECTORY: &str = "renders";
-const TOO_LARGE: &str = "HTML exceeds the 2 MiB limit";
+const TOO_LARGE: &str =
+    "The rendered file exceeds 2 MiB. Reduce the data or use sheet for a large table.";
 const INVALID_TITLE: &str = "The title must be at most 256 bytes and contain no control characters";
 const HTML_CSP: &str = "default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
-const HASH_MISMATCH: &str = "The HTML preview failed its content hash check";
+const HASH_MISMATCH: &str = "The preview failed its content hash check";
+const SVG_FIELD: &str = "svg";
+const CHART_ACTION: &str = "chart";
+const TABLE_ACTION: &str = "table";
+const SPEC_FIELD: &str = "spec";
+const DISPLAY_FIELD: &str = "display";
+pub const SVG_TITLE: &str = "SVG preview";
+const INVALID_DISPLAY: &str = "Choose display: 'inline' or 'artifact'.";
 const ACTION_FIELD: &str = "action";
 const SCREENSHOT_ACTION: &str = "screenshot";
 const HTML_FIELD: &str = "html";
@@ -47,10 +58,9 @@ const THEME_FIELD: &str = "theme";
 const PATH_FIELD: &str = "path";
 const PNG_FIELD: &str = "png";
 const SCREENSHOT_HEADER: &str = "Page screenshot";
-const UNKNOWN_ACTION: &str = "`action` must be `screenshot` or left out";
-const ONE_SOURCE: &str =
-    "render.screenshot needs `media`, the sha256 render.html returned, or `html`, but not both";
-const INVALID_MEDIA: &str = "`media` must be the sha256 render.html returned";
+const UNKNOWN_ACTION: &str = "Use svg, chart, table or screenshot, or omit action for HTML.";
+const ONE_SOURCE: &str = "render.screenshot needs exactly one of `media`, `html` or `svg`";
+const INVALID_MEDIA: &str = "`media` must be the sha256 of a published visual";
 const INVALID_FULL_PAGE: &str = "`full_page` must be true or false";
 const INVALID_THEME: &str = "`theme` must be \"light\" or \"dark\"";
 const NO_LOCAL_SCRATCH: &str = "render.screenshot saves to this machine's scratch directory, and this session's tools run on another machine";
@@ -67,7 +77,10 @@ impl Tool for HtmlRender {
     }
     fn schema(&self) -> Value {
         json!({"type": "object", "properties": {
-            ACTION_FIELD: {"type": "string", "enum": [SCREENSHOT_ACTION], "description": "`screenshot` to capture a page instead of publishing one"},
+            ACTION_FIELD: {"type": "string", "enum": [SCREENSHOT_ACTION, SVG_FIELD, CHART_ACTION, TABLE_ACTION]},
+            SVG_FIELD: {"type": "string", "description": "Standalone SVG document with a viewBox"},
+            SPEC_FIELD: {"type":"object", "description":"Chart or table options and rows"},
+            DISPLAY_FIELD: {"type":"string", "enum":["inline","artifact"]},
             HTML_FIELD: {"type": "string", "description": "HTML source, at most 2 MiB in UTF-8"},
             "title": {"type": "string", "description": "Optional page title, at most 256 bytes"},
             MEDIA_FIELD: {"type": "string", "description": "For screenshot: the sha256 of a published page, in place of html"},
@@ -81,18 +94,33 @@ impl Tool for HtmlRender {
         ToolAudience::MAIN | ToolAudience::GENERAL_SUB
     }
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        match input.get(ACTION_FIELD).and_then(Value::as_str) {
-            Some(SCREENSHOT_ACTION) => return Ok(Box::new(ScreenshotCall::parse(input)?)),
-            Some(_) => return Err(ParseError::custom(UNKNOWN_ACTION)),
-            None => {}
+        if input[ACTION_FIELD] == SCREENSHOT_ACTION {
+            return Ok(Box::new(ScreenshotCall::parse(input)?));
         }
-        let html = input
-            .get(HTML_FIELD)
-            .and_then(Value::as_str)
-            .ok_or_else(|| ParseError::custom("html must be a string"))?;
-        if html.len() > MAX_HTML_BYTES {
-            return Err(ParseError::custom(TOO_LARGE));
-        }
+        Ok(Box::new(RenderCall::parse(input)?))
+    }
+}
+
+struct RenderCall {
+    document: Document,
+    title: Option<String>,
+    display: RenderDisplay,
+}
+
+impl RenderCall {
+    fn parse(input: &Value) -> Result<Self, ParseError> {
+        let action = input[ACTION_FIELD].as_str();
+        let input = match action {
+            Some(CHART_ACTION | TABLE_ACTION) => &input[SPEC_FIELD],
+            Some(SVG_FIELD) | None => input,
+            _ => return Err(ParseError::custom(UNKNOWN_ACTION)),
+        };
+        let display = match input.get(DISPLAY_FIELD) {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|_| ParseError::custom(INVALID_DISPLAY))?,
+            None if action.is_none() => RenderDisplay::Artifact,
+            None => RenderDisplay::Inline,
+        };
         let title = input
             .get("title")
             .filter(|value| !value.is_null())
@@ -106,16 +134,88 @@ impl Tool for HtmlRender {
                 Ok(title.to_owned())
             })
             .transpose()?;
-        Ok(Box::new(RenderCall {
-            html: html.to_owned(),
+        let document = match action {
+            Some(SVG_FIELD) => Document::svg(
+                input[SVG_FIELD]
+                    .as_str()
+                    .ok_or_else(|| ParseError::custom("svg must be a string"))?,
+            ),
+            Some(CHART_ACTION) => visuals::chart(input).and_then(|html| Document::html(&html)),
+            Some(TABLE_ACTION) => visuals::table(input).and_then(|html| Document::html(&html)),
+            _ => {
+                let html = input[HTML_FIELD]
+                    .as_str()
+                    .ok_or_else(|| ParseError::custom("html must be a string"))?;
+                match display {
+                    RenderDisplay::Inline => Document::html(&visuals::inline(html)),
+                    RenderDisplay::Artifact => Document::html(html),
+                }
+            }
+        }
+        .map_err(ParseError::custom)?;
+        Ok(Self {
+            document,
             title,
-        }))
+            display,
+        })
+    }
+
+    fn publish(self, store: &MediaStore) -> Result<ToolOutput, String> {
+        let Self {
+            document,
+            title,
+            display,
+        } = self;
+        let media = store
+            .put(document.page.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let bytes = media.bytes;
+        Ok(match document.view_box {
+            Some(view_box) => ToolOutput::SvgRender {
+                media,
+                bytes,
+                title,
+                display,
+                view_box,
+            },
+            None => ToolOutput::HtmlRender {
+                media,
+                bytes,
+                title,
+                display,
+            },
+        })
     }
 }
 
-struct RenderCall {
-    html: String,
-    title: Option<String>,
+#[derive(Debug, PartialEq)]
+struct Document {
+    page: String,
+    view_box: Option<[f64; 4]>,
+}
+
+impl Document {
+    fn svg(page: &str) -> Result<Self, String> {
+        if page.len() > MAX_HTML_BYTES {
+            return Err(TOO_LARGE.into());
+        }
+        let view_box = svg::validate(page)?;
+        Ok(Self {
+            page: page.to_owned(),
+            view_box: Some(view_box),
+        })
+    }
+
+    fn html(html: &str) -> Result<Self, String> {
+        let page = framed(html);
+        if page.len() > MAX_HTML_BYTES {
+            return Err(TOO_LARGE.into());
+        }
+        Ok(Self {
+            page,
+            view_box: None,
+        })
+    }
 }
 
 pub fn available(ctx: &ToolContext) -> bool {
@@ -130,7 +230,14 @@ pub fn available(ctx: &ToolContext) -> bool {
 impl ToolInvocation for RenderCall {
     fn start_header(&self, _root: &Path) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(
-            self.title.as_deref().unwrap_or(DEFAULT_TITLE).to_owned(),
+            self.title
+                .as_deref()
+                .unwrap_or(if self.document.view_box.is_some() {
+                    SVG_TITLE
+                } else {
+                    DEFAULT_TITLE
+                })
+                .to_owned(),
         ))
     }
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -147,19 +254,6 @@ impl ToolInvocation for RenderCall {
     }
 }
 
-impl RenderCall {
-    fn publish(self, store: &MediaStore) -> Result<ToolOutput, String> {
-        let media = store
-            .put(framed(&self.html).as_bytes())
-            .map_err(|error| error.to_string())?;
-        Ok(ToolOutput::HtmlRender {
-            bytes: media.bytes,
-            media,
-            title: self.title,
-        })
-    }
-}
-
 /// `html` as it is stored: under the policy the page itself declares.
 fn framed(html: &str) -> String {
     format!(
@@ -169,7 +263,15 @@ fn framed(html: &str) -> String {
 
 /// The page `store` holds under `hash`, once its bytes still match it.
 fn stored_page(store: &MediaStore, hash: &MediaHash) -> Result<String, String> {
-    let bytes = fs::read(store.path(hash)).map_err(|error| error.to_string())?;
+    let path = store.path(hash);
+    if fs::metadata(&path)
+        .map_err(|error| error.to_string())?
+        .len()
+        > (MAX_HTML_BYTES + framed("").len()) as u64
+    {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
     if MediaHash::of(&bytes) != *hash {
         return Err(HASH_MISMATCH.into());
     }
@@ -178,28 +280,31 @@ fn stored_page(store: &MediaStore, hash: &MediaHash) -> Result<String, String> {
 
 enum Source {
     Media(MediaHash),
-    Html(String),
+    Draft(Document),
 }
 
 struct ScreenshotCall {
     source: Source,
     frame: Frame,
+    auto_height: bool,
 }
 
 impl ScreenshotCall {
     fn parse(input: &Value) -> Result<Self, ParseError> {
         let given = |field| input.get(field).filter(|value| !value.is_null());
-        let source = match (given(MEDIA_FIELD), given(HTML_FIELD)) {
-            (Some(media), None) => Source::Media(
+        let source = match (given(MEDIA_FIELD), given(HTML_FIELD), given(SVG_FIELD)) {
+            (Some(media), None, None) => Source::Media(
                 media
                     .as_str()
                     .and_then(|media| media.parse().ok())
                     .ok_or_else(|| ParseError::custom(INVALID_MEDIA))?,
             ),
-            (None, Some(Value::String(html))) if html.len() > MAX_HTML_BYTES => {
-                return Err(ParseError::custom(TOO_LARGE));
+            (None, Some(Value::String(html)), None) => {
+                Source::Draft(Document::html(html).map_err(ParseError::custom)?)
             }
-            (None, Some(Value::String(html))) => Source::Html(html.clone()),
+            (None, None, Some(Value::String(svg))) => {
+                Source::Draft(Document::svg(svg).map_err(ParseError::custom)?)
+            }
             _ => return Err(ParseError::custom(ONE_SOURCE)),
         };
         let side = |field| {
@@ -226,19 +331,31 @@ impl ScreenshotCall {
             .unwrap_or_default();
         let frame = Frame::new(side(WIDTH_FIELD)?, side(HEIGHT_FIELD)?, full_page, theme)
             .map_err(ParseError::custom)?;
-        Ok(Self { source, frame })
+        Ok(Self {
+            source,
+            frame,
+            auto_height: given(HEIGHT_FIELD).is_none(),
+        })
     }
 }
 
 impl Source {
     /// The page to draw and the hash that names its screenshot.
-    fn page(self, store: &MediaStore) -> Result<(MediaHash, String), String> {
+    fn page(self, store: &MediaStore) -> Result<(MediaHash, Document), String> {
         match self {
-            Self::Media(hash) => stored_page(store, &hash).map(|page| (hash, page)),
-            Self::Html(html) => {
-                let page = framed(&html);
-                Ok((MediaHash::of(page.as_bytes()), page))
+            Self::Media(hash) => {
+                let page = stored_page(store, &hash)?;
+                let document = if page.starts_with(&framed("")) {
+                    Document {
+                        page,
+                        view_box: None,
+                    }
+                } else {
+                    Document::svg(&page).map_err(|_| INVALID_MEDIA)?
+                };
+                Ok((hash, document))
             }
+            Self::Draft(document) => Ok((MediaHash::of(document.page.as_bytes()), document)),
         }
     }
 }
@@ -268,13 +385,32 @@ impl ToolInvocation for ScreenshotCall {
                 return ToolExecResult::failed(ToolFailure::Other, NO_LOCAL_SCRATCH);
             };
             let store = MediaStore::new(outputs.state_dir());
-            let ScreenshotCall { source, frame } = *self;
+            let ScreenshotCall {
+                source,
+                mut frame,
+                auto_height,
+            } = *self;
             let shot = async {
-                let (hash, page) = smol::unblock(move || source.page(&store)).await?;
+                let (hash, Document { page, view_box }) =
+                    smol::unblock(move || source.page(&store)).await?;
+                if auto_height && let Some([_, _, width, height]) = view_box {
+                    frame.height = (f64::from(frame.width) * (height / width))
+                        .round()
+                        .clamp(f64::from(MIN_SIDE), f64::from(MAX_SIDE))
+                        as u32;
+                }
                 let path = scratch
                     .join(PREVIEW_DIRECTORY)
                     .join(screenshot_name(&hash, &frame));
-                let shot = browser::ask(ctx, AgentRequest::Render { page, frame }).await?;
+                let shot = browser::ask(
+                    ctx,
+                    AgentRequest::Render {
+                        page,
+                        frame,
+                        svg: view_box.is_some(),
+                    },
+                )
+                .await?;
                 smol::unblock(move || save_png(&shot, &path)).await
             };
             match shot.await {
@@ -340,13 +476,27 @@ pub fn local_preview(media: &StoredMedia) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+pub fn local_svg_preview(media: &StoredMedia) -> Result<PathBuf, String> {
+    let directory = env::temp_dir().join(PREVIEW_DIRECTORY);
+    let path = directory.join(format!("{}.svg", media.sha256));
+    let state = StateDir::resolve().map_err(|error| error.to_string())?;
+    let source = stored_page(&MediaStore::new(&state), &media.sha256)?;
+    svg::validate(&source)?;
+    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    atomic_write_permissions(&path, source.as_bytes(), PREVIEW_FILE_MODE)
+        .map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 pub fn local_preview_target(target: &str) -> Option<PathBuf> {
     let url = Url::parse(target).ok()?;
     if url.query().is_some() || url.fragment().is_some() {
         return None;
     }
     let path = url.to_file_path().ok()?;
-    if path.parent()? != env::temp_dir().join(PREVIEW_DIRECTORY) || path.extension()? != "html" {
+    if path.parent()? != env::temp_dir().join(PREVIEW_DIRECTORY)
+        || !matches!(path.extension()?.to_str()?, "html" | "svg")
+    {
         return None;
     }
     path.file_stem()?.to_str()?.parse::<MediaHash>().ok()?;
@@ -368,6 +518,7 @@ mod tests {
     use crate::code::tool_module::{ToolModule, output_value};
     use crate::tools::Tool;
     use crate::tools::test_support::stub_ctx;
+    use crate::types::RenderDisplay;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use caudra_browser::render::{
@@ -387,6 +538,7 @@ mod tests {
     use url::Url;
 
     const HTML: &str = "<h1>Preview</h1>";
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 320"><text x="10" y="20">A</text></svg>"#;
     const TITLE: &str = "Preview";
     const MEDIA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const PNG: &[u8] = b"\x89PNG fixture";
@@ -408,7 +560,7 @@ mod tests {
     #[test_case(MAX_HTML_BYTES, true; "at_cap")]
     #[test_case(MAX_HTML_BYTES + 1, false; "over_cap")]
     fn html_size_is_bounded(bytes: usize, accepted: bool) {
-        let parsed = HtmlRender.parse(&json!({"html": "x".repeat(bytes)}));
+        let parsed = HtmlRender.parse(&json!({"html": "x".repeat(bytes-super::framed("").len())}));
         assert_eq!(parsed.is_ok(), accepted);
         if let Err(error) = parsed {
             assert!(error.to_string().contains(TOO_LARGE));
@@ -419,16 +571,15 @@ mod tests {
     fn render_stores_html(_: ()) {
         let temp = TempDir::new().unwrap();
         let store = MediaStore::new(&StateDir::from_path(temp.path().to_owned()));
-        let output = RenderCall {
-            html: HTML.into(),
-            title: Some(TITLE.into()),
-        }
-        .publish(&store)
-        .unwrap();
+        let output = RenderCall::parse(&json!({"html":HTML, "title":TITLE}))
+            .unwrap()
+            .publish(&store)
+            .unwrap();
         let ToolOutput::HtmlRender {
             media,
             title,
             bytes,
+            display: RenderDisplay::Artifact,
         } = &output
         else {
             panic!("expected HtmlRender")
@@ -462,6 +613,52 @@ mod tests {
         assert!(ToolModule::render(&ctx).unavailable().is_some());
     }
 
+    #[test_case(json!({"action":"svg", "svg":SVG, "display":"artifact"}), RenderDisplay::Artifact; "expanded_svg")]
+    #[test_case(json!({"html":HTML, "display":"inline"}), RenderDisplay::Inline; "inline_page")]
+    #[test_case(json!({"action":"chart", "spec":{"type":"bar","x":"label","y":"n","rows":[{"label":"a","n":2}]}}), RenderDisplay::Inline; "inline_chart")]
+    #[test_case(json!({"action":"table", "spec":{"rows":[{"n":2}],"display":"artifact"}}), RenderDisplay::Artifact; "expanded_table")]
+    fn display_is_independent_of_format(input: Value, expected: RenderDisplay) {
+        assert_eq!(RenderCall::parse(&input).unwrap().display, expected);
+    }
+
+    #[test]
+    fn svg_round_trips_as_a_standalone_file() {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().to_owned()));
+        let output = RenderCall::parse(&json!({"action":"svg", "svg":SVG, "title":TITLE}))
+            .unwrap()
+            .publish(&store)
+            .unwrap();
+        let ToolOutput::SvgRender {
+            media,
+            view_box,
+            display: RenderDisplay::Inline,
+            ..
+        } = &output
+        else {
+            panic!("expected inline SVG")
+        };
+        assert_eq!(*view_box, [0., 0., 640., 320.]);
+        assert_eq!(fs::read(store.path(&media.sha256)).unwrap(), SVG.as_bytes());
+        assert_eq!(
+            output_value(&output).unwrap(),
+            json!({"media":media,"url":url(media),"title":TITLE})
+        );
+        let stored = Source::Media(media.sha256.clone()).page(&store).unwrap();
+        let draft = ScreenshotCall::parse(&json!({"svg":SVG}))
+            .unwrap()
+            .source
+            .page(&store)
+            .unwrap();
+        assert_eq!(stored, draft);
+        let other = store.put(HTML.as_bytes()).unwrap();
+        assert_eq!(
+            Source::Media(other.sha256).page(&store).unwrap_err(),
+            INVALID_MEDIA
+        );
+    }
+
+    #[test_case(json!({"action": "screenshot", "html": HTML, "svg": SVG}), ONE_SOURCE ; "both_drafts")]
     #[test_case(json!({"action": "screenshot"}), ONE_SOURCE ; "no_page")]
     #[test_case(json!({"action": "screenshot", "media": MEDIA, "html": HTML}), ONE_SOURCE ; "both_pages")]
     #[test_case(json!({"action": "screenshot", "media": "page"}), INVALID_MEDIA ; "media_is_no_hash")]
@@ -496,18 +693,20 @@ mod tests {
     fn a_screenshot_draws_the_page_render_html_stores() {
         let temp = TempDir::new().unwrap();
         let store = MediaStore::new(&StateDir::from_path(temp.path().to_owned()));
-        let output = RenderCall {
-            html: HTML.into(),
-            title: None,
-        }
-        .publish(&store)
-        .unwrap();
+        let output = RenderCall::parse(&json!({"html": HTML}))
+            .unwrap()
+            .publish(&store)
+            .unwrap();
         let ToolOutput::HtmlRender { media, .. } = output else {
             panic!("expected HtmlRender")
         };
 
         let stored = Source::Media(media.sha256.clone()).page(&store).unwrap();
-        let draft = Source::Html(HTML.into()).page(&store).unwrap();
+        let draft = ScreenshotCall::parse(&json!({"html": HTML}))
+            .unwrap()
+            .source
+            .page(&store)
+            .unwrap();
 
         assert_eq!(stored, draft);
         assert_eq!(stored.0, media.sha256);

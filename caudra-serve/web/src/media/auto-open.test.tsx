@@ -31,8 +31,8 @@ afterEach(() => {
   localStorage.clear()
 })
 
-function page(key: string, sha256: string): ChatItem {
-  return { type: "tool", key, id: key, early: null, call: { structured: { output: { HtmlRender: { title: TITLE, media: { sha256, bytes: 1 }, bytes: 1 } } } } } as unknown as ChatItem
+function page(key: string, sha256: string, display?: "inline" | "artifact", title = TITLE): ChatItem {
+  return { type: "tool", key, id: key, early: null, call: { structured: { output: { HtmlRender: { title, display, media: { sha256, bytes: 1 }, bytes: 1 } } } } } as unknown as ChatItem
 }
 
 /** The session with `items` in its last turn, `turn`, still running. */
@@ -89,6 +89,21 @@ async function mount(session: ChatSession) {
   }
   return { router, show }
 }
+
+test("inline results neither open the panel nor hide the last deliverable in a mixed update", async () => {
+  const { router, show } = await mount(showing([], true))
+  const inline = page("1", FIRST, "inline", "Chart")
+  await show(showing([inline], true))
+  expect(router.state.location.search).not.toHaveProperty("panel")
+  await show(showing([inline, page("2", SECOND, "artifact"), page("3", SECOND, "inline", "Table")], true))
+  expect(router.state.location.search).toMatchObject({ panel: "preview", artifact: REPORT_ID })
+})
+
+test("the panel opens the full version when a same-title inline revision follows it", async () => {
+  const { router, show } = await mount(showing([], true))
+  await show(showing([page("1", FIRST), page("2", SECOND, "inline")], true))
+  expect(router.state.location.search).toMatchObject({ panel: "preview", artifact: REPORT_ID, media: FIRST, origin: "1" })
+})
 
 test("a page the running turn renders opens beside the chat", async () => {
   const { router, show } = await mount(showing([], true))

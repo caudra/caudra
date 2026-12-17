@@ -117,7 +117,7 @@ pub(crate) const SERVED_ELSEWHERE: &str =
     "This machine's browser runs in `caudra serve`. Link that server to the hub to use it.";
 #[cfg(unix)]
 pub(crate) const RUN_BY_NODE: &str = "This machine's browser runs in `caudra node`.";
-/// The largest agent call is `render.screenshot` of a page at the `render.html` limit, where JSON
+/// The largest agent call is `render.screenshot` of HTML or SVG at the render limit, where JSON
 /// escapes a control character to six bytes, a drawing export of the largest deck in base64, or
 /// an upload of the most files it takes in base64, whichever is largest; the rest of the call fits
 /// in the headroom.

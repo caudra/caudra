@@ -28,11 +28,17 @@ export const storedMediaSchema = z.strictObject({
   width: count.optional(),
   height: count.optional(),
 })
-export const htmlRenderSchema = z.strictObject({
+const renderFields = {
   media: storedMediaSchema,
   title: z.string().nullable(),
   bytes: count,
-}).refine((page) => page.bytes === page.media.bytes, "HTML byte counts must agree")
+  display: z.enum(["inline", "artifact"]).optional(),
+}
+export const htmlRenderSchema = z.strictObject(renderFields).refine((page) => page.bytes === page.media.bytes, "HTML byte counts must agree")
+export const svgRenderSchema = z.strictObject({
+  ...renderFields,
+  view_box: z.tuple([z.number(), z.number(), z.number().positive(), z.number().positive()]),
+}).refine((svg) => svg.bytes === svg.media.bytes, "SVG byte counts must agree")
 /** A changed cell's `before` is what was typed into it and its value as its format showed it, absent
  * when the cell was empty. */
 const sheetCellSchema = z.strictObject({
@@ -116,6 +122,7 @@ export function frameTicketUrl(hash: string, node?: NodeId): string {
 
 export type StoredMedia = z.infer<typeof storedMediaSchema>
 export type HtmlRender = z.infer<typeof htmlRenderSchema>
+export type SvgRender = z.infer<typeof svgRenderSchema>
 export type SheetPreview = z.infer<typeof sheetPreviewSchema>
 export type SheetCell = z.infer<typeof sheetCellSchema>
 export type SheetOutput = z.infer<typeof sheetOutputSchema>

@@ -38,7 +38,7 @@ import { Details } from "#web/chat/tools/bodies/kit"
 import { stateTone } from "#web/components/surfaces/status-pill"
 import { Button, buttonVariants } from "#web/components/ui/button"
 import { cn } from "#web/lib/utils"
-import { MediaRow } from "#web/media/row"
+import { InlineVisual, MediaRow } from "#web/media/row"
 import { mediaKey } from "@/media/model"
 import { PromptAttribution } from "#web/composer/prompt-actions"
 import { OPEN_IN_TASKS, TaskLink } from "#web/orchestration/task-link"
@@ -259,6 +259,8 @@ const EventRow = memo(function EventRow({ id }: { id: string }) {
 
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
   switch (row.kind) {
+    case "visual":
+      return <InlineVisual item={row.media} scope={row.id} />
     case "work-group":
       return <WorkGroup row={row} />
     case "notice-group":

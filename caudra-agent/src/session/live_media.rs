@@ -162,13 +162,14 @@ mod tests {
     use super::*;
     use crate::code::output::{CodeCallStatus, CodeProgressEvent, HostedResult};
     use crate::tools::native::batch::child_tool_use_id;
-    use crate::types::{AbandonReason, ToolDoneEvent, ToolOutput};
+    use crate::types::{AbandonReason, RenderDisplay, ToolDoneEvent, ToolOutput};
 
     const CALL: &str = "code-1";
     const OTHER_CALL: &str = "code-2";
     const BATCH: &str = "batch-1";
     const PAGE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const FILE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const VIEW_BOX: [f64; 4] = [0.0, 0.0, 320.0, 180.0];
     const NOT_GRANTED: &str = "only the session whose running call published it holds a grant";
     const SETTLED: &str = "a settled call's grant goes, and its saved result stands instead";
 
@@ -185,22 +186,40 @@ mod tests {
         }
     }
 
+    fn stored(text: &str) -> StoredMedia {
+        StoredMedia {
+            sha256: hash(text),
+            bytes: 1,
+            width: None,
+            height: None,
+        }
+    }
+
     fn page() -> ToolOutput {
         ToolOutput::HtmlRender {
-            media: StoredMedia {
-                sha256: hash(PAGE),
-                bytes: 1,
-                width: None,
-                height: None,
-            },
+            media: stored(PAGE),
             title: None,
             bytes: 1,
+            display: RenderDisplay::Artifact,
+        }
+    }
+
+    fn drawing() -> ToolOutput {
+        ToolOutput::SvgRender {
+            media: stored(PAGE),
+            title: None,
+            bytes: 1,
+            display: RenderDisplay::Inline,
+            view_box: VIEW_BOX,
         }
     }
 
     /// A `code` call `id` whose hosted tool rendered `PAGE` from an input naming `FILE`.
     fn rendered(id: &str) -> Envelope {
-        let output = page();
+        published_by(id, page())
+    }
+
+    fn published_by(id: &str, output: ToolOutput) -> Envelope {
         envelope(AgentEvent::CodeProgress(Box::new(CodeProgressEvent {
             id: id.to_owned(),
             index: 0,
@@ -234,6 +253,20 @@ mod tests {
 
         let expected = if granted { vec![session] } else { Vec::new() };
         assert_eq!(publishers(&dir, &hash(published), served), expected);
+    }
+
+    #[test_case(Served::File, true; "as_its_bytes")]
+    #[test_case(Served::Page, false; "never_as_a_page")]
+    fn a_published_svg_is_granted_only_as_a_file(served: Served, granted: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = state_dir(&tmp);
+        let session = SessionId::generate();
+        let live = LiveMedia::new(dir.clone(), session);
+
+        live.observe(&published_by(CALL, drawing()));
+
+        let expected = if granted { vec![session] } else { Vec::new() };
+        assert_eq!(publishers(&dir, &hash(PAGE), served), expected);
     }
 
     #[test]

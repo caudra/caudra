@@ -70,6 +70,7 @@ impl Project for ToolOutput {
             | Self::Image { .. }
             | Self::SavedImage { .. }
             | Self::HtmlRender { .. }
+            | Self::SvgRender { .. }
             | Self::Sheet(_)
             | Self::Drawing(_)
             | Self::Graph(_)

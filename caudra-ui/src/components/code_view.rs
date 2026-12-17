@@ -4,7 +4,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::iter;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -143,6 +143,10 @@ const BLOCK_GAP: &str = "\n\n";
 /// One level under the heading a copied tool card opens with, so a batch's
 /// children read as its sections rather than as cards of their own.
 const CHILD_HEADING_LEVEL: &str = "###";
+const HTML_PREVIEW_LINK: &str = "Open sandboxed preview";
+const SVG_PREVIEW_LINK: &str = "Open SVG";
+const PREVIEW_UNAVAILABLE: &str = "Preview unavailable.";
+const PREVIEW_PATH_UNOPENABLE: &str = "The preview path cannot be opened";
 
 /// The columns `indent_all` puts back in front of every row of a child's
 /// body, which is what that body's width is narrowed by before it is built.
@@ -982,6 +986,36 @@ fn render_unified_patch(
         }
     }
     lines
+}
+
+/// A published render's title and size, then a link to its local copy, or why there is none.
+fn render_card(
+    title: &str,
+    bytes: u64,
+    preview: Result<PathBuf, String>,
+    link: &str,
+    width: u16,
+) -> (Vec<Line<'static>>, LinkMap) {
+    let (mut lines, _) = plain_body(&format!("{title}\n{bytes} bytes"), width);
+    let mut links = LinkMap::none_for(&lines);
+    let url = preview.and_then(|path| {
+        Url::from_file_path(path).map_err(|()| PREVIEW_PATH_UNOPENABLE.to_owned())
+    });
+    match url {
+        Ok(url) => {
+            lines.push(Line::from(Span::styled(
+                link.to_owned(),
+                theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
+            )));
+            links.rows.push(vec![Some(Arc::from(url.as_str()))]);
+        }
+        Err(error) => {
+            let (notice, _) = plain_body(&format!("{PREVIEW_UNAVAILABLE} {error}"), width);
+            links.rows.extend(LinkMap::none_for(&notice).rows);
+            lines.extend(notice);
+        }
+    }
+    (lines, links)
 }
 
 /// The live list lives in the bottom panel; this is the transcript copy, so a
@@ -3611,7 +3645,8 @@ pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
             Some(
                 ToolOutput::Image { .. }
                 | ToolOutput::SavedImage { .. }
-                | ToolOutput::HtmlRender { .. },
+                | ToolOutput::HtmlRender { .. }
+                | ToolOutput::SvgRender { .. },
             ) => entry.status == BatchToolStatus::Success,
             _ => false,
         }
@@ -4391,34 +4426,32 @@ pub fn render_tool_content(
             media,
             title,
             bytes,
+            ..
         }) => {
-            let (mut lines, _) = plain_body(
-                &format!(
-                    "{}\n{bytes} bytes",
-                    title.as_deref().unwrap_or(html_render::DEFAULT_TITLE)
-                ),
+            let (lines, links) = render_card(
+                title.as_deref().unwrap_or(html_render::DEFAULT_TITLE),
+                *bytes,
+                html_render::local_preview(media),
+                HTML_PREVIEW_LINK,
                 limits.width,
             );
-            output_links = LinkMap::none_for(&lines);
-            let link = html_render::local_preview(media).and_then(|path| {
-                Url::from_file_path(path)
-                    .map_err(|()| "The preview path cannot be opened".to_owned())
-            });
-            match link {
-                Ok(url) => {
-                    lines.push(Line::from(Span::styled(
-                        "Open sandboxed preview",
-                        theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
-                    )));
-                    output_links.rows.push(vec![Some(Arc::from(url.as_str()))]);
-                }
-                Err(error) => {
-                    let (notice, _) =
-                        plain_body(&format!("Preview unavailable. {error}"), limits.width);
-                    output_links.rows.extend(LinkMap::none_for(&notice).rows);
-                    lines.extend(notice);
-                }
-            }
+            output_links = links;
+            (lines, false)
+        }
+        Some(ToolOutput::SvgRender {
+            media,
+            title,
+            bytes,
+            ..
+        }) => {
+            let (lines, links) = render_card(
+                title.as_deref().unwrap_or(html_render::SVG_TITLE),
+                *bytes,
+                html_render::local_svg_preview(media),
+                SVG_PREVIEW_LINK,
+                limits.width,
+            );
+            output_links = links;
             (lines, false)
         }
         Some(ToolOutput::Answers(sheet)) => render_answers(sheet, limits.bounded_budget()),
@@ -4798,7 +4831,7 @@ mod tests {
         FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
         TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
     };
-    use caudra_agent::types::{Answer, Answerer, QuestionOption};
+    use caudra_agent::types::{Answer, Answerer, QuestionOption, RenderDisplay};
     use caudra_agent::{
         ActivityChild, EnvironmentFact, GrepLine, GrepMatchGroup, ShellOutput, SubagentActivity,
         TextOutput,
@@ -4829,6 +4862,7 @@ mod tests {
     const LANDING_CARD: &str = "landing";
     const HTML_PREVIEW_TITLE: &str = "Preview title";
     const HTML_PREVIEW_BYTES: u64 = 27;
+    const SVG_VIEW_BOX: [f64; 4] = [0.0, 0.0, 320.0, 180.0];
     const TASK_CONTROL_TOOL: &str = "task_control";
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
@@ -4898,19 +4932,38 @@ mod tests {
         }
     }
 
-    #[test_case((); "html_preview_card")]
-    fn html_render_card_has_a_title_size_and_open_state(_: ()) {
-        let media = StoredMedia {
-            sha256: MediaHash::of(b"missing HTML preview fixture"),
+    fn missing_render() -> StoredMedia {
+        StoredMedia {
+            sha256: MediaHash::of(b"missing render fixture"),
             bytes: HTML_PREVIEW_BYTES,
             width: None,
             height: None,
-        };
-        let output = ToolOutput::HtmlRender {
-            media,
+        }
+    }
+
+    fn html_page() -> ToolOutput {
+        ToolOutput::HtmlRender {
+            media: missing_render(),
             title: Some(HTML_PREVIEW_TITLE.into()),
             bytes: HTML_PREVIEW_BYTES,
-        };
+            display: RenderDisplay::Artifact,
+        }
+    }
+
+    fn svg_drawing() -> ToolOutput {
+        ToolOutput::SvgRender {
+            media: missing_render(),
+            title: Some(HTML_PREVIEW_TITLE.into()),
+            bytes: HTML_PREVIEW_BYTES,
+            display: RenderDisplay::Inline,
+            view_box: SVG_VIEW_BOX,
+        }
+    }
+
+    #[test_case(html_page; "html_preview_card")]
+    #[test_case(svg_drawing; "svg_preview_card")]
+    fn render_card_has_a_title_size_and_open_state(output: fn() -> ToolOutput) {
+        let output = output();
         let content = render_tool_content(
             None,
             Some(&output),
@@ -4928,7 +4981,7 @@ mod tests {
             .join("\n");
         assert!(text.contains(HTML_PREVIEW_TITLE));
         assert!(text.contains(&format!("{HTML_PREVIEW_BYTES} bytes")));
-        assert!(text.contains("Preview unavailable."));
+        assert!(text.contains(PREVIEW_UNAVAILABLE));
         let entry = BatchToolEntry {
             effect: ToolEffect::Isolated,
             output: Some(output),
