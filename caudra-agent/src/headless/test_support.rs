@@ -690,7 +690,7 @@ impl TestSession {
             items.extend(items.first().cloned());
         }
         if self.handed {
-            params.prepared_session = Some(HandedSession {
+            params.prepared_session = Some(HandedSession::Prepared {
                 session: Box::new(store.session.clone()),
                 storage: self.state_dir.clone(),
             });

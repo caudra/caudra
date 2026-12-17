@@ -63,9 +63,8 @@ use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
-    Restored, load_history_from, load_transcript_from, replay, restored, restored_cost,
-    restored_mode, restored_plan, restored_usage, stored_bytes, stored_logs, stored_model,
-    stored_spans,
+    Restored, StartRead, open_for_start, replay, restored, restored_cost, restored_mode,
+    restored_plan, restored_usage, stored_bytes, stored_logs, stored_model, stored_spans,
 };
 use crate::server::{Incoming, SharedMcp, TabMcp, TabParams};
 use crate::session::{LiveMode, SessionState, selected_mode_id};
@@ -845,8 +844,8 @@ struct Launch {
     fast: bool,
     expected_write_version: Option<i64>,
     history: Vec<HistoryItem>,
-    /// The session as its tab holds it, which it starts from in place of storage.
-    prepared: Option<Box<StoredSession>>,
+    /// What the session starts from in place of reading storage.
+    handed: Option<HandedSession>,
     permissions: (Vec<PermissionRuleRecord>, Option<PermissionMode>),
 }
 
@@ -860,7 +859,7 @@ struct SessionStart {
     mode: LiveMode,
     expected_write_version: Option<i64>,
     history: Vec<HistoryItem>,
-    prepared: Option<Box<StoredSession>>,
+    handed: Option<HandedSession>,
     permissions: (Vec<PermissionRuleRecord>, Option<PermissionMode>),
     profile: (String, Option<Arc<SystemPromptProfile>>),
 }
@@ -874,7 +873,7 @@ struct Restore {
     runtime: AcpRuntime,
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
-    prepared: Option<Box<StoredSession>>,
+    handed: Option<HandedSession>,
     /// The transcript a load replays the tail of, none where it replays the whole history.
     transcript: Option<Transcript>,
 }
@@ -993,7 +992,7 @@ impl Starter<'_> {
                 fast: false,
                 expected_write_version: None,
                 history: Vec::new(),
-                prepared: None,
+                handed: None,
                 permissions: (Vec::new(), None),
             })
             .await?;
@@ -1054,26 +1053,26 @@ impl Starter<'_> {
             other => other,
         };
         let tail = matches!(restoring, Restoring::Load(_, ReplayExtent::Tail));
-        let (mut restored, transcript) = match &prepared {
+        let (mut restored, transcript, handed) = match prepared {
             Some(prepared) => {
                 let (decisions, notices) = stored_logs(&ctx.storage, session.id());
                 let restored = restored(
-                    prepared,
+                    &prepared,
                     decisions,
                     notices,
                     stored_spans(&ctx.storage, session.id()),
                 )?;
-                (restored, None)
+                let handed = HandedSession::Prepared {
+                    session: prepared,
+                    storage: ctx.storage.clone(),
+                };
+                (restored, None, Some(handed))
             }
             None => {
                 #[cfg(test)]
                 reached(ctx, session, StartStep::ReadingHistory);
-                if tail {
-                    let (restored, transcript) = load_transcript_from(&ctx.storage, session.id())?;
-                    (restored, Some(transcript))
-                } else {
-                    (load_history_from(&ctx.storage, session.id())?, None)
-                }
+                let read = open_for_start(&ctx.storage, session.id(), tail)?;
+                (read.restored, read.transcript, read.handed)
             }
         };
         let restoring = match restoring {
@@ -1100,7 +1099,7 @@ impl Starter<'_> {
             runtime,
             cwd,
             mcp_servers,
-            prepared,
+            handed,
             transcript,
         };
         Box::pin(self.restore(session, restore, restoring)).await
@@ -1221,7 +1220,11 @@ impl Starter<'_> {
         let ctx = self.ctx;
         #[cfg(test)]
         reached(ctx, session, StartStep::ReadingHistory);
-        let mut restored = load_history_from(&ctx.storage, session.id())?;
+        let StartRead {
+            mut restored,
+            handed,
+            ..
+        } = open_for_start(&ctx.storage, session.id(), false)?;
         let model = stored_model(
             &ctx.params.model_policy,
             &restored.model,
@@ -1237,7 +1240,7 @@ impl Starter<'_> {
             runtime,
             cwd: request.cwd,
             mcp_servers: request.mcp_servers,
-            prepared: None,
+            handed,
             transcript: None,
         };
         Box::pin(self.restore(session, restore, Restoring::Fork)).await
@@ -1260,7 +1263,7 @@ impl Starter<'_> {
             mut runtime,
             cwd,
             mcp_servers,
-            prepared,
+            handed,
             transcript,
         } = restore;
         // What a resume leaves for the next client stays open for that client to resume.
@@ -1330,7 +1333,7 @@ impl Starter<'_> {
                 fast: restored.fast,
                 expected_write_version: restored.write_version,
                 history: history.into_items(),
-                prepared,
+                handed,
                 permissions: (
                     mem::take(&mut restored.structured_permission_rules),
                     restored.permission_mode.clone(),
@@ -1403,7 +1406,7 @@ impl Starter<'_> {
                 mode: mode.clone(),
                 expected_write_version: launch.expected_write_version,
                 history: launch.history,
-                prepared: launch.prepared,
+                handed: launch.handed,
                 permissions: launch.permissions,
                 profile,
             },
@@ -1714,10 +1717,7 @@ fn interactive_params(
         session_lease: start.lease,
         expected_write_version: start.expected_write_version,
         initial_history: start.history,
-        prepared_session: start.prepared.map(|session| HandedSession {
-            session,
-            storage: ctx.storage.clone(),
-        }),
+        prepared_session: start.handed,
         seed_permission_mode: match &ctx.agent {
             Some(open) => open.seed_mode(runtime.seed_permission_mode.clone()),
             None => runtime.seed_permission_mode.clone(),
@@ -1898,6 +1898,7 @@ mod tests {
     use crate::errors::TRY_AGAIN_ERROR_CODE;
     use crate::outbound::{ConnectionId, LOAD_ADMITTED_BYTES};
     use crate::policy::NEW_SESSIONS_OFF;
+    use crate::restore::load_history_from;
     use crate::server::SessionSlot;
     use crate::test_support::{
         CountingGuard, FRAME_TIMEOUT, GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,

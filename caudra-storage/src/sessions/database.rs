@@ -5227,6 +5227,31 @@ impl SessionDatabase {
         })
     }
 
+    /// [`SessionDatabase::load_projecting_for_session`] that also answers, from the same
+    /// snapshot, the outputs and records of the calls `shown` names as
+    /// [`SessionDatabase::load_shown`] holds them, for a reader that shows the session it loads.
+    pub fn load_projecting_shown_for_session<M, U, T, P, E>(
+        &self,
+        id: SessionId,
+        retry: &SessionOpenRetry<'_>,
+        wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
+        shown: impl Fn(&Session<M, U, T>) -> Vec<String>,
+    ) -> Result<ProjectedShown<M, U, T, E>, SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+        P: DeserializeOwned + Send,
+        E: FromIterator<P>,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            let projected = projecting_on(transaction, id, eager_load_limit(), &wanted)?;
+            let calls = shown(&projected.0);
+            let outputs = shown_outputs_on(transaction, &projected.0, &calls)?;
+            Ok((projected, outputs))
+        })
+    }
+
     /// Reads in the outputs of the calls `rows` names, and of the calls
     /// nested in them, and the histories of its streams, where `session`
     /// holds them unread. What the next save writes does not change.
@@ -5642,6 +5667,25 @@ impl SessionDatabase {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// The write version and permission generation of a session, which together move on
+    /// every change to its record. `None` for no session.
+    pub fn record_versions(&self, id: SessionId) -> Result<Option<(i64, u64)>, SessionError> {
+        self.connection
+            .query_row(
+                "SELECT write_version, permission_generation FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .map(|(write_version, generation)| {
+                Ok((
+                    write_version,
+                    from_i64(generation, "sessions.permission_generation")?,
+                ))
+            })
+            .transpose()
     }
 
     /// The title a session is listed under. `None` for no session.
@@ -6784,6 +6828,9 @@ where
 /// unread.
 type Projected<M, U, T, E> = (Session<M, U, T>, SessionCursor, HashMap<String, E>);
 
+/// [`Projected`] and what a reader shows of the calls it names.
+type ProjectedShown<M, U, T, E> = (Projected<M, U, T, E>, ShownOutputs<T>);
+
 /// [`selective_on`] that also decodes the unread streams `wanted` projects,
 /// each once, asking again until it names nothing left to read or project.
 fn projecting_on<M, U, T, P, E>(
@@ -7036,6 +7083,66 @@ where
         .collect();
     session.tool_records = outputs.records;
     Ok(session)
+}
+
+/// The outputs and records of the calls a reader shows, as [`SessionDatabase::load_shown`]
+/// holds them.
+#[derive(Debug)]
+pub struct ShownOutputs<T> {
+    pub outputs: HashMap<String, Arc<T>>,
+    pub records: HashMap<String, ToolCallRecord>,
+}
+
+/// What [`shown_on`] holds of the calls `calls` names, and of the calls nested in them, taken
+/// from `session` where it holds them read in and read where it holds them unread.
+fn shown_outputs_on<M, U, T>(
+    connection: &Connection,
+    session: &Session<M, U, T>,
+    calls: &[String],
+) -> Result<ShownOutputs<T>, SessionError>
+where
+    T: DeserializeOwned + Send,
+{
+    let unread: Vec<String> = calls
+        .iter()
+        .filter(|call| {
+            calls_of(&session.deferred.tool_outputs, call)
+                .next()
+                .is_some()
+        })
+        .cloned()
+        .collect();
+    let read = query_tool_outputs_of::<T>(connection, session.id, &unread)?;
+    let named: HashSet<&str> = calls.iter().map(String::as_str).collect();
+    let mut outputs: HashMap<String, Arc<T>> = session
+        .tool_outputs
+        .iter()
+        .filter(|(tool_id, _)| names_call(&named, tool_id))
+        .map(|(tool_id, output)| (tool_id.clone(), Arc::clone(output)))
+        .collect();
+    outputs.extend(
+        read.readable
+            .into_iter()
+            .map(|(tool_id, output)| (tool_id, Arc::new(output))),
+    );
+    let mut records: HashMap<String, ToolCallRecord> = session
+        .tool_records
+        .iter()
+        .filter(|(tool_id, _)| names_call(&named, tool_id))
+        .map(|(tool_id, record)| (tool_id.clone(), record.clone()))
+        .collect();
+    records.extend(read.records);
+    Ok(ShownOutputs { outputs, records })
+}
+
+/// Whether `tool_id` is one of `calls` or nested in one, as [`CALL_OUTPUTS_QUERY`] matches it.
+fn names_call(calls: &HashSet<&str>, tool_id: &str) -> bool {
+    calls.contains(tool_id)
+        || tool_id
+            .match_indices(NESTED_CALL_SEPARATOR)
+            .any(|(at, separator)| {
+                at + separator.len() < tool_id.len() && calls.contains(&tool_id[..at])
+            })
 }
 
 struct Hydrated<M, U, T> {
@@ -21370,6 +21477,67 @@ CREATE TABLE subagents (
         assert_eq!(ids, [SHOWN, SHOWN_CHILDREN[0], SHOWN_CHILDREN[1]]);
         assert_eq!(loaded.messages(), session.messages());
         assert!(loaded.subagent_messages()[CALL_B].is_empty());
+    }
+
+    #[test_case(&[]; "nothing read in")]
+    #[test_case(&["batch"]; "the shown call read in")]
+    #[test_case(&["batched", "other"]; "only unshown calls read in")]
+    #[test_case(&["batch", "batch:3", "batched", "batch;", "other"]; "everything read in")]
+    fn a_projecting_load_shows_what_a_shown_load_reads(read_in: &[&str]) {
+        const SHOWN: [&str; 2] = ["batch", "missing"];
+        const STORED: [&str; 6] = ["batch", "batch:0", "batch:12", "batched", "batch;", "other"];
+        const RETIRED: &str = "batch:3";
+        const SHOWN_AS_LOADED: &str = "a projecting load shows what a shown load reads";
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        enum KnownOutput {
+            Known(String),
+        }
+        type KnownSession = Session<TestMessage, Value, KnownOutput>;
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        for message in messages(&[CALL_A]) {
+            session.push_message(message);
+        }
+        for id in STORED {
+            session.insert_tool_output(id.into(), json!({ "Known": id }));
+        }
+        session.insert_tool_output(RETIRED.into(), json!({ "Retired": {} }));
+        for id in STORED.into_iter().chain([RETIRED]) {
+            session.amend_tool_record(id, |record| record.duration_ms = Some(id.len() as u64));
+        }
+        database.save(&session, None).unwrap();
+        let shown = |_: &KnownSession| SHOWN.map(String::from).to_vec();
+        let expected = database
+            .load_shown::<TestMessage, Value, KnownOutput>(session.id, shown)
+            .unwrap();
+
+        let retry = SessionOpenRetry::new(session.id, &|_| unreachable!(), &|| false);
+        let wanted = |_: &KnownSession, _: &HashMap<String, Vec<IgnoredAny>>| ProjectedRows {
+            rows: SessionRows {
+                calls: read_in.iter().map(|id| (*id).to_owned()).collect(),
+                streams: Vec::new(),
+            },
+            projected: Vec::new(),
+        };
+        let (_, shown) = database
+            .load_projecting_shown_for_session::<TestMessage, Value, KnownOutput, IgnoredAny, _>(
+                session.id, &retry, wanted, shown,
+            )
+            .unwrap();
+
+        assert_eq!(
+            shown.outputs.iter().collect::<BTreeMap<_, _>>(),
+            expected.tool_outputs().iter().collect::<BTreeMap<_, _>>(),
+            "{SHOWN_AS_LOADED}"
+        );
+        assert_eq!(
+            shown.records.iter().collect::<BTreeMap<_, _>>(),
+            expected.tool_records().iter().collect::<BTreeMap<_, _>>(),
+            "{SHOWN_AS_LOADED}"
+        );
+        assert!(!shown.outputs.contains_key(RETIRED));
+        assert!(shown.records.contains_key(RETIRED));
     }
 
     #[test_case(""; "empty")]

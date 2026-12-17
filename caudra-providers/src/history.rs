@@ -315,6 +315,14 @@ pub fn active_history_items(
     items: &[HistoryItem],
     head: Option<ItemId>,
 ) -> Result<Vec<HistoryItem>, HistoryProjectionError> {
+    active_history_refs(items, head).map(|path| path.into_iter().cloned().collect())
+}
+
+/// [`active_history_items`] borrowed from `items`, for a reader that keeps none of them.
+pub fn active_history_refs(
+    items: &[HistoryItem],
+    head: Option<ItemId>,
+) -> Result<Vec<&HistoryItem>, HistoryProjectionError> {
     let index = validate_history_graph(items)?;
     let Some(mut current) = head else {
         return Ok(Vec::new());
@@ -326,14 +334,14 @@ pub fn active_history_items(
     let mut path = Vec::new();
     while let Some(&position) = index.get(&current) {
         let item = &items[position];
-        path.push(item.clone());
+        path.push(item);
         let Some(parent_id) = item.parent_id else {
             break;
         };
         current = parent_id;
     }
     path.reverse();
-    validate_item_structure(&path)?;
+    validate_item_structure(path.iter().copied())?;
     Ok(path)
 }
 
@@ -912,11 +920,13 @@ fn assistant_kind(
 /// one before it, contiguous groups of one kind, and tool results that answer
 /// the calls before them.
 pub fn validate_history_items(items: &[HistoryItem]) -> Result<(), HistoryProjectionError> {
-    validate_item_structure(items)?;
+    validate_item_structure(items.iter())?;
     validate_tool_order(items)
 }
 
-fn validate_item_structure(items: &[HistoryItem]) -> Result<(), HistoryProjectionError> {
+fn validate_item_structure<'a>(
+    items: impl ExactSizeIterator<Item = &'a HistoryItem>,
+) -> Result<(), HistoryProjectionError> {
     let mut item_ids = HashSet::with_capacity(items.len());
     let mut closed_groups = HashSet::new();
     let mut current_group = None;

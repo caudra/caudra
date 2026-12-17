@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::headless::{HandedSession, OpenedSession};
 use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::native::batch::{child_calls, child_parent};
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -19,7 +20,7 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
     ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, active_history_items,
-    resolve_history_head, settle_session, transcript_history_refs,
+    active_history_refs, resolve_history_head, settle_session, transcript_history_refs,
 };
 use caudra_storage::commission_spans::{self, CommissionSpan};
 use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredEngineDecision};
@@ -27,7 +28,8 @@ use caudra_storage::id::{CommissionId, MessageId, SessionId};
 use caudra_storage::media::MediaStore;
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
-    PermissionMode, SessionDatabase, SessionError, StoredMode, StoredPlanTarget, StoredTokenUsage,
+    PermissionMode, SessionDatabase, SessionError, ShownOutputs, StoredMode, StoredPlanTarget,
+    StoredTokenUsage,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::tool_calls::ToolCallRecord;
@@ -160,22 +162,52 @@ fn stored_not_found(session_id: SessionId, error: &SessionError) -> AcpError {
     AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(error))
 }
 
-/// Opens a stored session as the user opening it, which records the
-/// activity retention keys on.
+/// A stored session opened for its agent to start from.
+pub(crate) struct StartRead {
+    pub(crate) restored: Restored,
+    /// The transcript a load whose client pages it replays the tail of.
+    pub(crate) transcript: Option<Transcript>,
+    /// The read the agent starts from, none where the session could only be read to show.
+    pub(crate) handed: Option<HandedSession>,
+}
+
+/// Opens a stored session as the user opening it, which records the activity retention keys
+/// on, reading it once for both its replay and its agent where it can, and with the transcript
+/// where `paged`.
+pub(crate) fn open_for_start(
+    storage: &StateDir,
+    session_id: SessionId,
+    paged: bool,
+) -> Result<StartRead, AcpError> {
+    match OpenedSession::read(session_id, storage, shown_calls) {
+        Ok((opened, shown)) => {
+            let session = opened.session();
+            let (decisions, notices) = stored_logs(storage, session_id);
+            let spans = stored_spans(storage, session_id);
+            Ok(StartRead {
+                restored: restored_showing(session, shown, decisions, notices, spans)?,
+                transcript: paged.then(|| Transcript::of(session)),
+                handed: Some(HandedSession::Read(Box::new(opened))),
+            })
+        }
+        Err(error) => {
+            debug!(%session_id, %error, "session not read for its agent; reading it to show");
+            let (restored, session) = opened(storage, session_id)?;
+            Ok(StartRead {
+                restored,
+                transcript: paged.then(|| Transcript::of(&session)),
+                handed: None,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn load_history_from(
     storage: &StateDir,
     session_id: SessionId,
 ) -> Result<Restored, AcpError> {
-    opened(storage, session_id).map(|(restored, _)| restored)
-}
-
-/// [`load_history_from`], with the transcript a load whose client pages it
-/// replays the tail of.
-pub(crate) fn load_transcript_from(
-    storage: &StateDir,
-    session_id: SessionId,
-) -> Result<(Restored, Transcript), AcpError> {
-    opened(storage, session_id).map(|(restored, session)| (restored, Transcript::of(&session)))
+    open_for_start(storage, session_id, false).map(|read| read.restored)
 }
 
 fn opened(
@@ -288,8 +320,8 @@ fn shown_calls(session: &StoredSession) -> Vec<String> {
         session.meta.history_head,
         session.meta.pending_revert.is_some(),
     );
-    let active = active_history_items(session.messages(), head)
-        .map(|history| calls_in(&history, false))
+    let active = active_history_refs(session.messages(), head)
+        .map(|history| calls_in(history, false))
         .unwrap_or_default();
     with_todo_calls(active, session)
 }
@@ -302,9 +334,9 @@ fn with_todo_calls(mut shown: Vec<String>, session: &StoredSession) -> Vec<Strin
     shown
 }
 
-fn calls_in(items: &[HistoryItem], todo_only: bool) -> Vec<String> {
+fn calls_in<'a>(items: impl IntoIterator<Item = &'a HistoryItem>, todo_only: bool) -> Vec<String> {
     items
-        .iter()
+        .into_iter()
         .filter_map(|item| match &item.kind {
             HistoryItemKind::ToolCall {
                 call_id,
@@ -356,6 +388,22 @@ pub(crate) fn restored(
     notices: NoticeLogs,
     spans: Vec<CommissionSpan>,
 ) -> Result<Restored, AcpError> {
+    let held = ShownOutputs {
+        outputs: session.tool_outputs().clone(),
+        records: session.tool_records().clone(),
+    };
+    restored_showing(session, held, decisions, notices, spans)
+}
+
+/// [`restored`] showing the calls whose outputs and records `shown` holds, in place of those
+/// `session` holds.
+fn restored_showing(
+    session: &StoredSession,
+    shown: ShownOutputs<ToolOutput>,
+    decisions: Vec<StoredEngineDecision>,
+    notices: NoticeLogs,
+    spans: Vec<CommissionSpan>,
+) -> Result<Restored, AcpError> {
     let recorded = Path::new(&session.cwd)
         .is_absolute()
         .then(|| PathBuf::from(&session.cwd));
@@ -370,7 +418,7 @@ pub(crate) fn restored(
         .ok();
     let todos = transcript.as_ref().and_then(|transcript| {
         stored_todos(transcript.iter().copied(), |call_id| {
-            session.tool_outputs().get(call_id).map(Arc::as_ref)
+            shown.outputs.get(call_id).map(Arc::as_ref)
         })
     });
     let archived = if !notices.is_empty()
@@ -386,8 +434,8 @@ pub(crate) fn restored(
     };
     Ok(Restored {
         todos,
-        outputs: session.tool_outputs().clone(),
-        records: session.tool_records().clone(),
+        outputs: shown.outputs,
+        records: shown.records,
         turn_totals: session.turn_totals().clone(),
         decisions,
         notices,
@@ -969,6 +1017,7 @@ pub(crate) fn restored_mode(stored: Option<StoredMode>, plan: Option<&PlanTarget
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::fs::File;
     use std::thread;
 
@@ -1042,6 +1091,13 @@ mod tests {
     const TURN_OUTPUT_TOKENS: u64 = 30;
     const EACH_TURN_ENDS_WITH_ITS_TOTALS: &str =
         "the last update of each turn carries that turn's totals, and no other update any";
+    const TODO_CALL: &str = "todo-call";
+    const BATCH_CALL: &str = "batch-call";
+    const BATCHED_CALL: &str = "batch-call:0";
+    const STRAY_CALL: &str = "stray-call";
+    const READ_ONCE: &str = "a stored session must be read once for its replay and its agent";
+    const REPLAYED_AS_BEFORE: &str =
+        "a start that reads once must replay what a separate read replayed";
 
     fn ended(outcome: ToolOutcome) -> ToolCallRecord {
         ToolCallRecord {
@@ -1219,6 +1275,128 @@ mod tests {
         ]));
         session.insert_tool_output(RECORDED_CALL.into(), output);
         session
+    }
+
+    fn called(call_id: &str, tool: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![MsgBlock::ToolUse {
+                    id: call_id.into(),
+                    name: tool.into(),
+                    input: json!({}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![MsgBlock::ToolResult {
+                    tool_use_id: call_id.into(),
+                    content: RECORDED_OUTPUT.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]
+    }
+
+    /// A session whose rewind left a todo list on the branch it abandoned, and whose active
+    /// branch made a batched change and a recorded call, beside an output nothing names.
+    fn branched_session() -> StoredSession {
+        let root = history_items(&[Message::user(RESTORED_PROMPT.into())]);
+        let mut items = root.clone();
+        let branches = [
+            (FOLLOW_UP, vec![(TODO_CALL, TODOWRITE_TOOL_NAME)]),
+            (
+                REPLY,
+                vec![
+                    (BATCH_CALL, BATCH_TOOL_NAME),
+                    (RECORDED_CALL, RECORDED_TOOL),
+                ],
+            ),
+        ];
+        for (ask, calls) in branches {
+            let mut parent = root.last().map(|item| item.id);
+            let made = calls
+                .iter()
+                .flat_map(|(call_id, tool)| called(call_id, tool));
+            for message in [Message::user(ask.into())].into_iter().chain(made) {
+                let expanded = expand_message(&message, parent);
+                parent = expanded.last().map(|item| item.id);
+                items.extend(expanded);
+            }
+        }
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        session.meta.history_head = items.last().map(|item| item.id);
+        session.replace_messages(items);
+        let todos = vec![TodoItem {
+            content: RESTORED_PROMPT.into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::default(),
+        }];
+        let outputs = [
+            (TODO_CALL, ToolOutput::TodoList(todos)),
+            (BATCH_CALL, batched(Some(true))),
+            (BATCHED_CALL, patched(Some(true))),
+            (RECORDED_CALL, ToolOutput::Plain(RECORDED_OUTPUT.into())),
+            (STRAY_CALL, ToolOutput::Plain(RECORDED_OUTPUT.into())),
+        ];
+        for (call_id, output) in outputs {
+            session.insert_tool_output(call_id.into(), output);
+            session.amend_tool_record(call_id, |record| *record = ended(ToolOutcome::Ok));
+        }
+        session
+    }
+
+    /// What a client is replayed of `restored`, and what its agent starts from.
+    fn replayed(restored: &Restored, storage: &StateDir) -> Value {
+        let history = History::restored(restored.history.clone()).unwrap();
+        let updates = replay(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(PROJECT),
+            storage,
+            &restored.kept(),
+            Media::Inline,
+        );
+        let outputs: BTreeMap<_, _> = restored
+            .outputs
+            .iter()
+            .map(|(call_id, output)| (call_id, output.as_ref()))
+            .collect();
+        json!({
+            "updates": updates,
+            "outputs": outputs,
+            "records": restored.records.iter().collect::<BTreeMap<_, _>>(),
+            "todos": restored.todos,
+            "history": restored.history,
+            "archived": restored.archived,
+            "write_version": restored.write_version,
+        })
+    }
+
+    #[test]
+    fn a_start_that_reads_once_replays_what_a_separate_read_replayed() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session = branched_session();
+        session.save(&storage).unwrap();
+
+        let (separate, _) = opened(&storage, session.id).unwrap();
+        let once = open_for_start(&storage, session.id, false).unwrap();
+
+        assert!(once.handed.is_some(), "{READ_ONCE}");
+        assert_eq!(
+            replayed(&once.restored, &storage),
+            replayed(&separate, &storage),
+            "{REPLAYED_AS_BEFORE}"
+        );
+        for call_id in [TODO_CALL, BATCHED_CALL] {
+            assert!(separate.outputs.contains_key(call_id));
+        }
+        assert!(!separate.outputs.contains_key(STRAY_CALL));
     }
 
     /// A loaded session starts from the todo list its transcript last

@@ -660,6 +660,15 @@ impl SessionWriter {
             .insert(cursor.session_id(), cursor);
     }
 
+    #[cfg(test)]
+    pub(crate) fn seeded_write_version(&self, id: SessionId) -> Option<i64> {
+        self.seeded_cursors
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(SessionCursor::write_version)
+    }
+
     pub fn save_sync(&self, session: Arc<StoredSession>) -> Result<(), SessionError> {
         self.save_acked(session)
             .recv()

@@ -4,7 +4,7 @@ use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
     ProjectedRows, Session, SessionActivity, SessionCursor, SessionDatabase, SessionError,
-    SessionOpenEvent, SessionOpenRetry,
+    SessionOpenEvent, SessionOpenRetry, ShownOutputs,
 };
 
 use crate::ToolOutput;
@@ -17,6 +17,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
+
+/// A session a selective load read, its cursor, and the edges of the streams it left unread.
+pub(crate) type Selective = (StoredSession, SessionCursor, UnreadEdges);
+
+/// A [`Selective`] read and what a reader shows of its calls.
+pub(crate) type SelectiveShown = (Selective, ShownOutputs<ToolOutput>);
 
 /// Keeps what `event` says of how a call went beside the output the call
 /// stores, so a reload draws its row as the live session did. A call written
@@ -339,13 +345,23 @@ pub(crate) fn open_stored_session_selective_with_cursor(
     id: SessionId,
     storage: &StateDir,
     wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
-) -> Result<(StoredSession, SessionCursor, UnreadEdges), SessionError> {
-    let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
-    let database = SessionDatabase::open_for_session(storage, &retry)?;
-    let loaded =
-        database.load_projecting_for_session::<_, _, _, EdgeItem, _>(id, &retry, wanted)?;
-    database.mark_opened_for_session(id, &retry)?;
-    Ok(loaded)
+) -> Result<Selective, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_projecting_for_session::<_, _, _, EdgeItem, _>(id, retry, wanted)
+    })
+}
+
+/// [`open_stored_session_selective_with_cursor`] that also answers, from the same read, the
+/// outputs and records [`open_stored_session_shown`] reads of the calls `shown` names.
+pub(crate) fn open_stored_session_selective_shown(
+    id: SessionId,
+    storage: &StateDir,
+    wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
+    shown: impl Fn(&StoredSession) -> Vec<String>,
+) -> Result<SelectiveShown, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_projecting_shown_for_session::<_, _, _, EdgeItem, _>(id, retry, wanted, shown)
+    })
 }
 
 /// The user opening the session to read it, as [`open_stored_session`]
@@ -356,11 +372,22 @@ pub fn open_stored_session_shown(
     storage: &StateDir,
     shown: impl Fn(&StoredSession) -> Vec<String>,
 ) -> Result<StoredSession, SessionError> {
+    opened_by_user(id, storage, |database, retry| {
+        database.load_shown_for_session(id, retry, shown)
+    })
+}
+
+/// What `load` reads of session `id`, recorded as the user opening it.
+fn opened_by_user<T>(
+    id: SessionId,
+    storage: &StateDir,
+    load: impl FnOnce(&SessionDatabase, &SessionOpenRetry<'_>) -> Result<T, SessionError>,
+) -> Result<T, SessionError> {
     let retry = SessionOpenRetry::new(id, &|_| {}, &|| false);
     let database = SessionDatabase::open_for_session(storage, &retry)?;
-    let session = database.load_shown_for_session(id, &retry, shown)?;
+    let loaded = load(&database, &retry)?;
     database.mark_opened_for_session(id, &retry)?;
-    Ok(session)
+    Ok(loaded)
 }
 
 /// A load that is the user opening the session: resume, `--continue`, the

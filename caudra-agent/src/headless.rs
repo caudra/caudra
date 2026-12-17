@@ -25,7 +25,7 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
     HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, UserOrigin,
-    active_history_items, resolve_history_head, transcript_history_refs,
+    active_history_items, active_history_refs, resolve_history_head, transcript_history_refs,
 };
 #[cfg(debug_assertions)]
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
@@ -38,9 +38,10 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
-    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, ProjectedRows, SessionDatabase,
-    SessionError, SessionLease, SessionMeta, SessionRows, StoredMode, StoredOpenRun,
-    StoredSeenVersions, StoredSubagent, StoredSubagentOutcome, normalize_title,
+    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, ProjectedRows, SessionCursor,
+    SessionDatabase, SessionError, SessionLease, SessionMeta, SessionRows, ShownOutputs,
+    StoredMode, StoredOpenRun, StoredSeenVersions, StoredSubagent, StoredSubagentOutcome,
+    normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -123,7 +124,9 @@ use crate::session_fork::{
     fork_stored_session, fork_stored_session_through, last_prompt, stored_anchor_target,
     stored_prompt,
 };
-use crate::stored_session::open_stored_session_selective_with_cursor;
+use crate::stored_session::{
+    Selective, open_stored_session_selective_shown, open_stored_session_selective_with_cursor,
+};
 use crate::subagent_history::{
     DeferredTask, SubagentHistoryRecord, TaskHistoryError, TaskHistorySource,
 };
@@ -140,7 +143,7 @@ use crate::{
     DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle, McpSession, OpenTurn,
     PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox, SettingsChange, SharedHistory,
     StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
-    ToolDoneEvent, ToolOutputLines, commits, mentions, record_tool_call, template,
+    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, record_tool_call, template,
 };
 #[cfg(debug_assertions)]
 use crate::{AgentError, ExtractedCommand, InterruptSource};
@@ -392,7 +395,7 @@ impl SessionStore {
         let Ok(transcript) = transcript_history_refs(messages, head) else {
             return Vec::new();
         };
-        let active = active_history_items(messages, head).map_or(0, |items| items.len());
+        let active = active_history_refs(messages, head).map_or(0, |items| items.len());
         let archived = transcript.len().saturating_sub(active);
         transcript.into_iter().take(archived).cloned().collect()
     }
@@ -434,13 +437,14 @@ impl SessionStore {
         lease: Arc<SessionLease>,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         lease.validate(&dir, session_id)?;
-        let started = Instant::now();
-        match open_stored_session_selective_with_cursor(session_id, &dir, start_rows) {
-            Ok((session, cursor, unread)) => {
-                let load_ms = started.elapsed().as_millis() as u64;
-                let store = Self::restored(dir, session, false, lease, load_ms, &unread);
-                store.writer.adopt_cursor(cursor);
-                Ok(store)
+        let opened = OpenedSession::timed(&dir, || {
+            open_stored_session_selective_with_cursor(session_id, &dir, start_rows)
+                .map(|read| (read, ()))
+        });
+        match opened {
+            Ok((opened, ())) => {
+                let database = open_database(&dir);
+                Ok(Self::adopted(opened, lease, database))
             }
             Err(caudra_storage::sessions::SessionError::Storage(
                 caudra_storage::StorageError::NotFound(_),
@@ -455,13 +459,73 @@ impl SessionStore {
         }
     }
 
+    fn adopted(
+        opened: OpenedSession,
+        lease: Arc<SessionLease>,
+        database: Option<SessionDatabase>,
+    ) -> Self {
+        let OpenedSession {
+            storage,
+            session,
+            cursor,
+            unread,
+            load_ms,
+        } = opened;
+        let store = Self::restored(storage, session, false, lease, database, load_ms, &unread);
+        store.writer.adopt_cursor(cursor);
+        store
+    }
+
+    /// The store of `opened` where neither its write version nor its permission generation
+    /// moved since it was read, else read again, as it is where they cannot be read.
+    fn reread_if_changed(
+        opened: OpenedSession,
+        cwd: &str,
+        model_spec: &str,
+        lease: Arc<SessionLease>,
+    ) -> Result<Self, SessionError> {
+        let session_id = opened.session.id;
+        lease.validate(&opened.storage, session_id)?;
+        let read = opened
+            .session
+            .persisted_write_version()
+            .map(|version| (version, opened.session.meta.permission_generation));
+        let database = open_database(&opened.storage);
+        match database
+            .as_ref()
+            .map(|database| database.record_versions(session_id))
+        {
+            Some(Ok(stored)) if stored == read => {
+                info!(%session_id, load_ms = opened.load_ms, "session store took the front end's read");
+                return Ok(Self::adopted(opened, lease, database));
+            }
+            Some(Ok(stored)) => {
+                warn!(%session_id, ?read, ?stored, "session written since its front end read it; reading it again");
+            }
+            Some(Err(error)) => {
+                warn!(%session_id, %error, "session versions unreadable; reading the session again");
+            }
+            None => {}
+        }
+        Self::open_in_with_lease(opened.storage, session_id, cwd, model_spec, lease)
+    }
+
     fn from_session(
         dir: StateDir,
         session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
     ) -> Self {
-        Self::restored(dir, session, created, lease, 0, &UnreadEdges::new())
+        let database = open_database(&dir);
+        Self::restored(
+            dir,
+            session,
+            created,
+            lease,
+            database,
+            0,
+            &UnreadEdges::new(),
+        )
     }
 
     /// `load_ms` is how long reading `session` from the record took, and `unread` holds the
@@ -472,14 +536,12 @@ impl SessionStore {
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
+        database: Option<SessionDatabase>,
         load_ms: u64,
         unread: &UnreadEdges,
     ) -> Self {
         let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
-        let database = SessionDatabase::open(&dir)
-            .map_err(|error| warn!(%error, "session database unavailable"))
-            .ok();
         let head = resolve_history_head(
             session.messages(),
             session.meta.history_head,
@@ -2291,9 +2353,7 @@ pub struct InteractiveParams {
     pub session_lease: Arc<SessionLease>,
     pub expected_write_version: Option<i64>,
     pub initial_history: Vec<HistoryItem>,
-    /// The session as the front end holds it, prepared for its runtime, which the session
-    /// starts from in place of what storage holds. Its workspace comes resumed, so the session
-    /// runs in the one these params name as it stands, and its file reverts come reconciled.
+    /// What the session starts from in place of reading storage.
     pub prepared_session: Option<HandedSession>,
     pub seed_permission_mode: Option<PermissionMode>,
     pub structured_permission_rules: Vec<PermissionRuleRecord>,
@@ -2321,11 +2381,70 @@ pub struct InteractiveParams {
     pub tab: TabRuntime,
 }
 
-/// A session its front end hands over, and the state directory the front end keeps it in,
-/// where the session runs its storage from in place of the process's.
-pub struct HandedSession {
-    pub session: Box<StoredSession>,
-    pub storage: StateDir,
+/// A session its front end hands over.
+pub enum HandedSession {
+    /// The session as the front end holds it, prepared for its runtime, and the state
+    /// directory the front end keeps it in, where the session runs its storage from in place
+    /// of the process's. Its workspace comes resumed, so the session runs in the one the params
+    /// name as it stands, and its file reverts come reconciled.
+    Prepared {
+        session: Box<StoredSession>,
+        storage: StateDir,
+    },
+    /// The session as the front end read it from storage for this start, under the lease the
+    /// params hold. The start reads it again only where the record was written since.
+    Read(Box<OpenedSession>),
+}
+
+/// A session read from storage as a start reads it.
+pub struct OpenedSession {
+    storage: StateDir,
+    session: StoredSession,
+    cursor: SessionCursor,
+    unread: UnreadEdges,
+    load_ms: u64,
+}
+
+impl OpenedSession {
+    /// Reads session `session_id` from `storage` as a start does, recording the user opening
+    /// it, with the outputs and records of the calls `shown` names as
+    /// [`crate::open_stored_session_shown`] reads them.
+    pub fn read(
+        session_id: SessionId,
+        storage: &StateDir,
+        shown: impl Fn(&StoredSession) -> Vec<String>,
+    ) -> Result<(Self, ShownOutputs<ToolOutput>), SessionError> {
+        Self::timed(storage, || {
+            open_stored_session_selective_shown(session_id, storage, start_rows, shown)
+        })
+    }
+
+    /// The session `read` reads from `storage`, timed, and what else it answers.
+    fn timed<T>(
+        storage: &StateDir,
+        read: impl FnOnce() -> Result<(Selective, T), SessionError>,
+    ) -> Result<(Self, T), SessionError> {
+        let started = Instant::now();
+        let ((session, cursor, unread), answered) = read()?;
+        let opened = Self {
+            storage: storage.clone(),
+            session,
+            cursor,
+            unread,
+            load_ms: started.elapsed().as_millis() as u64,
+        };
+        Ok((opened, answered))
+    }
+
+    pub fn session(&self) -> &StoredSession {
+        &self.session
+    }
+}
+
+fn open_database(storage: &StateDir) -> Option<SessionDatabase> {
+    SessionDatabase::open(storage)
+        .map_err(|error| warn!(%error, "session database unavailable"))
+        .ok()
 }
 
 /// Why the front end refuses what a person submits now, `None` while it refuses nothing.
@@ -5119,16 +5238,18 @@ pub async fn prepare_interactive(
     };
     let working_dir = params.initial_wd.to_string_lossy().into_owned();
     let session_id = params.session_id.id();
-    let mut store = if let Some(handed) = params.prepared_session.take() {
-        prepared_store(&params, handed)?
-    } else {
-        SessionStore::open(
-            session_id,
-            &working_dir,
-            &model.spec(),
-            Arc::clone(&params.session_lease),
-        )
-        .map_err(|error| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}")))?
+    let (spec, lease) = (model.spec(), Arc::clone(&params.session_lease));
+    let unavailable =
+        |error: SessionError| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}"));
+    let mut store = match params.prepared_session.take() {
+        Some(HandedSession::Prepared { session, storage }) => {
+            prepared_store(session, storage, lease)?
+        }
+        Some(HandedSession::Read(opened)) => {
+            SessionStore::reread_if_changed(*opened, &working_dir, &spec, lease)
+                .map_err(unavailable)?
+        }
+        None => SessionStore::open(session_id, &working_dir, &spec, lease).map_err(unavailable)?,
     };
     store.drops_empty = params.tab.drops_empty;
     store
@@ -5166,22 +5287,19 @@ pub async fn prepare_interactive(
     })
 }
 
-/// The store of the session its front end prepared, under the lease the params hold. Storage
+/// The store of the session its front end prepared, under `lease`. Storage
 /// is not read, and the workspace is not resumed again.
 fn prepared_store(
-    params: &InteractiveParams,
-    HandedSession { session, storage }: HandedSession,
+    session: Box<StoredSession>,
+    storage: StateDir,
+    lease: Arc<SessionLease>,
 ) -> Result<SessionStore, InteractiveStartError> {
-    params
-        .session_lease
+    lease
         .validate(&storage, session.id)
         .map_err(|error| InteractiveStartError(error.to_string()))?;
     let created = session.persisted_write_version().is_none();
     Ok(SessionStore::from_session(
-        storage,
-        *session,
-        created,
-        Arc::clone(&params.session_lease),
+        storage, *session, created, lease,
     ))
 }
 
@@ -8258,13 +8376,19 @@ mod tests {
     }
 
     mod selective_open {
-        use std::collections::HashSet;
+        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::sync::Arc;
 
         use caudra_providers::{ContentBlock, HistoryItemKind, Message, Role};
         use caudra_storage::StateDir;
         use caudra_storage::id::ItemId;
+        use caudra_storage::permission_state::PermissionRuleRecord;
+        use caudra_storage::permission_state::mutation::{
+            PermissionMutation, PermissionOwner, prepare_mutation,
+        };
         use caudra_storage::sessions::{
-            PermissionMode, StoredSeenVersions, StoredSubagentTaskSpec,
+            PermissionMode, SessionDatabase, SessionLease, StoredSeenVersions,
+            StoredSubagentTaskSpec,
         };
         use serde_json::json;
         use tempfile::TempDir;
@@ -8274,7 +8398,8 @@ mod tests {
         use crate::headless::test_support::{
             CWD, MODEL_SPEC, load, permission_manager, session_id, store_in,
         };
-        use crate::headless::{ForkRequest, Saving, SessionStore, fork_session};
+        use crate::headless::tests::conversation_permission;
+        use crate::headless::{ForkRequest, OpenedSession, Saving, SessionStore, fork_session};
         use crate::permissions::PermissionManager;
         use crate::session::anchor::HistoryAnchor;
         use crate::tools::TASK_TOOL_NAME;
@@ -8303,6 +8428,13 @@ mod tests {
         const ARCHIVED_DRAWING_CALL: &str = "archived-drawing-call";
         const TASK_CALL: &str = "task-call";
         const COMPACTION_SUMMARY: &str = "what the compaction kept";
+        const RENAMED: &str = "renamed after the read";
+        const REREAD: &str = "a start reads the session again only where it was written since";
+        const SHOWN_UNREAD: &str = "what a reader shows comes read even where the start defers it";
+        const FRONT_END_TITLE: &str = "the title only the front end's read holds";
+        const START_CHECKED: &str =
+            "a start must still refuse a session renamed since its front end read it";
+        const CURSOR_ADOPTED: &str = "a start must hand its writer the cursor of the read it keeps";
 
         fn output(text: &str) -> ToolOutput {
             ToolOutput::Plain(TextOutput {
@@ -8660,6 +8792,13 @@ mod tests {
         /// A record whose conversation launched task `TASK_CALL`, whose own history alone
         /// launched `NESTED_TASK`.
         fn task_record(tmp: &TempDir) {
+            task_session()
+                .save(&StateDir::from_path(tmp.path().to_path_buf()))
+                .unwrap();
+        }
+
+        /// The session [`task_record`] stores.
+        fn task_session() -> StoredSession {
             let mut session = StoredSession::new(MODEL_SPEC, CWD);
             session.id = session_id();
             let launched = |ask: &str, call_id: &str| -> Vec<Message> {
@@ -8683,8 +8822,6 @@ mod tests {
                 Some(StoredSubagentTaskSpec::default()),
             );
             session
-                .save(&StateDir::from_path(tmp.path().to_path_buf()))
-                .unwrap();
         }
 
         fn saving(permissions: &PermissionManager) -> Saving<'_> {
@@ -8790,6 +8927,147 @@ mod tests {
             for task_id in [TASK_CALL, NESTED_TASK] {
                 assert!(store.session.is_deferred_stream(task_id), "{TASKS_UNREAD}");
             }
+        }
+
+        enum WrittenSince {
+            Nothing,
+            Renamed,
+            PermissionsChanged,
+        }
+
+        /// [`task_session`] beside an output its conversation does not reach, with records of
+        /// a call it reaches and of one it does not.
+        fn shown_session() -> StoredSession {
+            let mut session = task_session();
+            session.insert_tool_output(STRAY_CALL.into(), output(CALL_OUTPUT));
+            for call_id in [TASK_CALL, STRAY_CALL] {
+                session.amend_tool_record(call_id, |record| {
+                    record.annotation = Some(CALL_OUTPUT.into());
+                });
+            }
+            session
+        }
+
+        /// Writes `written` to the record, where a permission change adds `rule`.
+        fn write_since(
+            dir: &StateDir,
+            lease: &SessionLease,
+            written: &WrittenSince,
+            rule: &PermissionRuleRecord,
+        ) {
+            let database = SessionDatabase::open(dir).unwrap();
+            match written {
+                WrittenSince::Nothing => {}
+                WrittenSince::Renamed => database.rename(lease, RENAMED).unwrap(),
+                WrittenSince::PermissionsChanged => {
+                    let owner = PermissionOwner::Conversation(session_id());
+                    let snapshot = database.permission_snapshot(owner.clone()).unwrap();
+                    let create = PermissionMutation::Create {
+                        destination: owner,
+                        records: Box::new([rule.clone()]),
+                    };
+                    let prepared = prepare_mutation(vec![snapshot], create).unwrap();
+                    database.commit_permission_mutation(&prepared).unwrap();
+                }
+            }
+        }
+
+        /// What a store holds of its session, as a fresh open compares it.
+        fn store_state(store: &SessionStore) -> serde_json::Value {
+            let session = &store.session;
+            let tasks = store.subagent_history.snapshot();
+            json!({
+                "title": session.title,
+                "write_version": session.persisted_write_version(),
+                "permission_generation": session.meta.permission_generation,
+                "permissions": session.meta.structured_permission_rules,
+                "messages": session.messages().len(),
+                "outputs": session.tool_outputs().keys().collect::<BTreeSet<_>>(),
+                "unread_outputs": session.deferred_tool_output_count(),
+                "records": session.tool_records().keys().collect::<BTreeSet<_>>(),
+                "unread_streams": session.deferred_streams().collect::<BTreeSet<_>>(),
+                "unread_tasks": tasks.deferred().iter().collect::<BTreeMap<_, _>>(),
+                "seeded_cursor": store.writer.seeded_write_version(session.id),
+                "read_tasks": tasks.records().keys().collect::<BTreeSet<_>>(),
+            })
+        }
+
+        /// What a full load of the record holds, as the other record compares it.
+        fn saved_state(tmp: &TempDir) -> serde_json::Value {
+            let session = load(tmp);
+            let streams: BTreeMap<_, _> = session
+                .subagent_messages()
+                .iter()
+                .map(|(task_id, items)| (task_id.clone(), items.len()))
+                .collect();
+            json!({
+                "write_version": session.persisted_write_version(),
+                "messages": session.messages().len(),
+                "outputs": session.tool_outputs().keys().collect::<BTreeSet<_>>(),
+                "records": session.tool_records(),
+                "streams": streams,
+            })
+        }
+
+        #[test_case(WrittenSince::Nothing ; "unchanged since the read")]
+        #[test_case(WrittenSince::Renamed ; "renamed since the read")]
+        #[test_case(WrittenSince::PermissionsChanged ; "permissions changed since the read")]
+        fn a_store_started_from_its_front_ends_read_matches_a_fresh_open(written: WrittenSince) {
+            let (handed_tmp, fresh_tmp) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let dir = |tmp: &TempDir| StateDir::from_path(tmp.path().to_path_buf());
+            let mut session = shown_session();
+            session.save(&dir(&handed_tmp)).unwrap();
+            let read_version = session.persisted_write_version();
+            session.set_persisted_write_version(None);
+            session.save(&dir(&fresh_tmp)).unwrap();
+            let lease =
+                |tmp: &TempDir| Arc::new(SessionLease::acquire(&dir(tmp), session_id()).unwrap());
+            let (handed_lease, fresh_lease) = (lease(&handed_tmp), lease(&fresh_tmp));
+            let shown = |_: &StoredSession| vec![STRAY_CALL.to_owned()];
+            let (mut opened, shown) =
+                OpenedSession::read(session_id(), &dir(&handed_tmp), shown).unwrap();
+            opened.session.title = FRONT_END_TITLE.into();
+            let rule = conversation_permission();
+            write_since(&dir(&handed_tmp), &handed_lease, &written, &rule);
+            write_since(&dir(&fresh_tmp), &fresh_lease, &written, &rule);
+
+            let mut handed =
+                SessionStore::reread_if_changed(opened, CWD, MODEL_SPEC, handed_lease).unwrap();
+            let mut fresh = SessionStore::open_in_with_lease(
+                dir(&fresh_tmp),
+                session_id(),
+                CWD,
+                MODEL_SPEC,
+                fresh_lease,
+            )
+            .unwrap();
+
+            let reread = !matches!(written, WrittenSince::Nothing);
+            assert_eq!(handed.session.title != FRONT_END_TITLE, reread, "{REREAD}");
+            assert_eq!(
+                handed.verify_start_version(read_version).is_ok(),
+                !matches!(written, WrittenSince::Renamed),
+                "{START_CHECKED}"
+            );
+            assert_eq!(
+                handed.writer.seeded_write_version(session_id()),
+                handed.session.persisted_write_version(),
+                "{CURSOR_ADOPTED}"
+            );
+            handed.session.title.clone_from(&fresh.session.title);
+            assert_eq!(store_state(&handed), store_state(&fresh));
+            assert!(shown.outputs.contains_key(STRAY_CALL), "{SHOWN_UNREAD}");
+            assert!(shown.records.contains_key(STRAY_CALL), "{SHOWN_UNREAD}");
+            assert!(!shown.records.contains_key(TASK_CALL));
+
+            for store in [&mut handed, &mut fresh] {
+                store.load_task_history(NESTED_TASK).unwrap();
+                unrelated_turn(store);
+                store.save().unwrap();
+            }
+
+            assert_eq!(store_state(&handed), store_state(&fresh));
+            assert_eq!(saved_state(&handed_tmp), saved_state(&fresh_tmp));
         }
 
         /// A record whose conversation's task call selected version `VERSION_CALL` of

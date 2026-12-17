@@ -67,7 +67,7 @@ pub use database::{
     HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
     SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
     SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
-    SessionStorageStats, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
+    SessionStorageStats, ShownOutputs, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
     eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
     take_sync_time,
