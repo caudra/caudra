@@ -5,6 +5,7 @@ import { chatOpenFor, useApp } from "@/store"
 import { ActivitySheet } from "~/chat/activity-sheet"
 import { BackgroundSheet } from "~/chat/background-sheet"
 import { ChildSheet } from "~/chat/child-sheet"
+import { ReviewSheet } from "~/chat/review-sheet"
 import { RowSheet } from "~/chat/row-sheet"
 import { SessionNotificationsSheet } from "~/push/session-notifications"
 import { SessionControlsSheet } from "~/chat/session-controls"
@@ -46,6 +47,8 @@ export function ChatSheets({
       return <ShellSheet key={`${sheet.shell.lane ?? ""}:${sheet.shell.callId}`} sessionId={sessionId} shell={sheet.shell} ready={ready} onClose={close} />
     case "prompt":
       return <TranscriptContext value={transcript}><RowSheet target={{ kind: "item", key: sheet.key }} label={ROW_LABELS.prompt} onClose={close} /></TranscriptContext>
+    case "review":
+      return sheet.sessionId === sessionId ? <ReviewSheet sessionId={sessionId} sources={sheet.sources} onClose={close} /> : null
     default:
       return null
   }

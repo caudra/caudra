@@ -7,6 +7,7 @@ import { PDF_FEATURE } from "@/acp/composer"
 import { composerCommands, openSidePrompt, sidePrompt } from "@/btw/commands"
 import { BTW_STILL_ANSWERING, btwRunning, EMPTY_THREAD } from "@/btw/reducer"
 import { ASK } from "@/btw/words"
+import { noteCount, REVIEW_PASSAGES } from "@/chat/review"
 import type { ChatSession } from "@/chat/types"
 import { draftRefusal, EMPTY_DRAFT, hasPrompt, type Attachment, type Draft } from "@/composer/draft"
 import { inspectLabel, tokensLabel } from "@/composer/inspect"
@@ -22,6 +23,7 @@ import { errorMessage } from "@/lib/error-message"
 import type { ListedSession } from "@/sessions/api"
 import { controlsOf, sendRefusal, sendsLater, sessionFeatures, StoreContext, useApp } from "@/store"
 import { InterruptedBanner } from "~/chat/interrupted-banner"
+import { OpenSheet } from "~/chat/sheets"
 import { AttachmentSheet, attachmentIcon } from "~/composer/attachment-sheet"
 import { ClosedNote, HeldNote } from "~/composer/held-note"
 import { HeldPrompts } from "~/composer/held-prompts"
@@ -45,6 +47,16 @@ const NO_SESSIONS: ListedSession[] = []
 const ATTACH = "Attach"
 const CHIP_BODY = "min-h-11 shrink flex-row items-center gap-2 rounded-l-md pl-3"
 const SOURCE_ICONS: Record<PickSource, LucideIcon> = { Camera: icons.camera, Photos: icons.photos, File: icons.file }
+
+function PendingReview({ sessionId }: { sessionId: string }) {
+  const open = useContext(OpenSheet)
+  const count = useApp((state) => state.reviewNotes[sessionId]?.length ?? 0)
+  if (!count) return null
+  const label = noteCount(count, true)
+  return <View className="flex-row">
+    <IconButton testID="pending-review" icon={icons.note} label={`${REVIEW_PASSAGES}, ${label}`} chipLabel={label} onPress={() => open({ kind: "review", sessionId })} />
+  </View>
+}
 
 const ChipLabel = memo(function ChipLabel({ sessionId, attachment }: { sessionId: string; attachment: Attachment }) {
   const tokens = useAttachmentTokens(sessionId, attachment)
@@ -198,6 +210,7 @@ export function Composer({ session, ready, ref }: { session: ChatSession; ready:
       {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
       <HeldPrompts sessionId={session.id} />
       <PromptQueue sessionId={session.id} busy={saving || reading} />
+      <PendingReview sessionId={session.id} />
       {queueEdit && <Text accessibilityLiveRegion="polite" className="text-xs text-muted-foreground">{editGone ? EDIT_GONE : EDITING_QUEUED}</Text>}
       {trigger && !saving && (
         <SuggestionList items={suggestions()} choose={choose} empty={filesError ?? (trigger.kind === "command" ? "No matching commands." : "No matching files or sessions.")} />

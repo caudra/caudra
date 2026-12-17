@@ -182,6 +182,10 @@ A line above the message box counts the waiting prompts, such as `2 queued`. Tap
 
 Touch and hold a chat row to open its action sheet. A short swipe left reveals `More`, which opens the same sheet. With a screen reader on, `More` appears below the row.
 
+Choose `Review passages` in the main chat to comment on a prompt, reply, reasoning, tool input or loaded output. Tap a line. To include more lines, choose `Extend selection` and tap the other end. Tap `Add note`, write your comment and tap `Save`.
+
+You can collect notes from several rows. Tap the pending note count above the message box to edit them. `Send to composer` adds the quotes and comments to your draft without sending it.
+
 | Row | Actions |
 | --- | --- |
 | A reply | `Copy`, `Copy as Markdown`, and `Cite in composer`, which quotes the reply in your draft |

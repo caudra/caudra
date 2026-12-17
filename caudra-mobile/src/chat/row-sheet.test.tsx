@@ -287,10 +287,31 @@ test("a task list opens the conversation of each agent task, and never a shell t
 })
 
 test.each([
+  [FIRST, "your message"],
+  [REPLY, "assistant reply"],
+  [{ type: "message", role: "thought", key: "thought", text: "Thinking it over." } as const, "thinking"],
+] as const)("opens review for a main chat message: %p", async (item, label) => {
+  const { open, onClose } = await renderSheet(storeWith([item]), item.key)
+  await fireEvent.press(screen.getByTestId("row-review"))
+  expect(onClose).toHaveBeenCalled()
+  expect(open).toHaveBeenCalledWith({ kind: "review", sessionId: SESSION, sources: [{ key: `${SESSION}:${item.key}`, label, text: item.text }] })
+})
+
+test("review separates the command from the loaded shell result", async () => {
+  const { open } = await renderSheet(storeWith([SHELL]), SHELL.key)
+  await fireEvent.press(screen.getByTestId("row-review"))
+  expect(open).toHaveBeenCalledWith({ kind: "review", sessionId: SESSION, sources: [
+    { key: `${SESSION}:${SHELL.key}:input`, label: "tool call", text: COMMAND },
+    { key: `${SESSION}:${SHELL.key}:output`, label: "tool result", text: PRINTED, limited: true },
+  ] })
+})
+
+test.each([
   ["a subagent's conversation", IN_CHILD],
   ["a side answer", null],
 ])("in %s, a row offers its copies but no fork, revert, edit or retry", async (_, scope) => {
   await renderSheet(storeWith([REPLY]), LAST.key, { scope })
+  expect(screen.queryByTestId("row-review")).toBeNull()
   expect(shownActions()).toEqual([])
   expect(screen.queryByRole("button", { name: CITE_LABEL })).toBeNull()
   expect(screen.getByRole("button", { name: COPY_LABELS.copy })).toBeOnTheScreen()
@@ -424,6 +445,7 @@ test("a call inside a batch offers the copies of its own input and output", asyn
   await renderRow(storeWith([batch]), row("tool", batch.key))
   const nested = screen.getByTestId("nested-call")
   await fireEvent(within(nested).getAllByTestId("fold")[0], "longPress")
+  expect(screen.queryByTestId("row-review")).toBeNull()
   expect(screen.getByTestId("tool-sheet")).toBeOnTheScreen()
   expect(shownActions()).toEqual([])
   await fireEvent.press(screen.getByRole("button", { name: COPY_LABELS.copyOutput }))
