@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::{
     CatalogProvider, Provider, Snapshot, TRUSTED_KEYS, audit, import_models_dev, parse_bounded,
-    repo::{self, DecisionFile, ImageFile},
+    repo::{self, DecisionFile, EmbeddingFile, ImageFile},
     routing, sign, to_pretty_bytes, validate, validate_successor,
 };
 
@@ -25,6 +25,7 @@ const PROVIDER_SCHEMA: &str = "provider.v1.json";
 const MODELS_SCHEMA: &str = "models.v1.json";
 const DECISIONS_SCHEMA: &str = "decision-models.v1.json";
 const IMAGES_SCHEMA: &str = "image-models.v1.json";
+const EMBEDDINGS_SCHEMA: &str = "embedding-models.v1.json";
 const DEFAULT_LOOKBACK_DAYS: i64 = 90;
 const MAX_CLOCK_SKEW_MINUTES: i64 = 5;
 const FUTURE_MESSAGE: &str = "minutes ahead of this machine's clock";
@@ -147,7 +148,7 @@ fn execute(command: Command, clock: Timestamp) -> Result<()> {
             out,
         } => {
             let payload = repo::load(&data_dir)?;
-            let rules = audit::load_rules(&data_dir, &payload.providers)?;
+            let rules = audit::load_rules(&data_dir, &payload)?;
             let catalog = models_dev.map(|path| repo::read_json(&path)).transpose()?;
             let published = published.as_deref().map(read_published).transpose()?;
             let today = ZonedDateTime::now().date();
@@ -278,6 +279,7 @@ fn schemas() -> Result<Vec<(&'static str, Vec<u8>)>> {
         (MODELS_SCHEMA, pretty(&schema_for!(Snapshot))?),
         (DECISIONS_SCHEMA, pretty(&schema_for!(DecisionFile))?),
         (IMAGES_SCHEMA, pretty(&schema_for!(ImageFile))?),
+        (EMBEDDINGS_SCHEMA, pretty(&schema_for!(EmbeddingFile))?),
     ])
 }
 
@@ -307,7 +309,7 @@ fn not_in_future(path: &Path, at: Timestamp, clock: Timestamp) -> Result<()> {
 fn artifacts(dir: &Path, previous: Option<&Snapshot>, now: Timestamp) -> Result<(Snapshot, Files)> {
     let path = dir.join(repo::DIST);
     let payload = repo::load(dir)?;
-    audit::load_rules(dir, &payload.providers)?;
+    audit::load_rules(dir, &payload)?;
     let mut snapshot = Snapshot::stamp(payload, previous, now);
     snapshot.schema = Some("schema.json".to_owned());
     let bytes = to_pretty_bytes(&snapshot);
@@ -369,7 +371,7 @@ fn validate_path(path: &Path, published: Option<&Path>, clock: Timestamp) -> Res
         return Ok(());
     };
     let published = read_published(published)?;
-    let rules = audit::load_rules(path, &snapshot.payload.providers)?;
+    let rules = audit::load_rules(path, &snapshot.payload)?;
     let mut issues = validate_successor(&published.payload, &snapshot.payload)
         .err()
         .unwrap_or_default();
