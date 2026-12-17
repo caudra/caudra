@@ -53,12 +53,15 @@ use rusqlite::{
     Transaction, TransactionBehavior, named_params, params, params_from_iter,
 };
 use serde::Serialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 use zstd::stream::read::Decoder;
+
+pub use projections::{BackfillStep, ProjectionBackfill, StreamFacts};
+use projections::{add_facts, decode_stream_facts, query_stream_facts, write_stream_facts};
 
 /// The run tables schema 5 created and schema 60 drops.
 macro_rules! workflow_tables {
@@ -181,6 +184,14 @@ macro_rules! hooks_downgrade {
             crate::automation::tables!(current, current, current),
             crate::automation::firing_delivery_column!()
         )
+    };
+}
+
+/// Undoes schema 89, dropping the derived facts it added.
+#[cfg(test)]
+macro_rules! session_projections_downgrade {
+    () => {
+        "ALTER TABLE subagent_streams DROP COLUMN projection;\n"
     };
 }
 
@@ -331,11 +342,12 @@ macro_rules! speed_responses_downgrade {
     };
 }
 
-/// Undoes schemas 88 to 79, including the collection generation triggers.
+/// Undoes schemas 89 to 79, including the collection generation triggers.
 #[cfg(test)]
 macro_rules! collection_generations_downgrade {
     () => {
         concat!(
+            session_projections_downgrade!(),
             agent_holder_downgrade!(),
             endpoint_usage_downgrade!(),
             reasoning_estimated_downgrade!(),
@@ -744,6 +756,8 @@ mod node_ids;
 mod peer_names;
 #[path = "prefixed_ids.rs"]
 mod prefixed_ids;
+#[path = "projections.rs"]
+mod projections;
 #[path = "runtime_pool.rs"]
 mod runtime_pool;
 #[path = "source_code_rename.rs"]
@@ -847,7 +861,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = AGENT_HOLDER_VERSION;
+const SCHEMA_VERSION: i64 = 89;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -1914,6 +1928,11 @@ const MIGRATIONS: &[Migration] = &[
         to: AGENT_HOLDER_VERSION,
         sql: crate::agents::HOLDER_SESSION,
     },
+    Migration {
+        from: AGENT_HOLDER_VERSION,
+        to: SCHEMA_VERSION,
+        sql: projections::COLUMNS,
+    },
 ];
 
 /// Schema 87: a named endpoint's spend is filed under `<class>:<name>`, never
@@ -2447,6 +2466,7 @@ fn full_schema() -> String {
             crate::messages::CONTROL_SCHEMA,
             crate::efficiency::REASONING_ESTIMATED,
             crate::agents::HOLDER_SESSION,
+            projections::COLUMNS,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -2806,7 +2826,7 @@ struct SerializedSession {
     root: SerializedRoot,
     messages: Vec<PreparedHistory>,
     tool_outputs: Vec<(String, PreparedPayload)>,
-    subagent_messages: Vec<(String, Vec<PreparedPayload>)>,
+    subagent_messages: Vec<(String, PreparedStream)>,
     task_specs: HashMap<String, String>,
     logical_bytes: usize,
 }
@@ -5204,12 +5224,12 @@ impl SessionDatabase {
         })
     }
 
-    /// [`SessionDatabase::load_selective_for_session`] that can also decode
-    /// unread streams as `P`, a projection that may read only part of an item,
-    /// collected per stream into `E`. Each ask of `wanted` sees the streams
-    /// projected so far; the load answers them with the session they stay
-    /// unread in.
-    pub fn load_projecting_for_session<M, U, T, P, E>(
+    /// [`SessionDatabase::load_selective_for_session`] that can also project
+    /// unread streams into `E` from their [`StreamFacts`], read from beside
+    /// the stream where the record keeps them and decoded from its items
+    /// where not. Each ask of `wanted` sees the streams projected so far; the
+    /// load answers them with the session they stay unread in.
+    pub fn load_projecting_for_session<M, U, T, E>(
         &self,
         id: SessionId,
         retry: &SessionOpenRetry<'_>,
@@ -5219,8 +5239,7 @@ impl SessionDatabase {
         M: DeserializeOwned + Send,
         U: DeserializeOwned + Default + Send,
         T: DeserializeOwned + Send,
-        P: DeserializeOwned + Send,
-        E: FromIterator<P>,
+        E: From<StreamFacts>,
     {
         self.session_read_transaction(retry, |transaction| {
             projecting_on(transaction, id, eager_load_limit(), &wanted)
@@ -5230,7 +5249,7 @@ impl SessionDatabase {
     /// [`SessionDatabase::load_projecting_for_session`] that also answers, from the same
     /// snapshot, the outputs and records of the calls `shown` names as
     /// [`SessionDatabase::load_shown`] holds them, for a reader that shows the session it loads.
-    pub fn load_projecting_shown_for_session<M, U, T, P, E>(
+    pub fn load_projecting_shown_for_session<M, U, T, E>(
         &self,
         id: SessionId,
         retry: &SessionOpenRetry<'_>,
@@ -5241,13 +5260,12 @@ impl SessionDatabase {
         M: DeserializeOwned + Send,
         U: DeserializeOwned + Default + Send,
         T: DeserializeOwned + Send,
-        P: DeserializeOwned + Send,
-        E: FromIterator<P>,
+        E: From<StreamFacts>,
     {
         self.session_read_transaction(retry, |transaction| {
             let projected = projecting_on(transaction, id, eager_load_limit(), &wanted)?;
-            let calls = shown(&projected.0);
-            let outputs = shown_outputs_on(transaction, &projected.0, &calls)?;
+            let calls = shown(&projected.session);
+            let outputs = shown_outputs_on(transaction, &projected.session, &calls)?;
             Ok((projected, outputs))
         })
     }
@@ -5324,6 +5342,25 @@ impl SessionDatabase {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Fills in one bounded batch of the facts `backfill`'s session lacks
+    /// for rows written before the record kept them. The batch is read
+    /// outside the write lock, then written in one short transaction unless
+    /// the session was written since. It changes nothing a save or a reader
+    /// of the session's payloads sees.
+    pub fn backfill_projections(
+        &mut self,
+        backfill: &mut ProjectionBackfill,
+    ) -> Result<BackfillStep, SessionError> {
+        projections::backfill_step(&mut self.connection, backfill)
+    }
+
+    /// Clears the facts kept beside session `id`'s rows, as a record written
+    /// before they existed holds none.
+    #[cfg(any(test, debug_assertions))]
+    pub fn forget_projections(&self, id: SessionId) -> Result<(), SessionError> {
+        projections::forget(&self.connection, id)
     }
 
     fn session_read_transaction<T>(
@@ -6183,9 +6220,8 @@ impl SessionDatabase {
             } else {
                 cursor.saved_subagent_counts.get(id).copied().unwrap_or(0)
             };
-            let payloads = prepare_payloads(&values[saved..], SUBAGENT_HISTORY_KIND)?;
             subagent_starts.insert(id.as_str(), saved);
-            subagent_messages.push((id.clone(), payloads));
+            subagent_messages.push((id.clone(), prepare_stream(&values[saved..])?));
         }
         let task_specs = serialize_task_specs(&session.subagent_task_specs)?;
         let digests = RowDigests::new(session, &task_specs);
@@ -6259,10 +6295,18 @@ impl SessionDatabase {
             session.id,
             digests.changed_turns(&cursor.digests),
         )?;
-        for (id, payloads) in &subagent_messages {
+        for (id, stream) in &subagent_messages {
             let start = subagent_starts[id.as_str()];
-            for (offset, payload) in payloads.iter().enumerate() {
+            for (offset, payload) in stream.payloads.iter().enumerate() {
                 insert_subagent_history(&transaction, session.id, id, start + offset, payload)?;
+            }
+            if !stream.payloads.is_empty()
+                || !cursor.saved_subagent_counts.contains_key(id)
+                || targets.streams.contains(id)
+            {
+                let total = start + stream.payloads.len();
+                let facts = stream.facts.as_ref();
+                write_stream_facts(&transaction, session.id, id, start, facts, total)?;
             }
         }
         if auxiliary_changed {
@@ -6815,25 +6859,36 @@ where
     U: DeserializeOwned + Default + Send,
     T: DeserializeOwned + Send,
 {
-    projecting_on::<M, U, T, IgnoredAny, Vec<IgnoredAny>>(connection, id, limit, |session, _| {
-        ProjectedRows {
-            rows: wanted(session),
-            projected: Vec::new(),
-        }
+    projecting_on::<M, U, T, StreamFacts>(connection, id, limit, |session, _| ProjectedRows {
+        rows: wanted(session),
+        projected: Vec::new(),
     })
-    .map(|(session, cursor, _)| (session, cursor))
+    .map(|projected| (projected.session, projected.cursor))
 }
 
-/// A session a projecting load read, its cursor, and the projections of the streams it left
-/// unread.
-type Projected<M, U, T, E> = (Session<M, U, T>, SessionCursor, HashMap<String, E>);
+/// A session a projecting load read and its cursor, with what the load knows
+/// of the streams it left unread.
+pub struct Projected<M, U, T, E> {
+    pub session: Session<M, U, T>,
+    pub cursor: SessionCursor,
+    /// The projections of the unread streams the load was asked for.
+    pub projections: HashMap<String, E>,
+    /// The stored facts of every other stream the session holds unread, where
+    /// the record keeps them.
+    pub facts: HashMap<String, StreamFacts>,
+    /// Whether the record lacks the facts of an unread stream written before
+    /// it kept them, which [`SessionDatabase::backfill_projections`] fills in.
+    pub unfilled: bool,
+}
 
 /// [`Projected`] and what a reader shows of the calls it names.
 type ProjectedShown<M, U, T, E> = (Projected<M, U, T, E>, ShownOutputs<T>);
 
-/// [`selective_on`] that also decodes the unread streams `wanted` projects,
+/// [`selective_on`] that also projects the unread streams `wanted` names,
 /// each once, asking again until it names nothing left to read or project.
-fn projecting_on<M, U, T, P, E>(
+/// A stream's projection comes from the facts stored beside it, or from
+/// decoding its items where the record keeps none that cover them all.
+fn projecting_on<M, U, T, E>(
     connection: &Connection,
     id: SessionId,
     limit: usize,
@@ -6843,8 +6898,7 @@ where
     M: DeserializeOwned + Send,
     U: DeserializeOwned + Default + Send,
     T: DeserializeOwned + Send,
-    P: DeserializeOwned + Send,
-    E: FromIterator<P>,
+    E: From<StreamFacts>,
 {
     let Hydrated {
         mut session,
@@ -6854,6 +6908,8 @@ where
         stored_task_specs,
         ..
     } = hydrate_on(connection, id, Hydration::Deferred { limit })?;
+    let mut facts = query_stream_facts(connection, id, &session.deferred.streams)?;
+    let unfilled = facts.len() != session.deferred.streams.len();
     let mut projections = HashMap::new();
     loop {
         let ProjectedRows { rows, projected } = wanted(&session, &projections);
@@ -6867,11 +6923,19 @@ where
             .into_iter()
             .collect();
         let projecting = !projected.is_empty();
-        for (stream, items) in query_stream_histories::<P>(connection, session.id, &projected)? {
-            if session.deferred.streams.get(&stream) != Some(&items.len()) {
+        let (stored, missing): (Vec<String>, Vec<String>) = projected
+            .into_iter()
+            .partition(|stream| facts.contains_key(stream));
+        for stream in stored {
+            if let Some(stored_facts) = facts.remove(&stream) {
+                projections.insert(stream, E::from(stored_facts));
+            }
+        }
+        for (stream, length, decoded) in decode_stream_facts(connection, session.id, &missing)? {
+            if session.deferred.streams.get(&stream) != Some(&length) {
                 return Err(SessionError::StaleUnreadRows { id: session.id });
             }
-            projections.insert(stream, items.into_iter().collect());
+            projections.insert(stream, E::from(decoded));
         }
         if !read && !projecting {
             break;
@@ -6889,7 +6953,14 @@ where
         .saved_outputs
         .read
         .extend(session.unreadable_tool_outputs.iter().cloned());
-    Ok((session, cursor, projections))
+    facts.retain(|stream, _| session.deferred.streams.contains_key(stream));
+    Ok(Projected {
+        session,
+        cursor,
+        projections,
+        facts,
+        unfilled,
+    })
 }
 
 /// The ids in `unread` of `call` and of the calls nested in it.
@@ -7711,11 +7782,8 @@ impl SerializedSession {
         let subagent_messages = session
             .subagent_messages
             .iter()
-            .map(|(id, values)| {
-                prepare_payloads(values, SUBAGENT_HISTORY_KIND)
-                    .map(|payloads| (id.clone(), payloads))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|(id, values)| Ok((id.clone(), prepare_stream(values)?)))
+            .collect::<Result<Vec<_>, SessionError>>()?;
         let task_specs = serialize_task_specs(&session.subagent_task_specs)?;
         let logical_bytes = root.bytes()
             + prepared_bytes(&messages, &tool_outputs, &subagent_messages)
@@ -7772,14 +7840,22 @@ fn prepare_history<M: Serialize>(messages: &[M]) -> Result<Vec<PreparedHistory>,
         .collect()
 }
 
-fn prepare_payloads<T: Serialize>(
-    values: &[T],
-    kind: &'static str,
-) -> Result<Vec<PreparedPayload>, SessionError> {
-    values
-        .iter()
-        .map(|value| PreparedPayload::new(&serialize_json(value, kind, MAX_PAYLOAD_BYTES)?))
-        .collect()
+/// A stream's items prepared to insert, with what they say of their calls,
+/// `None` where one is no history item.
+struct PreparedStream {
+    payloads: Vec<PreparedPayload>,
+    facts: Option<StreamFacts>,
+}
+
+fn prepare_stream<T: Serialize>(values: &[T]) -> Result<PreparedStream, SessionError> {
+    let mut facts = Some(StreamFacts::default());
+    let mut payloads = Vec::with_capacity(values.len());
+    for value in values {
+        let payload = serialize_json(value, SUBAGENT_HISTORY_KIND, MAX_PAYLOAD_BYTES)?;
+        add_facts(&mut facts, &payload);
+        payloads.push(PreparedPayload::new(&payload)?);
+    }
+    Ok(PreparedStream { payloads, facts })
 }
 
 fn prepare_tool_outputs<'a, T: Serialize + 'a>(
@@ -7796,7 +7872,7 @@ fn prepare_tool_outputs<'a, T: Serialize + 'a>(
 fn prepared_bytes(
     messages: &[PreparedHistory],
     tool_outputs: &[(String, PreparedPayload)],
-    subagent_messages: &[(String, Vec<PreparedPayload>)],
+    subagent_messages: &[(String, PreparedStream)],
 ) -> usize {
     messages
         .iter()
@@ -7808,7 +7884,7 @@ fn prepared_bytes(
             .sum::<usize>()
         + subagent_messages
             .iter()
-            .flat_map(|(_, values)| values)
+            .flat_map(|(_, stream)| &stream.payloads)
             .map(|payload| payload.bytes)
             .sum::<usize>()
 }
@@ -7816,13 +7892,13 @@ fn prepared_bytes(
 fn prepared_rows(
     messages: &[PreparedHistory],
     tool_outputs: &[(String, PreparedPayload)],
-    subagent_messages: &[(String, Vec<PreparedPayload>)],
+    subagent_messages: &[(String, PreparedStream)],
 ) -> usize {
     messages.len()
         + tool_outputs.len()
         + subagent_messages
             .iter()
-            .map(|(_, values)| values.len())
+            .map(|(_, stream)| stream.payloads.len())
             .sum::<usize>()
 }
 
@@ -9712,10 +9788,12 @@ fn insert_children<M, U, T>(
         session.subagent_messages.keys(),
         &serialized.task_specs,
     )?;
-    for (id, values) in &serialized.subagent_messages {
-        for (ordinal, payload) in values.iter().enumerate() {
+    for (id, stream) in &serialized.subagent_messages {
+        for (ordinal, payload) in stream.payloads.iter().enumerate() {
             insert_subagent_history(transaction, session.id, id, ordinal, payload)?;
         }
+        let count = stream.payloads.len();
+        write_stream_facts(transaction, session.id, id, 0, stream.facts.as_ref(), count)?;
     }
     upsert_turn_totals(transaction, session.id, kept_turns(session))?;
     replace_auxiliary(transaction, session)
@@ -12596,7 +12674,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     type TestSession = Session<TestMessage, Value, Value>;
 
-    fn state_dir() -> (TempDir, StateDir) {
+    pub(super) fn state_dir() -> (TempDir, StateDir) {
         let temp = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         (temp, state_dir)
@@ -16776,7 +16854,15 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .execute_batch(CALL_AND_TURN_RECORDS)
             .unwrap();
         database.connection.execute_batch(TURN_INVOCATIONS).unwrap();
+        database
+            .connection
+            .execute_batch(projections::COLUMNS)
+            .unwrap();
         database.save(session, None).unwrap();
+        database
+            .connection
+            .execute_batch(session_projections_downgrade!())
+            .unwrap();
         database
             .connection
             .execute_batch(tool_call_record_downgrade!())
@@ -18764,6 +18850,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -18798,6 +18885,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 "INSERT INTO agents (agent_id, node, origin_hub, persistent, generated, lifecycle,
                      created_ms, seen_ms)
@@ -18830,6 +18918,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let scope = Collection::new(SHARED_COLLECTION).unwrap().scope();
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -18872,6 +18961,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!()
@@ -18894,6 +18984,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let fresh = schema_objects(&db);
         db.connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -20959,6 +21050,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -21122,6 +21214,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(projections::COLUMNS, "")
                     .replace(crate::agents::HOLDER_SESSION, "")
                     .replace(crate::efficiency::REASONING_ESTIMATED, "")
                     .replace(crate::efficiency::TABLES, "")
@@ -21513,7 +21606,7 @@ CREATE TABLE subagents (
             .unwrap();
 
         let retry = SessionOpenRetry::new(session.id, &|_| unreachable!(), &|| false);
-        let wanted = |_: &KnownSession, _: &HashMap<String, Vec<IgnoredAny>>| ProjectedRows {
+        let wanted = |_: &KnownSession, _: &HashMap<String, StreamFacts>| ProjectedRows {
             rows: SessionRows {
                 calls: read_in.iter().map(|id| (*id).to_owned()).collect(),
                 streams: Vec::new(),
@@ -21521,7 +21614,7 @@ CREATE TABLE subagents (
             projected: Vec::new(),
         };
         let (_, shown) = database
-            .load_projecting_shown_for_session::<TestMessage, Value, KnownOutput, IgnoredAny, _>(
+            .load_projecting_shown_for_session::<TestMessage, Value, KnownOutput, StreamFacts>(
                 session.id, &retry, wanted, shown,
             )
             .unwrap();
@@ -21782,7 +21875,9 @@ CREATE TABLE subagents (
         assert_eq!(home_relative(cwd.to_owned(), home.map(Path::new)), expected);
     }
 
-    fn schema_objects(database: &SessionDatabase) -> Vec<(String, String, Option<String>)> {
+    pub(super) fn schema_objects(
+        database: &SessionDatabase,
+    ) -> Vec<(String, String, Option<String>)> {
         let mut statement = database
             .connection
             .prepare(
@@ -22289,6 +22384,7 @@ CREATE TABLE subagents (
         database
             .connection
             .execute_batch(concat!(
+                session_projections_downgrade!(),
                 agent_holder_downgrade!(),
                 endpoint_usage_downgrade!(),
                 reasoning_estimated_downgrade!(),
@@ -22485,7 +22581,10 @@ CREATE TABLE subagents (
         }
         database
             .connection
-            .execute_batch(agent_holder_downgrade!())
+            .execute_batch(concat!(
+                session_projections_downgrade!(),
+                agent_holder_downgrade!()
+            ))
             .unwrap();
         database
             .connection
@@ -22641,7 +22740,7 @@ CREATE TABLE subagents (
     }
 
     mod selective {
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::BTreeSet;
         use std::sync::atomic::Ordering;
 
         use rusqlite::params;
@@ -22655,8 +22754,7 @@ CREATE TABLE subagents (
         use crate::id::SessionId;
         use crate::sessions::database::{RewriteTargets, SessionCursor, id_from_bytes};
         use crate::sessions::{
-            ProjectedRows, SessionDatabase, SessionError, SessionOpenRetry, SessionRows,
-            ToolOutcome,
+            SessionDatabase, SessionError, SessionOpenRetry, SessionRows, ToolOutcome,
         };
 
         const KEPT_CALL: &str = "kept";
@@ -22982,43 +23080,6 @@ CREATE TABLE subagents (
                 session.subagent_task_specs.get(UNREAD_STREAM),
                 Some(&task_spec(SPEC_MODEL))
             );
-        }
-
-        #[test]
-        fn a_projecting_load_decodes_unread_streams_and_leaves_them_unread() {
-            const PROJECTED_UNREAD: &str = "a projected stream must stay unread";
-            let (_temp, database) = saved(&stored_session());
-            let id = stored_session_id(&database);
-            let retry = SessionOpenRetry::new(id, &|_| unreachable!(), &|| false);
-
-            let (session, _, projections): (TestSession, _, HashMap<String, Vec<TestMessage>>) =
-                database
-                    .load_projecting_for_session::<_, _, _, TestMessage, _>(
-                        id,
-                        &retry,
-                        |_, projected: &HashMap<String, Vec<TestMessage>>| ProjectedRows {
-                            rows: SessionRows {
-                                calls: projected
-                                    .get(UNREAD_STREAM)
-                                    .map(|_| vec![UNREAD_CALL.to_owned()])
-                                    .unwrap_or_default(),
-                                streams: Vec::new(),
-                            },
-                            projected: vec![UNREAD_STREAM.into(), KEPT_STREAM.into()],
-                        },
-                    )
-                    .unwrap();
-
-            assert_eq!(
-                projections[UNREAD_STREAM],
-                messages(&["unread-1", "unread-2"])
-            );
-            assert_eq!(projections[KEPT_STREAM], messages(&["kept-1"]));
-            assert!(
-                session.is_deferred_stream(UNREAD_STREAM),
-                "{PROJECTED_UNREAD}"
-            );
-            assert!(!session.is_deferred_output(UNREAD_CALL));
         }
 
         #[test_case(Change::Nothing ; "unchanged")]

@@ -14,11 +14,10 @@ use caudra_storage::plans::{PlanFile, create_plan_file};
 use caudra_storage::sessions::{
     FORK_NUMBER_CLOSE, FORK_NUMBER_OPEN, PermissionMode, SessionDatabase, SessionError,
     SessionMeta, StoredImage, StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec,
-    split_fork_title,
+    StreamFacts, split_fork_title,
 };
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::{StateDir, StorageError};
-use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -26,6 +25,7 @@ use crate::background::forked_record;
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
+use crate::tools::is_container_tool;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
@@ -606,52 +606,25 @@ impl StreamEdges {
     }
 }
 
-impl FromIterator<EdgeItem> for StreamEdges {
-    fn from_iter<I: IntoIterator<Item = EdgeItem>>(items: I) -> Self {
-        let mut edges = Self::default();
-        for item in items {
-            match item.kind {
-                EdgeKind::ToolCall => {
-                    let Some(call_id) = item.call_id else {
-                        continue;
-                    };
-                    if item
-                        .name
-                        .as_deref()
-                        .is_some_and(crate::tools::is_container_tool)
-                    {
-                        edges.containers.push(call_id.clone());
-                    }
-                    edges.calls.push(call_id);
-                }
-                EdgeKind::ToolResult => edges.results.extend(item.call_id),
-                EdgeKind::AssistantText => edges.retained.extend(item.retained_subagent_ids),
-                EdgeKind::Other => {}
-            }
+impl From<StreamFacts> for StreamEdges {
+    fn from(facts: StreamFacts) -> Self {
+        let containers = facts
+            .calls
+            .iter()
+            .filter(|(_, name)| name.as_deref().is_some_and(is_container_tool))
+            .map(|(call_id, _)| call_id.clone())
+            .collect();
+        Self {
+            calls: facts
+                .calls
+                .into_iter()
+                .map(|(call_id, _)| call_id)
+                .collect(),
+            retained: facts.retained,
+            containers,
+            results: facts.results,
         }
-        edges
     }
-}
-
-/// The part of a stored history item the reachability walk reads.
-#[derive(Deserialize)]
-pub(crate) struct EdgeItem {
-    #[serde(rename = "type")]
-    kind: EdgeKind,
-    call_id: Option<String>,
-    name: Option<String>,
-    #[serde(default)]
-    retained_subagent_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum EdgeKind {
-    ToolCall,
-    ToolResult,
-    AssistantText,
-    #[serde(other)]
-    Other,
 }
 
 /// The edges of the subagent streams a session holds unread, by stream.
@@ -1016,8 +989,8 @@ mod tests {
     };
     use caudra_storage::permission_state::PermissionRuleRecord;
     use caudra_storage::sessions::{
-        ProjectedRows, RuntimeRetry, SessionDatabase, SessionRows, StoredMode, StoredPeerControls,
-        StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
+        Projected, ProjectedRows, RuntimeRetry, SessionDatabase, SessionRows, StoredMode,
+        StoredPeerControls, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome,
     };
     use caudra_storage::thinking::StoredThinking;
     use caudra_storage::tool_outputs::{ToolOutputError, ToolOutputRef, ToolOutputStore};
@@ -1420,35 +1393,65 @@ mod tests {
 
     const UNREAD_REACHES_ALIKE: &str =
         "a session opened with its subagent streams unread must reach what a full read reaches";
+    const FACTS_REACH_ALIKE: &str =
+        "a session must reach the same whether its record keeps stream facts or not";
 
     /// What `main` reaches in `session` once stored and opened with every subagent stream left
-    /// unread.
+    /// unread, the same with the stored stream facts as without them.
     fn reachable_unread(main: &[HistoryItem], mut session: StoredSession) -> HashSet<String> {
         let temp = TempDir::new().unwrap();
         let dir = storage(&temp);
         session.save(&dir).unwrap();
-        let (opened, _, unread) =
-            open_stored_session_selective_with_cursor(session.id, &dir, |opened, unread| {
-                let ids = reachable_subagent_ids_with_unread(main, opened, unread);
-                let calls = crate::history_tool_call_ids(main)
-                    .into_iter()
-                    .chain(ids.clone());
-                ProjectedRows {
-                    rows: SessionRows {
-                        calls: calls.collect(),
-                        streams: Vec::new(),
-                    },
-                    projected: ids.into_iter().collect(),
-                }
-            })
-            .unwrap();
+        let (with_facts, unfilled) = reachable_opened(main, session.id, &dir);
+        assert!(!unfilled, "{FACTS_REACH_ALIKE}");
+        #[cfg(debug_assertions)]
+        {
+            SessionDatabase::open(&dir)
+                .unwrap()
+                .forget_projections(session.id)
+                .unwrap();
+            let (without_facts, _) = reachable_opened(main, session.id, &dir);
+            assert_eq!(without_facts, with_facts, "{FACTS_REACH_ALIKE}");
+        }
+        with_facts
+    }
+
+    /// What `main` reaches in session `id` opened with every stream unread,
+    /// and whether the record lacked facts.
+    fn reachable_opened(
+        main: &[HistoryItem],
+        id: SessionId,
+        dir: &StateDir,
+    ) -> (HashSet<String>, bool) {
+        let Projected {
+            session: opened,
+            projections: unread,
+            unfilled,
+            ..
+        } = open_stored_session_selective_with_cursor(id, dir, |opened, unread| {
+            let ids = reachable_subagent_ids_with_unread(main, opened, unread);
+            let calls = crate::history_tool_call_ids(main)
+                .into_iter()
+                .chain(ids.clone());
+            ProjectedRows {
+                rows: SessionRows {
+                    calls: calls.collect(),
+                    streams: Vec::new(),
+                },
+                projected: ids.into_iter().collect(),
+            }
+        })
+        .unwrap();
         assert!(
             opened
                 .subagent_messages()
                 .values()
                 .all(|items| items.is_empty())
         );
-        reachable_subagent_ids_with_unread(main, &opened, &unread)
+        (
+            reachable_subagent_ids_with_unread(main, &opened, &unread),
+            unfilled,
+        )
     }
 
     #[test]

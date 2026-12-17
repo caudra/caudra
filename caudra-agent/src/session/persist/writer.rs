@@ -6,7 +6,7 @@
 //! travel through the same per-session slot as saves, so
 //! whichever the app asked for last is what reaches disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::fs;
 use std::io;
@@ -33,9 +33,9 @@ use caudra_storage::provider_account_switches::StoredProviderAccountSwitch;
 #[cfg(test)]
 use caudra_storage::sessions::SESSIONS_DB_FILE;
 use caudra_storage::sessions::{
-    SLOW_WRITE_THRESHOLD, SessionCursor, SessionDatabase, SessionError, SessionRecreation,
-    WAL_RETENTION_LIMIT_BYTES, eager_load_limit, leased_here, take_checkpoint_stall,
-    take_sync_time,
+    BackfillStep, CheckpointResult, ProjectionBackfill, SLOW_WRITE_THRESHOLD, SessionCursor,
+    SessionDatabase, SessionError, SessionRecreation, WAL_RETENTION_LIMIT_BYTES, eager_load_limit,
+    is_leased_here, leased_here, take_checkpoint_stall, take_sync_time,
 };
 use caudra_storage::state::{WorkspaceTabs, write_workspace_tabs};
 use caudra_storage::token_calibration::StoredCalibration;
@@ -43,7 +43,7 @@ use caudra_storage::tool_ledger::ToolCall;
 use caudra_storage::usage_ledger::{TurnUsage, UsageLedger};
 use caudra_storage::{StateClass, StateDir, StorageError, now_epoch};
 use event_listener::Event;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::StoredSession;
 use crate::peers::{PeerSession, keep_unsaved_spans, unsaved_spans};
@@ -80,6 +80,13 @@ const EXIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// what the writer thread was doing, as a single slow write does.
 const SLOW_PASS_THRESHOLD: Duration = SLOW_WRITE_THRESHOLD;
 const SLOW_PASS: &str = "session writer pass was slow";
+const BACKFILL_FAILED: &str = "session facts backfill failed; the session loads as before";
+const BACKFILL_DONE: &str = "session facts filled in";
+const BACKFILL_SET_ASIDE: &str =
+    "session facts backfill set aside until the session opens again; it loads as before";
+/// The steps a backfill may lose to a stale read, another connection's write
+/// lock, or a WAL a checkpoint could not catch up before it is set aside.
+const BACKFILL_SETBACKS: usize = 8;
 
 type Pending = Arc<Mutex<HashMap<SessionId, Entry>>>;
 /// Cursors handed to the writer outside the coalescing queue, which keeps one
@@ -95,6 +102,9 @@ type PendingRows<R> = Arc<Mutex<Vec<QueuedRow<R>>>>;
 type PendingWarming = Arc<Mutex<Vec<WarmingWrite>>>;
 /// Waiters for the next whole pass, rows included.
 type PendingPasses = Arc<Mutex<Vec<Pass>>>;
+/// Sessions whose records lack facts of rows written before they kept them,
+/// filled in while the writer has nothing else to do.
+type PendingBackfills = Arc<Mutex<VecDeque<SessionId>>>;
 /// Whoever shows the writer's notices: every front end sharing it.
 type Listeners = Arc<Mutex<Vec<flume::Sender<String>>>>;
 /// The sessions whose last save or delete failed, until one succeeds.
@@ -296,6 +306,7 @@ pub struct SessionWriter {
     provider_account_switches: PendingRows<StoredProviderAccountSwitch>,
     warming: PendingWarming,
     passes: PendingPasses,
+    backfills: PendingBackfills,
     listeners: Listeners,
     /// Where tool activity and calibrations are held for their deferred write.
     dir: StateDir,
@@ -351,6 +362,8 @@ impl SessionWriter {
         let writer_warming = Arc::clone(&warming);
         let passes: PendingPasses = Arc::default();
         let writer_passes = Arc::clone(&passes);
+        let backfills: PendingBackfills = Arc::default();
+        let writer_backfills = Arc::clone(&backfills);
         let listeners: Listeners = Arc::new(Mutex::new(vec![warn_tx]));
         let writer_listeners = Arc::clone(&listeners);
         #[cfg(debug_assertions)]
@@ -385,6 +398,8 @@ impl SessionWriter {
                     provider_account_switches: writer_provider_account_switches,
                     warming: writer_warming,
                     passes: writer_passes,
+                    backfills: writer_backfills,
+                    backfilling: VecDeque::new(),
                     warm_ledger: None,
                     deleted_sessions: writer_recreations,
                     failing: writer_failing,
@@ -395,7 +410,19 @@ impl SessionWriter {
                     generation: writer_generation,
                     permission_mutations: permission_mutations_rx,
                 };
-                while wake_rx.recv().is_ok() {
+                loop {
+                    match wake_rx.try_recv() {
+                        Ok(()) => {}
+                        Err(flume::TryRecvError::Disconnected) => break,
+                        Err(flume::TryRecvError::Empty) => {
+                            if writer.backfill_step() {
+                                continue;
+                            }
+                            if wake_rx.recv().is_err() {
+                                break;
+                            }
+                        }
+                    }
                     #[cfg(debug_assertions)]
                     hold_at_gate(&writer_gate);
                     writer.drain(&writer_pending, &writer_workspace_tabs, &writer_usage);
@@ -418,6 +445,7 @@ impl SessionWriter {
             provider_account_switches,
             warming,
             passes,
+            backfills,
             listeners,
             dir,
             done_rx,
@@ -658,6 +686,20 @@ impl SessionWriter {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(cursor.session_id(), cursor);
+    }
+
+    /// Fills in the facts session `id`'s record lacks of rows written before
+    /// it kept them, one bounded batch at a time whenever the writer has
+    /// nothing else to do. A save waits for at most the batch in hand.
+    pub fn backfill(&self, id: SessionId) {
+        {
+            let mut queued = lock(&self.backfills);
+            if queued.contains(&id) {
+                return;
+            }
+            queued.push_back(id);
+        }
+        let _ = self.wake.try_send(());
     }
 
     #[cfg(test)]
@@ -1148,6 +1190,44 @@ struct Claimed {
     longest_wait: Duration,
 }
 
+/// A session's backfill under way, with what it filled so far and the time
+/// its batches took, for the line it logs once done.
+struct Backfilling {
+    run: ProjectionBackfill,
+    started: Instant,
+    busy: Duration,
+    steps: usize,
+    streams: usize,
+    discarded: usize,
+    setbacks: usize,
+}
+
+impl Backfilling {
+    fn new(session_id: SessionId) -> Self {
+        Self {
+            run: ProjectionBackfill::new(session_id),
+            started: Instant::now(),
+            busy: Duration::ZERO,
+            steps: 0,
+            streams: 0,
+            discarded: 0,
+            setbacks: 0,
+        }
+    }
+
+    fn add(&mut self, step: &BackfillStep, took: Duration) {
+        self.busy += took;
+        self.steps += 1;
+        self.streams += step.streams;
+        self.discarded += usize::from(step.discarded);
+        self.setbacks += usize::from(step.discarded);
+    }
+
+    fn session_id(&self) -> SessionId {
+        self.run.session_id()
+    }
+}
+
 /// Everything the writer thread owns. It never leaves that thread, so nothing
 /// here needs a lock.
 struct Writer {
@@ -1163,6 +1243,9 @@ struct Writer {
     provider_account_switches: PendingRows<StoredProviderAccountSwitch>,
     warming: PendingWarming,
     passes: PendingPasses,
+    backfills: PendingBackfills,
+    /// The backfills under way a batch at a time, the next to step first.
+    backfilling: VecDeque<Backfilling>,
     warm_ledger: Option<CacheWarmLedger>,
     /// What the deleting writer and every later writer of this state
     /// directory in this process may recreate; ordinary stale saves cannot
@@ -1820,10 +1903,8 @@ impl Writer {
         }
     }
 
-    fn checkpoint(&self) {
-        let Some(database) = &self.database else {
-            return;
-        };
+    fn checkpoint(&self) -> Option<CheckpointResult> {
+        let database = self.database.as_ref()?;
         let started = Instant::now();
         let checkpointed = database.checkpoint(false);
         let elapsed = started.elapsed();
@@ -1834,8 +1915,93 @@ impl Writer {
                 "slow session database passive checkpoint"
             );
         }
-        if let Err(error) = checkpointed {
-            warn!(%error, "session database passive checkpoint failed");
+        checkpointed
+            .inspect_err(|error| warn!(%error, "session database passive checkpoint failed"))
+            .ok()
+    }
+
+    /// Runs one batch of the next backfill under way, unless its session's
+    /// lease was let go or the WAL holds more than a checkpoint catches up.
+    /// Answers whether it ran one, so the thread asks again before it waits
+    /// for a wake.
+    fn backfill_step(&mut self) -> bool {
+        for session_id in lock(&self.backfills).drain(..) {
+            if !self
+                .backfilling
+                .iter()
+                .any(|backfilling| backfilling.session_id() == session_id)
+            {
+                self.backfilling.push_back(Backfilling::new(session_id));
+            }
+        }
+        let Some(mut backfilling) = self.backfilling.pop_front() else {
+            return false;
+        };
+        let session_id = backfilling.session_id();
+        if !is_leased_here(&self.dir, session_id) {
+            return true;
+        }
+        if self.database.is_none() {
+            match SessionDatabase::open(&self.dir) {
+                Ok(database) => self.database = Some(database),
+                Err(error) => {
+                    warn!(%error, %session_id, "{BACKFILL_FAILED}");
+                    return false;
+                }
+            }
+        }
+        let wal_full = self
+            .database
+            .as_ref()
+            .is_some_and(|database| database.file_bytes().wal > WAL_RETENTION_LIMIT_BYTES);
+        if wal_full
+            && !self
+                .checkpoint()
+                .and_then(|checkpointed| checkpointed.frames)
+                .is_some_and(|frames| frames.checkpointed >= frames.logged)
+        {
+            backfilling.setbacks += 1;
+            self.set_back(backfilling, false);
+            return false;
+        }
+        let database = self.database.as_mut().expect("database initialized");
+        let started = Instant::now();
+        match database.backfill_projections(&mut backfilling.run) {
+            Ok(step) => {
+                backfilling.add(&step, started.elapsed());
+                if backfilling.run.is_finished() {
+                    info!(
+                        %session_id,
+                        streams = backfilling.streams,
+                        steps = backfilling.steps,
+                        discarded = backfilling.discarded,
+                        busy_ms = backfilling.busy.as_millis(),
+                        elapsed_ms = backfilling.started.elapsed().as_millis(),
+                        "{BACKFILL_DONE}"
+                    );
+                } else {
+                    self.set_back(backfilling, step.discarded);
+                }
+            }
+            Err(error) => warn!(%error, %session_id, "{BACKFILL_FAILED}"),
+        }
+        true
+    }
+
+    /// Keeps `backfilling` under way, behind the others once `behind`, until
+    /// it has had too many setbacks.
+    fn set_back(&mut self, backfilling: Backfilling, behind: bool) {
+        if backfilling.setbacks >= BACKFILL_SETBACKS {
+            info!(
+                session_id = %backfilling.session_id(),
+                steps = backfilling.steps,
+                setbacks = backfilling.setbacks,
+                "{BACKFILL_SET_ASIDE}"
+            );
+        } else if behind {
+            self.backfilling.push_back(backfilling);
+        } else {
+            self.backfilling.push_front(backfilling);
         }
     }
 
@@ -1943,6 +2109,7 @@ fn retryable(error: &SessionError) -> bool {
 mod tests {
     use super::*;
     use crate::session::control::ControlReply;
+    use crate::stored_session::open_stored_session_selective_with_cursor;
     use caudra_providers::{Message, expand_message};
     use caudra_storage::autopilot::AutopilotEnd;
     use caudra_storage::engine_decisions::{StoredDecisionAnchor, StoredDecisionOutcome};
@@ -1957,7 +2124,9 @@ mod tests {
         PermissionRuleRecord, PermissionSubject, StructuredPermissionEffect,
         StructuredPermissionRule,
     };
-    use caudra_storage::sessions::{SessionLease, SessionRelocation, StoredTokenUsage};
+    use caudra_storage::sessions::{
+        ProjectedRows, SessionLease, SessionRelocation, StoredTokenUsage,
+    };
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose, bucket_for};
     use jiff::civil::DateTime;
     use jiff::tz::TimeZone;
@@ -2403,6 +2572,8 @@ mod tests {
             provider_account_switches: Arc::default(),
             warming: Arc::default(),
             passes: Arc::default(),
+            backfills: Arc::default(),
+            backfilling: VecDeque::new(),
             warm_ledger: None,
             deleted_sessions: Arc::default(),
             failing: Arc::default(),
@@ -2413,6 +2584,48 @@ mod tests {
             generation: Arc::default(),
             permission_mutations: flume::bounded(PERMISSION_QUEUE_CAPACITY).1,
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test_case(true ; "while_its_session_is_leased")]
+    #[test_case(false ; "once_its_lease_was_let_go")]
+    fn a_queued_backfill_fills_in_a_record_a_batch_at_a_time_and_then_rests(leased: bool) {
+        const BACKFILL_STEP_LIMIT: usize = 16;
+        const BACKFILL_FILLS: &str =
+            "the writer's backfill must fill in what a leased record lacks, and only that";
+        const TASK: &str = "task-call";
+        let (_temp, dir) = state_dir();
+        let mut session = StoredSession::new(MODEL, CWD);
+        let lease = leased.then(|| SessionLease::acquire(&dir, session.id).unwrap());
+        push_history_message(&mut session, user_message(0));
+        session.set_subagent_history(TASK.into(), session.messages().to_vec(), None);
+        session.save(&dir).unwrap();
+        SessionDatabase::open_state(&dir)
+            .unwrap()
+            .forget_projections(session.id)
+            .unwrap();
+        let unfilled = || {
+            open_stored_session_selective_with_cursor(session.id, &dir, |_, _| {
+                ProjectedRows::default()
+            })
+            .unwrap()
+            .unfilled
+        };
+        assert!(unfilled(), "{BACKFILL_FILLS}");
+        let mut writer = bare_writer(&dir, flume::unbounded().0);
+        lock(&writer.backfills).push_back(session.id);
+
+        let steps = (0..BACKFILL_STEP_LIMIT)
+            .take_while(|_| writer.backfill_step())
+            .count();
+
+        assert!(
+            (1..BACKFILL_STEP_LIMIT).contains(&steps),
+            "{BACKFILL_FILLS}"
+        );
+        assert_eq!(unfilled(), !leased, "{BACKFILL_FILLS}");
+        assert!(writer.backfilling.is_empty() && lock(&writer.backfills).is_empty());
+        drop(lease);
     }
 
     fn writer(dir: &StateDir) -> (SessionWriter, flume::Receiver<String>) {

@@ -38,10 +38,10 @@ use caudra_storage::permission_state::mutation::{
 };
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{
-    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, ProjectedRows, SessionCursor,
-    SessionDatabase, SessionError, SessionLease, SessionMeta, SessionRows, ShownOutputs,
-    StoredMode, StoredOpenRun, StoredSeenVersions, StoredSubagent, StoredSubagentOutcome,
-    normalize_title,
+    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, Projected, ProjectedRows,
+    SessionCursor, SessionDatabase, SessionError, SessionLease, SessionMeta, SessionRows,
+    ShownOutputs, StoredMode, StoredOpenRun, StoredSeenVersions, StoredSubagent,
+    StoredSubagentOutcome, normalize_title,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -469,10 +469,14 @@ impl SessionStore {
             session,
             cursor,
             unread,
-            load_ms,
+            unfilled,
         } = opened;
-        let store = Self::restored(storage, session, false, lease, database, load_ms, &unread);
+        let session_id = session.id;
+        let store = Self::restored(storage, session, false, lease, database, unread);
         store.writer.adopt_cursor(cursor);
+        if unfilled {
+            store.writer.backfill(session_id);
+        }
         store
     }
 
@@ -496,7 +500,7 @@ impl SessionStore {
             .map(|database| database.record_versions(session_id))
         {
             Some(Ok(stored)) if stored == read => {
-                info!(%session_id, load_ms = opened.load_ms, "session store took the front end's read");
+                info!(%session_id, load_ms = opened.unread.load_ms, "session store took the front end's read");
                 return Ok(Self::adopted(opened, lease, database));
             }
             Some(Ok(stored)) => {
@@ -523,22 +527,20 @@ impl SessionStore {
             created,
             lease,
             database,
-            0,
-            &UnreadEdges::new(),
+            UnreadStreams::default(),
         )
     }
 
-    /// `load_ms` is how long reading `session` from the record took, and `unread` holds the
-    /// reachability edges of the subagent streams it left unread. The tasks the conversation
-    /// reaches stay unread until a continuation reads one in.
+    /// `unread` is what reading `session` from the record learned of the subagent streams it
+    /// left unread, and how long the read took. The tasks the conversation reaches stay unread
+    /// until a continuation reads one in.
     fn restored(
         dir: StateDir,
         mut session: StoredSession,
         created: bool,
         lease: Arc<SessionLease>,
         database: Option<SessionDatabase>,
-        load_ms: u64,
-        unread: &UnreadEdges,
+        unread: UnreadStreams,
     ) -> Self {
         let started = Instant::now();
         session.meta.activity = Some(crate::recover_session_activity(&session));
@@ -553,7 +555,7 @@ impl SessionStore {
                 Vec::new()
             });
         let reachability_started = Instant::now();
-        let tasks = ReachableTasks::with_unread(&active_history, &session, unread);
+        let tasks = ReachableTasks::with_unread(&active_history, &session, &unread.edges);
         let reachability_ms = reachability_started.elapsed().as_millis() as u64;
         let deferred: HashMap<_, _> = tasks
             .selected_streams(&session)
@@ -579,8 +581,8 @@ impl SessionStore {
             resident_streams = session.subagent_messages().len(),
             deferred_outputs = session.deferred_tool_output_count(),
             deferred_streams = session.deferred_stream_count(),
-            projected_streams = unread.len(),
-            load_ms,
+            projected_streams = unread.edges.len(),
+            load_ms = unread.load_ms,
             reachability_ms,
             total_ms = started.elapsed().as_millis() as u64,
             "session store restored"
@@ -601,7 +603,7 @@ impl SessionStore {
             created,
             subagent_history,
             persisted_subagent_history,
-            projected_call_ids: ProjectedCallIds::of(unread),
+            projected_call_ids: unread.call_ids,
             hooks: None,
             autopilot: None,
             queue: None,
@@ -2401,7 +2403,18 @@ pub struct OpenedSession {
     storage: StateDir,
     session: StoredSession,
     cursor: SessionCursor,
-    unread: UnreadEdges,
+    unread: UnreadStreams,
+    /// Whether the record lacks facts of rows written before it kept them.
+    unfilled: bool,
+}
+
+/// What a load learned of the subagent streams it left unread: the edges of
+/// those it projected, the call ids of those it projected or found facts of,
+/// and how long the load took.
+#[derive(Default)]
+struct UnreadStreams {
+    edges: UnreadEdges,
+    call_ids: ProjectedCallIds,
     load_ms: u64,
 }
 
@@ -2425,13 +2438,27 @@ impl OpenedSession {
         read: impl FnOnce() -> Result<(Selective, T), SessionError>,
     ) -> Result<(Self, T), SessionError> {
         let started = Instant::now();
-        let ((session, cursor, unread), answered) = read()?;
+        let (
+            Projected {
+                session,
+                cursor,
+                projections,
+                facts,
+                unfilled,
+            },
+            answered,
+        ) = read()?;
+        let load_ms = started.elapsed().as_millis() as u64;
         let opened = Self {
             storage: storage.clone(),
             session,
             cursor,
-            unread,
-            load_ms: started.elapsed().as_millis() as u64,
+            unread: UnreadStreams {
+                call_ids: ProjectedCallIds::of(&projections, &facts),
+                edges: projections,
+                load_ms,
+            },
+            unfilled,
         };
         Ok((opened, answered))
     }
@@ -8377,9 +8404,10 @@ mod tests {
 
     mod selective_open {
         use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::fs;
         use std::sync::Arc;
 
-        use caudra_providers::{ContentBlock, HistoryItemKind, Message, Role};
+        use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role};
         use caudra_storage::StateDir;
         use caudra_storage::id::ItemId;
         use caudra_storage::permission_state::PermissionRuleRecord;
@@ -8387,14 +8415,14 @@ mod tests {
             PermissionMutation, PermissionOwner, prepare_mutation,
         };
         use caudra_storage::sessions::{
-            PermissionMode, SessionDatabase, SessionLease, StoredSeenVersions,
+            PermissionMode, SESSIONS_DB_FILE, SessionDatabase, SessionLease, StoredSeenVersions,
             StoredSubagentTaskSpec,
         };
         use serde_json::json;
         use tempfile::TempDir;
         use test_case::test_case;
 
-        use crate::agent::History;
+        use crate::agent::{History, SessionCallIds};
         use crate::headless::test_support::{
             CWD, MODEL_SPEC, load, permission_manager, session_id, store_in,
         };
@@ -8406,6 +8434,7 @@ mod tests {
         use crate::tools::native::drawing;
         use crate::{
             AgentEvent, Envelope, StoredSession, SubagentTaskSpec, TextOutput, ToolOutput,
+            open_stored_session_with_cursor,
         };
 
         const UNREAD_TASK: &str = "unread-task";
@@ -8742,9 +8771,9 @@ mod tests {
             assert!(store.subagent_history.deferred(TASK_CALL).is_some());
         }
 
-        #[test]
-        fn opening_leaves_the_calls_a_task_compacted_unread() {
-            let tmp = TempDir::new().unwrap();
+        /// A record whose task `TASK_CALL` compacted its history, retaining the
+        /// archived call `ARCHIVED_SHELL_CALL`.
+        fn task_compacted_record(tmp: &TempDir) {
             let mut session = StoredSession::new(MODEL_SPEC, CWD);
             session.id = session_id();
             let messages = [Message::user(ORIGINAL_ASK.into())]
@@ -8774,6 +8803,12 @@ mod tests {
             session
                 .save(&StateDir::from_path(tmp.path().to_path_buf()))
                 .unwrap();
+        }
+
+        #[test]
+        fn opening_leaves_the_calls_a_task_compacted_unread() {
+            let tmp = TempDir::new().unwrap();
+            task_compacted_record(&tmp);
 
             let store = store_in(&tmp);
 
@@ -9070,6 +9105,157 @@ mod tests {
             assert_eq!(saved_state(&handed_tmp), saved_state(&fresh_tmp));
         }
 
+        const FACTS_OPEN_ALIKE: &str =
+            "a store must open the same whether its record keeps stream facts or not";
+        const FACTS_SAVE_ALIKE: &str =
+            "a store must save the same whether its record kept stream facts or not";
+        const NO_OP_SAVE_WRITES_ONCE: &str =
+            "a save that changes nothing must write the record once and leave it as it was";
+        const WRITE_VERSION: &str = "write_version";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Record {
+            Unreached,
+            NestedTasks,
+            VersionedTask,
+            CompactedTask,
+            Rewound,
+            AppendedAfterFill,
+            RewrittenSameLength,
+        }
+
+        fn record(tmp: &TempDir, record: Record) {
+            match record {
+                Record::Unreached => saved_record(tmp),
+                Record::NestedTasks => task_record(tmp),
+                Record::VersionedTask => versioned_task_record(tmp),
+                Record::CompactedTask => task_compacted_record(tmp),
+                Record::Rewound => {
+                    rewound_record(tmp);
+                }
+                Record::AppendedAfterFill => {
+                    task_record(tmp);
+                    let dir = StateDir::from_path(tmp.path().to_path_buf());
+                    let (mut session, cursor) =
+                        open_stored_session_with_cursor(session_id(), &dir).unwrap();
+                    let mut items = session.subagent_messages()[NESTED_TASK].to_vec();
+                    items.extend(
+                        History::new(call_and_result(STRAY_CALL, SHELL_TOOL).into()).into_items(),
+                    );
+                    session.set_subagent_history(
+                        NESTED_TASK.into(),
+                        items,
+                        Some(StoredSubagentTaskSpec::default()),
+                    );
+                    SessionDatabase::open(&dir)
+                        .unwrap()
+                        .save(&session, Some(&cursor))
+                        .unwrap();
+                }
+                Record::RewrittenSameLength => {
+                    task_compacted_record(tmp);
+                    let dir = StateDir::from_path(tmp.path().to_path_buf());
+                    let (mut session, cursor) =
+                        open_stored_session_with_cursor(session_id(), &dir).unwrap();
+                    let rewritten =
+                        History::new(vec![Message::user(NESTED_ASK.into())]).into_items();
+                    let ids = |items: &[HistoryItem]| items.iter().map(|item| item.id).collect();
+                    let rewritten_ids: Vec<ItemId> = ids(&rewritten);
+                    assert_eq!(
+                        rewritten.len(),
+                        session.subagent_messages()[TASK_CALL].len()
+                    );
+                    session.set_subagent_history(
+                        TASK_CALL.into(),
+                        rewritten,
+                        Some(StoredSubagentTaskSpec::default()),
+                    );
+                    SessionDatabase::open(&dir)
+                        .unwrap()
+                        .save(&session, Some(&cursor))
+                        .unwrap();
+                    let saved: Vec<ItemId> = ids(&load(tmp).subagent_messages()[TASK_CALL]);
+                    assert_eq!(saved, rewritten_ids);
+                }
+            }
+        }
+
+        /// Copies the record in `from` to `to`, ids and all.
+        fn copy_record(from: &TempDir, to: &TempDir) {
+            for suffix in ["", "-wal", "-shm"] {
+                let file = format!("{SESSIONS_DB_FILE}{suffix}");
+                if from.path().join(&file).exists() {
+                    fs::copy(from.path().join(&file), to.path().join(&file)).unwrap();
+                }
+            }
+        }
+
+        /// Everything a full load of the record in `tmp` reads back.
+        fn written(tmp: &TempDir) -> serde_json::Value {
+            let session = load(tmp);
+            json!({
+                "write_version": session.persisted_write_version(),
+                "messages": session.messages(),
+                "outputs": session.tool_outputs().keys().collect::<BTreeSet<_>>(),
+                "records": session.tool_records(),
+                "streams": session.subagent_messages(),
+                "specs": session.subagent_task_specs(),
+            })
+        }
+
+        /// What a store opened on `tmp` holds, with every call id its session
+        /// went by once the ids of the histories it left unread are in.
+        fn opened_state(tmp: &TempDir) -> serde_json::Value {
+            let store = store_in(tmp);
+            let dir = StateDir::from_path(tmp.path().to_path_buf());
+            let call_ids = SessionCallIds::stored(&store.session, &dir, &store.projected_call_ids);
+            smol::block_on(call_ids.scanned());
+            json!({
+                "store": store_state(&store),
+                "call_ids": call_ids.held().into_iter().collect::<BTreeSet<_>>(),
+            })
+        }
+
+        #[cfg(debug_assertions)]
+        #[test_case(Record::Unreached ; "an_unreached_task")]
+        #[test_case(Record::NestedTasks ; "nested_tasks")]
+        #[test_case(Record::VersionedTask ; "a_versioned_task")]
+        #[test_case(Record::CompactedTask ; "a_task_that_compacted")]
+        #[test_case(Record::Rewound ; "a_rewound_conversation")]
+        #[test_case(Record::AppendedAfterFill ; "a_task_appended_to_after_its_facts_were_stored")]
+        #[test_case(Record::RewrittenSameLength ; "a_task_rewritten_to_as_many_items")]
+        fn a_store_opens_and_saves_the_same_whether_its_record_keeps_stream_facts_or_not(
+            stored: Record,
+        ) {
+            let (filled, forgotten) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            record(&filled, stored);
+            copy_record(&filled, &forgotten);
+            SessionDatabase::open(&StateDir::from_path(forgotten.path().to_path_buf()))
+                .unwrap()
+                .forget_projections(session_id())
+                .unwrap();
+
+            assert_eq!(
+                opened_state(&filled),
+                opened_state(&forgotten),
+                "{FACTS_OPEN_ALIKE}"
+            );
+            let saved_once = [&filled, &forgotten].map(|tmp| {
+                let mut record = written(tmp);
+                record[WRITE_VERSION] = json!(record[WRITE_VERSION].as_i64().unwrap() + 1);
+                record
+            });
+            for tmp in [&filled, &forgotten] {
+                store_in(tmp).save().unwrap();
+            }
+            assert_eq!(
+                [&filled, &forgotten].map(written),
+                saved_once,
+                "{NO_OP_SAVE_WRITES_ONCE}"
+            );
+            assert_eq!(written(&filled), written(&forgotten), "{FACTS_SAVE_ALIKE}");
+        }
+
         /// A record whose conversation's task call selected version `VERSION_CALL` of
         /// `UNREAD_TASK`, which stores its own history beside it.
         fn versioned_task_record(tmp: &TempDir) {
@@ -9202,6 +9388,180 @@ mod tests {
                     restored_history(&stored, task_id)
                 );
             }
+        }
+    }
+
+    /// Opens real records, as `CAUDRA_PROJECTION_PARITY_STATE` and
+    /// `CAUDRA_PROJECTION_PARITY_SESSIONS` name them, before and after their
+    /// facts are filled in, and prints what each open and the backfill took.
+    /// It migrates and writes the record, so point it at a copy.
+    mod real_data_parity {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::env;
+        use std::fs;
+        use std::time::Instant;
+
+        use caudra_providers::{active_history_items, resolve_history_head};
+        use caudra_storage::StateDir;
+        use caudra_storage::id::SessionId;
+        use caudra_storage::sessions::{
+            Projected, ProjectionBackfill, SESSIONS_DB_FILE, SessionDatabase,
+        };
+        use serde_json::json;
+
+        use crate::agent::{ProjectedCallIds, SessionCallIds};
+        use crate::headless::start_rows;
+        use crate::session_fork::ReachableTasks;
+        use crate::stored_session::open_stored_session_selective_with_cursor;
+
+        const PARITY_STATE: &str = "CAUDRA_PROJECTION_PARITY_STATE";
+        const PARITY_SESSIONS: &str = "CAUDRA_PROJECTION_PARITY_SESSIONS";
+        const PARITY_RUNS: usize = 3;
+        const WAL_SUFFIX: &str = "-wal";
+        const REAL_DATA_ALIKE: &str =
+            "a real record must open the same before and after its facts are filled in";
+
+        #[derive(Debug, PartialEq)]
+        struct OpenedState {
+            messages: usize,
+            outputs: BTreeSet<String>,
+            deferred_outputs: usize,
+            deferred_streams: BTreeSet<String>,
+            tasks: BTreeSet<String>,
+            versions: BTreeMap<String, String>,
+            call_ids: BTreeSet<String>,
+            write_version: i64,
+            logical_bytes: usize,
+        }
+
+        struct Opened {
+            state: OpenedState,
+            unfilled: bool,
+            load_ms: u128,
+            scan_ms: u128,
+        }
+
+        fn opened(dir: &StateDir, id: SessionId) -> Opened {
+            let started = Instant::now();
+            let Projected {
+                session,
+                cursor,
+                projections,
+                facts,
+                unfilled,
+            } = open_stored_session_selective_with_cursor(id, dir, start_rows).unwrap();
+            let load_ms = started.elapsed().as_millis();
+            let head = resolve_history_head(
+                session.messages(),
+                session.meta.history_head,
+                session.meta.pending_revert.is_some(),
+            );
+            let active = active_history_items(session.messages(), head).unwrap();
+            let tasks = ReachableTasks::with_unread(&active, &session, &projections);
+            let scan_started = Instant::now();
+            let call_ids =
+                SessionCallIds::stored(&session, dir, &ProjectedCallIds::of(&projections, &facts));
+            smol::block_on(call_ids.scanned());
+            let scan_ms = scan_started.elapsed().as_millis();
+            Opened {
+                state: OpenedState {
+                    messages: session.messages().len(),
+                    outputs: session.tool_outputs().keys().cloned().collect(),
+                    deferred_outputs: session.deferred_tool_output_count(),
+                    deferred_streams: session.deferred_streams().cloned().collect(),
+                    tasks: tasks.ids.into_iter().collect(),
+                    versions: tasks.versions.into_iter().collect(),
+                    call_ids: call_ids.held().into_iter().collect(),
+                    write_version: cursor.write_version(),
+                    logical_bytes: cursor.logical_bytes(),
+                },
+                unfilled,
+                load_ms,
+                scan_ms,
+            }
+        }
+
+        /// The state every open of `PARITY_RUNS` holds, with their load and scan times.
+        fn opened_alike(dir: &StateDir, id: SessionId) -> (Opened, Vec<u128>, Vec<u128>) {
+            let first = opened(dir, id);
+            let (mut loads, mut scans) = (vec![first.load_ms], vec![first.scan_ms]);
+            for _ in 1..PARITY_RUNS {
+                let again = opened(dir, id);
+                assert_eq!(again.state, first.state, "{REAL_DATA_ALIKE}");
+                loads.push(again.load_ms);
+                scans.push(again.scan_ms);
+            }
+            (first, loads, scans)
+        }
+
+        fn file_bytes(dir: &StateDir) -> (u64, u64) {
+            let path = dir.path().join(SESSIONS_DB_FILE);
+            let wal = path.with_file_name(format!("{SESSIONS_DB_FILE}{WAL_SUFFIX}"));
+            let bytes = |path| fs::metadata(path).map_or(0, |metadata| metadata.len());
+            (bytes(&path), bytes(&wal))
+        }
+
+        #[test]
+        #[ignore = "reads the real records CAUDRA_PROJECTION_PARITY_STATE names"]
+        fn real_records_open_the_same_before_and_after_their_facts_are_filled_in() {
+            let dir = StateDir::from_path(env::var(PARITY_STATE).unwrap().into());
+            let sessions: Vec<SessionId> = env::var(PARITY_SESSIONS)
+                .unwrap()
+                .split(',')
+                .map(|id| id.trim().parse().unwrap())
+                .collect();
+            let before_open = file_bytes(&dir);
+            let started = Instant::now();
+            let mut database = SessionDatabase::open_state(&dir).unwrap();
+            println!(
+                "{}",
+                json!({ "open_ms": started.elapsed().as_millis(), "files_before": before_open })
+            );
+            for id in sessions {
+                let (unread, unread_loads, unread_scans) = opened_alike(&dir, id);
+                let before_backfill = file_bytes(&dir);
+                let mut run = ProjectionBackfill::new(id);
+                let mut filled = 0;
+                let mut steps = 0;
+                let mut longest_step_ms = 0;
+                let started = Instant::now();
+                while !run.is_finished() {
+                    let step_started = Instant::now();
+                    let step = database.backfill_projections(&mut run).unwrap();
+                    longest_step_ms = longest_step_ms.max(step_started.elapsed().as_millis());
+                    filled += step.streams;
+                    steps += 1;
+                }
+                let backfill_ms = started.elapsed().as_millis();
+                let after_backfill = file_bytes(&dir);
+                let (read, read_loads, read_scans) = opened_alike(&dir, id);
+
+                assert_eq!(read.state, unread.state, "{REAL_DATA_ALIKE}");
+                println!(
+                    "{}",
+                    json!({
+                        "session": id.to_string(),
+                        "messages": read.state.messages,
+                        "deferred_streams": read.state.deferred_streams.len(),
+                        "tasks": read.state.tasks.len(),
+                        "call_ids": read.state.call_ids.len(),
+                        "unfilled_before": unread.unfilled,
+                        "load_ms_unfilled": unread_loads,
+                        "scan_ms_unfilled": unread_scans,
+                        "backfill_ms": backfill_ms,
+                        "backfill_steps": steps,
+                        "longest_step_ms": longest_step_ms,
+                        "unfilled_after": read.unfilled,
+                        "backfilled_streams": filled,
+                        "load_ms_filled": read_loads,
+                        "scan_ms_filled": read_scans,
+                        "files_before_backfill": before_backfill,
+                        "files_after_backfill": after_backfill,
+                    })
+                );
+            }
+            database.checkpoint(true).unwrap();
+            println!("{}", json!({ "files_after": file_bytes(&dir) }));
         }
     }
 }

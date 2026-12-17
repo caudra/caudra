@@ -3,13 +3,13 @@ use caudra_storage::StateDir;
 use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
 use caudra_storage::sessions::{
-    ProjectedRows, Session, SessionActivity, SessionCursor, SessionDatabase, SessionError,
-    SessionOpenEvent, SessionOpenRetry, ShownOutputs,
+    Projected, ProjectedRows, Session, SessionActivity, SessionCursor, SessionDatabase,
+    SessionError, SessionOpenEvent, SessionOpenRetry, ShownOutputs,
 };
 
 use crate::ToolOutput;
 use crate::efficiency::{self, TurnMeter, TurnOwner, done_end, subagent_end};
-use crate::session_fork::{EdgeItem, UnreadEdges};
+use crate::session_fork::{StreamEdges, UnreadEdges};
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
@@ -19,7 +19,7 @@ use std::time::Instant;
 pub type StoredSession = Session<HistoryItem, TokenUsage, ToolOutput>;
 
 /// A session a selective load read, its cursor, and the edges of the streams it left unread.
-pub(crate) type Selective = (StoredSession, SessionCursor, UnreadEdges);
+pub(crate) type Selective = Projected<HistoryItem, TokenUsage, ToolOutput, StreamEdges>;
 
 /// A [`Selective`] read and what a reader shows of its calls.
 pub(crate) type SelectiveShown = (Selective, ShownOutputs<ToolOutput>);
@@ -347,7 +347,7 @@ pub(crate) fn open_stored_session_selective_with_cursor(
     wanted: impl Fn(&StoredSession, &UnreadEdges) -> ProjectedRows,
 ) -> Result<Selective, SessionError> {
     opened_by_user(id, storage, |database, retry| {
-        database.load_projecting_for_session::<_, _, _, EdgeItem, _>(id, retry, wanted)
+        database.load_projecting_for_session::<_, _, _, StreamEdges>(id, retry, wanted)
     })
 }
 
@@ -360,7 +360,7 @@ pub(crate) fn open_stored_session_selective_shown(
     shown: impl Fn(&StoredSession) -> Vec<String>,
 ) -> Result<SelectiveShown, SessionError> {
     opened_by_user(id, storage, |database, retry| {
-        database.load_projecting_shown_for_session::<_, _, _, EdgeItem, _>(id, retry, wanted, shown)
+        database.load_projecting_shown_for_session::<_, _, _, StreamEdges>(id, retry, wanted, shown)
     })
 }
 

@@ -63,22 +63,22 @@ pub(crate) use database::{
     APPS_DOWNGRADE, COLLECTION_GENERATIONS_DOWNGRADE, USAGE_PLACE_DOWNGRADE, WORKFLOWS_DOWNGRADE,
 };
 pub use database::{
-    CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport, HistoryRecord,
-    HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
-    SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
-    SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
-    SessionStorageStats, ShownOutputs, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
-    WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit, take_checkpoint_stall,
-    take_sync_time,
+    BackfillStep, CheckpointResult, CheckpointStall, HistoryReadLimits, HistoryReadReport,
+    HistoryRecord, HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, Projected,
+    ProjectionBackfill, RuntimeDatabase, RuntimeRetry, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE,
+    SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor, SessionDatabase,
+    SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats, ShownOutputs,
+    StreamFacts, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
+    WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions, eager_load_limit,
+    persistent_session_titles, set_eager_load_limit, take_checkpoint_stall, take_sync_time,
 };
 #[cfg(debug_assertions)]
 pub use lease::hold_lease_catalog;
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, OpenSession, ServeLock,
-    SessionLease, hold_instance, leased_here, node_lock_held, node_lock_pid, open_instances,
-    own_sessions, private_sessions, private_sessions_within, serve_lock_held, session_holder,
-    session_holders, try_instance_lock, try_node_lock, try_serve_lock,
+    SessionLease, hold_instance, is_leased_here, leased_here, node_lock_held, node_lock_pid,
+    open_instances, own_sessions, private_sessions, private_sessions_within, serve_lock_held,
+    session_holder, session_holders, try_instance_lock, try_node_lock, try_serve_lock,
 };
 pub use prompts::{SessionName, SessionPreview};
 pub use types::PermissionMode;
