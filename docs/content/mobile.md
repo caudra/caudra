@@ -34,11 +34,11 @@ The app keeps its sign-in in the phone's encrypted storage. [Devices](/docs/serv
 
 | To | Do |
 | --- | --- |
-| Sign the phone out and forget the server | In `Settings`, choose `Sign out` in the server's `⋮` menu |
+| Sign the phone out and forget the server | In `Settings`, tap the server, then `Sign out` |
 | Sign the phone out from another device | Sign it out in [Devices](/docs/serve/sign-in/#devices). The app then asks for a new link |
 | Switch between paired servers | Tap the server's name at the top of the home screen |
 | Pair another server | Tap `Add server` in the same list |
-| Give a server a name only this phone uses | Choose `Rename…` in the server's `⋮` menu in `Settings` |
+| Give a server a name only this phone uses | In `Settings`, tap the server, then `Rename…` |
 | Go back to the server's own name | Choose `Use the server's name` in the same sheet |
 
 By default, the app uses the server's own name. This is its host name until someone renames it for all devices in [Nodes](/docs/serve/nodes/) or `Linked machines`.
@@ -50,7 +50,7 @@ The app keeps one entry per server, whichever address you paired it at.
 - When you pair a server the app already has, for example first over Tailscale and then at its connect address, the app keeps the new sign-in. It adds the old entry's addresses, waiting messages, and drafts to it.
 - The app then signs the old device out of the server, so notifications arrive once. When the server cannot confirm that sign-out, the app says so, and you can sign the old device out in [Devices](/docs/serve/sign-in/#devices).
 - The app matches a server too old to send its ID at sign-in only by host name.
-- When two entries you paired earlier reach one server, `Paired servers` in `Settings` says so. `Merge` keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts.
+- When two entries you paired earlier reach one server, `Settings` says so. `Merge` keeps the entry that reached the server last, with the other's addresses, waiting messages, and drafts.
 - A merge preserves the name you gave the retained entry. If you did not name it, the app uses the other entry's custom name.
 
 ## Addresses
@@ -299,7 +299,9 @@ The row above the message box shows the mode (`Plan` or `Build`), model, effort,
 
 ### Devices and archived sessions
 
-`Settings` opens [`Usage`](#usage), [`Terminals`](#terminals), `Archived sessions`, and `Devices` for the server on the home screen.
+Search `Settings` by name or tap a group under `This phone` to change notifications, terminal controls or chat preferences. Tap a server to see its addresses and notification status.
+
+`This server` also opens [`Usage`](#usage), [`Terminals`](#terminals), `Archived sessions`, and `Devices` for the server on the home screen.
 
 - `Devices` shows how each signed-in device reaches the server, as in the [web UI](/docs/serve/sign-in/#devices). In another device's `⋮` menu, `Details` shows sign-in, last use, and expiry times. `Sign out` asks for confirmation. That device then needs a new link.
 - `Linked machines` below `Devices` marks the server as `Hub` and counts linked processes on its machine. It lists paired [nodes](/docs/serve/nodes/), their online status, and how each process connects. The rename button on a server or machine changes its name for every device.

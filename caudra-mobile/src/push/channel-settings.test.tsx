@@ -5,11 +5,11 @@ import { createStore } from "zustand/vanilla"
 
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store"
-import SettingsScreen from "~/app/settings"
 import { FOLLOWS_PATH } from "~/push/live"
 import { createPushManager, PushProvider } from "~/push/provider"
 import { DISTRIBUTOR_REQUIRED } from "~/push/registration"
 import type { Registry, RegistryState } from "~/servers/registry"
+import { NotificationSettings } from "~/settings/notifications"
 import { push, type PushChannel } from "../../modules/push"
 
 const SERVER = "server-1"
@@ -89,7 +89,7 @@ beforeEach(() => {
 
 test("settings mark the saved channel, and choosing Google moves each enabled server's subscription to it", async () => {
   offer([{ ...NTFY, saved: true }, GOOGLE])
-  await renderWithPush(<SettingsScreen />)
+  await renderWithPush(<NotificationSettings />)
   await waitFor(() => expect(native.registerInstance).toHaveBeenCalledWith(VAPID_KEY, SERVER))
   expect(screen.getByTestId(`push-channel-${NTFY.id}`)).toBeChecked()
   expect(screen.getByTestId("push-channel-google")).not.toBeChecked()
@@ -105,7 +105,7 @@ test("settings mark the saved channel, and choosing Google moves each enabled se
 
 test("a phone with no push channel says what to install, in settings and for the server", async () => {
   offer([])
-  await renderWithPush(<SettingsScreen />)
+  await renderWithPush(<NotificationSettings />)
   expect(await screen.findByTestId("push-no-channel")).toBeOnTheScreen()
   await waitFor(() => expect(screen.getAllByText(DISTRIBUTOR_REQUIRED)).toHaveLength(2))
   expect(native.registerInstance).not.toHaveBeenCalled()
