@@ -79,11 +79,29 @@ async function renderNewSession(state: Partial<AppState>, outcome: Partial<AppSt
 }
 
 test("starting from Workspace keeps the selected checkout and refuses a missing one", async () => {
-  const { store } = await renderNewSession({}, undefined, { draft: EMPTY_DRAFT, project: APP.id, checkout: FEATURE.id })
+  const { store } = await renderNewSession({}, undefined, { draft: EMPTY_DRAFT, projectId: APP.id, checkout: FEATURE.id })
   await fireEvent.press(screen.getByTestId("pick-worktree"))
   expect(screen.getByTestId("worktree-feature")).toBeChecked()
   await act(() => store.setState({ projectTree: [{ ...APP, worktrees: [MAIN] }] }))
   expect(screen.getByTestId("checkout-gone")).toBeTruthy()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  await fireEvent.press(screen.getByTestId(`worktree-${MAIN.id}`))
+  expect(screen.getByTestId("start-session")).toBeEnabled()
+})
+
+test("a missing Workspace project never starts in a different project with the same name as its ID", async () => {
+  await renderNewSession({ projectTree: [{ ...DOCS, name: APP.id }] }, undefined, { draft: EMPTY_DRAFT, projectId: APP.id })
+  expect(screen.getByTestId("project-gone")).toBeTruthy()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+})
+
+test("a missing remote never starts on the local machine without a new choice", async () => {
+  await renderNewSession({}, undefined, { draft: EMPTY_DRAFT, node: CLOSED.id, projectId: APP.id, checkout: FEATURE.id })
+  expect(screen.getByTestId("new-session-refusal")).toBeTruthy()
+  expect(screen.getByTestId("start-session")).toBeDisabled()
+  await fireEvent.press(screen.getByTestId("pick-machine"))
+  await fireEvent.press(screen.getByTestId("machine-self"))
+  expect(screen.getByTestId("start-session")).toBeEnabled()
 })
 
 test("starting runs the session in the chosen worktree on the chosen model, then leaves for its chat", async () => {

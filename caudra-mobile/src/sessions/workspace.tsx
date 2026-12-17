@@ -14,7 +14,7 @@ import { icons } from "~/ui/icons"
 import { IconButton } from "~/ui/icon-button"
 import { SessionList } from "~/sessions/session-list"
 
-type Scope = { node: NodeId; project: string; checkout?: string }
+type Scope = { node: NodeId; projectId: string; checkout?: string }
 type Machine = { id: NodeId; label: string; projects?: Project[] | null }
 const VIEWS = ["Projects", "Sessions"] as const
 
@@ -39,7 +39,7 @@ function Projects({ machines, pick }: { machines: Machine[]; pick: (scope?: Scop
         {!data.length && <Text className="py-3 text-muted-foreground">{machine.projects ? "No projects" : "Projects unavailable"}</Text>}
       </View>}
       renderItem={({ item: project, section: { machine } }) => {
-        const scope = { node: machine.id, project: project.id }
+        const scope = { node: machine.id, projectId: project.id }
         return <View className="border-b border-border pb-1">
           <Pressable accessibilityRole="button" onPress={() => pick(scope)} className="min-h-12 flex-row items-center gap-3 px-4 active:bg-muted">
             <Icon icon={icons.folder} /><Text className="flex-1 text-base font-semibold text-foreground" numberOfLines={1}>{project.name}</Text><Icon icon={icons.forward} size="sm" />
@@ -72,7 +72,7 @@ export function Workspace({ connection }: { connection: Pick<ServerConnection, "
   }, [online, projects, refreshNodes, refreshProjects])
   const machines: Machine[] = [{ id: SELF_NODE, label: serverName, projects: local }, ...nodes.map(node => ({ ...node, projects: remote[node.id] }))]
   const machine = machines.find(item => item.id === scope?.node)
-  const project = machine?.projects?.find(item => item.id === scope?.project)
+  const project = machine?.projects?.find(item => item.id === scope?.projectId)
   const checkout = project?.worktrees?.find(tree => tree.id === scope?.checkout)
   const pick = (next?: Scope) => { setScope(next); showProjects(false) }
   const sessions: ProjectSession[] = checkout ? checkout.sessions : scope?.checkout || !project ? [] : [...project.sessions, ...(project.worktrees ?? []).flatMap(tree => tree.sessions)]

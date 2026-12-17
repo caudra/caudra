@@ -115,7 +115,7 @@ test("Workspace opens a specific checkout and keeps its machine when starting a 
   await fireEvent.press(screen.getByText(tree.branch))
   expect(screen.getByText(tree.sessions[0].title)).toBeTruthy()
   await fireEvent.press(screen.getByLabelText("New session here"))
-  expect(router.push).toHaveBeenCalledWith({ pathname: "/new", params: { node: SELF_NODE, project: "app", checkout: tree.id } })
+  expect(router.push).toHaveBeenCalledWith({ pathname: "/new", params: { node: SELF_NODE, projectId: "app", checkout: tree.id } })
   await fireEvent.press(screen.getByTestId("nav-home"))
   expect(screen.getByTestId("nav-home")).toBeSelected()
 })
