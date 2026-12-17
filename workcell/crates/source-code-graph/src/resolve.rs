@@ -421,6 +421,14 @@ const JAVASCRIPT_BUILTIN_METHODS: &[&str] = &[
     "unshift",
     "values",
 ];
+/// Constructors and functions Rust's prelude brings into every module: a bare call to one reaches
+/// the tree only when the calling file defines it.
+const RUST_PRELUDE_FUNCTIONS: &[&str] = &["Err", "Ok", "Some", "drop"];
+/// Pointers a method call sees through to the type they hold: `store.save()` on an `Arc<Store>`.
+const RUST_SMART_POINTERS: &[&str] = &["Arc", "Box", "Rc"];
+/// What opens a Rust function's signature, before its name and parameter list.
+const RUST_FN_KEYWORD: &str = "fn ";
+const RUST_PATH_SEPARATOR: &str = "::";
 /// Shortest owner a receiver's spelling may name. `a.save()` says nothing about a type `A`.
 const MIN_RECEIVER_OWNER_LENGTH: usize = 3;
 /// Shortest receiver that names a type by a part of its name: `chatVariables` for
@@ -1135,19 +1143,43 @@ fn select_rust(
     referring_file: &SourceFile,
     compatible: Vec<&Definition>,
 ) -> Resolution {
-    let caller_owner = reference
+    let (macros, compatible): (Vec<&Definition>, Vec<&Definition>) = compatible
+        .into_iter()
+        .partition(|definition| definition.kind == SymbolKind::Macro);
+    let caller = reference
         .enclosing
-        .and_then(|caller| facts.definition(caller))
-        .and_then(|definition| definition.owner.as_deref());
+        .and_then(|caller| facts.definition(caller));
+    let caller_owner = caller.and_then(|definition| definition.owner.as_deref());
     match reference.call_form {
+        CallForm::Macro => {
+            if macros.is_empty() || rust.imported_from_outside(reference.file, &reference.name) {
+                return Resolution::Declined;
+            }
+            ladder(facts, reference, referring_file, &macros, true)
+        }
         CallForm::Bare => {
-            if rust.imported_from_outside(reference.file, &reference.name) {
+            if rust.imported_from_outside(reference.file, &reference.name)
+                || RUST_PRELUDE_FUNCTIONS.contains(&reference.name.as_str())
+                    && !compatible
+                        .iter()
+                        .any(|definition| definition.file == reference.file)
+            {
                 return Resolution::Declined;
             }
             free_ladder(facts, reference, referring_file, &compatible)
         }
         CallForm::Member => {
-            select_rust_member(reference, caller_owner, facts, referring_file, compatible)
+            let resolution =
+                select_rust_member(reference, caller_owner, facts, referring_file, compatible);
+            match reference
+                .receiver
+                .as_deref()
+                .zip(caller.and_then(|caller| caller.signature.as_deref()))
+                .and_then(|(receiver, signature)| parameter_type(signature, receiver))
+            {
+                Some(owner) => keep_owned(facts, resolution, owner),
+                None => resolution,
+            }
         }
         CallForm::Qualified => {
             let Some(qualifier) = reference.qualifier.as_deref() else {
@@ -1241,6 +1273,115 @@ fn select_rust_member(
         return Resolution::Declined;
     }
     ladder(facts, reference, referring_file, &methods, false)
+}
+
+/// The targets of a call on a typed parameter that its type owns, or every target when it owns none.
+///
+/// The type only narrows: it is matched by its last segment, which a type in another crate or an
+/// out-of-tree stub can share, and a closure parameter can shadow the typed one.
+fn keep_owned(facts: &Facts, resolution: Resolution, owner: &str) -> Resolution {
+    let Resolution::Bound {
+        tier,
+        targets,
+        name_only,
+    } = resolution
+    else {
+        return resolution;
+    };
+    let owned: Vec<NodeId> = targets
+        .iter()
+        .copied()
+        .filter(|&target| {
+            facts
+                .definition(target)
+                .is_some_and(|definition| definition.owner.as_deref() == Some(owner))
+        })
+        .collect();
+    Resolution::Bound {
+        tier,
+        targets: if owned.is_empty() { targets } else { owned },
+        name_only,
+    }
+}
+
+/// The type a Rust signature gives one of its parameters, as the last path segment of the type a
+/// method call on it reaches: `Store` for `store` in `fn f(store: &mut crate::Store)` and in
+/// `fn f(store: Arc<Store>)`. None for `impl Trait`, `dyn Trait`, a pattern, or a parameter the
+/// signature does not name.
+fn parameter_type<'signature>(
+    signature: &'signature str,
+    parameter: &str,
+) -> Option<&'signature str> {
+    let after_keyword = signature
+        .match_indices(RUST_FN_KEYWORD)
+        .find(|(index, _)| *index == 0 || signature[..*index].ends_with(' '))
+        .map(|(index, _)| &signature[index + RUST_FN_KEYWORD.len()..])?;
+    let mut depth = 0_usize;
+    let mut previous = ' ';
+    let mut start = None;
+    for (index, character) in after_keyword.char_indices() {
+        match (character, start) {
+            ('(', None) if depth == 0 => start = Some(index + 1),
+            ('<' | '(' | '[', _) => depth += 1,
+            ('>', _) if previous != '-' => depth = depth.saturating_sub(1),
+            (')' | ',', Some(from)) if depth == 0 => {
+                if let Some(found) = typed(&after_keyword[from..index], parameter) {
+                    return Some(found);
+                }
+                if character == ')' {
+                    return None;
+                }
+                start = Some(index + 1);
+            }
+            (')' | ']', _) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        previous = character;
+    }
+    None
+}
+
+/// The type of one `pattern: Type` parameter when its pattern binds `parameter`.
+fn typed<'text>(declaration: &'text str, parameter: &str) -> Option<&'text str> {
+    let (pattern, written) = declaration.split_once(':')?;
+    let pattern = pattern.trim();
+    (pattern.strip_prefix("mut ").unwrap_or(pattern) == parameter)
+        .then(|| reached_type(written))
+        .flatten()
+}
+
+/// The type a method call on a value of the written type reaches, with references, lifetimes and
+/// smart pointers seen through.
+fn reached_type(written: &str) -> Option<&str> {
+    let mut text = written.trim();
+    loop {
+        let stripped = text.trim_start_matches('&').trim_start();
+        let stripped = match stripped.strip_prefix('\'') {
+            Some(lifetime) => lifetime.split_once(' ').map_or("", |(_, rest)| rest),
+            None => stripped,
+        };
+        let stripped = stripped
+            .strip_prefix("mut ")
+            .unwrap_or(stripped)
+            .trim_start();
+        if stripped == text {
+            break;
+        }
+        text = stripped;
+    }
+    let (path, arguments) = match text.split_once('<') {
+        Some((path, rest)) => (path, Some(rest.strip_suffix('>')?)),
+        None => (text, None),
+    };
+    let name = path.rsplit(RUST_PATH_SEPARATOR).next()?.trim();
+    if RUST_SMART_POINTERS.contains(&name) {
+        return reached_type(arguments?);
+    }
+    (!name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_'))
+    .then_some(name)
 }
 
 /// A member call in Python or the JavaScript family: `value.name()`.
@@ -2173,6 +2314,95 @@ mod tests {
         {
             assert_eq!(binding(&graph, run, resolve.node), Binding::Absent);
         }
+    }
+
+    #[test_case("fn f(store: &Store) {", "store", Some("Store") ; "a reference")]
+    #[test_case("pub(crate) fn f(&self, mut store: &'a mut crate::db::Store) -> Self {", "store", Some("Store") ; "a mutable path behind a lifetime")]
+    #[test_case("fn f<F: Fn(u32) -> u32>(map: F, store: Arc<Box<Store>>) {", "store", Some("Store") ; "smart pointers after a generic closure")]
+    #[test_case("fn f(items: Vec<Store>) {", "items", Some("Vec") ; "a container")]
+    #[test_case("fn f(writer: impl Write) {", "writer", None ; "an impl trait")]
+    #[test_case("fn f(writer: &mut dyn Write) {", "writer", None ; "a trait object")]
+    #[test_case("fn f(other: Store) {", "store", None ; "a parameter the signature does not name")]
+    #[test_case("fn f(store: Sto…", "store", None ; "a cut signature")]
+    fn a_rust_signature_types_its_parameters(
+        signature: &str,
+        parameter: &str,
+        expected: Option<&str>,
+    ) {
+        assert_eq!(parameter_type(signature, parameter), expected);
+    }
+
+    #[test_case("Store", [Binding::Proven, Binding::Absent] ; "a type owning one target")]
+    #[test_case("Ledger", [Binding::Proven, Binding::Proven] ; "a type owning no target")]
+    fn a_typed_rust_parameter_only_narrows_a_call_to_its_types_method(
+        parameter_type: &str,
+        expected: [Binding; 2],
+    ) {
+        let (facts, graph) = graph_of(&[
+            (
+                "src/store.rs",
+                "pub struct Store;\nimpl Store { pub fn save(&self) {} }\n",
+            ),
+            (
+                "src/cache.rs",
+                "pub struct Cache;\nimpl Cache { pub fn save(&self) {} }\n",
+            ),
+            (
+                "src/app.rs",
+                &format!(
+                    "use crate::{{cache::Cache, store::Store}};\nfn run(store: &{parameter_type}) {{ store.save(); }}\n"
+                ),
+            ),
+        ]);
+        let run = node(&facts, "run");
+        assert_eq!(
+            [
+                binding(&graph, run, owned(&facts, "Store", "save")),
+                binding(&graph, run, owned(&facts, "Cache", "save"))
+            ],
+            expected
+        );
+    }
+
+    #[test_case("fn run() { format!(\"x\"); }", Binding::Absent, Binding::Absent ; "a macro the tree does not define")]
+    #[test_case("fn run() { trace!(\"x\"); }", Binding::Absent, Binding::Proven ; "a macro the tree defines")]
+    #[test_case("use tracing::trace;\nfn run() { trace!(\"x\"); }", Binding::Absent, Binding::Absent ; "a macro imported from outside the tree")]
+    #[test_case("fn run() { format(); trace(); }", Binding::Proven, Binding::Absent ; "function calls")]
+    fn a_rust_macro_invocation_reaches_only_a_macro(
+        caller_source: &str,
+        format_binding: Binding,
+        trace_binding: Binding,
+    ) {
+        let (facts, graph) = graph_of(&[
+            ("src/fmt.rs", "pub fn format() {}\n"),
+            ("src/log.rs", "macro_rules! trace { ($($t:tt)*) => {}; }\n"),
+            ("src/app.rs", caller_source),
+        ]);
+        let run = node(&facts, "run");
+        assert_eq!(
+            [
+                binding(&graph, run, node(&facts, "format")),
+                binding(&graph, run, node(&facts, "trace"))
+            ],
+            [format_binding, trace_binding]
+        );
+    }
+
+    #[test_case("fn run(x: u32) { drop(x); }", &[("src/pool.rs", Binding::Absent)] ; "the prelude")]
+    #[test_case(
+        "fn drop(x: u32) {}\nfn run(x: u32) { drop(x); }",
+        &[("src/app.rs", Binding::Proven), ("src/pool.rs", Binding::Absent)]
+        ; "a drop the file defines"
+    )]
+    fn a_rust_prelude_call_binds_only_a_definition_in_its_own_file(
+        caller_source: &str,
+        expected: &[(&str, Binding)],
+    ) {
+        let (facts, graph) = graph_of(&[
+            ("src/pool.rs", "pub fn drop(x: u32) {}\n"),
+            ("src/app.rs", caller_source),
+        ]);
+        assert_eq!(bindings_by_path(&facts, &graph, "run", "drop"), expected);
     }
 
     #[test_case("pkg/utils.py" ; "a module file")]

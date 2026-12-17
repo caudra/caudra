@@ -30,6 +30,8 @@ pub(crate) const STANDARD_CRATE_ROOTS: &[&str] = &["std", "core", "alloc"];
 const PATH_SEPARATOR: &str = "::";
 /// The grammar field most languages use to separate a definition's head from its body.
 const BODY_FIELD: &str = "body";
+/// Rust's `name!(..)`, the one call form only a macro definition answers.
+const MACRO_INVOCATION_KIND: &str = "macro_invocation";
 const PARAMETERS_FIELD: &str = "parameters";
 const PARAMETER_LIST_FIELD: &str = "parameter_list";
 /// Every field extraction looks up, the only ones the guest checks against native tree-sitter.
@@ -452,7 +454,9 @@ pub fn extract_from_tree<'tree>(
                 if kind == ReferenceKind::Import {
                     mention(&name);
                 }
-                let call_form = if receiver_node.is_some() {
+                let call_form = if node.kind() == MACRO_INVOCATION_KIND {
+                    CallForm::Macro
+                } else if receiver_node.is_some() {
                     CallForm::Member
                 } else if qualifier_node.is_some() {
                     CallForm::Qualified

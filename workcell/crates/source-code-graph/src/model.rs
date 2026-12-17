@@ -179,6 +179,8 @@ pub enum CallForm {
     Member,
     /// `Scope::name()`: a call through a path that names its scope.
     Qualified,
+    /// `name!()`: a macro invocation, which only a macro definition answers.
+    Macro,
 }
 
 impl CallForm {
@@ -188,6 +190,7 @@ impl CallForm {
             Self::Bare => "bare",
             Self::Member => "member",
             Self::Qualified => "qualified",
+            Self::Macro => "macro",
         }
     }
 }
