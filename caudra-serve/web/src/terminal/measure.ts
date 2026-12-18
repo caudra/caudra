@@ -12,6 +12,40 @@ export function renderService(xterm: XTerm): RenderService {
   return (xterm as unknown as { _core: { _renderService: RenderService } })._core._renderService
 }
 
+interface RowRenderer {
+  renderRows: (start: number, end: number) => void
+}
+
+/** The part of xterm's renderer that holds a hidden terminal's refreshes until it shows. */
+interface PausingRenderService {
+  _isPaused: boolean
+  _needsFullRefresh: boolean
+  _renderer: { value?: RowRenderer }
+  setRenderer: (renderer: RowRenderer) => void
+}
+
+/** xterm holds a hidden terminal's refreshes until it shows, but a selection, a focus or a blur
+ * still has its renderer draw rows. Hidden, the DOM renderer measures every glyph at width zero,
+ * caches none, and lays out the page once a glyph, which stalls it for seconds. Here those rows
+ * wait for the full refresh xterm draws as the terminal shows. */
+export function drawOnlyWhileShown(xterm: XTerm) {
+  const service = renderService(xterm) as unknown as PausingRenderService
+  const hold = (renderer: RowRenderer | undefined) => {
+    if (renderer === undefined) return
+    const draw = renderer.renderRows.bind(renderer)
+    renderer.renderRows = (start, end) => {
+      if (service._isPaused) service._needsFullRefresh = true
+      else draw(start, end)
+    }
+  }
+  hold(service._renderer.value)
+  const setRenderer = service.setRenderer.bind(service)
+  service.setRenderer = (renderer) => {
+    hold(renderer)
+    setRenderer(renderer)
+  }
+}
+
 /** A mouse event as xterm's private mouse service reports it: the cell counted from zero, the
  * pixel within the screen, and xterm's `CoreMouseButton` and `CoreMouseAction` numbers. */
 interface CoreMouseEvent {

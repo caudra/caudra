@@ -5,6 +5,7 @@ import type { PlacedMark } from "@/terminal/link"
 import { renderService } from "#web/terminal/measure"
 import { openTerminalSession, type TerminalSession, type TerminalSessionHost } from "#web/terminal/session"
 import { LONG_PRESS_MS, type Point } from "#web/terminal/touch"
+import { FakeObserver, fakeIntersections, restoreIntersections } from "#web/test/intersection"
 
 const OPTIONS = { fontSize: DEFAULT_FONT_SIZE, predict: "always" } as const
 const encoder = new TextEncoder()
@@ -45,6 +46,28 @@ afterEach(() => {
     const element = session.xterm.element?.parentElement
     session.dispose()
     element?.remove()
+  }
+})
+
+const HIDDEN_OUTPUT = "written while hidden"
+
+const nextFrame = () => new Promise<void>((done) => requestAnimationFrame(() => done()))
+
+test("a hidden terminal draws no rows when its selection changes, and draws them as it shows", async () => {
+  fakeIntersections()
+  try {
+    const session = open({})
+    const rows = session.xterm.element!.querySelector(".xterm-rows")!
+    FakeObserver.reportWithin(document.body, false)
+    await draw(session, HIDDEN_OUTPUT)
+    session.xterm.selectAll()
+    await nextFrame()
+    expect(rows.textContent).not.toContain(HIDDEN_OUTPUT)
+    FakeObserver.reportWithin(document.body, true)
+    await nextFrame()
+    expect(rows.textContent).toContain(HIDDEN_OUTPUT)
+  } finally {
+    restoreIntersections()
   }
 })
 

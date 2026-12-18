@@ -11,7 +11,7 @@ import { fileLinks, lineText, type FileRef } from "@/terminal/file-links"
 import { DEFAULT_PREDICT, type Grid, type PredictEvent, type PredictSetting, shown as predicted, startPredictor, step } from "@/terminal/predict"
 import { extraKeyBytes, isLatch, LATCHES, withAlt, withControl, withFn, type KeyRowKey, type Latch } from "#web/terminal/extra-keys"
 import { linkHandler, type OpenWindow } from "#web/terminal/links"
-import { coreMouseService, measuredSize, renderService } from "#web/terminal/measure"
+import { coreMouseService, drawOnlyWhileShown, measuredSize, renderService } from "#web/terminal/measure"
 import { attachOsc, capabilityAnswers, clipboardAnswer, PromptMarks, type OscTerminator, type TerminalSignals } from "#web/terminal/osc"
 import { PredictionOverlay } from "#web/terminal/overlay"
 import { pageRenderer } from "#web/terminal/renderer"
@@ -294,6 +294,7 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
   // without a stacking context of their own they would cover what the page draws after the element.
   element.style.isolation = ISOLATE
   withStyleNonce(() => xterm.open(element))
+  drawOnlyWhileShown(xterm)
   drawWithWebgl(xterm)
   element.style.setProperty("--terminal-font", fontFamily)
   element.style.setProperty("--terminal-font-size", `${options.fontSize}px`)
