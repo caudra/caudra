@@ -3173,7 +3173,7 @@ const SCREENSHOT_AFTER: Param = Param::optional(
 pub static COMPUTER_DOC: ModuleDoc = ModuleDoc {
     cues: &["computer", "sandbox", "virtual machine", "linux box"],
     namespace: COMPUTER_MODULE,
-    summary: "`computer`: Linux computers in microVMs that `caudra serve` runs; sandboxes, running commands, files, terminals",
+    summary: "`computer`: Linux microVMs; sandboxes, shells, desktops",
     page: "computer: Linux computers, each a microVM with its own disk, that `caudra serve` runs and the user sees on its Computers page. A computer is named by `name` and boots from an image that `images` lists. Creating, starting, stopping or removing one, and uploading a file into one, asks the user every time, unless they run Caudra with `--yolo`. Other calls ask as shell commands do, and what the user allows holds only in that computer: nothing allowed on this machine reaches a computer. A command denied on this machine is denied in every computer, whether `exec` runs it or a line `send` submits does, and a denied command pattern denies every command in a computer, since a pattern cannot be checked there. Keys holding a control other than Tab and Enter, such as Ctrl-U or an arrow key, ask every time, since the line they leave cannot be read from them. Changing a terminal another session opened asks every time, and reading one asks once a session. `exec` runs a command to the end; `terminal` opens a shell you drive with `send` and read with `since` or `screen`.\n\
 Example: `await computer.create(\"box\", \"ubuntu\")`, then `const run = await computer.exec(\"box\", \"uname -a\")` and `run.output`.",
     members: &[
