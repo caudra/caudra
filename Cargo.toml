@@ -85,6 +85,10 @@ workspace-hack.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["event", "pipe", "termios"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+base64.workspace = true
+shell-words.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 zip.workspace = true
 

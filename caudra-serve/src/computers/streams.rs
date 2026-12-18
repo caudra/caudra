@@ -61,6 +61,13 @@ impl Streams {
         ));
         Some(stream)
     }
+
+    /// Whether a viewer watches computer `computer`'s desktop.
+    pub(super) fn viewed(&self, computer: ComputerId) -> bool {
+        lock(&self.0)
+            .get(&computer)
+            .is_some_and(|stream| stream.strong_count() > 0)
+    }
 }
 
 pub(super) struct Stream {

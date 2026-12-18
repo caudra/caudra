@@ -796,6 +796,7 @@ impl LinkedProcess {
                 stop.clone(),
             ));
             runtime.spawn(Arc::clone(&computers).reconcile());
+            runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
             computers
         });
         let node_state = Arc::new(NodeState {

@@ -80,7 +80,7 @@ pub struct ComputersConfig {
     pub max_running: u32,
     #[config(
         default = DEFAULT_IDLE_STOP_MINUTES,
-        desc = "Reserved for stopping a computer after this many idle minutes. Caudra does not stop idle computers yet"
+        desc = "Minutes a running computer may sit idle before `caudra serve` stops it: no terminal open in it, no desktop viewer, and no command, run or agent call. `0` never stops one"
     )]
     pub idle_stop_minutes: u32,
     #[config(

@@ -14,13 +14,13 @@ const ALLOW_ONCE: &str = "Allow once";
 /// `allow:<lifetime>:<option>`.
 const OPTION_PREFIX: &str = "allow:";
 const OPTION_SEPARATOR: char = ':';
-/// The lifetimes a computer's options are offered for. A computer's ID names one computer
-/// wherever the project is, so a grant for every project would reach no further than one for
-/// this project.
-const COMPUTER_LIFETIMES: [PermissionLifetime; 3] = [
+/// The lifetimes a computer's options are offered for, each where the grant allows it, as the
+/// terminal UI and the web offer them.
+const COMPUTER_LIFETIMES: [PermissionLifetime; 4] = [
     PermissionLifetime::Once,
     PermissionLifetime::Conversation,
     PermissionLifetime::Project,
+    PermissionLifetime::Global,
 ];
 
 pub fn permission_options() -> Vec<PermissionOption> {
@@ -79,8 +79,12 @@ pub fn computer_options(request: &PermissionRequest) -> Vec<PermissionOption> {
                             format!("Allow {} this session", option.label),
                             PermissionOptionKind::AllowAlways,
                         ),
-                        PermissionLifetime::Project | PermissionLifetime::Global => (
-                            format!("Always allow {}", option.label),
+                        PermissionLifetime::Project => (
+                            format!("Always allow {} in this project", option.label),
+                            PermissionOptionKind::AllowAlways,
+                        ),
+                        PermissionLifetime::Global => (
+                            format!("Always allow {} in every project", option.label),
                             PermissionOptionKind::AllowAlways,
                         ),
                     };
@@ -196,6 +200,8 @@ mod tests {
     const COMPUTER_TOOL: &str = "computer";
     const PROJECT: &str = "/project";
     const OWNER: &str = "caudra";
+    const FILE_RESOURCE: &str = "computer_file";
+    const DESKTOP_RESOURCE: &str = "computer_desktop";
 
     fn computer_request() -> PermissionRequest {
         computer_request_asked(false)
@@ -203,18 +209,30 @@ mod tests {
 
     /// A command in a computer, `every_time` when nothing may cover it but this call's answer.
     fn computer_request_asked(every_time: bool) -> PermissionRequest {
+        computer_call(
+            ComputerAction::Exec,
+            PermissionResourceKind::Command,
+            PermissionResourceAccess::Execute,
+            every_time,
+        )
+    }
+
+    /// A call that does `action` in a computer, on a resource of `kind`.
+    fn computer_call(
+        action: ComputerAction,
+        kind: PermissionResourceKind,
+        access: PermissionResourceAccess,
+        every_time: bool,
+    ) -> PermissionRequest {
         let resource = PermissionResource {
-            kind: PermissionResourceKind::Command,
+            kind,
             value: COMMAND.into(),
-            access: Some(PermissionResourceAccess::Execute),
+            access: Some(access),
             protected: every_time,
             requires_prompt: every_time,
             attributes: BTreeMap::from([
                 (COMPUTER_ATTRIBUTE.into(), COMPUTER_ID.into()),
-                (
-                    COMPUTER_ACTION_ATTRIBUTE.into(),
-                    ComputerAction::Exec.as_str().into(),
-                ),
+                (COMPUTER_ACTION_ATTRIBUTE.into(), action.as_str().into()),
                 (NORMALIZED_COMMAND_ATTRIBUTE.into(), COMMAND.into()),
             ]),
         };
@@ -266,6 +284,26 @@ mod tests {
                 .any(|option| option.id == COMPUTER_OPTION),
             !every_time
         );
+        assert_eq!(ids, expected);
+    }
+
+    /// A grant of every such call in the computer is offered for each lifetime the terminal UI
+    /// offers it for: desktop input for the session at most.
+    #[test_case(ComputerAction::Write, PermissionResourceKind::Custom { name: FILE_RESOURCE.into() }, PermissionResourceAccess::Write, &["allow:once:allow_exact", "allow:conversation:allow_in_computer", "allow:project:allow_in_computer", "allow:global:allow_in_computer", REJECT_ONCE_ID, REJECT_ALWAYS_ID] ; "a_file_write")]
+    #[test_case(ComputerAction::Gui, PermissionResourceKind::Custom { name: DESKTOP_RESOURCE.into() }, PermissionResourceAccess::Write, &["allow:once:allow_exact", "allow:conversation:allow_in_computer", REJECT_ONCE_ID, REJECT_ALWAYS_ID] ; "desktop_input")]
+    fn a_computer_grant_is_offered_for_every_lifetime_it_allows(
+        action: ComputerAction,
+        kind: PermissionResourceKind,
+        access: PermissionResourceAccess,
+        expected: &[&str],
+    ) {
+        let request = computer_call(action, kind, access, false);
+
+        let ids: Vec<String> = computer_options(&request)
+            .into_iter()
+            .map(|option| option.option_id.0.to_string())
+            .collect();
+
         assert_eq!(ids, expected);
     }
 

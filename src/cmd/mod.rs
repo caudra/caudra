@@ -673,7 +673,9 @@ pub fn dispatch(
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
-        Some(Command::Computer { action }) => return computer::run(action, &cli).map(Finish::Exit),
+        Some(Command::Computer { node, action }) => {
+            return computer::run(action, node, &cli).map(Finish::Exit);
+        }
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

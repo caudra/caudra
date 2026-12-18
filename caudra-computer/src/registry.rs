@@ -95,9 +95,10 @@ pub enum RegistryError {
     #[error("{0}")]
     Invalid(String),
     #[error(
-        "{max} computers are running, the most `[computers] max_running` allows; stop one first"
+        "{max} computers are running, the most `[computers] max_running` allows: {}. Stop one first",
+        running.join(", ")
     )]
-    TooManyRunning { max: u32 },
+    TooManyRunning { max: u32, running: Vec<String> },
     #[error("computer `{0}` is running; stop it first")]
     Running(String),
     #[error("computer `{0}` has no VM anymore; remove it and create it again")]
@@ -903,15 +904,16 @@ impl Computers {
 
     async fn ensure_capacity(&self) -> Result<(), RegistryError> {
         let max = self.config.max_running;
-        let running = self
+        let running: Vec<String> = self
             .backend
             .list()
             .await?
-            .iter()
+            .into_iter()
             .filter(|info| info.state.is_up())
-            .count();
-        if running >= usize::try_from(max).unwrap_or(usize::MAX) {
-            return Err(RegistryError::TooManyRunning { max });
+            .map(|info| info.name)
+            .collect();
+        if running.len() >= usize::try_from(max).unwrap_or(usize::MAX) {
+            return Err(RegistryError::TooManyRunning { max, running });
         }
         Ok(())
     }
@@ -1939,16 +1941,18 @@ mod tests {
             };
             let computers = fixture.open_with(config).await.computers;
             computers.create(request(NAME, IMAGE)).await.unwrap();
-            assert!(matches!(
-                computers.create(request(OTHER, IMAGE)).await,
-                Err(RegistryError::TooManyRunning { max: 1 })
-            ));
+            let refused = computers.create(request(OTHER, IMAGE)).await.unwrap_err();
+            assert!(
+                matches!(&refused, RegistryError::TooManyRunning { max: 1, running } if running == &[NAME]),
+                "{refused:?}"
+            );
+            assert!(refused.to_string().contains(NAME), "{refused}");
             assert_unknown(computers.get(OTHER).await, OTHER);
             computers.stop(NAME, None).await.unwrap();
             computers.create(request(OTHER, IMAGE)).await.unwrap();
             assert!(matches!(
                 computers.start(NAME, None).await,
-                Err(RegistryError::TooManyRunning { max: 1 })
+                Err(RegistryError::TooManyRunning { max: 1, running }) if running == [OTHER]
             ));
             computers.start(OTHER, None).await.unwrap();
         });
@@ -1971,7 +1975,9 @@ mod tests {
 
             let refused = [&first, &second]
                 .into_iter()
-                .filter(|created| matches!(created, Err(RegistryError::TooManyRunning { max: 1 })))
+                .filter(|created| {
+                    matches!(created, Err(RegistryError::TooManyRunning { max: 1, .. }))
+                })
                 .count();
             assert_eq!(refused, 1, "{first:?} {second:?}");
             assert_eq!(computers.list().await.unwrap().len(), 1);

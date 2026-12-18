@@ -3,12 +3,14 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { linkedNode, listing, LINKED } from "@/chat/machine/fixtures"
 import { computersPath, type Computer } from "@/computers/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
 import { createAppStore, StoreContext } from "@/store"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
-import { closeTerminalLabel, ComputerDetailPage, DESKTOP, DESKTOP_NOT_RUNNING, DESKTOP_STARTING, DETAILS, NOT_RUNNING, noComputer } from "./computer-detail"
+import { closeTerminalLabel, ComputerDetailPage, DESKTOP, DESKTOP_NOT_RUNNING, DESKTOP_STARTING, DETAILS, NOT_RUNNING, noComputer, OFFLINE_DETAIL, OFFLINE_UNLISTED_DETAIL } from "./computer-detail"
 
 const LIST = computersPath()
 const RUNTIME = `${LIST}/runtime`
@@ -19,6 +21,8 @@ const TERMINAL_ID = 3
 const OTHER_TERMINAL_ID = 4
 const NOT_CLOSED = "the terminal did not close"
 const DESKTOP_FAILED = "its start command was killed"
+const LINKED_LIST = computersPath(LINKED)
+const ACTIONS = ["computer-start", "computer-stop", "computer-menu", "computer-open-terminal", "computer-open-desktop"]
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -38,12 +42,15 @@ function computer(name: string, state: Computer["state"]): Computer {
 const settled = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
-/** Computer `name`'s page on a server that lists `computers` and holds a terminal in `dev` and one in `web`. */
-async function mount(name: string, computers: Computer[]) {
+/** Computer `name`'s page on `node`, linked to `nodes`, whose server lists `computers` and holds a terminal in `dev` and
+ * one in `web`. */
+async function mount(name: string, computers: Computer[], node: NodeId = SELF_NODE, nodes: LinkedNode[] = []) {
+  const read: string[] = []
   const store = createAppStore({
     fetch: async (requested) => {
       const path = String(requested)
-      if (path === LIST) return Response.json(computers)
+      read.push(path)
+      if (path === LIST || path === LINKED_LIST) return Response.json(computers)
       if (path === RUNTIME) return Response.json({ installed: true, install: { state: "idle" } })
       return new Promise<Response>(() => undefined)
     },
@@ -57,25 +64,26 @@ async function mount(name: string, computers: Computer[]) {
   const closeTerminal = mock(async (_id: number, _node?: NodeId) => NOT_CLOSED)
   store.setState({
     connection: "online",
+    nodeListing: listing(...nodes),
     closeTerminal,
     terminals: [
       { id: TERMINAL_ID, cwd: "/home/ubuntu", command: null, exited: false, computer: NAME },
       { id: OTHER_TERMINAL_ID, cwd: "/", command: null, exited: false, computer: OTHER },
     ],
   })
-  const router = appRouter(createMemoryHistory({ initialEntries: [`/hub/computers/self/${name}`] }))
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/hub/computers/${node}/${name}`] }))
   await router.load()
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   mounted.push(root)
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <TooltipProvider><ComputerDetailPage node={SELF_NODE} name={name} /></TooltipProvider>
+        <TooltipProvider><ComputerDetailPage node={node} name={name} /></TooltipProvider>
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))
   await settled()
-  return { closeTerminal }
+  return { closeTerminal, read, store }
 }
 
 test("a computer's page lists its own terminals, names each close button, and says why one did not close", async () => {
@@ -135,4 +143,22 @@ test("a ready desktop shows in its tab, with a way to open it in a tab of its ow
 test("a computer the server does not list says so", async () => {
   await mount(NAME, [computer(OTHER, "running")])
   expect(testId("computer-missing")!.textContent).toBe(noComputer(NAME))
+})
+
+test("a computer on a machine that went offline shows as last listed and offers nothing", async () => {
+  const { store } = await mount(NAME, [computer(NAME, "running")], LINKED, [linkedNode()])
+  expect(testId("computer-stop")).not.toBeNull()
+  await act(async () => store.setState({ nodeListing: listing(linkedNode(undefined, { online: false })) }))
+
+  expect(testId("computer-offline")!.textContent).toBe(OFFLINE_DETAIL)
+  expect(testId("computer-details")).not.toBeNull()
+  expect(ACTIONS.map(testId)).toEqual(ACTIONS.map(() => null))
+  expect(document.querySelector('[role="tab"]')).toBeNull()
+})
+
+test("a computer's page opened while its machine is offline says so and never asks the machine", async () => {
+  const { read } = await mount(NAME, [computer(NAME, "running")], LINKED, [linkedNode(undefined, { online: false })])
+  expect(testId("computer-offline")!.textContent).toBe(OFFLINE_UNLISTED_DETAIL)
+  expect(ACTIONS.map(testId)).toEqual(ACTIONS.map(() => null))
+  expect(read.filter((path) => path.startsWith(LINKED_LIST))).toEqual([])
 })

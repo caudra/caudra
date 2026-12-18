@@ -6,7 +6,7 @@ import type { Computer, ComputerImage } from "@/computers/api"
 import { creatorText, desktopText, imageText, isRunning, resourcesText } from "@/computers/text"
 import { useComputerLogs, useComputerTerminals, useNodeComputers } from "@/headless/use-computers"
 import { nodeIdSchema, type NodeId } from "@/lib/node"
-import { machineLabel, useApp } from "@/store"
+import { machineLabel, nodeOffline, useApp } from "@/store"
 import { NO_STATUS, terminalKey } from "@/store/terminals"
 import { terminalName, type TerminalInfo } from "@/terminal/api"
 import { When } from "#web/apps/manage/parts"
@@ -41,6 +41,8 @@ export const DESKTOP = "Desktop"
 export const DESKTOP_NOT_RUNNING = "Start the computer to see its desktop."
 export const DESKTOP_STARTING = "The desktop is starting."
 export const OPEN_IN_TAB = "Open in a tab"
+export const OFFLINE_DETAIL = "This machine is offline. The computer shows as last listed, and you can use it once the machine reconnects."
+export const OFFLINE_UNLISTED_DETAIL = "This machine is offline. The computer shows here once the machine reconnects."
 const LOADING_DESKTOP = "Loading the desktop…"
 
 const DesktopView = lazy(() => import("./desktop-view").then((module) => ({ default: module.DesktopView })))
@@ -163,9 +165,10 @@ function DetailsSection({ computer, images }: { computer: Computer; images: Comp
 }
 
 /** Computer `name` on `node`: its state and actions, its terminals, its desktop when it has one, the end of its logs, and
- * what it was created with. */
+ * what it was created with. While `node` is offline, only what it was created with, as last listed. */
 export function ComputerDetailPage({ node, name }: { node: NodeId; name: string }) {
-  const { listing, error, images } = useNodeComputers(node)
+  const offline = useApp((state) => nodeOffline(state, node))
+  const { listing, error, images } = useNodeComputers(node, !offline)
   const refresh = useApp((state) => state.refreshComputers)
   const navigate = useNavigate()
   const machine = useApp((state) => machineLabel(state, node))
@@ -176,10 +179,17 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
         <ArrowLeftIcon aria-hidden className="size-4" />
         {ALL_COMPUTERS}
       </Link>
-      {error && <FailedRead refusal={error} retry={() => void refresh(node)} data-testid="computers-failed" />}
-      {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTER}</p>}
+      {offline && <Notice tone="warning" data-testid="computer-offline">{listing === null ? OFFLINE_UNLISTED_DETAIL : OFFLINE_DETAIL}</Notice>}
+      {error && !offline && <FailedRead refusal={error} retry={() => void refresh(node)} data-testid="computers-failed" />}
+      {listing === null && !error && !offline && <p role="status" className="text-sm text-muted-foreground">{LOADING_COMPUTER}</p>}
       {listing && !computer && <EmptyState data-testid="computer-missing">{noComputer(name)}</EmptyState>}
-      {computer && (
+      {computer && offline && (
+        <>
+          <PageHeader title={computer.name} topic="computers" description={`${imageText(computer, images)} · ${resourcesText(computer)}`} />
+          <DetailsSection computer={computer} images={images} />
+        </>
+      )}
+      {computer && !offline && (
         <>
           <PageHeader
             title={computer.name}

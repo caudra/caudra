@@ -1703,8 +1703,9 @@ version = 14
 # Type: u32, at least 1.
 # max_running = 4
 
-# Reserved for stopping a computer after this many idle minutes. Caudra does
-# not stop idle computers yet.
+# Minutes a running computer may sit idle before `caudra serve` stops it: no
+# terminal open in it, no desktop viewer, and no command, run or agent call.
+# `0` never stops one.
 # Type: u32.
 # idle_stop_minutes = 60
 

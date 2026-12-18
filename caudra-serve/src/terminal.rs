@@ -2637,6 +2637,22 @@ impl Terminals {
         Ok(())
     }
 
+    /// Whether a terminal that has not exited runs inside computer `computer`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn runs_inside(&self, computer: ComputerId) -> bool {
+        self.open()
+            .places
+            .values()
+            .filter_map(|place| place.terminal.as_ref())
+            .any(|terminal| {
+                terminal
+                    .computer
+                    .as_ref()
+                    .is_some_and(|inside| inside.id == computer)
+                    && !terminal.shared.exited()
+            })
+    }
+
     /// Closes every terminal started inside one of `roots`, counted where
     /// its directory is written or leads, as [`Self::claim`] counts them,
     /// and says how many, apart from those below `except`. Refused, closing

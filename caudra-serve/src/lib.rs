@@ -922,6 +922,8 @@ impl Server {
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
         #[cfg(target_os = "linux")]
         runtime.spawn(Arc::clone(&computers).reconcile());
+        #[cfg(target_os = "linux")]
+        runtime.spawn(Arc::clone(&computers).stop_idle(Arc::clone(&terminals)));
         #[cfg(all(test, target_os = "linux"))]
         let computers_held = Arc::clone(&computers);
         let cause = StopCause::default();

@@ -29,8 +29,9 @@ use caudra_computer::runtime::home;
 use caudra_computer::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
 use caudra_config::ComputersConfig;
 use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
 use caudra_storage::computers::ComputerStore;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{ComputerId, SessionId};
 use caudra_storage::sessions::SessionName;
 use serde::Serialize;
 use thiserror::Error;
@@ -40,11 +41,12 @@ use tokio::task::JoinError;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::ComputerRefusal;
 use super::codrive::CoDrives;
 use super::streams::Streams;
+use super::{ComputerRefusal, stopped};
 use crate::link::spawn_blocking;
 use crate::node::{NodeChanges, SessionNames};
+use crate::terminal::Terminals;
 
 /// Set to `1` in a debug build, computers run on the in-memory backend, with an in-memory
 /// kernel that starts missing, for the web e2e tests.
@@ -64,6 +66,9 @@ const FAKE_USER: &str = "ubuntu";
 /// changed elsewhere: a computer that crashed, or one `caudra computer` started or removed.
 const RECONCILE_EVERY: Duration = Duration::from_secs(15);
 const KERNEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How often the running computers are checked for one idle past `[computers] idle_stop_minutes`.
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
+const MILLIS_PER_MINUTE: u64 = 60 * 1000;
 
 /// Where the guest kernel stands, and its download.
 #[derive(Debug, Serialize)]
@@ -413,6 +418,69 @@ impl ComputerService {
         }
     }
 
+    /// Stops each computer idle past `[computers] idle_stop_minutes`, checked each
+    /// [`IDLE_CHECK_EVERY`] until the server stops. A terminal in `terminals` running inside a
+    /// computer keeps it busy.
+    pub(crate) async fn stop_idle(self: Arc<Self>, terminals: Arc<Terminals>) {
+        let mut every = time::interval(IDLE_CHECK_EVERY);
+        every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {}
+                () = self.stop.cancelled() => return,
+            }
+            self.stop_idle_at(now_millis(), |computer| terminals.runs_inside(computer))
+                .await;
+        }
+    }
+
+    /// Stops the running computers that no viewer watches, that `busy` does not hold, and that
+    /// nothing used for `[computers] idle_stop_minutes` before `now_ms`, and names them. Stops
+    /// none with 0 minutes, or before something opened the computers.
+    async fn stop_idle_at(
+        self: &Arc<Self>,
+        now_ms: u64,
+        busy: impl Fn(ComputerId) -> bool,
+    ) -> Vec<String> {
+        let minutes = self.config.idle_stop_minutes;
+        if minutes == 0 {
+            return Vec::new();
+        }
+        let Some(computers) = self.opened.lock().await.clone() else {
+            return Vec::new();
+        };
+        let listed = match computers.list().await {
+            Ok(listed) => listed,
+            Err(error) => {
+                tracing::debug!(%error, "could not list the computers to stop idle ones");
+                return Vec::new();
+            }
+        };
+        let idle_ms = u64::from(minutes) * MILLIS_PER_MINUTE;
+        let mut idle_stopped = Vec::new();
+        for computer in listed {
+            let id = computer.record.id;
+            if !computer.state.is_some_and(ComputerState::is_up)
+                || now_ms.saturating_sub(computer.record.used_ms) < idle_ms
+                || busy(id)
+                || self.streams.viewed(id)
+            {
+                continue;
+            }
+            let name = computer.record.name;
+            match stopped(self, name.clone(), Some(id)).await {
+                Ok(_) => {
+                    tracing::info!(computer = %name, idle_minutes = minutes, "stopped an idle computer");
+                    idle_stopped.push(name);
+                }
+                Err(error) => {
+                    tracing::warn!(computer = %name, %error, "an idle computer did not stop");
+                }
+            }
+        }
+        idle_stopped
+    }
+
     pub(crate) async fn runtime(&self) -> Result<RuntimeStatus, ComputerRefusal> {
         Ok(self.status_of(&self.kernel().await?))
     }
@@ -538,11 +606,16 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use std::future::Future;
 
+    use caudra_computer::registry::{CreateRequest, USER_CREATOR};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::runtime::Builder;
 
     use super::*;
+
+    const IDLE_MINUTES: u32 = 30;
+    const NAME: &str = "dev";
+    const IMAGE: &str = "ubuntu:24.04";
 
     struct Rig {
         _state: TempDir,
@@ -683,5 +756,57 @@ mod tests {
 
         assert!(status.installed);
         assert_eq!(status.install, Install::Idle);
+    }
+
+    /// A running computer last used `minutes_unused` ago, where it idles after
+    /// [`IDLE_MINUTES`] or never with `idle_stop_minutes`, stops unless a terminal runs inside.
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES, false, true ; "an_idle_computer")]
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES - 1, false, false ; "one_used_lately")]
+    #[test_case(IDLE_MINUTES, IDLE_MINUTES, true, false ; "one_a_terminal_runs_inside")]
+    #[test_case(0, IDLE_MINUTES, false, false ; "with_idle_stop_off")]
+    fn idle_stop_stops_a_running_computer(
+        idle_stop_minutes: u32,
+        minutes_unused: u32,
+        terminal: bool,
+        stops: bool,
+    ) {
+        let state = TempDir::new().unwrap();
+        let service = Arc::new(ComputerService::new(
+            StateDir::from_path(state.path().to_owned()),
+            ComputersConfig {
+                idle_stop_minutes,
+                ..ComputersConfig::default()
+            },
+            NodeChanges::default(),
+            CancellationToken::new(),
+        ));
+
+        let (idle_stopped, after) = run(async {
+            let created = service
+                .mutate(|computers| async move {
+                    let request = CreateRequest {
+                        name: NAME.to_owned(),
+                        image: IMAGE.to_owned(),
+                        created_by: USER_CREATOR.to_owned(),
+                        ..CreateRequest::default()
+                    };
+                    Ok(computers.create(request).await?)
+                })
+                .await
+                .unwrap();
+            let now = created.record.used_ms + u64::from(minutes_unused) * MILLIS_PER_MINUTE;
+            let idle_stopped = service.stop_idle_at(now, |_| terminal).await;
+            let after = service.computers().await.unwrap().get(NAME).await.unwrap();
+            (idle_stopped, after.state)
+        });
+
+        assert_eq!(
+            idle_stopped,
+            stops
+                .then(|| NAME.to_owned())
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(after.is_some_and(ComputerState::is_up), !stops);
     }
 }

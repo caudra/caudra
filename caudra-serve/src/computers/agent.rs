@@ -111,12 +111,29 @@ async fn agent(
 }
 
 pub(crate) async fn reply(state: &Arc<NodeState>, call: AgentCall) -> AgentReply {
-    match answer(state, call).await {
+    let used = call.request.computer().map(str::to_owned);
+    let answered = answer(state, call).await;
+    if let Some(name) = used {
+        used_now(state, &name).await;
+    }
+    match answered {
         Ok(value) => AgentReply::Ok(value),
         Err(refusal) => {
             tracing::debug!(error = %refusal, "computer agent call refused");
             AgentReply::Error(refusal.to_string())
         }
+    }
+}
+
+/// Marks computer `name` used now, which keeps it from the idle stop.
+async fn used_now(state: &NodeState, name: &str) {
+    let Ok(service) = service(state) else {
+        return;
+    };
+    if let Ok(computers) = service.computers().await
+        && let Err(error) = computers.touch(name).await
+    {
+        tracing::debug!(computer = %name, %error, "could not mark the computer used");
     }
 }
 
@@ -880,6 +897,8 @@ mod tests {
     const COLS: u16 = 100;
     const ROWS: u16 = 30;
     const RUNNING: &str = "running";
+    /// When the computer was last used, which every call naming it moves.
+    const USED_FIELD: &str = "used_ms";
     const PAST_THE_LONGEST: u64 = 601;
     /// Long enough for the fake terminal's echo, so one that never answers fails the test.
     const WAIT: Duration = Duration::from_secs(30);
@@ -2019,8 +2038,11 @@ mod tests {
     fn a_computer_an_agent_creates_names_its_session() {
         let rig = Rig::start();
 
-        let created = rig.created(NAME);
-        let listed = rig.call(AgentRequest::List).unwrap();
+        let mut created = rig.created(NAME);
+        let mut listed = rig.call(AgentRequest::List).unwrap();
+        for computer in [&mut created, &mut listed[0]] {
+            computer.as_object_mut().unwrap().remove(USED_FIELD);
+        }
 
         assert_eq!(created["name"], NAME);
         assert_eq!(created["state"], RUNNING);

@@ -2,7 +2,9 @@
 //! neither `MSB_HOME` nor the user's own `~/.microsandbox` settings take part.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -44,6 +46,12 @@ const MAX_LOG_ENTRIES: usize = 4096;
 /// How the host's OS words a port another process holds, for an SDK error that carries neither
 /// an `errno` nor an `io::Error`.
 const ADDRESS_IN_USE: &str = "Address already in use";
+/// How microsandbox words a directory above its storage that it refuses, and what comes before
+/// the directory's path.
+const PATH_SUBSTITUTION: &str = " permits path substitution";
+const ANCESTOR: &str = "ancestor ";
+const GROUP_OR_WORLD_WRITE: u32 = 0o022;
+const PERMISSION_BITS: u32 = 0o7777;
 
 #[derive(Debug, Error)]
 pub enum OpenError {
@@ -59,6 +67,33 @@ pub enum OpenError {
         #[source]
         source: MicrosandboxError,
     },
+    #[error(transparent)]
+    Exposed(#[from] ExposedDirectory),
+}
+
+/// A directory above the computers' storage that other accounts may write in, so one of them
+/// could swap what lies below it.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error(
+    "computers refuse to keep files below {path}, whose mode {mode:04o} lets other accounts write in it. Remove group and world write, for example with `chmod g-w,o-w {path}`"
+)]
+pub struct ExposedDirectory {
+    pub path: String,
+    pub mode: u32,
+}
+
+impl ExposedDirectory {
+    /// The directory microsandbox's refusal `message` names, when its mode now lets the group or
+    /// others write in it.
+    fn named_in(message: &str) -> Option<Self> {
+        let before = &message[..message.find(PATH_SUBSTITUTION)?];
+        let path = before[before.rfind(ANCESTOR)? + ANCESTOR.len()..].trim_matches('`');
+        let mode = fs::symlink_metadata(path).ok()?.mode() & PERMISSION_BITS;
+        (mode & GROUP_OR_WORLD_WRITE != 0).then(|| Self {
+            path: path.to_owned(),
+            mode,
+        })
+    }
 }
 
 pub struct MicrosandboxBackend {
@@ -83,7 +118,12 @@ impl MicrosandboxBackend {
             .home(&home)
             .config_path(home.join(CONFIG_FILE))
             .build()
-            .map_err(|source| OpenError::Context { home, source })?;
+            .map_err(
+                |source| match ExposedDirectory::named_in(&source.to_string()) {
+                    Some(exposed) => OpenError::Exposed(exposed),
+                    None => OpenError::Context { home, source },
+                },
+            )?;
         let sandboxes = context.sandboxes();
         Ok(Self { context, sandboxes })
     }
@@ -562,9 +602,12 @@ fn backend_error(error: MicrosandboxError) -> BackendError {
         }
         other => {
             let text = other.to_string();
-            match text.contains(ADDRESS_IN_USE) {
-                true => BackendError::AddressInUse,
-                false => BackendError::Runtime(text),
+            if text.contains(ADDRESS_IN_USE) {
+                return BackendError::AddressInUse;
+            }
+            match ExposedDirectory::named_in(&text) {
+                Some(exposed) => BackendError::Runtime(exposed.to_string()),
+                None => BackendError::Runtime(text),
             }
         }
     }
@@ -600,13 +643,47 @@ fn job_error(error: JobError) -> BackendError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::stored_reference;
+    use super::{ExposedDirectory, stored_reference};
+
+    const SHARED_MODE: u32 = 0o777;
+    const PRIVATE_MODE: u32 = 0o755;
+    const FIX: &str = "chmod g-w,o-w";
 
     #[test_case("ubuntu:24.04", "docker.io/library/ubuntu:24.04"; "docker_hub_short_name")]
     #[test_case("ghcr.io/caudra/computer-dev-ubuntu:latest", "ghcr.io/caudra/computer-dev-ubuntu:latest"; "registry_reference")]
     fn stored_reference_matches_what_a_pull_records(reference: &str, expected: &str) {
         assert_eq!(stored_reference(reference), expected);
+    }
+
+    #[test_case("catalog ancestor {} permits path substitution; use a storage root protected from other accounts", SHARED_MODE, true ; "the_catalog")]
+    #[test_case("secret store ancestor `{}` permits path substitution; use a storage root protected from other accounts", SHARED_MODE, true ; "the_secret_store")]
+    #[test_case("catalog ancestor {} permits path substitution", PRIVATE_MODE, false ; "a_directory_refused_for_its_owner")]
+    #[test_case("catalog directory {} changed", SHARED_MODE, false ; "another_refusal")]
+    fn a_refused_ancestor_is_named_with_its_mode_and_the_fix(
+        template: &str,
+        mode: u32,
+        named: bool,
+    ) {
+        let home = TempDir::new().unwrap();
+        let shared = home.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, Permissions::from_mode(mode)).unwrap();
+        let path = shared.display().to_string();
+
+        let exposed = ExposedDirectory::named_in(&template.replace("{}", &path));
+
+        assert_eq!(exposed.is_some(), named, "{exposed:?}");
+        if let Some(exposed) = exposed {
+            assert_eq!((exposed.path.as_str(), exposed.mode), (path.as_str(), mode));
+            let message = exposed.to_string();
+            assert!(message.contains(&format!("{mode:04o}")), "{message}");
+            assert!(message.contains(&format!("{FIX} {path}")), "{message}");
+        }
     }
 }

@@ -1498,6 +1498,7 @@ name = "caudra"
 version = "0.3.0-preview.1"
 dependencies = [
  "async-lock",
+ "base64 0.23.1",
  "caudra-acp",
  "caudra-agent",
  "caudra-browser",
@@ -1539,6 +1540,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "shell-words",
  "similar",
  "smol",
  "tempfile",

@@ -8,35 +8,49 @@ use color_eyre::eyre::bail;
 
 use crate::cli::{Cli, ComputerAction};
 
+#[cfg(target_os = "linux")]
+mod linked;
+
 #[cfg(not(target_os = "linux"))]
 const LINUX_ONLY: &str = "computers need Linux for now";
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn run(_action: ComputerAction, _cli: &Cli) -> Result<ExitCode> {
+pub(super) fn run(_action: ComputerAction, _node: Option<String>, _cli: &Cli) -> Result<ExitCode> {
     bail!(LINUX_ONLY)
 }
 
+/// Acts on the computers of linked machine `node`, or of this machine without one.
 #[cfg(target_os = "linux")]
-pub(super) fn run(action: ComputerAction, cli: &Cli) -> Result<ExitCode> {
-    linux::run(action, cli)
+pub(super) fn run(action: ComputerAction, node: Option<String>, cli: &Cli) -> Result<ExitCode> {
+    match node {
+        Some(node) => linked::run(action, node),
+        None => linux::run(action, cli),
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::env;
+    use std::fs;
+    use std::future::Future;
     use std::io::{self, BufRead, IsTerminal, Read, Write};
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::thread;
+    use std::time::Duration;
 
     use caudra_agent::tools::ToolRegistry;
+    use caudra_agent::tools::native::computer::wire::MAX_FILE_BYTES;
     use caudra_computer::backend::{
-        Command as GuestCommand, ExecEvent, ExecSpec, LOGIN_SHELL, ProcessSpec, PtyAttachment,
-        PtyEvent, PtySize, PtySpec,
+        Command as GuestCommand, ExecEvent, ExecSpec, FileRead, LOGIN_SHELL, ProcessSpec,
+        PtyAttachment, PtyEvent, PtySize, PtySpec,
     };
     use caudra_computer::microsandbox::{MicrosandboxBackend, OpenError};
     use caudra_computer::name;
-    use caudra_computer::registry::{Computer, Computers, CreateRequest, Opened, USER_CREATOR};
+    use caudra_computer::registry::{
+        Computer, Computers, CreateRequest, DesktopState, Opened, RegistryError, USER_CREATOR,
+    };
     use caudra_computer::runtime::home;
     use caudra_computer::runtime::kernel::{self, KernelOffer, KernelStatus};
     use caudra_config::ComputersConfig;
@@ -51,8 +65,9 @@ mod linux {
     use tokio::runtime::Runtime;
     use tokio::signal::unix::{SignalKind, signal};
     use tokio::sync::mpsc;
+    use tokio::time;
 
-    use crate::cli::{Cli, ComputerAction, ComputerNetworkArg};
+    use crate::cli::{Cli, ComputerAction, ComputerNetworkArg, CopyEnd};
 
     const KERNEL_NOTICE: &str = "Computers boot a Linux kernel that Caudra downloads once: \
          libkrunfw (GPL-2.0, about 22 MB), from";
@@ -73,6 +88,16 @@ mod linux {
     const UNREPRESENTABLE_EXIT: u8 = 1;
     const MISSING_STATE: &str = "missing";
     const LIST_HEADINGS: [&str; 5] = ["NAME", "STATE", "IMAGE", "CPUS", "MEMORY"];
+    const NO_COMPUTERS: &str = "No computers yet. Create one with `caudra computer create`.";
+    pub(super) const NO_DESKTOP: &str = "no desktop";
+    pub(super) const DESKTOP_UNKNOWN: &str = "unknown";
+    const DESKTOP_STARTING: &str = "starting";
+    const DESKTOP_READY: &str = "ready";
+    const DESKTOP_FAILED: &str = "failed";
+    const ONE_SIDE_IN_A_COMPUTER: &str = "one side of `caudra computer cp` is NAME:PATH in a computer, and the other a path on this machine";
+    /// How often a command or shell this process runs in a computer marks it used, which keeps a
+    /// server's idle stop off it.
+    const IN_USE_EVERY: Duration = Duration::from_secs(60);
 
     #[derive(Serialize)]
     struct ListRow<'a> {
@@ -168,24 +193,156 @@ mod linux {
                 println!("Created {}.", created.record.name);
             }
             ComputerAction::Start { name } => {
-                runtime.block_on(computers.start(&name, None))?;
-                println!("Started {name}.");
+                let started = runtime.block_on(async {
+                    computers.start(&name, None).await?;
+                    computers.get(&name).await
+                })?;
+                let vm = started.state.map_or(MISSING_STATE, |state| state.as_str());
+                let desktop = match &started.desktop {
+                    None if !started.settings.capabilities.has_desktop() => NO_DESKTOP.to_owned(),
+                    None => desktop_text(DESKTOP_UNKNOWN, None),
+                    Some(DesktopState::Starting) => desktop_text(DESKTOP_STARTING, None),
+                    Some(DesktopState::Ready) => desktop_text(DESKTOP_READY, None),
+                    Some(DesktopState::Failed(reason)) => {
+                        desktop_text(DESKTOP_FAILED, Some(reason))
+                    }
+                };
+                println!("{}", started_text(&name, vm, &desktop));
             }
             ComputerAction::Stop { name } => {
                 runtime.block_on(computers.stop(&name, None))?;
                 println!("Stopped {name}.");
             }
-            ComputerAction::Rm { name, force } => {
-                runtime.block_on(computers.remove(&name, force, None))?;
+            ComputerAction::Rm { name, stop } => {
+                match runtime.block_on(computers.remove(&name, stop, None)) {
+                    Err(RegistryError::Running(_)) => bail!(running_hint(&name)),
+                    removed => removed?,
+                };
                 println!("Removed {name}.");
             }
             ComputerAction::Exec { name, command } => {
-                return runtime.block_on(exec(computers, &name, command));
+                return runtime.block_on(in_use(computers, &name, exec(computers, &name, command)));
             }
-            ComputerAction::Shell { name } => return runtime.block_on(shell(computers, &name)),
+            ComputerAction::Shell { name } => {
+                return runtime.block_on(in_use(computers, &name, shell(computers, &name)));
+            }
+            ComputerAction::Cp {
+                source,
+                destination,
+            } => match copy_ends(source, destination)? {
+                Copy::Into { from, name, path } => {
+                    let contents = read_upload(&from)?;
+                    let path = guest_target(path, &from);
+                    runtime.block_on(computers.write_file(&name, &path, &contents, None))?;
+                }
+                Copy::OutOf { name, path, to } => {
+                    let read = FileRead {
+                        offset: 0,
+                        length: MAX_FILE_BYTES + 1,
+                        max_size: Some(MAX_FILE_BYTES as u64),
+                    };
+                    let slice = runtime.block_on(computers.read_file(&name, &path, read, None))?;
+                    write_download(&to, &path, &slice.bytes)?;
+                }
+            },
             ComputerAction::InstallKernel { yes } => runtime.block_on(install_kernel(yes))?,
         }
         Ok(ExitCode::SUCCESS)
+    }
+
+    /// What `caudra computer rm` says of a running computer it left alone.
+    pub(super) fn running_hint(name: &str) -> String {
+        format!(
+            "computer `{name}` is running. Stop and remove it with `caudra computer rm --stop {name}`"
+        )
+    }
+
+    /// How a desktop in `state` reads after a start, with why it failed.
+    pub(super) fn desktop_text(state: &str, reason: Option<&str>) -> String {
+        match reason {
+            Some(reason) => format!("desktop {state}: {reason}"),
+            None => format!("desktop {state}"),
+        }
+    }
+
+    pub(super) fn started_text(name: &str, vm: &str, desktop: &str) -> String {
+        format!("Started {name}: {vm}, {desktop}.")
+    }
+
+    /// `work` on computer `name`, which it marks used each [`IN_USE_EVERY`] until `work` ends.
+    async fn in_use<T>(computers: &Computers, name: &str, work: impl Future<Output = T>) -> T {
+        let marking = async {
+            loop {
+                time::sleep(IN_USE_EVERY).await;
+                if let Err(error) = computers.touch(name).await {
+                    tracing::debug!(computer = %name, %error, "could not mark the computer used");
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            done = work => done,
+            () = marking => unreachable!("marking a computer used never ends"),
+        }
+    }
+
+    /// A copy into a computer or out of one.
+    pub(super) enum Copy {
+        Into {
+            from: PathBuf,
+            name: String,
+            path: String,
+        },
+        OutOf {
+            name: String,
+            path: String,
+            to: PathBuf,
+        },
+    }
+
+    pub(super) fn copy_ends(source: CopyEnd, destination: CopyEnd) -> Result<Copy> {
+        match (source, destination) {
+            (CopyEnd::Here(from), CopyEnd::Computer { name, path }) => {
+                Ok(Copy::Into { from, name, path })
+            }
+            (CopyEnd::Computer { name, path }, CopyEnd::Here(to)) => {
+                Ok(Copy::OutOf { name, path, to })
+            }
+            _ => bail!(ONE_SIDE_IN_A_COMPUTER),
+        }
+    }
+
+    /// The file at `from`, refused past [`MAX_FILE_BYTES`] before it is read.
+    pub(super) fn read_upload(from: &Path) -> Result<Vec<u8>> {
+        let size = fs::metadata(from)
+            .with_context(|| format!("read {}", from.display()))?
+            .len();
+        if size > MAX_FILE_BYTES as u64 {
+            bail!(
+                "{} is {size} bytes, more than the {MAX_FILE_BYTES} a copy moves",
+                from.display()
+            );
+        }
+        fs::read(from).with_context(|| format!("read {}", from.display()))
+    }
+
+    /// Where a copy into a computer lands: in directory `path` when it ends in `/`, under the
+    /// file's own name.
+    pub(super) fn guest_target(path: String, from: &Path) -> String {
+        match (path.ends_with('/'), from.file_name()) {
+            (true, Some(file)) => format!("{path}{}", file.to_string_lossy()),
+            _ => path,
+        }
+    }
+
+    /// Writes a file copied out of a computer from `path` to `to`, or into directory `to` under
+    /// the file's own name.
+    pub(super) fn write_download(to: &Path, path: &str, contents: &[u8]) -> Result<()> {
+        let target = match Path::new(path).file_name() {
+            Some(file) if to.is_dir() => to.join(file),
+            _ => to.to_owned(),
+        };
+        fs::write(&target, contents).with_context(|| format!("write {}", target.display()))
     }
 
     fn configuration(cli: &Cli) -> Result<ComputersConfig> {
@@ -247,33 +404,51 @@ mod linux {
     }
 
     fn print_list(computers: &[Computer], json: bool) -> Result<()> {
-        let mut out = io::stdout().lock();
         if json {
+            let mut out = io::stdout().lock();
             for computer in computers {
                 writeln!(out, "{}", serde_json::to_string(&ListRow::from(computer))?)?;
             }
-            return Ok(());
-        }
-        if computers.is_empty() {
-            writeln!(
-                out,
-                "No computers yet. Create one with `caudra computer create`."
-            )?;
             return Ok(());
         }
         let rows: Vec<[String; 5]> = computers
             .iter()
             .map(|computer| {
                 let row = ListRow::from(computer);
-                [
-                    row.name.to_owned(),
-                    row.state.to_owned(),
-                    row.image_id.unwrap_or(row.image).to_owned(),
-                    row.cpus.to_string(),
-                    format!("{} MiB", row.memory_mib),
-                ]
+                list_row(
+                    row.name,
+                    row.state,
+                    row.image_id.unwrap_or(row.image),
+                    row.cpus,
+                    row.memory_mib,
+                )
             })
             .collect();
+        print_table(&rows)
+    }
+
+    pub(super) fn list_row(
+        name: &str,
+        state: &str,
+        image: &str,
+        cpus: u32,
+        memory_mib: u32,
+    ) -> [String; 5] {
+        [
+            name.to_owned(),
+            state.to_owned(),
+            image.to_owned(),
+            cpus.to_string(),
+            format!("{memory_mib} MiB"),
+        ]
+    }
+
+    pub(super) fn print_table(rows: &[[String; 5]]) -> Result<()> {
+        let mut out = io::stdout().lock();
+        if rows.is_empty() {
+            writeln!(out, "{NO_COMPUTERS}")?;
+            return Ok(());
+        }
         let widths: Vec<usize> = (0..LIST_HEADINGS.len())
             .map(|column| {
                 rows.iter()
@@ -284,7 +459,7 @@ mod linux {
             })
             .collect();
         let headings = LIST_HEADINGS.map(str::to_owned);
-        for row in std::iter::once(&headings).chain(&rows) {
+        for row in std::iter::once(&headings).chain(rows) {
             let line: Vec<String> = row
                 .iter()
                 .zip(&widths)
@@ -385,7 +560,7 @@ mod linux {
         }
     }
 
-    fn write_all(out: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
+    pub(super) fn write_all(out: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
         out.write_all(chunk)?;
         out.flush()
     }
@@ -401,7 +576,7 @@ mod linux {
         })
     }
 
-    fn exit_code(code: i32) -> ExitCode {
+    pub(super) fn exit_code(code: i32) -> ExitCode {
         ExitCode::from(u8::try_from(code).unwrap_or(UNREPRESENTABLE_EXIT))
     }
 

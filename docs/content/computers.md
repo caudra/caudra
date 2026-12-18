@@ -11,11 +11,13 @@ Computers run on Linux for now, on x86-64 or ARM64 processors, and need KVM, so 
 
 Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot, about 22 MB. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
+When the server refuses with `computers refuse to keep files below PATH`, a directory above the server's state directory lets other accounts write in it, and one of them could swap the files below it. Remove group and world write from it with `chmod g-w,o-w PATH`, as the message says.
+
 ## On linked machines
 
 A [`caudra node`](/docs/serve/nodes/) on another Linux machine runs computers there for its hub, and needs KVM as the server does. The `[computers]` section of the node's configuration sets its defaults. The hub reaches a node's computers where it may open the node's terminals, with the `terminal` service and scope.
 
-Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again.
+Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again. A computer's details page on that machine shows what it was created with, as last listed, and nothing more.
 
 A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
 
@@ -28,9 +30,13 @@ A session on the server reaches a linked machine's computers when a `computer` c
 | `dev-ubuntu` | Ubuntu 24.04 with build tools, git, Python, Node.js, and Bun | x86-64, ARM64 |
 | `desktop-ubuntu` | Ubuntu 24.04 with XFCE, Chromium, a terminal, and a text editor | x86-64 |
 
-Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog.
+Any OCI image reference works too, such as `ubuntu:24.04`. The `images` key of [`[computers]`](/docs/configuration/#computers) adds your own images to the catalog. The catalog names its images by tag rather than by digest for now, so a computer created later can start from a newer build of the same image.
 
-A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4).
+A new computer gets 2 virtual CPUs, 4 GiB of memory, and a 16 GiB disk unless you choose others. Its network is `public` by default, which reaches the internet but not the machine that runs it or that machine's private networks. `none` cuts it off. `[computers]` changes these defaults, and it sets how many computers may run at once (4). Starting one more fails with a message that names the running ones, so you can stop one first.
+
+## Idle computers
+
+`caudra serve` stops a running computer after 60 minutes of idle time and keeps its disk. A computer is idle while no terminal is open in it, nobody watches its desktop, and no command, run, or agent call uses it. A `caudra computer exec` or `shell` counts as use while it runs. `idle_stop_minutes` in [`[computers]`](/docs/configuration/#computers) sets the time, and `0` keeps computers running until you stop them.
 
 Each row on the page shows the computer's state, its image, and whether you or an agent created it. **Open desktop**, **Open terminal**, **Stop**, and **Start** act on it, and **Remove** is in the row's menu. **Open desktop** shows once a running computer's desktop is up. Stopping keeps the disk, and removing deletes it. Select a row for the computer's details, which list its terminals, its desktop on an image that has one, the end of its logs, and what it was created with.
 
@@ -40,7 +46,14 @@ Each row on the page shows the computer's state, its image, and whether you or a
 
 ## From a shell
 
-`caudra computer` lists, creates, starts, stops, and removes computers without the web UI. `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell. `caudra computer --help` lists every option.
+`caudra computer` lists, creates, starts, stops, and removes computers without the web UI. `caudra computer --help` lists every option.
+
+- `caudra computer start NAME` prints whether the computer's desktop is ready, starting, or failed, and why it failed.
+- `caudra computer rm NAME` refuses a running computer. `rm --stop NAME` stops it, then removes it.
+- `caudra computer exec NAME -- COMMAND` runs one command and exits with its exit code, and `caudra computer shell NAME` opens a shell.
+- `caudra computer cp` copies one file of up to 16 MiB into or out of a computer. One side is `NAME:PATH` in the computer and the other a path on this machine, as in `caudra computer cp notes.txt dev:/home/ubuntu/`. A destination that ends in `/` keeps the file's name, and so does a download into a directory that exists.
+
+`--node ID` makes a command act on the computers of a [linked machine](#on-linked-machines), through the running `caudra serve` that links it. `exec` then prints the command's output once the command ends, and stops it after 10 minutes. `shell` and `install-kernel` work only on this machine, and a computer created with `--node` shows as created by an agent.
 
 ## Agents
 
